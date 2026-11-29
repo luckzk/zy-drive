@@ -29,6 +29,19 @@
 // Uploads are chunked (≤ 1 MiB per chunk, AES-CTR encrypted by
 // the library) but the upload session is NOT persisted: a failed
 // upload restarts from zero (SupportsResumableUpload is false).
+// Resume was verified infeasible, not merely unimplemented
+// (v0.23.0, go-mega c6acd6a source read): the `u` command's only
+// answer is the upload URL (UploadResp = {p: url} — no session
+// id, no expiry, no query endpoint); NewUpload mints a fresh
+// random ukey per call, so a rebuilt Upload object encrypts with
+// a different key and its chunks/MACs cannot combine with the
+// old ones; and Finish() needs the in-memory-only chunk MAC chain
+// plus the completion handle returned in a chunk POST body, with
+// no getter, no serialisation, and no rebuild constructor — all
+// of it unexported. There is also no server-side "list uploaded
+// chunks" to reconcile against, so any "resume" would be fake.
+// Persisting the ukey to work around this would also violate the
+// rule that session Meta never holds key material.
 // Downloads stream chunk by chunk through a seekable reader, so
 // preview Range requests can seek without re-downloading from
 // the start.
@@ -107,7 +120,7 @@ type megaClient interface {
 	Rename(n megaNode, name string) error
 	Move(n megaNode, parent megaNode) error
 	Delete(n megaNode, destroy bool) error
-	ShareLink(n megaNode) (string, error)
+	Share(n megaNode) (string, error)
 }
 
 // Provider is a MEGA-backed storage.Provider. One instance per
@@ -150,7 +163,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsSearch:          true, // client-side tree walk, see the package comment
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
-		SupportsResumableUpload: false, // chunked, but the session is not persisted
+		SupportsResumableUpload: false, // chunked, but the session is not persisted — and cannot be: go-mega's Upload holds a per-call random key + in-memory MAC chain with no rebuild path and MEGA exposes no part-list query (v0.23.0 verified, see package comment)
 		SupportsEncryption:      true,  // MEGA encrypts everything client-side by design
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
@@ -203,6 +216,13 @@ func nodeToDomain(n megaNode, ref string) domain.Node {
 	}
 	if t := n.Time(); !t.IsZero() {
 		d.ModTime = t
+		// MEGA's node timestamp IS the creation time of the node
+		// (the file's own mtime lives in its attributes, which
+		// go-mega does not surface), so it is also the CreatedAt.
+		// ModTime keeps the same value as before: changing what
+		// ModTime means would move sync comparisons, which is
+		// out of scope for this change.
+		d.CreatedAt = t.Format(time.RFC3339)
 	}
 	if ref == "" {
 		d.Path = "/"
@@ -455,21 +475,25 @@ func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
 	return int64(u), int64(t), nil
 }
 
-// ShareLink returns a public link for a file (with the key, so
-// the recipient can actually open it).
-func (p *Provider) ShareLink(ctx context.Context, ref string) (string, error) {
+// Share implements storage.Sharer: returns a public link for a
+// file (with the key, so the recipient can actually open it).
+// MEGA links do not expire, so ExpiresAt stays zero. There is
+// deliberately no RevokeShare: go-mega exposes Link but no
+// disable-export (its api_request is unexported), so a MEGA link
+// can only be removed from MEGA's own web UI.
+func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	n, err := p.resolve(ctx, ref)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	if n.Type() != nodeFile {
-		return "", p.wrap("Share", fmt.Errorf("mega: cannot share a folder"))
+		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("mega: cannot share a folder"))
 	}
-	link, err := p.client.ShareLink(n)
+	link, err := p.client.Share(n)
 	if err != nil {
-		return "", p.wrap("Share", err)
+		return storage.ShareInfo{}, p.wrap("Share", err)
 	}
-	return link, nil
+	return storage.ShareInfo{URL: link}, nil
 }
 
 // mimeOf guesses a MIME type from the extension (MEGA metadata

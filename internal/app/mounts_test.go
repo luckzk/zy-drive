@@ -1298,6 +1298,10 @@ var (
 	fakeMegaExportSID  = "test-session-id"
 	fakeMegaCaps       domain.Caps
 	fakeMegaFailRead   map[string]bool
+	// fakeMegaFailDelete makes Delete fail for the listed refs
+	// (raw "mega: delete ..." error), so the move/copy
+	// delete-source path can be exercised without losing the file.
+	fakeMegaFailDelete map[string]bool
 )
 
 type fakeMegaEntry struct {
@@ -1321,10 +1325,14 @@ type fakeMegaProvider struct {
 	// Versioner + Copier app paths).
 	versions  map[string][]fakeMegaVersion
 	copyCalls int
+	// shares tracks share links by ref, so Share / RevokeShare
+	// have something real to record (v0.22.0 test double for the
+	// Sharer + ShareRevoker app paths).
+	shares map[string]bool
 }
 
 func newFakeMegaProvider(sid string) *fakeMegaProvider {
-	return &fakeMegaProvider{exportSessionID: sid, files: map[string]fakeMegaEntry{}, versions: map[string][]fakeMegaVersion{}}
+	return &fakeMegaProvider{exportSessionID: sid, files: map[string]fakeMegaEntry{}, versions: map[string][]fakeMegaVersion{}, shares: map[string]bool{}}
 }
 
 func fakeMegaParent(ref string) string {
@@ -1491,6 +1499,9 @@ func (f *fakeMegaProvider) Delete(ctx context.Context, ref string) error {
 	ref = strings.Trim(ref, "/")
 	if ref == "" {
 		return fmt.Errorf("mega: cannot delete the root")
+	}
+	if fakeMegaFailDelete[ref] {
+		return fmt.Errorf("mega: delete %q failed: 403 Forbidden (test fault)", ref)
 	}
 	if _, err := f.Stat(ctx, ref); err != nil {
 		return err

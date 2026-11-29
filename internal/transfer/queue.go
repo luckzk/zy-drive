@@ -70,10 +70,16 @@ func (q *Queue) Enqueue(t *domain.Transfer) error {
 // Requeue moves a failed, cancelled or interrupted transfer back to
 // queued, so the worker picks it up again. Completed transfers are
 // never re-queued (a batch retry only re-runs what did not finish —
-// "断网重传后不从头传" at batch level). Done is reset to 0: the file
-// itself restarts from the beginning, because no provider offers
-// ranged reads yet (see executeDownload); Retries counts the
-// attempts so the UI can show "第 N 次重试".
+// "断网重传后不从头传" at batch level). Done is KEPT, not reset to
+// 0: for a resumable upload the bar must not jump back to zero
+// while the driver re-checks ResumeState — the confirmed bytes
+// are still on the server. The kept value is display-only: the
+// next execution overwrites it with its first progress report
+// (a resumable upload seeds the report at the confirmed bytes,
+// a plain upload/download starts its reader at 0), so a stale
+// Done can never survive past the first 200ms of the retry.
+// Only Error is cleared; Retries counts the attempts so the UI
+// can show "第 N 次重试".
 func (q *Queue) Requeue(id string) (*domain.Transfer, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -87,7 +93,6 @@ func (q *Queue) Requeue(id string) (*domain.Transfer, error) {
 		return nil, fmt.Errorf("transfer: %s is %q, only failed/cancelled/interrupted transfers can be retried", id, t.Status)
 	}
 	t.Status = domain.TransferQueued
-	t.Done = 0
 	t.Error = ""
 	t.Retries++
 	t.UpdatedAt = Now()
@@ -154,6 +159,31 @@ func (q *Queue) RecordProgress(id string, done, speedBps int64) {
 	for _, h := range hooks {
 		h(cp)
 	}
+}
+
+// RecordResume records a resumable-upload snapshot on a transfer
+// and persists it, so the dock's resume fields (session, part
+// counts, confirmed bytes) survive a restart mid-upload. Unlike
+// RecordProgress, which is memory-only by design (progress is
+// re-reported within 200ms of the next attempt), a resume snapshot
+// is only recomputed at the start of an attempt — if it were not
+// persisted here, a kill before the first progress report would
+// lose it. Unknown IDs are a silent no-op, like RecordProgress.
+func (q *Queue) RecordResume(id, sessionID string, doneParts, totalParts int, partSize, resumedBytes int64, resumed bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	t, ok := q.items[id]
+	if !ok {
+		return
+	}
+	t.SessionID = sessionID
+	t.DoneParts = doneParts
+	t.TotalParts = totalParts
+	t.PartSize = partSize
+	t.ResumedBytes = resumedBytes
+	t.Resumed = resumed
+	t.UpdatedAt = Now()
+	_ = q.persistLocked(t)
 }
 
 // RecordCompleted marks a transfer done. Used by the sync runner,

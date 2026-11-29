@@ -2,7 +2,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -241,7 +243,7 @@ func (failUploadProvider) Delete(ctx context.Context, ref string) error {
 }
 func (f failUploadProvider) Caps() domain.Caps { return f.caps }
 
-func TestUploadFilesFailedTransferKeepsError(t *testing.T) {
+func TestUploadFilesFailedTransferKeepsHumanError(t *testing.T) {
 	src := t.TempDir()
 	writeTestFile(t, filepath.Join(src, "a.txt"), "hello")
 	a := newTestApp(t)
@@ -265,8 +267,14 @@ func TestUploadFilesFailedTransferKeepsError(t *testing.T) {
 		if tr.Status != domain.TransferFailed {
 			t.Fatalf("transfer status: got %q, want failed", tr.Status)
 		}
-		if !strings.Contains(tr.Error, "拒绝写入") {
-			t.Fatalf("failed transfer must keep its error, got %q", tr.Error)
+		// Transfer.Error is shown verbatim in the transfer dock,
+		// so it must be the human sentence, never the raw
+		// provider text ("failUpload: ...").
+		if strings.Contains(tr.Error, "failUpload") {
+			t.Fatalf("failed transfer error leaks raw provider text, got %q", tr.Error)
+		}
+		if !strings.Contains(tr.Error, "上传失败") {
+			t.Fatalf("failed transfer must keep a human error, got %q", tr.Error)
 		}
 	}
 }
@@ -611,5 +619,405 @@ func TestBatchSkipsMissingAndSelfCopy(t *testing.T) {
 	}
 	if len(res2.Transfers) != 0 || len(res2.Skipped) != 1 {
 		t.Fatalf("self-copy: transfers=%d skipped=%d, want 0/1 (%+v)", len(res2.Transfers), len(res2.Skipped), res2.Skipped)
+	}
+}
+
+// failOpenReadProvider is a fakeBaseProvider whose OpenRead always
+// fails with a raw provider error (bare HTTP status + English
+// text), the shape a real driver returns on e.g. an S3 403.
+type failOpenReadProvider struct {
+	fakeBaseProvider
+	err error
+}
+
+func (f *failOpenReadProvider) OpenRead(context.Context, string) (io.ReadCloser, error) {
+	return nil, f.err
+}
+
+// assertHumanError checks a user-facing error: it must be one
+// plain-language sentence (no raw provider text, no HTTP status)
+// and the backend log must still hold the complete raw error.
+// ("app:" is not checked here: direct Bind returns keep the
+// "app:" prefix, which the frontend strips; only Transfer.Error,
+// rendered verbatim in the dock, must not carry it — that is
+// asserted separately in TestExecuteTransferHumanErrors.)
+func assertHumanError(t *testing.T, buf *bytes.Buffer, err error, raw, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("want an error, got nil")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, raw) || strings.Contains(msg, "StatusCode") ||
+		strings.Contains(msg, "storage:") || strings.Contains(msg, "AccessDenied") ||
+		strings.Contains(msg, "Forbidden") {
+		t.Fatalf("error leaks raw provider text or a prefix: %q", msg)
+	}
+	if !strings.Contains(msg, want) {
+		t.Fatalf("error = %q, want it to contain %q", msg, want)
+	}
+	if !strings.Contains(buf.String(), raw) {
+		t.Fatalf("backend log must keep the raw error %q, got %q", raw, buf.String())
+	}
+}
+
+// TestDownloadHumanErrorLogsRaw: the blocking Download must return
+// a human sentence for a provider OpenRead failure, with the raw
+// error in the log.
+func TestDownloadHumanErrorLogsRaw(t *testing.T) {
+	a := newTestApp(t)
+	raw := "storage: s3.Get: operation error S3: GetObject, https response error StatusCode: 403, AccessDenied"
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, &failOpenReadProvider{err: errors.New(raw)})
+	buf := captureLog(t)
+	err := a.Download(context.Background(), "m-s3", "a.txt", filepath.Join(t.TempDir(), "a.txt"))
+	assertHumanError(t, buf, err, raw, "下载失败")
+	if !strings.Contains(err.Error(), "S3 拒绝访问") {
+		t.Fatalf("Download error should explain the S3 403 in plain language, got %q", err.Error())
+	}
+}
+
+// TestExecuteTransferHumanErrors: the queued worker path
+// (ExecuteTransfer, whose error lands verbatim in Transfer.Error
+// and the transfer dock) must humanise download and upload
+// failures the same way, with the raw error in the log.
+func TestExecuteTransferHumanErrors(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+
+	// Download: OpenRead fails with a raw S3 403.
+	raw := "storage: s3.Get: operation error S3: GetObject, https response error StatusCode: 403, AccessDenied"
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, &failOpenReadProvider{err: errors.New(raw)})
+	buf := captureLog(t)
+	tr := &domain.Transfer{
+		Kind: domain.TransferDownload, SrcMount: "m-s3", SrcRef: "a.txt",
+		DstMount: domain.LocalMountID, DstRef: filepath.Join(t.TempDir(), "a.txt"),
+	}
+	err := a.ExecuteTransfer(ctx, tr, func(done, speedBps int64) {})
+	assertHumanError(t, buf, err, raw, "下载失败")
+	if strings.Contains(err.Error(), "app:") {
+		t.Fatalf("Transfer.Error is rendered verbatim in the dock and must not carry an \"app:\" prefix, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "S3 拒绝访问") {
+		t.Fatalf("ExecuteTransfer(download) should explain the S3 403 in plain language, got %q", err.Error())
+	}
+
+	// Upload: the destination driver refuses the write.
+	srcDir := t.TempDir()
+	writeTestFile(t, filepath.Join(srcDir, "a.txt"), "hello")
+	a.mounts["m-fail"] = MountHandle{
+		Mount: &domain.Mount{
+			ID: "m-fail", DisplayName: "坏盘", Provider: domain.ProviderLocal,
+			RootRef: srcDir, Status: domain.MountOK,
+		},
+		Provider: failUploadProvider{},
+	}
+	rawUp := "failUpload: 目标拒绝写入"
+	buf2 := captureLog(t)
+	up := &domain.Transfer{
+		Kind: domain.TransferUpload, SrcMount: domain.LocalMountID, SrcRef: filepath.Join(srcDir, "a.txt"),
+		DstMount: "m-fail", DstRef: "a.txt", Size: 5,
+	}
+	err = a.ExecuteTransfer(ctx, up, func(done, speedBps int64) {})
+	assertHumanError(t, buf2, err, rawUp, "上传失败")
+}
+
+// TestExecuteCopyDeleteSourceFailureHumanError: "复制成功但删源
+// 失败" (both the server-side Copier path and the streaming
+// fallback) must tell the user the copy landed and the source is
+// still there — in plain language, with the raw delete error only
+// in the log. The file exists in both places afterwards (safe,
+// never lost).
+func TestExecuteCopyDeleteSourceFailureHumanError(t *testing.T) {
+	resetFakeMegaFileOps(t)
+	fakeMegaCaps = domain.Caps{CanRename: true, CanDelete: true, DeleteToTrash: true, SupportsServerSideCopy: true}
+	a := newTestApp(t)
+	registerFakeMega(t)
+	m := addFakeMegaMount(t, a)
+	p := fakeMegaProviderOf(t, a, m.ID)
+	ctx := context.Background()
+
+	// Server-side path: same mount, Copier Copy succeeds, then
+	// the source delete fails.
+	seedFakeMegaFile(p, "a.txt", "hello")
+	fakeMegaFailDelete = map[string]bool{"a.txt": true}
+	buf := captureLog(t)
+	tr := &domain.Transfer{
+		Kind: domain.TransferCopy, SrcMount: m.ID, SrcRef: "a.txt",
+		DstMount: m.ID, DstRef: "copies/a.txt", Size: 5, DeleteSource: true,
+	}
+	err := a.ExecuteTransfer(ctx, tr, func(done, speedBps int64) {})
+	assertHumanError(t, buf, err, "mega: delete", "已复制到目标，但删除源文件失败（源文件还在）")
+	if n, statErr := p.Stat(ctx, "copies/a.txt"); statErr != nil || n.Size != 5 {
+		t.Fatalf("copied file must be at the target: %+v %v", n, statErr)
+	}
+	if _, statErr := p.Stat(ctx, "a.txt"); statErr != nil {
+		t.Fatalf("source must survive a failed delete: %v", statErr)
+	}
+
+	// Streaming path: cross-mount (MEGA -> local) copy succeeds,
+	// then the source delete fails.
+	dstDir := t.TempDir()
+	dstM := addLocalMount(t, a, dstDir, "本地目标")
+	seedFakeMegaFile(p, "b.txt", "world")
+	fakeMegaFailDelete = map[string]bool{"b.txt": true}
+	buf2 := captureLog(t)
+	tr2 := &domain.Transfer{
+		Kind: domain.TransferCopy, SrcMount: m.ID, SrcRef: "b.txt",
+		DstMount: dstM.ID, DstRef: "b.txt", Size: 5, DeleteSource: true,
+	}
+	err = a.ExecuteTransfer(ctx, tr2, func(done, speedBps int64) {})
+	assertHumanError(t, buf2, err, "mega: delete", "已复制到目标，但删除源文件失败（源文件还在）")
+	if got, readErr := os.ReadFile(filepath.Join(dstDir, "b.txt")); readErr != nil || string(got) != "world" {
+		t.Fatalf("copied file at the target: %q %v", got, readErr)
+	}
+	if _, statErr := p.Stat(ctx, "b.txt"); statErr != nil {
+		t.Fatalf("source must survive a failed delete: %v", statErr)
+	}
+}
+
+// failStatProvider is a fakeBaseProvider whose Stat always fails
+// with a raw provider error, the shape a real driver returns when
+// the selected ref is gone or unreadable.
+type failStatProvider struct {
+	fakeBaseProvider
+	err error
+}
+
+func (f *failStatProvider) Stat(context.Context, string) (domain.Node, error) {
+	return domain.Node{}, f.err
+}
+
+// failListProvider is a fakeBaseProvider whose Stat reports one
+// folder but whose List always fails with a raw provider error.
+type failListProvider struct {
+	fakeBaseProvider
+	err error
+}
+
+func (f *failListProvider) Stat(context.Context, string) (domain.Node, error) {
+	return domain.Node{Ref: "photos", Name: "photos", IsDir: true}, nil
+}
+
+func (f *failListProvider) List(context.Context, string) ([]domain.Node, error) {
+	return nil, f.err
+}
+
+// assertSkippedHuman checks one Skipped/Failed reason: a human
+// sentence (no raw provider text) with the raw error in the log.
+func assertSkippedHuman(t *testing.T, buf *bytes.Buffer, reason, raw string, wants ...string) {
+	t.Helper()
+	if strings.Contains(reason, raw) || strings.Contains(reason, "StatusCode") ||
+		strings.Contains(reason, "storage:") || strings.Contains(reason, "AccessDenied") ||
+		strings.Contains(reason, "Forbidden") || strings.Contains(reason, "no such file") ||
+		strings.Contains(reason, "mega:") || strings.Contains(reason, "unknown mount") {
+		t.Fatalf("skipped reason leaks raw text: %q", reason)
+	}
+	for _, want := range wants {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("skipped reason = %q, want it to contain %q", reason, want)
+		}
+	}
+	if !strings.Contains(buf.String(), raw) {
+		t.Fatalf("backend log must keep the raw error %q, got %q", raw, buf.String())
+	}
+}
+
+// TestBatchSkippedReasonsAreHuman: the batch paths (BatchDownload
+// Stat/List, BatchCopy Stat, UploadFiles local Stat) must report
+// skipped files with human sentences, never "…：<raw error>",
+// with the raw error only in the backend log.
+func TestBatchSkippedReasonsAreHuman(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+
+	// BatchDownload Stat failure: raw S3 403.
+	raw := "storage: s3.Stat: operation error S3: HeadObject, https response error StatusCode: 403, AccessDenied"
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, &failStatProvider{err: errors.New(raw)})
+	buf := captureLog(t)
+	res, err := a.BatchDownload(ctx, "m-s3", []string{"gone.txt"}, t.TempDir())
+	if err != nil {
+		t.Fatalf("BatchDownload: %v", err)
+	}
+	if len(res.Skipped) != 1 || len(res.Transfers) != 0 {
+		t.Fatalf("BatchDownload: skipped=%d transfers=%d, want 1/0", len(res.Skipped), len(res.Transfers))
+	}
+	assertSkippedHuman(t, buf, res.Skipped[0].Reason, raw, "下载失败", "S3 拒绝访问")
+
+	// BatchCopy Stat failure: same provider error, "复制" verb.
+	buf2 := captureLog(t)
+	res2, err := a.BatchCopy(ctx, "m-s3", []string{"gone.txt"}, "m-s3", "dst")
+	if err != nil {
+		t.Fatalf("BatchCopy: %v", err)
+	}
+	if len(res2.Skipped) != 1 {
+		t.Fatalf("BatchCopy: skipped=%d, want 1", len(res2.Skipped))
+	}
+	assertSkippedHuman(t, buf2, res2.Skipped[0].Reason, raw, "复制失败", "S3 拒绝访问")
+
+	// BatchDownload List failure inside a folder: raw 429.
+	rawList := "storage: s3.List: rate limited (429), giving up"
+	addTestMount(t, a, "m-s3-list", "备份 R2", domain.ProviderS3, &failListProvider{err: errors.New(rawList)})
+	buf3 := captureLog(t)
+	res3, err := a.BatchDownload(ctx, "m-s3-list", []string{"photos"}, t.TempDir())
+	if err != nil {
+		t.Fatalf("BatchDownload(dir): %v", err)
+	}
+	if len(res3.Skipped) != 1 {
+		t.Fatalf("BatchDownload(dir): skipped=%d, want 1", len(res3.Skipped))
+	}
+	if strings.Contains(res3.Skipped[0].Reason, "429") {
+		t.Fatalf("skipped reason leaks the raw status: %q", res3.Skipped[0].Reason)
+	}
+	assertSkippedHuman(t, buf3, res3.Skipped[0].Reason, rawList, "打开这个文件夹失败", "限流")
+
+	// UploadFiles: a dropped path that is gone locally.
+	dstM := addLocalMount(t, a, t.TempDir(), "本地目标")
+	gone := filepath.Join(t.TempDir(), "gone.txt")
+	buf4 := captureLog(t)
+	upRes, err := a.UploadFiles(ctx, dstM.ID, "", []string{gone})
+	if err != nil {
+		t.Fatalf("UploadFiles: %v", err)
+	}
+	if len(upRes.Skipped) != 1 {
+		t.Fatalf("UploadFiles: skipped=%d, want 1", len(upRes.Skipped))
+	}
+	assertSkippedHuman(t, buf4, upRes.Skipped[0].Reason, "no such file", "上传失败", "找不到这个位置")
+}
+
+// TestSkippedReasonHelpers: the two reason builders return human
+// sentences and log the raw error (the Enqueue-failure path has
+// no provider sentence to map, so it is a plain retry prompt).
+func TestSkippedReasonHelpers(t *testing.T) {
+	buf := captureLog(t)
+	got := skippedReason("transfer", "下载", domain.ProviderS3, "a.txt", errors.New("storage: s3.Stat: 403 AccessDenied"))
+	if !strings.Contains(got, "下载失败") || !strings.Contains(got, "S3 拒绝访问") {
+		t.Fatalf("skippedReason = %q, want a human S3 sentence", got)
+	}
+	if strings.Contains(got, "403") || strings.Contains(got, "AccessDenied") {
+		t.Fatalf("skippedReason leaks raw text: %q", got)
+	}
+	if !strings.Contains(buf.String(), "403 AccessDenied") {
+		t.Fatalf("backend log must keep the raw error, got %q", buf.String())
+	}
+	got = queueSkippedReason("transfer", "a.txt", errors.New("cache: SaveTransfer: disk I/O error xyz"))
+	if got != "加入传输队列失败，请重试" {
+		t.Fatalf("queueSkippedReason = %q, want the plain retry prompt", got)
+	}
+	if !strings.Contains(buf.String(), "disk I/O error xyz") {
+		t.Fatalf("backend log must keep the queue error, got %q", buf.String())
+	}
+}
+
+// TestExecuteTransferLocalDiskErrorsAreHuman: the queued worker's
+// local-disk failures (ProviderFor, MkdirAll, Create) land
+// verbatim in Transfer.Error, so they must be human sentences
+// with no "app:" prefix and no raw text, raw error in the log.
+func TestExecuteTransferLocalDiskErrorsAreHuman(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	report := func(done, speedBps int64) {}
+
+	// Unknown source mount: ProviderFor fails.
+	buf := captureLog(t)
+	tr := &domain.Transfer{
+		Kind: domain.TransferDownload, SrcMount: "mnt-nope", SrcRef: "a.txt",
+		DstMount: domain.LocalMountID, DstRef: filepath.Join(t.TempDir(), "a.txt"),
+	}
+	err := a.ExecuteTransfer(ctx, tr, report)
+	assertHumanError(t, buf, err, "unknown mount", "下载失败")
+	if strings.Contains(err.Error(), "app:") || strings.Contains(err.Error(), "unknown mount") {
+		t.Fatalf("Transfer.Error must not carry \"app:\" or raw text, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "找不到这个网盘") {
+		t.Fatalf("unknown mount should name the missing drive in plain language, got %q", err.Error())
+	}
+
+	// Unknown destination mount for upload, unknown source for copy.
+	srcDir := t.TempDir()
+	writeTestFile(t, filepath.Join(srcDir, "a.txt"), "hello")
+	buf2 := captureLog(t)
+	up := &domain.Transfer{
+		Kind: domain.TransferUpload, SrcMount: domain.LocalMountID, SrcRef: filepath.Join(srcDir, "a.txt"),
+		DstMount: "mnt-nope", DstRef: "a.txt", Size: 5,
+	}
+	err = a.ExecuteTransfer(ctx, up, report)
+	assertHumanError(t, buf2, err, "unknown mount", "上传失败")
+	if !strings.Contains(err.Error(), "找不到这个网盘") {
+		t.Fatalf("upload to an unknown mount: got %q", err.Error())
+	}
+	buf3 := captureLog(t)
+	cp := &domain.Transfer{
+		Kind: domain.TransferCopy, SrcMount: "mnt-nope", SrcRef: "a.txt",
+		DstMount: domain.LocalMountID, DstRef: "a.txt",
+	}
+	err = a.ExecuteTransfer(ctx, cp, report)
+	assertHumanError(t, buf3, err, "unknown mount", "复制失败")
+	if !strings.Contains(err.Error(), "找不到这个网盘") {
+		t.Fatalf("copy from an unknown mount: got %q", err.Error())
+	}
+
+	// Auth-expired mount: ProviderFor returns an already-human
+	// Chinese error; the transfer maps it to the auth branch.
+	a.mounts["m-expired"] = MountHandle{
+		Mount: &domain.Mount{
+			ID: "m-expired", DisplayName: "过期盘",
+			Provider: domain.ProviderDrive, Status: domain.MountAuthExpired,
+		},
+	}
+	buf4 := captureLog(t)
+	tr4 := &domain.Transfer{
+		Kind: domain.TransferDownload, SrcMount: "m-expired", SrcRef: "a.txt",
+		DstMount: domain.LocalMountID, DstRef: filepath.Join(t.TempDir(), "a.txt"),
+	}
+	err = a.ExecuteTransfer(ctx, tr4, report)
+	if err == nil {
+		t.Fatal("want an error for an expired mount, got nil")
+	}
+	// The raw error is already Chinese, so assertHumanError's
+	// "raw must not appear" check does not apply here: the human
+	// sentence legitimately reuses the word "授权". What must
+	// not leak is the mount id / the "app:" prefix / the
+	// re-auth navigation detail.
+	if msg := err.Error(); strings.Contains(msg, "m-expired") || strings.Contains(msg, "app:") || strings.Contains(msg, "设置") {
+		t.Fatalf("expired-mount error leaks raw text: %q", msg)
+	} else if !strings.Contains(msg, "下载失败") || !strings.Contains(msg, "授权") {
+		t.Fatalf("expired mount should explain the auth failure in plain language, got %q", msg)
+	}
+	if !strings.Contains(buf4.String(), "授权已过期") {
+		t.Fatalf("backend log must keep the raw error, got %q", buf4.String())
+	}
+
+	// Local disk: MkdirAll fails because a file blocks the path.
+	srcM := addLocalMount(t, a, srcDir, "本地源")
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	writeTestFile(t, blocker, "x")
+	buf5 := captureLog(t)
+	tr5 := &domain.Transfer{
+		Kind: domain.TransferDownload, SrcMount: srcM.ID, SrcRef: "a.txt",
+		DstMount: domain.LocalMountID, DstRef: filepath.Join(blocker, "sub", "a.txt"),
+	}
+	err = a.ExecuteTransfer(ctx, tr5, report)
+	assertHumanError(t, buf5, err, "not a directory", "下载失败")
+	if !strings.Contains(err.Error(), "目标路径不对") {
+		t.Fatalf("blocked MkdirAll should name the bad path in plain language, got %q", err.Error())
+	}
+
+	// Local disk: Create fails because "<dst>.part" is a
+	// directory (kept non-empty so the stale-part cleanup
+	// cannot remove it first).
+	dstDir := t.TempDir()
+	dst := filepath.Join(dstDir, "a.txt")
+	if err := os.Mkdir(dst+".part", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dst+".part", "keep.txt"), "keep")
+	buf6 := captureLog(t)
+	tr6 := &domain.Transfer{
+		Kind: domain.TransferDownload, SrcMount: srcM.ID, SrcRef: "a.txt",
+		DstMount: domain.LocalMountID, DstRef: dst,
+	}
+	err = a.ExecuteTransfer(ctx, tr6, report)
+	assertHumanError(t, buf6, err, "is a directory", "下载失败")
+	if !strings.Contains(err.Error(), "目标位置是个文件夹") {
+		t.Fatalf("blocked Create should name the occupied path in plain language, got %q", err.Error())
 	}
 }

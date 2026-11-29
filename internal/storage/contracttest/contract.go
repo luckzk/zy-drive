@@ -89,18 +89,28 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 	}
 
 	// 7. Caps must match the optional interfaces actually
-	// implemented (v0.12.0, provider-todo.md §0.1): a flag may only
-	// be true when the driver really has the method behind it.
+	// implemented (v0.12.0, provider-todo.md §0.1; v0.22.0 added
+	// Sharer and Presigner; v0.23.0 added ResumableUploader): a
+	// flag may only be true when the driver really has the
+	// method behind it.
 	AssertCapsMatchInterfaces(t, p)
 }
 
 // AssertCapsMatchInterfaces pins Caps to the optional interfaces
 // a provider value actually implements — no aspirational trues.
-// Scoped to Versions and server-side copy (the two capabilities
-// v0.12.0 made real); it runs on the provider value itself, so
-// unit tests need no account and no network. Drivers whose
-// Caps claim Versions must implement storage.Versioner, and vice
-// versa; same for SupportsServerSideCopy / storage.Copier.
+// It runs on the provider value itself, so unit tests need no
+// account and no network. Drivers whose Caps claim Versions must
+// implement storage.Versioner, and vice versa; same for
+// SupportsServerSideCopy / storage.Copier, SupportsShare /
+// storage.Sharer, SupportsPresignedURL / storage.Presigner, and
+// SupportsResumableUpload / storage.ResumableUploader.
+// (v0.12.0: Versions + Copier; v0.22.0: Sharer + Presigner, which
+// also forced two corrections — S3's SupportsShare was true with
+// no Share method, and Drime/OneDrive's SupportsPresignedURL was
+// true with no Presigner, only a preview-internal DirectURLer;
+// v0.23.0: ResumableUploader, which forced four corrections —
+// S3, OneDrive, Drive and Dropbox all claimed resumable upload
+// with no persisted cross-restart implementation.)
 func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	t.Helper()
 	caps := p.Caps()
@@ -111,5 +121,17 @@ func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	if _, ok := any(p).(storage.Copier); ok != caps.SupportsServerSideCopy {
 		t.Fatalf("contract: %T Caps.SupportsServerSideCopy=%v but Copier implemented=%v",
 			p, caps.SupportsServerSideCopy, ok)
+	}
+	if _, ok := any(p).(storage.Sharer); ok != caps.SupportsShare {
+		t.Fatalf("contract: %T Caps.SupportsShare=%v but Sharer implemented=%v",
+			p, caps.SupportsShare, ok)
+	}
+	if _, ok := any(p).(storage.Presigner); ok != caps.SupportsPresignedURL {
+		t.Fatalf("contract: %T Caps.SupportsPresignedURL=%v but Presigner implemented=%v",
+			p, caps.SupportsPresignedURL, ok)
+	}
+	if _, ok := any(p).(storage.ResumableUploader); ok != caps.SupportsResumableUpload {
+		t.Fatalf("contract: %T Caps.SupportsResumableUpload=%v but ResumableUploader implemented=%v",
+			p, caps.SupportsResumableUpload, ok)
 	}
 }

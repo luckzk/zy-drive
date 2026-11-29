@@ -197,3 +197,45 @@ func TestServerSSEHello(t *testing.T) {
 		t.Fatalf("SSE body = %q, want a hello event", rec.Body.String())
 	}
 }
+
+// fakeDeleter implements the v0.24.0 full job-delete path.
+type fakeDeleter struct {
+	*fakeExecutor
+	deletedJobs []string
+}
+
+func (f *fakeDeleter) DeleteJob(jobID string) error {
+	f.deletedJobs = append(f.deletedJobs, jobID)
+	return nil
+}
+
+func TestServerDeleteJobIdempotent(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	// Deleting a job that was never there returns 204, not 404
+	// (desktop outbox replay must be idempotent).
+	rec := doReq(t, srv, http.MethodDelete, "/api/jobs/job-does-not-exist", "test-token", nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE missing job = %d, body %s, want 204", rec.Code, rec.Body.String())
+	}
+}
+
+func TestServerDeleteJobUsesFullCleanup(t *testing.T) {
+	srv, db, exec := newTestServer(t)
+	d := &fakeDeleter{fakeExecutor: exec}
+	srv.SetExecutor(d)
+	job := domain.SyncJob{
+		ID: "job-1", Name: "照片同步", SrcMount: "mnt-a", DstMount: "mnt-b",
+		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
+		Schedule: "daily 02:00", Enabled: true,
+	}
+	if err := db.SaveSyncJob(&job); err != nil {
+		t.Fatal(err)
+	}
+	rec := doReq(t, srv, http.MethodDelete, "/api/jobs/job-1", "test-token", nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE job-1 = %d, body %s, want 204", rec.Code, rec.Body.String())
+	}
+	if len(d.deletedJobs) != 1 || d.deletedJobs[0] != "job-1" {
+		t.Fatalf("DeleteJob calls = %v, want [job-1]", d.deletedJobs)
+	}
+}

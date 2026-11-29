@@ -38,6 +38,9 @@ import (
 type ExportResult struct {
 	Path    string   `json:"path"`
 	Skipped []string `json:"skipped,omitempty"`
+	// Note carries a one-line human note about the export (v0.24.0:
+	// when a task's delete switch follows the Agent default).
+	Note string `json:"note,omitempty"`
 }
 
 // ExportAgentBundle builds the encrypted bundle for one Agent —
@@ -138,6 +141,116 @@ func (a *App) ExportAgentBundle(ctx context.Context, agentID, passphrase string)
 	return res, nil
 }
 
+// ExportAgentTaskBundle builds the encrypted bundle for ONE task
+// (v0.24.0 per-task model): that task plus the 1–2 mounts it
+// touches, scope "task", format version 2. It reuses the whole-Agent
+// export's mount collection, encryption and write discipline, only
+// the job scope narrows from "every exportable job on the Agent" to
+// this one job. A local-folder job is refused outright (it cannot
+// run on a server); a nil DeleteEnabled is exported as-is and the
+// result notes that the delete switch follows the Agent's global
+// default on the Agent side (the global setting itself never
+// travels in a bundle).
+func (a *App) ExportAgentTaskBundle(ctx context.Context, agentID, jobID, passphrase string) (*ExportResult, error) {
+	_ = ctx
+	var job *domain.SyncJob
+	for _, j := range a.ListSyncJobs() {
+		if j.ID == jobID {
+			job = j
+			break
+		}
+	}
+	if job == nil {
+		return nil, fmt.Errorf("app: 找不到同步任务 %q", jobID)
+	}
+	if job.RunOn == domain.RunOnLocal {
+		return nil, fmt.Errorf("app: 任务 %q 在本机上跑，不用导出到 Agent", job.Name)
+	}
+	if reason := a.jobAgentBlocker(job); reason != "" {
+		return nil, fmt.Errorf("app: 任务 %q 没导出：%s", job.Name, reason)
+	}
+	// The target Agent is the job's own AgentID (RunOn=server with
+	// no AgentID means the default Agent) — never a fresh choice.
+	target := job.AgentID
+	if target == "" {
+		if def := a.DefaultAgent(); def != nil {
+			target = def.ID
+		}
+	}
+	if agentID != "" {
+		target = agentID
+	}
+	ag, ok := a.agents[target]
+	if !ok {
+		return nil, fmt.Errorf("app: unknown agent %q", target)
+	}
+	if a.secrets == nil {
+		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
+	}
+	mountIDs := map[string]bool{}
+	for _, id := range []string{job.SrcMount, job.DstMount} {
+		if id != "" && id != domain.LocalMountID {
+			mountIDs[id] = true
+		}
+	}
+	persisted := map[string]persistedMount{}
+	if a.DB != nil {
+		for _, pm := range a.listPersistedMounts() {
+			persisted[pm.Mount.ID] = pm
+		}
+	}
+	bundle := &agentapi.Bundle{AgentName: ag.Name, Scope: "task", TaskID: job.ID}
+	for id := range mountIDs {
+		h, ok := a.Mount(id)
+		if !ok {
+			return nil, fmt.Errorf("app: 任务用到的网盘 %q 在本机上找不到，先检查它还在不在", id)
+		}
+		pm, ok := persisted[id]
+		if !ok {
+			return nil, fmt.Errorf("app: 网盘 %q 没有保存的配置，导出不了", h.Mount.DisplayName)
+		}
+		creds, found, err := a.decryptMountCreds(h.Mount.AccountID)
+		if err != nil {
+			return nil, fmt.Errorf("app: 读网盘 %q 的凭证失败：%w", h.Mount.DisplayName, err)
+		}
+		if !found {
+			return nil, fmt.Errorf("app: 网盘 %q 没有保存的凭证，导出不了", h.Mount.DisplayName)
+		}
+		bundle.Mounts = append(bundle.Mounts, agentapi.BundleMount{
+			Mount:  *h.Mount,
+			Config: pm.Config,
+			Credentials: agentapi.BundleCredentials{
+				AccessKey: creds.AccessKey, SecretKey: creds.SecretKey,
+				AccessToken: creds.AccessToken, RefreshToken: creds.RefreshToken,
+				ClientSecret: creds.ClientSecret,
+				MegaSession:  creds.MegaSession, MegaMasterKey: creds.MegaMasterKey,
+			},
+		})
+	}
+	bundle.Jobs = append(bundle.Jobs, *job)
+	data, err := agentapi.EncryptBundle(bundle, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	dir := ""
+	if s, err := a.GetSettings(); err == nil && strings.TrimSpace(s.DownloadDir) != "" {
+		dir = s.DownloadDir
+	}
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	name := fmt.Sprintf("zy-drive-agent-bundle-task-%s-%s.json", job.ID, time.Now().Format("20060102-150405"))
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return nil, fmt.Errorf("app: 写配置包失败：%w", err)
+	}
+	res := &ExportResult{Path: path}
+	if job.DeleteEnabled == nil {
+		res.Note = "删除开关跟随 Agent 全局默认值"
+	}
+	return res, nil
+}
+
 // jobAgentBlocker returns why a job cannot run on a server Agent
 // ("" when it can): either side is a local folder — the pseudo
 // mount "local", or a mount whose provider is local. Such jobs
@@ -212,6 +325,13 @@ func (a *App) ImportBundle(data []byte, passphrase string) (*agentapi.Bundle, er
 	if err != nil {
 		return nil, err
 	}
+	// Bundle file names are derived from job IDs (§3.1 allowlist):
+	// reject a crafted bundle whose job ID could escape bundles/.
+	for _, j := range bundle.Jobs {
+		if !agentapi.ValidJobID(j.ID) {
+			return nil, fmt.Errorf("app: 配置包里的任务 ID %q 不合法，导不了", j.ID)
+		}
+	}
 	// Phase 1 — build every provider before persisting anything.
 	type prepared struct {
 		mount  domain.Mount
@@ -266,6 +386,13 @@ func (a *App) ImportBundle(data []byte, passphrase string) (*agentapi.Bundle, er
 	for _, pm := range preparedMounts {
 		m := pm.mount
 		m.Status = domain.MountOK
+		// Normalise the live-search switch from the
+		// bundle's config map (§21, v0.21.0): bundles
+		// exported before SearchLive existed carry no
+		// "search_live" key, which means on — the same
+		// rule as cache.ListMounts — so an imported mount
+		// never shows its switch off until a restart.
+		m.SearchLive = pm.config["search_live"] != "0"
 		m.UpdatedAt = time.Now().UTC()
 		if a.DB != nil {
 			plain, err := json.Marshal(pm.creds)

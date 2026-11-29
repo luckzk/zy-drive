@@ -2,7 +2,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +42,7 @@ func resetFakeMegaFileOps(t *testing.T) {
 	fakeMegaSessionErr = nil
 	fakeMegaExportSID = "test-session-id"
 	fakeMegaFailRead = nil
+	fakeMegaFailDelete = nil
 }
 
 func addLocalMount(t *testing.T, a *App, dir, name string) *domain.Mount {
@@ -165,6 +168,49 @@ func TestRenameNodeLocal(t *testing.T) {
 	// Same name is a no-op, not an error.
 	if dst, err := a.RenameNode(ctx, m.ID, "renamed.txt", "renamed.txt"); err != nil || dst != "renamed.txt" {
 		t.Fatalf("RenameNode to the same name: dst=%q err=%v", dst, err)
+	}
+}
+
+// failingRenameProvider is a fakeBaseProvider whose Rename always
+// fails with a raw provider error.
+type failingRenameProvider struct {
+	fakeBaseProvider
+	err error
+}
+
+func (f *failingRenameProvider) Rename(context.Context, string, string) error { return f.err }
+
+func (f *failingRenameProvider) Caps() domain.Caps { return domain.Caps{CanRename: true} }
+
+// TestRenameNodeHumanErrorLogsRaw: a provider Rename failure must
+// reach the UI as a human sentence (no bare 403 / AccessDenied),
+// with the raw error in the backend log. A name clash gets the
+// rename-specific branch, not a generic retry prompt.
+func TestRenameNodeHumanErrorLogsRaw(t *testing.T) {
+	a := newTestApp(t)
+	p := &failingRenameProvider{err: errors.New("storage: drive.Rename: 403 AccessDenied")}
+	addTestMount(t, a, "m-drive", "工作 Drive", domain.ProviderDrive, p)
+	buf := captureLog(t)
+	ctx := context.Background()
+	if _, err := a.RenameNode(ctx, "m-drive", "a.txt", "b.txt"); err == nil {
+		t.Fatal("RenameNode should fail on a provider error")
+	} else {
+		msg := err.Error()
+		if strings.Contains(msg, "403") || strings.Contains(msg, "AccessDenied") {
+			t.Fatalf("RenameNode error leaks raw provider text: %q", msg)
+		}
+		if !strings.Contains(msg, "重命名失败") || !strings.Contains(msg, "没有权限") {
+			t.Fatalf("RenameNode error should be human, got %q", msg)
+		}
+	}
+	if !strings.Contains(buf.String(), "403 AccessDenied") {
+		t.Fatalf("backend log must keep the raw error, got %q", buf.String())
+	}
+	p.err = errors.New("storage: drive.Rename: a file with that name already exists")
+	if _, err := a.RenameNode(ctx, "m-drive", "a.txt", "b.txt"); err == nil {
+		t.Fatal("RenameNode(name clash) should fail")
+	} else if msg := err.Error(); !strings.Contains(msg, "已经有同名文件了") {
+		t.Fatalf("RenameNode(name clash) should name the clash in plain language, got %q", msg)
 	}
 }
 
@@ -330,5 +376,145 @@ func TestFileOpsCapsDenied(t *testing.T) {
 	}
 	if _, err := a.MoveNodes(ctx, m.ID, []string{"a.txt"}, m.ID, ""); err == nil || !strings.Contains(err.Error(), "不支持移动") {
 		t.Fatalf("MoveNodes without CanRename: got %v, want 不支持移动", err)
+	}
+}
+
+// failMkdirProvider is a fakeBaseProvider whose Mkdir always fails
+// with a raw provider error.
+type failMkdirProvider struct {
+	fakeBaseProvider
+	err error
+}
+
+func (f *failMkdirProvider) Mkdir(context.Context, string) error { return f.err }
+
+func (f *failMkdirProvider) Caps() domain.Caps {
+	return domain.Caps{CanRename: true, CanDelete: true}
+}
+
+// assertFailedHuman checks one FileOpResult Failed reason: a human
+// sentence (no raw provider text) with the raw error in the log.
+func assertFailedHuman(t *testing.T, buf *bytes.Buffer, reason, raw string, wants ...string) {
+	t.Helper()
+	if strings.Contains(reason, raw) || strings.Contains(reason, "StatusCode") ||
+		strings.Contains(reason, "storage:") || strings.Contains(reason, "AccessDenied") ||
+		strings.Contains(reason, "Forbidden") || strings.Contains(reason, "mega:") ||
+		strings.Contains(reason, "no such file") {
+		t.Fatalf("Failed reason leaks raw text: %q", reason)
+	}
+	for _, want := range wants {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("Failed reason = %q, want it to contain %q", reason, want)
+		}
+	}
+	if !strings.Contains(buf.String(), raw) {
+		t.Fatalf("backend log must keep the raw error %q, got %q", raw, buf.String())
+	}
+}
+
+// TestDeleteNodesHumanErrorLogsRaw: a provider Delete failure (and
+// a missing ref) must reach Failed as a human sentence, with the
+// raw error only in the backend log.
+func TestDeleteNodesHumanErrorLogsRaw(t *testing.T) {
+	resetFakeMegaFileOps(t)
+	fakeMegaCaps = domain.Caps{CanRename: true, CanDelete: true, DeleteToTrash: true}
+	a := newTestApp(t)
+	registerFakeMega(t)
+	m := addFakeMegaMount(t, a)
+	p := fakeMegaProviderOf(t, a, m.ID)
+	seedFakeMegaFile(p, "a.txt", "a")
+	fakeMegaFailDelete = map[string]bool{"a.txt": true}
+	ctx := context.Background()
+	buf := captureLog(t)
+	res, err := a.DeleteNodes(ctx, m.ID, []string{"a.txt", "missing.txt"})
+	if err != nil {
+		t.Fatalf("DeleteNodes: %v", err)
+	}
+	if len(res.Failed) != 2 {
+		t.Fatalf("Failed = %+v, want 2 (a.txt delete fault, missing.txt)", res.Failed)
+	}
+	assertFailedHuman(t, buf, res.Failed[0].Reason, "mega: delete", "删除失败", "没有权限")
+	assertFailedHuman(t, buf, res.Failed[1].Reason, "no such file", "删除失败", "找不到这个位置")
+}
+
+// TestMoveNodesHumanErrorLogsRaw: a same-mount Rename failure, a
+// missing ref, a cross-mount Mkdir failure and a cross-mount
+// delete-source failure must all land in Failed as human
+// sentences, raw errors only in the backend log.
+func TestMoveNodesHumanErrorLogsRaw(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+
+	// Same-mount Rename fails with a raw 403.
+	p := &failingRenameProvider{err: errors.New("storage: drive.Rename: 403 AccessDenied")}
+	addTestMount(t, a, "m-drive", "工作 Drive", domain.ProviderDrive, p)
+	buf := captureLog(t)
+	res, err := a.MoveNodes(ctx, "m-drive", []string{"a.txt"}, "m-drive", "目标")
+	if err != nil {
+		t.Fatalf("MoveNodes: %v", err)
+	}
+	if len(res.Failed) != 1 {
+		t.Fatalf("Failed = %+v, want 1 (rename fault)", res.Failed)
+	}
+	if strings.Contains(res.Failed[0].Reason, "403") || strings.Contains(res.Failed[0].Reason, "AccessDenied") {
+		t.Fatalf("Failed reason leaks raw text: %q", res.Failed[0].Reason)
+	}
+	assertFailedHuman(t, buf, res.Failed[0].Reason, "drive.Rename: 403", "移动失败", "没有权限")
+
+	// Missing ref on the same mount: Stat fails with "no such file".
+	resetFakeMegaFileOps(t)
+	fakeMegaCaps = domain.Caps{CanRename: true, CanDelete: true, DeleteToTrash: true}
+	registerFakeMega(t)
+	m := addFakeMegaMount(t, a)
+	buf2 := captureLog(t)
+	res, err = a.MoveNodes(ctx, m.ID, []string{"missing.txt"}, m.ID, "目标")
+	if err != nil {
+		t.Fatalf("MoveNodes(missing): %v", err)
+	}
+	if len(res.Failed) != 1 {
+		t.Fatalf("Failed = %+v, want 1 (missing.txt)", res.Failed)
+	}
+	assertFailedHuman(t, buf2, res.Failed[0].Reason, "no such file", "移动失败", "找不到这个位置")
+
+	// Cross-mount: empty folder, destination Mkdir fails.
+	srcP := fakeMegaProviderOf(t, a, m.ID)
+	if err := srcP.Mkdir(ctx, "空文件夹"); err != nil {
+		t.Fatalf("seed empty folder: %v", err)
+	}
+	dstP := &failMkdirProvider{err: errors.New("storage: drive.Mkdir: 403 AccessDenied")}
+	addTestMount(t, a, "m-dst", "目标 Drive", domain.ProviderDrive, dstP)
+	buf3 := captureLog(t)
+	res, err = a.MoveNodes(ctx, m.ID, []string{"空文件夹"}, "m-dst", "")
+	if err != nil {
+		t.Fatalf("MoveNodes(cross-mount mkdir): %v", err)
+	}
+	if len(res.Failed) != 1 {
+		t.Fatalf("Failed = %+v, want 1 (mkdir fault)", res.Failed)
+	}
+	if strings.Contains(res.Failed[0].Reason, "403") || strings.Contains(res.Failed[0].Reason, "AccessDenied") {
+		t.Fatalf("Failed reason leaks raw text: %q", res.Failed[0].Reason)
+	}
+	assertFailedHuman(t, buf3, res.Failed[0].Reason, "drive.Mkdir: 403", "移动失败", "没有权限")
+
+	// Cross-mount: empty folder, Mkdir succeeds but the source
+	// delete fails — the target is ready, the source stays.
+	dstM := addFakeMegaMountAs(t, a, "目标盘")
+	fakeMegaFailDelete = map[string]bool{"空文件夹": true}
+	buf4 := captureLog(t)
+	res, err = a.MoveNodes(ctx, m.ID, []string{"空文件夹"}, dstM.ID, "")
+	if err != nil {
+		t.Fatalf("MoveNodes(cross-mount delete): %v", err)
+	}
+	if len(res.Failed) != 1 {
+		t.Fatalf("Failed = %+v, want 1 (delete fault)", res.Failed)
+	}
+	if strings.Contains(res.Failed[0].Reason, "mega:") || strings.Contains(res.Failed[0].Reason, "403") {
+		t.Fatalf("Failed reason leaks raw text: %q", res.Failed[0].Reason)
+	}
+	if !strings.Contains(res.Failed[0].Reason, "目标文件夹已建好，但删除源文件夹失败（源文件夹还在）") {
+		t.Fatalf("Failed reason should say the target is ready and the source stays, got %q", res.Failed[0].Reason)
+	}
+	if !strings.Contains(buf4.String(), "mega: delete") {
+		t.Fatalf("backend log must keep the raw delete error, got %q", buf4.String())
 	}
 }

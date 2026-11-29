@@ -107,6 +107,13 @@ export default function TransferDock({ transfers, onRetry }: { transfers: Transf
                       </div>
                       <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
                         {formatSize(t.done)} / {formatSize(t.size)}（{pct(t)}%）
+                        {typeof t.doneParts === 'number' && typeof t.totalParts === 'number' && t.totalParts > 0 && (
+                          <> · {t.doneParts}/{t.totalParts} 片</>
+                        )}
+                        {t.resumed && typeof t.resumedBytes === 'number' && t.resumedBytes > 0 && (
+                          <> · 已续传 · 从 {formatSize(t.resumedBytes)} 继续</>
+                        )}
+                        {t.retries > 0 && <> · 第 {t.retries} 次重试</>}
                       </div>
                       {t.error && <div style={{ color: 'var(--danger)', fontSize: 12 }}>{t.error}</div>}
                     </div>
@@ -137,7 +144,12 @@ export default function TransferDock({ transfers, onRetry }: { transfers: Transf
                         {transferStatusLabel(t.status)} · {formatTime(t.updatedAt)}
                       </span>
                     </div>
-                    <div className="muted" style={{ fontSize: 12 }}>{formatSize(t.size)}</div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {formatSize(t.size)}
+                      {(t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted') && t.retries > 0 && (
+                        <> · 第 {t.retries} 次重试</>
+                      )}
+                    </div>
                     {t.error && <div style={{ color: 'var(--danger)', fontSize: 12 }}>{t.error}</div>}
                     {(t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted') && (
                       <div style={{ marginTop: 6 }}>

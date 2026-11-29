@@ -45,6 +45,11 @@ type Runner struct {
 	publish func(jobID string, ev agentapi.Event)
 	logf    func(format string, args ...any)
 
+	// configDir is the Agent's config directory; bundles archive
+	// under <configDir>/bundles/ (v0.24.0). Empty means "no
+	// archiving" (tests / in-process use).
+	configDir string
+
 	mu      sync.Mutex
 	running map[string]bool
 	retries map[string]*time.Timer
@@ -271,11 +276,15 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	executed.EndedAt = &now
 	executed.Plan = run.Plan
 	executed.DeferredDeletes = deferred
-	_ = r.db.SaveRun(executed)
+	// Mark the items done BEFORE the run is saved as completed:
+	// a reader that sees "completed" must never still read
+	// Done=false items (TestRunnerImmediateRun flaked on exactly
+	// this ordering under load).
 	for i := range items {
 		items[i].Done = true
 	}
 	_ = r.db.SaveRunItems(runID, items)
+	_ = r.db.SaveRun(executed)
 	r.markJobRun(job, true)
 	doneMsg := "已完成"
 	if deferred > 0 {
@@ -314,8 +323,14 @@ func (r *Runner) scheduleRetry(job domain.SyncJob) {
 	r.logf("agentrun: job %q will retry once in 10 minutes", job.Name)
 }
 
-// markJobRun records the outcome on the stored job row.
+// markJobRun records the outcome on the stored job row. If the
+// job was deleted mid-run, the row is gone and the write is
+// skipped — SaveSyncJob is an upsert, so writing blindly would
+// resurrect a deleted job.
 func (r *Runner) markJobRun(job domain.SyncJob, ok bool) {
+	if _, err := r.db.GetSyncJob(job.ID); err != nil {
+		return
+	}
 	now := time.Now().UTC()
 	job.LastRunAt = &now
 	job.LastRunOK = ok

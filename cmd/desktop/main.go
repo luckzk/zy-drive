@@ -92,6 +92,12 @@ func main() {
 	queue := transfer.NewQueue(db)
 	application := app.New(db, registry, queue)
 	application.SetSecrets(secrets)
+	// Cross-mount search (§21, v0.21.0): the desktop files sync
+	// scan results into the local filename index, so files the
+	// user never browsed are still searchable. The Agent never
+	// sets this — its PreviewJob runs leave the search index
+	// alone.
+	application.SetSearchIndexEnabled(true)
 
 	// Builtin shared OAuth apps (B, one-click authorization): the
 	// IDs live in internal/app/builtin-oauth-clients.json, embedded

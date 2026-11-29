@@ -4,9 +4,11 @@
 // does not mount it at all, so the table takes the full width.
 // Top: generic info every cloud has. Below: the glance preview,
 // then "全屏查看" (opens the fullscreen overlay, v0.14.0), then
-// "高级", collapsed by default. Professional items are listed only
-// when the mount's Caps says the provider supports them — present
-// when supported, hidden otherwise, never greyed-out and dead.
+// the details (v0.22.0: everything formerly hidden behind a
+// fold, now shown directly — no fold, no expand step). Professional items
+// are listed only when the mount's Caps says the provider
+// supports them — present when supported, hidden otherwise,
+// never greyed-out and dead.
 // The info content itself lives in InspectorInfo so the overlay's
 // info panel reuses the exact same markup.
 //
@@ -15,8 +17,8 @@
 // dividers), not loose stacked rows. Capacity is deliberately NOT
 // shown here — it lives on the sidebar mount card.
 import type { Mount, Node } from '../mygo'
-import { IconClose } from './icons'
-import { InspectorAdvanced, InspectorBasicInfo } from './InspectorInfo'
+import { FileTypeIcon, IconClose } from './icons'
+import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import PreviewPane from './PreviewPane'
 
 export default function Inspector({
@@ -24,8 +26,8 @@ export default function Inspector({
   mount,
   closing,
   onClose,
-  openAdvancedNonce,
-  openVersionsNonce,
+  autoLoadVersions,
+  onVersionsAutoLoaded,
   onChanged,
   onToast,
   onFullscreen,
@@ -40,8 +42,10 @@ export default function Inspector({
   mount: Mount | null
   closing?: boolean
   onClose: () => void
-  openAdvancedNonce?: number
-  openVersionsNonce?: number
+  // v0.22.0: “历史版本…”右键菜单项的一次性请求，直通
+  // InspectorDetails——为 true 时直接拉取版本列表。
+  autoLoadVersions?: boolean
+  onVersionsAutoLoaded?: () => void
   onChanged?: () => void
   onToast?: (message: string) => void
   // v0.14.0: open the fullscreen overlay for this file. Files
@@ -62,7 +66,19 @@ export default function Inspector({
           <IconClose />
         </button>
       </div>
-      <p style={{ margin: '12px 0 0', fontSize: 16, wordBreak: 'break-all' }}>{node.name}</p>
+      {/* 详情头（Demo v8 .insp-head）：文件类型大图标 + 文件名 +
+          副标题“网盘 · 路径”，不是只有“详情”两个字。 */}
+      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start', marginTop: 12 }}>
+        <span style={{ flex: 'none', marginTop: 2 }} aria-hidden>
+          <FileTypeIcon name={node.name} isDir={node.isDir} size={32} />
+        </span>
+        <div style={{ minWidth: 0 }}>
+          <p style={{ margin: 0, fontSize: 16, wordBreak: 'break-all' }}>{node.name}</p>
+          <p className="muted" style={{ margin: '3px 0 0', fontSize: 12, wordBreak: 'break-all' }}>
+            {mount ? `${mount.displayName} · ${node.path}` : node.path}
+          </p>
+        </div>
+      </div>
 
       {/* 操作按钮（v0.15.0）：文件名下方一排。打开：文件夹进
           目录、文件开全屏预览；下载走批量下载；复制到…走已有的
@@ -102,11 +118,11 @@ export default function Inspector({
         </div>
       )}
 
-      <InspectorAdvanced
+      <InspectorDetails
         node={node}
         mount={mount}
-        openAdvancedNonce={openAdvancedNonce}
-        openVersionsNonce={openVersionsNonce}
+        autoLoadVersions={autoLoadVersions}
+        onVersionsAutoLoaded={onVersionsAutoLoaded}
         onChanged={onChanged}
       />
     </aside>

@@ -95,9 +95,17 @@ func TestExitDirtyState(t *testing.T) {
 	if st.DirtyCount != 1 || st.DirtyBytes != 10 {
 		t.Fatalf("exit state = %+v, want 1 dirty file / 10 bytes", st)
 	}
+	// Flushed is not asserted exactly: the background worker may
+	// legitimately upload the file before flush() snapshots its
+	// counter (that window widens under parallel load, and this
+	// test failed 2/2 in full-suite runs on this VM while passing
+	// standalone and serially), so the count is 0 or 1 depending
+	// on scheduling. What the exit path depends on is the outcome:
+	// nothing pending, clean state, remote holds the edit — all
+	// asserted below.
 	res := env.svc.FlushDirty(5 * time.Second)
-	if res.Remaining != 0 || res.Flushed != 1 {
-		t.Fatalf("flush = %+v, want 1 flushed / 0 remaining", res)
+	if res.Remaining != 0 {
+		t.Fatalf("flush = %+v, want 0 remaining", res)
 	}
 	st = env.svc.ExitState()
 	if st.DirtyCount != 0 || st.DirtyBytes != 0 {
@@ -168,9 +176,14 @@ func TestNewFileUploadsDirectly(t *testing.T) {
 		t.Fatalf("markDirty: %v", err)
 	}
 	env.svc.uploader.enqueue("drive-1", "/new.txt")
+	// Flushed is not asserted exactly: same race as
+	// TestExitDirtyState — the background worker may upload the
+	// file before flush() snapshots its counter. The outcome
+	// below (remote file exists with the new content) is what
+	// proves the upload happened.
 	res := env.svc.FlushDirty(5 * time.Second)
-	if res.Remaining != 0 || res.Flushed != 1 {
-		t.Fatalf("flush = %+v, want 1 flushed", res)
+	if res.Remaining != 0 {
+		t.Fatalf("flush = %+v, want 0 remaining", res)
 	}
 	rc, err := p.OpenRead(ctx, "/new.txt")
 	if err != nil {

@@ -26,6 +26,29 @@ type Node struct {
 	Hash     string `json:"hash,omitempty"`
 	HashKind string `json:"hashKind,omitempty"`
 	Mime     string `json:"mime,omitempty"`
+	// StorageClass is the provider's storage tier, display-only
+	// (S3/R2: STANDARD, STANDARD_IA, GLACIER, ...). Empty when
+	// the provider has no such concept. ZyDrive never changes
+	// it — a tier change is a CopyObject away, but no driver
+	// offers that as an operation, so this field is read-only.
+	StorageClass string `json:"storageClass,omitempty"`
+	// CreatedAt is the file's creation time in RFC3339, when the
+	// provider reports one: Drive createdTime, Dropbox
+	// client_modified, OneDrive createdDateTime, Drime
+	// created_at, Box created_at, pCloud created, MEGA node
+	// timestamp (a node's ts IS its creation time; the file's
+	// own mtime lives in attributes go-mega does not surface).
+	// Empty when the provider has none: S3 objects carry only
+	// LastModified, local files have no portable birth time.
+	// Never invented — an empty value means "unknown".
+	CreatedAt string `json:"createdAt,omitempty"`
+	// Shared is true only when the driver can tell from the
+	// listing itself that the file is shared: Drive `shared`,
+	// Dropbox `sharing_info`, OneDrive `shared` facet, Box
+	// `shared_link`, pCloud `isshared`. It is never guessed:
+	// drivers that cannot tell leave it false, and the UI
+	// treats false as "unknown", not as "not shared".
+	Shared bool `json:"shared,omitempty"`
 	// ThumbURL is short-lived; never persisted in long-term cache.
 	ThumbURL string `json:"thumbUrl,omitempty"`
 	// Extra is a containment zone for vendor-specific fields.

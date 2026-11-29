@@ -50,6 +50,16 @@ type Executor interface {
 	JobDeleted(jobID string)
 }
 
+// JobDeleter is the optional full job-delete path (v0.24.0): the
+// executor removes the job row + runs + manifest + bundle file +
+// unreferenced mounts (see agentrun.DeleteJob). When the executor
+// does not implement it, the server falls back to deleting only
+// the job row + runs + scheduler registration. Deleting a job
+// that does not exist must succeed (idempotent).
+type JobDeleter interface {
+	DeleteJob(jobID string) error
+}
+
 // NewServer returns a Server. An empty token disables auth only when
 // explicitly allowed by the caller (local dev); production must pass one.
 func NewServer(apiToken string) *Server {
@@ -202,6 +212,21 @@ func (s *Server) storeJob(job domain.SyncJob) error {
 
 func (s *Server) deleteJob(id string) error {
 	s.mu.Lock()
+	exec := s.executor
+	s.mu.Unlock()
+	// Full cleanup path (v0.24.0): the runner owns the scheduler,
+	// the rows, the manifest, the bundle file and the mounts, in
+	// that order. Missing jobs succeed (idempotent 204).
+	if d, ok := exec.(JobDeleter); ok {
+		if err := d.DeleteJob(id); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		delete(s.jobs, id)
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Lock()
 	if s.db != nil {
 		if err := s.db.DeleteSyncJob(id); err != nil {
 			s.mu.Unlock()
@@ -213,7 +238,6 @@ func (s *Server) deleteJob(id string) error {
 		}
 	}
 	delete(s.jobs, id)
-	exec := s.executor
 	s.mu.Unlock()
 	if exec != nil {
 		exec.JobDeleted(id)

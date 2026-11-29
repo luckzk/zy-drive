@@ -143,3 +143,46 @@ func TestWorkerHonoursConcurrencySetting(t *testing.T) {
 		t.Fatalf("Concurrency = %d, want 4", got)
 	}
 }
+
+// TestRequeueKeepsDone covers the v0.23.0 Requeue change: a
+// failed transfer keeps its last confirmed Done when it goes
+// back to queued (so a resumable upload's bar does not jump to
+// zero while the driver re-checks ResumeState), clears Error,
+// and bumps Retries. The kept Done is display-only — the next
+// execution overwrites it with its first progress report.
+func TestRequeueKeepsDone(t *testing.T) {
+	q := NewQueue(testQueueDB(t))
+	tr := &domain.Transfer{
+		Kind:     domain.TransferUpload,
+		SrcMount: domain.LocalMountID, SrcRef: "/tmp/big.bin",
+		DstMount: "mnt-drime", DstRef: "big.bin", Size: 12_000_000,
+	}
+	if err := q.Enqueue(tr); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	q.RecordProgress(tr.ID, 5_000_000, 1000)
+	if err := q.SetStatus(tr.ID, domain.TransferFailed, "boom"); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+	got, err := q.Requeue(tr.ID)
+	if err != nil {
+		t.Fatalf("Requeue: %v", err)
+	}
+	if got.Status != domain.TransferQueued {
+		t.Fatalf("status = %q, want queued", got.Status)
+	}
+	if got.Done != 5_000_000 {
+		t.Fatalf("Done = %d, want 5000000 (kept, not reset to 0)", got.Done)
+	}
+	if got.Error != "" {
+		t.Fatalf("Error = %q, want empty", got.Error)
+	}
+	if got.Retries != 1 {
+		t.Fatalf("Retries = %d, want 1", got.Retries)
+	}
+	// The kept Done survives the persist round-trip too.
+	stored, ok := q.Get(tr.ID)
+	if !ok || stored.Done != 5_000_000 {
+		t.Fatalf("Get after Requeue: ok=%v Done=%d, want 5000000", ok, stored.Done)
+	}
+}

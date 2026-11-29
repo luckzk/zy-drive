@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchResult, Settings, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchResult, Settings, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -47,6 +47,15 @@ export function friendlyError(e: unknown): string {
   return m || '操作失败，请重试。'
 }
 
+// v0.21.0 跨盘搜索的返回形状是 mygo.ts 生成的
+// SearchGroup / SearchAllResult（internal/app/bind.go），
+// 与后端同一份定义，不在这里另声明——以前直调
+// mygo-runtime bind 是因为当时 mygo.ts 还没重生成；
+// 生成代码里的 searchAll / setMountSearchLive 就是同一
+// 个 mygo-runtime bind 机制（同名方法、同一调用），
+// 所以现在改回 DesktopService 直接调用，行为完全一致，
+// 且 visual-check 桩按方法名拦截，两边都走得通。
+
 /** SideSel is one side of a sync job as the UI holds it. */
 export interface SideSel {
   /** mount id, or 'local' for a local folder */
@@ -69,7 +78,20 @@ export const api = {
   listMounts: async () => nonNull(await DesktopService.listMounts()),
   mountQuotas: async () => nonNull(await DesktopService.mountQuotas()),
   browse: async (mountID: string, ref: string) => nonNull(await DesktopService.browse(mountID, ref)),
+  // v0.22.0: cache-only read for browse.refreshed events — the
+  // cache is already fresh when the event fires, and calling
+  // browse() here would spawn another background refresh whose
+  // event would reload again (unbounded refresh loop).
+  browseCached: async (mountID: string, ref: string) => nonNull(await DesktopService.browseCached(mountID, ref)),
   search: (mountID: string, query: string) => DesktopService.search(mountID, query),
+  // v0.21.0 跨盘搜索（roadmap §21）：一次搜全部挂载的盘，
+  // 结果按盘分组。走 mygo.ts 生成的 DesktopService.searchAll
+  // / .setMountSearchLive（与上面其它 bind 同一机制）。
+  // 字段含义：source 是这组结果的实际来源（live = 各家实时
+  // 搜索，local = 本地文件名索引，可能不全）；rateLimited
+  // 是该盘触发了限流（429），实时搜索已停，只剩本地结果。
+  searchAll: async (query: string) => nonNullOne(await DesktopService.searchAll(query)),
+  setMountSearchLive: (mountId: string, enabled: boolean) => DesktopService.setMountSearchLive(mountId, enabled),
   previewSync: (job: SyncJob) => DesktopService.previewSync(job),
   runSync: (job: SyncJob, plan: Plan) => DesktopService.runSync(job, plan),
   // v0.20.0: the effective delete policy for a job (per-job
@@ -144,12 +166,21 @@ export const api = {
   listVersions: async (mountID: string, ref: string) => nonNull(await DesktopService.listVersions(mountID, ref)),
   restoreVersion: (mountID: string, ref: string, versionID: string) =>
     DesktopService.restoreVersion(mountID, ref, versionID),
+  // v0.22.0 分享与预签名直链：走 mygo.ts 生成的
+  // DesktopService.shareLink / .revokeShare / .presignedURL
+  // （internal/app/share.go + bind.go）。返回形状与后端
+  // 同一份定义：ShareLink {url, expiresAt, canRevoke}、
+  // PresignedLink {url, expiresAt}；expiresAt 为空 = 无有效期。
+  shareLink: async (mountID: string, ref: string) => nonNullOne(await DesktopService.shareLink(mountID, ref)),
+  revokeShare: (mountID: string, ref: string) => DesktopService.revokeShare(mountID, ref),
+  presignedUrl: async (mountID: string, ref: string) => nonNullOne(await DesktopService.presignedURL(mountID, ref)),
   retryTransfer: (id: string) => DesktopService.retryTransfer(id),
   retryFailedTransfers: () => DesktopService.retryFailedTransfers(),
   pushJobToAgent: (jobID: string) => DesktopService.pushJobToAgent(jobID),
   triggerAgentJob: (jobID: string) => DesktopService.triggerAgentJob(jobID),
   listJobRuns: async (jobID: string) => nonNull(await DesktopService.listJobRuns(jobID)),
   exportAgentBundle: (agentID: string, passphrase: string) => DesktopService.exportAgentBundle(agentID, passphrase),
+  exportAgentTaskBundle: (agentID: string, jobID: string, passphrase: string) => DesktopService.exportAgentTaskBundle(agentID, jobID, passphrase),
   saveAgentToken: (agentID: string, token: string) => DesktopService.saveAgentToken(agentID, token),
   // V0.9.1 file preview: in-app URL / text head for the renderable
   // tier, system-app open + reveal for the rest, cache info/clear

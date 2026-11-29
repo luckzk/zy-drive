@@ -261,7 +261,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsResumableUpload: true, // multipart; uploadId + done parts persist in SQLite, resume across restarts (v0.9.1)
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
-		SupportsPresignedURL:    true,
+		SupportsPresignedURL:    false, // no signed-URL endpoint in API v1: downloads need the Bearer <redacted> (GET /file-entries/{id}), and the entry's `url` is an API path, not a bearer-free link — so there is nothing honest to hand the user as a presigned URL
 		IDBased:                 true,
 		MaxFileSize:             0, // no documented limit
 		MinPartSize:             partSize,
@@ -320,6 +320,9 @@ func (e entry) node(ref string) domain.Node {
 		n.ModTime = t
 	} else if t, err := parseTime(e.CreatedAt); err == nil {
 		n.ModTime = t
+	}
+	if t, err := parseTime(e.CreatedAt); err == nil {
+		n.CreatedAt = t.Format(time.RFC3339)
 	}
 	if n.Ref == "" {
 		n.Path = "/"
@@ -1131,42 +1134,76 @@ func (p *Provider) rebuildPath(ctx context.Context, e entry) (string, error) {
 	return strings.Join(parts, "/"), nil
 }
 
+// shareLink is the Drime shareable-link object: the public hash
+// plus the optional expiry the API reports (null when unset).
+type shareLink struct {
+	Hash      string  `json:"hash"`
+	ExpiresAt *string `json:"expires_at"`
+}
+
+// info builds the storage.ShareInfo for a link: the public URL
+// plus the real expiry when the API reported one.
+func (l *shareLink) info() storage.ShareInfo {
+	info := storage.ShareInfo{URL: "https://app.drime.cloud/drive/shares/" + l.Hash}
+	if l.ExpiresAt != nil {
+		if t, err := parseTime(*l.ExpiresAt); err == nil {
+			info.ExpiresAt = t
+		}
+	}
+	return info
+}
+
 // Share implements storage.Sharer via the shareable link: an
 // existing link is reused, otherwise one is created (download
 // allowed, edit not).
-func (p *Provider) Share(ctx context.Context, ref string) (string, error) {
+func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	var got struct {
-		Link *struct {
-			Hash string `json:"hash"`
-		} `json:"link"`
+		Link *shareLink `json:"link"`
 	}
 	u := fmt.Sprintf("%s/file-entries/%d/shareable-link", p.apiBase, id)
 	if err := p.doJSON(ctx, "Share", http.MethodGet, u, nil, &got); err != nil {
 		// No link yet (404) is not a failure: create one below.
 		// Any other error (auth, rate limit) must surface.
 		if !strings.Contains(err.Error(), "404") {
-			return "", err
+			return storage.ShareInfo{}, err
 		}
 	} else if got.Link != nil && got.Link.Hash != "" {
-		return "https://app.drime.cloud/drive/shares/" + got.Link.Hash, nil
+		return got.Link.info(), nil
 	}
 	var created struct {
-		Link struct {
-			Hash string `json:"hash"`
-		} `json:"link"`
+		Link shareLink `json:"link"`
 	}
 	if err := p.doJSON(ctx, "Share", http.MethodPost, u,
 		map[string]any{"allow_download": true, "allow_edit": false}, &created); err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	if created.Link.Hash == "" {
-		return "", p.wrap("Share", fmt.Errorf("drime: share link created but no hash returned"))
+		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("drime: share link created but no hash returned"))
 	}
-	return "https://app.drime.cloud/drive/shares/" + created.Link.Hash, nil
+	return created.Link.info(), nil
+}
+
+// RevokeShare implements storage.ShareRevoker via DELETE
+// .../shareable-link (docs: "Delete Shareable Link"). A 404
+// means there is no link to revoke: success, not an error (the
+// same reading as Share's GET).
+func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
+	id, err := p.resolve(ctx, ref)
+	if err != nil {
+		return err
+	}
+	u := fmt.Sprintf("%s/file-entries/%d/shareable-link", p.apiBase, id)
+	if err := p.doJSON(ctx, "RevokeShare", http.MethodDelete, u, nil, nil); err != nil {
+		if strings.Contains(err.Error(), "404") {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // Thumbnail implements storage.Thumber from the entry's signed

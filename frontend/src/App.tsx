@@ -389,13 +389,47 @@ export default function App() {
       <header className="app-header">
         <img className="app-logo" src="/logo.svg" alt="ZyDrive" />
         <h1 style={{ margin: 0 }}>ZyDrive</h1>
-        <input
-          className="input"
-          style={{ flex: 1 }}
-          placeholder={t(lang, 'searchPlaceholder')}
-          onFocus={() => setShowPalette(true)}
-          readOnly
-        />
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', position: 'relative' }}>
+          <svg
+            aria-hidden
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            style={{ position: 'absolute', left: 12, color: 'var(--muted)', pointerEvents: 'none' }}
+          >
+            <circle cx="11" cy="11" r="7" />
+            <line x1="21" y1="21" x2="16.5" y2="16.5" />
+          </svg>
+          <input
+            className="input"
+            style={{ flex: 1, paddingLeft: 34, paddingRight: 44 }}
+            placeholder={t(lang, 'searchPlaceholder')}
+            onFocus={() => setShowPalette(true)}
+            readOnly
+          />
+          <kbd
+            aria-hidden
+            style={{
+              position: 'absolute',
+              right: 10,
+              fontFamily: 'inherit',
+              fontSize: 11.5,
+              background: 'var(--card)',
+              border: '1px solid var(--border)',
+              borderBottomWidth: 2,
+              borderRadius: 6,
+              padding: '2px 7px',
+              color: 'var(--muted)',
+              pointerEvents: 'none',
+            }}
+          >
+            ⌘K
+          </kbd>
+        </div>
       </header>
 
       <div className="app-body">
@@ -492,7 +526,7 @@ export default function App() {
 
       {showPalette && (
         <CommandPalette
-          activeMount={activeMount}
+          mounts={mounts}
           onClose={() => setShowPalette(false)}
           onPick={(m) => selectMount(m)}
         />

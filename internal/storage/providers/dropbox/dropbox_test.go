@@ -4,6 +4,8 @@ package dropbox
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +28,15 @@ type mockRev struct {
 	modified string
 }
 
+// mockSession is one server-side upload session: the bytes
+// accepted so far, and whether finish already committed it
+// (a second finish then answers lookup_failed/closed, like
+// Dropbox).
+type mockSession struct {
+	data   []byte
+	closed bool
+}
+
 type mockFS struct {
 	dirs  map[string]bool   // "/a/b" -> dir exists ("" is root)
 	files map[string][]byte // "/a/b.txt" -> content
@@ -41,10 +52,63 @@ type mockFS struct {
 	quotaStatus int
 	quotaErr    string
 	quotaBody   string
+	// shared records the link create_shared_link_with_settings
+	// minted per path, so a second Share of the same file
+	// answers 409 shared_link_already_exists like Dropbox.
+	shared map[string]string
+	// Upload sessions (v0.23.0 resume tests): sessions holds
+	// live server-side sessions by id; startCalls/appendCalls/
+	// finishCalls count requests (appendCalls counts only
+	// appends the server ACCEPTED, so a retried offset is not
+	// double-counted).
+	sessions    map[string]*mockSession
+	sessSeq     int
+	startCalls  int
+	appendCalls int
+	finishCalls int
+	// Failure injection, consumed by exactly one request each
+	// unless noted: failAppendOnce makes the next append accept
+	// its bytes and then answer that HTTP status (a lost
+	// response: the server has the bytes, the client does not
+	// know); failFinishCalls fails that many finish calls with
+	// 500 without committing; failFinishCommitOnce commits the
+	// file and then answers 500 (response lost after commit).
+	failAppendOnce       int
+	failFinishCalls      int
+	failFinishCommitOnce bool
 }
 
 func newMockFS() *mockFS {
-	return &mockFS{dirs: map[string]bool{"": true}, files: map[string][]byte{}, revisions: map[string][]mockRev{}}
+	return &mockFS{dirs: map[string]bool{"": true}, files: map[string][]byte{}, revisions: map[string][]mockRev{}, shared: map[string]string{}, sessions: map[string]*mockSession{}}
+}
+
+// truncateSession cuts a server-side session's accepted bytes
+// back to n (test hook: the server "lost" the tail the client
+// believes it sent, so the next append answers incorrect_offset
+// with correct_offset = n).
+func (m *mockFS) truncateSession(id string, n int) {
+	if s, ok := m.sessions[id]; ok && n < len(s.data) {
+		s.data = s.data[:n]
+	}
+}
+
+// contentHash is the Dropbox content hash of data: SHA-256
+// over the concatenated SHA-256 of each 4 MiB block
+// (developers/reference/content-hash). The mock stamps real
+// hashes on entries so the resume Stat check can compare
+// them, exactly like the live API.
+func contentHash(data []byte) string {
+	h := sha256.New()
+	for len(data) > 0 {
+		n := 4 << 20
+		if len(data) < n {
+			n = len(data)
+		}
+		sum := sha256.Sum256(data[:n])
+		h.Write(sum[:])
+		data = data[n:]
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // pushRevision saves p's current bytes as a new revision before an
@@ -82,7 +146,9 @@ func (m *mockFS) entryJSON(p string) map[string]any {
 	data := m.files[p]
 	name := p[strings.LastIndex(p, "/")+1:]
 	return map[string]any{".tag": "file", "name": name, "path_display": p, "path_lower": strings.ToLower(p), "id": "id:" + p,
-		"size": len(data), "content_hash": "hash-" + p, "server_modified": "2026-11-24T00:00:00Z"}
+		"size": len(data), "content_hash": contentHash(data), "server_modified": "2026-11-24T00:00:00Z",
+		"client_modified": "2026-11-20T00:00:00Z",
+		"sharing_info":    map[string]any{"read_only": true, "parent_shared_folder_id": "shared-folder-id"}}
 }
 
 func (m *mockFS) list(p string) []map[string]any {
@@ -109,6 +175,17 @@ func writeJSON(w http.ResponseWriter, v any) {
 func writeErr(w http.ResponseWriter, status int, summary string) {
 	w.WriteHeader(status)
 	writeJSON(w, map[string]any{"error_summary": summary})
+}
+
+// writeLookupErr answers a session lookup failure the way
+// Dropbox does: a 409 whose error object is the flat
+// UploadSessionLookupError union ({".tag": tag}).
+func writeLookupErr(w http.ResponseWriter, tag string) {
+	w.WriteHeader(http.StatusConflict)
+	writeJSON(w, map[string]any{
+		"error_summary": "lookup_failed/" + tag + "/",
+		"error":         map[string]any{".tag": tag},
+	})
 }
 
 // handler serves both the RPC and content endpoints on one server.
@@ -238,18 +315,100 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		m.dirs[m.parent(pth)] = true
 		writeJSON(w, m.entryJSON(pth))
 	case "/2/files/upload_session/start":
-		writeJSON(w, map[string]any{"session_id": "sess-1"})
+		m.sessSeq++
+		sid := fmt.Sprintf("sess-%d", m.sessSeq)
+		m.sessions[sid] = &mockSession{}
+		m.startCalls++
+		writeJSON(w, map[string]any{"session_id": sid})
 	case "/2/files/upload_session/append_v2":
-		// The test session path is not exercised by the contract suite
-		// (small files use the single call); accept and discard.
-		_, _ = io.Copy(io.Discard, r.Body)
+		cursor, _ := arg["cursor"].(map[string]any)
+		sid, _ := cursor["session_id"].(string)
+		off, _ := cursor["offset"].(float64)
+		s, ok := m.sessions[sid]
+		if !ok {
+			writeLookupErr(w, "not_found")
+			return
+		}
+		if s.closed {
+			writeLookupErr(w, "closed")
+			return
+		}
+		if int64(off) != int64(len(s.data)) {
+			// Flat UploadSessionLookupError: the server's
+			// collected byte count is authoritative.
+			w.WriteHeader(http.StatusConflict)
+			writeJSON(w, map[string]any{
+				"error_summary": "incorrect_offset/",
+				"error":         map[string]any{".tag": "incorrect_offset", "correct_offset": len(s.data)},
+			})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		s.data = append(s.data, body...)
+		m.appendCalls++
+		if m.failAppendOnce != 0 {
+			// Lost response: the bytes ARE stored, the client
+			// only sees the failure (its retry then meets
+			// incorrect_offset with the true offset).
+			status := m.failAppendOnce
+			m.failAppendOnce = 0
+			w.WriteHeader(status)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	case "/2/files/upload_session/finish":
-		data, _ := io.ReadAll(r.Body)
+		m.finishCalls++
 		commit, _ := arg["commit"].(map[string]any)
 		cp, _ := commit["path"].(string)
+		cursor, _ := arg["cursor"].(map[string]any)
+		sid, _ := cursor["session_id"].(string)
+		off, _ := cursor["offset"].(float64)
+		s, ok := m.sessions[sid]
+		if !ok {
+			writeLookupErr(w, "not_found")
+			return
+		}
+		if s.closed {
+			writeLookupErr(w, "closed")
+			return
+		}
+		if m.failFinishCommitOnce {
+			// Lost response after commit: the file IS there,
+			// the client only sees the 500 (its retry then
+			// meets lookup_failed/closed).
+			m.failFinishCommitOnce = false
+			body, _ := io.ReadAll(r.Body)
+			data := append(append([]byte{}, s.data...), body...)
+			m.pushRevision(cp)
+			m.files[cp] = data
+			m.dirs[m.parent(cp)] = true
+			s.closed = true
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if m.finishCalls <= m.failFinishCalls {
+			// Hard failure without committing (the client
+			// retries inside its own retry budget, then the
+			// driver attempt fails with the session intact).
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if int64(off) != int64(len(s.data)) {
+			// Nested UploadSessionFinishError.lookup_failed.
+			w.WriteHeader(http.StatusConflict)
+			writeJSON(w, map[string]any{
+				"error_summary": "lookup_failed/incorrect_offset/",
+				"error": map[string]any{".tag": "lookup_failed",
+					"lookup_failed": map[string]any{".tag": "incorrect_offset", "correct_offset": len(s.data)}},
+			})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		data := append(append([]byte{}, s.data...), body...)
 		m.pushRevision(cp)
 		m.files[cp] = data
+		m.dirs[m.parent(cp)] = true
+		s.closed = true
 		writeJSON(w, m.entryJSON(cp))
 	case "/2/files/search_v2":
 		q, _ := arg["query"].(string)
@@ -261,7 +420,19 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"matches": matches, "has_more": false})
 	case "/2/sharing/create_shared_link_with_settings":
+		if m.shared[pth] != "" {
+			writeErr(w, http.StatusConflict, "shared_link_already_exists/")
+			return
+		}
+		m.shared[pth] = "https://dl.dropboxusercontent.com/s/x"
 		writeJSON(w, map[string]any{"url": "https://dl.dropboxusercontent.com/s/x"})
+	case "/2/sharing/list_shared_links":
+		// RevokeShare lists direct links, then revokes each.
+		writeJSON(w, map[string]any{"links": []any{
+			map[string]any{"url": "https://dl.dropboxusercontent.com/s/x"},
+		}, "has_more": false})
+	case "/2/sharing/revoke_shared_link":
+		writeJSON(w, map[string]any{})
 	case "/2/files/get_temporary_link":
 		writeJSON(w, map[string]any{"link": "https://dl.dropboxusercontent.com/s/tmp"})
 	case "/2/users/get_space_usage":
@@ -310,14 +481,54 @@ func TestDropboxSearchShareThumbnail(t *testing.T) {
 	if err != nil || len(found) != 1 {
 		t.Fatalf("Search: %v, %d results", err, len(found))
 	}
-	if _, err := p.Share(ctx, "a.txt"); err != nil {
+	// v0.22.0: client_modified is the creation time, sharing_info
+	// marks the file shared.
+	if found[0].CreatedAt != "2026-11-20T00:00:00Z" {
+		t.Fatalf("Search node CreatedAt: got %q, want 2026-11-20T00:00:00Z", found[0].CreatedAt)
+	}
+	if !found[0].Shared {
+		t.Fatalf("Search node Shared: got false, want true")
+	}
+	if info, err := p.Share(ctx, "a.txt"); err != nil {
 		t.Fatalf("Share: %v", err)
+	} else if info.URL == "" || !info.ExpiresAt.IsZero() {
+		t.Fatalf("Share: URL=%q ExpiresAt=%v (Dropbox links have no expiry)", info.URL, info.ExpiresAt)
+	}
+	if err := p.RevokeShare(ctx, "a.txt"); err != nil {
+		t.Fatalf("RevokeShare: %v", err)
 	}
 	if _, err := p.Thumbnail(ctx, "a.txt"); err != nil {
 		t.Fatalf("Thumbnail: %v", err)
 	}
 	if _, _, err := p.Delta(ctx, ""); err != nil {
 		t.Fatalf("Delta: %v", err)
+	}
+}
+
+// TestDropboxShareTwiceReturnsExistingLink: sharing the same
+// file twice must not surface Dropbox's 409
+// shared_link_already_exists — the second Share falls back to
+// list_shared_links and returns the existing link.
+func TestDropboxShareTwiceReturnsExistingLink(t *testing.T) {
+	p, srv := newTestProvider(t)
+	defer srv.Close()
+	ctx := t.Context()
+	if _, err := p.Upload(ctx, "a.txt", strings.NewReader("hi"), 2); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	first, err := p.Share(ctx, "a.txt")
+	if err != nil {
+		t.Fatalf("first Share: %v", err)
+	}
+	if first.URL == "" {
+		t.Fatal("first Share returned an empty URL")
+	}
+	second, err := p.Share(ctx, "a.txt")
+	if err != nil {
+		t.Fatalf("second Share must not fail on shared_link_already_exists: %v", err)
+	}
+	if second.URL != first.URL {
+		t.Fatalf("second Share: got %q, want the existing link %q", second.URL, first.URL)
 	}
 }
 

@@ -53,7 +53,28 @@ type Transfer struct {
 	// anything — the source stays put, and a retry re-copies
 	// first. Persisted (transfers.delete_source, migration v23)
 	// so a move survives a restart mid-queue.
-	DeleteSource bool      `json:"deleteSource,omitempty"`
+	DeleteSource bool `json:"deleteSource,omitempty"`
+	// Resumable-upload progress (v0.23.0): how far the last
+	// attempt got in whole parts, and whether it resumed from a
+	// persisted session instead of restarting. DoneParts is the
+	// number of parts the server has confirmed, TotalParts the
+	// number of parts the file splits into, PartSize the chunk
+	// size the session was created with; ResumedBytes is the
+	// confirmed byte count at the start of the latest attempt
+	// (the ResumeState return value), Resumed whether any
+	// attempt resumed at all. All five are display-only
+	// bookkeeping — the driver session in upload_sessions is
+	// the source of truth for what resumes, never these fields.
+	// Persisted (transfers.done_parts / total_parts /
+	// part_size / resumed_bytes / resumed, migrations
+	// v40–v44). Zero / false means "unknown, not resumed":
+	// the UI renders nothing for them, it never derives a
+	// number from size/partSize.
+	DoneParts    int       `json:"doneParts,omitempty"`
+	TotalParts   int       `json:"totalParts,omitempty"`
+	PartSize     int64     `json:"partSize,omitempty"`
+	ResumedBytes int64     `json:"resumedBytes,omitempty"`
+	Resumed      bool      `json:"resumed,omitempty"`
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
 }

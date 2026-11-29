@@ -20,6 +20,10 @@
 > **v0.18.1（2026-11-27，已推，提交 636caa6c）：网盘行代理下拉框重排（紧凑宽度、label 左控件右）+ 空列表提示（未加代理时提示去网络 → 代理列表添加）+ 快捷加入（全局手动代理与检测到的系统代理一键进列表）+ 代理测试结果人话化（成功“正常”、超时明确写“超时”，主结果行不再出现 HTTP 状态码）+ 测试网址弹窗化（点测试代理弹声明式对话框填网址再测，常驻输入框拿掉）。**
 > **v0.19.0（2026-11-27，未推）：FUSE 挂载 P0——hanwen/go-fuse/v2 + 桌面进程内守护（internal/mount 新包）、挂载点 ~/ZyDrive、每盘开关（侧栏常显、五态展示，开关存 config map mount_enabled）、缓存独立目录 + mount_cache 表（迁移 v26/v27，默认 5 GB、档位 2/5/10/20）、写回缓存（close 后异步上传、冲突改名、失败重试）、远端变化发现（Drive/Dropbox/OneDrive delta/longpoll，目录列表 30 秒按目录懒刷新）、FUSE-T/macFUSE 检测与引导、设置页挂载卡片、退出 dirty 对话框（OnBeforeQuit + 红叉 OnClose 接线）。P0 只做 Drive/Dropbox/OneDrive 三家，挂载免费。**
 > **v0.20.0（2026-11-28，未推）：删除安全三件套——同步删除默认关（第 20 项）+ 删除安全闸（第 22 项）+ 冲突可视化（第 7 项），见文末“附：v0.20.0”。**
+> **v0.21.0（2026-11-28，未推）：跨云搜索（第 21 项）——本地索引 + 各家实时搜索合并，设置 → 通用总开关 + 每盘开关清单，见文末“附：v0.21.0”。**
+> **v0.22.0（2026-11-28，未推）：文件详情补全——取消“高级”折叠全部直接展示 + 分享链接/预签名直链/存储类型/信息项补全，见文末“附：v0.22.0”。**
+> **v0.23.0（2026-11-29，未推）：断点续传泛化——Drime 之外 S3 / OneDrive / Drive / Dropbox / Box 五家接 `ResumableUploader`（MEGA 核实不可行、pCloud 未做），传输坞显示 x/y 片与已续传；`transfers.go` 接线已完成（2026-11-29 晚：`RecordResume` + `executeUpload` 填充 + 成功补全），见文末“附：v0.23.0”。**
+> **v0.24.0（2026-11-29，未推，与 v0.21.0/v0.22.0/v0.23.0 一起推）：Agent 按任务分包——分包格式 v2（`scope`/`taskId`，新 Agent 读 1 和 2、写只写 2；整包导出保留）、桌面同步任务页每行“导出到 Agent”（口令 ≥8 位，`RunOn==local` 置灰）、Agent 侧包归档 `bundles/<taskID>.json`（0600，原子覆盖）+ `package_manifests`/`pending_cleanups` 两张新表（迁移 v45/v46）、CLI 新增 `list` 与 `delete --task`、DELETE /api/jobs/:id 全量清理（含引用计数条件删网盘、不存在返回 204）、`markJobRun` 不复活已删任务、启动轻量对账（只读警告）+ 待清理重试；部署收敛成 8 步（安装脚本 `install-zy-drive-agent.sh` + 验证命令 `verify-zy-drive-agent.sh`，均在 `~/workspace/zydrive-agent-deploy/`），见文末“附：v0.24.0”。**
 
 ## 1. 现状盘点（到 v0.8.4/v0.8.5，一句话一个）
 
@@ -64,7 +68,7 @@
 
 | 18 | **文件预览**（免费，2026-11-25 用户定）：图片、视频、PDF、Office 文档在应用内直接看，不用先下载 | 现在文件只能下载下来看；Alist 预览最全，是新手每天都会碰到的能力 | M | 各家驱动已有下载流；图片/视频可先走直链播放 | 大文件视频要边下边播（流式），不能先下完；Office 预览需转码或嵌系统查看器；预览走直链时注意 Token 别泄露到 URL。**已做（v0.9.1，两档：应用内直接预览 + 系统应用打开），见文末落地记录；`zydrive-preview://` 需 Mac 实测。v0.14.0 加了第三档全屏 overlay（深色遮罩 + PDF.js + 代码高亮 + Markdown），见文末“附：v0.14.0”。** |
 | 20 | **同步删除默认关**（2026-11-27 用户定，CloudDrive2 对标）：全局默认关（设置 → 同步默认）+ 每个任务可单独开；关了就不删，删除需手动确认（开开关，或手动删另一边）。单向复制本来就不删文件，不受影响 | 现在双向/镜像默认就会删文件；误删、源端扫描异常导致的大批量删除没有“默认不开”这道防线 | S | 无（Compare 已产删除项、计划已有 hasDeletes 标志；只差全局默认 + 任务级开关 + 引擎按开关过滤删除项） | 开关关了之后，用户在目标端删了文件、同步后文件又回来，会困惑——开关文案要写清“目标端删除不回同步”；与删除安全闸配合：开了开关的任务仍受安全闸保护。**已做（v0.20.0，2026-11-28，未推）：设置键 `sync.delete_default`（默认关）+ 每任务三态开关（跟随全局 / 单独开 / 单独关，`SyncJob.deleteEnabled`，迁移 v28）；引擎在计划与执行两层按开关过滤删除项（开关关时删除项从计划剥离、计入 deferredDeletes，永不执行；RunJob 对手写/过期计划重新核对、不认计划自带的删除标志）；设置 → 同步默认三行（总开关 + 安全闸数量/比例上限，带 1–100000 / 1–100 校验）；`DeletePolicyForJob` 新绑定供前端显示生效策略。** |
-| 21 | **跨云搜索**（2026-11-27 用户定，CloudDrive2 对标）：本地索引 + 各家实时搜索合并；不改架构（S3 无搜索接口、MEGA 全树遍历慢，纯云端搜不了） | 现在只能搜当前网盘；多盘找文件要一个一个盘点开 | M | 本地索引（SQLite 文件名索引）+ 各家 Search 接口已存在 7 家 | **必须带设置开关与频率限制**（2026-11-27 用户要求）：设置 → 通用里“跨盘实时搜索”总开关（默认开；关了只搜本地索引）；总开关下面再列一张“支持实时搜索的云盘”清单，每个云盘单独一个开关（默认开；关了该盘只走本地索引）；S3/本地没有服务端搜索，清单里写明“仅本地索引”，不给开关。开关状态按 Mount 存，不是全局。输入防抖 400ms、每盘同时最多 1 个在途查询、多盘错峰（最多 2–3 并发）、复用现有每盘限速器；某盘返回 429 就停掉该盘的实时搜索并在结果里明示“触发限流”，绝不循环重试（Drime 429 罚 15 小时）。否则用户不知道为什么搜不到。 |
+| 21 | **跨云搜索**（2026-11-27 用户定，CloudDrive2 对标）：本地索引 + 各家实时搜索合并；不改架构（S3 无搜索接口、MEGA 全树遍历慢，纯云端搜不了） | 现在只能搜当前网盘；多盘找文件要一个一个盘点开 | M | 本地索引（SQLite 文件名索引）+ 各家 Search 接口已存在 7 家 | **必须带设置开关与频率限制**（2026-11-27 用户要求）：设置 → 通用里“跨盘实时搜索”总开关（默认开；关了只搜本地索引）；总开关下面再列一张“支持实时搜索的云盘”清单，每个云盘单独一个开关（默认开；关了该盘只走本地索引）；S3/本地没有服务端搜索，清单里写明“仅本地索引”，不给开关。开关状态按 Mount 存，不是全局。输入防抖 400ms、每盘同时最多 1 个在途查询、多盘错峰（最多 2–3 并发）、复用现有每盘限速器；某盘返回 429 就停掉该盘的实时搜索并在结果里明示“触发限流”，绝不循环重试（Drime 429 罚 15 小时）。否则用户不知道为什么搜不到。**已做（v0.21.0，2026-11-28，未推），见文末“附：v0.21.0”：总开关设置键 `search.cross_mount_live`（默认开）；每盘开关存 config map `search_live`（默认开），设置页读 `Mount.searchLive`（验证 agent 补的字段，读自 config map；新建盘默认开，配置包导入按 config map 归一化）；服务端搜索 6 家（Drive/Dropbox/OneDrive/Drime/Box/pCloud），仅本地索引 3 家（S3/本地/MEGA——MEGA 的 Search 是客户端全树遍历，不算实时搜索）；防抖 400ms、每盘 1 个在途（singleflight，同查询合并、不同查询排队）+ 全局最多 3 并发；429 停掉该盘当会话的实时搜索、结果里明示限流，绝不循环重试。两处与原定有出入：①“复用现有每盘限速器”无法按字面执行——代码库没有按盘的请求限速器（只有传输用的字节限速），搜索限速就是每盘 1 在途 + 全局 3 并发；② `SearchGroup` 多了一个 `Error` 字段（契约外增补，带人话失败原因）。** |
 | 22 | **删除安全闸**（2026-11-27 用户定，CloudDrive2 对标）：删除项超过 20 个或占目标文件数 10% 即触发，弹单独警告（不是普通复选框），三选一：确认删除并执行 / 只同步非删除部分 / 取消本次同步 | 现在只有三层保护（runNow 拒删、编辑器勾选确认、Agent 定时拒删），都不看数量；源端扫描异常返回空时，一个勾选就能删光目标端 | S | 计划带“安全闸触发”标志；引擎层强制（RunJob 拒未确认的触发计划）；定时任务改跑非删除部分并记“删除已暂挂，等确认” | 触发阈值（20 / 10%）放设置 → 同步默认可改；与第 20 项分层：第 20 项是总开关（删不删），安全闸是后备——开关开了、删除流动时，删太多再拦一次；run.go:20 注释称 HasDeletes 有引擎复查、代码里实际没有，补上这层才是真防护。**已做（v0.20.0，2026-11-28，未推）：阈值设置键 `sync.delete_gate_max_count=20` / `sync.delete_gate_max_percent=10`（迁移 v29，越界值回落默认值）；比较严格——恰好 20 个或恰好 10% 不触发，21 个或超过 10% 才触发；Plan 新增 `gateTriggered/gateReason/deletesDeferred/deferredDeleteCount/confirmDeletes`；引擎层强制——RunJob 拒未确认的触发计划；桌面端弹声明式三选一对话框（确认删除并执行 / 只同步非删除部分 / 取消本次同步，gateReason 原样展示）；Agent 定时任务触发时改跑非删除部分并记“删除已暂挂，等确认”（Agent 侧不提供“确认删除并执行”，须回桌面确认）。** |
 
 ### P2
@@ -269,7 +273,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 ### B. 文件右键菜单 + 三个新后端方法
 
 - 后端（`internal/app/fileops.go` 新文件）：`DeleteNodes`（逐个调 Provider.Delete，逐项结果；Provider 为 nil 时返回 v0.9.3 的人类可读错误；Caps.CanDelete 为 false 直接报错）、`RenameNode`（空名、含 `/` 或 `\`、`.`/`..`、改根目录都拒绝；同名是 no-op；目标 ref = 同目录 + 新名）、`MoveNodes`（同盘逐个 Rename；跨盘先走 BatchCopy 排队，复制成功的源文件再由 worker 逐个删——实现方式是在 Transfer 上加 `DeleteSource` 标志（migration v23，`transfers.delete_source`），`executeCopy` 在 `dst.Upload` 成功后才删源，复制失败的源文件绝不删；空文件夹没有文件可复制，改为同步在目标建目录 + 删源文件夹，否则移动空文件夹会静默无事发生）。三个方法都绑进 DesktopService（bind.go），`frontend/src/mygo.ts` 重新生成，`api/client.ts` 加 wrapper。
-- 菜单项按 Caps 显隐（不支持的能力不出现，不灰掉点不动）：单选——打开（文件夹进目录；文件选中并开 Inspector）、预览、下载（现有 batchDownload）、复制到…（现有 UploadTargetDialog + batchCopy）、移动到…（复用 UploadTargetDialog + 新 MoveNodes）、重命名（仅单选）、删除（二次确认）、在 Finder 中显示（按系统换文案，与 PreviewPane 共用 `revealLabel`）、用系统应用打开、详情（选中并开 Inspector 且高级页默认展开——Inspector 用 nonce 信号 `openAdvancedNonce` 展开，不重挂载、不在点别的行时误展开）；多选——下载、复制到…、移动到…、删除（无重命名）。
+- 菜单项按 Caps 显隐（不支持的能力不出现，不灰掉点不动）：单选——打开（文件夹进目录；文件选中并开 Inspector）、预览、下载（现有 batchDownload）、复制到…（现有 UploadTargetDialog + batchCopy）、移动到…（复用 UploadTargetDialog + 新 MoveNodes）、重命名（仅单选）、删除（二次确认）、在 Finder 中显示（按系统换文案，与 PreviewPane 共用 `revealLabel`）、用系统应用打开、详情（选中并开 Inspector；v0.22.0 起“高级”折叠取消，详情内容全部直接展示，不再需要展开信号）；多选——下载、复制到…、移动到…、删除（无重命名）。
 - 删除语义（按 Caps.DeleteToTrash）：能进回收站的盘（Box/Drime/Drive/Dropbox/MEGA/OneDrive/pCloud）写“将移入回收站，可在网盘回收站恢复。”；本地文件夹、S3/R2 写“将永久删除，无法恢复。”。确认框显示数量 + 前几个文件名；危险按钮确认后才执行。删除/移动/重命名后刷新列表，按现有 batchMsg/batchError 模式显示结果，清空相应选择。批量栏（`checked.size>0` 的 notice-box）也加了一个“删除”按钮，走同一确认与删除流程，样式与原型一致用红色（`.btn-danger`）。
 - 跨盘移动收尾（前端轮询，复用上传轮询的 2s 间隔与 30 分钟上限）：等队列里的移动全部终态后，文件夹下所有文件都已复制成功、且没有失败的，才删源文件夹——有任何失败文件留在里面时绝不删；队列里找不到的传输视为已终态（不阻塞轮询），但它的文件夹不参与清理。嵌套空子文件夹不在此列：BatchCopy 本来就不复制空目录，移过去的文件夹里空子文件夹会丢（已知缺口，见下）。
 - 另：批量下载/复制改成显式传 refs（右键菜单可能只作用于单行，不在已选集合里；只清掉实际操作过的选择）；UploadTargetDialog 加 `verb` 参数，移动框文案是“移动”不是“复制”。
@@ -461,7 +465,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 
 ### H. 右侧信息面板（InspectorInfo.tsx / PreviewOverlay.tsx）
 
-- 默认关闭，i 键/顶栏按钮开关；打开时内容区收窄。复用 Inspector 的同一份内容（`InspectorBasicInfo` + `InspectorAdvanced` 从 Inspector 里抽出来，两边同一份 markup）：基本信息、校验值、高级（能力、版本入口）。**没有容量**——v0.13.0 的删除决定仍然有效，overlay 里也不加。
+- 默认关闭，i 键/顶栏按钮开关；打开时内容区收窄。复用 Inspector 的同一份内容（`InspectorBasicInfo` + `InspectorDetails` 从 Inspector 里抽出来，两边同一份 markup）：基本信息、校验值、能力、版本、分享、直链、删除与路径（v0.22.0 起“高级”折叠取消，全部直接展示，不再有 `InspectorAdvanced` 与 nonce 展开机制）。**没有容量**——v0.13.0 的删除决定仍然有效，overlay 里也不加。
 - 深色变体：kv 标签/值、分区标题、muted 文案改白字系，分隔线改淡；按钮保持浅色底（可读）。
 
 ### I. 加载/失败态（PreviewOverlay.tsx / PreviewViewers.tsx）
@@ -587,3 +591,184 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 - visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1`），同步默认新断言在其中：总开关行存在且 `aria-checked=false`（默认关），数量上限 20、比例上限 10。
 - 回归测试（全部 PASS）：`TestGateBoundaries`（20/21 个、恰好 10%/11%、目标未知时只看数量）、`TestApplyDeletePolicySwitchOff`（开关关时删除剥离、上传保留）、`TestApplyDeletePolicySwitchOnGate`、`TestApplyDeletePolicyCopyUnaffected`、`TestWithoutDeletes`、`TestJobDeletesAllowed`、`TestExecuteRefusesDeletesWhenSwitchOff`、`TestExecuteRechecksDeletesNotFlag`、`TestExecuteGateRefusesUnconfirmed`、`TestExecuteGateBelowThresholdRuns`、`TestRunnerDeleteSuspendedByDefault`、`TestRunnerDeleteGateSuspended`、`TestRunnerDeleteAllowedSmall`、`TestPreviewAndRunMirrorDeleteDefaultOff`、`TestPreviewAndRunMirrorDeleteJobOn`、`TestPreviewMirrorDeleteGateTrips`、`TestSyncJobsDeleteEnabledRoundTrip`（v28 字段往返）、`TestConflictCopyNameFormat`、`TestBidirectionalConflictLocalNoNewer`、`TestBidirectionalConflictCloudOffersNewer`、`TestExecuteConflictKeepBothDefault`、`TestExecuteConflictChoices`、`TestExecuteConflictKeepNewerLocalRejected`、`TestExecuteConflictKeepNewerCloud`。
 - 诚实缺口（只能在用户 Mac 上验）：闸对话框三条路真走一遍（确认删除 / 只同步非删除部分 / 取消）；真实双向冲突（两台云盘 + 本地文件夹各一例）；Agent 闸触发后回桌面确认的整条路；v0.13.0–v0.19.0 的缺口（拖拽真机手感、OneDrive 409 真账号、版本恢复真账号、PDF.js 真机、FUSE 真挂载）原样保留。
+
+## 附：v0.21.0（2026-11-28，跨云搜索：第 21 项；未推）
+
+用户 2026-11-27 定下一步做跨云搜索，本版一次做完：本地索引 + 各家实时搜索合并，架构不改。
+
+### A. 后端（`internal/app/search.go` 新文件）
+
+- `App.SearchAll`：一次搜全部挂载的盘，结果按盘分组、顺序跟侧栏；一盘失败不拖垮整次搜索，失败盘回落本地索引并带人话原因（`SearchGroup.Error`，契约外增补的字段，绝不含裸 HTTP 状态码）。
+- 服务端实时搜索 6 家：Drive、Dropbox、OneDrive、Drime、Box、pCloud。仅本地索引 3 家：S3、本地、MEGA——MEGA 的 `Search` 是客户端全树遍历（库本身无服务端搜索），大库慢，不算实时搜索。
+- 频率限制：每盘 1 个在途（singleflight：同查询合并、不同查询排队串行）+ 全局最多 3 并发；某盘 429 就停掉该盘当会话的实时搜索（`RateLimited` 标志），绝不循环重试；每盘上限 50 条。
+- 开关：总开关设置键 `search.cross_mount_live`（默认开）；每盘开关存 config map `search_live`（默认开，按 Mount 存，无新迁移，复用 `nodes` 表，最新迁移仍 v29）。
+- 本地索引：复用现有 `nodes` 表（浏览时 `UpsertNodes` 已写）；同步扫描时顺手更新索引——`PreviewJob` 两侧包 `indexingProvider`（alist §8.3），桌面启动时 `SetSearchIndexEnabled(true)`，Agent 不建索引；索引写失败不影响同步预览。
+- 空查询返回空节点的各盘分组，不调任何接口。
+
+### B. 前端
+
+- `CommandPalette` 重写为跨盘：调 `api.searchAll`、按盘分组、组头盘名 + 来源 + 结果数；防抖 400ms、序号 guard 丢过期查询、↑/↓ 跨组导航、诚实空结果（写明搜了哪几个盘、本地索引可能不全）；来源标示：实时搜索 / 本地索引·可能不全 / 仅本地索引 / 本地索引·实时搜索已关；429 组有明确限流提示。
+- 设置 → 通用：总开关（走整份设置保存，保存失败弹回原值）+ “支持实时搜索的云盘”清单；S3/本地/MEGA 只写“仅本地索引”，不给开关；总开关关时清单收起。顶栏搜索框占位改为“搜索全部网盘的文件名… (Ctrl+K)”（只搜文件名，不搜内容，文案与实际能力一致）。
+
+### C. 验证 agent 弥合的三处缝隙（实现 agent 交付后补的）
+
+1. **每盘开关初始值**：后端原来只把开关存在 config map（`search_live`），`Mount` 上根本没有对应字段，前端读的 `Mount.searchLiveEnabled` 是猜的名字、永远读不到。按 `MountEnabled`/`mount_enabled` 的先例补了 `domain.Mount.SearchLive` 字段：`cache.ListMounts` 从 config map 填（缺省默认开）、`SetMountSearchLive` 同步更新内存 handle、新盘创建时默认开、配置包导入按 config map 归一化（老包没这个键也默认开）；设置页改读 `m.searchLive ?? true`。回归测试 `TestSearchLiveSwitchPersistsAndAgreesWithSearch`（DB 行、内存 handle、搜索行为三处一致，拨动即生效不用重启）与 `TestSearchLiveFreshMountDefaultsOn`。
+2. **总开关字段**：`mygo.ts` 的 `Settings` 里已有 `searchCrossMountLive`（后端 settings.go 已注册该键并重生成过），前端两处透传写法（`as` 强制转换）改回类型字段直读直写。
+3. **`api.searchAll` 调用方式**：`mygo.ts` 里已有生成的 `DesktopService.searchAll` / `.setMountSearchLive` 绑定（与其它 bind 同一 mygo-runtime 机制，visual-check 桩按方法名拦截，两边都走得通），前端删掉 mygo-runtime 直调与本地重复的 `SearchGroup`/`SearchAllResult` 类型声明，改回生成调用，`client.ts` 不再混用两种调用且有注释说明原因。
+
+### 验证（2026-11-28）
+
+- 版本六处一致 0.21.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行，python 定点替换）、`mygo.json`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
+- `go test ./...`：23 个有测试的包；两轮全量各抖一个已知时序 flaky（第一轮 `internal/agentrun` 的 `TestRunnerRetryOnce`，第二轮 `internal/mount` 的 `TestExitDirtyState`——后端回报里提过它全量并行时失败、单跑通过），两个都是本版没动过的包，单跑均通过（mount 整包 `-count=5` 全过、`TestRunnerRetryOnce` 单跑 3/3），判定为并行负载下的既有偶发，不是本次引入。
+- `make lint` exit 0（gofmt + go vet + golangci-lint 0 issues + tsc -b）；`npm run build` 通过，主 JS 529.66 kB（v0.20.0 是 525.06 kB，多出的是跨盘搜索 UI）；`make build` 三二进制均报 0.21.0。
+- `mygo generate` 重跑后 `frontend/src/mygo.ts` 含 `SearchAll`/`SetMountSearchLive`/`searchCrossMountLive`/`searchLive`，tsc 与构建通过。
+- visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1`），新增设置页跨盘搜索断言：总开关默认开、清单列出 8 个网盘、R2 与本地照片行写“仅本地索引”且无开关、Dropbox/Drive/OneDrive/Drime 开关默认开；命令面板断言（输“行程”出 1 条、`<mark>` 高亮、输“.p”出 3 条、方向键导航）继续通过。
+- 回归测试（全部 PASS，后端 14 个搜索测试 = 原 12 个 + 新增 2 个）：`TestSearchAllMergesLiveAndLocal`（Drive 实时 + S3 本地合并）、`TestSearchAllMasterSwitchOff`（总开关关时零实时查询）、`TestSearchAllPerMountSwitchOff`（某盘关时该盘不发实时查询、另一盘照常）、`TestSearchAllLocalOnlyProviders`（MEGA/本地只走本地索引，MEGA 树遍历不跑）、`TestSearchAllEmptyQueryCallsNothing`（空/空白查询不调接口）、`TestSearchAllRateLimitedDisablesMountForSession`（429 后该盘当会话不再查询、回落本地索引、`RateLimited` 标志）、`TestSearchAllLiveFailureFallsBackWithHumanError`（非 429 失败回落本地索引 + 人话原因、无裸状态码）、`TestSearchAllSingleflightSameQuery`（并发同查询只发一次）、`TestSearchAllSerializesDifferentQueriesPerMount`（同盘不同查询串行、最大并发 1）、`TestSearchAllPerMountCap`（每盘 50 条）、`TestSearchIndexPopulationFromScan`（同步扫描后深目录文件进索引；索引开关关时不进，Agent 行为）、`TestSearchMasterSwitchDefault`（总开关默认开）、新增 `TestSearchLiveSwitchPersistsAndAgreesWithSearch`、`TestSearchLiveFreshMountDefaultsOn`。前端逐项核对：S3/本地/MEGA 清单“仅本地索引”无开关（visual-check 新断言）；防抖 400ms 与每盘 1 在途（`CommandPalette` 代码 + 后端 singleflight 测试）；429 提示（`CommandPalette` 限流文案 + 后端测试）；新鲜度标示（`sourceLabel` 四种文案）；搜索框文案与实际一致（只搜文件名）；空查询不调接口（前端 guard + 后端测试）；开关重启后持久（config map + 新增测试）。
+- 诚实缺口（只能在用户 Mac 上验）：多盘真分组、某盘真 429 时的限流提示、总开关与每盘开关重启后持久、真实多盘大库下的搜索速度、本地索引覆盖度（从未浏览也未同步过的深目录搜不到是已知行为），见 `docs/mac-verification-checklist.md` 的 v0.21.0 一节；v0.13.0–v0.20.0 的缺口原样保留。
+
+## 附：v0.22.0（2026-11-28，文件详情补全：取消“高级”折叠 + 分享/直链/存储类型/信息项；未推）
+
+用户 2026-11-28 指出文件的高级操作/信息还没补全，并明确推翻 2026-11-24 的旧决定“专业项留高级/详情”：**“高级”折叠从此取消，内容全部直接展示**。本版一次做完。旧文档里与之矛盾的说法（§B 的 `openAdvancedNonce`、§H 的 `InspectorAdvanced`）已随本版改掉。
+
+### A. 后端（`internal/app/share.go` 新文件 + 各驱动）
+
+- 可选接口：`Sharer{Share(ref) (ShareInfo, error)}`（ShareInfo = {URL, ExpiresAt}）、`ShareRevoker{RevokeShare(ref) error}`（与 Sharer 分离：有的云能建链接但没有删链接的调用）、`Presigner{PresignedURL(ref) (url, expiresAt, err)}`。
+- App 方法（`internal/app/share.go`，绑进 DesktopService）：`ShareLink` 返回 `{url, expiresAt, canRevoke}`、`RevokeShare`、`PresignedURL` 返回 `{url, expiresAt}`；不支持的盘返回人话错误（“这个网盘不支持分享链接 / 不支持预签名链接”；MEGA 撤销时提示去官网分享管理里删）。
+- 各家 Share：Drive / Dropbox / OneDrive / Drime / Box / pCloud / MEGA 均实现；Box 与 pCloud 的 `ShareLink` 改名 `Share` 统一进 `Sharer`（解决 provider-todo §0.2）。撤销：Drive 删全部 `type=anyone` 权限；Dropbox 先 `list_shared_links(direct_only)` 再逐个撤销；OneDrive 只删带 `link` facet 的权限；Drime `DELETE .../shareable-link`（404 视为已撤销）；Box `PUT /files/{id} {"shared_link": null}`；pCloud 按 `metadata.fileid` 找 `linkid` 再删；**MEGA 无 RevokeShare**（go-mega 未导出 disable-export，MEGA 自身 API 支持 `{"a":"l","d":1}`，要接需 fork 或走原始 API）。
+- 预签名：只有 S3/R2 实现 `Presigner`（aws-sdk-go-v2 Presign，1 小时有效期，返回真实 expiresAt；预览用的 `DirectURL` 保持 15 分钟，抽出共用 `presign`）。OneDrive 的 `downloadUrl` 是预览内部短链且 API 不报有效期，不能当 PresignedURL；Drime API v1 无签名 URL 端点，下载必须带 Bearer token。
+- S3：`List`/`Stat` 填 `StorageClass`；`Caps.SupportsShare` 由 true 改 false（原来是错的：S3 没有 per-object 分享链接）。
+- Node 新字段（全部 omitempty）：`storageClass`、`createdAt`（RFC3339）、`shared`。来源：Drive `createdTime`+`shared`；Dropbox `client_modified`（作创建时间，见 provider-todo）+`sharing_info`；OneDrive `createdDateTime`+`shared` facet；Drime `created_at`；Box `created_at`+`shared_link`；pCloud `created`+`isshared`；MEGA 节点时间戳（即创建时间，与 ModTime 同值，ModTime 语义刻意没动，避免影响同步比较）；S3 只有 `StorageClass`，无创建时间不编；Local 无。
+- 契约测试：`contracttest.AssertCapsMatchInterfaces` 扩展到 `Sharer`⇔`SupportsShare`、`Presigner`⇔`SupportsPresignedURL`，并加正向断言；8 家可构造驱动全过。
+
+### B. 前端
+
+- `InspectorAdvanced` 改名 `InspectorDetails`，折叠按钮 + Accordion 全删，内容（支持的能力、历史版本、分享、预签名直链、删除与路径）全部直接平铺在基本信息下方；基本信息新增创建时间、存储类型行；版本表头加数量；分享/直链/撤销 UI 全套。Inspector 与全屏 overlay 共用同一套 markup（overlay 用 `.preview-info` 深色变量）。
+- nonce 机制清掉：`inspectorOpenNonce` / `versionsOpenNonce` 删掉，“详情”只 `setSelected`，“历史版本…”改为 `setSelected` + 一次性 `autoLoadVersions` 请求（拉完即清掉，不是改名的 nonce）。`InspectorAdvanced` / `openAdvancedNonce` / `openVersionsNonce` 全仓零命中；`AddMountDialog` 的“高级：用自己的应用”是 OAuth 自建应用的现成活功能，与 Inspector 无关，保留。
+- 分享 UI：只在 `mount.caps.supportsShare` 时出现（隐藏不灰掉）；生成后按钮变“复制链接”，`expiresAt` 为空显示“长期有效”，绝不编数字；撤销按钮只在 `canRevoke === true` 时出现。直链区只在 `supportsPresignedUrl` 时出现；存储类型行只在 `node.storageClass` 有值时出现（只展示，无修改接口）。
+- Demo v8 对照：Demo v8 的 Inspector 是 概览 / 高级 / 版本 / 分享 四个 tab，本站按用户决定改平铺分区（有意偏离）；kv 行与 Demo v8 一致（两端对齐、gap 14px、padding 7px 0、1px 底边），字号 13px vs 13.5px 差 0.5px，值列字重本站 400 vs Demo v8 550——不改（de-bold 规则）；分享有效期、存储类型只写真实数据，不编 Demo v8 的演示文案（“知道链接的人可查看”“Standard（可改 IA / Glacier）”）；不支持的盘按 Caps 规则整个分区隐藏，不灰掉。
+
+### C. 验证 agent 缝合
+
+1. `api/client.ts` 的 mygo-runtime 直调窄桥删掉，改回生成版调用（`DesktopService.shareLink / .revokeShare / .presignedURL`），本地 `ShareLinkResult` / `PresignedURLResult` 类型与 `NodeDetails` 扩展类型删掉，改用生成的类型与 Node 字段；方法名与返回形状与后端契约逐字核对一致。
+2. `internal/domain/caps.go:9` 的旧文案源头（`collapsed under "Advanced" by default`）改为 `shown directly in the file details — never hidden behind a fold`，随后 `mygo generate` 重生成。
+3. `internal/mount/uploader_test.go` 仅测试的 flake 修复：`TestExitDirtyState`（v0.19.0 起就有的测试竞态，与 v0.22.0 无关——唯一的 Go 改动是 caps.go 的注释）并行全量 2/2 失败（`flush = {Flushed:0 Remaining:0}`，要 1 flushed），根因是 `enqueue` 后后台 worker 可能在测试调 `FlushDirty` 之前就把文件传完；去掉“恰好 `Flushed==1`”的断言（测的是调度时序而非行为），保留全部结果断言（Remaining==0、ExitState 干净、远端内容正确）。生产代码未动；如不同意此修法可直接 revert 这一个文件。
+
+### 验证（2026-11-28）
+
+- 版本六处一致 0.22.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行，python 定点替换）、`mygo.json`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
+- `go test ./...`：23 个包 ok，0 FAIL（连续 3 遍全量并行跑全绿，含上述仅测试的 flake 修复前 2/2 并行失败、单测 `-count=5` 全过、串行全量全过）。
+- `make lint` 0 问题（gofmt + go vet + golangci-lint 0 issues + tsc -b）；`npm run build` 通过，主 JS 532.35 kB（v0.21.0 是 529.66 kB，+2.69 kB）；三二进制均报 0.22.0。
+- visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1`）；截图实测详情面板正常渲染（基本信息、预览、全屏查看、支持的能力、分享、删除与路径均可见，无折叠）。
+- 回归逐项全 PASS：①“高级”折叠与 nonce 已清除；②详情页各项直接可见；③历史版本查看与两步确认恢复仍正常；④分享链接生成/复制/失效（mock 层面：fake-MEGA 分享 URL 正确、无有效期时 `ExpiresAt` 为空、`CanRevoke` 为真、撤销后链接清除、重复撤销成功不报错；预签名直链 URL 正确、`ExpiresAt` 为真实 RFC3339 约 1 小时后）；⑤不支持分享的盘不出现分享项（S3 `SupportsShare` 已改 false、本地盘 false，其余 6 家 true）；⑥预签名直链与存储类型只在有能力的盘上出现（全仓仅 S3 的 `SupportsPresignedURL` 与 `SupportsStorageClass` 为 true）；⑦后端方法缺失时报人话错误、不编假数据。
+- 诚实缺口（只能在用户 Mac 上验）：各家真账号分享链接（Drive/Dropbox/OneDrive/Box/pCloud/Drime/MEGA 的真实端点、链接可用性、有效期真实值，目前只有 fake-MEGA mock）、预签名直链有效期、MEGA 撤销提示、Box 分享端点真实性（`POST /files/{id}/shared_links` 是否真实存在未经核实，是旧代码遗留问题）、**Dropbox 二次分享 409（已知未修，留后续）**：文件已有分享链接时 `create_shared_link_with_settings` 返回 409，前端显示后端原样错误，不会静默成功，也不会自动取回旧链接（后续：409 时改调 `list_shared_links` 取回已有链接，与 Drime 对齐）；Node 新字段不进 SQLite 缓存（`cache.UpsertNodes` 是固定列，未加新列——缓存命中的列表缺这三个字段，实时 `Stat`/刷新后才有，前端按 optional 处理）；MEGA 的 `CreatedAt` 与 `ModTime` 同值、Dropbox 的 `CreatedAt` 是 `client_modified`（客户端时间戳）；visual-check 的桩用同一份共享 CAPS 套在所有 8 条假网盘上（与真实 Caps 相反：真 S3 是分享 false / 直链 true / 存储类型 true），所以 visual-check 目前验不了回归 ⑤⑥ 的分盘差异，建议后续给桩按 provider 拆 Caps 再验一次。见 `docs/mac-verification-checklist.md` 的 v0.22.0 一节；v0.13.0–v0.21.0 的缺口原样保留。
+
+### 全面复查修复（2026-11-28，用户令“再对界面、功能检测一次，有 bug 直接修”；版本仍 0.22.0，未推）
+
+上面“诚实缺口”里标“已知未修”的四项，本轮复查已修掉（该段旧文案留作历史，以本节为准）：
+- 分享 bug 修复：Dropbox 二次分享 409 时 fallback 到 `list_shared_links` 取回已有链接（`TestDropboxShareTwiceReturnsExistingLink` 通过）；Box 分享由不存在的 `POST /files/{id}/shared_links` 改为真实的 `PUT /files/{id}`（`TestBoxShare` 通过）。
+- Node 新字段进 SQLite 缓存：迁移 v30/v31/v32 给 `nodes` 表补 `storage_class` / `created_at` / `shared` 三列，`UpsertNodes` / `ListCached` / `SearchLocal` 同步带上（回归测试 `TestNodesRoundTripNewFields`）。
+- visual-check 桩按 provider 拆 Caps：`CAPS_BY_PROVIDER` 表照抄各家驱动真实值，S3/本地/MEGA 与其余 6 家区分开；三模式 + 组合模式 + mobile 全过。
+- Mac 验证清单 v0.22.0 一节两处文案已改写（Dropbox 二次分享验证取回旧链接、Box 验证 PUT 端点真能建链接）。
+
+本轮另修的 bug：
+- 浏览/搜索/新建文件夹把原始英文报错直接露给用户（`internal/app/browse.go`、`accounts.go`）：新增 `humanCloudError` 统一转人话，冷缓存路径、后台刷新消息、`Mkdir`、单盘 `Search` 全部改走它（回归测试 `internal/app/browse_test.go` 3 个）。
+- Agent run 记录竞态（生产 bug）：`executeJob` 成功路径先写 completed、后标明细 Done 再保存，轮询到 completed 的读者可能读到未标记明细；改顺序为先标 Done 并保存明细、再写 completed。`TestRunnerRetryOnce` 测试侧微竞态一并修了（`waitRun` 改 2 秒内轮询等重试登记出现再断言）。
+- EventBus 零订阅（死事件路径）：`browse.refreshed` / `browse.error` 与 `job.done` / `job.failed` 发往无人处，后台刷新后列表不自动更新；已接线——`zydrive:app-event` 单路复用 + pump goroutine，前端订阅后 `loadQuiet()` 静默刷新列表（不置骨架、不动选中态），新增只读 `BrowseCached` 断开自激循环（回归测试 `internal/app/events_test.go` 4 个）。真机端到端仍需 Mac 上验（见清单 v0.22.0 一节新增项）。
+- 前端 4 处小修：搜索命令面板分组头字重 600→400；单网盘时批量栏“复制到…”灰掉改隐藏（Caps 规则）；Inspector 详情头补 32px 文件类型图标 +“网盘名 · 路径”副标题；`PreviewOverlay` 里“app 层完全没有 Share 接线”的过时注释改掉。
+- `SearchAll` ctx 取消路径：`drained` 循环里未填满分组的 `RateLimited` 由写死 false 改为与各 fallback 路径同一谓词。
+
+未修、留待用户拍板的：`transfers.go` / `preview.go` / `fileops.go` 其余 `%w` 原始报错（同时进运行记录/日志，改成人话会丢诊断细节）；EventBus 接线后三个未定行为（刷新后 Inspector 选中项仍是旧快照、对话框/拖拽中是否暂缓刷新、`browse.error` 跨目录是否全局提示）；`searchOneMount` 内部取消分支同样写死 `RateLimited=false`（语义比 drained 路径窄）；`SearchLocal` 读回时不解析 `mod_time`（既有行为）；`transfer.progress` 类型已定义但无 Publish 调用方；冷缓存双 List 浪费；Agent 任务的桌面 `lastRun` 不更新（`persist=false`）；命令面板 Demo v8 是命令列表、本站是纯搜索（有意的产品范围，编命令就是新功能）；visual-check 中点时序断言在 VM 负载下偶发抖动（动画本身正确，未放宽阈值）。
+
+### 原始报错统一收口（日志保留原始错误；2026-11-29，版本仍 0.22.0，未推）
+
+接上节“未修、留待用户拍板”里 `transfers.go` / `preview.go` / `fileops.go` 其余 `%w` 原始报错一项：本轮已收口，规则是**界面只给人话、原始错误进后端日志**（`log.Printf`，不进返回值、不进运行记录）。
+
+- 改了三处文件：`internal/app/transfers.go`（11 处 `%w` 改人话 + `executeCopy` 里额外发现的 3 处裸 `return err`，含服务端复制/OpenRead/Upload 三路；移动删源失败两处改固定文案“已复制到目标，但删除源文件失败（源文件还在），请稍后重试”）、`internal/app/preview.go`（5 处：`PreviewURL` 的 Stat 与 mint、`PreviewText` 的 Stat、OpenRead、ReadAll）、`internal/app/fileops.go`（重命名 1 处）。改后三文件面向用户的返回值里已无 `%w`（验证 worker 全仓 grep 确认）；每处人话返回前都先 `log.Printf` 记原始错误（`transfer:` / `preview:` / `rename:` 前缀，带 mount 与 ref）。
+- `humanCloudError`（`internal/app/browse.go`）补 4 个分支：404 分支加 `no such file`（“找不到这个位置，该文件可能已被删除或移动”）；本地磁盘满 `no space left on device`（“本地磁盘空间不足，请清理后再试”）；网盘空间不足 `insufficient_storage` / `insufficient_space` / `storage quota` / `not enough space`（“网盘空间不足，请清理后再试”）；同名冲突 `already exists` / `nameAlreadyExists`（“已经有同名文件了，请换个名字再试”）。文案只按错误子串映射成因，不编数字、不编不存在的端点。
+- 运行记录（runs 表 `Error` 字段，`internal/sync/run.go:91/127/139` 与 `internal/agentrun/runner.go:209`）未动，仍存原始 `err.Error()`；`Transfer.Error`（`internal/transfer/queue.go:134` 经 `SetStatus` 持久化进 transfers 表 `error` 列）现在存的是人话句子——传输坞直接原样渲染，无 `app:` 前缀剥离。
+- 回归测试 8 个全过：`TestHumanCloudError`、`TestBrowseColdCacheHumanError`、`TestDownloadHumanErrorLogsRaw`、`TestExecuteTransferHumanErrors`、`TestExecuteCopyDeleteSourceFailureHumanError`、`TestUploadFilesFailedTransferKeepsHumanError`、`TestPreviewHumanErrorLogsRaw`、`TestRenameNodeHumanErrorLogsRaw`；`go test ./...` 全过；`make lint` 退出码 0（golangci-lint 2.15.0 实跑，0 issues）；`tsc -b` 干净；`npm run build` 通过，主 JS 533.84 kB（gzip 162.03 kB）；三二进制均报 0.22.0；visual-check 默认模式通过（`VISUAL CHECK OK`）。
+
+只记录、不做的三项后续候选：
+1. `Skipped` / `Failed` 原因仍用 `%s` 拼原始错误：`transfers.go` 的 `BatchDownload` / `BatchCopy` / `expandBatchRefs` / `UploadFiles`（`加入传输队列失败`、`读不到这个文件或文件夹`、`列不出文件夹`、`读不到这个文件`、`算不出相对路径`）与 `fileops.go` 的删除/移动失败原因（`删除失败`、`移动失败`、`在目标创建文件夹失败`、`目标文件夹已建好，但删除源文件夹失败`等）——这些原因直接进前端批量栏展示，改人话要逐条过文案。
+2. `executeDownload` 本地磁盘裸返回：`ProviderFor` 失败、`os.MkdirAll` / `os.Create` / `Close` / `os.Rename` 失败仍是裸 `return err`（`transfers.go` 约 470–510 行），本地磁盘满等错误会原样进 `Transfer.Error`；`executeUpload` / `executeCopy` 的 `ProviderFor` 裸返回同理。
+3. transfers 表持久化原始错误需加字段 + 迁移：transfers 表只有一个 `error TEXT` 列（`internal/cache/migrate.go`），现存人话句子；要同时留原始错误须加新列（如 `raw_error`）并走一次迁移，再定前端是否展示、日志是否重复记。
+
+### Inspector 跟随刷新（2026-11-29，用户定“直接刷新就行了，不需要暂缓”；版本仍 0.22.0，未推）
+
+接上节“未修、留待用户拍板”里 EventBus 三个未定行为的第一项：后台刷新后 Inspector 跟随最新数据，不保持旧快照。
+
+- 只改 `frontend/src/components/FileBrowser.tsx` 一个文件：`selected` 加镜像 ref（`loadQuiet` 是 `useCallback`，直接读 `selected` 会随选区变化重建、订阅反复重挂）；overlay 加镜像 ref（当前 overlay 文件的 `nodeKey`）；`loadQuiet` 重写——刷新后按 `nodeKey`（`ref || path`，与 `FileTable`/`FileGrid` 渲染 key 一致）在新列表里找选中文件，找到了且 12 个字段（名字、大小、修改时间、路径、mime、hash、hashKind、存储类型、创建时间、共享状态、缩略图、isDir）任一变了就地 `setSelected(新 Node)`，没变不换对象；找不到了清掉选中并 Toast 人话“该文件已被删除或移动，详情已关闭。”（只报一次；overlay 同一文件时只报详情那句，不同文件时各报各的）。刷新仍静默（不置骨架、不动列表选中、不碰 `checked`）；对话框开着也不暂缓（用户 2026-11-29 早先已定，保持现状）；`load()`（手动/全量刷新）刻意没动。
+- Inspector 与全屏 overlay 共用 `InspectorInfo`：overlay 的节点来自 `files[index]`（由 `nodes` 派生），列表刷新后自动就是新数据；`loadQuiet` 里顺手按 key 重锚 overlay 下标（还在就移到新下标，不在了关掉 overlay）。
+- 验证：`tsc -b` 干净；`npm run build` 通过，主 JS 534.78 kB（改前 533.84 kB，+0.94 kB）；visual-check 默认模式通过；三二进制均报 0.22.0；回归逐项代码级核实（刷新后文件还在时详情更新、文件不在时 Inspector 清空并提示、刷新不闪骨架不丢选中）。诚实缺口：三项回归只在代码级核实，未做带真实选中态的运行时交互验证（需真机 mygo 环境），见清单 v0.22.0 一节新增项。
+- 同批用户决定（2026-11-29 13:06）：`browse.error` 跨目录报错仅当目录提示、不全局弹（理由：定时刷新，偶尔报错无所谓，一直有问题当前目录也会报错）；查代码确认现状即如此，不用改。
+
+### 附：v0.23.0（2026-11-29，未推）
+
+断点续传泛化：把 v0.9.1 只给 Drime 做的单文件断点续传推广到其余五家。用户 2026-11-29 19:33 从 5 个候选功能点里选了这一项；与用户 2026-11-29 19:58 的决定一致，等 v0.23.0 做完与 v0.21.0 / v0.22.0 一起推（不再单独推 0.22.0）。
+
+#### 实现范围
+
+- 地基：`upload.Session` 扩展（Provider / ExpiresAt / Fingerprint / Meta / Status、`IsResumable`、HashAlgo、`ComputeFingerprint` 指纹格式 `<size>:<mtimeUnixNano>:<sha256hex(前 1 MiB)>`）；迁移 v33–v39（`upload_sessions` 加 provider / session_blob / chunk_size / fingerprint / expires_at / status + expires 索引，旧行默认值：provider `''`、session_blob `'{}'`、chunk_size 0、fingerprint `''`、expires_at NULL、status `'active'`）；迁移 v40–v44（`transfers` 加 done_parts / total_parts / part_size / resumed_bytes / resumed，默认值全是“未知、未续传”）。
+- 驱动：S3、OneDrive、Drive、Dropbox、Box 五家实现 `storage.ResumableUploader`（各有 `resume_test.go`；Drive 的测试在 `drive_test.go`），Caps 已改回 true；MEGA 核实不可行、保持 false（go-mega 的 Upload 是单次调用随机密钥 + 内存 MAC 链，无重建路径，MEGA 也无查已传分片接口）；pCloud 保持 false（无已核实的续传 API）。Drime 仍是 v0.9.1 的实现，Caps true 不变。契约测试补 `ResumableUploader` 断言：drime / dropbox / s3 / drive / onedrive / box 六家 must 广告，pCloud must-NOT；MEGA 由 `AssertCapsMatchInterfaces` 覆盖（Caps false ↔ 未实现接口）。
+- 传输侧：`domain.Transfer` 新增 DoneParts / TotalParts / PartSize / ResumedBytes / Resumed 五字段（显示用记账，会话本身仍以 `upload_sessions` 为准）；`Requeue` 不再把 Done 归 0（只改状态、清 Error、Retries+1）；`mygo.ts` 重生成；TransferDock 显示 `x/y 片`、已续传（`已续传 · 从 X 继续`）、第 N 次重试——字段缺失时不渲染（`typeof` 守卫 + `totalParts > 0` / `resumedBytes > 0`），绝不从 size / partSize 推导数字。
+- 回归测试（本轮独立验证 agent 实跑，2026-11-29）：`go test ./...` 24 个包全过、0 FAIL；续传专项 S3 7 个、OneDrive 13 个、Drive 10 个、Dropbox 10 个、Box 6 个、Drime 8 个全过；契约测试全过；`TestRequeueKeepsDone`、`TestTransferResumeFieldsRoundTrip`（落盘往返 + 重存覆盖不留旧值）、小文件不建会话、会话失效重建、失败会话保留不 abort 均通过。
+
+#### 与原定出入
+
+1. **“会话失效重建只补缺片”说法不精确**：只补缺片仅适用于服务端仍持有分片的中断 / 重启。服务端已忘会话时重建必然全量重传——Drive 会话 404 测试断言换新会话后 3 片全重传（3 个 data PUT），S3 `NoSuchUpload` 同理删本地会话、建新 multipart、全片重传。这是正确行为，不是 bug；测试断言的就是它。
+2. **S3 / Dropbox 的 Fingerprint 留空**：`SeekableSource` 不带 mtime，无法算 `<size>:<mtime>:<sha256>` 指纹。同尺寸改动靠逐片哈希兜底，不是靠指纹：S3 `verifyDoneParts` 三重校验（服务端分片大小 + ETag + 本地重算该片 MD5，MD5 缺失一律重传），同尺寸改动测试断言第二次只发 2 个 PUT（改动的片 1 + 缺失的片 3，片 2 保留），回读内容与改后文件一致；Dropbox `verifyDonePrefix` 对每个已确认的 4 MiB 块重算 SHA-256，finish 前再拿整文件 content hash 对 Stat 校验（防“finish 响应丢了但文件已提交”）。
+3. **Drive 指纹 mtime 分量为零**：Drive 的 `fingerprint()` 用 `time.Time{}`（同一原因：`SeekableSource` 无 mtime），指纹实际是 `<size>:0:<sha256(前 1 MiB)>`；OneDrive 会先 `Stat()` 取 mtime，取不到才回落零。对正确性无影响：指纹只是快筛，真正的守卫是 `verifyUploadedPrefix`——每个服务端已收的整片都要本地重算 MD5 比对，首个不符即停、从该片边界重传；`TestDriveResumeChangedFile` / `TestDriveResumeChangedHead` 均通过。
+4. **Box commit 202 上限 5 次后报错、会话保留**：`commitMaxAttempts = 5`，单次 Retry-After 等待封顶 30 秒；5 次仍是 202 时返回 `box: commit still processing after 5 attempts; session retained for retry`，Transfer 记失败、会话行保留（Meta `commit_state = "processing"`），下次重试只重发 commit、不重传分片（分片已全在服务端）。会话服务端寿命 7 天，过期后 GET 404 再重建。
+5. **HashETag 遗留分支只比 ETag、不重算本地字节**：`verifyDoneParts` 里 `HashAlgo == "etag"` 的分支只比对 ETag。S3 自身写盘只用 `HashMD5`（`resume.go:397`），该分支只可能命中旧行 / 手改行；新会话不受影响。
+6. **`transfers.go` 接线已完成（2026-11-29 晚，另行安排的接线工作）**：`executeUpload` 的续传分支现在经 `recordResumeSnapshot` 写回 Transfer（见下节“接线已完成”）。Dock 的续传字段在真实运行里不再永远为空——但显示仍只有代码级核实 + 单元测试，无真机截图，见诚实缺口。
+
+#### transfers.go 接线已完成（2026-11-29 晚）
+
+接线位置：`internal/app/transfers.go` 的 `executeUpload` 续传分支（`ResumeState` 调用点，现约 L640）+ `internal/transfer/queue.go` 新增 `Queue.RecordResume`。
+
+- `Queue.RecordResume(id, sessionID, doneParts, totalParts, partSize, resumedBytes, resumed)`：加锁取项，更新 SessionID / DoneParts / TotalParts / PartSize / ResumedBytes / Resumed 六字段 + UpdatedAt，走 `persistLocked` 落盘；未知 ID 静默 no-op；持久化错误忽略。
+- `App.recordResumeSnapshot(t, done)`（约 L569–602）：经 `a.DB.LoadSession` 取会话；ResumedBytes=done（负值钳 0），Resumed=done>0；SessionID=`s.ID`（本地会话键，绝不用 `s.RemoteID`）；PartSize=`s.PartSize`，TotalParts=`len(s.Parts)`，DoneParts 循环数 `Parts` 里 Done==true 的个数；填好后调 RecordResume 写回。静默跳过（不阻断上传）：a.DB/a.Queue 为 nil、LoadSession 出错、无会话行、s.ID 为空、!s.IsResumable()、Provider 不一致（s.Provider != "" 且与目标挂载的 ProviderKind 不同；空 Provider 按 legacy 行放行）。
+- `executeUpload`：`ResumeState` 返回 done 后、`UploadResumable` 调用前调 `recordResumeSnapshot(t, done)`（约 L642）；`UploadResumable` 成功后，若快照有效且 TotalParts>0，再调一次 RecordResume 把 DoneParts 置为 TotalParts（约 L652；驱动成功后会删会话行，LoadSession 已读不到，改按成功语义补全）。`App.Upload` 未改。
+- 上述两处待办前提的解法：数据来源走 app 层 `LoadSession`（未给 `ResumableUploader` 加新方法）；落盘走新增的 `RecordResume`（经 `persistLocked`，不是只改内存；`RecordProgress` 仍只改内存、不动）。
+- 新增测试：`internal/transfer/queue_resume_test.go`（3 个：落盘字段、重开后仍在、未知 ID）与 `internal/app/transfers_resume_test.go`（4 个：有会话记快照、无会话全零、ResumeState 有 done 但无会话全零、不可续传会话全零）。
+
+#### 验证（2026-11-29，独立验证 agent）
+
+- 版本六处一致 0.23.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行）、`mygo.json`；`react-refresh` 仍 0.17.0，`pdfjs-dist` 5.4.296、engines 行（`node >=20.15.0 || >=22.3.0`）未动。
+- `go build ./...` 通过；`go test ./...` 24 个包 ok、0 FAIL（首遍即全绿，无 flaky、无需重跑）；`make lint` 退出码 0（PATH 含 `$HOME/tools/go/bin` 与 `~/go/bin`，golangci-lint 2.15.0 实跑，0 issues；gofmt + go vet + `tsc -b` 均干净）；`npm run build` 通过，主 JS `index-ey1WhbEu.js` 535,314 字节（535.31 kB；v0.22.0 是 534.78 kB，+0.53 kB）。
+- 三二进制均报 0.23.0：linux 实跑 `--version`（desktop / agent / cli）；darwin arm64 + amd64 双架构交叉编译，`file` 确认 Mach-O 架构、`strings` 确认各含 `0.23.0`。注：首次交叉编译 darwin-amd64-desktop 时 `/tmp`（512M tmpfs，仅剩 77M）报 `no space left on device`，改放 workspace 临时目录后成功——环境问题，与产品无关。
+- visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_SLOW_LOAD=1`，均为 `VISUAL CHECK OK`，80 张截图）；抽看 `01-browse-empty.png` 与 `04-settings.png`，布局正常、无溢出。**但 visual-check 里没有 TransferDock 续传截图**：桩的 `Transfers` 恒为空，69 次截图调用无一覆盖传输坞；Dock 的续传显示只做了代码级核实（`TransferDock.tsx:110-116` 的 `typeof` 守卫），未做截图验证——见诚实缺口。
+- 本轮无新 bug：上述“与原定出入”第 1–5 项均为已核实的设计行为或遗留分支，均有测试覆盖；第 6 项的接线待办已于 2026-11-29 晚另行完成，见下两节。
+
+#### 接线验证（2026-11-29，独立验证 agent，数字以本轮实跑为准）
+
+- 代码抽查：`RecordResume` 存在且走 `persistLocked`（不只改内存）；`transfers.go` 接线两处调用（约 L642、L652）；`s.RemoteID` 未被赋给任何 Transfer 字段（全仓零命中，仅一处注释说明不用它）；`App.Upload` 未改；`browse.go` 与各家 `resume.go` 无接线引用（本轮未动）。
+- `go test ./... -count=1`：24 个包 ok、0 FAIL。注：首遍 3 个包失败（internal/app 2 个新测试、dropbox 1 个、pcloud 1 个），均为 /tmp（512M tmpfs）写满——前一工留下的交叉编译产物占了 431M；清掉后重跑全绿，失败与代码无关。
+- 新测试单跑全过：7 个（queue 3 个、app 4 个，含 2 个子测试）。
+- `make lint` 退出码 0（PATH 含 `$HOME/tools/go/bin` 与 `~/go/bin`；golangci-lint 2.15.0 实跑，0 issues；gofmt + go vet 干净）；`tsc -b` 干净（单独复核 exit 0）；`npm run build` 通过，主 JS `index-ey1WhbEu.js` 535,314 字节，与上一轮完全一致（接线是纯后端改动）。
+- 版本六处一致 0.23.0；`react-refresh` 仍 0.17.0；`pdfjs-dist` 5.4.296、engines 行（`node >=20.15.0 || >=22.3.0`）与上一轮记录一致。
+- 三二进制：darwin-arm64 交叉编译成功（desktop / agent / cli，`file` 确认 Mach-O arm64）；linux 三二进制实跑 `--version` 均报 0.23.0（desktop / agent 均 `0.23.0 (protocol 1)`、cli `0.23.0`）。
+- visual-check 默认模式通过（`VISUAL CHECK OK`，exit 0）。诚实说明：Dock 续传显示仍无真机截图——桩的 Transfers 恒为空；本轮只做了代码级核实 + 单元测试，见清单 v0.23.0 一节新增项。
+
+#### 诚实缺口（只能在用户 Mac / 真账号上验，见清单 v0.23.0 一节）
+
+- 各家真实大文件断点续传（S3 / OneDrive / Drive / Dropbox / Box，mock 只验了逻辑，真端点、真限速、真过期时间未验）；弱网中断恢复；传输坞续传显示的真机截图（visual-check 桩无传输数据，见上）。
+- S3 未完成分片会留在桶里计费：中断后未完成的多段上传须用户在桶里清理（或等生命周期规则），见清单提醒。
+- MEGA / pCloud 大文件中断后从头重传是已知行为（不支持断点续传），不是 bug。
+- v0.19.0–v0.22.0 的缺口原样保留。
+
+## 附：v0.24.0（2026-11-29，未推，与 v0.21.0/v0.22.0/v0.23.0 一起推）
+
+Agent 按任务分包（设计稿 `~/workspace/zydrive-agent-deploy/agent-per-task-bundle-design.md`，含 §7 六条裁决；部署方案 `DEPLOY-PLAN-v2-new-model.md`）。
+
+- **分包格式 v2**：`Bundle` 加 `scope`（`"agent"` 整包 / `"task"` 分包）与 `taskId`；信封与 `Bundle.Version` 同步 1→2；`DecryptBundle` 接受 1 和 2，新版写只写 2；`scope=="task"` 时校验恰好 1 个任务、`taskId==Jobs[0].ID`、挂载 ≤2 个且覆盖任务引用的盘，否则拒绝导入。整包导出保留（设置页原地不动）。
+- **桌面导出**：新增 `ExportAgentTaskBundle(ctx, agentID, jobID, passphrase)`（复用整包导出的挂载收集/加密/写盘，任务范围收窄为一个；文件名 `zy-drive-agent-bundle-task-<taskID>-<时间戳>.json`，0600；本地文件夹任务直接报错）；`DeleteEnabled=nil` 时导出结果提示“删除开关跟随 Agent 全局默认值”。同步任务页每行任务卡片加“导出到 Agent”按钮（与“立即同步 / 删除”同排），点后卡片内展开口令框（≥8 位）导出；目标 Agent 由任务的 `AgentID/RunOn` 确定；`RunOn==local` 的任务按钮置灰。
+- **Agent 侧**：`import` 从包内 `taskId` 推断身份（不加 `--task` 参数），成功首行打印 `已导入任务包：<任务名>（<taskID>）`，包文件复制归档进 `bundles/<taskID>.json`（0600，原子覆盖），再删传入的临时文件；旧整包导入后按包内任务拆包落盘（“整包进、分包存”）。新增 `package_manifests` 清单表与 `pending_cleanups` 表（迁移 v45/v46）。新增 CLI `list`（库 + bundles/ 目录 + 清单对照，不解密包；库有包无、包有库无两种标出）与 `delete --task <id>`（调度注销 → 删任务行与运行记录 → 删清单行 → 删包文件 → 按引用计数条件删网盘）。`DELETE /api/jobs/:id` 同样执行全部清理，删除不存在的任务返回 204（幂等）。共享网盘引用计数现算（`SELECT COUNT(*) FROM sync_jobs WHERE id != :jobID AND (src_mount = :m OR dst_mount = :m)`），为 0 才删网盘行 + secret + 内存句柄。一并修 `markJobRun` 复活缺口（写回前检查任务行是否仍存在）。启动时轻量对账（只读、不修，缺失/SHA 不匹配只记 warning）+ 待清理重试。文件名净化 allowlist `^[A-Za-z0-9][A-Za-z0-9_-]*$`；防误删 6 条硬规则（一次最多删一个文件、删前核对清单、绝不碰 master.key/agent.db/其他任务、对账只报告不自动删，`pending_cleanups` 除外）。含删除的计划在 Agent 上按 v0.20.0 行为：剥掉删除、只跑非删除部分、记 `DeferredDeletes`，不是直接失败。
+- **部署简化**：33 步 → 8 步。`install-zy-drive-agent.sh`（放 staging 目录 `~/workspace/zydrive-agent-deploy/`，与二进制、单元文件一起，不进仓库树；仓库里的 `deploy/agent/` 单元文件本身不动）：前置检查含真实 0.24.0 SHA（`a9726ec5…780c08`，不得照抄 0.23.0 的 `7226afe1…f96a`）、建用户、建 0700 数据目录、装二进制并验 version 含 0.24.0、仅当 env 不存在时生成令牌、装单元 + TZ drop-in、daemon-reload、只 enable 不 start、收尾输出。另有验证命令骨架 `verify-zy-drive-agent.sh`（health + 无令牌 401 + 列任务 + 手动触发 + 轮询运行记录）。不碰服务器（脚本只在本地写好，不演练上服务器）。
+- **回归测试**：分包导入校验（三项拒绝条件各一个用例：任务数≠1、taskId 不一致、挂载超 2/缺失引用）、版本 1 包仍可导入、版本 2 包写读、包归档（0600、重推覆盖、SHA 进清单）、`list` 对照两种 mismatch、`delete --task`（任务+记录+清单+包同清、其他任务不受影响、共用网盘引用计数>0保留、=0删除）、`markJobRun` 不复活已删任务、DELETE 不存在的任务返回 204、文件名净化拒绝路径穿越、桌面导出（本地任务拒绝、未知任务拒绝、nil 删除开关提示）。
+
+#### 诚实缺口（只能在用户 Mac / 真账号 / 真服务器上验，见清单 v0.24.0 一节）
+
+- 真实分包导出导入全流程（Mac 导出 → scp → 服务器 import → 归档 → 启动 → 列任务 → 手动触发 → 02:00 定时）；删任务联动——试跑阶段桌面删任务不联动 Agent（设计稿 §8 第 1 条，需远程通道接通后做；Agent 侧 DELETE 已就绪）。
+- 一键推送（远程通道未定，Tailscale / 443 反代 / SSH 转发三选一）；桌面删任务的待删 outbox、推送时全量同步对账（字段名与触发时机待定）。
+- 孤儿挂载清理本次不做（`delete --task` 后无任务再用的盘只占几行数据库）。

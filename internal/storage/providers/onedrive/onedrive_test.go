@@ -44,13 +44,14 @@ type mockSession struct {
 }
 
 type mockGraph struct {
-	mu       sync.Mutex
-	items    map[string]*mockItem
-	nextID   int
-	sessions map[string]*mockSession
-	fail429  int    // next N Graph calls fail with 429 (Retry-After: 0)
-	validTok string // accepted Bearer token
-	base     string // server URL, set after httptest.NewServer
+	mu           sync.Mutex
+	items        map[string]*mockItem
+	nextID       int
+	sessions     map[string]*mockSession
+	deletedPerms []string // permission ids RevokeShare deleted (v0.22.0)
+	fail429      int      // next N Graph calls fail with 429 (Retry-After: 0)
+	validTok     string   // accepted Bearer token
+	base         string   // server URL, set after httptest.NewServer
 	// Chunk-conflict fixtures (each fires once, then clears):
 	// chunk409Final answers the chunk that completes the file with
 	// 409 resourceModified, after writing the file.
@@ -64,9 +65,45 @@ type mockGraph struct {
 	chunk409Once   bool
 	chunk409Dead   bool
 	chunkGoneFinal bool
+	// Resume fixtures (v0.23.0): failChunkPUTsAfter, when > 0,
+	// makes every chunk PUT after the first N fail with 500
+	// without writing bytes (an interrupted upload); chunkPUTs
+	// counts the chunk PUTs the mock has seen, and
+	// sessionStatusGETs counts the session status GETs (so a
+	// test can prove a locally-expired session was rebuilt
+	// without asking the server).
+	failChunkPUTsAfter int
+	chunkPUTs          int
+	sessionStatusGETs  int
 	// delta fixture: items reported by the token=tok1 delta call.
 	deltaChanged []string // item ids
 	deltaDeleted []string // item ids reported with the deleted facet
+}
+
+// chunkPUTCount returns how many chunk PUTs the mock has seen.
+func (m *mockGraph) chunkPUTCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.chunkPUTs
+}
+
+// sessionCount returns how many upload sessions the mock still holds.
+func (m *mockGraph) sessionCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
+}
+
+// expireUploadSession deletes a server-side upload session, so the
+// next status GET answers 404 — exactly as an expired session.
+func (m *mockGraph) expireUploadSession(uploadURL string) {
+	sid := uploadURL
+	if i := strings.LastIndex(uploadURL, "/"); i >= 0 {
+		sid = uploadURL[i+1:]
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.sessions, sid)
 }
 
 func newMockGraph() *mockGraph {
@@ -111,6 +148,8 @@ func (m *mockGraph) itemJSON(it *mockItem) map[string]any {
 			"hashes":   map[string]any{"sha1Hash": fmt.Sprintf("%x", h)},
 		}
 		out["@microsoft.graph.downloadUrl"] = m.base + "/dl/" + it.id
+		// v0.22.0: the shared facet, so List/Stat carry Shared.
+		out["shared"] = map[string]any{"scope": "anonymous"}
 	}
 	if it.parentID != "" && it.parentID != "root" {
 		out["parentReference"] = map[string]any{"id": it.parentID, "path": "/drive/root:" + m.pathOf(it.parentID)}
@@ -258,6 +297,7 @@ func (m *mockGraph) serveSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		m.mu.Lock()
 		next := s.next
+		m.sessionStatusGETs++
 		m.mu.Unlock()
 		m.writeJSON(w, http.StatusOK, map[string]any{
 			"expirationDateTime": "2027-01-01T00:00:00Z",
@@ -277,6 +317,15 @@ func (m *mockGraph) serveSession(w http.ResponseWriter, r *http.Request) {
 	}
 	data, _ := io.ReadAll(r.Body)
 	m.mu.Lock()
+	m.chunkPUTs++
+	if m.failChunkPUTsAfter > 0 && m.chunkPUTs > m.failChunkPUTsAfter {
+		// Interrupted upload: the chunk is lost, the session
+		// stays. A 500 is final for putChunk (no retry), so the
+		// attempt fails with the session row still persisted.
+		m.mu.Unlock()
+		m.writeErr(w, http.StatusInternalServerError, "internalServerError", "Something went wrong.")
+		return
+	}
 	if s.buf == nil {
 		s.buf = make([]byte, total)
 		s.total = total
@@ -335,6 +384,11 @@ func (m *mockGraph) serveSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.writeJSON(w, http.StatusAccepted, map[string]any{
+		// The 202 answers a LATER expiry than createUploadSession
+		// did: every accepted chunk extends the session, so the
+		// test can pin that the driver refreshes the persisted
+		// expiry from it (v0.23.0).
+		"expirationDateTime": "2027-06-01T00:00:00Z",
 		"nextExpectedRanges": []string{fmt.Sprintf("%d-", end+1)},
 	})
 }
@@ -469,7 +523,10 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 			// Content-Range instead.
 			m.sessions[sid] = &mockSession{parentID: parentID, name: name, buf: nil}
 			m.mu.Unlock()
-			m.writeJSON(w, http.StatusOK, map[string]any{"uploadUrl": m.base + "/session/" + sid})
+			m.writeJSON(w, http.StatusOK, map[string]any{
+				"uploadUrl":          m.base + "/session/" + sid,
+				"expirationDateTime": "2027-01-01T00:00:00Z",
+			})
 			return
 		}
 		http.NotFound(w, r)
@@ -539,6 +596,22 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 			m.writeJSON(w, http.StatusOK, map[string]any{
 				"link": map[string]any{"webUrl": "https://1drv.ms/u/s!share-" + id},
 			})
+			return
+		case sub == "permissions" && r.Method == http.MethodGet:
+			// RevokeShare lists permissions and deletes the ones
+			// carrying a link. The mock returns one of each, so
+			// the test pins that only the link permission is
+			// deleted (the mock records the deleted ids).
+			m.writeJSON(w, http.StatusOK, map[string]any{"value": []any{
+				map[string]any{"id": "perm-link", "link": map[string]any{"webUrl": "https://1drv.ms/u/s!share-" + id}},
+				map[string]any{"id": "perm-user"},
+			}})
+			return
+		case strings.HasPrefix(sub, "permissions/") && r.Method == http.MethodDelete:
+			m.mu.Lock()
+			m.deletedPerms = append(m.deletedPerms, strings.TrimPrefix(sub, "permissions/"))
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 			return
 		case sub == "versions" && r.Method == http.MethodGet:
 			m.writeJSON(w, http.StatusOK, map[string]any{"value": []any{
@@ -988,8 +1061,38 @@ func TestSearchDeltaShareVersionsThumbnail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Share: %v", err)
 	}
-	if !strings.HasPrefix(link, "https://1drv.ms/") {
-		t.Fatalf("Share link=%q", link)
+	if !strings.HasPrefix(link.URL, "https://1drv.ms/") {
+		t.Fatalf("Share link=%q", link.URL)
+	}
+	if !link.ExpiresAt.IsZero() {
+		t.Fatalf("Share ExpiresAt=%v (OneDrive links have no expiry)", link.ExpiresAt)
+	}
+	// v0.22.0: createdDateTime is the creation time, the shared
+	// facet marks the file shared.
+	nodes, err := p.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	foundReport := false
+	for _, n := range nodes {
+		if n.Name != "quarterly-report.docx" {
+			continue
+		}
+		foundReport = true
+		if n.CreatedAt != "2026-01-02T03:04:05Z" || !n.Shared {
+			t.Fatalf("List node: got %+v, want CreatedAt=2026-01-02T03:04:05Z Shared=true", n)
+		}
+	}
+	if !foundReport {
+		t.Fatalf("List node: quarterly-report.docx missing from %+v", nodes)
+	}
+	// RevokeShare must delete exactly the link permission, not
+	// the plain user grant.
+	if err := p.RevokeShare(ctx, "quarterly-report.docx"); err != nil {
+		t.Fatalf("RevokeShare: %v", err)
+	}
+	if len(m.deletedPerms) != 1 || m.deletedPerms[0] != "perm-link" {
+		t.Fatalf("RevokeShare deleted permissions %v, want [perm-link]", m.deletedPerms)
 	}
 
 	versions, err := p.Versions(ctx, "quarterly-report.docx")

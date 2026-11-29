@@ -277,6 +277,7 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 		}
 		ns.RemoteID = uploadID
 		ns.RemoteKey = key
+		ns.Provider = "drime" // v0.23.0: marks the owning driver in upload_sessions.provider
 		if err := p.store.SaveSession(p.mountID, ns); err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}

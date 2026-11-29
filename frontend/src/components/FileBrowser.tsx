@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMyGo, onFileDrop } from 'mygo-runtime'
 import type { Mount, Node, Transfer } from '../mygo'
+import { events } from '../mygo'
 import { api, friendlyError, type UploadSkipped } from '../api/client'
 import { formatSize } from '../lib/format'
 import { Skeleton, useClosing } from './motion'
@@ -117,6 +118,13 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Node | null>(null)
+  // loadQuiet 读 selected 时用的镜像 ref：loadQuiet 是
+  // useCallback（后台刷新事件订阅依赖它），直接读 state 会让
+  // 它随每次选区变化重建、订阅反复重挂；ref 镜像保持它稳定。
+  const selectedRef = useRef<Node | null>(null)
+  useEffect(() => {
+    selectedRef.current = selected
+  }, [selected])
   const [checked, setChecked] = useState<Set<string>>(new Set())
   // List/grid view (v0.13.0): the choice persists in localStorage
   // (key zydrive.view), default list. Read lazily so a stored
@@ -194,18 +202,26 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
   const [newFolderError, setNewFolderError] = useState<string | null>(null)
   const [newFolderBusy, setNewFolderBusy] = useState(false)
   const [newFolderClosing, requestNewFolderClose, resetNewFolderClose] = useClosing(() => setNewFolderOpen(false))
-  // “详情”菜单项打开 Inspector 时高级页默认展开：nonce 只在
-  // 点“详情”时 +1，点别的行、手动收起后都不会误展开。
-  const [inspectorOpenNonce, setInspectorOpenNonce] = useState(0)
-  // “历史版本…”菜单项把 nonce +1：Inspector 展开高级页并
-  // 直接拉取版本列表（见 Inspector openVersionsNonce）。
-  const [versionsOpenNonce, setVersionsOpenNonce] = useState(0)
+  // “历史版本…”菜单项的一次性请求：Inspector 详情现在全部
+  // 直接展示，点它就直接拉取版本列表，不用先展开哪一步。
+  // 请求由 InspectorDetails 拉完后认领（onVersionsAutoLoaded），
+  // 这里随即清掉。
+  const [versionsAutoLoad, setVersionsAutoLoad] = useState(false)
   // 全屏预览 overlay（v0.14.0）：打开的文件在当前目录的文件
   // （不含文件夹）里的下标；切换文件时 Inspector 的选中也跟
   // 着走。overlayFiles 由 nodes 现算；目录刷新导致下标失效
   // 时 overlay 不渲染（渲染处守卫）。
   const [overlayIdx, setOverlayIdx] = useState<number | null>(null)
   const overlayFiles = sortedNodes.filter((n) => !n.isDir)
+  // loadQuiet 的镜像 ref（见 selectedRef 的注释）：overlay 按
+  // 下标渲染，刷新后排序变化/删文件会让下标错位，所以
+  // loadQuiet 按 key 重新锚定下标；下标与 key 都要镜像。
+  const overlayIdxRef = useRef<number | null>(null)
+  const overlayKeyRef = useRef<string | null>(null)
+  useEffect(() => {
+    overlayIdxRef.current = overlayIdx
+    overlayKeyRef.current = overlayIdx !== null && overlayFiles[overlayIdx] ? nodeKey(overlayFiles[overlayIdx]) : null
+  }, [overlayIdx, overlayFiles])
   const openOverlay = (n: Node) => {
     const i = overlayFiles.findIndex((x) => nodeKey(x) === nodeKey(n))
     if (i >= 0) setOverlayIdx(i)
@@ -357,19 +373,17 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
         label: '详情',
         onClick: () => {
           setSelected(single)
-          setInspectorOpenNonce((n) => n + 1)
         },
       })
       // 历史版本（v0.12.0）：只在支持的网盘上出现（Caps 规则：
       // 不支持的能力不出现，而不是灰掉点不动）。点它打开
-      // Inspector 高级页并直接拉取版本列表。
+      // Inspector 并直接拉取版本列表。
       if (!single.isDir && mount.caps.supportsVersions) {
         items.push({
           label: '历史版本…',
           onClick: () => {
             setSelected(single)
-            setInspectorOpenNonce((n) => n + 1)
-            setVersionsOpenNonce((n) => n + 1)
+            setVersionsAutoLoad(true)
           },
         })
       }
@@ -609,6 +623,85 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
     }
   }, [mount.id, ref])
 
+  // Quiet reload for browse.refreshed events (v0.22.0): the cache
+  // is already fresh — the event fires only after the background
+  // refresh wrote it — so read it without the loading skeleton
+  // and without touching selection/checked state. A background
+  // refresh must not flash the list away or disturb what the user
+  // is doing. On success a stale load error clears too (the
+  // refresh that just succeeded proves the folder reads again);
+  // on failure the old listing stays and a toast says to refresh
+  // manually.
+  const loadQuiet = useCallback(async () => {
+    try {
+      const fresh = await api.browseCached(mount.id, ref)
+      setNodes(fresh)
+      setError(null)
+      // Inspector 跟随刷新（用户 2026-11-29 定：直接刷新，不暂
+      // 缓）：选中文件还在新列表里 → 就地换成新 Node（名字、
+      // 大小、修改时间、分享状态等以新数据为准）；不在了（删
+      // 除/移走/重命名——路径型 ref 下重命名也是移走）→ 清空
+      // 选中并给一句人话提示，不留旧详情吓人。只按 nodeKey
+      // （ref 或路径）匹配，绝不只比名字。内容没变时不换对
+      // 象，免得 Inspector 白重渲染一次。（PreviewPane /
+      // InspectorDetails 的 effect 都只依赖 node.ref，ref 不变
+      // 时换对象不会重拉预览/版本；关闭动画进行中时换对象也
+      // 不影响，定时器照常把面板关掉。）
+      const sel = selectedRef.current
+      let inspectorGone = false
+      if (sel) {
+        const freshSel = fresh.find((n) => nodeKey(n) === nodeKey(sel))
+        if (freshSel) {
+          if (
+            freshSel.name !== sel.name ||
+            freshSel.size !== sel.size ||
+            freshSel.modTime !== sel.modTime ||
+            freshSel.path !== sel.path ||
+            freshSel.mime !== sel.mime ||
+            freshSel.hash !== sel.hash ||
+            freshSel.hashKind !== sel.hashKind ||
+            freshSel.storageClass !== sel.storageClass ||
+            freshSel.createdAt !== sel.createdAt ||
+            freshSel.shared !== sel.shared ||
+            freshSel.thumbUrl !== sel.thumbUrl ||
+            freshSel.isDir !== sel.isDir
+          ) {
+            setSelected(freshSel)
+          }
+        } else {
+          inspectorGone = true
+          // 正在走关闭动画也一并取消：面板已经没了，别让定时
+          // 器 300ms 后再碰一次状态。
+          if (inspectorTimer.current) {
+            clearTimeout(inspectorTimer.current)
+            inspectorTimer.current = null
+          }
+          setInspectorClosing(false)
+          setSelected(null)
+          onToast?.('该文件已被删除或移动，详情已关闭。')
+        }
+      }
+      // 全屏 overlay 同样跟随刷新：它的信息面板复用同一套
+      // InspectorInfo，节点来自 files[index]，列表刷新后自动
+      // 就是新数据；但下标会随排序变化/删文件错位，所以按
+      // key 重新锚定下标。文件不在了就关掉 overlay（Inspector
+      // 已为同一文件报过提示时不再重复报）。
+      const ovKey = overlayKeyRef.current
+      if (ovKey !== null) {
+        const sortedFresh = sortNodes(fresh, sortKey, sortDir).filter((n) => !n.isDir)
+        const newIdx = sortedFresh.findIndex((n) => nodeKey(n) === ovKey)
+        if (newIdx >= 0) {
+          if (newIdx !== overlayIdxRef.current) setOverlayIdx(newIdx)
+        } else {
+          setOverlayIdx(null)
+          if (!inspectorGone) onToast?.('该文件已被删除或移动，预览已关闭。')
+        }
+      }
+    } catch {
+      onToast?.('列表刷新失败，请手动刷新。')
+    }
+  }, [mount.id, ref, onToast, sortKey, sortDir])
+
   const [retrying, setRetrying] = useState(false)
   // 重试挂载本身（TestMount 按保存的凭证重建驱动，失败时
   // 返回真实原因），而不只是重新列目录：驱动是 nil 时重新
@@ -637,6 +730,32 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
   useEffect(() => {
     void load()
   }, [load])
+
+  // Background-refresh events (v0.22.0): Go forwards the EventBus
+  // over the single "zydrive:app-event" mygo event
+  // (cmd/desktop/mygo.go). Only the directory on screen reloads
+  // (mount + ref must both match — ev.ref is absent when the ref
+  // is the "" root, hence ?? ''); a refresh for another folder
+  // never disturbs this view. browse.error toasts — it must not
+  // setError, which would replace the still-usable cached listing
+  // with the error box. Outside a mygo window (dev shell / plain
+  // browser) there is no event source and subscribing throws;
+  // manual refresh keeps working there.
+  useEffect(() => {
+    let off: (() => void) | undefined
+    try {
+      off = events.zydriveAppEvent.on((ev) => {
+        if (ev.mountId !== mount.id || (ev.ref ?? '') !== ref) return
+        if (ev.type === 'browse.refreshed') void loadQuiet()
+        else if (ev.type === 'browse.error' && ev.message) onToast?.(ev.message)
+      })
+    } catch {
+      // No mygo event source here; manual refresh stays.
+    }
+    return () => {
+      off?.()
+    }
+  }, [mount.id, ref, loadQuiet, onToast])
 
   const openDir = (n: Node) => {
     setCrumbs([...crumbs, { name: n.name, ref: n.ref || n.path }])
@@ -923,19 +1042,24 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
             <button className="btn btn-sm" disabled={batchBusy} onClick={() => void handleBatchDownload(checkedRefs())}>
               {batchBusy ? '处理中…' : '下载到默认文件夹'}
             </button>
-            <button
-              className="btn btn-sm"
-              disabled={batchBusy || mounts.filter((m) => m.id !== mount.id).length === 0}
-              onClick={() => {
-                const others = mounts.filter((m) => m.id !== mount.id)
-                if (others.length > 0) {
-                  setCopyRefs(checkedRefs())
-                  setCopyMount(others[0])
-                }
-              }}
-            >
-              复制到…
-            </button>
+            {/* 没有别的网盘时不渲染“复制到…”——不支持的能力不
+                出现，而不是灰掉点不动（与 Inspector 的 onCopyTo
+                为空时不渲染一致）。 */}
+            {mounts.some((m) => m.id !== mount.id) && (
+              <button
+                className="btn btn-sm"
+                disabled={batchBusy}
+                onClick={() => {
+                  const others = mounts.filter((m) => m.id !== mount.id)
+                  if (others.length > 0) {
+                    setCopyRefs(checkedRefs())
+                    setCopyMount(others[0])
+                  }
+                }}
+              >
+                复制到…
+              </button>
+            )}
             <button
               className="btn btn-sm"
               disabled={batchBusy}
@@ -1041,8 +1165,8 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
           mount={mount}
           closing={inspectorClosing}
           onClose={closeInspector}
-          openAdvancedNonce={inspectorOpenNonce}
-          openVersionsNonce={versionsOpenNonce}
+          autoLoadVersions={versionsAutoLoad}
+          onVersionsAutoLoaded={() => setVersionsAutoLoad(false)}
           onChanged={() => void load()}
           onToast={onToast}
           onFullscreen={() => openOverlay(selected)}

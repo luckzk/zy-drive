@@ -235,6 +235,36 @@ func addLocalPreviewMount(t *testing.T, files map[string][]byte) (*App, string) 
 	return a, m.ID
 }
 
+// TestPreviewHumanErrorLogsRaw: PreviewURL / PreviewText on a
+// file the provider cannot stat must return a human sentence
+// ("找不到这个位置", not the raw "mem: no such file"), with the
+// raw error in the backend log.
+func TestPreviewHumanErrorLogsRaw(t *testing.T) {
+	a := newTestApp(t)
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, newMemProvider())
+	buf := captureLog(t)
+	ctx := context.Background()
+	if _, err := a.PreviewURL(ctx, "m-s3", "gone.txt"); err == nil {
+		t.Fatal("PreviewURL(missing file): want an error")
+	} else {
+		msg := err.Error()
+		if strings.Contains(msg, "mem:") || strings.Contains(msg, "no such file") {
+			t.Fatalf("PreviewURL error leaks raw provider text: %q", msg)
+		}
+		if !strings.Contains(msg, "预览失败") || !strings.Contains(msg, "找不到这个位置") {
+			t.Fatalf("PreviewURL error should be human, got %q", msg)
+		}
+	}
+	if _, err := a.PreviewText(ctx, "m-s3", "gone.txt"); err == nil {
+		t.Fatal("PreviewText(missing file): want an error")
+	} else if msg := err.Error(); !strings.Contains(msg, "预览失败") || !strings.Contains(msg, "找不到这个位置") {
+		t.Fatalf("PreviewText error should be human, got %q", msg)
+	}
+	if !strings.Contains(buf.String(), "mem: no such file") {
+		t.Fatalf("backend log must keep the raw error, got %q", buf.String())
+	}
+}
+
 func TestPreviewURLAndTextViaLocalMount(t *testing.T) {
 	png := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01}
 	big := make([]byte, previewTextLimit+100)

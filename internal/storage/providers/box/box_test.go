@@ -37,12 +37,13 @@ type mockEntry struct {
 }
 
 type mockSession struct {
-	id       string
-	folderID string
-	fileName string
-	fileSize int64
-	partSize int64
-	parts    map[int][]byte // by part number (1-based)
+	id        string
+	folderID  string
+	fileName  string
+	fileSize  int64
+	partSize  int64
+	parts     map[int][]byte // by part number (1-based)
+	expiresAt time.Time
 }
 
 type mockBox struct {
@@ -53,6 +54,21 @@ type mockBox struct {
 	validTok string
 	used     int64
 	total    int64
+	// Resume-test controls (v0.23.0): partPUTs counts successful
+	// + failed part PUTs; failPartPUTsAfter fails every part PUT
+	// after the first N (0 = never fail); commit202Remaining
+	// answers that many commits with 202 + Retry-After: 0 before
+	// a real commit; nextSessionExpiresAt overrides the expiry
+	// of the next created session (zero = +7d); abortCount counts
+	// DELETE session calls; lastSessionID is the most recently
+	// created session id.
+	partPUTs             int
+	failPartPUTsAfter    int
+	abortCount           int
+	commit202Remaining   int
+	commitAttempts       int
+	nextSessionExpiresAt time.Time
+	lastSessionID        string
 }
 
 func newMockBox() *mockBox {
@@ -85,7 +101,10 @@ func (m *mockBox) addEntry(name, typ, parentID string, content []byte) *mockEntr
 func (m *mockBox) itemJSON(e *mockEntry) map[string]any {
 	return map[string]any{
 		"id": e.id, "type": e.typ, "name": e.name, "size": e.size,
-		"modified_at": e.modifiedAt, "sha1": e.sha1,
+		"modified_at": e.modifiedAt, "created_at": "2026-11-20T00:00:00Z", "sha1": e.sha1,
+		// v0.22.0: a shared link on every mock entry, so List
+		// carries Shared.
+		"shared_link": map[string]any{"url": "https://box.test/s/" + e.id},
 	}
 }
 
@@ -130,6 +149,12 @@ func (m *mockBox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(p, "/upload/2.0/files/content") && r.Method == http.MethodPost:
 		m.handleDirectUpload(w, r)
+	case strings.HasPrefix(p, "/upload/2.0/files/upload_sessions") && r.Method == http.MethodGet:
+		if strings.HasSuffix(p, "/parts") {
+			m.handleListParts(w, r)
+		} else {
+			m.handleGetSession(w, r)
+		}
 	case strings.HasPrefix(p, "/upload/2.0/files/upload_sessions") && r.Method == http.MethodPost && strings.HasSuffix(p, "/commit"):
 		m.handleCommit(w, r)
 	case strings.HasPrefix(p, "/upload/2.0/files/upload_sessions") && r.Method == http.MethodPost:
@@ -144,12 +169,20 @@ func (m *mockBox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleMkdir(w, r)
 	case strings.HasPrefix(p, "/2.0/files/") && strings.HasSuffix(p, "/content") && r.Method == http.MethodGet:
 		m.handleDownload(w, r)
-	case strings.HasPrefix(p, "/2.0/files/") && strings.HasSuffix(p, "/shared_links") && r.Method == http.MethodPost:
-		m.handleShare(w, r)
 	case strings.HasPrefix(p, "/2.0/files/") && r.Method == http.MethodGet:
 		m.handleGetFile(w, r)
 	case strings.HasPrefix(p, "/2.0/files/") && r.Method == http.MethodPut:
-		m.handleRenameFile(w, r)
+		// PUT /2.0/files/{id} serves two real endpoints: a body
+		// carrying "shared_link" is Share/RevokeShare, anything
+		// else is a rename/move. Peek at the body (restoring it
+		// for the handler) to dispatch.
+		data, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		if strings.Contains(string(data), `"shared_link"`) {
+			m.handleShare(w, r)
+		} else {
+			m.handleRenameFile(w, r)
+		}
 	case strings.HasPrefix(p, "/2.0/files/") && r.Method == http.MethodDelete:
 		m.handleDeleteFile(w, r)
 	case strings.HasPrefix(p, "/2.0/folders/") && r.Method == http.MethodGet:
@@ -325,15 +358,82 @@ func (m *mockBox) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	defer m.mu.Unlock()
 	m.nextID++
 	id := fmt.Sprintf("sess-%d", m.nextID)
+	expiresAt := m.nextSessionExpiresAt
+	m.nextSessionExpiresAt = time.Time{}
+	if expiresAt.IsZero() {
+		expiresAt = time.Now().Add(7 * 24 * time.Hour)
+	}
+	m.lastSessionID = id
 	// Fixed 8 MiB part size, like production.
 	m.sessions[id] = &mockSession{
 		id: id, folderID: body.FolderID, fileName: body.FileName,
 		fileSize: body.FileSize, partSize: 8 << 20, parts: map[int][]byte{},
+		expiresAt: expiresAt,
 	}
 	totalParts := int((body.FileSize + (8 << 20) - 1) / (8 << 20))
 	m.writeJSON(w, http.StatusCreated, map[string]any{
 		"id": id, "part_size": 8 << 20, "total_parts": totalParts,
-		"session_expires_at": time.Now().Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		"session_expires_at": expiresAt.Format(time.RFC3339),
+	})
+}
+
+func (m *mockBox) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/upload/2.0/files/upload_sessions/")
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		m.writeErr(w, http.StatusNotFound, "not_found", "unknown session")
+		return
+	}
+	m.writeJSON(w, http.StatusOK, map[string]any{
+		"id": id, "part_size": s.partSize,
+		"total_parts":         int((s.fileSize + s.partSize - 1) / s.partSize),
+		"num_parts_processed": len(s.parts),
+		"session_expires_at":  s.expiresAt.Format(time.RFC3339),
+	})
+}
+
+func (m *mockBox) handleListParts(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/upload/2.0/files/upload_sessions/"), "/parts")
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		m.writeErr(w, http.StatusNotFound, "not_found", "unknown session")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 1000
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	m.mu.Lock()
+	var nums []int
+	for n := range s.parts {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	var entries []map[string]any
+	for _, n := range nums {
+		data := s.parts[n]
+		start := int64(n-1) * s.partSize
+		entries = append(entries, map[string]any{
+			"part_id": fmt.Sprintf("part-%d", n),
+			"offset":  start, "size": len(data),
+			"sha1": fmt.Sprintf("%x", sha1.Sum(data)),
+		})
+	}
+	m.mu.Unlock()
+	end := offset + limit
+	if end > len(entries) {
+		end = len(entries)
+	}
+	if offset > len(entries) {
+		offset = len(entries)
+	}
+	m.writeJSON(w, http.StatusOK, map[string]any{
+		"total_count": len(entries), "entries": entries[offset:end],
 	})
 }
 
@@ -344,6 +444,17 @@ func (m *mockBox) handlePutPart(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 	if !ok {
 		m.writeErr(w, http.StatusNotFound, "not_found", "unknown session")
+		return
+	}
+	// Resume-test fault injection: fail every part PUT after the
+	// first failPartPUTsAfter (0 = never fail).
+	m.mu.Lock()
+	m.partPUTs++
+	nth := m.partPUTs
+	failAfter := m.failPartPUTsAfter
+	m.mu.Unlock()
+	if failAfter > 0 && nth > failAfter {
+		m.writeErr(w, http.StatusInternalServerError, "mock_failure", "mock: part PUT failed")
 		return
 	}
 	data, _ := io.ReadAll(r.Body)
@@ -381,6 +492,19 @@ func (m *mockBox) handlePutPart(w http.ResponseWriter, r *http.Request) {
 
 func (m *mockBox) handleCommit(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/upload/2.0/files/upload_sessions/"), "/commit")
+	m.mu.Lock()
+	m.commitAttempts++
+	if m.commit202Remaining > 0 {
+		m.commit202Remaining--
+		m.mu.Unlock()
+		// 202 Accepted: parts not ready yet. Retry-After: 0 so
+		// tests retry immediately; the session and its parts
+		// stay put.
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	m.mu.Unlock()
 	var body struct {
 		Parts []struct {
 			PartID string `json:"part_id"`
@@ -424,6 +548,7 @@ func (m *mockBox) handleCommit(w http.ResponseWriter, r *http.Request) {
 func (m *mockBox) handleAbortSession(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/upload/2.0/files/upload_sessions/")
 	m.mu.Lock()
+	m.abortCount++
 	delete(m.sessions, id)
 	m.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
@@ -558,14 +683,18 @@ func (m *mockBox) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *mockBox) handleShare(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/2.0/files/"), "/shared_links")
-	if e := m.entryByID(id); e == nil || e.typ != "file" {
-		m.writeErr(w, http.StatusNotFound, "not_found", "no such file")
+	// Real Box endpoint: PUT /2.0/files/{id} with
+	// {"shared_link": {"access": "open"}} (Share) or
+	// {"shared_link": null} (RevokeShare). There is no
+	// /shared_links endpoint. The response is the file object,
+	// whose shared_link.url is the link — itemJSON always
+	// carries one for mock entries.
+	id := strings.TrimPrefix(r.URL.Path, "/2.0/files/")
+	if e := m.entryByID(id); e != nil && e.typ == "file" {
+		m.writeJSON(w, http.StatusOK, m.itemJSON(e))
 		return
 	}
-	m.writeJSON(w, http.StatusOK, map[string]any{
-		"shared_link": map[string]any{"url": "https://box.test/s/" + id},
-	})
+	m.writeErr(w, http.StatusNotFound, "not_found", "no such file")
 }
 
 // --- tests ---
@@ -690,11 +819,38 @@ func TestBoxShare(t *testing.T) {
 	mock.addEntry("shared.pdf", "file", "0", []byte("pdf"))
 	p, srv := newTestProvider(t, mock)
 	defer srv.Close()
-	link, err := p.ShareLink(t.Context(), "shared.pdf")
+	// Share PUTs /2.0/files/{id} with {"shared_link":
+	// {"access": "open"}} and reads shared_link.url off the
+	// returned file object — there is no /shared_links endpoint.
+	info, err := p.Share(t.Context(), "shared.pdf")
 	if err != nil {
-		t.Fatalf("ShareLink: %v", err)
+		t.Fatalf("Share: %v", err)
 	}
-	if link != "https://box.test/s/1" {
-		t.Fatalf("ShareLink: got %q, want https://box.test/s/1", link)
+	if info.URL != "https://box.test/s/1" {
+		t.Fatalf("Share: got %q, want https://box.test/s/1", info.URL)
+	}
+	if !info.ExpiresAt.IsZero() {
+		t.Fatalf("Share ExpiresAt=%v (Box links have no expiry)", info.ExpiresAt)
+	}
+	// Sharing again is idempotent on Box: same link, no error.
+	again, err := p.Share(t.Context(), "shared.pdf")
+	if err != nil {
+		t.Fatalf("second Share: %v", err)
+	}
+	if again.URL != info.URL {
+		t.Fatalf("second Share: got %q, want %q", again.URL, info.URL)
+	}
+	// v0.22.0: created_at and shared_link flow into the node.
+	nodes, err := p.List(t.Context(), "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].CreatedAt != "2026-11-20T00:00:00Z" || !nodes[0].Shared {
+		t.Fatalf("List node: got %+v, want CreatedAt=2026-11-20T00:00:00Z Shared=true", nodes)
+	}
+	// RevokeShare PUTs {"shared_link": null}; the mock's PUT
+	// file handler answers it with the file JSON.
+	if err := p.RevokeShare(t.Context(), "shared.pdf"); err != nil {
+		t.Fatalf("RevokeShare: %v", err)
 	}
 }

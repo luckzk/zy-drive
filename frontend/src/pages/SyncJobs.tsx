@@ -14,7 +14,8 @@
 // Jobs are persisted in SQLite via listSyncJobs/saveSyncJob. There is
 // no demo data: an empty list is an honest empty state.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, Mount, Plan, RunResponse, SyncJob } from '../mygo'
+import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, ExportResult, Mount, Plan, RunResponse, SyncJob } from '../mygo'
+import { events } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { directionLabel, formatSize, formatTime, newId, runOnLabel } from '../lib/format'
 import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
@@ -1010,6 +1011,15 @@ export default function SyncJobsPage({
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [highlightId, setHighlightId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  // Per-task bundle export (v0.24.0): which card has its passphrase
+  // panel open, the typed passphrase, busy state, and the last
+  // result/error per job. The target Agent comes from the job
+  // itself; a local job's button is disabled (nothing to export).
+  const [exportOpenId, setExportOpenId] = useState<string | null>(null)
+  const [exportPass, setExportPass] = useState('')
+  const [exportBusyId, setExportBusyId] = useState<string | null>(null)
+  const [exportResult, setExportResult] = useState<Record<string, ExportResult>>({})
+  const [exportError, setExportError] = useState<Record<string, string>>({})
   // New-job compare default, from Settings → 同步默认 (falls back to
   // size+time when settings can't be read, e.g. dev shell).
   const [defaultCompare, setDefaultCompare] = useState<SyncJob['compare']>('size+time')
@@ -1218,6 +1228,53 @@ export default function SyncJobsPage({
     }
   }, [])
 
+  // Quiet reload for job.done / job.failed events (v0.22.0):
+  // same listing, no page skeleton — a background completion
+  // must not flash the page away.
+  const loadQuiet = useCallback(async () => {
+    try {
+      setJobs(await api.listSyncJobs())
+    } catch {
+      // Keep the old list; the next visit reloads it.
+    }
+  }, [])
+
+  // Sync completion events (v0.22.0): the same
+  // "zydrive:app-event" mygo event as browse refreshes
+  // (cmd/desktop/mygo.go). A job run from this page ("立即同步")
+  // already reports inline with its counts in doRunNow, so its
+  // event is skipped — otherwise the generic line would
+  // overwrite the detailed one. Runs started elsewhere (Agent,
+  // scheduled) have no inline reporter: reload the list (+ the
+  // open run history, the source of truth for the failure reason
+  // — job.failed's message is the raw engine error and is never
+  // shown verbatim) and leave an info line naming the job.
+  // Outside a mygo window there is no event source and
+  // subscribing throws; the page still reloads on visit.
+  useEffect(() => {
+    let off: (() => void) | undefined
+    try {
+      off = events.zydriveAppEvent.on((ev) => {
+        if (ev.type !== 'job.done' && ev.type !== 'job.failed') return
+        const job = jobs.find((j) => j.id === ev.jobId)
+        if (!job || runningId === job.id) return
+        void loadQuiet()
+        if (runsOpenId === job.id) void loadRuns(job.id)
+        onRan()
+        setInfo(
+          ev.type === 'job.done'
+            ? `同步任务“${job.name}”已完成。`
+            : `同步任务“${job.name}”失败了，原因见下方运行记录。`,
+        )
+      })
+    } catch {
+      // No mygo event source here; the page still reloads on visit.
+    }
+    return () => {
+      off?.()
+    }
+  }, [jobs, runningId, runsOpenId, loadQuiet, loadRuns, onRan])
+
   const deleteJob = async (job: SyncJob) => {
     try {
       await api.deleteSyncJob(job.id)
@@ -1226,6 +1283,34 @@ export default function SyncJobsPage({
       if (expandedId === job.id) setExpandedId(null)
     } catch (e) {
       setError(friendlyError(e))
+    }
+  }
+
+  // Export this one task as an encrypted bundle for its Agent
+  // (v0.24.0 per-task model): the file lands next to the other
+  // exports (Settings → DownloadDir), 0600, named
+  // zy-drive-agent-bundle-task-<taskID>-<timestamp>.json — scp it
+  // to the server and import it there. Same passphrase rules as
+  // the whole-Agent export (≥8 chars).
+  const doExportTask = async (job: SyncJob) => {
+    if (exportPass.trim().length < 8) {
+      setExportError((prev) => ({ ...prev, [job.id]: '口令至少 8 位：配置包里有网盘凭证，口令太短不安全。' }))
+      return
+    }
+    setExportBusyId(job.id)
+    setExportError((prev) => {
+      const next = { ...prev }
+      delete next[job.id]
+      return next
+    })
+    try {
+      const res = await api.exportAgentTaskBundle(job.agentId ?? '', job.id, exportPass.trim())
+      if (!res) throw new Error('导出失败：后端没有返回文件路径。')
+      setExportResult((prev) => ({ ...prev, [job.id]: res }))
+    } catch (e) {
+      setExportError((prev) => ({ ...prev, [job.id]: friendlyError(e) }))
+    } finally {
+      setExportBusyId(null)
     }
   }
 
@@ -1334,6 +1419,17 @@ export default function SyncJobsPage({
               </button>
               <button
                 className="btn btn-sm"
+                title={job.runOn === 'local' ? '本机上跑的任务不用导出到 Agent' : '把这个任务单独导出成加密配置包，传到 Agent 上导入'}
+                disabled={job.runOn === 'local'}
+                onClick={() => {
+                  setExportOpenId(exportOpenId === job.id ? null : job.id)
+                  setExportPass('')
+                }}
+              >
+                导出到 Agent
+              </button>
+              <button
+                className="btn btn-sm"
                 onClick={() => {
                   const open = runsOpenId !== job.id
                   setRunsOpenId(open ? job.id : null)
@@ -1357,6 +1453,37 @@ export default function SyncJobsPage({
                 </button>
               )}
             </div>
+            <Accordion open={exportOpenId === job.id}>
+              <div className="accordion">
+                <p className="muted" style={{ fontSize: 12, margin: '4px 0 8px' }}>
+                  只导出“{job.name}”这一个任务（+ 它用到的网盘），加密配置包。导出后用 scp 传到服务器，再用 Agent 的 import 命令导入；导入后包归档在 Agent 上，任务在包就在。
+                </p>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="配置包口令（至少 8 位）"
+                    value={exportPass}
+                    autoComplete="off"
+                    onChange={(e) => setExportPass(e.target.value)}
+                    style={{ width: 220 }}
+                  />
+                  <button className="btn-primary btn-sm" disabled={exportBusyId === job.id} onClick={() => void doExportTask(job)}>
+                    {exportBusyId === job.id ? '导出中…' : '导出'}
+                  </button>
+                  <button className="btn btn-sm" onClick={() => setExportOpenId(null)}>
+                    收起
+                  </button>
+                </div>
+                {exportError[job.id] && <div className="error-box" style={{ marginTop: 8 }}>{exportError[job.id]}</div>}
+                {exportResult[job.id] && (
+                  <div className="notice-box" style={{ marginTop: 8, borderColor: 'var(--brand)' }}>
+                    已导出到：{exportResult[job.id].path}
+                    {exportResult[job.id].note ? `（${exportResult[job.id].note}）` : ''}
+                  </div>
+                )}
+              </div>
+            </Accordion>
             <Accordion open={expandedId === job.id}>
               <div className="accordion">
                 <SyncJobEditor

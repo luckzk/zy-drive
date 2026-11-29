@@ -23,7 +23,12 @@ type uploadSessionRow struct {
 
 // SaveSession upserts one resumable-upload session. The caller
 // (Drime driver) saves after every part completes, so a crash
-// between parts loses at most the part in flight.
+// between parts loses at most the part in flight. Besides the
+// v0.9.1 columns it persists the v0.23.0 columns: provider,
+// session_blob (Session.Meta as one JSON object), chunk_size
+// (Session.PartSize — the part size the session was created
+// with), fingerprint, expires_at (NULL when Session.ExpiresAt
+// is nil) and status ('active' when Session.Status is empty).
 func (db *DB) SaveSession(mountID string, s *upload.Session) error {
 	row, err := json.Marshal(uploadSessionRow{
 		SessionID: s.ID,
@@ -34,29 +39,61 @@ func (db *DB) SaveSession(mountID string, s *upload.Session) error {
 	if err != nil {
 		return err
 	}
+	meta := "{}"
+	if len(s.Meta) > 0 {
+		raw, err := json.Marshal(s.Meta)
+		if err != nil {
+			return err
+		}
+		meta = string(raw)
+	}
+	var expiresAt any
+	if s.ExpiresAt != nil {
+		expiresAt = s.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	status := s.Status
+	if status == "" {
+		status = upload.SessionActive
+	}
 	_, err = db.SQL.Exec(`
-		INSERT INTO upload_sessions (mount_id, ref, size, session_id, remote_id, remote_key, parts_json, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO upload_sessions (mount_id, ref, size, session_id, remote_id, remote_key, parts_json, updated_at,
+			provider, session_blob, chunk_size, fingerprint, expires_at, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (mount_id, ref, size) DO UPDATE SET
 			session_id = excluded.session_id,
 			remote_id = excluded.remote_id,
 			remote_key = excluded.remote_key,
 			parts_json = excluded.parts_json,
-			updated_at = excluded.updated_at`,
-		mountID, s.Ref, s.TotalSize, s.ID, s.RemoteID, s.RemoteKey, string(row), time.Now().UTC().Format(time.RFC3339Nano))
+			updated_at = excluded.updated_at,
+			provider = excluded.provider,
+			session_blob = excluded.session_blob,
+			chunk_size = excluded.chunk_size,
+			fingerprint = excluded.fingerprint,
+			expires_at = excluded.expires_at,
+			status = excluded.status`,
+		mountID, s.Ref, s.TotalSize, s.ID, s.RemoteID, s.RemoteKey, string(row), time.Now().UTC().Format(time.RFC3339Nano),
+		s.Provider, meta, s.PartSize, s.Fingerprint, expiresAt, status)
 	return err
 }
 
 // LoadSession returns the stored session for (mountID, ref, size),
 // or (nil, nil) when there is none — the normal "nothing to
-// resume" case, not an error.
+// resume" case, not an error. Rows written before v0.23.0 load
+// with the new fields at their defaults (Provider "", Meta nil,
+// Fingerprint "", ExpiresAt nil, Status "active"); the part size
+// comes from chunk_size when it is > 0, otherwise — as before —
+// from the first part in parts_json.
 func (db *DB) LoadSession(mountID, ref string, size int64) (*upload.Session, error) {
-	var raw string
+	var raw, provider, blob, fingerprint, status string
 	var sessionID, remoteID, remoteKey string
+	var chunkSize int64
+	var expiresAt sql.NullString
 	err := db.SQL.QueryRow(`
-		SELECT session_id, remote_id, remote_key, parts_json
+		SELECT session_id, remote_id, remote_key, parts_json,
+			provider, session_blob, chunk_size, fingerprint, expires_at, status
 		FROM upload_sessions WHERE mount_id = ? AND ref = ? AND size = ?`,
-		mountID, ref, size).Scan(&sessionID, &remoteID, &remoteKey, &raw)
+		mountID, ref, size).Scan(&sessionID, &remoteID, &remoteKey, &raw,
+		&provider, &blob, &chunkSize, &fingerprint, &expiresAt, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -67,8 +104,8 @@ func (db *DB) LoadSession(mountID, ref string, size int64) (*upload.Session, err
 	if err := json.Unmarshal([]byte(raw), &row); err != nil {
 		return nil, err
 	}
-	partSize := int64(0)
-	if len(row.Parts) > 0 {
+	partSize := chunkSize
+	if partSize <= 0 && len(row.Parts) > 0 {
 		partSize = row.Parts[0].Size
 	}
 	s, err := upload.NewSession(sessionID, ref, size, partSize)
@@ -78,6 +115,26 @@ func (db *DB) LoadSession(mountID, ref string, size int64) (*upload.Session, err
 	s.RemoteID = remoteID
 	s.RemoteKey = remoteKey
 	s.Parts = row.Parts
+	s.Provider = provider
+	s.Fingerprint = fingerprint
+	if status == "" {
+		status = upload.SessionActive
+	}
+	s.Status = status
+	if blob != "" && blob != "{}" {
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(blob), &meta); err != nil {
+			return nil, err
+		}
+		s.Meta = meta
+	}
+	if expiresAt.Valid && expiresAt.String != "" {
+		if t, err := time.Parse(time.RFC3339Nano, expiresAt.String); err != nil {
+			return nil, err
+		} else {
+			s.ExpiresAt = &t
+		}
+	}
 	return s, nil
 }
 

@@ -110,6 +110,16 @@ type Mount struct {
 	// column — the same precedent as ProxyRef / "proxy_ref".
 	// Memory-only, filled from the config map on load.
 	MountEnabled bool `json:"mountEnabled"`
+	// SearchLive is the per-mount live-search switch (§21,
+	// v0.21.0): whether this mount may be searched live
+	// (server-side) by cross-mount search. Persisted in the
+	// mount's config map as "search_live" ("1"/"0", missing =
+	// on), never as a mounts-table column — the same
+	// precedent as MountEnabled / "mount_enabled".
+	// Memory-only, filled from the config map on load; the
+	// Settings page reads it straight off the Mount, so the
+	// switch it shows is the persisted value, never a guess.
+	SearchLive bool `json:"searchLive"`
 	// Verified is whether the mount passed a connection probe at
 	// least once (C, one-page form): mounts saved from the wizard
 	// after a passed test are verified; mounts saved without a

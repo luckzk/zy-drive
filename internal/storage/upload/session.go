@@ -8,42 +8,181 @@ package upload
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
+	"strconv"
 	"sync"
+	"time"
 )
 
-// PartState is one uploaded chunk. MD5 is the hex MD5 of the
-// part's bytes as they were sent (recorded BEFORE the PUT, so a
-// crash between PUT and MarkDone still leaves a verifiable
-// record): on resume the driver re-hashes the local range and
-// only trusts a server-reported part when the hashes match, so a
-// file edited in place between attempts (same size, different
-// bytes) can never silently mix old and new parts. The server's
-// ETag is NOT used for this check — its format is provider-
-// defined (R2 returns an MD5, others may not), and the local MD5
-// works either way. Empty MD5 means "unverified": re-upload.
+// Hash algorithm identifiers for PartState.HashAlgo — the
+// algorithm that produced the value in PartState.MD5. The
+// per-part hash is driver-defined (v0.23.0): Drime records an
+// MD5, Box a SHA-1 (required by its commit call), Dropbox its
+// content hash (SHA-256 over the concatenated per-block
+// SHA-256s), S3 the part ETag (which for a part IS its MD5, so
+// drivers may store either — they must set HashAlgo to match
+// what they stored). OneDrive needs no per-part hash (the
+// server tracks byte ranges) and leaves both fields empty.
+// MEGA chunk MACs are not hashes: they live in Session.Meta,
+// not here. An empty HashAlgo means HashMD5 — that is what
+// every row written before v0.23.0 carries.
+const (
+	HashMD5     = "md5"
+	HashSHA1    = "sha1"
+	HashSHA256  = "sha256"
+	HashDropbox = "dropbox-content-hash"
+	HashETag    = "etag"
+)
+
+// Session lifecycle states (upload_sessions.status, v0.23.0).
+// Only SessionActive resumes: a leftover SessionDone row must
+// never resume (success deletes the row; "done" exists only
+// for a driver that marks before deleting), SessionExpired /
+// SessionAbandoned rows are kept for diagnosis and likewise
+// never resume. LoadSession returns the row as stored; the
+// caller checks IsResumable.
+const (
+	SessionActive    = "active"
+	SessionDone      = "done"
+	SessionExpired   = "expired"
+	SessionAbandoned = "abandoned"
+)
+
+// PartState is one uploaded chunk. MD5 is the hex per-part hash
+// of the part's bytes as they were sent, in the algorithm named
+// by HashAlgo (the field keeps its historical name: Drime uses
+// MD5, and every row written before v0.23.0 stores an MD5
+// here). It is recorded BEFORE the PUT, so a crash between PUT
+// and MarkDone still leaves a verifiable record: on resume the
+// driver re-hashes the local range and only trusts a
+// server-reported part when the hashes match, so a file edited
+// in place between attempts (same size, different bytes) can
+// never silently mix old and new parts. The server's ETag is
+// NOT used for this check unless the driver stored it as the
+// hash (HashAlgo == HashETag, S3) — its format is otherwise
+// provider-defined (R2 returns an MD5, others may not), and
+// the local hash works either way. Empty MD5 means
+// "unverified": re-upload.
 type PartState struct {
 	Number int    `json:"number"`
 	Size   int64  `json:"size"`
 	ETag   string `json:"etag,omitempty"`
 	Done   bool   `json:"done"`
 	MD5    string `json:"md5,omitempty"`
+	// HashAlgo names the algorithm behind MD5 (see the Hash*
+	// constants). Empty means HashMD5. Added v0.23.0; old
+	// parts_json without it still loads as MD5.
+	HashAlgo string `json:"hashAlgo,omitempty"`
 }
 
 // Session is a resumable upload. Drivers translate it to their own
 // session API (S3 MultipartUploadId, Dropbox upload_session_id,
 // Drive resumable URI, OneDrive uploadSession URL).
 type Session struct {
-	ID        string      `json:"id"`
-	Ref       string      `json:"ref"`
+	ID  string `json:"id"`
+	Ref string `json:"ref"`
+	// PartSize is the chunk size the session was created with,
+	// persisted in upload_sessions.chunk_size (v0.23.0; older
+	// rows derive it from Parts[0].Size on load). A stored
+	// session whose PartSize differs from the driver's current
+	// part size must be discarded and rebuilt, never resumed.
 	PartSize  int64       `json:"partSize"`
 	TotalSize int64       `json:"totalSize"`
 	Parts     []PartState `json:"parts"`
 	RemoteID  string      `json:"remoteId,omitempty"`  // driver-side session handle (Drime uploadId)
 	RemoteKey string      `json:"remoteKey,omitempty"` // driver-side object key (Drime S3 key)
 
+	// Provider is the driver that owns the session ("drime",
+	// "s3", "onedrive", ...), persisted in
+	// upload_sessions.provider. "" on rows written before
+	// v0.23.0. A driver must only resume a session whose
+	// Provider is its own name (or empty, for legacy Drime
+	// rows); a session owned by another driver is never
+	// resumed, even on the same mount.
+	Provider string `json:"provider,omitempty"`
+	// ExpiresAt is the server-side expiry of the upload
+	// session, persisted in upload_sessions.expires_at
+	// (RFC 3339). Nil means no known expiry (Drime, S3,
+	// MEGA). A driver must treat a past ExpiresAt as dead:
+	// delete the row and start a fresh session, exactly like
+	// a server-reported "unknown session".
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	// Fingerprint is the resume fingerprint of the source
+	// file, persisted in upload_sessions.fingerprint (see
+	// ComputeFingerprint): resume only when the current file
+	// recomputes to the same value. "" on rows written before
+	// v0.23.0 — those rows skip the fingerprint check and
+	// rely on the per-part hash verification, as before.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Meta is driver-specific extra session state, persisted
+	// as one JSON object in upload_sessions.session_blob.
+	// Keys are driver-defined; values must be JSON-able and
+	// must never hold secrets (no tokens, no keys). Known
+	// uses, by driver: OneDrive "expirationDateTime" (the
+	// raw server value; also mirrored in ExpiresAt), Box
+	// "partSize" + "parts" (committed part list), S3
+	// "etagList" (part number -> ETag, for Complete), MEGA
+	// "chunkMacs" (per-chunk MAC chain). Drivers read their
+	// own keys back with MetaValue and type-assert (JSON
+	// round-trips numbers as float64 — store integers as
+	// strings or decode via encoding/json into a struct).
+	Meta map[string]any `json:"meta,omitempty"`
+	// Status is the session lifecycle state (see the
+	// Session* constants), persisted in
+	// upload_sessions.status. "" reads as SessionActive.
+	// Only SessionActive resumes.
+	Status string `json:"status,omitempty"`
+
 	mu sync.Mutex
+}
+
+// ComputeFingerprint builds the resume fingerprint for a file:
+// "<size>:<mtimeUnixNano>:<sha256hex>", where the hash covers
+// head — the first up to 1 MiB of the file as the caller read
+// it. Two files with the same size but different bytes (or a
+// different mtime) fingerprint differently, so a same-size edit
+// between attempts can never resume into a corrupt mix. The
+// caller passes head = first min(1 MiB, size) bytes; hashing
+// only the head keeps the check cheap on multi-gigabyte files
+// (the per-part hashes still verify every byte on resume).
+func ComputeFingerprint(size int64, modTime time.Time, head []byte) string {
+	sum := sha256.Sum256(head)
+	return strconv.FormatInt(size, 10) + ":" +
+		strconv.FormatInt(modTime.UnixNano(), 10) + ":" +
+		hex.EncodeToString(sum[:])
+}
+
+// IsResumable reports whether this session may be resumed:
+// Status empty (pre-v0.23.0 rows) or SessionActive. Any other
+// status — done, expired, abandoned — must be treated as "no
+// session": delete the row (or leave it for diagnosis) and
+// start fresh.
+func (s *Session) IsResumable() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Status == "" || s.Status == SessionActive
+}
+
+// SetMeta stores one driver-specific extra (see Session.Meta).
+// It creates the map on first use.
+func (s *Session) SetMeta(key string, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Meta == nil {
+		s.Meta = map[string]any{}
+	}
+	s.Meta[key] = value
+}
+
+// MetaValue returns one driver-specific extra (see Session.Meta).
+func (s *Session) MetaValue(key string) (any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Meta[key]
+	return v, ok
 }
 
 // Store persists upload sessions across restarts. Keys are
@@ -85,21 +224,31 @@ func (s *Session) MarkDone(number int, etag string) {
 	}
 }
 
-// SetPartMD5 records the MD5 of a part's bytes before it is sent,
-// so a crash between the PUT and MarkDone still leaves a
-// verifiable record. Done is left untouched.
-func (s *Session) SetPartMD5(number int, md5sum string) {
+// SetPartHash records the per-part hash of a part's bytes
+// before it is sent, in the algorithm named by algo (see the
+// Hash* constants), so a crash between the PUT and MarkDone
+// still leaves a verifiable record. Done is left untouched.
+func (s *Session) SetPartHash(number int, algo, hash string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.Parts {
 		if s.Parts[i].Number == number {
-			s.Parts[i].MD5 = md5sum
+			s.Parts[i].HashAlgo = algo
+			s.Parts[i].MD5 = hash
 		}
 	}
 }
 
+// SetPartMD5 records the MD5 of a part's bytes before it is sent,
+// so a crash between the PUT and MarkDone still leaves a
+// verifiable record. Done is left untouched.
+func (s *Session) SetPartMD5(number int, md5sum string) {
+	s.SetPartHash(number, HashMD5, md5sum)
+}
+
 // MarkUploaded records a completed part together with the MD5 of
-// the bytes that were sent (see PartState.MD5).
+// the bytes that were sent (see PartState.MD5). A part with no
+// HashAlgo yet is recorded as HashMD5.
 func (s *Session) MarkUploaded(number int, etag, md5sum string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,6 +257,9 @@ func (s *Session) MarkUploaded(number int, etag, md5sum string) {
 			s.Parts[i].Done = true
 			s.Parts[i].ETag = etag
 			s.Parts[i].MD5 = md5sum
+			if s.Parts[i].HashAlgo == "" {
+				s.Parts[i].HashAlgo = HashMD5
+			}
 		}
 	}
 }

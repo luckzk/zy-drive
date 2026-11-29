@@ -326,7 +326,7 @@ func (c *fakeClient) Delete(n megaNode, destroy bool) error {
 	return nil
 }
 
-func (c *fakeClient) ShareLink(n megaNode) (string, error) {
+func (c *fakeClient) Share(n megaNode) (string, error) {
 	f, ok := n.(*fakeNode)
 	if !ok || f.typ != nodeFile {
 		return "", fmt.Errorf("mega: cannot share a folder")
@@ -506,11 +506,21 @@ func TestMegaShare(t *testing.T) {
 	if _, err := p.Upload(ctx, "shared.pdf", bytes.NewReader([]byte("pdf")), 3); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	link, err := p.ShareLink(ctx, "shared.pdf")
+	link, err := p.Share(ctx, "shared.pdf")
 	if err != nil {
-		t.Fatalf("ShareLink: %v", err)
+		t.Fatalf("Share: %v", err)
 	}
-	if link == "" || !strings.HasSuffix(link, "#key") {
-		t.Fatalf("ShareLink: got %q, want a non-empty link", link)
+	if link.URL == "" || !strings.HasSuffix(link.URL, "#key") {
+		t.Fatalf("Share: got %q, want a non-empty link", link.URL)
+	}
+	if !link.ExpiresAt.IsZero() {
+		t.Fatalf("Share ExpiresAt=%v (MEGA links do not expire)", link.ExpiresAt)
+	}
+	// MEGA has no revoke: go-mega exposes Link but no
+	// disable-export, so the driver must NOT implement
+	// storage.ShareRevoker — the app then says so instead of
+	// offering a dead revoke button.
+	if _, ok := any(p).(storage.ShareRevoker); ok {
+		t.Fatal("mega provider must NOT implement storage.ShareRevoker (go-mega has no disable-export)")
 	}
 }

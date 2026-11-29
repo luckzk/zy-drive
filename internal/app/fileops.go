@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"log"
 	"path"
 	"strings"
 
@@ -54,7 +55,8 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 	res := newFileOpResult()
 	for _, ref := range refs {
 		if err := p.Delete(ctx, ref); err != nil {
-			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: fmt.Sprintf("删除失败：%s", err)})
+			log.Printf("delete: mount=%s ref=%s: %v", mountID, ref, err)
+			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("删除", providerKindOf(a, mountID), err)})
 			continue
 		}
 		res.Done = append(res.Done, ref)
@@ -94,7 +96,10 @@ func (a *App) RenameNode(ctx context.Context, mountID, srcRef, newName string) (
 		dst = parent + "/" + newName
 	}
 	if err := p.Rename(ctx, srcRef, dst); err != nil {
-		return "", fmt.Errorf("app: 重命名失败：%w", err)
+		// Human sentence to the frontend (mygo Bind error);
+		// raw error stays in the backend log.
+		log.Printf("rename: mount=%s src=%s dst=%s: %v", mountID, srcRef, dst, err)
+		return "", fmt.Errorf("app: %s", humanCloudError("重命名", providerKindOf(a, mountID), err))
 	}
 	return dst, nil
 }
@@ -134,7 +139,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 		for _, ref := range refs {
 			node, err := src.Stat(ctx, ref)
 			if err != nil {
-				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: fmt.Sprintf("读不到这个文件或文件夹：%s", err)})
+				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: skippedReason("move", "移动", providerKindOf(a, srcMount), ref, err)})
 				continue
 			}
 			dst := joinRef(dstRef, node.Name)
@@ -147,7 +152,8 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 				continue
 			}
 			if err := src.Rename(ctx, ref, dst); err != nil {
-				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: fmt.Sprintf("移动失败：%s", err)})
+				log.Printf("move: mount=%s src=%s dst=%s: %v", srcMount, ref, dst, err)
+				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("移动", providerKindOf(a, srcMount), err)})
 				continue
 			}
 			res.Done = append(res.Done, ref)
@@ -164,7 +170,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 	for _, ref := range refs {
 		node, err := src.Stat(ctx, ref)
 		if err != nil {
-			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: fmt.Sprintf("读不到这个文件或文件夹：%s", err)})
+			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: skippedReason("move", "移动", providerKindOf(a, srcMount), ref, err)})
 			continue
 		}
 		if !node.IsDir {
@@ -173,7 +179,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 		}
 		children, err := src.List(ctx, ref)
 		if err != nil {
-			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: fmt.Sprintf("列不出文件夹：%s", err)})
+			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: skippedReason("move", "打开这个文件夹", providerKindOf(a, srcMount), ref, err)})
 			continue
 		}
 		if len(children) > 0 {
@@ -182,17 +188,21 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 		}
 		dstDir := joinRef(dstRef, node.Name)
 		if err := dst.Mkdir(ctx, dstDir); err != nil {
-			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: fmt.Sprintf("在目标创建文件夹失败：%s", err)})
+			log.Printf("move: mount=%s ref=%s: %v", dstMount, dstDir, err)
+			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("移动", providerKindOf(a, dstMount), err)})
 			continue
 		}
 		if err := src.Delete(ctx, ref); err != nil {
-			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: fmt.Sprintf("目标文件夹已建好，但删除源文件夹失败（源文件夹还在）：%s", err)})
+			// The human sentence already says the source is
+			// still there; the raw error stays in the log.
+			log.Printf("move: mount=%s ref=%s: delete source failed: %v", srcMount, ref, err)
+			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: "目标文件夹已建好，但删除源文件夹失败（源文件夹还在），请稍后重试"})
 			continue
 		}
 		res.Done = append(res.Done, ref)
 	}
 
-	entries, skipped := a.expandBatchRefs(ctx, src, copyRefs)
+	entries, skipped := a.expandBatchRefs(ctx, src, copyRefs, "移动", providerKindOf(a, srcMount), "move")
 	res.Failed = append(res.Failed, skipped...)
 	used := map[string]bool{}
 	for _, e := range entries {
@@ -212,7 +222,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 			DeleteSource: true,
 		}
 		if err := a.Queue.Enqueue(t); err != nil {
-			res.Failed = append(res.Failed, UploadSkipped{Path: e.srcRef, Reason: fmt.Sprintf("加入传输队列失败：%s", err)})
+			res.Failed = append(res.Failed, UploadSkipped{Path: e.srcRef, Reason: queueSkippedReason("move", e.srcRef, err)})
 			continue
 		}
 		res.Transfers = append(res.Transfers, t)

@@ -49,6 +49,20 @@ import (
 // dirty/open counts itself via GetMountExitState.
 var exitRequestEvent = mygo.NewEvent[struct{}]("zydrive:exit-request")
 
+// appEvent forwards the in-process EventBus to the frontend
+// (v0.22.0): one multiplexed mygo event carrying app.Event —
+// the bus itself is single-channel and Type-discriminated, so one
+// bridge event preserves that shape instead of one mygo event per
+// bus type. The frontend subscribes with
+// events.zydriveAppEvent.on(...) and dispatches on ev.type
+// ("browse.refreshed" / "browse.error" / "job.done" /
+// "job.failed"). Declared once here — NewEvent panics on a
+// duplicate name. The pump is started by runMygo (never in
+// `mygo generate` mode: there is no window there); it runs for
+// the life of the process, like the bus itself, which has no
+// Close — there is nothing to unsubscribe from at quit time.
+var appEvent = mygo.NewEvent[app.Event]("zydrive:app-event")
+
 // runDesktop starts the mygo window, or the dev shell when mygo
 // cannot run here. It blocks until the app quits (mygo) or the
 // context is cancelled (dev shell).
@@ -139,6 +153,27 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		})
 	})
 	mygo.Bind(application.BindService())
+	// EventBus -> mygo bridge (v0.22.0): without this pump the
+	// bus publishes to nobody — Browse's background refresh and
+	// the sync runner's completion events had no subscriber, so
+	// the file list never updated itself after a refresh. The
+	// pump forwards every bus event to the single app-event mygo
+	// event (Broadcast: every window hears it; there is only the
+	// main window). A Broadcast failure only means no window is
+	// listening yet — the cache already holds the fresh listing,
+	// so the next Browse still shows it; the failure is logged,
+	// never fatal. Skipped in generate mode: `mygo generate`
+	// runs main only to emit the TypeScript client, and a pump
+	// goroutine there would be dead weight.
+	if !generate {
+		go func() {
+			for ev := range application.Events().Subscribe() {
+				if err := appEvent.Broadcast(ev); err != nil {
+					log.Printf("desktop: app-event: %v", err)
+				}
+			}
+		}()
+	}
 	// Exit confirmation (v0.19.0): the hook ConfirmExit calls
 	// back into when the user chose "直接退出" in the dialog.
 	application.SetQuitHook(func() { mygo.App.Quit() })

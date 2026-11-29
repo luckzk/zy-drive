@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/netproxy"
@@ -112,10 +113,47 @@ type DeltaSource interface {
 	Delta(ctx context.Context, cursor string) (changes []domain.Node, newCursor string, err error)
 }
 
+// ShareInfo is the result of creating a share link: the public
+// URL and, when the provider reports one, when the link stops
+// working. ExpiresAt is zero when the provider sets no expiry —
+// the usual case: ZyDrive never sets one, and Drive / Dropbox /
+// OneDrive / Box / pCloud / MEGA links do not expire unless one
+// is set. Drime is the exception: its link object carries
+// expires_at (null when unset), so Drime fills this in.
+type ShareInfo struct {
+	URL       string
+	ExpiresAt time.Time // zero = no expiry reported
+}
+
 // Sharer is the optional share-link interface. Forms differ per cloud;
 // the UI only shows the share menu when this is implemented.
 type Sharer interface {
-	Share(ctx context.Context, ref string) (url string, err error)
+	Share(ctx context.Context, ref string) (ShareInfo, error)
+}
+
+// ShareRevoker is the optional revoke half of sharing, deliberately
+// separate from Sharer: a provider can mint links without offering
+// any "delete the link" call (MEGA: go-mega exposes Link but no
+// disable-export), and the UI must then say so instead of offering
+// a revoke button that cannot work. RevokeShare is idempotent: a
+// file with no link to revoke reports success.
+type ShareRevoker interface {
+	RevokeShare(ctx context.Context, ref string) error
+}
+
+// Presigner is the optional presigned-URL interface: a short-lived
+// direct download URL the user can copy out of the app (the
+// Inspector's "预签名直链"). It is NOT DirectURLer: that one
+// serves in-app preview and carries no expiry for the UI to show.
+// A Presigner always reports a real expiry, so the UI never has
+// to invent one. Providers whose only short-lived URL is a
+// preview-internal one with no API-reported expiry (OneDrive's
+// @microsoft.graph.downloadUrl, Dropbox's temporary link) do NOT
+// implement this — showing them as "长期有效" would be a lie.
+type Presigner interface {
+	// PresignedURL mints a direct download URL for ref and
+	// reports when it stops working.
+	PresignedURL(ctx context.Context, ref string) (url string, expiresAt time.Time, err error)
 }
 
 // Copier is the optional same-mount server-side copy interface.

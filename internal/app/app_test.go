@@ -2,6 +2,8 @@
 package app
 
 import (
+	"bytes"
+	"log"
 	"path/filepath"
 	"testing"
 
@@ -58,6 +60,19 @@ func newTestAppWithDB(t *testing.T, dbPath string) *App {
 func newTestApp(t *testing.T) *App {
 	t.Helper()
 	return newTestAppWithDB(t, filepath.Join(t.TempDir(), "app.db"))
+}
+
+// captureLog redirects the standard logger into a buffer for the
+// test, restoring it afterwards. Human-error tests use it to prove
+// the raw provider error still reaches the backend log even
+// though the UI only ever sees the human sentence.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+	return &buf
 }
 
 func TestValidateJobLocalOnlyRunsLocal(t *testing.T) {

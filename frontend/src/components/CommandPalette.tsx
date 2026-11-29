@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: MIT
-// CommandPalette — Ctrl+K. Searches the active mount for real via
-// api.search; when there is no mount or no query it says so. It never
-// shows invented results.
+// CommandPalette — Ctrl+K. Cross-mount search (roadmap §21,
+// v0.21.0): one query covers every mounted drive via
+// api.searchAll; results are grouped per drive, and each group
+// header says where its results came from (live search vs the
+// local filename index, which may be incomplete) and whether
+// that drive hit rate limiting. It never shows invented results.
 //
-// v0.15.0: live search (150ms debounce, Enter forces an immediate
-// search instead of waiting it out), arrow-key navigation (↑/↓ +
-// Enter to open), match highlighting (<mark> on the hit substring),
-// and size/date per result (the API already returns them). The
-// footer is shortcut hints, not a redundant 关闭 button — Esc and
-// clicking the mask still close.
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+// Honest copy: only filename search is promised — content
+// search is not claimed anywhere (audit §1.1: the old "搜索全部
+// 网盘" placeholder lied, because the palette only searched the
+// active mount; now the search really is cross-mount, and the
+// placeholder says filenames).
+//
+// v0.15.0: live search, arrow-key navigation (↑/↓ + Enter to
+// open), match highlighting (<mark> on the hit substring), and
+// size/date per result. v0.21.0: 400ms debounce (was 150ms),
+// stale-response guard kept (a slower earlier response never
+// overwrites a newer one), per-group source + rate-limit notes,
+// honest empty state naming the drives searched.
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Mount } from '../mygo'
-import { api, friendlyError } from '../api/client'
+import { api, friendlyError, type SearchGroup } from '../api/client'
 import { formatSize, formatTime } from '../lib/format'
 import { useClosing } from './motion'
 import { FileTypeIcon } from './icons'
@@ -38,21 +47,43 @@ function highlight(name: string, query: string): ReactNode {
   )
 }
 
+function toPaletteResult(n: SearchGroup['nodes'][number]): PaletteResult {
+  return {
+    name: n.name,
+    path: n.path,
+    ref: n.ref || n.path,
+    isDir: n.isDir,
+    size: n.size,
+    modTime: n.modTime ?? '',
+  }
+}
+
+// sourceLabel says, in plain words, where one group's results
+// came from. "本地索引" always carries "可能不全": the local
+// index is a background crawl, so a miss there does not mean
+// the file does not exist.
+function sourceLabel(g: SearchGroup): string {
+  if (!g.liveSupported) return '仅本地索引'
+  if (g.source === 'live') return '实时搜索'
+  return g.liveEnabled ? '本地索引 · 可能不全' : '本地索引 · 实时搜索已关'
+}
+
 export default function CommandPalette({
-  activeMount,
+  mounts,
   onClose,
   onPick,
 }: {
-  activeMount: Mount | null
+  mounts: Mount[]
   onClose: () => void
   onPick: (mount: Mount, ref: string) => void
 }) {
   const [closing, requestClose] = useClosing(onClose)
   const [query, setQuery] = useState('')
-  const [results, setResults] = useState<PaletteResult[]>([])
-  const [localOnly, setLocalOnly] = useState(false)
+  const [groups, setGroups] = useState<SearchGroup[]>([])
+  const [masterLiveEnabled, setMasterLiveEnabled] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [searching, setSearching] = useState(false)
+  const [searched, setSearched] = useState(false)
   const [activeIdx, setActiveIdx] = useState(0)
   // Stale-response guard: every search gets a sequence number; a
   // slower earlier response never overwrites a newer one.
@@ -64,63 +95,73 @@ export default function CommandPalette({
   // stale result.
   const lastSearchedQuery = useRef('')
 
+  // Flat list for ↑/↓ navigation across groups: each entry
+  // remembers its group so Enter can resolve the mount.
+  const flat = useMemo(
+    () =>
+      groups.flatMap((g) =>
+        (g.nodes ?? []).map((n) => ({ group: g, result: toPaletteResult(n) })),
+      ),
+    [groups],
+  )
+  const totalResults = flat.length
+
   const run = async (q: string) => {
     const query = q.trim()
-    if (!activeMount || !query) return
+    if (mounts.length === 0 || !query) return
     lastSearchedQuery.current = query
     const seq = ++searchSeq.current
     setSearching(true)
     setError(null)
     try {
-      const res = await api.search(activeMount.id, query)
+      const res = await api.searchAll(query)
       if (seq !== searchSeq.current) return
-      setResults(
-        (res?.nodes ?? []).map((n) => ({
-          name: n.name,
-          path: n.path,
-          ref: n.ref || n.path,
-          isDir: n.isDir,
-          size: n.size,
-          modTime: n.modTime ?? '',
-        })),
-      )
-      setLocalOnly(res?.localOnly ?? false)
+      setGroups(res?.groups ?? [])
+      setMasterLiveEnabled(res?.masterLiveEnabled ?? true)
+      setSearched(true)
       setActiveIdx(0)
     } catch (e) {
       if (seq !== searchSeq.current) return
       setError(friendlyError(e))
-      setResults([])
+      setGroups([])
+      setSearched(true)
     } finally {
       if (seq === searchSeq.current) setSearching(false)
     }
   }
 
-  // Live search: 150ms after the user stops typing.
+  // Live search: 400ms after the user stops typing (roadmap §21
+  // rate guard — no duplicate queries on fast continuous input).
   useEffect(() => {
     if (debounceTimer.current) clearTimeout(debounceTimer.current)
     const q = query.trim()
-    if (!activeMount || !q) {
+    if (mounts.length === 0 || !q) {
       lastSearchedQuery.current = ''
-      setResults([])
+      setGroups([])
       setError(null)
       setSearching(false)
+      setSearched(false)
       return
     }
-    debounceTimer.current = setTimeout(() => void run(q), 150)
+    debounceTimer.current = setTimeout(() => void run(q), 400)
     return () => {
       if (debounceTimer.current) clearTimeout(debounceTimer.current)
     }
     // run reads the query through its argument; only the query
-    // (and the mount) restart the timer.
+    // (and the mount list) restart the timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, activeMount])
+  }, [query, mounts])
 
-  const pickActive = () => {
-    const r = results[activeIdx]
-    if (!activeMount || !r) return
-    onPick(activeMount, r.ref)
+  const pickFlat = (idx: number) => {
+    const entry = flat[idx]
+    if (!entry) return
+    const mount = mounts.find((m) => m.id === entry.group.mountId)
+    if (!mount) return
+    onPick(mount, entry.result.ref)
     requestClose()
   }
+
+  const pickActive = () => pickFlat(activeIdx)
 
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
@@ -133,45 +174,89 @@ export default function CommandPalette({
           onKeyDown={(e) => {
             if (e.key === 'ArrowDown') {
               e.preventDefault()
-              setActiveIdx((i) => (results.length === 0 ? 0 : Math.min(i + 1, results.length - 1)))
+              setActiveIdx((i) => (totalResults === 0 ? 0 : Math.min(i + 1, totalResults - 1)))
             } else if (e.key === 'ArrowUp') {
               e.preventDefault()
               setActiveIdx((i) => Math.max(i - 1, 0))
             } else if (e.key === 'Enter') {
-              if (results.length > 0 && query.trim() === lastSearchedQuery.current) pickActive()
+              if (totalResults > 0 && query.trim() === lastSearchedQuery.current) pickActive()
               else void run(query)
             } else if (e.key === 'Escape') requestClose()
           }}
-          placeholder={activeMount ? `在 ${activeMount.displayName} 里搜索…` : '先添加一个网盘才能搜索'}
+          placeholder={mounts.length === 0 ? '先添加一个网盘才能搜索' : '搜索全部网盘的文件名…'}
         />
         <div style={{ marginTop: 12 }}>
-          {!activeMount && <p className="muted">还没有网盘。先添加网盘，再回来搜索。</p>}
-          {activeMount && !query.trim() && <p className="muted">输入关键词即开始搜索。上传、下载、新建同步任务在各自的页面里操作。</p>}
+          {mounts.length === 0 && <p className="muted">还没有网盘。先添加网盘，再回来搜索。</p>}
+          {mounts.length > 0 && !query.trim() && (
+            <p className="muted">只搜文件名，不搜文件内容；一次覆盖全部已挂载的网盘。</p>
+          )}
           {searching && <p className="muted">搜索中…</p>}
           {error && <div className="error-box">{error}</div>}
-          {localOnly && <p className="muted">本地结果（该网盘不支持服务端搜索）。</p>}
-          {results.map((r, i) => (
-            <div
-              key={r.ref}
-              className={`palette-row${i === activeIdx ? ' active' : ''}`}
-              onClick={() => {
-                onPick(activeMount!, r.ref)
-                requestClose()
-              }}
-              onMouseEnter={() => setActiveIdx(i)}
-            >
-              <span className="file-icon" aria-hidden>
-                <FileTypeIcon name={r.name} isDir={r.isDir} />
-              </span>
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{highlight(r.name, query)}</span>
-              <span className="muted">· {r.path}</span>
-              <span className="muted" style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 12 }}>
-                {!r.isDir && `${formatSize(r.size)} · `}
-                {formatTime(r.modTime)}
-              </span>
-            </div>
-          ))}
-          {activeMount && query.trim() && !searching && !error && results.length === 0 && <p className="muted">没有找到“{query.trim()}”。</p>}
+          {searched && !searching && !error && !masterLiveEnabled && (
+            <p className="muted">跨盘实时搜索已关，这次只搜了本地索引（设置 → 通用里可以打开）。</p>
+          )}
+          {groups.map((g) => {
+            const nodes = g.nodes ?? []
+            if (nodes.length === 0) return null
+            return (
+              <div key={g.mountId} style={{ marginTop: 8 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'baseline',
+                    gap: 8,
+                    padding: '4px 8px',
+                    fontSize: 13,
+                  }}
+                >
+                  <span style={{ fontWeight: 400 }}>{g.displayName}</span>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    {sourceLabel(g)}
+                  </span>
+                  <span className="muted" style={{ marginLeft: 'auto', fontSize: 12, flexShrink: 0 }}>
+                    {nodes.length} 个结果
+                  </span>
+                </div>
+                {g.rateLimited && (
+                  <p style={{ margin: '0 8px 4px', fontSize: 12, color: 'var(--danger)' }}>
+                    触发限流，实时搜索已暂停，这次只显示了本地索引结果。
+                  </p>
+                )}
+                {nodes.map((n) => {
+                  const r = toPaletteResult(n)
+                  const idx = flat.findIndex((f) => f.group.mountId === g.mountId && f.result.ref === r.ref)
+                  return (
+                    <div
+                      key={r.ref}
+                      className={`palette-row${idx === activeIdx ? ' active' : ''}`}
+                      onClick={() => pickFlat(idx)}
+                      onMouseEnter={() => setActiveIdx(idx)}
+                    >
+                      <span className="file-icon" aria-hidden>
+                        <FileTypeIcon name={r.name} isDir={r.isDir} />
+                      </span>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{highlight(r.name, query)}</span>
+                      <span className="muted">· {r.path}</span>
+                      <span className="muted" style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 12 }}>
+                        {!r.isDir && `${formatSize(r.size)} · `}
+                        {formatTime(r.modTime)}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            )
+          })}
+          {mounts.length > 0 && query.trim() && searched && !searching && !error && totalResults === 0 && (
+            <>
+              <p className="muted">
+                在 {mounts.length} 个网盘里都没有找到“{query.trim()}”。
+              </p>
+              <p className="muted" style={{ fontSize: 12 }}>
+                已搜：{mounts.map((m) => m.displayName).join('、')}。本地索引可能不全，没找到不代表文件不存在，换个关键词试试。
+              </p>
+            </>
+          )}
         </div>
         <div className="muted" style={{ marginTop: 12, fontSize: 12 }}>
           ↑↓ 选择 · 回车 打开 · Esc 关闭

@@ -14,10 +14,13 @@
 //     50 MiB; at or above 20 MiB the chunked upload session is
 //     used instead (POST /files/upload_sessions, PUT parts with
 //     Content-Range + SHA-1 Digest, POST .../commit). The session
-//     lasts 7 days, but this driver does not persist it across
-//     restarts (SupportsResumableUpload is false): a failed
-//     chunked upload is aborted and retried from zero, like the
-//     plain multipart path in the Drime driver.
+//     lasts 7 days and is persisted in SQLite with its committed
+//     part list, so a failed chunked upload resumes from the last
+//     confirmed part instead of restarting from zero
+//     (UploadResumable, v0.23.0; SupportsResumableUpload is true).
+//     A failed upload never aborts the server session: only an
+//     explicit user cancel would, and no cancel entry point
+//     exists yet.
 //   - Download: GET /files/{id}/content (302 to a temporary URL;
 //     the client follows it; the Authorization header is not
 //     forwarded cross-host by Go, which is what the redirect
@@ -35,8 +38,6 @@ package box
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -54,6 +55,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage"
 	shttp "github.com/luckzk/zy-drive/internal/storage/http"
 	"github.com/luckzk/zy-drive/internal/storage/oauth"
+	"github.com/luckzk/zy-drive/internal/storage/upload"
 )
 
 const (
@@ -75,10 +77,19 @@ type Provider struct {
 	uploadBase string
 	tokens     *oauth.TokenSource
 	client     *shttp.Client
+	mountID    string       // "" while the mount is unsaved; keys resume sessions
+	store      upload.Store // nil = resume disabled (fresh session, retained on failure)
 
 	mu     sync.Mutex
 	idMap  map[string]string // display path ("/a/b") -> Box id
 	dirMap map[string]bool   // display path -> is a folder
+
+	// resumeMu serialises UploadResumable per ref: two attempts
+	// for the same file must never interleave their part uploads,
+	// or they would overwrite each other's persisted session.
+	// Different files still upload in parallel.
+	resumeMu    sync.Mutex
+	resumeLocks map[string]*sync.Mutex
 }
 
 // New builds a Box provider. cfg.Token is the OAuth access token
@@ -116,11 +127,14 @@ func newWithBases(cfg storage.Config, apiBase, uploadBase string) (*Provider, er
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
 	p := &Provider{
-		apiBase:    strings.TrimSuffix(apiBase, "/"),
-		uploadBase: strings.TrimSuffix(uploadBase, "/"),
-		tokens:     ts,
-		idMap:      map[string]string{},
-		dirMap:     map[string]bool{},
+		apiBase:     strings.TrimSuffix(apiBase, "/"),
+		uploadBase:  strings.TrimSuffix(uploadBase, "/"),
+		tokens:      ts,
+		mountID:     cfg.MountID,
+		store:       cfg.ResumeStore,
+		idMap:       map[string]string{},
+		dirMap:      map[string]bool{},
+		resumeLocks: map[string]*sync.Mutex{},
 	}
 	p.client = shttp.NewWithProxy(nil, cfg.Proxy)
 	// The Authorization header is attached by the transport on
@@ -158,6 +172,11 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req2)
 }
 
+// Search implements storage.Searcher via the Box search API
+// (v0.21.0, §21: the assertion locks the live-search contract —
+// Box's Search is real server-side search, name-filtered).
+var _ storage.Searcher = (*Provider)(nil)
+
 // Caps declares Box capabilities.
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
@@ -168,14 +187,14 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsSearch:          true,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
-		SupportsResumableUpload: false, // upload sessions exist but are not persisted/resumed
+		SupportsResumableUpload: true, // chunked sessions persist in SQLite (id + part_size + expiry + committed parts) and resume across restarts (v0.23.0)
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false, // Box uses temporary download links instead
 		IDBased:                 true,
-		MaxFileSize:             50 << 30, // 50 GiB via upload sessions (Box limit)
-		MinPartSize:             0,        // server picks the part size per session
-		MaxPathLen:              255,      // file names limited to 255 characters
+		MaxFileSize:             50 << 30,           // 50 GiB via upload sessions (Box limit)
+		MinPartSize:             boxTypicalPartSize, // Box picks the part size per session (8 MiB in practice); the session's real part_size governs
+		MaxPathLen:              255,                // file names limited to 255 characters
 	}
 }
 
@@ -187,7 +206,13 @@ type boxItem struct {
 	Name       string `json:"name"`
 	Size       int64  `json:"size"`
 	ModifiedAt string `json:"modified_at"`
+	CreatedAt  string `json:"created_at"`
 	SHA1       string `json:"sha1"`
+	// SharedLink is present when the item has a shared link
+	// (null otherwise). Only its presence is read.
+	SharedLink *struct {
+		URL string `json:"url"`
+	} `json:"shared_link,omitempty"`
 }
 
 func (e boxItem) node(ref string) domain.Node {
@@ -209,6 +234,12 @@ func (e boxItem) node(ref string) domain.Node {
 	}
 	if t, err := time.Parse(time.RFC3339, e.ModifiedAt); err == nil {
 		n.ModTime = t
+	}
+	if t, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil {
+		n.CreatedAt = t.Format(time.RFC3339)
+	}
+	if e.SharedLink != nil {
+		n.Shared = true
 	}
 	if ref == "" {
 		n.Path = "/"
@@ -388,7 +419,7 @@ func (p *Provider) listChildren(ctx context.Context, parentID string) ([]boxItem
 	var out []boxItem
 	offset := 0
 	for {
-		u := fmt.Sprintf("%s/folders/%s/items?limit=%d&offset=%d&fields=id,type,name,size,modified_at,sha1",
+		u := fmt.Sprintf("%s/folders/%s/items?limit=%d&offset=%d&fields=id,type,name,size,modified_at,created_at,sha1,shared_link",
 			p.apiBase, url.PathEscape(parentID), listLimit, offset)
 		var resp struct {
 			TotalCount int       `json:"total_count"`
@@ -450,7 +481,7 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 		kind = "folders"
 	}
 	var item boxItem
-	u := fmt.Sprintf("%s/%s/%s?fields=id,type,name,size,modified_at,sha1", p.apiBase, kind, url.PathEscape(id))
+	u := fmt.Sprintf("%s/%s/%s?fields=id,type,name,size,modified_at,created_at,sha1,shared_link", p.apiBase, kind, url.PathEscape(id))
 	if err := p.doJSON(ctx, "Stat", http.MethodGet, u, nil, &item); err != nil {
 		return domain.Node{}, err
 	}
@@ -575,7 +606,7 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 	if query == "" {
 		return nil, nil
 	}
-	u := fmt.Sprintf("%s/search?query=%s&type=file&limit=100&offset=0&fields=id,type,name,size,modified_at,sha1",
+	u := fmt.Sprintf("%s/search?query=%s&type=file&limit=100&offset=0&fields=id,type,name,size,modified_at,created_at,sha1,shared_link",
 		p.apiBase, url.QueryEscape(query))
 	var resp struct {
 		TotalCount int `json:"total_count"`
@@ -622,15 +653,18 @@ func (p *Provider) Quota(ctx context.Context) (int64, int64, error) {
 	return me.SpaceUsed, me.SpaceAmount, nil
 }
 
-// ShareLink returns a public shared link for a file, creating one
-// (open access) when none exists.
-func (p *Provider) ShareLink(ctx context.Context, ref string) (string, error) {
+// Share implements storage.Sharer: returns a public shared link
+// for a file, creating one (open access) when none exists, via
+// PUT /2.0/files/{id} with {"shared_link": {"access": "open"}}
+// — Box has no /shared_links endpoint. Box links have no expiry
+// unless one is set, so ExpiresAt stays zero.
+func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, isDir, err := p.resolve(ctx, ref)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	if isDir {
-		return "", p.wrap("Share", fmt.Errorf("box: cannot share a folder %q (files only)", ref))
+		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("box: cannot share a folder %q (files only)", ref))
 	}
 	var out struct {
 		SharedLink struct {
@@ -638,14 +672,32 @@ func (p *Provider) ShareLink(ctx context.Context, ref string) (string, error) {
 		} `json:"shared_link"`
 	}
 	u := p.apiBase + "/files/" + url.PathEscape(id)
-	if err := p.doJSON(ctx, "Share", http.MethodPost, u+"/shared_links",
+	if err := p.doJSON(ctx, "Share", http.MethodPut, u,
 		map[string]any{"shared_link": map[string]any{"access": "open"}}, &out); err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	if out.SharedLink.URL == "" {
-		return "", p.wrap("Share", fmt.Errorf("box: the server returned no shared link for %q", ref))
+		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("box: the server returned no shared link for %q", ref))
 	}
-	return out.SharedLink.URL, nil
+	return storage.ShareInfo{URL: out.SharedLink.URL}, nil
+}
+
+// RevokeShare implements storage.ShareRevoker: Box removes a
+// shared link by updating the file with {"shared_link": null}
+// (developer.box.com, "Remove Shared Link"). Folders are refused
+// for symmetry with Share, which only shares files. Removing a
+// link that does not exist is a no-op on Box's side.
+func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
+	id, isDir, err := p.resolve(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if isDir {
+		return p.wrap("RevokeShare", fmt.Errorf("box: cannot revoke a share link on a folder %q (files only)", ref))
+	}
+	u := p.apiBase + "/files/" + url.PathEscape(id)
+	return p.doJSON(ctx, "RevokeShare", http.MethodPut, u,
+		map[string]any{"shared_link": nil}, nil)
 }
 
 func mimeOf(name string) string {
@@ -810,38 +862,22 @@ func (p *Provider) directUpload(ctx context.Context, ref, name, parentID string,
 
 // chunkedUpload runs the upload-session flow for files >= 20 MiB:
 // create a session, PUT each part (Content-Range + SHA-1 Digest),
-// commit. On any failure the session is best-effort aborted.
+// commit (retrying a 202 processing answer). On any failure the
+// server session is RETAINED, not aborted: it expires server-side
+// after 7 days, and the resumable path reuses it through the
+// persisted row. Only an explicit user cancel aborts a session,
+// and no cancel entry point exists yet.
 func (p *Provider) chunkedUpload(ctx context.Context, ref, name, parentID string, r io.Reader, size int64) (domain.Node, error) {
-	var created struct {
-		ID         string `json:"id"`
-		PartSize   int64  `json:"part_size"`
-		TotalParts int    `json:"total_parts"`
-	}
-	if err := p.doJSON(ctx, "Upload", http.MethodPost, p.uploadBase+"/files/upload_sessions",
-		map[string]any{"folder_id": parentID, "file_size": size, "file_name": name}, &created); err != nil {
-		return domain.Node{}, err
-	}
-	if created.ID == "" || created.PartSize <= 0 {
-		return domain.Node{}, p.wrap("Upload", fmt.Errorf("box: upload session create returned no id/part_size"))
-	}
-	node, err := p.chunkedRun(ctx, ref, name, r, size, created.ID, created.PartSize)
+	created, err := p.createBoxSession(ctx, parentID, name, size)
 	if err != nil {
-		// Best effort: do not leave an orphaned session.
-		_ = p.doJSON(ctx, "Upload", http.MethodDelete, p.uploadBase+"/files/upload_sessions/"+url.PathEscape(created.ID), nil, nil)
 		return domain.Node{}, err
 	}
-	return node, nil
+	return p.chunkedRun(ctx, ref, name, r, size, created.ID, created.PartSize)
 }
 
 func (p *Provider) chunkedRun(ctx context.Context, ref, name string, r io.Reader, size int64, sessionID string, partSize int64) (domain.Node, error) {
 	totalParts := int((size + partSize - 1) / partSize)
-	type committedPart struct {
-		PartID string `json:"part_id"`
-		Offset int64  `json:"offset"`
-		Size   int64  `json:"size"`
-		SHA1   string `json:"sha1"`
-	}
-	parts := make([]committedPart, 0, totalParts)
+	parts := make([]boxCommittedPart, 0, totalParts)
 	buf := make([]byte, partSize)
 	var offset int64
 	for n := 0; n < totalParts; n++ {
@@ -850,49 +886,11 @@ func (p *Provider) chunkedRun(ctx context.Context, ref, name string, r io.Reader
 			return domain.Node{}, p.wrap("Upload", readErr)
 		}
 		data := buf[:chunk]
-		sum := sha1.Sum(data)
-		digest := base64.StdEncoding.EncodeToString(sum[:])
-		end := offset + int64(chunk) - 1
-		req, err := p.newRequest(ctx, http.MethodPut,
-			p.uploadBase+"/files/upload_sessions/"+url.PathEscape(sessionID),
-			bytes.NewReader(data))
+		cp, err := p.putBoxPart(ctx, sessionID, offset, size, data)
 		if err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
+			return domain.Node{}, err
 		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, end, size))
-		req.Header.Set("Digest", "sha="+digest)
-		resp, err := p.client.Do(ctx, req)
-		if err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
-		}
-		var partResp struct {
-			Part struct {
-				PartID string `json:"part_id"`
-				Offset int64  `json:"offset"`
-				Size   int64  `json:"size"`
-				SHA1   string `json:"sha1"`
-			} `json:"part"`
-		}
-		decodeErr := func() error {
-			defer resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				return p.readError(resp)
-			}
-			return json.NewDecoder(resp.Body).Decode(&partResp)
-		}()
-		if decodeErr != nil {
-			return domain.Node{}, p.wrap("Upload", decodeErr)
-		}
-		if partResp.Part.PartID == "" {
-			return domain.Node{}, p.wrap("Upload", fmt.Errorf("box: part %d upload returned no part_id", n+1))
-		}
-		parts = append(parts, committedPart{
-			PartID: partResp.Part.PartID,
-			Offset: partResp.Part.Offset,
-			Size:   partResp.Part.Size,
-			SHA1:   partResp.Part.SHA1,
-		})
+		parts = append(parts, cp)
 		offset += int64(chunk)
 		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
 			break
@@ -904,10 +902,8 @@ func (p *Provider) chunkedRun(ctx context.Context, ref, name string, r io.Reader
 	if len(parts) != totalParts {
 		return domain.Node{}, p.wrap("Upload", fmt.Errorf("box: uploaded %d of %d parts", len(parts), totalParts))
 	}
-	var item boxItem
-	if err := p.doJSON(ctx, "Upload", http.MethodPost,
-		p.uploadBase+"/files/upload_sessions/"+url.PathEscape(sessionID)+"/commit",
-		map[string]any{"parts": parts}, &item); err != nil {
+	item, err := p.commitBoxSession(ctx, sessionID, parts, nil)
+	if err != nil {
 		return domain.Node{}, err
 	}
 	if item.Size != size {

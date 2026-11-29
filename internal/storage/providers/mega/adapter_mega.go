@@ -227,7 +227,7 @@ func (a *megaAdapter) Delete(n megaNode, destroy bool) error {
 	return a.m.Delete(n.(*megaNodeAdapter).n, destroy)
 }
 
-func (a *megaAdapter) ShareLink(n megaNode) (string, error) {
+func (a *megaAdapter) Share(n megaNode) (string, error) {
 	return a.m.Link(n.(*megaNodeAdapter).n, true)
 }
 

@@ -60,6 +60,56 @@ func TestMigrateBackfillsSortOrder(t *testing.T) {
 	)`); err != nil {
 		t.Fatalf("create runs: %v", err)
 	}
+	// Minimal v23 nodes table: a real v23 database has it
+	// (created by the v1 migration); the v30–v32 migrations
+	// ALTER it, so the fixture needs the table to exist even
+	// though no rows are seeded.
+	if _, err := raw.Exec(`CREATE TABLE nodes (
+		mount_id TEXT NOT NULL, path TEXT NOT NULL,
+		ref TEXT NOT NULL, is_dir INTEGER NOT NULL DEFAULT 0,
+		size INTEGER NOT NULL DEFAULT -1,
+		mod_time TEXT NOT NULL DEFAULT '',
+		hash TEXT NOT NULL DEFAULT '',
+		hash_kind TEXT NOT NULL DEFAULT '',
+		mime TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (mount_id, path)
+	)`); err != nil {
+		t.Fatalf("create nodes: %v", err)
+	}
+	// Minimal v23 transfers table in its v23 shape: a real v23
+	// database has it (created by the v1 migration, delete_source
+	// added by v23); the v40–v44 migrations ALTER it, so the
+	// fixture needs the table to exist even though no rows are
+	// seeded.
+	if _, err := raw.Exec(`CREATE TABLE transfers (
+		id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+		job_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '',
+		src_mount TEXT NOT NULL DEFAULT '', src_ref TEXT NOT NULL DEFAULT '',
+		dst_mount TEXT NOT NULL DEFAULT '', dst_ref TEXT NOT NULL DEFAULT '',
+		size INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0,
+		status TEXT NOT NULL DEFAULT 'queued', speed_bps INTEGER NOT NULL DEFAULT 0,
+		retries INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '', delete_source INTEGER NOT NULL DEFAULT 0,
+		created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+	)`); err != nil {
+		t.Fatalf("create transfers: %v", err)
+	}
+	// Minimal v23 upload_sessions table in its v21 shape: a
+	// real v23 database has it (created by the v21 migration);
+	// the v33–v39 migrations ALTER it, so the fixture needs
+	// the table to exist even though no rows are seeded.
+	if _, err := raw.Exec(`CREATE TABLE upload_sessions (
+		mount_id TEXT NOT NULL, ref TEXT NOT NULL,
+		size INTEGER NOT NULL,
+		session_id TEXT NOT NULL DEFAULT '',
+		remote_id TEXT NOT NULL DEFAULT '',
+		remote_key TEXT NOT NULL DEFAULT '',
+		parts_json TEXT NOT NULL DEFAULT '[]',
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY (mount_id, ref, size)
+	)`); err != nil {
+		t.Fatalf("create upload_sessions: %v", err)
+	}
 	if _, err := raw.Exec(`CREATE TABLE schema_migrations (
 		version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
 		t.Fatalf("create schema_migrations: %v", err)
@@ -95,8 +145,8 @@ func TestMigrateBackfillsSortOrder(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 29 {
-		t.Fatalf("schema version = %d, err = %v, want 29", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 46 {
+		t.Fatalf("schema version = %d, err = %v, want 46", v, err)
 	}
 	got, err := db.ListMounts()
 	if err != nil {

@@ -56,6 +56,12 @@ func main() {
 		case "import":
 			runImport(os.Args[2:])
 			return
+		case "list":
+			runList(os.Args[2:])
+			return
+		case "delete":
+			runDelete(os.Args[2:])
+			return
 		case "version", "--version", "-version":
 			fmt.Printf("zy-drive agent %s (protocol %s)\n", version.AppVersion, version.ProtocolVersion)
 			return
@@ -73,7 +79,13 @@ func printUsage() {
 	fmt.Println("      启动 Agent API + 定时调度器（默认只监听本机 8080）。")
 	fmt.Println("  zy-drive-agent import --file <bundle.json> [--passphrase <口令>] [--config-dir <dir>]")
 	fmt.Println("      导入桌面导出的加密配置包（网盘 + 同步任务）。口令不给时交互输入（不回显），")
-	fmt.Println("      也可用环境变量 ZY_DRIVE_BUNDLE_PASSPHRASE。")
+	fmt.Println("      也可用环境变量 ZY_DRIVE_BUNDLE_PASSPHRASE。导入成功后包文件归档进")
+	fmt.Println("      <config-dir>/bundles/<taskID>.json（任务在包就在），传入的临时文件会被删除。")
+	fmt.Println("  zy-drive-agent list [--config-dir <dir>]")
+	fmt.Println("      列出 Agent 上已导入的全部任务包（任务表 + bundles/ 目录 + 清单对照，不解密包）。")
+	fmt.Println("  zy-drive-agent delete --task <id> [--config-dir <dir>]")
+	fmt.Println("      删除指定任务：调度注销 → 删任务行与运行记录 → 删清单行 → 删包文件 →")
+	fmt.Println("      按引用计数条件删网盘（还有别的任务在用就保留）。")
 	fmt.Println("  zy-drive-agent version")
 	fmt.Println("环境变量：ZY_DRIVE_AGENT_TOKEN（API 令牌；旧名 MCM_AGENT_TOKEN 仍可用）。")
 }
@@ -160,11 +172,17 @@ func runImport(args []string) {
 	}
 	defer db.Close()
 	runner := agentrun.New(application, db, scheduler.New())
+	runner.SetConfigDir(dir)
 	bundle, err := runner.ImportBundle(data, pass)
 	if err != nil {
 		log.Fatalf("import: %v", err)
 	}
-	fmt.Printf("已导入配置包（导出于 %s）：\n", bundle.ExportedAt.Format("2006-01-02 15:04"))
+	// Task bundle: the first line names the task (v0.24.0).
+	if bundle.Scope == "task" && len(bundle.Jobs) == 1 {
+		fmt.Printf("已导入任务包：%s（%s）\n", bundle.Jobs[0].Name, bundle.Jobs[0].ID)
+	} else {
+		fmt.Printf("已导入配置包（导出于 %s）：\n", bundle.ExportedAt.Format("2006-01-02 15:04"))
+	}
 	for _, bm := range bundle.Mounts {
 		fmt.Printf("  网盘：%s（%s）\n", bm.Mount.DisplayName, bm.Mount.Provider)
 	}
@@ -176,6 +194,86 @@ func runImport(args []string) {
 		fmt.Printf("  任务：%s（%s，%s）\n", j.Name, j.Direction, sched)
 	}
 	fmt.Printf("共 %d 个网盘、%d 个任务。定时任务已接上调度器，Agent 启动后按时跑。\n", len(bundle.Mounts), len(bundle.Jobs))
+	// The bundle is archived under bundles/<taskID>.json; the file
+	// handed to import was only the transport copy — remove it,
+	// unless it already IS the archived copy.
+	if abs, err := filepath.Abs(*file); err == nil {
+		archived := false
+		for _, j := range bundle.Jobs {
+			if filepath.Join(dir, "bundles", j.ID+".json") == abs {
+				archived = true
+			}
+		}
+		if !archived {
+			if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+				log.Printf("import: 临时包文件 %s 删失败（归档的包不受影响）：%v", abs, err)
+			}
+		}
+	}
+}
+
+// runList implements `zy-drive-agent list`.
+func runList(args []string) {
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	dirFlag := fs.String("config-dir", "", "configuration directory (default ~/.config/zy-drive-agent)")
+	_ = fs.Parse(args)
+	dir := configDir(*dirFlag)
+	application, db, err := buildAgentApp(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	runner := agentrun.New(application, db, scheduler.New())
+	runner.SetConfigDir(dir)
+	infos, err := runner.ListBundles()
+	if err != nil {
+		log.Fatalf("list: %v", err)
+	}
+	if len(infos) == 0 {
+		fmt.Println("没有已导入的任务包。")
+		return
+	}
+	for _, in := range infos {
+		sched := in.Schedule
+		if sched == "" {
+			sched = "手动（不定时）"
+		}
+		have := "包文件：有"
+		if !in.HasFile {
+			have = "包文件：无"
+		}
+		exported := ""
+		if !in.ExportedAt.IsZero() {
+			exported = "，导出于 " + in.ExportedAt.Format("2006-01-02 15:04")
+		}
+		fmt.Printf("%s  %s（%s，%s%s）\n", in.JobID, in.Name, sched, have, exported)
+		if in.Mismatch != "" {
+			fmt.Printf("  注意：%s\n", in.Mismatch)
+		}
+	}
+}
+
+// runDelete implements `zy-drive-agent delete --task <id>`.
+func runDelete(args []string) {
+	fs := flag.NewFlagSet("delete", flag.ExitOnError)
+	taskID := fs.String("task", "", "要删除的任务 ID")
+	dirFlag := fs.String("config-dir", "", "configuration directory (default ~/.config/zy-drive-agent)")
+	_ = fs.Parse(args)
+	if strings.TrimSpace(*taskID) == "" {
+		log.Fatal("delete: 需要 --task <任务 ID>")
+	}
+	dir := configDir(*dirFlag)
+	application, db, err := buildAgentApp(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	runner := agentrun.New(application, db, scheduler.New())
+	runner.SetConfigDir(dir)
+	if err := runner.DeleteJob(*taskID); err != nil {
+		log.Fatalf("delete: %v", err)
+	}
+	fmt.Printf("已删除任务 %s（任务行、运行记录、包清单与包文件已清；共用网盘按引用计数保留或删除）。\n", *taskID)
 }
 
 // runServer implements the default mode: API + scheduler.
@@ -233,6 +331,12 @@ func runServer(args []string) {
 	// every run is recorded in agent.db and visible to the desktop.
 	sched := scheduler.New()
 	runner := agentrun.New(application, db, sched)
+	runner.SetConfigDir(dir)
+	// Startup: read-only bundle reconcile (warnings only — a
+	// damaged bundle file never stops a runnable job) + retry
+	// bundle deletions promised by earlier job deletes.
+	runner.ReconcileBundles()
+	runner.RetryPendingCleanups()
 	srv := agentapi.NewServer(apiToken)
 	if err := srv.SetStore(db); err != nil {
 		log.Fatalf("load jobs: %v", err)

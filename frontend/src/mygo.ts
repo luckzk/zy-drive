@@ -153,7 +153,8 @@ export interface CacheInfo {
  * when the capability is absent, never shown greyed-out and dead.
  * Professional features (versions, sharing, encryption, presigned URLs)
  * live behind Caps: present when the provider supports them, hidden
- * otherwise, and collapsed under "Advanced" by default.
+ * otherwise, and shown directly in the file details — never hidden
+ * behind a fold.
  */
 export interface Caps {
   canMkdir: boolean;
@@ -285,6 +286,24 @@ export interface DriverStatus {
   detail?: string;
 }
 
+/** Event is one UI-facing progress notification. It carries no secrets. */
+export interface Event {
+  type: EventType;
+  mountId?: string;
+  /**
+   * Ref is the directory the browse event is about (the ref Browse
+   * was called with; "" is the mount root). The frontend only
+   * reloads when it matches the directory on screen, so a refresh
+   * for another folder never disturbs the current view.
+   */
+  ref?: string;
+  jobId?: string;
+  message?: string;
+}
+
+/** EventType classifies progress events pushed to the UI. */
+export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress" | "job.done" | "job.failed";
+
 /**
  * ExitState is the single return value of GetMountExitState
  * (what the exit dialog shows before quitting).
@@ -305,6 +324,11 @@ export interface ExitState {
 export interface ExportResult {
   path: string;
   skipped?: string[];
+  /**
+   * Note carries a one-line human note about the export (v0.24.0:
+   * when a task's delete switch follows the Agent default).
+   */
+  note?: string;
 }
 
 /**
@@ -417,6 +441,18 @@ export interface Mount {
    */
   mountEnabled: boolean;
   /**
+   * SearchLive is the per-mount live-search switch (§21,
+   * v0.21.0): whether this mount may be searched live
+   * (server-side) by cross-mount search. Persisted in the
+   * mount's config map as "search_live" ("1"/"0", missing =
+   * on), never as a mounts-table column — the same
+   * precedent as MountEnabled / "mount_enabled".
+   * Memory-only, filled from the config map on load; the
+   * Settings page reads it straight off the Mount, so the
+   * switch it shows is the persisted value, never a guess.
+   */
+  searchLive: boolean;
+  /**
    * Verified is whether the mount passed a connection probe at
    * least once (C, one-page form): mounts saved from the wizard
    * after a passed test are verified; mounts saved without a
@@ -524,6 +560,35 @@ export interface Node {
   hash?: string;
   hashKind?: string;
   mime?: string;
+  /**
+   * StorageClass is the provider's storage tier, display-only
+   * (S3/R2: STANDARD, STANDARD_IA, GLACIER, ...). Empty when
+   * the provider has no such concept. ZyDrive never changes
+   * it — a tier change is a CopyObject away, but no driver
+   * offers that as an operation, so this field is read-only.
+   */
+  storageClass?: string;
+  /**
+   * CreatedAt is the file's creation time in RFC3339, when the
+   * provider reports one: Drive createdTime, Dropbox
+   * client_modified, OneDrive createdDateTime, Drime
+   * created_at, Box created_at, pCloud created, MEGA node
+   * timestamp (a node's ts IS its creation time; the file's
+   * own mtime lives in attributes go-mega does not surface).
+   * Empty when the provider has none: S3 objects carry only
+   * LastModified, local files have no portable birth time.
+   * Never invented — an empty value means "unknown".
+   */
+  createdAt?: string;
+  /**
+   * Shared is true only when the driver can tell from the
+   * listing itself that the file is shared: Drive `shared`,
+   * Dropbox `sharing_info`, OneDrive `shared` facet, Box
+   * `shared_link`, pCloud `isshared`. It is never guessed:
+   * drivers that cannot tell leave it false, and the UI
+   * treats false as "unknown", not as "not shared".
+   */
+  shared?: boolean;
   /** ThumbURL is short-lived; never persisted in long-term cache. */
   thumbUrl?: string;
   /**
@@ -646,6 +711,17 @@ export interface PlanSummary {
 }
 
 /**
+ * PresignedLink is a short-lived direct download URL the user can
+ * copy out of the app. ExpiresAt is always set: a Presigner must
+ * report a real expiry, so the UI never invents one.
+ */
+export interface PresignedLink {
+  url: string;
+  /** RFC3339 */
+  expiresAt?: string;
+}
+
+/**
  * PreviewCacheCleared is the single return value of
  * ClearPreviewCache: how much "清理缓存" freed.
  */
@@ -764,6 +840,41 @@ export interface RunResponse {
 export type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 
 /**
+ * SearchAllResult is the single return value of
+ * DesktopService.SearchAll (cross-mount search, §21, v0.21.0):
+ * one group per mount, in sidebar order.
+ */
+export interface SearchAllResult {
+  groups: SearchGroup[];
+  masterLiveEnabled: boolean;
+}
+
+/**
+ * SearchGroup is one mount's slice of a cross-mount search.
+ * Source is "live" (just searched the server) or "local" (the
+ * local filename index, which may be incomplete — the UI says
+ * so). RateLimited means this mount hit a 429 this session and
+ * its live search is off until restart. Error carries a human
+ * reason when live search failed and the group fell back to the
+ * local index; it is never a bare HTTP status code. (Error is an
+ * additive field beyond the §21 contract draft, which had no
+ * place to carry a per-mount failure reason — see
+ * internal/app/search.go.)
+ */
+export interface SearchGroup {
+  mountId: string;
+  displayName: string;
+  provider: string;
+  liveSupported: boolean;
+  liveEnabled: boolean;
+  /** "live" or "local" */
+  source: string;
+  rateLimited: boolean;
+  nodes: Node[];
+  error?: string;
+}
+
+/**
  * SearchResult is the single return value of DesktopService.Search.
  * mygo.Bind allows at most one value plus an error, so the
  * (nodes, localOnly) pair is wrapped in this struct.
@@ -849,6 +960,28 @@ export interface Settings {
    * share a limit, a table or a folder.
    */
   mountCacheLimitGB: number;
+  /**
+   * Cross-mount live search (Settings → 通用， v0.21.0,
+   * roadmap §21): the master switch for live (server-side)
+   * search across mounts. Off means every mount searches
+   * only its local filename index. Default on. Stored as
+   * the "search.cross_mount_live" key ("1"/"0"); the
+   * per-mount switches live in each mount's config map
+   * ("search_live"), not here.
+   */
+  searchCrossMountLive: boolean;
+}
+
+/**
+ * ShareLink is the Inspector's share result: the public URL, the
+ * real expiry when the provider reports one ("" = the link does
+ * not expire), and whether this app can revoke the link again.
+ */
+export interface ShareLink {
+  url: string;
+  /** RFC3339, "" = no expiry */
+  expiresAt?: string;
+  canRevoke: boolean;
 }
 
 /**
@@ -951,6 +1084,29 @@ export interface Transfer {
    * so a move survives a restart mid-queue.
    */
   deleteSource?: boolean;
+  /**
+   * Resumable-upload progress (v0.23.0): how far the last
+   * attempt got in whole parts, and whether it resumed from a
+   * persisted session instead of restarting. DoneParts is the
+   * number of parts the server has confirmed, TotalParts the
+   * number of parts the file splits into, PartSize the chunk
+   * size the session was created with; ResumedBytes is the
+   * confirmed byte count at the start of the latest attempt
+   * (the ResumeState return value), Resumed whether any
+   * attempt resumed at all. All five are display-only
+   * bookkeeping — the driver session in upload_sessions is
+   * the source of truth for what resumes, never these fields.
+   * Persisted (transfers.done_parts / total_parts /
+   * part_size / resumed_bytes / resumed, migrations
+   * v40–v44). Zero / false means "unknown, not resumed":
+   * the UI renders nothing for them, it never derives a
+   * number from size/partSize.
+   */
+  doneParts?: number;
+  totalParts?: number;
+  partSize?: number;
+  resumedBytes?: number;
+  resumed?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1052,6 +1208,13 @@ export const DesktopService = {
   /** Browse lists a directory (cache-first, background refresh). */
   browse: bind<[string, string], Node[]>("DesktopService.Browse", (mountID: string, ref: string) => [mountID, ref]),
   /**
+   * BrowseCached returns the cached listing of a directory without
+   * triggering a background refresh. The frontend reads through it
+   * when a browse.refreshed event arrives — see App.BrowseCached
+   * for why Browse itself must not be used there.
+   */
+  browseCached: bind<[string, string], Node[]>("DesktopService.BrowseCached", (mountID: string, ref: string) => [mountID, ref]),
+  /**
    * BuiltinOAuthClientID returns the configured shared ZyDrive OAuth
    * Client ID for a provider (B, one-click authorization), or ""
    * when the official app is not registered yet — the wizard then
@@ -1129,6 +1292,13 @@ export const DesktopService = {
    * path plus the jobs it had to skip (local-folder jobs).
    */
   exportAgentBundle: bind<[string, string], ExportResult | null>("DesktopService.ExportAgentBundle", (agentID: string, passphrase: string) => [agentID, passphrase]),
+  /**
+   * ExportAgentTaskBundle writes the encrypted config bundle for ONE
+   * task (v0.24.0 per-task model): that task + the 1–2 mounts it
+   * touches, scope "task". The target Agent comes from the task
+   * itself; agentID only overrides it when non-empty.
+   */
+  exportAgentTaskBundle: bind<[string, string, string], ExportResult | null>("DesktopService.ExportAgentTaskBundle", (agentID: string, jobID: string, passphrase: string) => [agentID, jobID, passphrase]),
   /**
    * FlushMountDirty uploads dirty files within 30s (exit path:
    * best-effort, leftovers stay cached for next start).
@@ -1252,6 +1422,13 @@ export const DesktopService = {
    */
   pollOAuthCallback: bind<[string], OAuthCallbackResult | null>("DesktopService.PollOAuthCallback", (state: string) => [state]),
   /**
+   * PresignedURL mints a short-lived direct download URL for one
+   * file, with its real expiry (v0.22.0). Only mounts whose driver
+   * implements storage.Presigner offer this
+   * (Caps.SupportsPresignedURL — S3/R2 only).
+   */
+  presignedURL: bind<[string, string], PresignedLink>("DesktopService.PresignedURL", (mountID: string, ref: string) => [mountID, ref]),
+  /**
    * PreviewCacheInfo reports the preview cache as it stands on disk
    * (size, file count, configured limit) for Settings → 缓存.
    */
@@ -1313,6 +1490,13 @@ export const DesktopService = {
    * returns the local cached path.
    */
   revealInFinder: bind<[string, string], string>("DesktopService.RevealInFinder", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * RevokeShare deletes the share link for one file (v0.22.0).
+   * When the mount can share but has no revoke call (MEGA), this
+   * returns a plain-language error telling the user to remove the
+   * link from that cloud's own web UI.
+   */
+  revokeShare: bind<[string, string], void>("DesktopService.RevokeShare", (mountID: string, ref: string) => [mountID, ref]),
   /** RunSync executes a confirmed plan. */
   runSync: bind<[SyncJob | null, Plan | null], Run | null>("DesktopService.RunSync", (job: SyncJob | null, plan: Plan | null) => [job, plan]),
   /** SaveAgent adds or edits an Agent (name/address), persisting it. */
@@ -1343,6 +1527,12 @@ export const DesktopService = {
   saveSyncJob: bind<[SyncJob | null], SyncJob | null>("DesktopService.SaveSyncJob", (job: SyncJob | null) => [job]),
   /** Search searches a mount. LocalOnly reports "本地结果". */
   search: bind<[string, string], SearchResult | null>("DesktopService.Search", (mountID: string, query: string) => [mountID, query]),
+  /**
+   * SearchAll searches every mount for query (cross-mount search,
+   * §21, v0.21.0). An empty query returns the groups with no nodes
+   * and calls no provider.
+   */
+  searchAll: bind<[string], SearchAllResult | null>("DesktopService.SearchAll", (query: string) => [query]),
   /** SetDefaultAgent flags one Agent as the default executor. */
   setDefaultAgent: bind<[string], void>("DesktopService.SetDefaultAgent", (id: string) => [id]),
   /**
@@ -1352,8 +1542,22 @@ export const DesktopService = {
    * at once (already-open files keep working until closed).
    */
   setMountEnabled: bind<[string, boolean], void>("DesktopService.SetMountEnabled", (mountID: string, enabled: boolean) => [mountID, enabled]),
+  /**
+   * SetMountSearchLive flips one mount's live-search switch
+   * (Settings → 通用 → "支持实时搜索的云盘", §21, v0.21.0). The
+   * switch is stored per mount ("search_live" in the mount's
+   * config map, default on); local-only mounts (S3 / local / MEGA)
+   * have no switch and ignore it.
+   */
+  setMountSearchLive: bind<[string, boolean], void>("DesktopService.SetMountSearchLive", (mountID: string, enabled: boolean) => [mountID, enabled]),
   /** SetOpenAtLogin turns start-at-login on or off (mygo). */
   setOpenAtLogin: bind<[boolean], void>("DesktopService.SetOpenAtLogin", (on: boolean) => [on]),
+  /**
+   * ShareLink creates a public share link for one file (v0.22.0):
+   * {url, expiresAt ("" = no expiry), canRevoke}. Only mounts whose
+   * driver implements storage.Sharer offer this (Caps.SupportsShare).
+   */
+  shareLink: bind<[string, string], ShareLink>("DesktopService.ShareLink", (mountID: string, ref: string) => [mountID, ref]),
   /**
    * TestAgent calls the Agent's unauthenticated /api/health and reports
    * whether it answers and which versions it runs. It never sends any
@@ -1432,4 +1636,19 @@ export const events = {
    * dirty/open counts itself via GetMountExitState.
    */
   zydriveExitRequest: event<{}>("zydrive:exit-request"),
+  /**
+   * appEvent forwards the in-process EventBus to the frontend
+   * (v0.22.0): one multiplexed mygo event carrying app.Event —
+   * the bus itself is single-channel and Type-discriminated, so one
+   * bridge event preserves that shape instead of one mygo event per
+   * bus type. The frontend subscribes with
+   * events.zydriveAppEvent.on(...) and dispatches on ev.type
+   * ("browse.refreshed" / "browse.error" / "job.done" /
+   * "job.failed"). Declared once here — NewEvent panics on a
+   * duplicate name. The pump is started by runMygo (never in
+   * `mygo generate` mode: there is no window there); it runs for
+   * the life of the process, like the bus itself, which has no
+   * Close — there is nothing to unsubscribe from at quit time.
+   */
+  zydriveAppEvent: event<Event>("zydrive:app-event"),
 } as const;

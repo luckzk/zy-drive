@@ -47,6 +47,14 @@ func (s *DesktopService) Browse(ctx context.Context, mountID, ref string) ([]dom
 	return s.app.Browse(ctx, mountID, ref)
 }
 
+// BrowseCached returns the cached listing of a directory without
+// triggering a background refresh. The frontend reads through it
+// when a browse.refreshed event arrives — see App.BrowseCached
+// for why Browse itself must not be used there.
+func (s *DesktopService) BrowseCached(mountID, ref string) ([]domain.Node, error) {
+	return s.app.BrowseCached(mountID, ref)
+}
+
 // PreviewURL resolves a file to a URL the webview renders
 // directly (images, streaming video/audio, PDF). Kind is
 // "direct" (a provider-issued short-lived URL) or "proxy" (a
@@ -104,6 +112,52 @@ func (s *DesktopService) Search(ctx context.Context, mountID, query string) (*Se
 		return nil, err
 	}
 	return &SearchResult{Nodes: nodes, LocalOnly: localOnly}, nil
+}
+
+// SearchAllResult is the single return value of
+// DesktopService.SearchAll (cross-mount search, §21, v0.21.0):
+// one group per mount, in sidebar order.
+type SearchAllResult struct {
+	Groups            []SearchGroup `json:"groups"`
+	MasterLiveEnabled bool          `json:"masterLiveEnabled"`
+}
+
+// SearchGroup is one mount's slice of a cross-mount search.
+// Source is "live" (just searched the server) or "local" (the
+// local filename index, which may be incomplete — the UI says
+// so). RateLimited means this mount hit a 429 this session and
+// its live search is off until restart. Error carries a human
+// reason when live search failed and the group fell back to the
+// local index; it is never a bare HTTP status code. (Error is an
+// additive field beyond the §21 contract draft, which had no
+// place to carry a per-mount failure reason — see
+// internal/app/search.go.)
+type SearchGroup struct {
+	MountID       string        `json:"mountId"`
+	DisplayName   string        `json:"displayName"`
+	Provider      string        `json:"provider"`
+	LiveSupported bool          `json:"liveSupported"`
+	LiveEnabled   bool          `json:"liveEnabled"`
+	Source        string        `json:"source"` // "live" or "local"
+	RateLimited   bool          `json:"rateLimited"`
+	Nodes         []domain.Node `json:"nodes"`
+	Error         string        `json:"error,omitempty"`
+}
+
+// SearchAll searches every mount for query (cross-mount search,
+// §21, v0.21.0). An empty query returns the groups with no nodes
+// and calls no provider.
+func (s *DesktopService) SearchAll(ctx context.Context, query string) (*SearchAllResult, error) {
+	return s.app.SearchAll(ctx, query)
+}
+
+// SetMountSearchLive flips one mount's live-search switch
+// (Settings → 通用 → "支持实时搜索的云盘", §21, v0.21.0). The
+// switch is stored per mount ("search_live" in the mount's
+// config map, default on); local-only mounts (S3 / local / MEGA)
+// have no switch and ignore it.
+func (s *DesktopService) SetMountSearchLive(ctx context.Context, mountID string, enabled bool) error {
+	return s.app.SetMountSearchLive(mountID, enabled)
 }
 
 // DeletePolicyInfo is the Bind-safe view of the effective delete
@@ -473,6 +527,29 @@ func (s *DesktopService) RestoreVersion(ctx context.Context, mountID, ref, versi
 	return s.app.RestoreVersion(ctx, mountID, ref, versionID)
 }
 
+// ShareLink creates a public share link for one file (v0.22.0):
+// {url, expiresAt ("" = no expiry), canRevoke}. Only mounts whose
+// driver implements storage.Sharer offer this (Caps.SupportsShare).
+func (s *DesktopService) ShareLink(ctx context.Context, mountID, ref string) (ShareLink, error) {
+	return s.app.ShareLink(ctx, mountID, ref)
+}
+
+// RevokeShare deletes the share link for one file (v0.22.0).
+// When the mount can share but has no revoke call (MEGA), this
+// returns a plain-language error telling the user to remove the
+// link from that cloud's own web UI.
+func (s *DesktopService) RevokeShare(ctx context.Context, mountID, ref string) error {
+	return s.app.RevokeShare(ctx, mountID, ref)
+}
+
+// PresignedURL mints a short-lived direct download URL for one
+// file, with its real expiry (v0.22.0). Only mounts whose driver
+// implements storage.Presigner offer this
+// (Caps.SupportsPresignedURL — S3/R2 only).
+func (s *DesktopService) PresignedURL(ctx context.Context, mountID, ref string) (PresignedLink, error) {
+	return s.app.PresignedURL(ctx, mountID, ref)
+}
+
 // RetryTransfer re-queues one failed/cancelled transfer; finished
 // files are never re-done (batch-level resume, V0.9.0).
 func (s *DesktopService) RetryTransfer(ctx context.Context, id string) (*domain.Transfer, error) {
@@ -510,6 +587,14 @@ func (s *DesktopService) ListJobRuns(ctx context.Context, jobID string) ([]agent
 // path plus the jobs it had to skip (local-folder jobs).
 func (s *DesktopService) ExportAgentBundle(ctx context.Context, agentID, passphrase string) (*ExportResult, error) {
 	return s.app.ExportAgentBundle(ctx, agentID, passphrase)
+}
+
+// ExportAgentTaskBundle writes the encrypted config bundle for ONE
+// task (v0.24.0 per-task model): that task + the 1–2 mounts it
+// touches, scope "task". The target Agent comes from the task
+// itself; agentID only overrides it when non-empty.
+func (s *DesktopService) ExportAgentTaskBundle(ctx context.Context, agentID, jobID, passphrase string) (*ExportResult, error) {
+	return s.app.ExportAgentTaskBundle(ctx, agentID, jobID, passphrase)
 }
 
 // SaveAgentToken stores an Agent's API token, encrypted with the

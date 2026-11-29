@@ -32,6 +32,13 @@
 //     replace), then PUT 5 MiB chunks (a multiple of 320 KiB) to
 //     the pre-authenticated uploadUrl with Content-Range and NO
 //     Authorization header. Final chunk returns the driveItem.
+//     UploadResumable (v0.23.0) persists the session — the
+//     pre-authenticated uploadUrl, the server's expirationDateTime
+//     and the finished 5 MiB parts — in the resume store, so an
+//     interrupted upload continues from the server's
+//     nextExpectedRanges after a restart instead of starting over.
+//     The uploadUrl is a bearer-equivalent secret: it lives only
+//     in the session row (RemoteID), never in logs or in Meta.
 //     A chunk PUT that answers 409 resourceModified (or 404/410,
 //     session gone) is not a failure on its own: the driver first
 //     checks whether the file is already complete on the server
@@ -110,6 +117,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage"
 	shttp "github.com/luckzk/zy-drive/internal/storage/http"
 	"github.com/luckzk/zy-drive/internal/storage/oauth"
+	"github.com/luckzk/zy-drive/internal/storage/upload"
 )
 
 const (
@@ -167,8 +175,18 @@ type Provider struct {
 	client  *shttp.Client
 	plain   *http.Client // downloadUrl / uploadUrl: no credential, no retry wrapper
 
+	mountID string       // "" while the mount is unsaved; keys resume sessions
+	store   upload.Store // nil = resume disabled (UploadResumable falls back to plain Upload)
+
 	mu    sync.Mutex
 	idMap map[string]string // display path ("/a/b") -> driveItem id
+
+	// resumeMu serialises UploadResumable per ref: two attempts
+	// for the same file must never interleave their part uploads,
+	// or they would overwrite each other's persisted session.
+	// Different files still upload in parallel.
+	resumeMu    sync.Mutex
+	resumeLocks map[string]*sync.Mutex
 }
 
 // New builds a OneDrive provider. cfg.Token is the OAuth access
@@ -211,6 +229,11 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 		tokens:  ts,
 		idMap:   map[string]string{},
 		plain:   &http.Client{Timeout: 180 * time.Second, Transport: netproxy.TransportOrShared(cfg.Proxy)},
+		// v0.23.0: the resume store persists upload sessions
+		// across restarts (UploadResumable); nil disables it.
+		mountID:     cfg.MountID,
+		store:       cfg.ResumeStore,
+		resumeLocks: map[string]*sync.Mutex{},
 	}
 	p.client = shttp.NewWithProxy(graphPolicy, cfg.Proxy)
 	// The Authorization header is attached by the transport on
@@ -264,11 +287,11 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsSearch:          true,
 		SupportsDelta:           true,
 		SupportsThumbnail:       true,
-		SupportsResumableUpload: true, // upload sessions; resume across restarts is not implemented
+		SupportsResumableUpload: true, // v0.23.0: upload sessions persist in the resume store and resume across restarts (ResumableUploader)
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
-		SupportsPresignedURL:    true, // @microsoft.graph.downloadUrl
-		SupportsMount:           true, // v0.19.0, FUSE P0
+		SupportsPresignedURL:    false, // @microsoft.graph.downloadUrl is preview-internal via DirectURLer: short-lived, but Graph reports no expiry for it, so it cannot back the user-facing PresignedURL (which must show a real expiry)
+		SupportsMount:           true,  // v0.19.0, FUSE P0
 		IDBased:                 true,
 		MaxFileSize:             maxFileSize,
 		MinPartSize:             chunkSize,
@@ -280,7 +303,7 @@ func (p *Provider) Caps() domain.Caps {
 
 // --- wire types ---
 
-const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,webUrl"
+const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,webUrl,shared"
 
 type driveItem struct {
 	ID   string `json:"id"`
@@ -305,6 +328,11 @@ type driveItem struct {
 	WebURL               string    `json:"webUrl"`
 	DownloadURL          string    `json:"@microsoft.graph.downloadUrl"`
 	Deleted              *struct{} `json:"deleted,omitempty"`
+	// Shared is the shared facet: present only when the item is
+	// shared (its absence means "not shared", per Graph docs).
+	Shared *struct {
+		Scope string `json:"scope"`
+	} `json:"shared,omitempty"`
 }
 
 func (it driveItem) node(displayPath string) domain.Node {
@@ -342,6 +370,12 @@ func (it driveItem) node(displayPath string) domain.Node {
 		n.ModTime = t
 	} else if t, err := time.Parse(time.RFC3339, it.CreatedDateTime); err == nil {
 		n.ModTime = t
+	}
+	if t, err := time.Parse(time.RFC3339, it.CreatedDateTime); err == nil {
+		n.CreatedAt = t.Format(time.RFC3339)
+	}
+	if it.Shared != nil {
+		n.Shared = true
 	}
 	if n.Ref == "" {
 		n.Path = "/"
@@ -832,8 +866,11 @@ func (p *Provider) sessionUpload(ctx context.Context, ref, parentID, name string
 // requires); the final chunk returns the driveItem. A chunk PUT
 // carries no Authorization header: the uploadUrl is already
 // pre-authenticated, and sending a bearer token with it can 401.
-// This driver keeps no resume state across restarts: a failed
+// Plain Upload keeps no resume state across restarts: a failed
 // session is abandoned server-side (it expires on its own).
+// UploadResumable (resume.go) is the path that persists the
+// session in the resume store; this function stays the
+// single-attempt engine both paths drive.
 //
 // A 409 resourceModified on a chunk PUT is NOT a final failure.
 // The usual cause is a retried chunk: putChunk retries a chunk
@@ -857,7 +894,14 @@ func (p *Provider) sessionUpload(ctx context.Context, ref, parentID, name string
 // Recovery is capped (maxChunkConflicts per session, at most
 // maxSessionRestarts fresh sessions), so a persistently conflicting
 // upload always terminates with an error.
-func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name string, r io.Reader, size int64, restarts int) (domain.Node, error) {
+// createUploadSession POSTs .../createUploadSession and returns
+// the pre-authenticated uploadUrl plus the server's
+// expirationDateTime, when the server sends one. The uploadUrl is
+// a bearer-equivalent secret: callers store it in the session
+// row (RemoteID) and never log it or put it in Meta. An
+// unparsable expirationDateTime is ignored (nil expiry = no
+// known expiry), never a reason to fail the create.
+func (p *Provider) createUploadSession(ctx context.Context, parentID, name string) (uploadURL string, expiresAt *time.Time, rawExpiry string, err error) {
 	body := map[string]any{
 		"item": map[string]any{
 			"@microsoft.graph.conflictBehavior": "replace",
@@ -867,13 +911,28 @@ func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name
 	u := p.apiBase + "/me/drive/items/" + url.PathEscape(parentID) + ":/" +
 		url.PathEscape(name) + ":/createUploadSession"
 	var session struct {
-		UploadURL string `json:"uploadUrl"`
+		UploadURL          string `json:"uploadUrl"`
+		ExpirationDateTime string `json:"expirationDateTime"`
 	}
 	if err := p.doJSON(ctx, "Upload", http.MethodPost, u, body, &session); err != nil {
-		return domain.Node{}, err
+		return "", nil, "", err
 	}
 	if session.UploadURL == "" {
-		return domain.Node{}, p.wrap("Upload", fmt.Errorf("onedrive: createUploadSession returned no uploadUrl"))
+		return "", nil, "", p.wrap("Upload", fmt.Errorf("onedrive: createUploadSession returned no uploadUrl"))
+	}
+	if session.ExpirationDateTime != "" {
+		if t, perr := time.Parse(time.RFC3339, session.ExpirationDateTime); perr == nil {
+			expiresAt = &t
+			rawExpiry = session.ExpirationDateTime
+		}
+	}
+	return session.UploadURL, expiresAt, rawExpiry, nil
+}
+
+func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name string, r io.Reader, size int64, restarts int) (domain.Node, error) {
+	uploadURL, _, _, err := p.createUploadSession(ctx, parentID, name)
+	if err != nil {
+		return domain.Node{}, err
 	}
 	buf := make([]byte, chunkSize)
 	hash := sha1.New()
@@ -915,7 +974,7 @@ func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name
 				return domain.Node{}, p.wrap("Upload", fmt.Errorf("onedrive: upload source returned no data without an error"))
 			}
 		}
-		it, done, err := p.putChunk(ctx, session.UploadURL, chunkOffset, chunk, size, last)
+		it, done, _, err := p.putChunk(ctx, uploadURL, chunkOffset, chunk, size, last)
 		if err != nil {
 			var conflict *chunkConflictError
 			var gone *chunkSessionGoneError
@@ -949,7 +1008,7 @@ func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name
 			}
 			// 2. Ask the live session where it stands and resume
 			// from there with the SAME session.
-			expected, dead, qerr := p.queryUploadSession(ctx, session.UploadURL)
+			st, dead, qerr := p.queryUploadSession(ctx, uploadURL)
 			if qerr != nil {
 				return domain.Node{}, qerr
 			}
@@ -957,6 +1016,7 @@ func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name
 				return p.restartSessionOrFail(ctx, ref, parentID, name, r, size, restarts,
 					fmt.Errorf("onedrive: upload session expired during upload"))
 			}
+			expected := st.nextExpected
 			end := chunkOffset + int64(len(chunk))
 			switch {
 			case expected == end:
@@ -1036,45 +1096,65 @@ func (p *Provider) verifyUploadComplete(ctx context.Context, ref string, size in
 	return node, true
 }
 
+// uploadSessionStatus is what a live upload session reports:
+// where it wants the upload to continue, and when the session
+// itself expires (nil when the server sent no expirationDateTime).
+// Every chunk PUT extends the session's life — the server sends a
+// fresh expirationDateTime with each 202 and each status GET — so
+// callers refresh the persisted expiry from it; the session only
+// expires after a period with no activity.
+type uploadSessionStatus struct {
+	nextExpected int64
+	expiration   *time.Time
+}
+
 // queryUploadSession asks a live upload session where it stands. It
 // GETs the pre-authenticated uploadUrl (no Authorization header,
-// like the chunk PUTs) and parses nextExpectedRanges. dead is true
-// when the session is gone (404/410): the caller must start a fresh
-// session instead of resuming this one.
-func (p *Provider) queryUploadSession(ctx context.Context, uploadURL string) (expected int64, dead bool, err error) {
+// like the chunk PUTs) and parses nextExpectedRanges and
+// expirationDateTime. dead is true when the session is gone
+// (404/410): the caller must start a fresh session instead of
+// resuming this one.
+func (p *Provider) queryUploadSession(ctx context.Context, uploadURL string) (uploadSessionStatus, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uploadURL, nil)
 	if err != nil {
-		return 0, false, p.wrap("Upload", err)
+		return uploadSessionStatus{}, false, p.wrap("Upload", err)
 	}
 	resp, err := p.plain.Do(req)
 	if err != nil {
-		return 0, false, p.wrap("Upload", err)
+		return uploadSessionStatus{}, false, p.wrap("Upload", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return 0, true, nil
+		return uploadSessionStatus{}, true, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, false, p.wrap("Upload", p.readError(resp))
+		return uploadSessionStatus{}, false, p.wrap("Upload", p.readError(resp))
 	}
 	var status struct {
+		ExpirationDateTime string   `json:"expirationDateTime"`
 		NextExpectedRanges []string `json:"nextExpectedRanges"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-		return 0, false, p.wrap("Upload", err)
+		return uploadSessionStatus{}, false, p.wrap("Upload", err)
 	}
 	if len(status.NextExpectedRanges) == 0 {
-		return 0, false, p.wrap("Upload", fmt.Errorf("onedrive: upload session returned no nextExpectedRanges"))
+		return uploadSessionStatus{}, false, p.wrap("Upload", fmt.Errorf("onedrive: upload session returned no nextExpectedRanges"))
 	}
 	// Ranges look like "5242880-" or "0-1048575"; the first range's
 	// start is where the server wants the upload to continue.
 	first := status.NextExpectedRanges[0]
 	startStr, _, _ := strings.Cut(first, "-")
-	expected, err = strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
+	expected, err := strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
 	if err != nil || expected < 0 {
-		return 0, false, p.wrap("Upload", fmt.Errorf("onedrive: upload session returned an unparsable nextExpectedRanges %q", first))
+		return uploadSessionStatus{}, false, p.wrap("Upload", fmt.Errorf("onedrive: upload session returned an unparsable nextExpectedRanges %q", first))
 	}
-	return expected, false, nil
+	st := uploadSessionStatus{nextExpected: expected}
+	if status.ExpirationDateTime != "" {
+		if t, perr := time.Parse(time.RFC3339, status.ExpirationDateTime); perr == nil {
+			st.expiration = &t
+		}
+	}
+	return st, false, nil
 }
 
 // restartSessionOrFail starts the upload over with a fresh session
@@ -1100,14 +1180,18 @@ func (p *Provider) restartSessionOrFail(ctx context.Context, ref, parentID, name
 // putChunk PUTs one fragment to the session uploadUrl. A 202 means
 // "accepted, send the next range"; 200/201 carries the finished
 // driveItem. Retries (up to chunkAttempts) honour Retry-After when
-// present. No Authorization header is ever sent here.
+// present. No Authorization header is ever sent here. The returned
+// expiration is the session's expirationDateTime from a 202
+// response (nil on completion, or when the server sent none):
+// every accepted chunk extends the session, so the resumable path
+// refreshes its persisted expiry from it.
 //
 // A 409 resourceModified is NOT retried and NOT a plain failure:
 // it is returned as a *chunkConflictError so sessionUpload can
 // verify the target and resume from the server's nextExpectedRanges
 // instead of blind-retrying the same chunk. A 404/410 (the session
 // is gone) is likewise returned typed, as *chunkSessionGoneError.
-func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64, chunk []byte, total int64, last bool) (driveItem, bool, error) {
+func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64, chunk []byte, total int64, last bool) (driveItem, bool, *time.Time, error) {
 	var lastErr error
 	for attempt := 0; attempt < chunkAttempts; attempt++ {
 		if attempt > 0 {
@@ -1117,7 +1201,7 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 			}
 			select {
 			case <-ctx.Done():
-				return driveItem{}, false, p.wrap("Upload", ctx.Err())
+				return driveItem{}, false, nil, p.wrap("Upload", ctx.Err())
 			case <-time.After(wait):
 			}
 		}
@@ -1128,7 +1212,7 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(chunk))
 		if err != nil {
-			return driveItem{}, false, p.wrap("Upload", err)
+			return driveItem{}, false, nil, p.wrap("Upload", err)
 		}
 		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%s", offset, end, totalStr))
 		req.Header.Set("Content-Type", "application/octet-stream")
@@ -1144,16 +1228,29 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 			err := json.NewDecoder(resp.Body).Decode(&it)
 			resp.Body.Close()
 			if err != nil {
-				return driveItem{}, false, p.wrap("Upload", err)
+				return driveItem{}, false, nil, p.wrap("Upload", err)
 			}
-			return it, true, nil
+			return it, true, nil, nil
 		case http.StatusAccepted:
 			// Chunk accepted; the body names the next expected
-			// ranges. We track the offset ourselves, so it is
-			// only drained here.
-			_, _ = io.Copy(io.Discard, resp.Body)
+			// ranges and the session's (extended) expiry. We
+			// track the offset ourselves, so the ranges are
+			// only drained here — the expiry is returned so
+			// the resumable path can refresh its persisted
+			// session instead of letting it go stale.
+			var status struct {
+				ExpirationDateTime string   `json:"expirationDateTime"`
+				NextExpectedRanges []string `json:"nextExpectedRanges"`
+			}
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&status)
 			resp.Body.Close()
-			return driveItem{}, false, nil
+			var exp *time.Time
+			if status.ExpirationDateTime != "" {
+				if t, perr := time.Parse(time.RFC3339, status.ExpirationDateTime); perr == nil {
+					exp = &t
+				}
+			}
+			return driveItem{}, false, exp, nil
 		default:
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
@@ -1164,7 +1261,7 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 					if secs, err := strconv.Atoi(ra); err == nil && secs > 0 && secs <= 300 {
 						select {
 						case <-ctx.Done():
-							return driveItem{}, false, p.wrap("Upload", ctx.Err())
+							return driveItem{}, false, nil, p.wrap("Upload", ctx.Err())
 						case <-time.After(time.Duration(secs) * time.Second):
 						}
 						continue
@@ -1181,21 +1278,21 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 			// sessionUpload can verify the target and resume from
 			// the server's nextExpectedRanges instead.
 			if resp.StatusCode == http.StatusConflict && graphErrorCode(data) == "resourceModified" {
-				return driveItem{}, false, p.wrap("Upload", &chunkConflictError{msg: lastErr.Error()})
+				return driveItem{}, false, nil, p.wrap("Upload", &chunkConflictError{msg: lastErr.Error()})
 			}
 			// 404/410: the session is gone (it completed and was
 			// deleted, or it expired). The file may already be
 			// complete, so this is typed too — sessionUpload
 			// verifies the target before restarting.
 			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-				return driveItem{}, false, p.wrap("Upload", &chunkSessionGoneError{msg: lastErr.Error()})
+				return driveItem{}, false, nil, p.wrap("Upload", &chunkSessionGoneError{msg: lastErr.Error()})
 			}
 			// Any other status is final: retrying the same chunk
 			// cannot fix it.
-			return driveItem{}, false, p.wrap("Upload", lastErr)
+			return driveItem{}, false, nil, p.wrap("Upload", lastErr)
 		}
 	}
-	return driveItem{}, false, p.wrap("Upload", fmt.Errorf("onedrive: chunk at offset %d failed after %d attempts: %w", offset, chunkAttempts, lastErr))
+	return driveItem{}, false, nil, p.wrap("Upload", fmt.Errorf("onedrive: chunk at offset %d failed after %d attempts: %w", offset, chunkAttempts, lastErr))
 }
 
 // chunkConflictError is returned by putChunk when the server
@@ -1407,10 +1504,12 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 
 // Share implements storage.Sharer via createLink: a view-only
 // anyone link (no sign-in required), returning link.webUrl.
-func (p *Provider) Share(ctx context.Context, ref string) (string, error) {
+// The link has no expiry unless one is set, so ExpiresAt stays
+// zero.
+func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	var out struct {
 		Link struct {
@@ -1420,12 +1519,44 @@ func (p *Provider) Share(ctx context.Context, ref string) (string, error) {
 	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/createLink"
 	if err := p.doJSON(ctx, "Share", http.MethodPost, u,
 		map[string]any{"type": "view", "scope": "anonymous"}, &out); err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	if out.Link.WebURL == "" {
-		return "", p.wrap("Share", fmt.Errorf("onedrive: share link created but no webUrl returned"))
+		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("onedrive: share link created but no webUrl returned"))
 	}
-	return out.Link.WebURL, nil
+	return storage.ShareInfo{URL: out.Link.WebURL}, nil
+}
+
+// RevokeShare implements storage.ShareRevoker: a share link IS a
+// permission carrying a link facet, so it lists the item's
+// permissions and deletes every one that has a link. Plain
+// grants to named people (no link facet) are never touched, and
+// no link permission at all is success, not an error.
+func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
+	id, err := p.resolve(ctx, ref)
+	if err != nil {
+		return err
+	}
+	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/permissions"
+	var list struct {
+		Value []struct {
+			ID   string    `json:"id"`
+			Link *struct{} `json:"link,omitempty"`
+		} `json:"value"`
+	}
+	if err := p.doJSON(ctx, "RevokeShare", http.MethodGet, u, nil, &list); err != nil {
+		return err
+	}
+	for _, perm := range list.Value {
+		if perm.Link == nil {
+			continue
+		}
+		if err := p.doJSON(ctx, "RevokeShare", http.MethodDelete,
+			u+"/"+url.PathEscape(perm.ID), nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Versions implements storage.Versioner via the versions
@@ -1565,11 +1696,12 @@ func mimeOf(name string) string {
 }
 
 var (
-	_ storage.Provider    = (*Provider)(nil)
-	_ storage.Searcher    = (*Provider)(nil)
-	_ storage.DeltaSource = (*Provider)(nil)
-	_ storage.Sharer      = (*Provider)(nil)
-	_ storage.Versioner   = (*Provider)(nil)
-	_ storage.Thumber     = (*Provider)(nil)
-	_ storage.QuotaSource = (*Provider)(nil)
+	_ storage.Provider          = (*Provider)(nil)
+	_ storage.Searcher          = (*Provider)(nil)
+	_ storage.DeltaSource       = (*Provider)(nil)
+	_ storage.Sharer            = (*Provider)(nil)
+	_ storage.Versioner         = (*Provider)(nil)
+	_ storage.Thumber           = (*Provider)(nil)
+	_ storage.QuotaSource       = (*Provider)(nil)
+	_ storage.ResumableUploader = (*Provider)(nil)
 )

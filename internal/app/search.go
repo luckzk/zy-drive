@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: MPL-2.0
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/luckzk/zy-drive/internal/cache"
+	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/storage"
+	shttp "github.com/luckzk/zy-drive/internal/storage/http"
+)
+
+// search.go — cross-mount search (roadmap §21, v0.21.0).
+//
+// Architecture (unchanged, per the 2026-11-27 decision): the local
+// filename index (the `nodes` cache table, queried by
+// cache.DB.SearchLocal) merged with each provider's live
+// server-side search. SearchAll fans out over every mount; each
+// mount reports its own source ("live" or "local") so the UI can
+// mark results that may be incomplete, and a live failure never
+// fails the whole search — that mount falls back to its local
+// index with a human reason.
+//
+// Live search is offered only where it is real server-side search:
+// Drive, Dropbox, OneDrive, Drime, Box, pCloud. S3 and local
+// folders have no Search method at all; MEGA has one, but it is a
+// client-side full-tree walk (mega.go: "the library exposes no
+// server-side search") — slow on a big account and not a live
+// search — so MEGA is treated as local-only, exactly like S3 and
+// local. The single-mount App.Search is untouched: it still uses
+// MEGA's tree walk when asked for one mount.
+//
+// Frequency limits (§21): at most 1 live query in flight per
+// mount (same query joins the running one, a different query waits
+// its turn), at most 3 live queries across all mounts, and a 429
+// disables that mount's live search for the rest of the session —
+// never retried in a loop (Drime 429s have meant a ~15-hour
+// penalty ban). There is no per-mount *request* limiter to reuse:
+// the existing transfer limiter is a bytes-per-second cap for file
+// transfers, not for search API calls, so the in-flight caps above
+// are the search rate limit.
+//
+// The local index is the existing `nodes` table — no new table,
+// no new migration. It is populated by browsing (Browse's
+// UpsertNodes, as before) and, since v0.21.0, by sync scans: the
+// desktop wraps each scan side in indexingProvider, which files
+// every List result into the same table (alist §8.3: "同步扫描时
+// 顺手更新搜索索引，零额外遍历"). The wrapper is desktop-only:
+// SetSearchIndexEnabled is set by cmd/desktop; the Agent runs the
+// same PreviewJob code but must not build a search index on the
+// server. Index writes are best-effort — a cache failure never
+// fails a sync preview.
+//
+// Freshness: a group whose Source is "live" searched the server
+// just now; "local" searched the filename index, which only holds
+// directories the user has browsed or sync-scanned, so it may be
+// incomplete — the UI says so from Source, it is not hidden.
+//
+// This file intentionally holds no encryption-index code: the
+// client-encryption local index (P3, docs/client-encryption.md
+// §8) is not implemented yet. When it lands, the search index and
+// the decryption index are meant to be one table; until then the
+// search index stores plaintext file names only, and nothing here
+// assumes an encrypted layout — SearchLocal and UpsertNodes are
+// the single seam to reuse.
+
+// searchPerMountLimit caps the nodes returned for one mount: the
+// same 50 as the existing single-mount SearchLocal default, so a
+// cross-mount search never returns more than 50 per mount.
+const searchPerMountLimit = 50
+
+// searchMaxLiveConcurrency caps live searches across all mounts
+// (§21 "多盘错峰", 2–3 concurrent).
+const searchMaxLiveConcurrency = 3
+
+// searchLiveConfigKey is the per-mount live-search switch in the
+// mount's config map ("1"/"0", missing = on), stored like
+// mount_enabled — no new mounts-table column, no migration.
+const searchLiveConfigKey = "search_live"
+
+// searchCall is one in-flight live query for a mount. Followers
+// wait on done, then read the outcome under searchMu.
+type searchCall struct {
+	query       string
+	done        chan struct{}
+	nodes       []domain.Node
+	rateLimited bool
+	err         error
+}
+
+// SearchAll searches every mount for query and groups the results
+// per mount. It never fails the whole search for one mount's sake:
+// a mount that cannot be searched live falls back to its local
+// index, and a mount that cannot be searched at all still appears
+// with an empty group and a human reason. An empty or blank query
+// returns the groups with no nodes and calls no provider.
+func (a *App) SearchAll(ctx context.Context, query string) (*SearchAllResult, error) {
+	mounts := a.ListMounts()
+	master := a.searchLiveMasterEnabled()
+	switches := a.mountSearchLiveMap(mounts)
+	groups := make([]SearchGroup, 0, len(mounts))
+	if strings.TrimSpace(query) == "" {
+		// Empty query: the groups still carry each mount's
+		// live state (so the Settings checklist can render
+		// from one call), but no provider is touched.
+		for _, m := range mounts {
+			groups = append(groups, a.searchGroupFor(m, master, switches[m.ID], "local", a.searchMountRateLimited(m, master, switches[m.ID]), nil))
+		}
+		return &SearchAllResult{Groups: groups, MasterLiveEnabled: master}, nil
+	}
+	// Fan out per mount; the order of the result follows the
+	// sidebar order, not completion order. Results travel back
+	// on a buffered channel (never a shared slice) so a
+	// caller that gives up mid-search cannot race the
+	// goroutines still finishing.
+	type indexedGroup struct {
+		i int
+		g SearchGroup
+	}
+	ch := make(chan indexedGroup, len(mounts))
+	for i, m := range mounts {
+		go func(i int, m *domain.Mount) {
+			ch <- indexedGroup{i, a.searchOneMount(ctx, m, query, master, switches[m.ID])}
+		}(i, m)
+	}
+	results := make([]SearchGroup, len(mounts))
+	filled := make([]bool, len(mounts))
+	for received := 0; received < len(mounts); received++ {
+		select {
+		case ig := <-ch:
+			results[ig.i] = ig.g
+			filled[ig.i] = true
+		case <-ctx.Done():
+			// The caller gave up: return what is ready so
+			// far rather than hanging on a slow cloud.
+			// Goroutines still running send into the
+			// buffered channel and exit on their own.
+			goto drained
+		}
+	}
+drained:
+	for i, m := range mounts {
+		if !filled[i] {
+			// A mount whose live search already hit a 429
+			// before the caller gave up must still show its
+			// limit mark: searchMountRateLimited reads the
+			// session 429 flag, which is only ever set by a
+			// real 429 (markSearchRateLimited in
+			// searchOneMount) and is the same predicate the
+			// empty-query and fallback paths already use.
+			// A 429 marked after this read cannot be known
+			// without waiting, which would defeat the cancel.
+			results[i] = a.searchGroupFor(m, master, switches[m.ID], "local", a.searchMountRateLimited(m, master, switches[m.ID]), nil)
+		}
+		groups = append(groups, results[i])
+	}
+	return &SearchAllResult{Groups: groups, MasterLiveEnabled: master}, nil
+}
+
+// searchOneMount searches one mount: live when the master switch,
+// the per-mount switch, the provider and the session 429 state all
+// allow it; local index otherwise. A live failure (other than
+// 429) falls back to the local index with a human reason.
+func (a *App) searchOneMount(ctx context.Context, m *domain.Mount, query string, master, perMountOn bool) SearchGroup {
+	liveSupported, provider, loadErr := a.searchLiveProvider(m)
+	liveEnabled := master && perMountOn && liveSupported && !a.searchRateLimitedNow(m.ID)
+	if !liveEnabled {
+		nodes := a.searchLocalNodes(m.ID, query)
+		return a.searchGroupFor(m, master, perMountOn, "local", a.searchMountRateLimited(m, master, perMountOn), nodes, loadErrForGroup(loadErr, liveSupported))
+	}
+	nodes, rateLimited, err := a.searchLiveDedup(ctx, m.ID, provider, query)
+	if rateLimited {
+		a.markSearchRateLimited(m.ID)
+		nodes = a.searchLocalNodes(m.ID, query)
+		return a.searchGroupFor(m, master, perMountOn, "local", true, nodes)
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// The caller went away: local results with no
+			// failure to report — the search was abandoned,
+			// not refused.
+			return a.searchGroupFor(m, master, perMountOn, "local", false, a.searchLocalNodes(m.ID, query))
+		}
+		nodes = a.searchLocalNodes(m.ID, query)
+		return a.searchGroupFor(m, master, perMountOn, "local", false, nodes, humanSearchError(m.Provider, err))
+	}
+	return a.searchGroupFor(m, master, perMountOn, "live", false, truncateNodes(nodes, searchPerMountLimit))
+}
+
+// loadErrForGroup turns a provider-load failure into the group's
+// human reason. A mount whose provider never loaded has no live
+// search to offer, so the load failure is the reason its results
+// are local-only — the already-human ProviderFor message is used
+// verbatim (it carries no status code).
+func loadErrForGroup(loadErr error, liveSupported bool) string {
+	if loadErr == nil || liveSupported {
+		return ""
+	}
+	return loadErr.Error()
+}
+
+// searchLiveProvider reports whether a mount can be searched live
+// and hands back the searcher to query. A mount whose provider
+// failed to load cannot be searched live no matter what its stored
+// Caps claim — it reports unsupported plus the human load error,
+// so the group can say why its results are local.
+func (a *App) searchLiveProvider(m *domain.Mount) (supported bool, searcher storage.Searcher, loadErr error) {
+	h, ok := a.Mount(m.ID)
+	if !ok || h.Provider == nil {
+		_, err := a.ProviderFor(m.ID)
+		return false, nil, err
+	}
+	s, isSearcher := h.Provider.(storage.Searcher)
+	// MEGA's Search is a client-side full-tree walk, not
+	// server-side search (see the file header) — local-only.
+	if !isSearcher || m.Provider == domain.ProviderMega {
+		return false, nil, nil
+	}
+	return true, s, nil
+}
+
+// searchGroupFor builds one result group. nodes is nil-safe: an
+// empty group serialises as [] rather than null.
+func (a *App) searchGroupFor(m *domain.Mount, master, perMountOn bool, source string, rateLimited bool, nodes []domain.Node, errText ...string) SearchGroup {
+	if nodes == nil {
+		nodes = []domain.Node{}
+	}
+	// LiveSupported is recomputed here (cheap, no I/O) so the
+	// empty-query path and the fallback paths agree.
+	liveSupported, _, _ := a.searchLiveProvider(m)
+	errStr := ""
+	if len(errText) > 0 {
+		errStr = errText[0]
+	}
+	return SearchGroup{
+		MountID:       m.ID,
+		DisplayName:   m.DisplayName,
+		Provider:      string(m.Provider),
+		LiveSupported: liveSupported,
+		LiveEnabled:   master && perMountOn && liveSupported && !rateLimited,
+		Source:        source,
+		RateLimited:   rateLimited,
+		Nodes:         nodes,
+		Error:         errStr,
+	}
+}
+
+// searchLocalNodes reads the local filename index for one mount.
+// A missing DB or a cache error yields no nodes, never an error —
+// the local index is best-effort by design.
+func (a *App) searchLocalNodes(mountID, query string) []domain.Node {
+	if a.DB == nil {
+		return []domain.Node{}
+	}
+	nodes, err := a.DB.SearchLocal(mountID, query, searchPerMountLimit)
+	if err != nil {
+		return []domain.Node{}
+	}
+	if nodes == nil {
+		return []domain.Node{}
+	}
+	return nodes
+}
+
+func truncateNodes(nodes []domain.Node, limit int) []domain.Node {
+	if len(nodes) > limit {
+		return nodes[:limit]
+	}
+	if nodes == nil {
+		return []domain.Node{}
+	}
+	return nodes
+}
+
+// searchLiveDedup runs one mount's live query under the per-mount
+// singleflight: a concurrent SearchAll for the same mount and
+// query joins the running query instead of issuing a duplicate;
+// a different query waits for the running one to finish, then runs
+// its own — at most 1 live query per mount at any time. The
+// global semaphore (max 3 across mounts) is taken inside the
+// leader's run.
+func (a *App) searchLiveDedup(ctx context.Context, mountID string, p storage.Searcher, query string) ([]domain.Node, bool, error) {
+	for {
+		a.searchMu.Lock()
+		if a.searchInflight == nil {
+			a.searchInflight = map[string]*searchCall{}
+		}
+		if call, ok := a.searchInflight[mountID]; ok {
+			done := call.done
+			sameQuery := call.query == query
+			a.searchMu.Unlock()
+			select {
+			case <-done:
+				if sameQuery {
+					a.searchMu.Lock()
+					nodes, rateLimited, err := call.nodes, call.rateLimited, call.err
+					a.searchMu.Unlock()
+					return nodes, rateLimited, err
+				}
+				// A different query was waiting behind this
+				// one: loop and become the next leader.
+				continue
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+		}
+		call := &searchCall{query: query, done: make(chan struct{})}
+		a.searchInflight[mountID] = call
+		a.searchMu.Unlock()
+
+		nodes, rateLimited, err := a.runLiveSearch(ctx, p, query)
+
+		a.searchMu.Lock()
+		call.nodes, call.rateLimited, call.err = nodes, rateLimited, err
+		delete(a.searchInflight, mountID)
+		close(call.done)
+		a.searchMu.Unlock()
+		return nodes, rateLimited, err
+	}
+}
+
+// runLiveSearch issues one live query, holding one slot of the
+// global cross-mount semaphore. A 429 give-up is reported as
+// rateLimited (never retried here — the drivers already retried
+// once or twice internally before giving up).
+func (a *App) runLiveSearch(ctx context.Context, p storage.Searcher, query string) ([]domain.Node, bool, error) {
+	sem := a.searchSemaphore()
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	nodes, err := p.Search(ctx, query)
+	if err != nil {
+		if shttp.IsRateLimited(err) || strings.Contains(err.Error(), "429") {
+			return nil, true, err
+		}
+		return nil, false, err
+	}
+	return nodes, false, nil
+}
+
+// searchSemaphore returns the global live-search semaphore,
+// creating it on first use.
+func (a *App) searchSemaphore() chan struct{} {
+	a.searchMu.Lock()
+	defer a.searchMu.Unlock()
+	if a.searchSem == nil {
+		a.searchSem = make(chan struct{}, searchMaxLiveConcurrency)
+	}
+	return a.searchSem
+}
+
+// searchRateLimitedNow reports whether a mount's live search is
+// disabled for this session after a 429.
+func (a *App) searchRateLimitedNow(mountID string) bool {
+	a.searchMu.Lock()
+	defer a.searchMu.Unlock()
+	return a.searchRateLimited[mountID]
+}
+
+// markSearchRateLimited disables a mount's live search for the
+// rest of the session after a 429.
+func (a *App) markSearchRateLimited(mountID string) {
+	a.searchMu.Lock()
+	defer a.searchMu.Unlock()
+	if a.searchRateLimited == nil {
+		a.searchRateLimited = map[string]bool{}
+	}
+	a.searchRateLimited[mountID] = true
+}
+
+// searchLiveMasterEnabled reads the master switch
+// (search.cross_mount_live, default on). A missing DB or a read
+// error means on — a fresh install searches live.
+func (a *App) searchLiveMasterEnabled() bool {
+	if a.DB == nil {
+		return true
+	}
+	s, err := a.GetSettings()
+	if err != nil {
+		return true
+	}
+	return s.SearchCrossMountLive
+}
+
+// searchMountRateLimited reports whether a mount's RateLimited
+// flag should show: it hit a 429 this session AND live search
+// would otherwise be on for it (master + per-mount switch +
+// live support). A mount whose live search is off by switch does
+// not report itself as throttled.
+func (a *App) searchMountRateLimited(m *domain.Mount, master, perMountOn bool) bool {
+	liveSupported, _, _ := a.searchLiveProvider(m)
+	return a.searchRateLimitedNow(m.ID) && master && perMountOn && liveSupported
+}
+
+// mountSearchLiveMap reads every mount's per-mount live switch
+// from the stored config maps in one DB read. A missing key means
+// on; only an explicit "0" turns a mount's live search off. A
+// mount missing from the DB entirely also defaults on — the map
+// lookup must never turn live search off by absence.
+func (a *App) mountSearchLiveMap(mounts []*domain.Mount) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range mounts {
+		out[m.ID] = true
+	}
+	if a.DB == nil {
+		return out
+	}
+	persisted, err := a.DB.ListMounts()
+	if err != nil {
+		return out
+	}
+	for _, pm := range persisted {
+		out[pm.Mount.ID] = pm.Config[searchLiveConfigKey] != "0"
+	}
+	return out
+}
+
+// mountSearchLive reads one mount's per-mount live switch
+// (missing key = on).
+func (a *App) mountSearchLive(mountID string) (bool, error) {
+	cfgMap, err := a.persistedConfig(mountID)
+	if err != nil {
+		return false, err
+	}
+	return cfgMap[searchLiveConfigKey] != "0", nil
+}
+
+// SetMountSearchLive flips one mount's live-search switch and
+// persists it in the mount's config map (key "search_live",
+// "1"/"0" — the mount_enabled precedent, no new column). A
+// mount that was rate-limited this session stays rate-limited
+// until restart: flipping the switch back on must not resume
+// hammering a server that just throttled us.
+func (a *App) SetMountSearchLive(mountID string, enabled bool) error {
+	h, ok := a.Mount(mountID)
+	if !ok {
+		return fmt.Errorf("app: unknown mount %q", mountID)
+	}
+	if a.DB == nil {
+		return fmt.Errorf("app: 本地数据库还没初始化，开关保存不了")
+	}
+	cfgMap, err := a.persistedConfig(mountID)
+	if err != nil {
+		return err
+	}
+	newCfg := map[string]string{}
+	for k, v := range cfgMap {
+		newCfg[k] = v
+	}
+	if enabled {
+		newCfg[searchLiveConfigKey] = "1"
+	} else {
+		newCfg[searchLiveConfigKey] = "0"
+	}
+	m := *h.Mount
+	m.SearchLive = enabled
+	m.UpdatedAt = time.Now().UTC()
+	a.setHandle(mountID, MountHandle{Mount: &m, Provider: h.Provider})
+	return a.DB.SaveMount(&m, newCfg)
+}
+
+// SetSearchIndexEnabled gates index population from sync scans
+// (desktop only — see the file header). Called once at startup by
+// cmd/desktop; the Agent and CLI never call it, so their
+// PreviewJob runs leave the search index alone.
+func (a *App) SetSearchIndexEnabled(enabled bool) {
+	a.searchIndexEnabled = enabled
+}
+
+// indexingProvider wraps a provider so a sync scan files every
+// List result into the local search index (the same UpsertNodes
+// call Browse makes) — zero extra traversal, per alist §8.3.
+// Index writes are best-effort: a cache failure never fails the
+// scan or the sync preview.
+type indexingProvider struct {
+	storage.Provider
+	db      *cache.DB
+	mountID string
+}
+
+func (p indexingProvider) List(ctx context.Context, ref string) ([]domain.Node, error) {
+	nodes, err := p.Provider.List(ctx, ref)
+	if err == nil && p.db != nil {
+		_ = p.db.UpsertNodes(p.mountID, ref, nodes)
+	}
+	return nodes, err
+}
+
+// withSearchIndex wraps a scan-side provider with the indexing
+// wrapper when the desktop enabled it; otherwise it returns the
+// provider unchanged.
+func (a *App) withSearchIndex(mountID string, p storage.Provider) storage.Provider {
+	if !a.searchIndexEnabled || a.DB == nil || p == nil {
+		return p
+	}
+	return indexingProvider{Provider: p, db: a.DB, mountID: mountID}
+}
+
+// humanSearchError turns a live-search failure into plain
+// language for the UI. It never includes a bare HTTP status code
+// and never echoes the raw error (which may carry one). The 429
+// case never reaches here — it is signalled by RateLimited.
+func humanSearchError(provider domain.ProviderKind, err error) string {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "rate limited (429)"), strings.Contains(msg, "429"):
+		return "对方限流了，请等一会儿再试，不要频繁重试——限流后可能封一段时间，越试越久"
+	case strings.Contains(msg, "401"), strings.Contains(msg, "invalid_access_token"),
+		strings.Contains(msg, "invalid_token"), strings.Contains(msg, "unauthorized"),
+		strings.Contains(msg, "token expired"), strings.Contains(msg, "invalid_grant"):
+		return "授权失败：token 无效或已过期，请重新授权后再试"
+	case strings.Contains(msg, "403"), strings.Contains(msg, "SignatureDoesNotMatch"),
+		strings.Contains(msg, "InvalidAccessKeyId"), strings.Contains(msg, "AccessDenied"):
+		if provider == domain.ProviderS3 {
+			return "S3 拒绝访问：AccessKey/SecretKey 不对，或该账号没有这个桶的权限"
+		}
+		return "没有权限：请检查账号授权范围是否包含读取文件"
+	case strings.Contains(msg, "404"), strings.Contains(msg, "NoSuchBucket"),
+		strings.Contains(msg, "not_found"), strings.Contains(msg, "path/not_found"),
+		strings.Contains(msg, "itemNotFound"):
+		return "找不到这个位置：该文件可能已被删除或移动"
+	case strings.Contains(msg, "no such host"), strings.Contains(msg, "connection refused"),
+		strings.Contains(msg, "i/o timeout"), strings.Contains(msg, "timeout"),
+		strings.Contains(msg, "network is unreachable"):
+		return "网络不通：请检查网络或代理设置后再试"
+	default:
+		return "实时搜索失败，已改用本地索引"
+	}
+}

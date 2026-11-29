@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"unicode/utf8"
 
@@ -79,7 +80,11 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
-		return nil, fmt.Errorf("app: 预览失败：%w", err)
+		// Human sentence to the frontend (mygo Bind error, the
+		// "app:" prefix is stripped by friendlyError); raw
+		// error stays in the backend log.
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	if st.IsDir {
 		return nil, fmt.Errorf("app: 文件夹不能预览，请先打开它")
@@ -96,7 +101,8 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 	}
 	tok, err := a.previewProxy().mint(h.Provider, a.transferLimiter, ref, st.Size, mime)
 	if err != nil {
-		return nil, fmt.Errorf("app: 预览失败：%w", err)
+		log.Printf("preview: mount=%s ref=%s: mint failed: %v", mountID, ref, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	return &PreviewURLResult{URL: previewSchemeBase + tok, Kind: "proxy", Mime: mime, Size: st.Size}, nil
 }
@@ -113,19 +119,22 @@ func (a *App) PreviewText(ctx context.Context, mountID, ref string) (*PreviewTex
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
-		return nil, fmt.Errorf("app: 预览失败：%w", err)
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	if st.IsDir {
 		return nil, fmt.Errorf("app: 文件夹不能预览，请先打开它")
 	}
 	rc, err := h.Provider.OpenRead(ctx, ref)
 	if err != nil {
-		return nil, fmt.Errorf("app: 预览失败：%w", err)
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	defer rc.Close()
 	data, err := io.ReadAll(io.LimitReader(rc, previewTextLimit+1))
 	if err != nil {
-		return nil, fmt.Errorf("app: 预览失败：%w", err)
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	truncated := len(data) > previewTextLimit
 	if truncated {

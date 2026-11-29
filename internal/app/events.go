@@ -18,8 +18,13 @@ const (
 type Event struct {
 	Type    EventType `json:"type"`
 	MountID string    `json:"mountId,omitempty"`
-	JobID   string    `json:"jobId,omitempty"`
-	Message string    `json:"message,omitempty"`
+	// Ref is the directory the browse event is about (the ref Browse
+	// was called with; "" is the mount root). The frontend only
+	// reloads when it matches the directory on screen, so a refresh
+	// for another folder never disturbs the current view.
+	Ref     string `json:"ref,omitempty"`
+	JobID   string `json:"jobId,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // EventBus is a tiny in-process pub/sub for UI progress. The frontend

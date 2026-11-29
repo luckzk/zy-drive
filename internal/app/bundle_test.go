@@ -286,3 +286,96 @@ func TestExportImportBundleRoundTrip(t *testing.T) {
 	// (Run records are written by the agentrun Runner, not by
 	// RunJobAsAgent itself — see agentrun/runner_test.go.)
 }
+
+// TestExportAgentTaskBundle: per-task export (v0.24.0) — one job,
+// scope "task", filename carries the task ID, 0600, and a nil
+// DeleteEnabled is reported as following the Agent default. A
+// local-side job is refused outright (not skipped).
+func TestExportAgentTaskBundle(t *testing.T) {
+	s3srv := httptest.NewServer(newFakeS3())
+	defer s3srv.Close()
+	ctx := context.Background()
+	desktop := newTestApp(t)
+	src, err := desktop.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "源桶", Provider: domain.ProviderS3,
+		Endpoint: s3srv.URL, Region: "us-east-1", Bucket: "bkt-src",
+		AccessKey: "ak-src", SecretKey: "sk-src-secret", PathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("AddMount(src): %v", err)
+	}
+	dst, err := desktop.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "目标桶", Provider: domain.ProviderS3,
+		Endpoint: s3srv.URL, Region: "us-east-1", Bucket: "bkt-dst",
+		AccessKey: "ak-dst", SecretKey: "sk-dst-secret", PathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("AddMount(dst): %v", err)
+	}
+	if err := desktop.AddAgent(&domain.Agent{ID: "ag-1", Name: "测试服务器", Address: "127.0.0.1:18080"}); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	job, err := desktop.SaveSyncJob(&domain.SyncJob{
+		Name: "桶同步", SrcMount: src.ID, SrcRef: "", DstMount: dst.ID, DstRef: "",
+		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
+		Schedule: "daily 02:00", Enabled: true,
+		// DeleteEnabled intentionally nil: follow the Agent default.
+	})
+	if err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	res, err := desktop.ExportAgentTaskBundle(ctx, "ag-1", job.ID, "correct-horse-battery")
+	if err != nil {
+		t.Fatalf("ExportAgentTaskBundle: %v", err)
+	}
+	if !strings.Contains(res.Path, "zy-drive-agent-bundle-task-"+job.ID+"-") {
+		t.Fatalf("export path = %q, want task-<id>-<timestamp>.json", res.Path)
+	}
+	if st, err := os.Stat(res.Path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("export file perm = %v, want 0600", st.Mode())
+	}
+	if !strings.Contains(res.Note, "跟随 Agent 全局默认值") {
+		t.Fatalf("export note = %q, want the follow-Agent-default note", res.Note)
+	}
+	data, err := os.ReadFile(res.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "sk-src-secret") {
+		t.Fatal("bundle file contains a plaintext secret")
+	}
+	agent := newAgentSideApp(t, filepath.Join(t.TempDir(), "agent.db"))
+	bundle, err := agent.ImportBundle(data, "correct-horse-battery")
+	if err != nil {
+		t.Fatalf("agent ImportBundle(task): %v", err)
+	}
+	if bundle.Scope != "task" || bundle.TaskID != job.ID || len(bundle.Jobs) != 1 || len(bundle.Mounts) != 2 {
+		t.Fatalf("imported bundle = scope %q taskId %q jobs %d mounts %d, want task/%s/1/2",
+			bundle.Scope, bundle.TaskID, len(bundle.Jobs), len(bundle.Mounts), job.ID)
+	}
+	if jobs := agent.ListSyncJobs(); len(jobs) != 1 || jobs[0].ID != job.ID {
+		t.Fatalf("agent jobs = %+v, want the one exported job", jobs)
+	}
+	// A local-side job is refused outright.
+	localDir := t.TempDir()
+	lm, err := desktop.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "本地", Provider: domain.ProviderLocal, LocalPath: localDir,
+	})
+	if err != nil {
+		t.Fatalf("AddMount(local): %v", err)
+	}
+	localJob, err := desktop.SaveSyncJob(&domain.SyncJob{
+		Name: "本地同步", SrcMount: src.ID, SrcRef: "", DstMount: lm.ID, DstRef: "",
+		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
+	})
+	if err != nil {
+		t.Fatalf("SaveSyncJob(local job): %v", err)
+	}
+	if _, err := desktop.ExportAgentTaskBundle(ctx, "ag-1", localJob.ID, "correct-horse-battery"); err == nil {
+		t.Fatal("exporting a local-side task bundle must fail")
+	}
+	// Unknown job / local-run job are refused too.
+	if _, err := desktop.ExportAgentTaskBundle(ctx, "ag-1", "job-does-not-exist", "correct-horse-battery"); err == nil {
+		t.Fatal("exporting an unknown job must fail")
+	}
+}

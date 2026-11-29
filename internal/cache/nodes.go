@@ -24,19 +24,23 @@ func (db *DB) UpsertNodes(mountID, parentPath string, nodes []domain.Node) error
 		return fmt.Errorf("cache: clear nodes: %w", err)
 	}
 	stmt, err := tx.Prepare(`INSERT INTO nodes
-		(mount_id, path, ref, is_dir, size, mod_time, hash, hash_kind, mime)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(mount_id, path, ref, is_dir, size, mod_time, hash, hash_kind, mime,
+			storage_class, created_at, shared)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mount_id, path) DO UPDATE SET
 		ref=excluded.ref, is_dir=excluded.is_dir, size=excluded.size,
 		mod_time=excluded.mod_time, hash=excluded.hash,
-		hash_kind=excluded.hash_kind, mime=excluded.mime`)
+		hash_kind=excluded.hash_kind, mime=excluded.mime,
+		storage_class=excluded.storage_class,
+		created_at=excluded.created_at, shared=excluded.shared`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, n := range nodes {
 		if _, err := stmt.Exec(mountID, n.Path, n.Ref, boolToInt(n.IsDir), n.Size,
-			n.ModTime.UTC().Format(time.RFC3339), n.Hash, n.HashKind, n.Mime); err != nil {
+			n.ModTime.UTC().Format(time.RFC3339), n.Hash, n.HashKind, n.Mime,
+			n.StorageClass, n.CreatedAt, boolToInt(n.Shared)); err != nil {
 			return fmt.Errorf("cache: upsert node %s: %w", n.Path, err)
 		}
 	}
@@ -46,7 +50,8 @@ func (db *DB) UpsertNodes(mountID, parentPath string, nodes []domain.Node) error
 // ListCached returns the cached children of a directory for instant
 // rendering; the app layer refreshes in the background afterwards.
 func (db *DB) ListCached(mountID, parentPath string) ([]domain.Node, error) {
-	rows, err := db.SQL.Query(`SELECT path, ref, is_dir, size, mod_time, hash, hash_kind, mime
+	rows, err := db.SQL.Query(`SELECT path, ref, is_dir, size, mod_time, hash, hash_kind, mime,
+		storage_class, created_at, shared
 		FROM nodes WHERE mount_id = ? AND path LIKE ? AND path NOT LIKE ?
 		ORDER BY is_dir DESC, path ASC`,
 		mountID, parentPath+"/%", parentPath+"/%/%")
@@ -59,10 +64,13 @@ func (db *DB) ListCached(mountID, parentPath string) ([]domain.Node, error) {
 		var n domain.Node
 		var isDir int
 		var modTime string
-		if err := rows.Scan(&n.Path, &n.Ref, &isDir, &n.Size, &modTime, &n.Hash, &n.HashKind, &n.Mime); err != nil {
+		var shared int
+		if err := rows.Scan(&n.Path, &n.Ref, &isDir, &n.Size, &modTime, &n.Hash, &n.HashKind, &n.Mime,
+			&n.StorageClass, &n.CreatedAt, &shared); err != nil {
 			return nil, err
 		}
 		n.IsDir = isDir != 0
+		n.Shared = shared != 0
 		if modTime != "" {
 			n.ModTime, _ = time.Parse(time.RFC3339, modTime)
 		}

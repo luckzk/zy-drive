@@ -176,6 +176,19 @@ export default function SettingsPage({
   const [savedMsg, setSavedMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
+  // ---- 跨盘实时搜索（v0.21.0，roadmap §21） ----
+  // searchLive 是总开关（设置键 search.cross_mount_live，默认
+  // 开；关了只搜本地索引）。mountSearchLive 是每盘开关的本地
+  // 覆写：没覆写过就读 Mount 自带的 searchLive（后端字段，
+  // domain.Mount.SearchLive，config map "search_live"，缺省
+  // 默认开——重启后读到的就是持久化的值，不会“拨动一次才
+  // 对”）。改每盘开关直接调 SetMountSearchLive，不走整份
+  // 设置保存。
+  const [searchLive, setSearchLive] = useState(true)
+  const [mountSearchLive, setMountSearchLive] = useState<Record<string, boolean>>({})
+  const [mountSearchBusy, setMountSearchBusy] = useState<Record<string, boolean>>({})
+  const [mountSearchMsg, setMountSearchMsg] = useState<Record<string, string>>({})
+
   // ---- mounts ----
   const [mounts, setMounts] = useState<Mount[]>([])
   const [mountsLoading, setMountsLoading] = useState(true)
@@ -439,6 +452,11 @@ export default function SettingsPage({
         syncDeleteGateMaxPercent: s.syncDeleteGateMaxPercent ?? 10,
       })
       setLastSavedProxy({ mode: s.proxyMode, http: s.proxyHttp, socks5: s.proxySocks5 })
+      // v0.21.0: 总开关是 Settings 的类型字段
+      // searchCrossMountLive（后端 settings.go 已注册
+      // search.cross_mount_live，mygo.ts 已生成）；缺字段
+      // 的旧后端即默认开（契约默认值）。
+      setSearchLive(s.searchCrossMountLive ?? true)
     } catch (e) {
       setSettingsError(friendlyError(e))
     } finally {
@@ -484,7 +502,7 @@ export default function SettingsPage({
       })
   }, [loadSettings, loadMounts, loadSystemProxy, loadCacheInfo, loadProxies, loadVolumeStatus, loadMountCacheInfo])
 
-  const saveDraft = async (next: Settings) => {
+  const saveDraft = async (next: Settings): Promise<boolean> => {
     setBusy(true)
     setSettingsError(null)
     setSavedMsg(null)
@@ -494,22 +512,62 @@ export default function SettingsPage({
     if (!Number.isInteger(next.syncDeleteGateMaxCount) || next.syncDeleteGateMaxCount < 1 || next.syncDeleteGateMaxCount > 100000) {
       setSettingsError('删除安全闸数量上限请填 1–100000 之间的整数。')
       setBusy(false)
-      return
+      return false
     }
     if (!Number.isInteger(next.syncDeleteGateMaxPercent) || next.syncDeleteGateMaxPercent < 1 || next.syncDeleteGateMaxPercent > 100) {
       setSettingsError('删除安全闸比例上限请填 1–100 之间的整数。')
       setBusy(false)
-      return
+      return false
     }
     try {
       await api.saveSettings(next)
       setDraft(next)
       setLastSavedProxy({ mode: next.proxyMode, http: next.proxyHttp, socks5: next.proxySocks5 })
       setSavedMsg(t(lang, 'saved'))
+      return true
     } catch (e) {
       setSettingsError(friendlyError(e))
+      return false
     } finally {
       setBusy(false)
+    }
+  }
+
+  // v0.21.0: 跨盘实时搜索总开关（设置键
+  // search.cross_mount_live，走整份设置保存，与
+  // sync.delete_default 同一路）。保存失败时开关弹回原值，
+  // 不留一个没存上的开关。
+  const changeSearchLive = async (next: boolean) => {
+    if (!draft) return
+    const prev = searchLive
+    setSearchLive(next)
+    const ok = await saveDraft({ ...draft, searchCrossMountLive: next })
+    if (!ok) setSearchLive(prev)
+  }
+
+  // v0.21.0: 每盘实时搜索开关（按 Mount 存）。S3 / 本地 /
+  // MEGA 没有服务端搜索，清单里只写“仅本地索引”，不给开关
+  // （roadmap §21 原文）。保存失败时开关弹回，原因写在行下。
+  const mountSearchLiveValue = (m: Mount): boolean =>
+    mountSearchLive[m.id] ?? m.searchLive ?? true
+
+  const changeMountSearchLive = async (m: Mount, next: boolean) => {
+    if (mountSearchBusy[m.id]) return
+    const prev = mountSearchLiveValue(m)
+    setMountSearchLive((p) => ({ ...p, [m.id]: next }))
+    setMountSearchBusy((p) => ({ ...p, [m.id]: true }))
+    setMountSearchMsg((p) => {
+      const n = { ...p }
+      delete n[m.id]
+      return n
+    })
+    try {
+      await api.setMountSearchLive(m.id, next)
+    } catch (e) {
+      setMountSearchLive((p) => ({ ...p, [m.id]: prev }))
+      setMountSearchMsg((p) => ({ ...p, [m.id]: friendlyError(e) }))
+    } finally {
+      setMountSearchBusy((p) => ({ ...p, [m.id]: false }))
     }
   }
 
@@ -1093,6 +1151,54 @@ export default function SettingsPage({
               />
             )}
             {loginNote && openAtLogin !== null && <div className="hint">{loginNote}</div>}
+            {/* v0.21.0 跨盘实时搜索（roadmap §21）：总开关 + 每盘
+                开关清单。总开关关了清单收起，只留一句说明，不留
+                死开关；S3 / 本地 / MEGA 没有服务端搜索，只写
+                “仅本地索引”，不给开关。 */}
+            <Row
+              title="跨盘实时搜索"
+              desc="打开时，命令面板一次搜全部网盘：先问各家实时搜索，问不到的用本地文件名索引补。关了只搜本地索引。只搜文件名，不搜文件内容。"
+              control={<Switch checked={searchLive} onChange={() => void changeSearchLive(!searchLive)} label="跨盘实时搜索" />}
+            >
+              {!searchLive ? (
+                <p className="muted" style={{ margin: '0 0 4px' }}>
+                  已关：现在只搜本地索引。打开总开关后，可以再按网盘单独开关。
+                </p>
+              ) : mountsLoading ? (
+                <p className="muted" style={{ margin: '0 0 4px' }}>正在加载网盘列表…</p>
+              ) : mountsError ? (
+                <div className="error-box">{mountsError}</div>
+              ) : mounts.length === 0 ? (
+                <p className="muted" style={{ margin: '0 0 4px' }}>还没有网盘：先添加网盘，这里才会列出能实时搜索的云盘。</p>
+              ) : (
+                <>
+                  <p className="muted" style={{ margin: '0 0 8px' }}>支持实时搜索的云盘：</p>
+                  {mounts.map((m) => {
+                    const indexOnly = m.provider === 's3' || m.provider === 'local' || m.provider === 'mega'
+                    return (
+                      <div key={m.id} className="agent-row">
+                        <div className="agent-main">
+                          <div className="agent-name">{m.displayName}</div>
+                          {indexOnly ? (
+                            <div className="agent-meta">仅本地索引（没有服务端搜索）</div>
+                          ) : (
+                            <div className="agent-meta">实时搜索{ mountSearchLiveValue(m) ? '开' : '关：只走本地索引'}</div>
+                          )}
+                          {mountSearchMsg[m.id] && <div className="error-box" style={{ marginTop: 8, marginBottom: 0 }}>{mountSearchMsg[m.id]}</div>}
+                        </div>
+                        {!indexOnly && (
+                          <Switch
+                            checked={mountSearchLiveValue(m)}
+                            onChange={() => void changeMountSearchLive(m, !mountSearchLiveValue(m))}
+                            label={`${m.displayName}实时搜索`}
+                          />
+                        )}
+                      </div>
+                    )
+                  })}
+                </>
+              )}
+            </Row>
             <div style={{ marginBottom: 0, marginTop: 16 }}>
               <button className="btn-primary" disabled={busy} onClick={() => void saveDraft(draft)}>
                 {t(lang, 'save')}

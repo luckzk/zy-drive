@@ -41,6 +41,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage"
 	shttp "github.com/luckzk/zy-drive/internal/storage/http"
 	"github.com/luckzk/zy-drive/internal/storage/oauth"
+	"github.com/luckzk/zy-drive/internal/storage/upload"
 )
 
 const (
@@ -66,9 +67,18 @@ type Provider struct {
 	rootID     string
 	tokens     *oauth.TokenSource
 	client     *shttp.Client
+	mountID    string       // "" while the mount is unsaved; keys resume sessions
+	store      upload.Store // nil = resume disabled (fresh session, no persistence)
 
 	mu    sync.Mutex
 	idMap map[string]string // display path ("/a/b") -> file ID
+
+	// resumeMu serialises UploadResumable per ref: two attempts
+	// for the same file must never interleave their part uploads,
+	// or they would overwrite each other's persisted session.
+	// Different files still upload in parallel.
+	resumeMu    sync.Mutex
+	resumeLocks map[string]*sync.Mutex
 }
 
 // New builds a Drive provider. cfg.Token is the OAuth access token.
@@ -105,11 +115,14 @@ func newWithBases(cfg storage.Config, apiBase, uploadBase string) (*Provider, er
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
 	p := &Provider{
-		apiBase:    strings.TrimSuffix(apiBase, "/"),
-		uploadBase: strings.TrimSuffix(uploadBase, "/"),
-		rootID:     cfg.Extra["rootId"],
-		tokens:     ts,
-		idMap:      map[string]string{},
+		apiBase:     strings.TrimSuffix(apiBase, "/"),
+		uploadBase:  strings.TrimSuffix(uploadBase, "/"),
+		rootID:      cfg.Extra["rootId"],
+		tokens:      ts,
+		mountID:     cfg.MountID,
+		store:       cfg.ResumeStore,
+		idMap:       map[string]string{},
+		resumeLocks: map[string]*sync.Mutex{},
 	}
 	if p.rootID == "" {
 		p.rootID = "root"
@@ -132,7 +145,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsSearch:          true,
 		SupportsDelta:           true, // changes.list
 		SupportsThumbnail:       true,
-		SupportsResumableUpload: true,
+		SupportsResumableUpload: true, // v0.23.0: resumable sessions persist in upload_sessions (see resume.go); ResumeState/UploadResumable implement storage.ResumableUploader
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
@@ -152,6 +165,8 @@ type driveFile struct {
 	MimeType      string `json:"mimeType"`
 	Size          int64  `json:"size,string,omitempty"`
 	ModifiedTime  string `json:"modifiedTime"`
+	CreatedTime   string `json:"createdTime"`
+	Shared        bool   `json:"shared"`
 	MD5Checksum   string `json:"md5Checksum"`
 	Trashed       bool   `json:"trashed"`
 	WebViewLink   string `json:"webViewLink"`
@@ -177,13 +192,19 @@ func (f driveFile) node(displayPath string) domain.Node {
 	if t, err := time.Parse(time.RFC3339, f.ModifiedTime); err == nil {
 		n.ModTime = t
 	}
+	if t, err := time.Parse(time.RFC3339, f.CreatedTime); err == nil {
+		n.CreatedAt = t.Format(time.RFC3339)
+	}
+	if f.Shared {
+		n.Shared = true
+	}
 	if f.ThumbnailLink != "" {
 		n.ThumbURL = f.ThumbnailLink
 	}
 	return n
 }
 
-const fileFields = "id,name,mimeType,size,modifiedTime,md5Checksum,trashed,webViewLink,thumbnailLink"
+const fileFields = "id,name,mimeType,size,modifiedTime,createdTime,shared,md5Checksum,trashed,webViewLink,thumbnailLink"
 
 // --- request helpers ---
 
@@ -518,7 +539,12 @@ func (p *Provider) uploadMultipart(ctx context.Context, parentID, name, existing
 	return f, nil
 }
 
-func (p *Provider) uploadResumable(ctx context.Context, parentID, name, existingID string, r io.Reader, size int64) (driveFile, error) {
+// createResumableSession starts a resumable upload session and
+// returns its session URI (the Location header). The URI carries
+// its own authorization (upload_id): it is a secret-equivalent
+// capability URL — callers store it in Session.RemoteID and must
+// never log it or copy it into Session.Meta.
+func (p *Provider) createResumableSession(ctx context.Context, parentID, name, existingID string, size int64) (string, error) {
 	meta := map[string]any{"name": name}
 	if existingID == "" {
 		meta["parents"] = []string{parentID}
@@ -536,7 +562,7 @@ func (p *Provider) uploadResumable(ctx context.Context, parentID, name, existing
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(metaJSON))
 	if err != nil {
-		return driveFile{}, p.wrap("Upload", err)
+		return "", p.wrap("Upload", err)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=UTF-8")
 	if size >= 0 {
@@ -545,12 +571,12 @@ func (p *Provider) uploadResumable(ctx context.Context, parentID, name, existing
 	req.Header.Set("X-Upload-Content-Type", mimeOf(name))
 	resp, err := p.do(ctx, "Upload", req)
 	if err != nil {
-		return driveFile{}, err
+		return "", err
 	}
 	resp.Body.Close()
 	sessionURL := resp.Header.Get("Location")
 	if sessionURL == "" {
-		return driveFile{}, p.wrap("Upload", fmt.Errorf("drive: resumable upload returned no session URL"))
+		return "", p.wrap("Upload", fmt.Errorf("drive: resumable upload returned no session URL"))
 	}
 	if !strings.HasPrefix(sessionURL, "http") {
 		// Some endpoints return a relative Location; resolve it
@@ -560,6 +586,14 @@ func (p *Provider) uploadResumable(ctx context.Context, parentID, name, existing
 				sessionURL = base.ResolveReference(rel).String()
 			}
 		}
+	}
+	return sessionURL, nil
+}
+
+func (p *Provider) uploadResumable(ctx context.Context, parentID, name, existingID string, r io.Reader, size int64) (driveFile, error) {
+	sessionURL, err := p.createResumableSession(ctx, parentID, name, existingID, size)
+	if err != nil {
+		return driveFile{}, err
 	}
 	// PUT chunks until the reader is exhausted.
 	var offset int64
@@ -611,24 +645,41 @@ func (p *Provider) putChunk(ctx context.Context, sessionURL string, offset int64
 	}
 	req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%s", offset, offset+int64(len(chunk))-1, totalStr))
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := p.do(ctx, "Upload", req)
+	resp, err := p.sessionPUT(ctx, req)
 	if err != nil {
-		// A 308 Resume Incomplete is not an error: the session is
-		// still open. do() only errors on >=400, and 308 is <400,
-		// so reaching here means the chunk was accepted or finished.
 		return driveFile{}, false, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+	switch {
+	case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated:
 		var f driveFile
 		if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
 			return driveFile{}, false, p.wrap("Upload", err)
 		}
 		return f, true, nil
+	case resp.StatusCode == 308:
+		// Resume Incomplete: chunk accepted, more to come.
+		// The Range header (which bytes the server holds) is
+		// only needed by the resume path, which asks for it
+		// explicitly with queryUploadStatus; here it is
+		// discarded like before.
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return driveFile{}, false, nil
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		// An auth failure is transient (token refresh, revoked
+		// grant): the session itself may still be alive, so
+		// never report it as session-gone — the persisted
+		// session stays for the next attempt.
+		return driveFile{}, false, p.wrap("Upload", p.readError(resp))
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		// Any other 4xx means the server no longer knows this
+		// session (404/410) or rejects the request: the caller
+		// (UploadResumable) deletes the persisted row and
+		// rebuilds a fresh session.
+		return driveFile{}, false, p.wrap("Upload", errUploadSessionGone)
+	default:
+		return driveFile{}, false, p.wrap("Upload", p.readError(resp))
 	}
-	// 308: chunk accepted, more to come.
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return driveFile{}, false, nil
 }
 
 // Mkdir creates a folder.
@@ -804,29 +855,71 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 }
 
 // Share implements storage.Sharer: anyone-with-link read, then the
-// file's webViewLink.
-func (p *Provider) Share(ctx context.Context, ref string) (string, error) {
+// file's webViewLink. Drive links have no expiry unless one is
+// set, and ZyDrive never sets one, so ExpiresAt stays zero.
+func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	body, _ := json.Marshal(map[string]any{"type": "anyone", "role": "reader"})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		p.apiBase+"/drive/v3/files/"+url.PathEscape(id)+"/permissions", bytes.NewReader(body))
 	if err != nil {
-		return "", p.wrap("Share", err)
+		return storage.ShareInfo{}, p.wrap("Share", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.do(ctx, "Share", req)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	resp.Body.Close()
 	f, err := p.getFile(ctx, "Share", id)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
-	return f.WebViewLink, nil
+	return storage.ShareInfo{URL: f.WebViewLink}, nil
+}
+
+// RevokeShare implements storage.ShareRevoker: Drive has no
+// "delete this link" call — a share link IS an "anyone"
+// permission on the file — so it lists the file's permissions
+// and deletes every type=anyone one. A file with no anyone
+// permission has no link to revoke: that is success, not an
+// error. Permissions shared with specific people (type=user /
+// group / domain) are never touched.
+func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
+	id, err := p.resolve(ctx, ref)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Permissions []struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		} `json:"permissions"`
+	}
+	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(id) +
+		"/permissions?fields=" + url.QueryEscape("permissions(id,type)")
+	if err := p.getJSON(ctx, "RevokeShare", u, &resp); err != nil {
+		return err
+	}
+	for _, perm := range resp.Permissions {
+		if perm.Type != "anyone" {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
+			p.apiBase+"/drive/v3/files/"+url.PathEscape(id)+"/permissions/"+url.PathEscape(perm.ID), nil)
+		if err != nil {
+			return p.wrap("RevokeShare", err)
+		}
+		r, err := p.do(ctx, "RevokeShare", req)
+		if err != nil {
+			return err
+		}
+		r.Body.Close()
+	}
+	return nil
 }
 
 // Versions implements storage.Versioner via revisions.list.
@@ -994,11 +1087,12 @@ func mimeOf(name string) string {
 }
 
 var (
-	_ storage.Provider    = (*Provider)(nil)
-	_ storage.DeltaSource = (*Provider)(nil)
-	_ storage.Searcher    = (*Provider)(nil)
-	_ storage.Sharer      = (*Provider)(nil)
-	_ storage.Thumber     = (*Provider)(nil)
-	_ storage.QuotaSource = (*Provider)(nil)
-	_ storage.Versioner   = (*Provider)(nil)
+	_ storage.Provider          = (*Provider)(nil)
+	_ storage.ResumableUploader = (*Provider)(nil)
+	_ storage.DeltaSource       = (*Provider)(nil)
+	_ storage.Searcher          = (*Provider)(nil)
+	_ storage.Sharer            = (*Provider)(nil)
+	_ storage.Thumber           = (*Provider)(nil)
+	_ storage.QuotaSource       = (*Provider)(nil)
+	_ storage.Versioner         = (*Provider)(nil)
 )

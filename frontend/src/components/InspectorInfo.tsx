@@ -3,21 +3,26 @@
 // Inspector panel and the fullscreen overlay's info panel.
 //
 // Two pieces, split so the Inspector can keep its own order
-// (basic info → glance preview → "全屏查看" → advanced) while
+// (basic info → glance preview → "全屏查看" → details) while
 // the overlay info panel shows both without the glance:
 //   - InspectorBasicInfo: 基本信息 + 校验值 (definition-list
 //     kv rows, v0.13.0 style). Capacity is deliberately NOT here
 //     — it lives on the sidebar mount card, never in details.
-//   - InspectorAdvanced: the "高级" accordion (capabilities,
-//     versions with two-step restore, delete method, max path).
+//   - InspectorDetails (v0.22.0): everything formerly hidden
+//     behind a fold, now shown directly below the basic info —
+//     no fold, no expand step: supported capabilities, version
+//     history with two-step restore, share link, presigned URL,
+//     delete method, max path. Each block only appears when its
+//     Caps says the provider supports it — present when
+//     supported, hidden otherwise, never greyed-out and dead.
+//     Only rows with real data are shown: nothing is invented
+//     and nothing gets a placeholder.
 // The overlay panel reuses these with dark CSS variables
 // (.preview-info in tokens.css), so the markup stays single-source.
 import { useEffect, useState } from 'react'
-import type { Caps, Mount, Node } from '../mygo'
+import type { Caps, Mount, Node, ShareLink } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatTime } from '../lib/format'
-import { Accordion } from './motion'
-import { IconChevronDown } from './icons'
 
 function capsList(caps: Caps): string[] {
   const out: string[] = []
@@ -31,6 +36,12 @@ function capsList(caps: Caps): string[] {
   if (caps.supportsThumbnail) out.push('缩略图')
   if (caps.supportsResumableUpload) out.push('断点续传')
   return out
+}
+
+// 有效期文案：expiresAt 为空 = 无有效期（长期有效），绝不编
+// 一个“最长 7 天”之类的数字。
+function expiryText(expiresAt?: string): string {
+  return expiresAt ? `有效期至 ${formatTime(expiresAt)}` : '长期有效'
 }
 
 export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount | null }) {
@@ -49,10 +60,22 @@ export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount |
             <span className="v">{formatSize(node.size)}</span>
           </div>
         )}
+        {node.storageClass && (
+          <div className="insp-kv">
+            <span className="k">存储类型</span>
+            <span className="v">{node.storageClass}</span>
+          </div>
+        )}
         <div className="insp-kv">
           <span className="k">修改时间</span>
           <span className="v">{formatTime(node.modTime)}</span>
         </div>
+        {node.createdAt && (
+          <div className="insp-kv">
+            <span className="k">创建时间</span>
+            <span className="v">{formatTime(node.createdAt)}</span>
+          </div>
+        )}
         <div className="insp-kv">
           <span className="k">路径</span>
           <span className="v">{node.path}</span>
@@ -78,25 +101,23 @@ export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount |
   )
 }
 
-export function InspectorAdvanced({
+export function InspectorDetails({
   node,
   mount,
-  openAdvancedNonce,
-  openVersionsNonce,
+  autoLoadVersions,
+  onVersionsAutoLoaded,
   onChanged,
 }: {
   node: Node
   mount: Mount | null
-  openAdvancedNonce?: number
-  openVersionsNonce?: number
+  // “历史版本…”右键菜单项的一次性请求：为 true 时直接拉取
+  // 版本列表（详情现在全部直接展示，不用先展开哪一步），
+  // 拉完后调 onVersionsAutoLoaded 认领，FileBrowser 随即把
+  // 它清掉。
+  autoLoadVersions?: boolean
+  onVersionsAutoLoaded?: () => void
   onChanged?: () => void
 }) {
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-  // “详情”右键菜单项把 nonce +1 时展开高级页。nonce 只在
-  // 点“详情”时变——点别的行、手动收起后都不会误展开。
-  useEffect(() => {
-    if (openAdvancedNonce) setAdvancedOpen(true)
-  }, [openAdvancedNonce])
   const supported = mount ? capsList(mount.caps) : []
 
   // 历史版本（v0.12.0）：只在支持的网盘（Caps.supportsVersions）
@@ -110,14 +131,6 @@ export function InspectorAdvanced({
   const [versionsMsg, setVersionsMsg] = useState<string | null>(null)
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null)
   const [restoringId, setRestoringId] = useState<string | null>(null)
-  // 换一个文件就清掉上一份版本列表，绝不把 A 文件的历史
-  // 当成 B 文件的。
-  useEffect(() => {
-    setVersions(null)
-    setVersionsError(null)
-    setVersionsMsg(null)
-    setConfirmRestoreId(null)
-  }, [node.ref, mount?.id])
   const loadVersions = async () => {
     if (!mount || node.isDir) return
     setVersionsLoading(true)
@@ -131,16 +144,16 @@ export function InspectorAdvanced({
       setVersionsLoading(false)
     }
   }
-  // “历史版本…”右键菜单项把 nonce +1：展开高级页并直接拉
-  // 取版本列表，不用用户再点一次“查看历史版本”。
+  // “历史版本…”右键菜单项的一次性请求：直接拉取版本列表，
+  // 不用用户再点一次“查看历史版本”。
   useEffect(() => {
-    if (openVersionsNonce) {
-      setAdvancedOpen(true)
-      void loadVersions()
-    }
-    // 只响应 nonce 变化；loadVersions 读的是当前 node/mount。
+    if (!autoLoadVersions) return
+    void loadVersions()
+    onVersionsAutoLoaded?.()
+    // 只响应请求翻转为 true 的那一次；loadVersions 读的是
+    // 当前 node/mount。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openVersionsNonce])
+  }, [autoLoadVersions])
   const handleRestore = async (versionId: string) => {
     if (!mount || confirmRestoreId !== versionId) {
       setConfirmRestoreId(versionId)
@@ -161,74 +174,207 @@ export function InspectorAdvanced({
     }
   }
 
+  // 分享链接（v0.22.0）：只在支持的网盘（Caps.supportsShare）
+  // 上出现。链接拿到后按钮变成“复制链接”，不再重复生成。
+  // 撤销按钮只在后端返回 canRevoke 为 true 时出现，不支持
+  // 撤销的盘不要假装有；撤销同样是两步确认。
+  const [share, setShare] = useState<ShareLink | null>(null)
+  const [shareLoading, setShareLoading] = useState(false)
+  const [shareError, setShareError] = useState<string | null>(null)
+  const [shareMsg, setShareMsg] = useState<string | null>(null)
+  const [confirmRevoke, setConfirmRevoke] = useState(false)
+  const [revoking, setRevoking] = useState(false)
+  const handleShareLink = async () => {
+    if (!mount) return
+    if (share) {
+      try {
+        await navigator.clipboard.writeText(share.url)
+        setShareMsg('链接已复制到剪贴板。')
+      } catch {
+        setShareError('复制失败：浏览器不允许访问剪贴板。')
+      }
+      return
+    }
+    setShareLoading(true)
+    setShareError(null)
+    setShareMsg(null)
+    try {
+      setShare(await api.shareLink(mount.id, node.ref))
+    } catch (e) {
+      setShareError(friendlyError(e))
+    } finally {
+      setShareLoading(false)
+    }
+  }
+  const handleRevoke = async () => {
+    if (!mount || !share) return
+    if (!confirmRevoke) {
+      setConfirmRevoke(true)
+      return
+    }
+    setConfirmRevoke(false)
+    setRevoking(true)
+    setShareError(null)
+    try {
+      await api.revokeShare(mount.id, node.ref)
+      setShare(null)
+      setShareMsg('分享链接已撤销。')
+    } catch (e) {
+      setShareError(friendlyError(e))
+    } finally {
+      setRevoking(false)
+    }
+  }
+
+  // 预签名直链（v0.22.0）：只在支持的网盘
+  // （Caps.supportsPresignedUrl）且选中文件时出现。点“复制
+  // 直链”即取即复制，有效期是后端这次返回的真实值，取到
+  // 之前不写任何有效期数字。
+  const [presignedMsg, setPresignedMsg] = useState<string | null>(null)
+  const [presignedError, setPresignedError] = useState<string | null>(null)
+  const [presignedBusy, setPresignedBusy] = useState(false)
+  // 换一个文件就清掉上一份详情状态，绝不把 A 文件的历史、
+  // 分享链接当成 B 文件的。
+  useEffect(() => {
+    setVersions(null)
+    setVersionsError(null)
+    setVersionsMsg(null)
+    setConfirmRestoreId(null)
+    setShare(null)
+    setShareError(null)
+    setShareMsg(null)
+    setConfirmRevoke(false)
+    setPresignedMsg(null)
+    setPresignedError(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.ref, mount?.id])
+  const handlePresignedCopy = async () => {
+    if (!mount) return
+    setPresignedBusy(true)
+    setPresignedMsg(null)
+    setPresignedError(null)
+    try {
+      const r = await api.presignedUrl(mount.id, node.ref)
+      try {
+        await navigator.clipboard.writeText(r.url)
+        setPresignedMsg(`直链已复制到剪贴板，${expiryText(r.expiresAt)}。`)
+      } catch {
+        setPresignedError('直链已生成，但复制失败：浏览器不允许访问剪贴板。')
+      }
+    } catch (e) {
+      setPresignedError(friendlyError(e))
+    } finally {
+      setPresignedBusy(false)
+    }
+  }
+
   return (
     <div style={{ marginTop: 16 }}>
-      <button className="btn btn-sm" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }} onClick={() => setAdvancedOpen((v) => !v)}>
-        高级 <IconChevronDown open={advancedOpen} />
-      </button>
-      <Accordion open={advancedOpen}>
-        <div style={{ marginTop: 8 }}>
-          {supported.length > 0 ? (
-            <>
-              <div className="insp-kv">
-                <span className="k">支持的能力</span>
-                <span className="v">{supported.join('、')}</span>
-              </div>
-              {mount && mount.caps.supportsVersions && !node.isDir ? (
-                <div style={{ marginTop: 8 }}>
-                  <button className="btn btn-sm" onClick={() => void loadVersions()} disabled={versionsLoading}>
-                    {versions ? '刷新历史版本' : '查看历史版本'}
-                  </button>
-                  {versionsLoading && <p className="muted">正在读取历史版本…</p>}
-                  {versionsError && <p style={{ color: 'var(--danger)' }}>{versionsError}</p>}
-                  {versionsMsg && <p className="muted">{versionsMsg}</p>}
-                  {versions && versions.length === 0 && <p className="muted">暂无历史版本（S3/R2 需先开启桶的版本控制）。</p>}
-                  {versions && versions.length > 0 && (
-                    <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
-                      {versions.map((v) => {
-                        const vid = v.extra?.versionId ?? ''
-                        return (
-                          <li key={vid || v.modTime} style={{ marginBottom: 6 }}>
-                            {formatTime(v.modTime)} · {formatSize(v.size)}{' '}
-                            <button
-                              className="btn btn-sm"
-                              disabled={!vid || restoringId === vid}
-                              onClick={() => void handleRestore(vid)}
-                            >
-                              {restoringId === vid ? '恢复中…' : confirmRestoreId === vid ? '确认恢复？' : '恢复'}
-                            </button>
-                          </li>
-                        )
-                      })}
-                    </ul>
-                  )}
-                </div>
-              ) : (
-                // 上面列的是“该网盘支持的能力”（网盘一侧的能力），
-                // 下面这句说的是“ZyDrive 还没接的操作”——两者不矛
-                // 盾：能力存在，但生成分享链接这类操作尚未接入。
-                <p className="muted">上面是该网盘支持的能力；生成分享链接等操作尚未接入，后续版本提供。</p>
-              )}
-            </>
-          ) : (
-            <p className="muted">该网盘暂无高级项。</p>
+      {supported.length > 0 && (
+        <div className="insp-section">
+          <p className="insp-section-title">支持的能力</p>
+          <p style={{ margin: 0, fontSize: 13 }}>{supported.join('、')}</p>
+        </div>
+      )}
+
+      {mount && mount.caps.supportsVersions && !node.isDir && (
+        <div className="insp-section">
+          <p className="insp-section-title">历史版本{versions ? `（${versions.length} 个）` : ''}</p>
+          <div style={{ marginTop: 8 }}>
+            <button className="btn btn-sm" onClick={() => void loadVersions()} disabled={versionsLoading}>
+              {versions ? '刷新历史版本' : '查看历史版本'}
+            </button>
+            {versionsLoading && <p className="muted">正在读取历史版本…</p>}
+            {versionsError && <p style={{ color: 'var(--danger)' }}>{versionsError}</p>}
+            {versionsMsg && <p className="muted">{versionsMsg}</p>}
+            {versions && versions.length === 0 && <p className="muted">暂无历史版本（S3/R2 需先开启桶的版本控制）。</p>}
+            {versions && versions.length > 0 && (
+              <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+                {versions.map((v) => {
+                  const vid = v.extra?.versionId ?? ''
+                  return (
+                    <li key={vid || v.modTime} style={{ marginBottom: 6 }}>
+                      {formatTime(v.modTime)} · {formatSize(v.size)}{' '}
+                      <button
+                        className="btn btn-sm"
+                        disabled={!vid || restoringId === vid}
+                        onClick={() => void handleRestore(vid)}
+                      >
+                        {restoringId === vid ? '恢复中…' : confirmRestoreId === vid ? '确认恢复？' : '恢复'}
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+
+      {mount && mount.caps.supportsShare && (
+        <div className="insp-section">
+          <p className="insp-section-title">分享</p>
+          {node.shared !== undefined && (
+            <div className="insp-kv">
+              <span className="k">分享状态</span>
+              <span className="v">{node.shared ? '已分享' : '未分享'}</span>
+            </div>
           )}
-          {mount && (
+          {share && (
             <>
               <div className="insp-kv">
-                <span className="k">删除方式</span>
-                <span className="v">{mount.caps.deleteToTrash ? '移入回收站' : '永久删除'}</span>
+                <span className="k">分享链接</span>
+                <span className="v">{share.url}</span>
               </div>
-              {mount.caps.maxPathLen > 0 && (
-                <div className="insp-kv">
-                  <span className="k">路径最长</span>
-                  <span className="v">{mount.caps.maxPathLen} 字符</span>
-                </div>
-              )}
+              <div className="insp-kv">
+                <span className="k">有效期</span>
+                <span className="v">{expiryText(share.expiresAt)}</span>
+              </div>
             </>
+          )}
+          <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button className="btn btn-sm" onClick={() => void handleShareLink()} disabled={shareLoading}>
+              {shareLoading ? '生成中…' : share ? '复制链接' : '生成分享链接'}
+            </button>
+            {share && share.canRevoke && (
+              <button className="btn btn-sm" onClick={() => void handleRevoke()} disabled={revoking}>
+                {revoking ? '撤销中…' : confirmRevoke ? '确认撤销？' : '撤销分享'}
+              </button>
+            )}
+          </div>
+          {shareError && <p style={{ color: 'var(--danger)' }}>{shareError}</p>}
+          {shareMsg && <p className="muted">{shareMsg}</p>}
+        </div>
+      )}
+
+      {mount && mount.caps.supportsPresignedUrl && !node.isDir && (
+        <div className="insp-section">
+          <p className="insp-section-title">预签名直链</p>
+          <div style={{ marginTop: 8 }}>
+            <button className="btn btn-sm" onClick={() => void handlePresignedCopy()} disabled={presignedBusy}>
+              {presignedBusy ? '生成中…' : '复制直链'}
+            </button>
+            {presignedError && <p style={{ color: 'var(--danger)' }}>{presignedError}</p>}
+            {presignedMsg && <p className="muted">{presignedMsg}</p>}
+          </div>
+        </div>
+      )}
+
+      {mount && (
+        <div className="insp-section">
+          <p className="insp-section-title">删除与路径</p>
+          <div className="insp-kv">
+            <span className="k">删除方式</span>
+            <span className="v">{mount.caps.deleteToTrash ? '移入回收站' : '永久删除'}</span>
+          </div>
+          {mount.caps.maxPathLen > 0 && (
+            <div className="insp-kv">
+              <span className="k">路径最长</span>
+              <span className="v">{mount.caps.maxPathLen} 字符</span>
+            </div>
           )}
         </div>
-      </Accordion>
+      )}
     </div>
   )
 }

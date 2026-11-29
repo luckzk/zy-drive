@@ -140,6 +140,11 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req2)
 }
 
+// Search implements storage.Searcher via the pCloud search API
+// (v0.21.0, §21: the assertion locks the live-search contract —
+// pCloud's Search is real server-side search, name-filtered).
+var _ storage.Searcher = (*Provider)(nil)
+
 // Caps declares pCloud capabilities.
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
@@ -188,6 +193,8 @@ type pcloudMeta struct {
 	FolderID int64        `json:"folderid"`
 	Size     int64        `json:"size"`
 	Modified string       `json:"modified"`
+	Created  string       `json:"created"`
+	IsShared bool         `json:"isshared"`
 	Content  []pcloudMeta `json:"contents"`
 }
 
@@ -216,6 +223,12 @@ func (m pcloudMeta) node(ref string) domain.Node {
 	}
 	if t := parseModified(m.Modified); !t.IsZero() {
 		n.ModTime = t
+	}
+	if t := parseModified(m.Created); !t.IsZero() {
+		n.CreatedAt = t.Format(time.RFC3339)
+	}
+	if m.IsShared {
+		n.Shared = true
 	}
 	if ref == "" {
 		n.Path = "/"
@@ -889,14 +902,16 @@ func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
 	return out.UsedQuota, out.Quota, nil
 }
 
-// ShareLink returns a public link for a file.
-func (p *Provider) ShareLink(ctx context.Context, ref string) (string, error) {
+// Share implements storage.Sharer: returns a public link for a
+// file. pCloud links have no expiry unless one is set (ZyDrive
+// never sets one), so ExpiresAt stays zero.
+func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, isDir, err := p.resolve(ctx, ref)
 	if err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	if isDir {
-		return "", p.wrap("Share", fmt.Errorf("pcloud: cannot share a folder"))
+		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("pcloud: cannot share a folder"))
 	}
 	var out struct {
 		pcloudError
@@ -904,15 +919,61 @@ func (p *Provider) ShareLink(ctx context.Context, ref string) (string, error) {
 	}
 	u := fmt.Sprintf("/getfilepublink?fileid=%d", id)
 	if err := p.doJSON(ctx, "Share", u, nil, &out); err != nil {
-		return "", err
+		return storage.ShareInfo{}, err
 	}
 	if err := out.err("Share"); err != nil {
-		return "", p.wrap("Share", err)
+		return storage.ShareInfo{}, p.wrap("Share", err)
 	}
 	if out.Link == "" {
-		return "", p.wrap("Share", fmt.Errorf("pcloud: getfilepublink returned no link"))
+		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("pcloud: getfilepublink returned no link"))
 	}
-	return out.Link, nil
+	return storage.ShareInfo{URL: out.Link}, nil
+}
+
+// RevokeShare implements storage.ShareRevoker: pCloud deletes a
+// public link by its linkid (deletepublink takes linkid, not
+// fileid), so it lists the account's public links, finds the one
+// whose metadata points at this file, and deletes it. No link
+// for the file is success, not an error.
+func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
+	id, isDir, err := p.resolve(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if isDir {
+		return p.wrap("RevokeShare", fmt.Errorf("pcloud: cannot revoke a share link on a folder"))
+	}
+	var list struct {
+		pcloudError
+		Publinks []struct {
+			LinkID   int64 `json:"linkid"`
+			Metadata struct {
+				FileID int64 `json:"fileid"`
+			} `json:"metadata"`
+		} `json:"publinks"`
+	}
+	if err := p.doJSON(ctx, "RevokeShare", "/listpublinks", nil, &list); err != nil {
+		return err
+	}
+	if err := list.err("RevokeShare"); err != nil {
+		return p.wrap("RevokeShare", err)
+	}
+	for _, l := range list.Publinks {
+		if l.Metadata.FileID != id {
+			continue
+		}
+		var del struct {
+			pcloudError
+		}
+		if err := p.doJSON(ctx, "RevokeShare",
+			fmt.Sprintf("/deletepublink?linkid=%d", l.LinkID), nil, &del); err != nil {
+			return err
+		}
+		if err := del.err("RevokeShare"); err != nil {
+			return p.wrap("RevokeShare", err)
+		}
+	}
+	return nil
 }
 
 // mimeOf guesses a MIME type from the extension (pCloud's

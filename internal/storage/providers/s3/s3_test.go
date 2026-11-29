@@ -90,6 +90,22 @@ type fakeS3 struct {
 	versioning  string
 	versions    map[string][]fakeVersion
 	nextVersion int
+	// Resume-test hooks (v0.23.0): partPUTs counts every
+	// UploadPart attempt; when failPartPUTsAfter > 0, the
+	// (failPartPUTsAfter+1)-th and later part PUTs fail with a
+	// non-retryable 400, simulating an interrupted upload.
+	// failComplete makes CompleteMultipartUpload fail the same
+	// way. listPartsETagOverride makes ListParts report a
+	// different ETag for a part than UploadPart returned.
+	// abortCalls counts AbortMultipartUpload calls — the resume
+	// path must never abort, so resume tests assert it stays 0.
+	partPUTs              int
+	failPartPUTsAfter     int
+	failComplete          bool
+	listPartsETagOverride map[int]string
+	abortCalls            int
+	createCalls           int
+	listPartsCalls        int
 }
 
 func newFakeS3() *fakeS3 {
@@ -119,14 +135,28 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	switch {
 	case r.Method == http.MethodPut && q.Has("partNumber"):
-		// UploadPart
+		// UploadPart. A real S3 rejects parts for an unknown
+		// upload id, so the fake does too (NoSuchUpload).
 		part, _ := strconv.Atoi(q.Get("partNumber"))
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
-		if _, ok := f.uploads[q.Get("uploadId")]; !ok {
-			f.uploads[q.Get("uploadId")] = map[int][]byte{}
+		parts, ok := f.uploads[q.Get("uploadId")]
+		if !ok {
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>`)
+			return
 		}
-		f.uploads[q.Get("uploadId")][part] = body
+		f.partPUTs++
+		if f.failPartPUTsAfter > 0 && f.partPUTs > f.failPartPUTsAfter {
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>SimulatedFailure</Code><Message>simulated part failure</Message></Error>`)
+			return
+		}
+		parts[part] = body
 		f.mu.Unlock()
 		w.Header().Set("ETag", fmt.Sprintf(`"part-%d"`, part))
 		w.WriteHeader(http.StatusOK)
@@ -160,6 +190,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// CreateMultipartUpload
 		f.mu.Lock()
 		f.nextUpload++
+		f.createCalls++
 		id := fmt.Sprintf("up-%d", f.nextUpload)
 		f.uploads[id] = map[int][]byte{}
 		f.mu.Unlock()
@@ -167,9 +198,25 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, id)
 	case r.Method == http.MethodPost && q.Has("uploadId"):
 		// CompleteMultipartUpload: assemble parts in order.
+		// Unknown upload id / failComplete fail like real S3
+		// (NoSuchUpload / a non-retryable 400).
 		id := q.Get("uploadId")
 		f.mu.Lock()
-		parts := f.uploads[id]
+		parts, ok := f.uploads[id]
+		if !ok {
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>`)
+			return
+		}
+		if f.failComplete {
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>SimulatedFailure</Code><Message>simulated complete failure</Message></Error>`)
+			return
+		}
 		var data []byte
 		for i := 1; ; i++ {
 			part, ok := parts[i]
@@ -185,8 +232,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Location>/test-bucket/%s</Location><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"complete"</ETag></CompleteMultipartUploadResult>`, key, key)
 	case r.Method == http.MethodDelete && q.Has("uploadId"):
-		// AbortMultipartUpload
+		// AbortMultipartUpload (counted: the resume path must
+		// never call it).
 		f.mu.Lock()
+		f.abortCalls++
 		delete(f.uploads, q.Get("uploadId"))
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -207,6 +256,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Header().Set("ETag", `"fake-etag"`)
 		w.Header().Set("Content-Type", "application/octet-stream")
+		// v0.22.0: HeadObject reports the storage class, which
+		// Stat maps into Node.StorageClass.
+		w.Header().Set("x-amz-storage-class", "STANDARD")
 		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodGet && q.Has("versioning"):
@@ -286,6 +338,42 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sb.WriteString(`</ListBucketResult>`)
 		w.Header().Set("Content-Type", "application/xml")
 		_, _ = w.Write([]byte(sb.String()))
+	case r.Method == http.MethodGet && q.Has("uploadId"):
+		// ListParts: the parts the server still holds for an
+		// upload id, with the same ETags UploadPart returned
+		// (unless listPartsETagOverride says otherwise).
+		// Unknown upload id -> 404 NoSuchUpload, like real S3.
+		id := q.Get("uploadId")
+		f.mu.Lock()
+		parts, ok := f.uploads[id]
+		if !ok {
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>`)
+			return
+		}
+		f.listPartsCalls++
+		var nums []int
+		for n := range parts {
+			nums = append(nums, n)
+		}
+		sort.Ints(nums)
+		var sb strings.Builder
+		sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+		fmt.Fprintf(&sb, `<Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>%s</UploadId><PartNumberMarker>0</PartNumberMarker><MaxParts>1000</MaxParts><IsTruncated>false</IsTruncated>`, xmlEsc(key), xmlEsc(id))
+		for _, n := range nums {
+			etag := fmt.Sprintf(`"part-%d"`, n)
+			if ov, ok := f.listPartsETagOverride[n]; ok {
+				etag = ov
+			}
+			fmt.Fprintf(&sb, `<Part><PartNumber>%d</PartNumber><LastModified>%s</LastModified><ETag>%s</ETag><Size>%d</Size></Part>`,
+				n, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), etag, len(parts[n]))
+		}
+		sb.WriteString(`</ListPartsResult>`)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(sb.String()))
 	case r.Method == http.MethodGet:
 		// GetObject, optionally of one version (?versionId=).
 		if vid := q.Get("versionId"); vid != "" {
@@ -322,6 +410,24 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (f *fakeS3) partPUTCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.partPUTs
+}
+
+func (f *fakeS3) abortCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.abortCalls
+}
+
+func (f *fakeS3) createCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.createCalls
+}
+
 func newTestS3Provider(t *testing.T, endpoint string) *Provider {
 	t.Helper()
 	p, err := New(storage.Config{
@@ -341,6 +447,82 @@ func newTestS3Provider(t *testing.T, endpoint string) *Provider {
 // minPartSize through multipart. It pins the transfermanager
 // migration (SA1019): if the new uploader cannot complete either
 // path against plain S3 REST, this fails.
+// TestS3PresignedURL pins the user-facing presigned link: minting
+// is purely local signing (no network), the URL carries the
+// bucket/key and a signature, and the reported expiry is really
+// one hour out — the UI shows that value, so it must be real.
+// S3 must also NOT implement storage.Sharer: presigned URLs are
+// not share links (SupportsShare is false).
+func TestS3PresignedURL(t *testing.T) {
+	p, err := New(storage.Config{
+		AccessKey: "test-access",
+		SecretKey: "test-secret",
+		Extra:     map[string]string{"bucket": "test-bucket"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	pr, ok := any(p).(storage.Presigner)
+	if !ok {
+		t.Fatal("s3 provider must implement storage.Presigner")
+	}
+	if _, ok := any(p).(storage.Sharer); ok {
+		t.Fatal("s3 provider must NOT implement storage.Sharer (no per-object share links)")
+	}
+	before := time.Now()
+	u, exp, err := pr.PresignedURL(context.Background(), "hello.txt")
+	if err != nil {
+		t.Fatalf("PresignedURL: %v", err)
+	}
+	if !strings.Contains(u, "hello.txt") {
+		t.Fatalf("PresignedURL %q does not contain the object key", u)
+	}
+	if !strings.Contains(u, "X-Amz-Signature=") {
+		t.Fatalf("PresignedURL %q is not a signed URL (no X-Amz-Signature)", u)
+	}
+	if !strings.Contains(u, "test-bucket") {
+		t.Fatalf("PresignedURL %q does not name the bucket", u)
+	}
+	if !strings.Contains(u, "X-Amz-Expires=3600") {
+		t.Fatalf("PresignedURL %q does not carry a 1-hour expiry (X-Amz-Expires=3600)", u)
+	}
+	if d := time.Until(exp); d < 59*time.Minute || d > 61*time.Minute {
+		t.Fatalf("PresignedURL expiry %v is not ~1h out (now=%v)", exp, before)
+	}
+}
+
+// TestS3StorageClass pins that List and Stat carry the object's
+// storage class into the node (v0.22.0, display-only).
+func TestS3StorageClass(t *testing.T) {
+	fake := newFakeS3()
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	p := newTestS3Provider(t, srv.URL)
+	ctx := t.Context()
+	if _, err := p.Upload(ctx, "hello.txt", strings.NewReader("hello s3\n"), 9); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	nodes, err := p.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].StorageClass != "STANDARD" {
+		t.Fatalf("List node StorageClass: got %+v, want STANDARD", nodes)
+	}
+	// S3 has no creation time: CreatedAt must stay empty, not
+	// invented from LastModified.
+	if nodes[0].CreatedAt != "" {
+		t.Fatalf("List node CreatedAt: got %q, want empty (S3 has no creation time)", nodes[0].CreatedAt)
+	}
+	n, err := p.Stat(ctx, "hello.txt")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if n.StorageClass != "STANDARD" {
+		t.Fatalf("Stat node StorageClass: got %q, want STANDARD", n.StorageClass)
+	}
+}
+
 func TestS3UploadRoundTrip(t *testing.T) {
 	fake := newFakeS3()
 	srv := httptest.NewServer(fake)

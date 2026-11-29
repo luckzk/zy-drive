@@ -194,6 +194,11 @@ func (db *DB) ListMounts() ([]PersistedMount, error) {
 		// so every load path (startup, TestMount, timeout
 		// copies) sees the same value.
 		m.MountEnabled = cfg["mount_enabled"] == "1"
+		// Per-mount live-search switch (§21, v0.21.0):
+		// persisted as "search_live" ("1"/"0", missing = on)
+		// — the same config-map precedent as MountEnabled.
+		// Filled here so every load path sees the same value.
+		m.SearchLive = cfg["search_live"] != "0"
 		m.CreatedAt, _ = time.Parse(time.RFC3339, created)
 		m.UpdatedAt, _ = time.Parse(time.RFC3339, updated)
 		out = append(out, PersistedMount{Mount: &m, Config: cfg})

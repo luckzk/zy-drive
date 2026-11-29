@@ -32,12 +32,90 @@ mkdirSync(SHOTS, { recursive: true })
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' }
 
-const CAPS = {
-  canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
-  supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
-  supportsSearch: true, supportsDelta: true, supportsThumbnail: false,
-  supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
-  supportsPresignedUrl: false, idBased: false, maxFileSize: 0, minPartSize: 0, maxPathLen: 0, illegalChars: '',
+// 测试桩 Caps 按 provider 拆分：逐项照抄各家驱动 Caps() 的真实值
+//（internal/storage/providers/*/*.go），不再共用一份。之前一份
+// CAPS 套所有假网盘，与真实值正好相反——S3 被标成“能分享、无直
+// 链”，真值是分享 false / 直链 true / 存储类型 true；本地盘也被
+// 标成能分享、能搜索，真值是三项全无。
+// MEGA 例外：驱动 Caps 里 SupportsSearch 是 true，但那是客户端全树
+// 遍历、不是服务端搜索，搜索引擎（internal/app/search.go）把它当
+// 本地索引处理，所以桩里按 effective 值写 false。
+// v0.19.0: 只有 Drive / Dropbox / OneDrive 可挂载（supportsMount）。
+const CAPS_BY_PROVIDER = {
+  s3: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: false,
+    supportsServerSideCopy: true, supportsVersions: true, supportsShare: false,
+    supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: true, supportsEncryption: true, supportsStorageClass: true,
+    supportsPresignedUrl: true, supportsMount: false,
+    idBased: false, maxFileSize: 5 * (1024 ** 4), minPartSize: 5 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
+  },
+  dropbox: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: true, supportsVersions: true, supportsShare: true,
+    supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: true,
+    idBased: false, maxFileSize: 2 * (1024 ** 4), minPartSize: 4 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
+  },
+  drive: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: true, supportsShare: true,
+    supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: true,
+    idBased: true, maxFileSize: 5 * (1024 ** 4), minPartSize: 8 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
+  },
+  onedrive: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: true, supportsShare: true,
+    supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: true,
+    idBased: true, maxFileSize: 250 * (1024 ** 3), minPartSize: 5 * (1024 ** 2), maxPathLen: 400, illegalChars: '"/\\:*?<>|',
+  },
+  drime: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    supportsSearch: true, supportsDelta: false, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 0, minPartSize: 5 * (1024 ** 2), maxPathLen: 255, illegalChars: '',
+  },
+  box: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    supportsSearch: true, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 50 * (1024 ** 3), minPartSize: 0, maxPathLen: 255, illegalChars: '',
+  },
+  pcloud: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    supportsSearch: true, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 0, minPartSize: 0, maxPathLen: 255, illegalChars: '',
+  },
+  mega: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    // 驱动 Caps 的 SupportsSearch 是 true（客户端全树遍历），但搜索
+    // 引擎按“无服务端搜索”处理，见上面 MEGA 例外。
+    supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: true, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 0, minPartSize: 0, maxPathLen: 255, illegalChars: '',
+  },
+  local: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: false,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: false,
+    supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: false, maxFileSize: 0, minPartSize: 0, maxPathLen: 0, illegalChars: '',
+  },
 }
 const GB = 1024 ** 3
 const TB = 1024 ** 4
@@ -63,14 +141,14 @@ const MOCK_CACHE = { sizeBytes: Math.round(1.2 * MB), fileCount: 3, limitMB: 204
 const MOCK_MOUNTS = process.env.VISUAL_MOBILE_EMPTY
   ? []
   : [
-      { id: 'm-dr', displayName: '我的 Drive', provider: 'drive', accountId: 'a1', rootRef: '', rootLabel: '', group: '', caps: { ...CAPS, idBased: true }, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-      { id: 'm-db', displayName: 'Dropbox', provider: 'dropbox', accountId: 'a2', rootRef: '', rootLabel: '', group: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-      { id: 'm-s3', displayName: '我的 R2', provider: 's3', accountId: 'a3', rootRef: '', rootLabel: 'test-bucket', endpointHost: 'abc123.r2.cloudflarestorage.com', group: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-      { id: 'm-drime', displayName: 'Drime', provider: 'drime', accountId: 'a4', rootRef: '', rootLabel: '', workspaceLabel: '个人空间', group: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-      { id: 'm-od', displayName: 'OneDrive', provider: 'onedrive', accountId: 'a5', rootRef: '', rootLabel: '', group: '', caps: { ...CAPS, idBased: true }, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-      { id: 'm-local', displayName: '本地照片', provider: 'local', accountId: 'a6', rootRef: '/Users/zy/照片', rootLabel: '/Users/zy/照片', group: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-      { id: 'm-box', displayName: 'Box', provider: 'box', accountId: 'a7', rootRef: '', rootLabel: '', group: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-      { id: 'm-err', displayName: '旧 Dropbox', provider: 'dropbox', accountId: 'a8', rootRef: '', rootLabel: '', group: '', caps: CAPS, status: 'error', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-dr', displayName: '我的 Drive', provider: 'drive', accountId: 'a1', rootRef: '', rootLabel: '', group: '', caps: CAPS_BY_PROVIDER.drive, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-db', displayName: 'Dropbox', provider: 'dropbox', accountId: 'a2', rootRef: '', rootLabel: '', group: '', caps: CAPS_BY_PROVIDER.dropbox, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-s3', displayName: '我的 R2', provider: 's3', accountId: 'a3', rootRef: '', rootLabel: 'test-bucket', endpointHost: 'abc123.r2.cloudflarestorage.com', group: '', caps: CAPS_BY_PROVIDER.s3, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-drime', displayName: 'Drime', provider: 'drime', accountId: 'a4', rootRef: '', rootLabel: '', workspaceLabel: '个人空间', group: '', caps: CAPS_BY_PROVIDER.drime, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-od', displayName: 'OneDrive', provider: 'onedrive', accountId: 'a5', rootRef: '', rootLabel: '', group: '', caps: CAPS_BY_PROVIDER.onedrive, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-local', displayName: '本地照片', provider: 'local', accountId: 'a6', rootRef: '/Users/zy/照片', rootLabel: '/Users/zy/照片', group: '', caps: CAPS_BY_PROVIDER.local, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-box', displayName: 'Box', provider: 'box', accountId: 'a7', rootRef: '', rootLabel: '', group: '', caps: CAPS_BY_PROVIDER.box, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+      { id: 'm-err', displayName: '旧 Dropbox', provider: 'dropbox', accountId: 'a8', rootRef: '', rootLabel: '', group: '', caps: CAPS_BY_PROVIDER.dropbox, status: 'error', verified: true, createdAt: '', updatedAt: '' },
     ]
 const STUB_QUOTAS = process.env.VISUAL_MOBILE_EMPTY
   ? []

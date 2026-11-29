@@ -276,6 +276,91 @@ var migrations = []string{
 	// Default 0: every run recorded before this column existed
 	// executed its deletes (or had none).
 	`ALTER TABLE runs ADD COLUMN deferred_deletes INTEGER NOT NULL DEFAULT 0`,
+	// v30–v32 (2026-11-28, v0.22.0 detail fields): the three
+	// Node fields added in v0.22.0 — storageClass / createdAt /
+	// shared — were never added to the nodes cache table, so
+	// UpsertNodes dropped them and ListCached / SearchLocal
+	// returned nodes without them until a live Stat refreshed
+	// the detail view. Defaults match "unknown": empty tier,
+	// empty creation time, not shared (false means unknown,
+	// never "not shared" — see domain.Node.Shared).
+	`ALTER TABLE nodes ADD COLUMN storage_class TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE nodes ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE nodes ADD COLUMN shared INTEGER NOT NULL DEFAULT 0`,
+	// v33–v39 (2026-11-29, v0.23.0 resumable-upload
+	// generalization, stage 2): evolve upload_sessions so one
+	// table serves every driver, not just Drime. One statement
+	// per migration (the runner Execs a single statement per
+	// version). Every new column carries a DEFAULT, so rows
+	// written by v0.9.1–v0.22.0 need no backfill: provider ''
+	// (unknown driver), empty session_blob '{}', chunk_size 0
+	// (derive the part size from parts_json, as before),
+	// fingerprint '' (no fingerprint check), expires_at NULL
+	// (no known expiry), status 'active'.
+	// v33: which driver owns the session ("drime", "s3", ...).
+	`ALTER TABLE upload_sessions ADD COLUMN provider TEXT NOT NULL DEFAULT ''`,
+	// v34: driver-specific extras as one JSON object
+	// (OneDrive expirationDateTime, Box part_size + part list,
+	// S3 ETag list, MEGA chunk MAC chain). Never holds secrets.
+	`ALTER TABLE upload_sessions ADD COLUMN session_blob TEXT NOT NULL DEFAULT '{}'`,
+	// v35: the part size the session was created with. A resume
+	// whose stored chunk_size differs from the driver's current
+	// part size must be discarded and rebuilt, never resumed.
+	`ALTER TABLE upload_sessions ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0`,
+	// v36: resume fingerprint — "<size>:<mtimeUnixNano>:
+	// <sha256hex(first up to 1 MiB)>". Resume only when the
+	// current file recomputes to the same value.
+	`ALTER TABLE upload_sessions ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''`,
+	// v37: server-side expiry of the upload session
+	// (RFC 3339). NULL = no known expiry (Drime, S3, MEGA).
+	`ALTER TABLE upload_sessions ADD COLUMN expires_at TEXT`,
+	// v38: active | done | expired | abandoned. Only 'active'
+	// resumes; a leftover 'done' row must never resume.
+	`ALTER TABLE upload_sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
+	// v39: find sessions whose server expiry has passed.
+	`CREATE INDEX IF NOT EXISTS idx_upload_sessions_expires ON upload_sessions(expires_at)`,
+	// v40–v44 (2026-11-29, v0.23.0 resumable-upload
+	// generalization, transfer side): per-transfer resume
+	// bookkeeping on transfers (see domain.Transfer). One
+	// statement per migration. Defaults match "unknown, not
+	// resumed": 0 parts, 0 part size, 0 resumed bytes, not
+	// resumed — every transfer queued before these columns
+	// existed simply never reported a resume.
+	// v40: parts the server has confirmed for this transfer.
+	`ALTER TABLE transfers ADD COLUMN done_parts INTEGER NOT NULL DEFAULT 0`,
+	// v41: parts the file splits into.
+	`ALTER TABLE transfers ADD COLUMN total_parts INTEGER NOT NULL DEFAULT 0`,
+	// v42: chunk size the session was created with.
+	`ALTER TABLE transfers ADD COLUMN part_size INTEGER NOT NULL DEFAULT 0`,
+	// v43: confirmed bytes at the start of the latest attempt.
+	`ALTER TABLE transfers ADD COLUMN resumed_bytes INTEGER NOT NULL DEFAULT 0`,
+	// v44: whether any attempt resumed from a session.
+	`ALTER TABLE transfers ADD COLUMN resumed INTEGER NOT NULL DEFAULT 0`,
+	// v45–v46 (2026-11-29, v0.24.0 per-task bundles): the Agent
+	// keeps one archived bundle file per task under
+	// <config-dir>/bundles/<jobID>.json, and these two tables
+	// track them. package_manifests is derived data (the job row
+	// is the truth): one row per signed-for task bundle.
+	// pending_cleanups holds bundle files whose deletion was
+	// promised (job delete) but failed — retried at next startup
+	// / push, never silently forgotten.
+	// v45: the bundle manifest.
+	`CREATE TABLE IF NOT EXISTS package_manifests (
+		job_id TEXT PRIMARY KEY,
+		bundle_file TEXT NOT NULL,
+		exported_at TEXT NOT NULL DEFAULT '',
+		received_at TEXT NOT NULL,
+		bundle_sha256 TEXT NOT NULL DEFAULT '',
+		mount_ids TEXT NOT NULL DEFAULT '[]'
+	)`,
+	// v46: files promised for deletion but not yet deleted.
+	`CREATE TABLE IF NOT EXISTS pending_cleanups (
+		job_id TEXT NOT NULL,
+		path TEXT NOT NULL,
+		reason TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (job_id, path)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

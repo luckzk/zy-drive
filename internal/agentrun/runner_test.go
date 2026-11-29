@@ -307,17 +307,29 @@ func TestRunnerRetryOnce(t *testing.T) {
 	if run.Status != domain.RunFailed {
 		t.Fatalf("run status = %v, want failed", run.Status)
 	}
-	r.mu.Lock()
-	n := len(r.retries)
-	r.mu.Unlock()
-	if n != 1 {
-		t.Fatalf("retries scheduled = %d, want exactly 1", n)
+	// The retry is scheduled synchronously inside the same fail()
+	// that saved the failed run, but the poll above can observe
+	// the failed status a moment before the timer is registered
+	// (the runner goroutine is descheduled between the two) —
+	// wait for the registration instead of asserting at once.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.mu.Lock()
+		n := len(r.retries)
+		r.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("retries scheduled = %d, want exactly 1", n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	// The retry itself failing must not schedule another one.
 	r.executeJob(context.Background(), broken, "", true)
 	time.Sleep(200 * time.Millisecond)
 	r.mu.Lock()
-	n = len(r.retries)
+	n := len(r.retries)
 	r.mu.Unlock()
 	if n != 1 {
 		t.Fatalf("retries after a failed retry = %d, want still 1 (the first timer)", n)

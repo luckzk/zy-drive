@@ -25,12 +25,14 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 	shttp "github.com/luckzk/zy-drive/internal/storage/http"
 	"github.com/luckzk/zy-drive/internal/storage/oauth"
+	"github.com/luckzk/zy-drive/internal/storage/upload"
 )
 
 const (
@@ -50,6 +52,15 @@ type Provider struct {
 	contentBase string
 	tokens      *oauth.TokenSource
 	client      *shttp.Client
+	mountID     string       // "" while the mount is unsaved; keys resume sessions
+	store       upload.Store // nil = resume disabled (fresh session, abort on failure)
+
+	// resumeMu serialises UploadResumable per ref: two attempts
+	// for the same file must never interleave their part uploads,
+	// or they would overwrite each other's persisted session.
+	// Different files still upload in parallel.
+	resumeMu    sync.Mutex
+	resumeLocks map[string]*sync.Mutex
 }
 
 // New builds a Dropbox provider. cfg.Token is the OAuth access token
@@ -86,7 +97,8 @@ func newWithBases(cfg storage.Config, apiBase, contentBase string) (*Provider, e
 		AccessToken:  cfg.Token,
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
-	p := &Provider{apiBase: strings.TrimSuffix(apiBase, "/"), contentBase: strings.TrimSuffix(contentBase, "/"), tokens: ts}
+	p := &Provider{apiBase: strings.TrimSuffix(apiBase, "/"), contentBase: strings.TrimSuffix(contentBase, "/"), tokens: ts,
+		mountID: cfg.MountID, store: cfg.ResumeStore, resumeLocks: map[string]*sync.Mutex{}}
 	p.client = shttp.NewWithProxy(nil, cfg.Proxy)
 	p.client.OnAuthExpired = func(ctx context.Context) error {
 		_, err := ts.Refresh(ctx)
@@ -105,13 +117,13 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsSearch:          true,
 		SupportsDelta:           true, // list_folder cursor + longpoll
 		SupportsThumbnail:       true,
-		SupportsResumableUpload: true,
+		SupportsResumableUpload: true, // v0.23.0, persisted cross-restart resume (see resume.go)
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,   // Dropbox uses temporary links instead
 		SupportsMount:           true,    // v0.19.0, FUSE P0
 		IDBased:                 false,   // path-based
-		MaxFileSize:             2 << 40, // 2 TB via upload sessions
+		MaxFileSize:             2 << 40, // 2 TiB per upload session: Dropbox raised the API session limit from 350 GiB to 2 TiB (staff announcement 2025-12-22); the API spec docstrings still say 350 GB, the 2 TiB figure is the newer word
 		MinPartSize:             chunkSize,
 		MaxPathLen:              0, // no documented hard limit
 	}
@@ -131,6 +143,12 @@ type dbxEntry struct {
 	ServerModified string `json:"server_modified"`
 	ContentHash    string `json:"content_hash"`
 	IsDownloadable bool   `json:"is_downloadable"`
+	// SharingInfo is present when the entry is shared (directly,
+	// or via a parent shared folder). Only its presence is read.
+	SharingInfo *struct {
+		ReadOnly             bool   `json:"read_only"`
+		ParentSharedFolderID string `json:"parent_shared_folder_id"`
+	} `json:"sharing_info,omitempty"`
 }
 
 func (e dbxEntry) node() domain.Node {
@@ -157,6 +175,15 @@ func (e dbxEntry) node() domain.Node {
 			n.ModTime = t
 			break
 		}
+	}
+	// CreatedAt is the client's own timestamp for the file
+	// (closest thing Dropbox reports to "created"); the server
+	// side only ever reports modifications.
+	if t, err := time.Parse(time.RFC3339, e.ClientModified); err == nil {
+		n.CreatedAt = t.Format(time.RFC3339)
+	}
+	if e.SharingInfo != nil {
+		n.Shared = true
 	}
 	if ref == "" {
 		n.Path = "/"
@@ -232,17 +259,68 @@ func (p *Provider) contentReq(ctx context.Context, method, endpoint string, arg 
 	return req, nil
 }
 
+// apiError is a Dropbox API error with its structured body kept:
+// the top-level ".tag" (and, for finish's lookup_failed wrapper,
+// the inner tag) plus correct_offset when the server reports one.
+// Error() keeps the historical "dropbox api %d: %s" text, so
+// existing string checks (e.g. Share's shared_link_already_exists)
+// keep working; resume code reads the fields with errors.As
+// (ProviderError unwraps, so the chain survives p.wrap).
+type apiError struct {
+	status           int
+	summary          string
+	tag              string // top-level ".tag" of the error object
+	nestedTag        string // ".tag" inside lookup_failed, if any
+	correctOffset    int64
+	hasCorrectOffset bool
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("dropbox api %d: %s", e.status, e.summary)
+}
+
 func (p *Provider) readError(resp *http.Response) error {
-	var body struct {
-		ErrorSummary string `json:"error_summary"`
-		Error        any    `json:"error"`
-	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	_ = json.Unmarshal(data, &body)
-	if body.ErrorSummary != "" {
-		return fmt.Errorf("dropbox api %d: %s", resp.StatusCode, body.ErrorSummary)
+	var body struct {
+		ErrorSummary string          `json:"error_summary"`
+		Error        json.RawMessage `json:"error"`
 	}
-	return fmt.Errorf("dropbox api %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	_ = json.Unmarshal(data, &body)
+	ae := &apiError{status: resp.StatusCode, summary: body.ErrorSummary}
+	if ae.summary == "" {
+		ae.summary = strings.TrimSpace(string(data))
+	}
+	// The error object is a tagged union. append_v2 reports
+	// incorrect_offset flat ({".tag": "incorrect_offset",
+	// "correct_offset": N}); finish wraps the same union in
+	// lookup_failed ({".tag": "lookup_failed", "lookup_failed":
+	// {".tag": "incorrect_offset", "correct_offset": N}}).
+	// Anything unparseable (a string error, a shape from another
+	// endpoint) leaves the tags empty: the summary text is still
+	// there, only the structured resume handling opts out.
+	var tagged struct {
+		Tag           string `json:".tag"`
+		CorrectOffset *int64 `json:"correct_offset,omitempty"`
+		LookupFailed  *struct {
+			Tag           string `json:".tag"`
+			CorrectOffset *int64 `json:"correct_offset,omitempty"`
+		} `json:"lookup_failed,omitempty"`
+	}
+	if len(body.Error) > 0 {
+		if err := json.Unmarshal(body.Error, &tagged); err == nil {
+			ae.tag = tagged.Tag
+			if tagged.CorrectOffset != nil {
+				ae.correctOffset, ae.hasCorrectOffset = *tagged.CorrectOffset, true
+			}
+			if tagged.LookupFailed != nil {
+				ae.nestedTag = tagged.LookupFailed.Tag
+				if tagged.LookupFailed.CorrectOffset != nil {
+					ae.correctOffset, ae.hasCorrectOffset = *tagged.LookupFailed.CorrectOffset, true
+				}
+			}
+		}
+	}
+	return ae
 }
 
 // normRef converts a user ref to a Dropbox path: "" (root) or "/a/b".
@@ -569,15 +647,63 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 }
 
 // Share implements storage.Sharer via create_shared_link_with_settings.
-func (p *Provider) Share(ctx context.Context, ref string) (string, error) {
+// Dropbox links have no expiry unless a team policy sets one, so
+// ExpiresAt stays zero. Sharing a file that already has a link
+// answers 409 shared_link_already_exists; that falls back to
+// list_shared_links (direct_only) and returns the existing link
+// instead of surfacing the 409.
+func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	var resp struct {
 		URL string `json:"url"`
 	}
 	if err := p.rpc(ctx, "Share", "/2/sharing/create_shared_link_with_settings",
 		map[string]any{"path": normRef(ref)}, &resp); err != nil {
-		return "", err
+		if !strings.Contains(err.Error(), "shared_link_already_exists") {
+			return storage.ShareInfo{}, err
+		}
+		var list struct {
+			Links []struct {
+				URL string `json:"url"`
+			} `json:"links"`
+		}
+		if lerr := p.rpc(ctx, "Share", "/2/sharing/list_shared_links",
+			map[string]any{"path": normRef(ref), "direct_only": true}, &list); lerr != nil {
+			return storage.ShareInfo{}, err
+		}
+		for _, l := range list.Links {
+			if l.URL != "" {
+				return storage.ShareInfo{URL: l.URL}, nil
+			}
+		}
+		return storage.ShareInfo{}, err
 	}
-	return resp.URL, nil
+	return storage.ShareInfo{URL: resp.URL}, nil
+}
+
+// RevokeShare implements storage.ShareRevoker: list the direct
+// shared links for the path (direct_only, so a parent folder's
+// link is never revoked by accident) and revoke each one. No
+// link at all is success, not an error.
+func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
+	var list struct {
+		Links []struct {
+			URL string `json:"url"`
+		} `json:"links"`
+	}
+	if err := p.rpc(ctx, "RevokeShare", "/2/sharing/list_shared_links",
+		map[string]any{"path": normRef(ref), "direct_only": true}, &list); err != nil {
+		return err
+	}
+	for _, l := range list.Links {
+		if l.URL == "" {
+			continue
+		}
+		if err := p.rpc(ctx, "RevokeShare", "/2/sharing/revoke_shared_link",
+			map[string]any{"url": l.URL}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DirectURL implements storage.DirectURLer via get_temporary_link:
@@ -657,12 +783,13 @@ func mimeOf(name string) string {
 }
 
 var (
-	_ storage.Provider    = (*Provider)(nil)
-	_ storage.DeltaSource = (*Provider)(nil)
-	_ storage.Searcher    = (*Provider)(nil)
-	_ storage.Sharer      = (*Provider)(nil)
-	_ storage.Thumber     = (*Provider)(nil)
-	_ storage.QuotaSource = (*Provider)(nil)
-	_ storage.Versioner   = (*Provider)(nil)
-	_ storage.Copier      = (*Provider)(nil)
+	_ storage.Provider          = (*Provider)(nil)
+	_ storage.DeltaSource       = (*Provider)(nil)
+	_ storage.Searcher          = (*Provider)(nil)
+	_ storage.Sharer            = (*Provider)(nil)
+	_ storage.Thumber           = (*Provider)(nil)
+	_ storage.QuotaSource       = (*Provider)(nil)
+	_ storage.Versioner         = (*Provider)(nil)
+	_ storage.Copier            = (*Provider)(nil)
+	_ storage.ResumableUploader = (*Provider)(nil)
 )

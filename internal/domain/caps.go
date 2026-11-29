@@ -6,7 +6,8 @@ package domain
 // when the capability is absent, never shown greyed-out and dead.
 // Professional features (versions, sharing, encryption, presigned URLs)
 // live behind Caps: present when the provider supports them, hidden
-// otherwise, and collapsed under "Advanced" by default.
+// otherwise, and shown directly in the file details — never hidden
+// behind a fold.
 type Caps struct {
 	CanMkdir      bool `json:"canMkdir"`
 	CanRename     bool `json:"canRename"`

@@ -99,6 +99,30 @@ type App struct {
 	// total 4 MB/s). Created once by ApplyTransferSettings and
 	// re-rated live on every settings save.
 	transferLimiter *transfer.Limiter
+	// searchIndexEnabled gates the local search index population
+	// from sync scans (v0.21.0, §21): only the desktop sets it
+	// (cmd/desktop/main.go) — the Agent runs the same PreviewJob
+	// code but must not build a search index on the server, and
+	// the CLI never scans. Default false.
+	searchIndexEnabled bool
+	// searchMu guards the cross-mount search state below: the
+	// per-mount in-flight map, the session 429 set and the
+	// global live-search semaphore (v0.21.0, §21).
+	searchMu sync.Mutex
+	// searchInflight tracks one live query per mount: a second
+	// SearchAll for the same mount+query joins the running one
+	// instead of issuing a duplicate request, and a different
+	// query waits its turn (at most 1 in flight per mount).
+	searchInflight map[string]*searchCall
+	// searchRateLimited marks mounts whose live search hit a 429
+	// this session (v0.21.0, §21): live search stays off for
+	// them until restart — never retried in a loop (Drime 429s
+	// have meant a ~15-hour penalty ban).
+	searchRateLimited map[string]bool
+	// searchSem caps live searches across ALL mounts (2–3
+	// concurrent, §21 "多盘错峰"); per-mount singleflight
+	// above caps each mount at 1. Lazily created, cap 3.
+	searchSem chan struct{}
 	// testedOK remembers configs TestMountConfig probed
 	// successfully (in-component test, wizard step 2): a save
 	// within 5 minutes for the same config is stored Verified
@@ -131,6 +155,11 @@ func New(db *cache.DB, registry *storage.Registry, queue *transfer.Queue) *App {
 		Queue:    queue,
 		mounts:   map[string]MountHandle{},
 		agents:   map[string]*domain.Agent{},
+		// Cross-mount search state (v0.21.0, §21): maps are
+		// created here so SearchAll never touches a nil map;
+		// the semaphore is created lazily on first use.
+		searchInflight:    map[string]*searchCall{},
+		searchRateLimited: map[string]bool{},
 	}
 }
 

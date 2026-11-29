@@ -13,6 +13,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -26,6 +27,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/netproxy"
 	"github.com/luckzk/zy-drive/internal/storage"
+	"github.com/luckzk/zy-drive/internal/storage/upload"
 )
 
 const (
@@ -42,6 +44,16 @@ type Provider struct {
 	client *s3.Client
 	bucket string
 	prefix string // key prefix inside the bucket, "" for the whole bucket
+
+	mountID string       // "" while the mount is unsaved; keys resume sessions
+	store   upload.Store // nil = resume disabled (fresh multipart, no persistence)
+
+	// resumeMu serialises UploadResumable per ref: two attempts
+	// for the same file must never interleave their part uploads,
+	// or they would overwrite each other's persisted session.
+	// Different files still upload in parallel.
+	resumeMu    sync.Mutex
+	resumeLocks map[string]*sync.Mutex
 }
 
 // New builds an S3 provider. cfg.Endpoint may point at any S3-compatible
@@ -86,7 +98,8 @@ func New(cfg storage.Config) (storage.Provider, error) {
 		// timeout: the SDK default had none either.
 		o.HTTPClient = netproxy.NewClientFor(cfg.Proxy, 0)
 	})
-	return &Provider{client: client, bucket: bucket, prefix: strings.Trim(cfg.Extra["prefix"], "/")}, nil
+	return &Provider{client: client, bucket: bucket, prefix: strings.Trim(cfg.Extra["prefix"], "/"),
+		mountID: cfg.MountID, store: cfg.ResumeStore, resumeLocks: map[string]*sync.Mutex{}}, nil
 }
 
 // Caps declares S3 capabilities. Versions and server-side copy are
@@ -98,11 +111,11 @@ func (p *Provider) Caps() domain.Caps {
 		CanMkdir: true, CanRename: true, CanDelete: true, DeleteToTrash: false,
 		SupportsServerSideCopy:  true,
 		SupportsVersions:        true,
-		SupportsShare:           true, // presigned URLs
+		SupportsShare:           false, // no per-object share links on S3/R2 (bucket policy is account-level, not a file link); the shareable thing here is the presigned URL below
 		SupportsSearch:          false,
 		SupportsDelta:           false, // no cursor; full scan + ETag compare
 		SupportsThumbnail:       false,
-		SupportsResumableUpload: true,
+		SupportsResumableUpload: true, // v0.23.0: hand-written multipart with a persisted session (resume.go); small files still go through the transfer manager
 		SupportsEncryption:      true,
 		SupportsStorageClass:    true,
 		SupportsPresignedURL:    true,
@@ -156,14 +169,15 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 				continue
 			}
 			out = append(out, domain.Node{
-				Ref:      p.displayRef(key),
-				Path:     "/" + p.displayRef(key),
-				Name:     baseName(key),
-				Size:     aws.ToInt64(obj.Size),
-				ModTime:  aws.ToTime(obj.LastModified),
-				Hash:     strings.Trim(aws.ToString(obj.ETag), `"`),
-				HashKind: "etag",
-				Mime:     mimeOf(key),
+				Ref:          p.displayRef(key),
+				Path:         "/" + p.displayRef(key),
+				Name:         baseName(key),
+				Size:         aws.ToInt64(obj.Size),
+				ModTime:      aws.ToTime(obj.LastModified),
+				Hash:         strings.Trim(aws.ToString(obj.ETag), `"`),
+				HashKind:     "etag",
+				Mime:         mimeOf(key),
+				StorageClass: string(obj.StorageClass),
 			})
 		}
 	}
@@ -195,6 +209,9 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 		ModTime: aws.ToTime(out.LastModified),
 		Hash:    strings.Trim(aws.ToString(out.ETag), `"`), HashKind: "etag",
 		Mime: aws.ToString(out.ContentType),
+		// HeadObject reports the object's storage class; S3 has
+		// no creation time, so CreatedAt stays empty.
+		StorageClass: string(out.StorageClass),
 	}, nil
 }
 
@@ -216,12 +233,36 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 // extra headers. A presigned URL carries its own signature in the
 // query string; it never carries the raw credentials.
 func (p *Provider) DirectURL(ctx context.Context, ref string) (string, error) {
+	return p.presign(ctx, "DirectURL", ref, 15*time.Minute)
+}
+
+// presignTTL is the lifetime of a user-facing presigned URL
+// (v0.22.0, storage.Presigner): 1 hour — long enough to copy out
+// and open, short enough that a leaked link dies the same day.
+// The preview DirectURL keeps its own 15 minutes.
+const presignTTL = time.Hour
+
+// PresignedURL implements storage.Presigner: a 1-hour presigned
+// GET URL, signed locally like DirectURL. The returned expiry is
+// the real one (now + presignTTL), so the UI can show it.
+func (p *Provider) PresignedURL(ctx context.Context, ref string) (string, time.Time, error) {
+	u, err := p.presign(ctx, "PresignedURL", ref, presignTTL)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return u, time.Now().Add(presignTTL), nil
+}
+
+// presign mints a presigned GET URL for ref with the given TTL.
+// Signing is purely local (no network): the URL carries the
+// signature in its query string, never the raw credentials.
+func (p *Provider) presign(ctx context.Context, op, ref string, ttl time.Duration) (string, error) {
 	presigner := s3.NewPresignClient(p.client)
 	req, err := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(p.bucket), Key: aws.String(p.key(ref)),
-	}, s3.WithPresignExpires(15*time.Minute))
+	}, s3.WithPresignExpires(ttl))
 	if err != nil {
-		return "", p.wrap("DirectURL", err)
+		return "", p.wrap(op, err)
 	}
 	return req.URL, nil
 }
@@ -448,7 +489,8 @@ func mimeOf(key string) string {
 // App layer reports the mount as unlimited and the UI shows
 // "不限量" instead of a made-up number.
 var (
-	_ storage.Provider  = (*Provider)(nil)
-	_ storage.Copier    = (*Provider)(nil)
-	_ storage.Versioner = (*Provider)(nil)
+	_ storage.Provider          = (*Provider)(nil)
+	_ storage.Copier            = (*Provider)(nil)
+	_ storage.Versioner         = (*Provider)(nil)
+	_ storage.ResumableUploader = (*Provider)(nil)
 )

@@ -2,11 +2,19 @@
 package agentapi
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"golang.org/x/crypto/pbkdf2"
 )
 
 func TestBundleRoundTrip(t *testing.T) {
@@ -79,5 +87,155 @@ func TestBundleShortPassphraseRefused(t *testing.T) {
 	}
 	if string(a) == string(c) {
 		t.Fatal("two encryptions must differ (random salt/nonce)")
+	}
+}
+
+func TestBundleTaskScopeRoundTrip(t *testing.T) {
+	b := &Bundle{
+		AgentName: "测试服务器",
+		Scope:     "task",
+		TaskID:    "job-abc123",
+		Mounts: []BundleMount{{
+			Mount:       domain.Mount{ID: "mnt-1", DisplayName: "R2 备份", Provider: domain.ProviderS3},
+			Config:      map[string]string{"bucket": "bkt"},
+			Credentials: BundleCredentials{AccessKey: "ak-1", SecretKey: "sk-1"},
+		}},
+		Jobs: []domain.SyncJob{{
+			ID: "job-abc123", Name: "照片同步", SrcMount: "mnt-1", DstMount: "mnt-1",
+			Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
+			Schedule: "daily 02:00", Enabled: true,
+		}},
+	}
+	data, err := EncryptBundle(b, "correct-horse-battery")
+	if err != nil {
+		t.Fatalf("EncryptBundle: %v", err)
+	}
+	got, err := DecryptBundle(data, "correct-horse-battery")
+	if err != nil {
+		t.Fatalf("DecryptBundle: %v", err)
+	}
+	if got.Version != 2 || got.Scope != "task" || got.TaskID != "job-abc123" {
+		t.Fatalf("bundle = version %d scope %q taskId %q, want 2/task/job-abc123", got.Version, got.Scope, got.TaskID)
+	}
+	if len(got.Jobs) != 1 || len(got.Mounts) != 1 {
+		t.Fatalf("bundle = %d jobs %d mounts, want 1/1", len(got.Jobs), len(got.Mounts))
+	}
+}
+
+func TestBundleTaskValidationRejects(t *testing.T) {
+	base := func() *Bundle {
+		return &Bundle{
+			Scope:  "task",
+			TaskID: "job-1",
+			Mounts: []BundleMount{{Mount: domain.Mount{ID: "mnt-1", Provider: domain.ProviderS3}}},
+			Jobs: []domain.SyncJob{{
+				ID: "job-1", Name: "j", SrcMount: "mnt-1", DstMount: "mnt-1",
+				Direction: domain.DirectionCopy,
+			}},
+		}
+	}
+	cases := map[string]func(b *Bundle){
+		"two jobs": func(b *Bundle) {
+			b.Jobs = append(b.Jobs, domain.SyncJob{ID: "job-2"})
+		},
+		"zero jobs":       func(b *Bundle) { b.Jobs = nil },
+		"taskId mismatch": func(b *Bundle) { b.TaskID = "job-other" },
+		"empty taskId":    func(b *Bundle) { b.TaskID = "" },
+		"three mounts": func(b *Bundle) {
+			b.Mounts = append(b.Mounts,
+				BundleMount{Mount: domain.Mount{ID: "mnt-2"}},
+				BundleMount{Mount: domain.Mount{ID: "mnt-3"}})
+		},
+		"missing referenced mount": func(b *Bundle) {
+			b.Jobs[0].DstMount = "mnt-gone"
+		},
+	}
+	for name, mutate := range cases {
+		b := base()
+		mutate(b)
+		if err := ValidateTaskBundle(b); err == nil {
+			t.Errorf("%s: ValidateTaskBundle must reject", name)
+		}
+	}
+	// Whole-Agent bundles are not subject to the task rules.
+	whole := base()
+	whole.Scope = "agent"
+	whole.TaskID = ""
+	whole.Jobs = append(whole.Jobs, domain.SyncJob{ID: "job-2"})
+	if err := ValidateTaskBundle(whole); err != nil {
+		t.Errorf("whole-Agent bundle must validate: %v", err)
+	}
+}
+
+// encryptBundleV1 builds a version-1 envelope by hand (the old
+// format): no scope/taskId, envelope version 1. New code must
+// still read it.
+func encryptBundleV1(t *testing.T, b *Bundle, passphrase string) []byte {
+	t.Helper()
+	b.Version = 1
+	plain, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salt := make([]byte, 16)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		t.Fatal(err)
+	}
+	key := pbkdf2.Key([]byte(passphrase), salt, 100_000, 32, sha256.New)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		t.Fatal(err)
+	}
+	ct := gcm.Seal(nil, nonce, plain, nil)
+	env := bundleEnvelope{
+		Version: 1,
+		Salt:    base64.StdEncoding.EncodeToString(salt),
+		Nonce:   base64.StdEncoding.EncodeToString(nonce),
+		Data:    base64.StdEncoding.EncodeToString(ct),
+	}
+	data, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestBundleV1StillDecrypts(t *testing.T) {
+	b := &Bundle{
+		AgentName: "老桌面",
+		Mounts:    []BundleMount{{Mount: domain.Mount{ID: "mnt-1", Provider: domain.ProviderS3}}},
+		Jobs: []domain.SyncJob{{
+			ID: "job-1", Name: "老任务", SrcMount: "mnt-1", DstMount: "mnt-1",
+			Direction: domain.DirectionCopy,
+		}},
+	}
+	data := encryptBundleV1(t, b, "correct-horse-battery")
+	got, err := DecryptBundle(data, "correct-horse-battery")
+	if err != nil {
+		t.Fatalf("v1 bundle must still decrypt: %v", err)
+	}
+	if got.Scope != "" || got.TaskID != "" || len(got.Jobs) != 1 {
+		t.Fatalf("v1 bundle = scope %q taskId %q jobs %d, want agent-shape", got.Scope, got.TaskID, len(got.Jobs))
+	}
+}
+
+func TestValidJobID(t *testing.T) {
+	for _, good := range []string{"job-0123456789abcdef", "job_1", "A-1_2"} {
+		if !ValidJobID(good) {
+			t.Errorf("ValidJobID(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{"", ".", "..", "../x", "job/x", `job\x`, "job 1", "job.1"} {
+		if ValidJobID(bad) {
+			t.Errorf("ValidJobID(%q) = true, want false", bad)
+		}
 	}
 }

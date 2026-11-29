@@ -648,14 +648,25 @@ func (m *mockDrime) handleShareLink(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.writeJSON(w, http.StatusOK, map[string]any{
-			"link": map[string]any{"id": 789, "hash": hash, "entry_id": e.id}, "status": "success",
+			"link": map[string]any{"id": 789, "hash": hash, "entry_id": e.id, "expires_at": "2027-01-01T00:00:00.000000Z"}, "status": "success",
 		})
+		return
+	}
+	if r.Method == http.MethodDelete {
+		// RevokeShare: delete the link; a second delete is a
+		// 404, which the driver reads as "already revoked".
+		if _, ok := m.links[e.id]; !ok {
+			m.writeErr(w, http.StatusNotFound, "Shareable link not found")
+			return
+		}
+		delete(m.links, e.id)
+		m.writeJSON(w, http.StatusOK, map[string]any{"status": "success"})
 		return
 	}
 	hash := fmt.Sprintf("hash-%d", e.id)
 	m.links[e.id] = hash
 	m.writeJSON(w, http.StatusOK, map[string]any{
-		"link": map[string]any{"id": 789, "hash": hash, "entry_id": e.id}, "status": "success",
+		"link": map[string]any{"id": 789, "hash": hash, "entry_id": e.id, "expires_at": "2027-01-01T00:00:00.000000Z"}, "status": "success",
 	})
 }
 
@@ -824,24 +835,42 @@ func TestShareAndSearch(t *testing.T) {
 	if _, err := p.Upload(ctx, "photos/sunset.jpg", strings.NewReader("jpeg-bytes"), 10); err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	url, err := p.Share(ctx, "photos/sunset.jpg")
+	info, err := p.Share(ctx, "photos/sunset.jpg")
 	if err != nil {
 		t.Fatalf("Share: %v", err)
 	}
-	if !strings.HasPrefix(url, "https://app.drime.cloud/drive/shares/") {
-		t.Fatalf("Share URL: %q", url)
+	if !strings.HasPrefix(info.URL, "https://app.drime.cloud/drive/shares/") {
+		t.Fatalf("Share URL: %q", info.URL)
+	}
+	// v0.22.0: Drime is the one driver whose link object carries
+	// a real expiry — it must surface, not be dropped.
+	if info.ExpiresAt.Format("2006-01-02") != "2027-01-01" {
+		t.Fatalf("Share ExpiresAt: got %v, want 2027-01-01", info.ExpiresAt)
 	}
 	// Sharing again reuses the same link.
-	url2, err := p.Share(ctx, "photos/sunset.jpg")
-	if err != nil || url2 != url {
-		t.Fatalf("Share twice: %q vs %q (%v)", url, url2, err)
+	info2, err := p.Share(ctx, "photos/sunset.jpg")
+	if err != nil || info2.URL != info.URL {
+		t.Fatalf("Share twice: %q vs %q (%v)", info.URL, info2.URL, err)
 	}
+	// RevokeShare deletes the link; a second revoke is already
+	// gone, which is success, not an error.
+	if err := p.RevokeShare(ctx, "photos/sunset.jpg"); err != nil {
+		t.Fatalf("RevokeShare: %v", err)
+	}
+	if err := p.RevokeShare(ctx, "photos/sunset.jpg"); err != nil {
+		t.Fatalf("RevokeShare again: %v", err)
+	}
+	// v0.22.0: created_at is the creation time (the mock entry
+	// stamps 2026-11-25T00:00:00.000000Z).
 	nodes, err := p.Search(ctx, "sunset")
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
 	if len(nodes) != 1 {
 		t.Fatalf("Search: got %d nodes, want 1", len(nodes))
+	}
+	if nodes[0].CreatedAt != "2026-11-25T00:00:00Z" {
+		t.Fatalf("Search node CreatedAt: got %q, want 2026-11-25T00:00:00Z", nodes[0].CreatedAt)
 	}
 	if nodes[0].Ref != "photos/sunset.jpg" {
 		t.Fatalf("Search ref: %q, want photos/sunset.jpg", nodes[0].Ref)

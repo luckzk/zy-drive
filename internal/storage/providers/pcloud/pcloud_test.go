@@ -41,6 +41,9 @@ type mockPcloud struct {
 	validTok  string
 	quota     int64
 	usedQuota int64
+	// links tracks public links by fileid (linkid), so
+	// RevokeShare can find and delete them (v0.22.0).
+	links map[int64]int64
 	// failUserinfo makes /userinfo return a non-zero result (used
 	// to simulate "this data center does not serve this account").
 	failUserinfo bool
@@ -55,6 +58,7 @@ type mockPcloud struct {
 func newMockPcloud() *mockPcloud {
 	return &mockPcloud{
 		entries:   map[int64]*mockEntry{},
+		links:     map[int64]int64{},
 		validTok:  "test-token",
 		quota:     20_000_000_000,
 		usedQuota: 5_000_000_000,
@@ -78,6 +82,9 @@ func (m *mockPcloud) metaJSON(e *mockEntry) map[string]any {
 	v := map[string]any{
 		"name": e.name, "isfolder": e.isFolder, "size": e.size,
 		"modified": e.modified,
+		// v0.22.0: pCloud listfolder metadata carries both.
+		"created":  "Tue, 20 Jan 2026 03:04:05 +0000",
+		"isshared": !e.isFolder,
 	}
 	if e.isFolder {
 		v["folderid"] = e.id
@@ -142,6 +149,10 @@ func (m *mockPcloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleStat(w, r)
 	case p == "/getfilepublink" && r.Method == http.MethodGet:
 		m.handleShare(w, r)
+	case p == "/listpublinks" && r.Method == http.MethodGet:
+		m.handleListPublinks(w, r)
+	case p == "/deletepublink" && r.Method == http.MethodGet:
+		m.handleDeletePublink(w, r)
 	default:
 		m.writeErr(w, 2000, "mock: no such route "+p)
 	}
@@ -390,9 +401,50 @@ func (m *mockPcloud) handleShare(w http.ResponseWriter, r *http.Request) {
 		m.writeErr(w, 2005, "File not found.")
 		return
 	}
+	m.mu.Lock()
+	m.links[fileID] = 1000 + fileID
+	m.mu.Unlock()
 	m.writeJSON(w, map[string]any{
 		"result": 0, "link": fmt.Sprintf("https://pcloud.test/l/%d", fileID),
+		"linkid": 1000 + fileID,
 	})
+}
+
+// handleListPublinks answers RevokeShare's lookup: every live
+// public link with the metadata of the file it points at.
+func (m *mockPcloud) handleListPublinks(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var publinks []map[string]any
+	for fileID, linkID := range m.links {
+		publinks = append(publinks, map[string]any{
+			"linkid": linkID,
+			"link":   fmt.Sprintf("https://pcloud.test/l/%d", fileID),
+			"metadata": map[string]any{
+				"fileid": fileID, "isfolder": false,
+			},
+		})
+	}
+	if publinks == nil {
+		publinks = []map[string]any{}
+	}
+	m.writeJSON(w, map[string]any{"result": 0, "publinks": publinks})
+}
+
+// handleDeletePublink answers deletepublink?linkid=: it removes
+// the link with that id, or errors when there is none.
+func (m *mockPcloud) handleDeletePublink(w http.ResponseWriter, r *http.Request) {
+	linkID, _ := strconv.ParseInt(r.URL.Query().Get("linkid"), 10, 64)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for fileID, id := range m.links {
+		if id == linkID {
+			delete(m.links, fileID)
+			m.writeJSON(w, map[string]any{"result": 0})
+			return
+		}
+	}
+	m.writeErr(w, 2005, "Public link not found.")
 }
 
 // --- tests ---
@@ -551,6 +603,44 @@ func TestPcloudDirectURL(t *testing.T) {
 	got, _ := io.ReadAll(resp.Body)
 	if !bytes.Equal(got, []byte("video-bytes")) {
 		t.Fatalf("direct link content mismatch: %q", got)
+	}
+}
+
+func TestPcloudShareRevoke(t *testing.T) {
+	mock := newMockPcloud()
+	mock.addEntry("shared.pdf", false, 0, []byte("pdf"))
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	info, err := p.Share(ctx, "shared.pdf")
+	if err != nil {
+		t.Fatalf("Share: %v", err)
+	}
+	if info.URL != "https://pcloud.test/l/1" {
+		t.Fatalf("Share: got %q, want https://pcloud.test/l/1", info.URL)
+	}
+	if !info.ExpiresAt.IsZero() {
+		t.Fatalf("Share ExpiresAt=%v (pCloud links have no expiry)", info.ExpiresAt)
+	}
+	// v0.22.0: created and isshared flow into the node.
+	nodes, err := p.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].CreatedAt != "2026-01-20T03:04:05Z" || !nodes[0].Shared {
+		t.Fatalf("List node: got %+v, want CreatedAt=2026-01-20T03:04:05Z Shared=true", nodes)
+	}
+	// RevokeShare finds the link by fileid in listpublinks and
+	// deletes it by linkid; a second revoke finds nothing, which
+	// is success, not an error.
+	if err := p.RevokeShare(ctx, "shared.pdf"); err != nil {
+		t.Fatalf("RevokeShare: %v", err)
+	}
+	if len(mock.links) != 0 {
+		t.Fatalf("RevokeShare left links behind: %v", mock.links)
+	}
+	if err := p.RevokeShare(ctx, "shared.pdf"); err != nil {
+		t.Fatalf("RevokeShare again: %v", err)
 	}
 }
 

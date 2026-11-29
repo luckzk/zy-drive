@@ -11,9 +11,9 @@
 //
 // Shell owns: navigation, keyboard, focus trap, toolbar state,
 // download / system-open. Viewers (PreviewViewers) own only
-// rendering. No share button: the app layer has no Share wiring
-// at all (provider-todo §0.2 still open) — a share button with
-// nothing behind it would be fake UI. No comments, no Markup,
+// rendering. No share button here: sharing lives in the
+// Inspector details (v0.22.0 wired shareLink/revokeShare there);
+// the overlay stays a viewer. No comments, no Markup,
 // no self-built Office renderer, no sync/transfer panels inside
 // the overlay (the transfer capsule stays as-is).
 import { useEffect, useRef, useState } from 'react'
@@ -33,7 +33,7 @@ import {
   IconZoomIn,
   IconZoomOut,
 } from './icons'
-import { InspectorAdvanced, InspectorBasicInfo } from './InspectorInfo'
+import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
 
@@ -595,13 +595,13 @@ export default function PreviewOverlay({
         </div>
 
         {/* Right info panel (default closed): the same Inspector
-            content — basic info, hash, advanced (capabilities,
-            versions) — no capacity, ever. The content area narrows
-            while it is open. */}
+            content — basic info, hash, details (capabilities,
+            versions, share, presigned URL) — no capacity, ever.
+            The content area narrows while it is open. */}
         {infoOpen && (
           <aside className="preview-info" aria-label="文件信息">
             <InspectorBasicInfo node={node} mount={mount} />
-            <InspectorAdvanced node={node} mount={mount} onChanged={() => setRetry((r) => r + 1)} />
+            <InspectorDetails node={node} mount={mount} onChanged={() => setRetry((r) => r + 1)} />
           </aside>
         )}
 

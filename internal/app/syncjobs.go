@@ -25,6 +25,14 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 	if err != nil {
 		return nil, err
 	}
+	// Scan-side index population (§21, v0.21.0): on the desktop
+	// each List during the scan files its results into the local
+	// search index (same table Browse writes) — zero extra
+	// traversal. The Agent runs this same code with the wrapper
+	// off (SetSearchIndexEnabled is desktop-only), so no index
+	// is built on the server.
+	src = a.withSearchIndex(job.SrcMount, src)
+	dst = a.withSearchIndex(job.DstMount, dst)
 	srcSnap, err := sync.Scan(ctx, src, job.SrcRef)
 	if err != nil {
 		return nil, fmt.Errorf("app: preview scan source: %w", err)

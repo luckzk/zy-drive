@@ -221,8 +221,14 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		Caps:           p.Caps(),
 		Status:         domain.MountOK,
 		Verified:       verified,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		// Fresh mounts default live search on (§21,
+		// v0.21.0) — the same as a missing "search_live"
+		// key at load, so the switch the Settings page
+		// shows agrees with the persisted default without
+		// a restart.
+		SearchLive: true,
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 	// New mounts go at the end of their group (sort_order =
 	// max+1 there; the first mount in a group gets 0). The same
@@ -1187,7 +1193,9 @@ func humanProbeError(provider domain.ProviderKind, err error) error {
 		strings.Contains(msg, "deadline exceeded"):
 		return fmt.Errorf("app: 连接超时：网络不通或对方没有响应")
 	default:
-		return fmt.Errorf("app: 连接测试失败：%s", msg)
+		// No raw detail: probe errors carry bare HTTP statuses
+		// and English text; the wizard shows plain language only.
+		return fmt.Errorf("app: 连接测试失败，请检查填写的信息后重试")
 	}
 }
 

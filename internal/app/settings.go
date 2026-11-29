@@ -70,6 +70,14 @@ type Settings struct {
 	// MB-denominated key and directory — the two caches never
 	// share a limit, a table or a folder.
 	MountCacheLimitGB int `json:"mountCacheLimitGB"`
+	// Cross-mount live search (Settings → 通用， v0.21.0,
+	// roadmap §21): the master switch for live (server-side)
+	// search across mounts. Off means every mount searches
+	// only its local filename index. Default on. Stored as
+	// the "search.cross_mount_live" key ("1"/"0"); the
+	// per-mount switches live in each mount's config map
+	// ("search_live"), not here.
+	SearchCrossMountLive bool `json:"searchCrossMountLive"`
 }
 
 // DefaultSettings is what a fresh install (or a missing key) gets.
@@ -91,6 +99,7 @@ func DefaultSettings() Settings {
 		PreviewCacheLimitMB:      previewCacheLimitDefaultMB,
 		PreviewCacheClearOnExit:  false,
 		MountCacheLimitGB:        5,
+		SearchCrossMountLive:     true,
 	}
 }
 
@@ -184,6 +193,9 @@ func (a *App) GetSettings() (Settings, error) {
 				s.MountCacheLimitGB = n
 			}
 		}
+	}
+	if v, ok := a.getSetting("search.cross_mount_live"); ok {
+		s.SearchCrossMountLive = v == "1"
 	}
 	return s, nil
 }
@@ -299,6 +311,12 @@ func (a *App) SaveSettings(s Settings) error {
 		"mount.cache_gb":               strconv.Itoa(s.MountCacheLimitGB),
 		"preview.cache_clear_on_exit": func() string {
 			if s.PreviewCacheClearOnExit {
+				return "1"
+			}
+			return "0"
+		}(),
+		"search.cross_mount_live": func() string {
+			if s.SearchCrossMountLive {
 				return "1"
 			}
 			return "0"

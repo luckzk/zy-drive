@@ -56,8 +56,9 @@ func TestDriverConstruction(t *testing.T) {
 // TestCapsMatchInterfacesAllDrivers constructs every driver that
 // can be built without network access (placeholder credentials
 // only — New validates presence, it never dials out) and asserts
-// Caps.SupportsVersions / SupportsServerSideCopy match the
-// Versioner / Copier implementations. MEGA is the exception: its
+// Caps.SupportsVersions / SupportsServerSideCopy / SupportsShare /
+// SupportsPresignedURL match the Versioner / Copier / Sharer /
+// Presigner implementations. MEGA is the exception: its
 // New logs in over the network, so it cannot be built here; its
 // match is covered by contracttest.Run against the fake client
 // in the mega package (TestContract).
@@ -114,5 +115,36 @@ func TestCapsMatchInterfacesAllDrivers(t *testing.T) {
 	}
 	if drivers["drive"].Caps().SupportsServerSideCopy {
 		t.Fatal("drive must NOT advertise SupportsServerSideCopy (files.copy has different semantics)")
+	}
+	// v0.22.0: sharing is real on seven drivers (all but S3 and
+	// local); a presigned URL for the user is real on S3 only.
+	for _, name := range []string{"box", "drime", "drive", "dropbox", "onedrive", "pcloud"} {
+		if !drivers[name].Caps().SupportsShare {
+			t.Fatalf("%s must advertise SupportsShare (it implements Sharer)", name)
+		}
+	}
+	if drivers["s3"].Caps().SupportsShare {
+		t.Fatal("s3 must NOT advertise SupportsShare (no per-object share links; presigned URLs are SupportsPresignedURL)")
+	}
+	if !drivers["s3"].Caps().SupportsPresignedURL {
+		t.Fatal("s3 must advertise SupportsPresignedURL (it implements Presigner)")
+	}
+	for _, name := range []string{"drime", "onedrive"} {
+		if drivers[name].Caps().SupportsPresignedURL {
+			t.Fatalf("%s must NOT advertise SupportsPresignedURL (its short-lived URL is preview-internal with no API-reported expiry)", name)
+		}
+	}
+	// v0.23.0: Drime, Dropbox, S3, Drive, OneDrive and Box all
+	// have a persisted cross-restart resume (ResumableUploader +
+	// SQLite session). pCloud must NOT advertise
+	// SupportsResumableUpload (no verified resumable API;
+	// MEGA is covered the same way by AssertCapsMatchInterfaces).
+	for _, name := range []string{"drime", "dropbox", "s3", "drive", "onedrive", "box"} {
+		if !drivers[name].Caps().SupportsResumableUpload {
+			t.Fatalf("%s must advertise SupportsResumableUpload (it implements ResumableUploader)", name)
+		}
+	}
+	if drivers["pcloud"].Caps().SupportsResumableUpload {
+		t.Fatal("pcloud must NOT advertise SupportsResumableUpload (no verified resumable API)")
 	}
 }

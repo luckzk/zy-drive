@@ -33,31 +33,106 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/jav
 // 测试桩：Bind 返回空数据，让 App 走零网盘空态。只看布局不看数据。
 // VISUAL_MOUNTS=1 时注入三条假网盘（仅检查脚本里有，不进前端代码），
 // 用来看分组渲染（组名紧挨数量、悬停出编辑/删除）。
-const CAPS = {
-  canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
-  supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
-  supportsSearch: true, supportsDelta: true, supportsThumbnail: false,
-  supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
-  supportsPresignedUrl: false, idBased: false, maxFileSize: 0, minPartSize: 0, maxPathLen: 0, illegalChars: '',
+// 测试桩 Caps 按 provider 拆分：逐项照抄各家驱动 Caps() 的真实值
+//（internal/storage/providers/*/*.go），不再共用一份。之前一份
+// CAPS 套所有假网盘，与真实值正好相反——S3 被标成“能分享、无直
+// 链”，真值是分享 false / 直链 true / 存储类型 true；本地盘也被
+// 标成能分享、能搜索，真值是三项全无。
+// MEGA 例外：驱动 Caps 里 SupportsSearch 是 true，但那是客户端全树
+// 遍历、不是服务端搜索，搜索引擎（internal/app/search.go）把它当
+// 本地索引处理，所以桩里按 effective 值写 false。
+// v0.19.0: 只有 Drive / Dropbox / OneDrive 可挂载（supportsMount）。
+const CAPS_BY_PROVIDER = {
+  s3: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: false,
+    supportsServerSideCopy: true, supportsVersions: true, supportsShare: false,
+    supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: true, supportsEncryption: true, supportsStorageClass: true,
+    supportsPresignedUrl: true, supportsMount: false,
+    idBased: false, maxFileSize: 5 * (1024 ** 4), minPartSize: 5 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
+  },
+  dropbox: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: true, supportsVersions: true, supportsShare: true,
+    supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: true,
+    idBased: false, maxFileSize: 2 * (1024 ** 4), minPartSize: 4 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
+  },
+  drive: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: true, supportsShare: true,
+    supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: true,
+    idBased: true, maxFileSize: 5 * (1024 ** 4), minPartSize: 8 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
+  },
+  onedrive: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: true, supportsShare: true,
+    supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: true,
+    idBased: true, maxFileSize: 250 * (1024 ** 3), minPartSize: 5 * (1024 ** 2), maxPathLen: 400, illegalChars: '"/\\:*?<>|',
+  },
+  drime: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    supportsSearch: true, supportsDelta: false, supportsThumbnail: true,
+    supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 0, minPartSize: 5 * (1024 ** 2), maxPathLen: 255, illegalChars: '',
+  },
+  box: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    supportsSearch: true, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 50 * (1024 ** 3), minPartSize: 0, maxPathLen: 255, illegalChars: '',
+  },
+  pcloud: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    supportsSearch: true, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 0, minPartSize: 0, maxPathLen: 255, illegalChars: '',
+  },
+  mega: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: true,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
+    // 驱动 Caps 的 SupportsSearch 是 true（客户端全树遍历），但搜索
+    // 引擎按“无服务端搜索”处理，见上面 MEGA 例外。
+    supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: true, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: true, maxFileSize: 0, minPartSize: 0, maxPathLen: 255, illegalChars: '',
+  },
+  local: {
+    canMkdir: true, canRename: true, canDelete: true, deleteToTrash: false,
+    supportsServerSideCopy: false, supportsVersions: false, supportsShare: false,
+    supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
+    supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
+    supportsPresignedUrl: false, supportsMount: false,
+    idBased: false, maxFileSize: 0, minPartSize: 0, maxPathLen: 0, illegalChars: '',
+  },
 }
-// v0.19.0: 只有 Drive / Dropbox / OneDrive 可挂载（supportsMount）
-// —— 桩里同样只给这三家置 true，S3 / Drime / 本地没有开关。
-const CAPS_MOUNT = { ...CAPS, supportsMount: true }
 const MOCK_MOUNTS = [
   // S3 根是 ""（provider root），桶名只活在 rootLabel 里作显示；
   // 旧数据 rootRef "test-bucket" 会让浏览列出桶内同名文件夹。
   // endpointHost 决定侧栏品牌 logo：R2 域名 → Cloudflare 标，
   // 其他 → AWS S3 标（display-only，后端从非敏感配置派生）。
-  { id: 'm-s3', displayName: '我的 R2', provider: 's3', accountId: 'a1', rootRef: '', rootLabel: 'test-bucket', endpointHost: 'abc123.r2.cloudflarestorage.com', group: '工作', proxyRef: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-  { id: 'm-s3aws', displayName: 'AWS 备份', provider: 's3', accountId: 'a4', rootRef: '', rootLabel: 'backup-bucket', endpointHost: 's3.ap-northeast-1.amazonaws.com', group: '存储 / 备份', proxyRef: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-  { id: 'm-db', displayName: 'Dropbox', provider: 'dropbox', accountId: 'a2', rootRef: '', rootLabel: '', group: '个人', proxyRef: '', caps: CAPS_MOUNT, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-  { id: 'm-dr', displayName: '工作 Drive', provider: 'drive', accountId: 'a3', rootRef: '', rootLabel: '', group: '工作', proxyRef: '', caps: { ...CAPS_MOUNT, idBased: true }, status: 'auth_expired', verified: true, createdAt: '', updatedAt: '' },
-  { id: 'm-od', displayName: 'OneDrive', provider: 'onedrive', accountId: 'a5', rootRef: '', rootLabel: '', group: '个人', proxyRef: '', caps: { ...CAPS_MOUNT, idBased: true }, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-  { id: 'm-drime', displayName: 'Drime', provider: 'drime', accountId: 'a6', rootRef: '', rootLabel: '', workspaceLabel: '工作区 8762', group: '个人', proxyRef: '', caps: CAPS, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
-  { id: 'm-local', displayName: '本地照片', provider: 'local', accountId: 'a7', rootRef: '/Users/zy/照片', rootLabel: '/Users/zy/照片', group: '存储 / 备份', proxyRef: '', caps: CAPS, status: 'ok', verified: false, createdAt: '', updatedAt: '' },
+  { id: 'm-s3', displayName: '我的 R2', provider: 's3', accountId: 'a1', rootRef: '', rootLabel: 'test-bucket', endpointHost: 'abc123.r2.cloudflarestorage.com', group: '工作', proxyRef: '', caps: CAPS_BY_PROVIDER.s3, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+  { id: 'm-s3aws', displayName: 'AWS 备份', provider: 's3', accountId: 'a4', rootRef: '', rootLabel: 'backup-bucket', endpointHost: 's3.ap-northeast-1.amazonaws.com', group: '存储 / 备份', proxyRef: '', caps: CAPS_BY_PROVIDER.s3, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+  { id: 'm-db', displayName: 'Dropbox', provider: 'dropbox', accountId: 'a2', rootRef: '', rootLabel: '', group: '个人', proxyRef: '', caps: CAPS_BY_PROVIDER.dropbox, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+  { id: 'm-dr', displayName: '工作 Drive', provider: 'drive', accountId: 'a3', rootRef: '', rootLabel: '', group: '工作', proxyRef: '', caps: CAPS_BY_PROVIDER.drive, status: 'auth_expired', verified: true, createdAt: '', updatedAt: '' },
+  { id: 'm-od', displayName: 'OneDrive', provider: 'onedrive', accountId: 'a5', rootRef: '', rootLabel: '', group: '个人', proxyRef: '', caps: CAPS_BY_PROVIDER.onedrive, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+  { id: 'm-drime', displayName: 'Drime', provider: 'drime', accountId: 'a6', rootRef: '', rootLabel: '', workspaceLabel: '工作区 8762', group: '个人', proxyRef: '', caps: CAPS_BY_PROVIDER.drime, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+  { id: 'm-local', displayName: '本地照片', provider: 'local', accountId: 'a7', rootRef: '/Users/zy/照片', rootLabel: '/Users/zy/照片', group: '存储 / 备份', proxyRef: '', caps: CAPS_BY_PROVIDER.local, status: 'ok', verified: false, createdAt: '', updatedAt: '' },
   // 超长网盘名（30 个汉字）：悬停删除按钮时名字必须仍是单行
   // 省略、不换行；它的容量查询失败，侧栏应显示“容量暂不可用”。
-  { id: 'm-long', displayName: '这是一个特别特别长的网盘名字用来测试省略号是否正常工作啊啊啊', provider: 'dropbox', accountId: 'a8', rootRef: '', rootLabel: '', group: '个人', proxyRef: '', caps: CAPS_MOUNT, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
+  { id: 'm-long', displayName: '这是一个特别特别长的网盘名字用来测试省略号是否正常工作啊啊啊', provider: 'dropbox', accountId: 'a8', rootRef: '', rootLabel: '', group: '个人', proxyRef: '', caps: CAPS_BY_PROVIDER.dropbox, status: 'ok', verified: true, createdAt: '', updatedAt: '' },
 ]
 const GB = 1024 ** 3
 const TB = 1024 ** 4
@@ -99,6 +174,9 @@ const STUB_QUOTAS_JSON = process.env.VISUAL_MOUNTS ? JSON.stringify(STUB_QUOTAS)
 const SLOW_MS = process.env.VISUAL_SLOW_LOAD ? 1200 : 0
 const STUB = `(() => {
   const SLOW_MS = ${SLOW_MS}
+  // 向导新加的盘也按 provider 取 Caps（与上面 CAPS_BY_PROVIDER
+  // 同一份值，浏览器里没有 Node 侧的表，只能随桩一起注进去）。
+  const CAPS_BY_PROVIDER = ${JSON.stringify(CAPS_BY_PROVIDER)}
   // window.open is intercepted in checks: the wizard auto-opens
   // the authorize URL in the browser (2026-11-25 redesign) — in
   // the headless check that would load the real Dropbox authorize
@@ -171,7 +249,7 @@ const STUB = `(() => {
       }
       if (method === 'DesktopService.AddMount') {
         const input = args[0]
-        const m = { id: 'm-new', displayName: input.displayName || '新网盘', provider: input.provider, accountId: 'a-new', rootRef: '', rootLabel: input.bucket || '', group: input.group || '', proxyRef: input.proxyRef || '', caps: ${JSON.stringify(CAPS)}, status: 'ok', verified: !input.skipProbe, createdAt: '', updatedAt: '' }
+        const m = { id: 'm-new', displayName: input.displayName || '新网盘', provider: input.provider, accountId: 'a-new', rootRef: '', rootLabel: input.bucket || '', group: input.group || '', proxyRef: input.proxyRef || '', caps: (CAPS_BY_PROVIDER[input.provider] ?? CAPS_BY_PROVIDER.dropbox), status: 'ok', verified: !input.skipProbe, createdAt: '', updatedAt: '' }
         __mockMounts.push(m)
         return m
       }
@@ -397,6 +475,26 @@ const STUB = `(() => {
         const nodes = ${JSON.stringify(STUB_NODES)}.filter((n) => n.name.toLowerCase().includes(q))
         return { nodes, localOnly: false }
       }
+      // v0.21.0 跨盘搜索桩：与 Search 同一份过滤，但按盘分组
+      // 返回（前一半进 Dropbox 实时组，后一半进 OneDrive 组，
+      // 且 OneDrive 组故意标成本地索引 + 触发限流，演练分组头
+      // 的来源文案与限流提示；无匹配时返回空组列表）。
+      if (method === 'DesktopService.SearchAll') {
+        const q = String(args[0] ?? '').trim().toLowerCase()
+        const nodes = ${JSON.stringify(STUB_NODES)}.filter((n) => n.name.toLowerCase().includes(q))
+        if (nodes.length === 0) return { groups: [], masterLiveEnabled: true }
+        const half = Math.ceil(nodes.length / 2)
+        return {
+          groups: [
+            { mountId: 'm-db', displayName: 'Dropbox', provider: 'dropbox', liveSupported: true, liveEnabled: true, source: 'live', rateLimited: false, nodes: nodes.slice(0, half) },
+            { mountId: 'm-od', displayName: 'OneDrive', provider: 'onedrive', liveSupported: true, liveEnabled: true, source: 'local', rateLimited: true, nodes: nodes.slice(half) },
+          ].filter((g) => g.nodes.length > 0),
+          masterLiveEnabled: true,
+        }
+      }
+      // v0.21.0 每盘实时搜索开关桩：只认调用，不存状态（前端
+      // 拨开关后本地 state 已是新值，断言不依赖后端回读）。
+      if (method === 'DesktopService.SetMountSearchLive') return null
       // v0.15.0 上传文件桩：原生选择器在无头浏览器里打不开，
       // 直接返回一条已选路径——断言只认“点了按钮 → 弹出目标框”。
       if (method === 'DesktopService.PickFiles') return ['/Users/zy/照片/test.jpg']
@@ -1486,9 +1584,14 @@ try {
 
   // 2h. 文件右键菜单（v0.10.0，VISUAL_MOUNTS）：右键文件行弹出
   // 菜单，含 复制到…/移动到…/重命名/删除；点 删除 出现二次
-  // 确认框（桩网盘 DeleteToTrash=true，写明移入回收站），
-  // 取消后菜单关闭；点 移动到… 打开移动目标框。
+  // 确认框，取消后菜单关闭；点 移动到… 打开移动目标框。
+  // 回收站文案只在 DeleteToTrash=true 的盘上出现：默认浏览的
+  // 是 S3 我的 R2（无回收站、文案是“将永久删除”），所以先点
+  // Dropbox 卡片（DeleteToTrash=true）切过去，再断言“移入
+  // 回收站”文案与底栏位置。
   if (process.env.VISUAL_MOUNTS) {
+    await page.locator('.mount-card[data-mount-id="m-db"]').click()
+    await page.waitForTimeout(500)
     const firstRow = page.locator('.file-table tbody tr').first()
     await firstRow.click({ button: 'right' })
     await page.waitForTimeout(400)
@@ -2265,7 +2368,7 @@ try {
   }
 
   // 2y. 命令面板边输边搜 + 方向键（v0.15.0，VISUAL_MOUNTS）：
-  // 不按回车、只输入就出结果（150ms 防抖；桩 Search 按名过滤）；
+  // 不按回车、只输入就出结果（400ms 防抖；桩 SearchAll 按名过滤、按盘分组）；
   // 匹配文字带 <mark> 高亮、每行显示大小/日期；底部是快捷键
   // 提示、没有“关闭”按钮；↑/↓ 移动高亮行，回车打开它。
   if (process.env.VISUAL_MOUNTS) {
@@ -3030,6 +3133,47 @@ try {
   if (!loginRow.found) failures.push('通用里没有常显的“开机启动”行（高级折叠已移除，应直接显示）')
   if (loginRow.found && !loginRow.text.includes('暂不支持')) failures.push(`开机启动行应显示诚实说明（桩里开不了机启动），实测 ${JSON.stringify(loginRow.text)}`)
   await page.screenshot({ path: path.join(SHOTS, '04b0c-settings-general-login.png') })
+  // v0.21.0 跨盘实时搜索（VISUAL_MOUNTS）：通用里的总开关默认开；
+  // 每盘清单里 S3 / 本地只写“仅本地索引”且不给开关，可实时搜索的
+  // 盘（Dropbox / Drive / OneDrive / Drime）各有一个开着的开关。
+  // 桩的 GetSettings 不带 searchCrossMountLive、Mount 不带
+  // searchLive——两处缺省都应默认开（契约默认值），不是关。
+  if (process.env.VISUAL_MOUNTS) {
+    const searchCard = await page.evaluate(() => {
+      const panel = document.querySelector('#settings-panel-general')
+      const rows = [...(panel?.querySelectorAll('.settings-row') ?? [])]
+      const row = rows.find((r) => (r.textContent ?? '').includes('跨盘实时搜索'))
+      if (!row) return { found: false }
+      const agentRows = [...row.querySelectorAll('.agent-row')]
+      const byName = (name) => agentRows.find((r) => (r.textContent ?? '').includes(name))
+      const sw = (label) => row.querySelector(`.switch[aria-label="${label}"]`)?.getAttribute('aria-checked') ?? null
+      return {
+        found: true,
+        masterOn: sw('跨盘实时搜索'),
+        rowCount: agentRows.length,
+        s3IndexOnly: (byName('我的 R2')?.textContent ?? '').includes('仅本地索引'),
+        s3Switch: sw('我的 R2实时搜索'),
+        localIndexOnly: (byName('本地照片')?.textContent ?? '').includes('仅本地索引'),
+        localSwitch: sw('本地照片实时搜索'),
+        dropboxSwitchOn: sw('Dropbox实时搜索'),
+        driveSwitchOn: sw('工作 Drive实时搜索'),
+        onedriveSwitchOn: sw('OneDrive实时搜索'),
+        drimeSwitchOn: sw('Drime实时搜索'),
+      }
+    })
+    console.log('settings cross-mount search:', JSON.stringify(searchCard))
+    if (!searchCard.found) failures.push('通用里没有“跨盘实时搜索”行')
+    if (searchCard.found && searchCard.masterOn !== 'true') failures.push(`跨盘实时搜索总开关默认应为开，实测 aria-checked=${searchCard.masterOn}`)
+    if (searchCard.found && searchCard.rowCount !== 8) failures.push(`支持实时搜索的云盘清单应列出 8 个网盘，实测 ${searchCard.rowCount} 行`)
+    if (searchCard.found && !searchCard.s3IndexOnly) failures.push('R2 行应写“仅本地索引”')
+    if (searchCard.found && searchCard.s3Switch !== null) failures.push('R2 行不应有实时搜索开关')
+    if (searchCard.found && !searchCard.localIndexOnly) failures.push('本地照片行应写“仅本地索引”')
+    if (searchCard.found && searchCard.localSwitch !== null) failures.push('本地照片行不应有实时搜索开关')
+    for (const [name, v] of [['Dropbox', searchCard.dropboxSwitchOn], ['工作 Drive', searchCard.driveSwitchOn], ['OneDrive', searchCard.onedriveSwitchOn], ['Drime', searchCard.drimeSwitchOn]]) {
+      if (searchCard.found && v !== 'true') failures.push(`${name} 的实时搜索开关默认应为开，实测 aria-checked=${v}`)
+    }
+    await page.screenshot({ path: path.join(SHOTS, '04b0d-settings-search.png') })
+  }
   // 同步默认的并发与限速已改为常显行（v0.17.1）：切到该 tab 后不点任何东西
   // 就应看到两行（各带一个 number 输入框，桩值 4 与 0）。
   await page.getByRole('tab', { name: '同步默认', exact: true }).click()
