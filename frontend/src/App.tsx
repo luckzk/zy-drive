@@ -33,7 +33,11 @@ import AddMountDialog from './components/AddMountDialog'
 import ExitDialog from './components/ExitDialog'
 import SyncJobsPage from './pages/SyncJobs'
 import SharesPage from './pages/Shares'
+import TrashPage from './pages/Trash'
+import FavoritesPage from './pages/Favorites'
+import RecentsPage from './pages/Recents'
 import SettingsPage from './pages/Settings'
+import type { LocateTarget } from './lib/locate'
 
 function applyTheme(theme: string) {
   document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light'
@@ -398,10 +402,16 @@ export default function App() {
   // 隔离：它只决定分享页列哪张盘，绝不改文件浏览的盘。
   const [sharesMountId, setSharesMountId] = useState<string | null>(null)
 
+  // v0.32.0：回收站页的页内选中盘，与 sharesMountId 同款——
+  // Sidebar 在 App 外面，所以状态放 App 层；它只决定回收站
+  // 页列哪张盘，绝不改文件浏览的盘。
+  const [trashMountId, setTrashMountId] = useState<string | null>(null)
+
   // 进分享页时页内选中默认 = 当前全局 activeMount（离开再回
   // 来重新取一次）；其他页照常。
   const navigate = useCallback((p: Page) => {
     if (p === 'shares') setSharesMountId(activeMountIdRef.current)
+    if (p === 'trash') setTrashMountId(activeMountIdRef.current)
     setPage(p)
   }, [])
 
@@ -412,10 +422,15 @@ export default function App() {
   }
 
   // v0.26.0：侧栏点盘的路由。分享页里只切页内选中，不跳页、
-  // 不动浏览的盘（绝不复用上面的 selectMount）；其他页照常。
+  // 不动浏览的盘（绝不复用上面的 selectMount）；回收站页同款
+  // （只切 trashMountId）；其他页照常。
   const handleSelectMount = (m: Mount) => {
     if (page === 'shares') {
       setSharesMountId(m.id)
+      return
+    }
+    if (page === 'trash') {
+      setTrashMountId(m.id)
       return
     }
     selectMount(m)
@@ -456,6 +471,40 @@ export default function App() {
       nonce,
     })
   }
+
+  // v0.32.0: 收藏 / 最近页跳回文件浏览并定位一个文件。
+  // dirRef 的算法与 pickSearchResult 同源：文件夹本身就是
+  // 目录；ID 型盘（Drive/OneDrive）没有父路径可推，只能回
+  // 根目录再按 ref 选中；路径型盘按显示路径取父目录。
+  // openFile 时选中后直接打开（FileBrowser 的 pendingSelect
+  // 认领：可预览的开全屏预览，其余走系统应用）。
+  const locateFile = useCallback(
+    (item: LocateTarget, openFile: boolean) => {
+      const m = mounts.find((x) => x.id === item.mountId)
+      if (!m) return
+      setActiveMount(m.id)
+      setPage('browse')
+      const nonce = Date.now()
+      if (item.isDir) {
+        setSearchTarget({ mountId: m.id, dirRef: item.ref, dirPath: item.path, selectRef: null, nonce })
+        return
+      }
+      if (m.caps.idBased) {
+        setSearchTarget({ mountId: m.id, dirRef: m.rootRef, dirPath: '/', selectRef: item.ref, nonce, openFile })
+        return
+      }
+      const parent = parentDirOf(item.path)
+      setSearchTarget({
+        mountId: m.id,
+        dirRef: parent === '/' ? m.rootRef : parent,
+        dirPath: parent,
+        selectRef: item.ref,
+        nonce,
+        openFile,
+      })
+    },
+    [mounts],
+  )
 
   // Theme/language change from the Settings page: apply immediately
   // (whole app follows, no restart). The Settings page owns saving:
@@ -538,7 +587,16 @@ export default function App() {
           onSelectMount={handleSelectMount}
           // v0.26.0：分享页的侧栏只列支持列分享的盘
           // （caps.supportsShareList：Dropbox、pCloud）。
-          mountFilter={page === 'shares' ? (m: Mount) => m.caps.supportsShareList : undefined}
+          // v0.32.0：回收站页同款，只列支持列回收站的盘
+          // （caps.supportsTrashList：Google Drive、OneDrive）。
+          mountFilter={
+            page === 'shares'
+              ? (m: Mount) => m.caps.supportsShareList
+              : page === 'trash'
+                ? (m: Mount) => m.caps.supportsTrashList
+                : undefined
+          }
+          mountFilterEmptyNote={page === 'trash' ? '没有支持回收站的网盘。' : undefined}
           agentStatus={agentStatus}
           onGroupsChanged={() => void loadMounts()}
           onAddMount={() => setShowAddMount(true)}
@@ -601,6 +659,21 @@ export default function App() {
             {page === 'shares' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
                 <SharesPage mounts={mounts} selectedMountId={sharesMountId} onToast={pushToast} />
+              </div>
+            )}
+            {page === 'favorites' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+                <FavoritesPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
+              </div>
+            )}
+            {page === 'recents' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+                <RecentsPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
+              </div>
+            )}
+            {page === 'trash' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+                <TrashPage mounts={mounts} selectedMountId={trashMountId} onToast={pushToast} />
               </div>
             )}
             {page === 'settings' && (

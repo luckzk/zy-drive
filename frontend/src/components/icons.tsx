@@ -221,6 +221,76 @@ export function IconNewFolder({ size = 18 }: { size?: number }) {
   )
 }
 
+// Upload-folder icon for the browse header (v0.32.0): the same
+// folder outline as IconNewFolder, but with an up arrow instead
+// of the plus — folder + up arrow (upload folder) vs folder +
+// plus (new folder) vs bare up arrow (upload file). Same
+// LineSvg habit as IconUpload / IconNewFolder.
+export function IconUploadFolder({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+      <path d="M12 17.5v-6M9.3 13.8L12 11.1l2.7 2.7" />
+    </LineSvg>
+  )
+}
+
+// Star icons for favorites (v0.32.0): the hollow line star is
+// drawn in currentColor (secondary text); the filled star is
+// #111111 — never brand green, whose contrast on white is under
+// 3:1 (the icon minimum). Same 24×24 star path in both, taken
+// from the v0.32.0 demo page.
+const STAR_PATH = 'M12 4.5l2.2 4.6 5 .6-3.7 3.4 1 4.9L12 15.6l-4.5 2.4 1-4.9L4.8 9.7l5-.6z'
+
+export function IconStarLine({ size = 18 }: { size?: number }) {
+  return (
+    <svg
+      className="star-line"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={STAR_PATH} />
+    </svg>
+  )
+}
+
+export function IconStarFill({ size = 18 }: { size?: number }) {
+  return (
+    <svg
+      className="star-fill"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="#111111"
+      stroke="#111111"
+      strokeWidth="1.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={STAR_PATH} />
+    </svg>
+  )
+}
+
+// Clock line icon for the Recents nav entry (v0.32.0): same
+// LineSvg habit as IconShare.
+export function IconClock({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 7.5V12l3 2" />
+    </LineSvg>
+  )
+}
+
 export function IconInfoLine({ size = 18 }: { size?: number }) {
   return (
     <LineSvg size={size}>
@@ -335,8 +405,11 @@ export function IconChevronDown({ size = 14, open = false }: { size?: number; op
   )
 }
 
-export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'shares' | 'settings'; size?: number }) {
+export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash'; size?: number }) {
   if (page === 'shares') return <IconShare size={size} />
+  if (page === 'favorites') return <IconStarLine size={size} />
+  if (page === 'recents') return <IconClock size={size} />
+  if (page === 'trash') return <IconTrash size={size} />
   const data = page === 'browse' ? folderIcon : page === 'sync' ? synchronizeIcon : settingsIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
 }

@@ -24,6 +24,7 @@ export default function UploadTargetDialog({
   mount,
   initialRef,
   fileCount,
+  itemLabel,
   onConfirm,
   onCancel,
   title,
@@ -35,6 +36,8 @@ export default function UploadTargetDialog({
   mount: Mount
   initialRef: string
   fileCount: number
+  // v0.32.0: 计件单位，默认“文件”；上传文件夹时传“文件夹”。
+  itemLabel?: string
   onConfirm: (targetRef: string) => void
   onCancel: () => void
   // Copy flow reuses this picker with different wording; the
@@ -124,7 +127,7 @@ export default function UploadTargetDialog({
         <h1>{title ?? '上传到哪里？'}</h1>
         <div className="dialog-body">
         <p className="muted" style={{ margin: '0 0 12px' }}>
-          {fileCount} 个文件将{verb ?? (confirmLabel ? '复制' : '上传')}到下面选中的文件夹，点“{confirmLabel ?? '上传到这里'}”才开始。
+          {fileCount} 个{itemLabel ?? '文件'}将{verb ?? (confirmLabel ? '复制' : '上传')}到下面选中的文件夹，点“{confirmLabel ?? '上传到这里'}”才开始。
         </p>
 
         {mounts && mounts.length > 0 && (

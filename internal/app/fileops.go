@@ -8,6 +8,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 )
 
@@ -119,6 +120,9 @@ func (a *App) RenameNode(ctx context.Context, mountID, srcRef, newName string) (
 			log.Printf("rename: mount=%s src=%s: clear search index: %v", mountID, srcRef, err)
 		}
 	}
+	// v0.32.0 recents: a rename is a user touch. Best-effort:
+	// the rename itself already succeeded.
+	a.recordRecentForPath(ctx, mountID, dst, string(cache.RecentRename))
 	return dst, nil
 }
 

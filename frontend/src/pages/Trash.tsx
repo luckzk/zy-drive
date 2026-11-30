@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT
+// Trash page (v0.32.0): one mount at a time, picked in the
+// Sidebar — the same shape as Shares (v0.26.0 scheme B): the
+// global Sidebar filters to trash-capable mounts while this
+// page is open; clicks there only switch the selection below,
+// never the browse mount (see App.handleSelectMount). Only
+// Google Drive and OneDrive implement TrashLister
+// (Caps.supportsTrashList); Dropbox has no list-trash call and
+// S3 / local have no recycle bin at all, so they never appear
+// here. DeletedAt is the file's last modification time on both
+// providers — neither API reports a separate deletion timestamp
+// — but the column is still called "删除时间" per the design.
+// OneDrive restore only works for personal accounts; a work /
+// school account fails with a human error from the backend,
+// which is shown verbatim in the inline error box.
+import { useEffect, useMemo, useState } from 'react'
+import type { Mount, TrashItem } from '../mygo'
+import { api, friendlyError } from '../api/client'
+import { formatSize, formatTime } from '../lib/format'
+import { Skeleton, useClosing } from '../components/motion'
+import { FileTypeIcon } from '../components/icons'
+
+export default function TrashPage({
+  mounts,
+  selectedMountId,
+  onToast,
+}: {
+  mounts: Mount[]
+  // Page-local selection, owned by App (the Sidebar lives
+  // outside this page, so the state has to sit one level up;
+  // it never touches the browse activeMountId). Null = take
+  // the first supported mount. The Sidebar drives it through
+  // App.handleSelectMount — this page only reads it.
+  selectedMountId: string | null
+  onToast: (message: string) => void
+}) {
+  // Only mounts whose driver implements storage.TrashLister
+  // (Caps.supportsTrashList — Google Drive and OneDrive only)
+  // appear here. The frontend never judges by provider name.
+  const supported = useMemo(() => mounts.filter((m) => m.caps.supportsTrashList), [mounts])
+  const selected = useMemo(
+    () => supported.find((m) => m.id === selectedMountId) ?? supported[0] ?? null,
+    [supported, selectedMountId],
+  )
+
+  // Per-mount load state: switching mounts resets all three, so
+  // one mount's error or empty list never leaks into another's.
+  const [items, setItems] = useState<TrashItem[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const [busyRef, setBusyRef] = useState<string | null>(null)
+  // Permanent delete is a two-step confirm in a modal (Demo v8's
+  // delete-group confirm shape: .dialog-backdrop + .dialog +
+  // .dialog-actions, danger confirm on the right).
+  const [confirmTarget, setConfirmTarget] = useState<TrashItem | null>(null)
+  const [closing, requestClose, resetClosing] = useClosing(() => setConfirmTarget(null))
+
+  // Load whenever the selected mount changes (or a retry asks
+  // for it again). The effect reads selected?.id only — the
+  // Mount object identity changes every App render.
+  const selectedId = selected?.id ?? null
+  useEffect(() => {
+    if (!selectedId) {
+      setItems(null)
+      setLoading(false)
+      setError(null)
+      return
+    }
+    let cancelled = false
+    setLoading(true)
+    setItems(null)
+    setError(null)
+    setActionError(null)
+    api
+      .listTrash(selectedId)
+      .then((rows) => {
+        if (cancelled) return
+        setItems(rows)
+        setLoading(false)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        // 人话上屏，原始错误进 console（v0.25.0 收口规则）。
+        console.error('[trash] list failed', selectedId, e)
+        setError(friendlyError(e))
+        setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, reloadNonce])
+
+  const handleRestore = async (item: TrashItem) => {
+    if (!selected || busyRef) return
+    setBusyRef(item.ref)
+    setActionError(null)
+    try {
+      const res = await api.restoreTrash(selected.id, item.ref)
+      setItems((prev) => (prev ?? []).filter((x) => x.ref !== item.ref))
+      onToast(res.restoredToRoot ? '原文件夹已经不在了，已恢复到根目录' : '已恢复到原位置')
+    } catch (e) {
+      // 恢复冲突（原位置已有同名）等人话报错留行内 error-box，
+      // 行留着：恢复没成功，列表不动。
+      console.error('[trash] restore failed', selected.id, item.ref, e)
+      setActionError(friendlyError(e))
+    } finally {
+      setBusyRef(null)
+    }
+  }
+
+  const handleDeleteForever = async () => {
+    if (!selected || !confirmTarget || busyRef) return
+    const target = confirmTarget
+    setBusyRef(target.ref)
+    try {
+      await api.deleteTrashForever(selected.id, target.ref)
+      setItems((prev) => (prev ?? []).filter((x) => x.ref !== target.ref))
+      setConfirmTarget(null)
+      onToast('已永久删除')
+    } catch (e) {
+      // 行留着：删除没成功，列表不动，只报人话。
+      console.error('[trash] delete forever failed', selected.id, target.ref, e)
+      setConfirmTarget(null)
+      setActionError(friendlyError(e))
+    } finally {
+      setBusyRef(null)
+    }
+  }
+
+  const openConfirm = (item: TrashItem) => {
+    resetClosing()
+    setConfirmTarget(item)
+  }
+
+  return (
+    <div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
+        <h1 style={{ margin: 0 }}>回收站</h1>
+        <span style={{ flex: 1 }} />
+        {selected && <span className="muted" style={{ fontSize: 13 }}>{selected.displayName}</span>}
+      </div>
+      <p className="muted" style={{ fontSize: 13, margin: '0 0 12px' }}>各家保留期不同，以云端为准</p>
+
+      {supported.length === 0 ? (
+        <div className="empty">
+          <h2>还没有支持回收站的网盘</h2>
+          <p>这里只显示有回收站的网盘。Dropbox 没有列回收站的接口，S3 和本地没有回收站。</p>
+        </div>
+      ) : loading ? (
+        <div style={{ display: 'grid', gap: 8 }}>
+          {[0, 1, 2, 3].map((i) => (
+            <Skeleton key={i} height={36} />
+          ))}
+        </div>
+      ) : error ? (
+        <div>
+          <div className="error-box">{error}</div>
+          <button className="btn" onClick={() => setReloadNonce((n) => n + 1)}>
+            重试
+          </button>
+        </div>
+      ) : items !== null && items.length === 0 ? (
+        <div className="empty">
+          <h2>回收站是空的</h2>
+          <p>删掉的文件会先到这里，可以恢复，也可以永久删除。</p>
+        </div>
+      ) : (
+        items && (
+          <div>
+            {actionError && <div className="error-box">{actionError}</div>}
+            <table className="file-table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>原位置</th>
+                  <th>删除时间</th>
+                  <th className="num">大小</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((item) => (
+                  <tr key={item.ref} style={{ cursor: 'default' }}>
+                    <td>
+                      <span className="row-name">
+                        <FileTypeIcon name={item.name} isDir={item.isDir} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.name}>
+                          {item.name}
+                        </span>
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 0 }}>
+                      <span
+                        className="muted"
+                        style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        title={item.originalPath ?? ''}
+                      >
+                        {item.originalPath || '—'}
+                      </span>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{formatTime(item.deletedAt)}</td>
+                    <td className="num">{item.isDir ? '—' : formatSize(item.size)}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <button className="btn btn-sm" disabled={busyRef === item.ref} onClick={() => void handleRestore(item)}>
+                        恢复
+                      </button>{' '}
+                      <button className="btn btn-sm btn-danger" disabled={busyRef === item.ref} onClick={() => openConfirm(item)}>
+                        永久删除
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      )}
+
+      {confirmTarget && (
+        <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+          <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+            <h1>永久删除？</h1>
+            <p className="muted" style={{ margin: '0 0 8px', wordBreak: 'break-all' }}>“{confirmTarget.name}”</p>
+            <p style={{ margin: '0 0 12px' }}>删了就找不回来了。</p>
+            <div className="dialog-actions">
+              <button className="btn" disabled={busyRef !== null} onClick={requestClose}>
+                取消
+              </button>
+              <button className="btn-danger" disabled={busyRef !== null} onClick={() => void handleDeleteForever()}>
+                {busyRef ? '删除中…' : '永久删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

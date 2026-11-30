@@ -93,6 +93,15 @@ export default function PreviewOverlay({
   const tier = tierOf(node)
   const [retry, setRetry] = useState(0)
   const source = usePreviewSource(mount.id, node.ref, tier, retry)
+
+  // v0.32.0 最近文件：全屏预览里看到的每个文件记一条
+  // preview（切到下一个文件也记，打开即记、不等看完）。
+  // 失败静默，不打扰预览。
+  useEffect(() => {
+    if (node.isDir) return
+    void api.recordRecent(mount.id, node.ref, node.name, 'preview', node.size, node.isDir).catch(() => {})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mount.id, node.ref])
   const [closing, requestClose] = useClosing(onClose, 150)
   const rootRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -190,6 +199,8 @@ export default function PreviewOverlay({
     try {
       await api.openWithSystemApp(mount.id, node.ref)
       onToast?.(`已用系统应用打开 ${node.name}。`)
+      // v0.32.0 最近文件：亲手打开算一条（失败静默）。
+      void api.recordRecent(mount.id, node.ref, node.name, 'open', node.size, node.isDir).catch(() => {})
     } catch (e) {
       onToast?.(friendlyError(e))
     } finally {

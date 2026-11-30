@@ -11,17 +11,9 @@ import (
 // prefills (frontend/src/pages/SyncJobs.tsx, DEFAULT_EXCLUDE_RULES).
 // It lives here too so the engine test proves the exact shipped
 // defaults really exclude what they claim to — not just display.
-var defaultExcludeRules = []string{
-	".DS_Store",
-	"Thumbs.db",
-	"desktop.ini",
-	"._*",
-	"*.tmp",
-	"~$*",
-	".git/",
-	"node_modules/",
-	"*.log",
-}
+// It aliases sync.DefaultExcludeRules (scan.go), the single source
+// of truth the upload path also reuses.
+var defaultExcludeRules = DefaultExcludeRules
 
 func TestMatchesDirectoryPatterns(t *testing.T) {
 	cases := []struct {

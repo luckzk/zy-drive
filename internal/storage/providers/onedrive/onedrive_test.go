@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -548,6 +549,23 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Recycle bin (v0.32.0, trash page): /me/drive/recycleBin/children
+	// lists the deleted items. The real API pages with
+	// @odata.nextLink; the mock answers in one page.
+	if p == "/me/drive/recycleBin/children" && r.Method == http.MethodGet {
+		var value []any
+		for _, it := range m.items {
+			if it.id != "root" && it.deleted {
+				value = append(value, m.itemJSON(it))
+			}
+		}
+		if value == nil {
+			value = []any{}
+		}
+		m.writeJSON(w, http.StatusOK, map[string]any{"value": value})
+		return
+	}
+
 	// /me/drive/items/{id}[/*]
 	if strings.HasPrefix(p, "/me/drive/items/") {
 		rest := strings.TrimPrefix(p, "/me/drive/items/")
@@ -662,12 +680,39 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 				},
 			}})
 			return
-		case sub == "" && r.Method == http.MethodGet:
+		case sub == "restore" && r.Method == http.MethodPost:
+			// Restore a recycle-bin item (v0.32.0): un-delete it,
+			// honouring an explicit parentReference override
+			// (restore-to-root) when the body carries one.
 			it := m.items[id]
-			if it == nil || it.deleted {
+			if it == nil {
 				m.writeErr(w, http.StatusNotFound, "itemNotFound", "The resource could not be found.")
 				return
 			}
+			var body struct {
+				ParentReference *struct {
+					ID string `json:"id"`
+				} `json:"parentReference"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			m.mu.Lock()
+			if body.ParentReference != nil && body.ParentReference.ID != "" {
+				it.parentID = body.ParentReference.ID
+			}
+			it.deleted = false
+			m.mu.Unlock()
+			m.writeJSON(w, http.StatusOK, m.itemJSON(it))
+			return
+		case sub == "" && r.Method == http.MethodGet:
+			it := m.items[id]
+			if it == nil {
+				m.writeErr(w, http.StatusNotFound, "itemNotFound", "The resource could not be found.")
+				return
+			}
+			// Deleted items stay addressable by id (the trash
+			// page's RestoreTrash reads the trashed item to
+			// find its original parent); path addressing
+			// (findByPath) still hides them.
 			m.writeJSON(w, http.StatusOK, m.itemJSON(it))
 			return
 		case sub == "" && r.Method == http.MethodPatch:
@@ -700,7 +745,13 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			m.mu.Lock()
-			it.deleted = true
+			if it.deleted {
+				// Deleting a recycle-bin item permanently
+				// deletes it (DeleteTrashForever).
+				delete(m.items, id)
+			} else {
+				it.deleted = true
+			}
 			m.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -1035,6 +1086,151 @@ func TestMkdirRenameDelete(t *testing.T) {
 	}
 	if _, err := p.Stat(ctx, "archive/b.txt"); err == nil {
 		t.Fatalf("Stat after delete: want an error")
+	}
+}
+
+// TestOneDriveTrash (v0.32.0): ListTrash lists recycle-bin items
+// with their original path, RestoreTrash brings one back (to the
+// root when its parent is permanently gone),
+// DeleteTrashForever removes one for good. Seeded in the mock
+// (addItem), deleted through the driver, so the round-trip runs
+// end to end against the mock Graph.
+func TestOneDriveTrash(t *testing.T) {
+	var photos, gone, aFile, xFile, bFile *mockItem
+	p, _ := newTestProvider(t, func(m *mockGraph) {
+		photos = m.addItem("photos", "root", true, nil)
+		aFile = m.addItem("a.jpg", photos.id, false, []byte("A"))
+		bFile = m.addItem("b.txt", "root", false, []byte("B"))
+		gone = m.addItem("gone", "root", true, nil)
+		xFile = m.addItem("x.txt", gone.id, false, []byte("X"))
+	})
+	ctx := context.Background()
+	if !p.Caps().SupportsTrashList {
+		t.Fatalf("Caps must claim SupportsTrashList")
+	}
+
+	if err := p.Delete(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Delete a.jpg: %v", err)
+	}
+	if err := p.Delete(ctx, "gone/x.txt"); err != nil {
+		t.Fatalf("Delete x.txt: %v", err)
+	}
+	items, err := p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListTrash: got %d items, want 2", len(items))
+	}
+	byName := map[string]storage.TrashItem{}
+	for _, it := range items {
+		byName[it.Name] = it
+	}
+	a := byName["a.jpg"]
+	if a.Ref != aFile.id || a.OriginalPath != "/photos/a.jpg" || a.IsDir || a.Size != 1 {
+		t.Fatalf("a.jpg trash item: got %+v, want ref %s, OriginalPath /photos/a.jpg, file, size 1", a, aFile.id)
+	}
+	if a.DeletedAt.IsZero() {
+		t.Fatalf("a.jpg trash item: DeletedAt must be set (last-modified time)")
+	}
+
+	// Restore a.jpg to its original location.
+	toRoot, err := p.RestoreTrash(ctx, a.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash a.jpg: %v", err)
+	}
+	if toRoot {
+		t.Fatalf("RestoreTrash a.jpg: restoredToRoot must be false (parent is fine)")
+	}
+	if _, err := p.Stat(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Stat after restore: %v", err)
+	}
+
+	// Parent gone: trash the "gone" folder, delete it forever,
+	// then restoring x.txt must land it in the root.
+	if err := p.Delete(ctx, "gone"); err != nil {
+		t.Fatalf("Delete gone folder: %v", err)
+	}
+	if err := p.DeleteTrashForever(ctx, gone.id); err != nil {
+		t.Fatalf("DeleteTrashForever gone folder: %v", err)
+	}
+	x := byName["x.txt"]
+	if x.Ref != xFile.id || x.OriginalPath != "/gone/x.txt" {
+		t.Fatalf("x.txt trash item: got %+v, want ref %s, OriginalPath /gone/x.txt", x, xFile.id)
+	}
+	toRoot, err = p.RestoreTrash(ctx, x.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash x.txt: %v", err)
+	}
+	if !toRoot {
+		t.Fatalf("RestoreTrash x.txt: restoredToRoot must be true (parent is permanently gone)")
+	}
+	if _, err := p.Stat(ctx, "x.txt"); err != nil {
+		t.Fatalf("Stat x.txt at root after restore: %v", err)
+	}
+	if _, err := p.Stat(ctx, "gone/x.txt"); err == nil {
+		t.Fatalf("Stat gone/x.txt after root restore: want an error")
+	}
+
+	// Permanent delete: trash b.txt, delete it forever, and it
+	// is gone from the trash and from the drive.
+	if err := p.Delete(ctx, "b.txt"); err != nil {
+		t.Fatalf("Delete b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	if len(items) != 1 || items[0].Ref != bFile.id {
+		t.Fatalf("ListTrash before permanent delete: got %+v, want only b.txt", items)
+	}
+	if err := p.DeleteTrashForever(ctx, items[0].Ref); err != nil {
+		t.Fatalf("DeleteTrashForever b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after permanent delete: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash after permanent delete: got %+v, want empty", items)
+	}
+	if _, err := p.Stat(ctx, "b.txt"); err == nil {
+		t.Fatalf("Stat b.txt after permanent delete: want an error")
+	}
+}
+
+// TestOneDriveStatByID (v0.32.0): looking an item up by its
+// OneDrive item ID returns the CURRENT path after a rename, and
+// a deleted ID is storage.ErrNotFound — the lookup favorites /
+// recents use to stay rename-proof on ID-based mounts.
+func TestOneDriveStatByID(t *testing.T) {
+	var file *mockItem
+	p, _ := newTestProvider(t, func(m *mockGraph) {
+		photos := m.addItem("photos", "root", true, nil)
+		file = m.addItem("a.jpg", photos.id, false, []byte("A"))
+	})
+	ctx := context.Background()
+	if _, err := p.Stat(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Stat before rename: %v", err)
+	}
+	if err := p.Rename(ctx, "photos/a.jpg", "photos/b.jpg"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	got, err := p.StatByID(ctx, file.id)
+	if err != nil {
+		t.Fatalf("StatByID after rename: %v", err)
+	}
+	if got.Path != "/photos/b.jpg" || got.Name != "b.jpg" {
+		t.Fatalf("StatByID after rename: got Path=%q Name=%q, want /photos/b.jpg b.jpg", got.Path, got.Name)
+	}
+	if _, err := p.StatByID(ctx, "999999"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("StatByID missing: err=%v, want storage.ErrNotFound", err)
+	}
+	if err := p.Delete(ctx, "photos/b.jpg"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := p.StatByID(ctx, file.id); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("StatByID deleted: err=%v, want storage.ErrNotFound", err)
 	}
 }
 

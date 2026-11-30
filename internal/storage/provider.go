@@ -168,6 +168,55 @@ type ShareLister interface {
 	ListShares(ctx context.Context) ([]SharedItem, error)
 }
 
+// TrashItem is one entry of a provider's recycle bin (v0.32.0):
+// the file or folder as the user deleted it, where it lived, when
+// it was deleted, and whether it is a folder. Ref is the
+// driver-native ref — a Drive file ID, or a OneDrive item ID —
+// so the trash page can pass it back to RestoreTrash /
+// DeleteTrashForever. OriginalPath is the display path the item
+// lived at before deletion ("/Photos/a.jpg"); "" when the provider
+// cannot tell (the item's parent is gone). DeletedAt is the time
+// the provider reports for the deletion: Drive and OneDrive report
+// no separate trashed-at timestamp, so both drivers fill it from
+// the item's last-modified time and the UI must say "删除时间"
+// without claiming a precision the API does not give.
+type TrashItem struct {
+	Ref          string
+	Name         string
+	OriginalPath string
+	DeletedAt    time.Time // zero = not reported
+	Size         int64
+	IsDir        bool
+}
+
+// TrashLister is the optional interface for listing a provider's
+// recycle bin and restoring / permanently deleting from it
+// (v0.32.0, trash page). Only drivers whose API has a list-trash
+// call implement it (Google Drive files.list q="trashed=true",
+// OneDrive /me/drive/recycleBin); the rest leave the trash page's
+// sidebar without that mount instead of faking a list. Restore
+// puts the item back where it was; when its original parent is
+// gone the driver restores it to the root instead of failing,
+// and reports that with restoredToRoot so the UI can say so.
+// DeleteTrashForever is irreversible.
+type TrashLister interface {
+	ListTrash(ctx context.Context) ([]TrashItem, error)
+	RestoreTrash(ctx context.Context, ref string) (restoredToRoot bool, err error)
+	DeleteTrashForever(ctx context.Context, ref string) error
+}
+
+// IDStatter is the optional by-ID lookup for ID-based drivers
+// (Google Drive, OneDrive): Stat takes a display path, which a
+// rename breaks, but favorites / recents key rows by the stable
+// server ID and must re-resolve the current path after a rename
+// (v0.32.0). A missing or trashed ID is reported with
+// storage.ErrNotFound, like Stat's missing path. Drivers whose
+// refs already resolve by ID (pCloud's "f123") do not need this:
+// their Stat takes the stored ref directly.
+type IDStatter interface {
+	StatByID(ctx context.Context, id string) (domain.Node, error)
+}
+
 // Presigner is the optional presigned-URL interface: a short-lived
 // direct download URL the user can copy out of the app (the
 // Inspector's "预签名直链"). It is NOT DirectURLer: that one

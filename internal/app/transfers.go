@@ -14,8 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
+	"github.com/luckzk/zy-drive/internal/sync"
 	"github.com/luckzk/zy-drive/internal/transfer"
 )
 
@@ -337,6 +339,11 @@ type UploadSkipped struct {
 type UploadResult struct {
 	Transfers []*domain.Transfer `json:"transfers"`
 	Skipped   []UploadSkipped    `json:"skipped"`
+	// Excluded counts files the sync default exclude rules
+	// (sync.DefaultExcludeRules: .DS_Store, Thumbs.db, .git/, ...)
+	// kept out of the queue (v0.32.0). The UI reports the count
+	// instead of listing every skipped junk file.
+	Excluded int `json:"excluded"`
 }
 
 // UploadFiles enqueues files dropped on the window for upload into
@@ -357,31 +364,64 @@ func (a *App) UploadFiles(ctx context.Context, mountID, ref string, paths []stri
 	}
 	res := &UploadResult{Transfers: []*domain.Transfer{}, Skipped: []UploadSkipped{}}
 	for _, p := range paths {
-		a.expandDrop(m, ref, p, res)
+		a.expandDrop(ctx, m, ref, p, res)
 	}
 	return res, nil
 }
 
 // expandDrop resolves one dropped path (file or directory) into queued
-// upload transfers.
-func (a *App) expandDrop(m *domain.Mount, dirRef, p string, res *UploadResult) {
+// upload transfers. Directories are walked recursively; the folder
+// itself is recreated on the target, so dropping "照片" keeps
+// "照片/a.jpg" instead of flattening it to "a.jpg". A directory
+// that ends up with no kept file (empty, or everything excluded)
+// is created on the target with one Mkdir instead of landing in
+// Skipped as "文件夹是空的" (v0.32.0, folder upload): an empty
+// folder the user picked is a folder they want, not an error.
+//
+// Exclusion (v0.32.0): every file is checked against the sync
+// default exclude rules (sync.DefaultExcludeRules — .DS_Store,
+// Thumbs.db, desktop.ini, ._* , *.tmp, ~$*, .git/, node_modules/,
+// *.log) before it is queued. Matches are counted in
+// res.Excluded, never uploaded, and never listed one by one in
+// Skipped — a node_modules tree would otherwise flood it. The
+// match runs on the path relative to the picked root, so a
+// ".git" directory excludes its whole subtree (sync.Matches
+// matches any path segment for bare names / trailing-slash
+// directory rules).
+func (a *App) expandDrop(ctx context.Context, m *domain.Mount, dirRef, p string, res *UploadResult) {
 	info, err := os.Stat(p)
 	if err != nil {
 		res.Skipped = append(res.Skipped, UploadSkipped{Path: p, Reason: skippedReason("transfer", "上传", m.Provider, p, err)})
 		return
 	}
 	if !info.IsDir() {
+		if sync.Matches(filepath.Base(p), sync.DefaultExcludeRules) {
+			res.Excluded++
+			return
+		}
 		a.queueUpload(m, dirRef, p, filepath.Base(p), info.Size(), res)
 		return
 	}
-	skippedBefore := len(res.Skipped)
-	files := 0
+	base := filepath.Base(p)
+	// dirs tracks every directory seen, keyed by its path relative
+	// to p ("." = p itself, the key filepath.Rel returns for the
+	// walk root), and whether it held a kept file.
+	// A directory with no kept file gets one Mkdir after the walk.
+	dirs := map[string]bool{".": false}
 	_ = filepath.WalkDir(p, func(fp string, d fs.DirEntry, err error) error {
 		if err != nil {
 			res.Skipped = append(res.Skipped, UploadSkipped{Path: fp, Reason: skippedReason("transfer", "上传", m.Provider, fp, err)})
 			return nil
 		}
+		rel, rerr := filepath.Rel(p, fp)
+		if rerr != nil {
+			log.Printf("transfer: upload path=%s: %v", fp, rerr)
+			res.Skipped = append(res.Skipped, UploadSkipped{Path: fp, Reason: "算不出相对路径，请重试"})
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
+			dirs[relSlash] = false
 			return nil
 		}
 		// os.Stat (not the lstat from WalkDir) so a symlink to a file
@@ -396,22 +436,49 @@ func (a *App) expandDrop(m *domain.Mount, dirRef, p string, res *UploadResult) {
 			res.Skipped = append(res.Skipped, UploadSkipped{Path: fp, Reason: "文件夹链接暂不支持上传"})
 			return nil
 		}
-		rel, err := filepath.Rel(p, fp)
-		if err != nil {
-			// filepath.Rel only fails on unrelatable paths
-			// (different volumes); the raw error is local
-			// path arithmetic, not a user-facing detail.
-			log.Printf("transfer: upload path=%s: %v", fp, err)
-			res.Skipped = append(res.Skipped, UploadSkipped{Path: fp, Reason: "算不出相对路径，请重试"})
+		if sync.Matches(relSlash, sync.DefaultExcludeRules) {
+			res.Excluded++
 			return nil
 		}
-		rel = filepath.Join(filepath.Base(p), rel)
-		files++
+		rel = filepath.Join(base, rel)
+		// Every ancestor directory of a kept file held a file.
+		for dir := filepath.Dir(relSlash); ; dir = filepath.Dir(dir) {
+			dirs[dir] = true
+			if dir == "." || dir == "" {
+				break
+			}
+		}
 		a.queueUpload(m, dirRef, fp, filepath.ToSlash(rel), st.Size(), res)
 		return nil
 	})
-	if files == 0 && len(res.Skipped) == skippedBefore {
-		res.Skipped = append(res.Skipped, UploadSkipped{Path: p, Reason: "文件夹是空的，没有可上传的文件"})
+	// Create the directories that held no kept file (empty folders,
+	// or folders whose files were all excluded). Best-effort per
+	// directory: a failure only fails itself, in Skipped.
+	dst, err := a.ProviderFor(m.ID)
+	if err != nil {
+		return // UploadFiles already proved the provider loads; unreachable.
+	}
+	for relSlash, hasFile := range dirs {
+		if hasFile {
+			continue
+		}
+		// A directory the exclude rules name (.git/,
+		// node_modules/) is not created either: an empty .git
+		// folder on the target is the same junk as the files
+		// inside it. Only genuinely empty user folders are
+		// recreated.
+		if relSlash != "." && sync.Matches(relSlash, sync.DefaultExcludeRules) {
+			continue
+		}
+		target := base
+		if relSlash != "." {
+			target = base + "/" + relSlash
+		}
+		targetRef := joinRef(dirRef, target)
+		if err := dst.Mkdir(ctx, targetRef); err != nil {
+			log.Printf("transfer: upload mkdir mount=%s ref=%s: %v", m.ID, targetRef, err)
+			res.Skipped = append(res.Skipped, UploadSkipped{Path: filepath.Join(p, filepath.FromSlash(relSlash)), Reason: humanCloudError("新建文件夹", m.Provider, err)})
+		}
 	}
 }
 
@@ -542,6 +609,9 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
 	report(t.Size, 0)
+	// v0.32.0 recents: a finished download is a user touch
+	// (sync runs never come through here).
+	a.recordRecentForPath(ctx, t.SrcMount, t.SrcRef, string(cache.RecentDownload))
 	return nil
 }
 
@@ -715,6 +785,9 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 				a.Queue.RecordResume(t.ID, snap.sessionID, snap.totalParts, snap.totalParts, snap.partSize, snap.resumedBytes, snap.resumed)
 			}
 			report(t.Size, 0)
+			// v0.32.0 recents: a finished upload is a user
+			// touch (sync runs never come through here).
+			a.recordRecentForPath(ctx, t.DstMount, t.DstRef, string(cache.RecentUpload))
 			return nil
 		}
 	}
@@ -724,6 +797,7 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
 	report(t.Size, 0)
+	a.recordRecentForPath(ctx, t.DstMount, t.DstRef, string(cache.RecentUpload))
 	return nil
 }
 

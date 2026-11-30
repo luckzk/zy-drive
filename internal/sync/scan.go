@@ -99,7 +99,23 @@ func scanInto(ctx context.Context, p storage.Provider, ref, root string, snap *S
 	return nil
 }
 
-// Matches reports whether a path passes the exclude patterns.
+// DefaultExcludeRules is the default exclude list the new-job
+// editor prefills (frontend/src/pages/SyncJobs.tsx,
+// DEFAULT_EXCLUDE_RULES) and the upload path reuses (v0.32.0):
+// one source of truth, so a file the sync engine skips is never
+// uploaded by drag-drop or the folder picker either.
+var DefaultExcludeRules = []string{
+	".DS_Store",
+	"Thumbs.db",
+	"desktop.ini",
+	"._*",
+	"*.tmp",
+	"~$*",
+	".git/",
+	"node_modules/",
+	"*.log",
+}
+
 // Patterns are matched against the base name and the full path.
 // Two pattern shapes get directory semantics, because that is what
 // users mean when they write them:

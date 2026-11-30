@@ -143,6 +143,97 @@ func TestUploadFilesLocalEndToEnd(t *testing.T) {
 	}
 }
 
+// TestUploadFolderExcludesAndCreatesEmptyDirs (v0.32.0, folder
+// upload): files matching the sync default exclude rules
+// (.DS_Store, .git/ subtree) never enter the queue and are
+// counted in res.Excluded; empty folders — a picked folder with
+// no kept file, and an empty subfolder — are created on the
+// target with Mkdir instead of landing in Skipped.
+func TestUploadFolderExcludesAndCreatesEmptyDirs(t *testing.T) {
+	src := t.TempDir()
+	writeTestFile(t, filepath.Join(src, "pkg", "keep.txt"), "keep")
+	writeTestFile(t, filepath.Join(src, "pkg", ".DS_Store"), "junk")
+	writeTestFile(t, filepath.Join(src, "pkg", ".git", "config"), "junk")
+	if err := os.MkdirAll(filepath.Join(src, "pkg", "empty"), 0o755); err != nil {
+		t.Fatalf("mkdir empty subdir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "emptyonly"), 0o755); err != nil {
+		t.Fatalf("mkdir emptyonly: %v", err)
+	}
+
+	dst := t.TempDir()
+	a := newTestApp(t)
+	startTestWorker(t, a)
+	ctx := context.Background()
+	m, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "本地目标", Provider: domain.ProviderLocal, LocalPath: dst,
+	})
+	if err != nil {
+		t.Fatalf("AddMountWithCredentials(local): %v", err)
+	}
+
+	res, err := a.UploadFiles(ctx, m.ID, "", []string{
+		filepath.Join(src, "pkg"),
+		filepath.Join(src, "emptyonly"),
+	})
+	if err != nil {
+		t.Fatalf("UploadFiles: %v", err)
+	}
+	if len(res.Transfers) != 1 {
+		t.Fatalf("want 1 transfer, got %d (%+v)", len(res.Transfers), res.Transfers)
+	}
+	if res.Excluded != 2 {
+		t.Fatalf("Excluded = %d, want 2 (.DS_Store + .git/config)", res.Excluded)
+	}
+	if len(res.Skipped) != 0 {
+		t.Fatalf("want no skipped files, got %+v", res.Skipped)
+	}
+
+	done := waitTransfersTerminal(t, a, transferIDs(res.Transfers), 10*time.Second)
+	for _, tr := range done {
+		if tr.Status != domain.TransferCompleted {
+			t.Fatalf("transfer %+v: status %q, error %q", tr, tr.Status, tr.Error)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "pkg", "keep.txt")); err != nil || string(got) != "keep" {
+		t.Fatalf("dst pkg/keep.txt: %q, %v", got, err)
+	}
+	for _, dir := range []string{
+		filepath.Join(dst, "pkg", "empty"),
+		filepath.Join(dst, "emptyonly"),
+	} {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			t.Fatalf("empty folder %s was not created on the target: %v", dir, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dst, "pkg", ".DS_Store")); !os.IsNotExist(err) {
+		t.Fatalf(".DS_Store must never be uploaded")
+	}
+	if _, err := os.Stat(filepath.Join(dst, "pkg", ".git")); !os.IsNotExist(err) {
+		t.Fatalf(".git subtree must never be uploaded")
+	}
+}
+
+// TestPickFoldersHook (v0.32.0): without the desktop hook the
+// picker reports itself unavailable; with the hook it returns
+// the hook's paths, mirroring PickFiles.
+func TestPickFoldersHook(t *testing.T) {
+	a := newTestApp(t)
+	if _, err := a.PickFolders(context.Background()); err == nil || !strings.Contains(err.Error(), "文件夹选择器") {
+		t.Fatalf("PickFolders without hook: got err %v, want the unavailable-picker error", err)
+	}
+	a.SetPickFoldersHook(func(ctx context.Context) ([]string, error) {
+		return []string{"/tmp/a", "/tmp/b"}, nil
+	})
+	got, err := a.PickFolders(context.Background())
+	if err != nil {
+		t.Fatalf("PickFolders with hook: %v", err)
+	}
+	if len(got) != 2 || got[0] != "/tmp/a" {
+		t.Fatalf("PickFolders with hook: got %v", got)
+	}
+}
+
 func TestUploadFilesSkipsOversizeAndMissing(t *testing.T) {
 	src := t.TempDir()
 	writeTestFile(t, filepath.Join(src, "small.txt"), "12345")              // 5 B

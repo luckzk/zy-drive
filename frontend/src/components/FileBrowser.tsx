@@ -26,8 +26,10 @@ import FileGrid from './FileGrid'
 import Inspector from './Inspector'
 import PreviewOverlay from './PreviewOverlay'
 import { revealLabel } from './PreviewPane'
+import { tierOf } from './previewShared'
+import { buildFileContextMenuItems } from '../lib/contextMenu'
 import UploadTargetDialog from './UploadTargetDialog'
-import { IconNewFolder, IconUpload } from './icons'
+import { IconNewFolder, IconUpload, IconUploadFolder } from './icons'
 
 interface Crumb {
   name: string
@@ -127,6 +129,10 @@ export interface SearchTarget {
   dirName?: string
   selectRef?: string | null
   nonce: number
+  // v0.32.0: open the selected file once its directory loads
+  // (favorites / recents "打开") — previewable files open the
+  // fullscreen overlay, the rest go to the system app.
+  openFile?: boolean
 }
 
 export default function FileBrowser({
@@ -197,6 +203,9 @@ export default function FileBrowser({
   // miss — so a stale pick never selects a same-ref node in a
   // later directory.
   const [pendingSelectRef, setPendingSelectRef] = useState<string | null>(null)
+  // v0.32.0: 随 pendingSelectRef 一起来的“选中后打开”标记
+  // （收藏/最近页的“打开”）：目录加载完、命中节点后才执行。
+  const pendingSelectOpenRef = useRef(false)
   // #4: one-shot guard for navigateTarget (same nonce twice is
   // the same pick; App always sends a fresh nonce per pick).
   const consumedTargetNonce = useRef(0)
@@ -242,6 +251,44 @@ export default function FileBrowser({
     if (selected) goneToastedKeyRef.current = null
   }, [selected])
   const [checked, setChecked] = useState<Set<string>>(new Set())
+  // 收藏（v0.32.0，本机）：当前盘已收藏的 ref 集合，一次
+  // listFavorites 建好（绝不每行调 isFavorite）。切盘时重拉；
+  // 切换只改本地集合 + 调 favorite/unfavorite，不重拉整表。
+  const [favoriteRefs, setFavoriteRefs] = useState<Set<string>>(new Set())
+  useEffect(() => {
+    let cancelled = false
+    api
+      .listFavorites()
+      .then((rows) => {
+        if (cancelled) return
+        setFavoriteRefs(new Set(rows.filter((r) => r.mountId === mount.id).map((r) => r.ref)))
+      })
+      .catch(() => {
+        if (!cancelled) setFavoriteRefs(new Set())
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [mount.id])
+  const toggleFavorite = async (n: Node) => {
+    const key = nodeKey(n)
+    const faved = favoriteRefs.has(key)
+    setBatchError(null)
+    try {
+      if (faved) await api.unfavorite(mount.id, key)
+      else await api.favorite(mount.id, key)
+      setFavoriteRefs((prev) => {
+        const next = new Set(prev)
+        if (faved) next.delete(key)
+        else next.add(key)
+        return next
+      })
+      onToast?.(faved ? '已取消收藏' : '已收藏')
+    } catch (e) {
+      // 失败留行内 error-box，不进 Toast（通知类才走 Toast）。
+      setBatchError(friendlyError(e))
+    }
+  }
   // List/grid view (v0.13.0): the choice persists in localStorage
   // (key zydrive.view), default list. Read lazily so a stored
   // choice survives reloads; a corrupt value falls back to list.
@@ -432,85 +479,70 @@ export default function FileBrowser({
   // 菜单项按 Caps 显隐（domain/caps.go 的规则：不支持的能力
   // 不出现，而不是灰掉点不动）。9 个驱动 CanRename/CanDelete
   // 都是 true；DeleteToTrash 只在本地文件夹与 S3/R2 上为 false。
+  // v0.32.0: the construction itself lives in lib/contextMenu
+  // (pure, node:test-covered) — this only wires the actions.
+  // The favorite item reads favoriteRefs, so its label follows
+  // the current state ("收藏" / "取消收藏").
   const menuItems = (targets: Node[]): ContextMenuEntry[] => {
     const refs = targets.map(nodeKey)
     const single = targets.length === 1 ? targets[0] : null
-    const items: ContextMenuEntry[] = []
-    if (single) {
-      items.push({
-        label: '打开',
-        onClick: () => {
+    return buildFileContextMenuItems({
+      targets: targets.map((n) => ({ ref: nodeKey(n), name: n.name, isDir: n.isDir })),
+      favorite: single ? favoriteRefs.has(nodeKey(single)) : false,
+      canRename: mount.caps.canRename,
+      canDelete: mount.caps.canDelete,
+      supportsVersions: mount.caps.supportsVersions,
+      revealLabel: revealLabel(),
+      actions: {
+        open: () => {
+          if (!single) return
           if (single.isDir) openDir(single)
           else setSelected(single)
         },
-      })
-      if (!single.isDir) items.push({ label: '预览', onClick: () => openOverlay(single) })
-    }
-    items.push({ label: '下载', onClick: () => void handleBatchDownload(refs) })
-    items.push({
-      label: '复制到…',
-      onClick: () => {
-        setCopyRefs(refs)
-        const others = mounts.filter((m) => m.id !== mount.id)
-        if (others.length > 0) setCopyMount(others[0])
-      },
-    })
-    items.push({
-      label: '移动到…',
-      onClick: () => {
-        setMoveRefs(refs)
-        // 默认本盘内移动（目标框里仍可换到别的盘）。
-        setMoveMount(mount)
-      },
-    })
-    if (single && mount.caps.canRename) {
-      items.push({
-        label: '重命名',
-        onClick: () => {
+        preview: () => {
+          if (single) openOverlay(single)
+        },
+        download: () => void handleBatchDownload(refs),
+        copyTo: () => {
+          setCopyRefs(refs)
+          const others = mounts.filter((m) => m.id !== mount.id)
+          if (others.length > 0) setCopyMount(others[0])
+        },
+        moveTo: () => {
+          setMoveRefs(refs)
+          // 默认本盘内移动（目标框里仍可换到别的盘）。
+          setMoveMount(mount)
+        },
+        rename: () => {
+          if (!single) return
           resetRenameClose()
           setRenameTarget(single)
           setRenameValue(single.name)
           setRenameError(null)
         },
-      })
-    }
-    if (mount.caps.canDelete) {
-      items.push({
-        label: '删除',
-        danger: true,
-        onClick: () => {
+        toggleFavorite: () => {
+          if (single) void toggleFavorite(single)
+        },
+        remove: () => {
           resetDeleteClose()
           setDeleteTargets(targets)
         },
-      })
-    }
-    if (single && !single.isDir) {
-      items.push('sep')
-      items.push({ label: revealLabel(), onClick: () => void handleReveal(single) })
-      items.push({ label: '用系统应用打开', onClick: () => void handleSystemOpen(single) })
-    }
-    if (single) {
-      items.push('sep')
-      items.push({
-        label: '详情',
-        onClick: () => {
-          setSelected(single)
+        reveal: () => {
+          if (single) void handleReveal(single)
         },
-      })
-      // 历史版本（v0.12.0）：只在支持的网盘上出现（Caps 规则：
-      // 不支持的能力不出现，而不是灰掉点不动）。点它打开
-      // Inspector 并直接拉取版本列表。
-      if (!single.isDir && mount.caps.supportsVersions) {
-        items.push({
-          label: '历史版本…',
-          onClick: () => {
-            setSelected(single)
-            setVersionsAutoLoad(true)
-          },
-        })
-      }
-    }
-    return items
+        systemOpen: () => {
+          if (single) void handleSystemOpen(single)
+        },
+        details: () => {
+          if (single) setSelected(single)
+        },
+        versions: () => {
+          if (!single) return
+          setSelected(single)
+          setVersionsAutoLoad(true)
+        },
+      },
+    })
   }
 
   const handleReveal = async (n: Node) => {
@@ -530,6 +562,8 @@ export default function FileBrowser({
     try {
       await api.openWithSystemApp(mount.id, nodeKey(n))
       onToast?.(`已用系统应用打开 ${n.name}。`)
+      // v0.32.0 最近文件：亲手打开算一条（失败静默，不打扰）。
+      void api.recordRecent(mount.id, nodeKey(n), n.name, 'open', n.size, n.isDir).catch(() => {})
     } catch (e) {
       setBatchError(friendlyError(e))
     }
@@ -915,6 +949,7 @@ export default function FileBrowser({
       setCrumbs(built)
     }
     setPendingSelectRef(selectRef ?? null)
+    pendingSelectOpenRef.current = navigateTarget.openFile ?? false
     onNavigateTargetConsumed?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navigateTarget, mount.id])
@@ -923,11 +958,23 @@ export default function FileBrowser({
   // A miss (stale local result, or a Drive file that is not at
   // the root) gives up silently — the user is already looking at
   // the right mount, and a toast here would cry wolf.
+  // v0.32.0: openFile 标记时选中后直接打开文件（可预览的开
+  // 全屏预览，其余走系统应用；文件夹则进入目录）。
   useEffect(() => {
     if (!pendingSelectRef || loading) return
     const hit = nodes.find((n) => nodeKey(n) === pendingSelectRef)
-    if (hit) setSelected(hit)
+    const open = pendingSelectOpenRef.current
+    pendingSelectOpenRef.current = false
+    if (hit) {
+      setSelected(hit)
+      if (open) {
+        if (hit.isDir) openDir(hit)
+        else if (tierOf(hit) === 'system' || tierOf(hit) === 'video-unplayable') void handleSystemOpen(hit)
+        else openOverlay(hit)
+      }
+    }
     setPendingSelectRef(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes, loading, pendingSelectRef])
 
   // A directory change ends any "suspected missing" watch: the
@@ -984,6 +1031,9 @@ export default function FileBrowser({
   // 拖拽进来后先不传：等用户在目标选择框里确认文件夹。lastTarget
   // 记着上次传到的文件夹，重试失败文件时还传到那里。
   const [pendingPaths, setPendingPaths] = useState<string[] | null>(null)
+  // v0.32.0: pendingPaths 是文件还是文件夹（决定目标选择框
+  // 的文案与入队成功的 Toast）；拖拽进来的一律按文件算。
+  const [pendingPathsKind, setPendingPathsKind] = useState<'files' | 'folders'>('files')
   const [lastTargetRef, setLastTargetRef] = useState<string | null>(null)
 
   // Unmount 时清掉两个轮询计时器（上传、跨盘移动收尾）。
@@ -1014,7 +1064,7 @@ export default function FileBrowser({
   // the listing. Skipped paths (too big, unreadable) are shown
   // inline; failed ones can be retried on their own.
   const handleUpload = useCallback(
-    async (paths: string[], targetRef?: string) => {
+    async (paths: string[], targetRef?: string, opts?: { folders?: boolean }) => {
       if (paths.length === 0) return
       const dest = targetRef ?? ref
       setLastTargetRef(dest)
@@ -1032,6 +1082,12 @@ export default function FileBrowser({
         return
       }
       if (res.skipped.length > 0) setSkipped(res.skipped)
+      // v0.32.0 上传文件夹：入队成功走右上角 Toast（设计文案），
+      // 被默认排除规则跳过的只报数量，不逐条列出。
+      if (opts?.folders) {
+        const excludedNote = res.excluded > 0 ? `，跳过了 ${res.excluded} 个（默认排除规则）` : ''
+        onToast?.(`已把 ${paths.length} 个文件夹加入上传队列${excludedNote}。`)
+      }
       const ids = new Set(res.transfers.map((t) => t.id))
       if (ids.size === 0) {
         setUploadInfo(null)
@@ -1073,7 +1129,7 @@ export default function FileBrowser({
       }
       pollTimer.current = setTimeout(() => void tick(), 2000)
     },
-    [mount.id, ref, load],
+    [mount.id, ref, load, onToast],
   )
 
   // 上传文件（v0.15.0）：原生文件选择器（mygo.Dialog.Open，
@@ -1088,7 +1144,31 @@ export default function FileBrowser({
     }
     try {
       const paths = await api.pickFiles()
-      if (paths.length > 0) setPendingPaths(paths)
+      if (paths.length > 0) {
+        setPendingPathsKind('files')
+        setPendingPaths(paths)
+      }
+    } catch (e) {
+      setUploadError(friendlyError(e))
+    }
+  }
+
+  // 上传文件夹（v0.32.0）：原生文件夹选择器（可多选，经
+  // DesktopService.PickFolders）。选完走同一个
+  // UploadTargetDialog + handleUpload 流程（folders=true：入队
+  // 成功报“已把 N 个文件夹加入上传队列”Toast）；空文件夹由
+  // 后端在目标端补建，排除规则由后端接同步默认规则。
+  const handlePickFolders = async () => {
+    if (!isMyGo()) {
+      setUploadError('上传文件夹仅在 ZyDrive 桌面窗口中可用。在浏览器里打开时，请用桌面窗口拖拽上传。')
+      return
+    }
+    try {
+      const paths = await api.pickFolders()
+      if (paths.length > 0) {
+        setPendingPathsKind('folders')
+        setPendingPaths(paths)
+      }
     } catch (e) {
       setUploadError(friendlyError(e))
     }
@@ -1241,6 +1321,12 @@ export default function FileBrowser({
           <button className="icon-btn" title="上传文件" aria-label="上传文件" onClick={() => void handlePickFiles()}>
             <IconUpload size={18} />
           </button>
+          {/* v0.32.0 上传文件夹：文件夹+上箭头（与新建文件夹的
+              文件夹+加号、上传文件的单独上箭头区分），顺序在上传
+              文件之后；演示页同款图标。 */}
+          <button className="icon-btn" title="上传文件夹" aria-label="上传文件夹" onClick={() => void handlePickFolders()}>
+            <IconUploadFolder size={18} />
+          </button>
           <ViewToggle view={view} onChange={setView} />
           <button className="btn btn-sm" disabled={loading} onClick={() => void load()}>
             {loading ? '刷新中…' : '刷新'}
@@ -1366,6 +1452,8 @@ export default function FileBrowser({
             allChecked={allChecked}
             someChecked={someChecked}
             onToggleCheckAll={toggleCheckAll}
+            favoriteRefs={favoriteRefs}
+            onToggleFavorite={(n) => void toggleFavorite(n)}
           />
         )}
         {batchError && <div className="error-box" style={{ marginTop: 8, fontSize: 13 }}>{batchError}</div>}
@@ -1381,6 +1469,9 @@ export default function FileBrowser({
           onChanged={() => void load()}
           onToast={onToast}
           onFullscreen={() => openOverlay(selected)}
+          // v0.32.0: Inspector 头部星星，与列表星星同义切换。
+          isFavorite={favoriteRefs.has(nodeKey(selected))}
+          onToggleFavorite={() => void toggleFavorite(selected)}
           // Inspector 操作按钮（v0.15.0）：全部复用右键菜单的
           // handler。打开：文件夹进目录、文件开全屏预览。
           onOpen={() => {
@@ -1520,9 +1611,12 @@ export default function FileBrowser({
           mount={mount}
           initialRef={ref}
           fileCount={pendingPaths.length}
+          itemLabel={pendingPathsKind === 'folders' ? '文件夹' : undefined}
           onConfirm={(targetRef) => {
+            const paths = pendingPaths
+            const folders = pendingPathsKind === 'folders'
             setPendingPaths(null)
-            void handleUpload(pendingPaths, targetRef)
+            void handleUpload(paths, targetRef, folders ? { folders: true } : undefined)
           }}
           onCancel={() => setPendingPaths(null)}
         />

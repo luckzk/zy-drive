@@ -189,6 +189,34 @@ type Provider struct {
 	resumeLocks map[string]*sync.Mutex
 }
 
+// ListTrash / RestoreTrash / DeleteTrashForever implement
+// storage.TrashLister (v0.32.0, trash page).
+var _ storage.TrashLister = (*Provider)(nil)
+
+// StatByID implements storage.IDStatter (v0.32.0): fetch one item
+// by its OneDrive item ID, with no path walk. The display path
+// comes from parentReference.path, so a rename on another
+// computer shows up here with the new path instead of
+// invalidating the row that keyed on this ID. A missing ID (404)
+// or a deleted item is storage.ErrNotFound, like Stat's missing
+// path — favorites / recents treat both as "原文件已不在".
+func (p *Provider) StatByID(ctx context.Context, id string) (domain.Node, error) {
+	it, err := p.getItem(ctx, "StatByID", id)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+			return domain.Node{}, p.wrap("StatByID", fmt.Errorf("onedrive: no such file: %s: %w", id, storage.ErrNotFound))
+		}
+		return domain.Node{}, err
+	}
+	if it.Deleted != nil {
+		return domain.Node{}, p.wrap("StatByID", fmt.Errorf("onedrive: file is deleted: %s: %w", id, storage.ErrNotFound))
+	}
+	return it.node(displayPathOf(it)), nil
+}
+
+var _ storage.IDStatter = (*Provider)(nil)
+
 // New builds a OneDrive provider. cfg.Token is the OAuth access
 // token. cfg.Extra may carry refresh_token / client_id /
 // client_secret (confidential registrations only; public clients
@@ -285,6 +313,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        true,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
+		SupportsTrashList:       true, // v0.32.0, trash page: /me/drive/recycleBin
 		SupportsSearch:          true,
 		SupportsDelta:           true,
 		SupportsThumbnail:       true,
@@ -1444,6 +1473,91 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 }
 
 // --- optional interfaces ---
+
+// ListTrash implements storage.TrashLister (v0.32.0, trash page):
+// GET /me/drive/recycleBin/children, paginated via
+// @odata.nextLink. Ref is the driveItem ID — trash operations
+// take IDs, never display paths (resolve() maps paths to IDs
+// and cannot find a trashed item). DeletedAt is the item's
+// last-modified time: Graph reports no separate deleted-at
+// timestamp for recycle-bin items. OriginalPath is rebuilt
+// from parentReference.path ("/drive/root:/Photos" → "/Photos").
+func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
+	u := p.apiBase + "/me/drive/recycleBin/children?$select=" + url.QueryEscape(itemFields) + "&$top=100"
+	var out []storage.TrashItem
+	for u != "" {
+		var resp struct {
+			Value    []driveItem `json:"value"`
+			NextLink string      `json:"@odata.nextLink"`
+		}
+		if err := p.doJSON(ctx, "ListTrash", http.MethodGet, u, nil, &resp); err != nil {
+			return nil, err
+		}
+		for _, it := range resp.Value {
+			item := storage.TrashItem{
+				Ref:   it.ID,
+				Name:  it.Name,
+				IsDir: it.Folder != nil,
+				Size:  -1,
+			}
+			if it.File != nil {
+				item.Size = it.Size
+			}
+			if t, err := time.Parse(time.RFC3339, it.LastModifiedDateTime); err == nil {
+				item.DeletedAt = t
+			}
+			item.OriginalPath = "/" + displayPathOf(it)
+			out = append(out, item)
+		}
+		u = resp.NextLink
+	}
+	return out, nil
+}
+
+// RestoreTrash implements storage.TrashLister: POST
+// /me/drive/items/{id}/restore with no body restores the item
+// to its original location (Graph returns 200 with the restored
+// item). restoredToRoot is decided up front: the trashed item's
+// parentReference names its original parent, and a 404 on that
+// parent means the original location is gone — the restore then
+// carries parentReference {id: "root"} so the item lands in the
+// drive root instead of failing. A transient parent lookup
+// failure leaves restoredToRoot false and the restore runs
+// without a parent override (Graph's own fallback then
+// decides). Note the Graph docs say restore is currently only
+// available for OneDrive Personal: a work/school account
+// answers this call with an error, which the app layer reports
+// in plain language.
+func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
+	toRoot := false
+	if it, err := p.getItem(ctx, "RestoreTrash", ref); err == nil && it.ParentReference != nil && it.ParentReference.ID != "" && it.ParentReference.ID != "root" {
+		if _, err := p.getItem(ctx, "RestoreTrash", it.ParentReference.ID); err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+				toRoot = true
+			}
+		}
+	}
+	var arg any
+	if toRoot {
+		arg = map[string]any{"parentReference": map[string]any{"id": "root"}}
+	}
+	if err := p.doJSON(ctx, "RestoreTrash", http.MethodPost,
+		p.apiBase+"/me/drive/items/"+url.PathEscape(ref)+"/restore", arg, nil); err != nil {
+		return false, err
+	}
+	return toRoot, nil
+}
+
+// DeleteTrashForever implements storage.TrashLister: DELETE
+// /me/drive/items/{id} on a recycle-bin item permanently
+// deletes it (the same call Delete uses on a live item — the
+// difference is only which item the ID points at).
+// Irreversible; the app layer asks the user to confirm first.
+func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
+	return p.doJSON(ctx, "DeleteTrashForever", http.MethodDelete,
+		p.apiBase+"/me/drive/items/"+url.PathEscape(ref), nil, nil)
+}
 
 // Search implements storage.Searcher via /me/drive/root/search.
 // Display paths come from parentReference.path, so results are

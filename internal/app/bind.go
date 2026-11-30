@@ -223,6 +223,15 @@ func (s *DesktopService) PickFiles(ctx context.Context) ([]string, error) {
 	return s.app.PickFiles(ctx)
 }
 
+// PickFolders opens the system's folder picker (native dialog via
+// the cmd/desktop hook, Directory: true) and returns the chosen
+// absolute directory paths, or nil when the user cancels
+// (v0.32.0, upload folder). The frontend feeds the paths into
+// the same UploadTargetDialog → UploadFiles flow as PickFiles.
+func (s *DesktopService) PickFolders(ctx context.Context) ([]string, error) {
+	return s.app.PickFolders(ctx)
+}
+
 // ListAgents returns the configured server Agents.
 func (s *DesktopService) ListAgents() []*domain.Agent { return s.app.ListAgents() }
 
@@ -560,6 +569,86 @@ func (s *DesktopService) RevokeShare(ctx context.Context, mountID, ref string) e
 // Dropbox and pCloud only).
 func (s *DesktopService) ListShares(ctx context.Context, mountID string) ([]SharedFile, error) {
 	return s.app.ListShares(ctx, mountID)
+}
+
+// ListTrash lists every trashed item on one mount for the trash
+// page (v0.32.0). Only mounts whose driver implements
+// storage.TrashLister offer this (Caps.SupportsTrashList —
+// Google Drive and OneDrive only).
+func (s *DesktopService) ListTrash(ctx context.Context, mountID string) ([]TrashItem, error) {
+	return s.app.ListTrash(ctx, mountID)
+}
+
+// RestoreTrash restores one trashed item to its original
+// location (v0.32.0). RestoredToRoot reports the fallback: true
+// means the original parent is gone and the item came back to
+// the drive root instead.
+func (s *DesktopService) RestoreTrash(ctx context.Context, mountID, ref string) (RestoreResult, error) {
+	return s.app.RestoreTrash(ctx, mountID, ref)
+}
+
+// DeleteTrashForever permanently deletes one trashed item
+// (v0.32.0). Irreversible; the UI asks the user to confirm
+// first.
+func (s *DesktopService) DeleteTrashForever(ctx context.Context, mountID, ref string) error {
+	return s.app.DeleteTrashForever(ctx, mountID, ref)
+}
+
+// Favorite stars one file or folder (v0.32.0, local favorites).
+// ref is the display path, like every other bind; the backend
+// derives the rename-proof row key from it (server item ID on
+// Drive / OneDrive, "f123"/"d456" on pCloud, the path elsewhere).
+func (s *DesktopService) Favorite(ctx context.Context, mountID, ref string) error {
+	return s.app.Favorite(ctx, mountID, ref)
+}
+
+// Unfavorite removes one star (v0.32.0). ref is the display
+// path; it still clears the row when the file is already gone.
+func (s *DesktopService) Unfavorite(mountID, ref string) error {
+	return s.app.Unfavorite(mountID, ref)
+}
+
+// IsFavorite reports whether a file is starred (v0.32.0), for
+// the row star / Inspector toggle state. ref is the display path.
+func (s *DesktopService) IsFavorite(mountID, ref string) (bool, error) {
+	return s.app.IsFavorite(mountID, ref)
+}
+
+// ListFavorites returns every starred file, newest first
+// (v0.32.0). Each row carries Valid: false means the live Stat
+// proved the file gone ("原文件已不在").
+func (s *DesktopService) ListFavorites(ctx context.Context) ([]FavoriteItem, error) {
+	return s.app.ListFavorites(ctx)
+}
+
+// CleanupInvalidFavorites deletes every starred row whose file
+// is provably gone and returns how many were removed (v0.32.0).
+func (s *DesktopService) CleanupInvalidFavorites(ctx context.Context) (int, error) {
+	return s.app.CleanupInvalidFavorites(ctx)
+}
+
+// RecordRecent records one user touch for the recents page
+// (v0.32.0): the frontend calls this when the user opens or
+// previews a file. ref is the display path; name may be "" (the
+// backend then takes it from the live Stat); kind is "open" or
+// "preview" from the UI ("upload" / "download" / "rename" are
+// recorded by the backend itself); size is -1 when unknown;
+// isDir says whether it is a folder.
+func (s *DesktopService) RecordRecent(ctx context.Context, mountID, ref, name, kind string, size int64, isDir bool) error {
+	return s.app.RecordRecent(ctx, mountID, ref, name, kind, size, isDir)
+}
+
+// ListRecents returns the newest 50 recently-touched files,
+// most recently touched first (v0.32.0). Each row carries
+// Valid: false means the live Stat proved the file gone.
+func (s *DesktopService) ListRecents(ctx context.Context) ([]RecentItem, error) {
+	return s.app.ListRecents(ctx)
+}
+
+// CleanupInvalidRecents deletes every recent row whose file is
+// provably gone and returns how many were removed (v0.32.0).
+func (s *DesktopService) CleanupInvalidRecents(ctx context.Context) (int, error) {
+	return s.app.CleanupInvalidRecents(ctx)
 }
 
 // PresignedURL mints a short-lived direct download URL for one

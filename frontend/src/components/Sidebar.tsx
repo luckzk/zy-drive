@@ -23,7 +23,7 @@ import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
 import { mountStatusLabel } from '../lib/format'
 import QuotaBar from './QuotaBar'
 
-export type Page = 'browse' | 'sync' | 'shares' | 'settings'
+export type Page = 'browse' | 'sync' | 'shares' | 'favorites' | 'recents' | 'trash' | 'settings'
 
 const UNGROUPED = ''
 
@@ -54,6 +54,9 @@ export default function Sidebar({
   // 的算），没传就是全部——浏览页不受影响。拖拽排序在过滤
   // 时禁用：按可见子集算出的新顺序回写会丢掉被滤掉的盘。
   mountFilter,
+  // v0.32.0：过滤后一张盘都没留下时侧栏里的弱提示（默认是
+  // 分享页那句；回收站页传自己的）。
+  mountFilterEmptyNote,
 }: {
   page: Page
   lang: Lang
@@ -81,6 +84,7 @@ export default function Sidebar({
   syncJobCount?: number
   volumeStatus?: VolumeStatus | null
   mountFilter?: (m: Mount) => boolean
+  mountFilterEmptyNote?: string
 }) {
   const [extraGroups, setExtraGroups] = useState<string[]>([])
   const [newGroupName, setNewGroupName] = useState('')
@@ -655,7 +659,7 @@ export default function Sidebar({
   return (
     <aside ref={sidebarRef} className={`sidebar${dragMountId ? ' dragging' : ''}`}>
       <nav>
-        {(['browse', 'sync', 'shares'] as const).map((p, i) => (
+        {(['browse', 'sync', 'shares', 'favorites', 'recents', 'trash'] as const).map((p, i) => (
           <button
             key={p}
             className={`nav-item nav-enter${page === p ? ' active' : ''}`}
@@ -726,10 +730,11 @@ export default function Sidebar({
         </div>
       ) : visibleMounts.length === 0 ? (
         // v0.26.0：过滤后一张盘都没留下（分享页、且没有
-        // Dropbox/pCloud）。主区有完整空态，这里只留一行弱提示。
+        // Dropbox/pCloud；回收站页、且没有 Drive/OneDrive）。
+        // 主区有完整空态，这里只留一行弱提示。
         <div style={{ padding: '4px 4px 8px' }}>
           <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>
-            没有支持列出分享的网盘。
+            {mountFilterEmptyNote ?? '没有支持列出分享的网盘。'}
           </p>
         </div>
       ) : null}
@@ -1058,11 +1063,11 @@ export default function Sidebar({
 
       {/* 设置（v0.17.1）：从顶部导航移到左下角、Agent 卡片下方。
           与顶部导航项同一套 .nav-item 样式与激活态，stagger 序号
-          是顶部三项之后（browse 0、sync 1、shares 2 → 这里 3，
-          入场延迟保持顺序）。 */}
+          是顶部六项之后（browse 0、sync 1、shares 2、favorites 3、
+          recents 4、trash 5 → 这里 6，入场延迟保持顺序）。 */}
       <button
         className={`nav-item nav-enter${page === 'settings' ? ' active' : ''}`}
-        style={staggerStyle(3)}
+        style={staggerStyle(6)}
         onClick={() => onNavigate('settings')}
         aria-current={page === 'settings' ? 'page' : undefined}
       >

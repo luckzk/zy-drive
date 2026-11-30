@@ -281,8 +281,8 @@ daemon 在 `fp_items` 表里维护（§5.5）。
 |---|---|---|
 | FP 扩展（Swift） | 新 Xcode 工程 `ZyDriveFileProvider/` | 扩展、枚举器、条目映射、HTTP 客户端、错误翻译；骨架可抄 FreeMount（MIT）+ FruitBasket（苹果示例，抄前先核对其许可原文——调研报告标注“未取回确切许可文本”） |
 | FP 专用 HTTP API | 新包 `internal/fpapi` | §3.2 的全部接口；daemon 侧的鉴权、分页、错误文案 |
-| Domain 注册与生命周期管理 | `internal/app` 新文件（如 `fpdomains.go`）+ 新表 `fp_domains`（迁移 v54） | §4；调用 `NSFileProviderManager.addDomain/removeDomain`——Go 侧经 `tmc/apple`/`DarwinKit` 的 fileprovider 绑定调用，**待核实**（绑定只能调 API，不能当扩展主类；调 domain 管理是否够用需原型验证；不行则改由一个小 Swift 助手进程代调，见 §4.4） |
-| FP 元数据表 | 新表 `fp_items`（迁移 v54） | §5.5；daemon 的变化发现写，扩展的枚举读（经 HTTP，不直读库） |
+| Domain 注册与生命周期管理 | `internal/app` 新文件（如 `fpdomains.go`）+ 新表 `fp_domains`（迁移 v56） | §4；调用 `NSFileProviderManager.addDomain/removeDomain`——Go 侧经 `tmc/apple`/`DarwinKit` 的 fileprovider 绑定调用，**待核实**（绑定只能调 API，不能当扩展主类；调 domain 管理是否够用需原型验证；不行则改由一个小 Swift 助手进程代调，见 §4.4） |
+| FP 元数据表 | 新表 `fp_items`（迁移 v56） | §5.5；daemon 的变化发现写，扩展的枚举读（经 HTTP，不直读库） |
 | 变更发现的 FP 接线 | `internal/fpapi` + 复用 `internal/mount/watcher.go` 的模式 | 把 watcher 的“delta/轮询 → 失效缓存”改成“delta/轮询 → 写 `fp_items` + 推进 anchor”；watcher 本身是 FUSE 的，不直接复用（它失效的是 FUSE 的 `dirListing` 与挂载缓存） |
 | 前端 FP 开关与状态 | `frontend/src/pages/Settings.tsx`（已有 `'mount'` 专页，`Settings.tsx:1112` 的 TABS 定义、`:1933` 的专页面板）+ 侧栏状态点 | 每盘 FP 开关（§4.3）、domain 状态（在线/掉线/需重新授权）、“在 Finder 中显示”入口 |
 | 打包流程 | `Makefile` 的 `app` 目标 + 新脚本 `scripts/` | §8：xcodebuild 编扩展 → 注入 `.app/Contents/PlugIns/` → 重签 → 公证 |
@@ -427,7 +427,7 @@ FP 复用同一张表、同一个键（mount_id），不另建游标表。
 - anchor 推进的时机：daemon 每次成功跑完一次变更发现就推进；
   失败不推进（下次重跑同一段，不丢变化）。
 
-### 5.5 本地元数据存储：新表 `fp_items`（迁移 v54）
+### 5.5 本地元数据存储：新表 `fp_items`（迁移 v56）
 
 **为什么不用现成的 `nodes` 表当 FP 的权威元数据：**
 
@@ -439,7 +439,7 @@ FP 复用同一张表、同一个键（mount_id），不另建游标表。
 - `nodes` 没有版本号/ETag：FP 的冲突判断需要远端版本号，`nodes` 只有
   size + mtime + hash。
 
-**新表 `fp_items`（迁移 v54，与现有 `nodes`/`idmap`/`cursors` 并列）：**
+**新表 `fp_items`（迁移 v56，与现有 `nodes`/`idmap`/`cursors` 并列）：**
 
 ```sql
 CREATE TABLE IF NOT EXISTS fp_items (
@@ -466,7 +466,7 @@ CREATE INDEX IF NOT EXISTS idx_fp_items_parent ON fp_items(domain_id, parent_id)
   （新增/修改 upsert，删除记 tombstone）。
 - 读方：daemon 的 FP API（`children`/`changes`/`item`）只读这张表，
   不直接调云（枚举必须快、必须离线可用）。
-- `fp_domains` 表（同迁移 v54）：`domain_id, mount_id, display_name,
+- `fp_domains` 表（同迁移 v56）：`domain_id, mount_id, display_name,
   fp_enabled` 快照、`created_at`。Mount 删了就删对应的行（§4.2）。
 
 ## 6. 占位符与物化/逐出、上传/下载流程、冲突与版本、删除语义
@@ -1028,9 +1028,9 @@ File Provider 以后只换表面（同一套核心 + 同一个缓存 + 同一套
   （`proxy_ref`/`mount_enabled`/`search_live`）。
 - `internal/domain/node.go`：Node 全部字段；StableID 的语义与 S3/本地的例外。
 - `internal/domain/caps.go`：Caps 全部字段；`SupportsMount` 仅 3 家。
-- `internal/cache/migrate.go`：53 个迁移（v1–v53，以 `migrate_test.go` 断言的
-  `SchemaVersion() == 53` 为准）；全部表名。下一个迁移（`fp_items` /
-  `fp_domains`）是 v54，不是 v55。
+- `internal/cache/migrate.go`：55 个迁移（v1–v55，以 `migrate_test.go` 断言的
+  `SchemaVersion() == 55` 为准；其中 v54 favorites、v55 recents 系 v0.32.0 新增）；全部表名。下一个迁移（`fp_items` /
+  `fp_domains`）是 v56（同一迁移建两表）。
 - `internal/cache/nodes.go`：`nodes`/`idmap`/`cursors` 三张表的读写函数
   （`UpsertNodes/ListCached/SaveCursor/LoadCursor/PutIDMap/RefForPath`）。
 - `internal/cache/mounts.go`：`SaveMountAndSecret`、换凭证清游标、

@@ -63,6 +63,12 @@ type App struct {
 	// PickFiles then reports honestly that the picker is
 	// unavailable in this run mode.
 	pickFiles func(ctx context.Context) ([]string, error)
+	// pickFolders is installed by cmd/desktop (mygo shell) and calls
+	// mygo.Dialog.Open with Directory: true (v0.32.0, folder
+	// upload). Nil anywhere else (dev shell, tests): PickFolders
+	// then reports honestly that the picker is unavailable in
+	// this run mode, same as PickFiles.
+	pickFolders func(ctx context.Context) ([]string, error)
 	// quitHook is installed by cmd/desktop (mygo shell) and quits
 	// the app (mygo.App.Quit). Nil anywhere else (dev shell,
 	// tests, Agent): ConfirmExit(true) then only sets the flag

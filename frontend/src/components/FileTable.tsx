@@ -14,6 +14,7 @@ import type { Node } from '../mygo'
 import { formatSize, formatTime } from '../lib/format'
 import { staggerStyle } from './motion'
 import { FileTypeIcon } from './icons'
+import StarButton from './StarButton'
 
 export type SortKey = 'name' | 'size' | 'modTime'
 export type SortDir = 'asc' | 'desc'
@@ -33,6 +34,11 @@ export default function FileTable({
   allChecked,
   someChecked,
   onToggleCheckAll,
+  // v0.32.0: favorite stars — the parent owns the set (one
+  // listFavorites call per directory load, never one isFavorite
+  // per row). Absent = no star column (grid view, dialogs).
+  favoriteRefs,
+  onToggleFavorite,
 }: {
   nodes: Node[]
   selectedId: string | null
@@ -55,6 +61,8 @@ export default function FileTable({
   allChecked?: boolean
   someChecked?: boolean
   onToggleCheckAll?: () => void
+  favoriteRefs?: Set<string>
+  onToggleFavorite?: (n: Node) => void
 }) {
   if (nodes.length === 0) {
     return (
@@ -88,6 +96,7 @@ export default function FileTable({
           <th>{sortLabel('name', '名称')}</th>
           <th className="num">{sortLabel('size', '大小')}</th>
           <th>{sortLabel('modTime', '修改时间')}</th>
+          {favoriteRefs && <th style={{ width: 32 }} aria-label="收藏" />}
         </tr>
       </thead>
       <tbody>
@@ -147,6 +156,11 @@ export default function FileTable({
               </td>
               <td className="num">{n.isDir ? '—' : formatSize(n.size)}</td>
               <td className="muted">{formatTime(n.modTime)}</td>
+              {favoriteRefs && (
+                <td onClick={(e) => e.stopPropagation()}>
+                  <StarButton faved={favoriteRefs.has(key)} onToggle={() => onToggleFavorite?.(n)} />
+                </td>
+              )}
             </tr>
           )
         })}

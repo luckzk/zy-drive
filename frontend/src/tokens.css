@@ -560,6 +560,25 @@ button {
 }
 .file-table th .sort-btn:hover { color: var(--ink); }
 .file-table .row-name { display: flex; align-items: center; gap: 8px; }
+/* 收藏星星（v0.32.0，演示页 star-btn 原样搬过来）：未收藏的
+   行平时不显示星星，悬停该行（或键盘焦点落进行内）时出现空
+   心星星；已收藏的常显实心星星。触屏无悬停时靠右键菜单 /
+   Inspector 收藏。失效行（收藏/最近页）整行置灰。 */
+.star-btn {
+  width: 32px; height: 32px; border: none; background: none; cursor: pointer;
+  border-radius: 8px; color: var(--ink-secondary);
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  transition: background 300ms cubic-bezier(0.22,1,0.36,1), opacity 300ms cubic-bezier(0.22,1,0.36,1);
+}
+.star-btn:hover { background: var(--card); }
+.star-btn:active { transform: scale(0.92); }
+.star-btn .star-fill { display: none; }
+.star-btn.faved .star-fill { display: block; }
+.star-btn.faved .star-line { display: none; }
+.file-table tr .star-btn:not(.faved) { opacity: 0; }
+.file-table tr:hover .star-btn:not(.faved), .file-table tr:focus-within .star-btn:not(.faved) { opacity: 1; }
+@media (hover: none) { .file-table tr .star-btn:not(.faved) { opacity: 0.55; } }
+.file-table tbody tr.gone { opacity: 0.45; }
 /* File-type / folder glyphs: flat-color-icons, colourful by design —
    they carry their own fills and do not follow currentColor. The
    wrapper only keeps the icon from stretching the row. */

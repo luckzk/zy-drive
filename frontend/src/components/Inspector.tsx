@@ -18,6 +18,7 @@
 // shown here — it lives on the sidebar mount card.
 import type { Mount, Node } from '../mygo'
 import { FileTypeIcon, IconClose } from './icons'
+import StarButton from './StarButton'
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import PreviewPane from './PreviewPane'
 
@@ -37,6 +38,9 @@ export default function Inspector({
   onOpen,
   onDownload,
   onCopyTo,
+  // v0.32.0: 收藏切换（与列表星星同义）。两个都传才渲染星星。
+  isFavorite,
+  onToggleFavorite,
 }: {
   node: Node
   mount: Mount | null
@@ -54,6 +58,8 @@ export default function Inspector({
   onOpen?: () => void
   onDownload?: () => void
   onCopyTo?: () => void
+  isFavorite?: boolean
+  onToggleFavorite?: () => void
 }) {
   return (
     <aside
@@ -84,6 +90,9 @@ export default function Inspector({
           目录、文件开全屏预览；下载走批量下载；复制到…走已有的
           目标选择框。 */}
       <div className="insp-actions">
+        {onToggleFavorite && (
+          <StarButton faved={isFavorite ?? false} onToggle={onToggleFavorite} />
+        )}
         {onOpen && (
           <button className="btn btn-sm" onClick={onOpen}>
             打开

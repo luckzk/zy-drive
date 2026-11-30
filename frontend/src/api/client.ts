@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -111,15 +111,42 @@ export const api = {
   // the safety-gate dialog — the frontend never recomputes it.
   deletePolicyForJob: (job: SyncJob) => DesktopService.deletePolicyForJob(job),
   transfers: async () => nonNull(await DesktopService.transfers()),
-  uploadFiles: async (mountID: string, ref: string, paths: string[]): Promise<{ transfers: Transfer[]; skipped: UploadSkipped[] }> => {
+  uploadFiles: async (mountID: string, ref: string, paths: string[]): Promise<{ transfers: Transfer[]; skipped: UploadSkipped[]; excluded: number }> => {
     const r = await DesktopService.uploadFiles(mountID, ref, paths)
-    if (!r) return { transfers: [], skipped: [] }
-    return { transfers: nonNull(r.transfers), skipped: nonNull(r.skipped) }
+    if (!r) return { transfers: [], skipped: [], excluded: 0 }
+    return { transfers: nonNull(r.transfers), skipped: nonNull(r.skipped), excluded: r.excluded ?? 0 }
   },
   // V0.15.0: native file picker (mygo.Dialog.Open via the Go hook).
   // Returns the chosen absolute paths, or [] when the user cancels.
   // Null from the binding means the backend produced nothing.
   pickFiles: async () => (await DesktopService.pickFiles()) ?? [],
+  // v0.32.0: native folder picker (Directory: true, Multiple:
+  // true) — the "上传文件夹" header button. Same []-on-cancel
+  // contract as pickFiles; the chosen folders go through the
+  // same UploadTargetDialog + UploadFiles flow as files.
+  pickFolders: async () => (await DesktopService.pickFolders()) ?? [],
+  // v0.32.0: recycle bin (only Drive + OneDrive implement
+  // TrashLister, Caps.supportsTrashList). Refs are the display
+  // refs the listing returned — the backend maps them to the
+  // stable key itself, so the UI passes them back verbatim.
+  listTrash: async (mountID: string) => (await DesktopService.listTrash(mountID)) ?? [],
+  restoreTrash: (mountID: string, ref: string) => DesktopService.restoreTrash(mountID, ref),
+  deleteTrashForever: (mountID: string, ref: string) => DesktopService.deleteTrashForever(mountID, ref),
+  // v0.32.0: local favorites (this machine only, never synced).
+  // Same display-ref contract as trash: pass node.ref verbatim.
+  favorite: (mountID: string, ref: string) => DesktopService.favorite(mountID, ref),
+  unfavorite: (mountID: string, ref: string) => DesktopService.unfavorite(mountID, ref),
+  isFavorite: (mountID: string, ref: string) => DesktopService.isFavorite(mountID, ref),
+  listFavorites: async () => (await DesktopService.listFavorites()) ?? [],
+  cleanupInvalidFavorites: () => DesktopService.cleanupInvalidFavorites(),
+  // v0.32.0: local recents — only touches the user made by hand
+  // (open / preview from the UI; upload / download / rename are
+  // recorded by the backend). Best-effort from the UI: a failed
+  // record never surfaces an error, it just means no row.
+  recordRecent: (mountID: string, ref: string, name: string, kind: string, size: number, isDir: boolean) =>
+    DesktopService.recordRecent(mountID, ref, name, kind, size, isDir),
+  listRecents: async () => (await DesktopService.listRecents()) ?? [],
+  cleanupInvalidRecents: () => DesktopService.cleanupInvalidRecents(),
   listAgents: async () => nonNull(await DesktopService.listAgents()),
   agentStatus: () => DesktopService.agentStatus(),
   validateJob: (job: SyncJob) => DesktopService.validateJob(job),

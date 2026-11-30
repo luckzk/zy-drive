@@ -54,6 +54,29 @@ export function formatDate(iso?: string | null): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
+// formatRelativeTime renders a "last opened" instant the way the
+// recents page shows it (v0.32.0): minutes ago while it is fresh
+// ("3 分钟前"), today / yesterday with the clock after that
+// ("昨天 14:20"), older dates as "11月29日 21:12" (this year) or
+// a full date. Future / unparsable values fall back to formatTime.
+export function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const now = new Date()
+  const diffMs = now.getTime() - d.getTime()
+  if (diffMs >= 0 && diffMs < 60_000) return '刚刚'
+  if (diffMs >= 0 && diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)} 分钟前`
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const startOf = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diffDays = Math.round((startOf(now) - startOf(d)) / 86400000)
+  if (diffDays === 0) return `今天 ${hhmm}`
+  if (diffDays === 1) return `昨天 ${hhmm}`
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`
+}
+
 export function directionLabel(d: string): string {
   switch (d) {
     case 'copy':

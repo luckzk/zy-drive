@@ -152,6 +152,18 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 			Multiple: true,
 		})
 	})
+	// Folder picker (v0.32.0): same hook shape, Directory: true
+	// (mygo v0.10.0 OpenDialogOptions) so the native dialog
+	// selects folders instead of files. The returned paths go
+	// through the same UploadFiles walk as a dropped folder.
+	application.SetPickFoldersHook(func(ctx context.Context) ([]string, error) {
+		return mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:    mygo.CallerWindow(ctx),
+			Title:     "选择要上传的文件夹",
+			Directory: true,
+			Multiple:  true,
+		})
+	})
 	mygo.Bind(application.BindService())
 	// EventBus -> mygo bridge (v0.22.0): without this pump the
 	// bus publishes to nobody — Browse's background refresh and

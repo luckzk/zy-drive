@@ -183,6 +183,15 @@ export interface Caps {
    */
   supportsShareList: boolean;
   /**
+   * SupportsTrashList is the recycle-bin half: true only when
+   * the driver implements storage.TrashLister. Only Google
+   * Drive and OneDrive have a list-trash API call (v0.32.0,
+   * trash page); the rest report false and stay out of the
+   * trash page's sidebar. Dropbox has no list-trash call,
+   * S3 / local have no recycle bin at all.
+   */
+  supportsTrashList: boolean;
+  /**
    * SupportsSearch means server-side search: the provider
    * answers the query itself. A driver whose Search is only a
    * client-side walk of a local tree (MEGA) reports false —
@@ -354,6 +363,25 @@ export interface ExportResult {
    * when a task's delete switch follows the Agent default).
    */
   note?: string;
+}
+
+/**
+ * FavoriteItem is one starred file for the favorites page.
+ * Valid says the file is still there: false means the live
+ * Stat proved it gone ("原文件已不在"), and the row is offered
+ * for cleanup. Valid stays true on any inconclusive check (the
+ * mount is unloaded, the network blipped) — a blip must never
+ * offer to delete a good star.
+ */
+export interface FavoriteItem {
+  mountId: string;
+  ref: string;
+  path: string;
+  name: string;
+  isDir: boolean;
+  /** RFC3339 */
+  addedAt?: string;
+  valid: boolean;
 }
 
 /**
@@ -855,6 +883,37 @@ export interface ProxyTestResult {
 }
 
 /**
+ * RecentItem is one recently-touched file for the recents page.
+ * Valid says the file is still there (see FavoriteItem);
+ * Path is the current display path, re-resolved from the
+ * stored identity, so a rename on an ID-based mount shows the
+ * new location instead of invalidating the row.
+ */
+export interface RecentItem {
+  mountId: string;
+  ref: string;
+  path?: string;
+  name: string;
+  /** open / preview / upload / download / rename */
+  kind: string;
+  size: number;
+  isDir: boolean;
+  /** RFC3339 */
+  lastOpenedAt?: string;
+  valid: boolean;
+}
+
+/**
+ * RestoreResult is the single return value of RestoreTrash:
+ * whether the item came back to its original location or to
+ * the drive root (its original parent is gone). The UI toasts
+ * a different sentence for each.
+ */
+export interface RestoreResult {
+  restoredToRoot: boolean;
+}
+
+/**
  * Run is one actual execution of a SyncJob: plan, progress, result.
  * Every Run has a unique ID tying together plan, transfer batch and errors.
  */
@@ -1220,6 +1279,24 @@ export type TransferKind = "upload" | "download" | "copy";
 export type TransferStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled" | "interrupted";
 
 /**
+ * TrashItem is one trashed file for the trash page: the
+ * driver-native ref (a Drive file ID / OneDrive item ID, for
+ * RestoreTrash / DeleteTrashForever), the name, where it lived
+ * before deletion ("" when the provider cannot tell), when it
+ * was deleted ("" when the provider reports none), and whether
+ * it is a folder.
+ */
+export interface TrashItem {
+  ref: string;
+  name: string;
+  originalPath?: string;
+  /** RFC3339, "" = not reported */
+  deletedAt?: string;
+  size: number;
+  isDir: boolean;
+}
+
+/**
  * UploadResult is the single return value of UploadFiles: mygo.Bind
  * allows at most one value plus an error, so the transfers and the
  * skipped list travel together. Transfers are queued, not finished:
@@ -1229,6 +1306,13 @@ export type TransferStatus = "queued" | "running" | "paused" | "completed" | "fa
 export interface UploadResult {
   transfers: (Transfer | null)[];
   skipped: UploadSkipped[];
+  /**
+   * Excluded counts files the sync default exclude rules
+   * (sync.DefaultExcludeRules: .DS_Store, Thumbs.db, .git/, ...)
+   * kept out of the queue (v0.32.0). The UI reports the count
+   * instead of listing every skipped junk file.
+   */
+  excluded: number;
 }
 
 /**
@@ -1342,6 +1426,16 @@ export const DesktopService = {
    */
   checkDownloadDir: bind<[string], void>("DesktopService.CheckDownloadDir", (path: string) => [path]),
   /**
+   * CleanupInvalidFavorites deletes every starred row whose file
+   * is provably gone and returns how many were removed (v0.32.0).
+   */
+  cleanupInvalidFavorites: bind<[], number>("DesktopService.CleanupInvalidFavorites", () => []),
+  /**
+   * CleanupInvalidRecents deletes every recent row whose file is
+   * provably gone and returns how many were removed (v0.32.0).
+   */
+  cleanupInvalidRecents: bind<[], number>("DesktopService.CleanupInvalidRecents", () => []),
+  /**
    * ClearMountCache deletes cached files that are neither dirty
    * nor pinned and reports the freed bytes.
    */
@@ -1390,6 +1484,12 @@ export const DesktopService = {
   /** DeleteSyncJob removes a saved sync job. It never touches cloud data. */
   deleteSyncJob: bind<[string], void>("DesktopService.DeleteSyncJob", (id: string) => [id]),
   /**
+   * DeleteTrashForever permanently deletes one trashed item
+   * (v0.32.0). Irreversible; the UI asks the user to confirm
+   * first.
+   */
+  deleteTrashForever: bind<[string, string], void>("DesktopService.DeleteTrashForever", (mountID: string, ref: string) => [mountID, ref]),
+  /**
    * ExchangeOAuthCode swaps a pasted authorization code for tokens.
    * proxyRef (v0.18.0) is the wizard's chosen per-mount proxy for the
    * mount being authorized: "" follows the global setting, "direct"
@@ -1409,6 +1509,13 @@ export const DesktopService = {
    * itself; agentID only overrides it when non-empty.
    */
   exportAgentTaskBundle: bind<[string, string, string], ExportResult | null>("DesktopService.ExportAgentTaskBundle", (agentID: string, jobID: string, passphrase: string) => [agentID, jobID, passphrase]),
+  /**
+   * Favorite stars one file or folder (v0.32.0, local favorites).
+   * ref is the display path, like every other bind; the backend
+   * derives the rename-proof row key from it (server item ID on
+   * Drive / OneDrive, "f123"/"d456" on pCloud, the path elsewhere).
+   */
+  favorite: bind<[string, string], void>("DesktopService.Favorite", (mountID: string, ref: string) => [mountID, ref]),
   /**
    * FlushMountDirty uploads dirty files within 30s (exit path:
    * best-effort, leftovers stay cached for next start).
@@ -1457,6 +1564,11 @@ export const DesktopService = {
    * constant (frontend/src/version.ts).
    */
   getVersions: bind<[], VersionInfo>("DesktopService.GetVersions", () => []),
+  /**
+   * IsFavorite reports whether a file is starred (v0.32.0), for
+   * the row star / Inspector toggle state. ref is the display path.
+   */
+  isFavorite: bind<[string, string], boolean>("DesktopService.IsFavorite", (mountID: string, ref: string) => [mountID, ref]),
   /** ListAgents returns the configured server Agents. */
   listAgents: bind<[], (Agent | null)[]>("DesktopService.ListAgents", () => []),
   /**
@@ -1465,6 +1577,12 @@ export const DesktopService = {
    * wizard shows this as a picker instead of asking for a number.
    */
   listDrimeWorkspaces: bind<[string], DrimeWorkspace[]>("DesktopService.ListDrimeWorkspaces", (accessToken: string) => [accessToken]),
+  /**
+   * ListFavorites returns every starred file, newest first
+   * (v0.32.0). Each row carries Valid: false means the live Stat
+   * proved the file gone ("原文件已不在").
+   */
+  listFavorites: bind<[], FavoriteItem[]>("DesktopService.ListFavorites", () => []),
   /**
    * ListJobRuns returns a job's run history. Local jobs read the
    * desktop database; Agent jobs ask the Agent — its database is the
@@ -1476,6 +1594,12 @@ export const DesktopService = {
   /** ListProxies returns the saved per-mount proxy list (v0.18.0). */
   listProxies: bind<[], ProxyEntry[]>("DesktopService.ListProxies", () => []),
   /**
+   * ListRecents returns the newest 50 recently-touched files,
+   * most recently touched first (v0.32.0). Each row carries
+   * Valid: false means the live Stat proved the file gone.
+   */
+  listRecents: bind<[], RecentItem[]>("DesktopService.ListRecents", () => []),
+  /**
    * ListShares lists every shared link on one mount for the share
    * page (v0.26.0). Only mounts whose driver implements
    * storage.ShareLister offer this (Caps.SupportsShareList —
@@ -1484,6 +1608,13 @@ export const DesktopService = {
   listShares: bind<[string], SharedFile[]>("DesktopService.ListShares", (mountID: string) => [mountID]),
   /** ListSyncJobs returns saved sync jobs (creation order). */
   listSyncJobs: bind<[], (SyncJob | null)[]>("DesktopService.ListSyncJobs", () => []),
+  /**
+   * ListTrash lists every trashed item on one mount for the trash
+   * page (v0.32.0). Only mounts whose driver implements
+   * storage.TrashLister offer this (Caps.SupportsTrashList —
+   * Google Drive and OneDrive only).
+   */
+  listTrash: bind<[string], TrashItem[]>("DesktopService.ListTrash", (mountID: string) => [mountID]),
   /**
    * ListVersions returns the version history of one file (v0.12.0):
    * one node per version, oldest first, each carrying its version id
@@ -1533,6 +1664,14 @@ export const DesktopService = {
    */
   pickFiles: bind<[], string[]>("DesktopService.PickFiles", () => []),
   /**
+   * PickFolders opens the system's folder picker (native dialog via
+   * the cmd/desktop hook, Directory: true) and returns the chosen
+   * absolute directory paths, or nil when the user cancels
+   * (v0.32.0, upload folder). The frontend feeds the paths into
+   * the same UploadTargetDialog → UploadFiles flow as PickFiles.
+   */
+  pickFolders: bind<[], string[]>("DesktopService.PickFolders", () => []),
+  /**
    * PollOAuthCallback reports whether the browser has jumped back
    * with a code for this state yet ("waiting" / "done" / "error" /
    * "expired"). It never blocks; the frontend polls it.
@@ -1571,6 +1710,16 @@ export const DesktopService = {
    * the encrypted bundle the user imports by hand).
    */
   pushJobToAgent: bind<[string], void>("DesktopService.PushJobToAgent", (jobID: string) => [jobID]),
+  /**
+   * RecordRecent records one user touch for the recents page
+   * (v0.32.0): the frontend calls this when the user opens or
+   * previews a file. ref is the display path; name may be "" (the
+   * backend then takes it from the live Stat); kind is "open" or
+   * "preview" from the UI ("upload" / "download" / "rename" are
+   * recorded by the backend itself); size is -1 when unknown;
+   * isDir says whether it is a folder.
+   */
+  recordRecent: bind<[string, string, string, string, number, boolean], void>("DesktopService.RecordRecent", (mountID: string, ref: string, name: string, kind: string, size: number, isDir: boolean) => [mountID, ref, name, kind, size, isDir]),
   /** RemoveAgent unregisters an Agent. */
   removeAgent: bind<[string], void>("DesktopService.RemoveAgent", (id: string) => [id]),
   /** RemoveMount unregisters a mount. */
@@ -1580,6 +1729,13 @@ export const DesktopService = {
    * right-click menu) and returns the new ref.
    */
   renameNode: bind<[string, string, string], string>("DesktopService.RenameNode", (mountID: string, srcRef: string, newName: string) => [mountID, srcRef, newName]),
+  /**
+   * RestoreTrash restores one trashed item to its original
+   * location (v0.32.0). RestoredToRoot reports the fallback: true
+   * means the original parent is gone and the item came back to
+   * the drive root instead.
+   */
+  restoreTrash: bind<[string, string], RestoreResult>("DesktopService.RestoreTrash", (mountID: string, ref: string) => [mountID, ref]),
   /**
    * RestoreVersion restores one version as the new head version
    * (v0.12.0). The restored version stays in the history, so a
@@ -1713,6 +1869,11 @@ export const DesktopService = {
    * starts it there immediately.
    */
   triggerAgentJob: bind<[string], void>("DesktopService.TriggerAgentJob", (jobID: string) => [jobID]),
+  /**
+   * Unfavorite removes one star (v0.32.0). ref is the display
+   * path; it still clears the row when the file is already gone.
+   */
+  unfavorite: bind<[string, string], void>("DesktopService.Unfavorite", (mountID: string, ref: string) => [mountID, ref]),
   /**
    * UpdateMountCredentials re-authorizes a mount in place (V0.9.0):
    * new credentials on the SAME mount — jobs, groups and cache stay.

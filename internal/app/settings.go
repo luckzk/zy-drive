@@ -513,6 +513,25 @@ func (a *App) PickFiles(ctx context.Context) ([]string, error) {
 	return a.pickFiles(ctx)
 }
 
+// SetPickFoldersHook installs the folder picker (v0.32.0, upload
+// folder): same hook shape as SetPickFilesHook, so internal/app
+// stays mygo-free and cmd/desktop is the only bridge.
+func (a *App) SetPickFoldersHook(pick func(ctx context.Context) ([]string, error)) {
+	a.pickFolders = pick
+}
+
+// PickFolders opens the system's folder picker and returns the
+// chosen absolute directory paths, or nil when the user cancels.
+// The paths feed the same UploadTargetDialog → UploadFiles flow
+// as PickFiles: UploadFiles already walks directories recursively
+// (expandDrop), so no new upload path was needed.
+func (a *App) PickFolders(ctx context.Context) ([]string, error) {
+	if a.pickFolders == nil {
+		return nil, fmt.Errorf("app: 文件夹选择器在当前运行方式下不可用（需要在 ZyDrive 桌面窗口里打开）")
+	}
+	return a.pickFolders(ctx)
+}
+
 // --- Exit confirmation (mygo, v0.19.0) ---
 //
 // Same hook shape as the picker above: internal/app must not

@@ -86,6 +86,43 @@ type Provider struct {
 	resumeLocks map[string]*sync.Mutex
 }
 
+// ListTrash / RestoreTrash / DeleteTrashForever implement
+// storage.TrashLister (v0.32.0, trash page).
+var _ storage.TrashLister = (*Provider)(nil)
+
+// StatByID implements storage.IDStatter (v0.32.0): fetch one file
+// by its Drive file ID, with no path walk. The display path is
+// rebuilt from the parent chain, so a rename on another computer
+// shows up here with the new path instead of invalidating the
+// row that keyed on this ID. A missing ID (404) or a trashed
+// file is storage.ErrNotFound, like Stat's missing path —
+// favorites / recents treat both as "原文件已不在".
+func (p *Provider) StatByID(ctx context.Context, id string) (domain.Node, error) {
+	f, err := p.getFileRaw(ctx, "StatByID", id)
+	if err != nil {
+		if strings.Contains(err.Error(), "404") {
+			return domain.Node{}, p.wrap("StatByID", fmt.Errorf("drive: no such file: %s: %w", id, storage.ErrNotFound))
+		}
+		return domain.Node{}, err
+	}
+	if f.Trashed {
+		return domain.Node{}, p.wrap("StatByID", fmt.Errorf("drive: file is in trash: %s: %w", id, storage.ErrNotFound))
+	}
+	path := "/" + f.Name
+	if len(f.Parents) > 0 {
+		parent, err := p.parentDisplayPath(ctx, f.Parents[0], map[string]string{})
+		if err != nil {
+			return domain.Node{}, err
+		}
+		if parent != "" && parent != "/" {
+			path = parent + "/" + f.Name
+		}
+	}
+	return f.node(path), nil
+}
+
+var _ storage.IDStatter = (*Provider)(nil)
+
 // New builds a Drive provider. cfg.Token is the OAuth access token.
 // cfg.Extra may carry refresh_token / client_id / client_secret /
 // rootId (default "root"). cfg.Extra["api_base"] / ["upload_base"]
@@ -148,6 +185,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        true,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
+		SupportsTrashList:       true, // v0.32.0, trash page: files.list q="trashed=true"
 		SupportsSearch:          true,
 		SupportsDelta:           true, // changes.list
 		SupportsThumbnail:       true,
@@ -177,6 +215,11 @@ type driveFile struct {
 	Trashed       bool   `json:"trashed"`
 	WebViewLink   string `json:"webViewLink"`
 	ThumbnailLink string `json:"thumbnailLink"`
+	// Parents is the list of parent folder IDs. Only ListTrash
+	// asks for it (it is in fileFields for every call, so the
+	// field is always populated when the API returns it): the
+	// trash page rebuilds the original path from it.
+	Parents []string `json:"parents,omitempty"`
 }
 
 func (f driveFile) node(displayPath string) domain.Node {
@@ -211,7 +254,7 @@ func (f driveFile) node(displayPath string) domain.Node {
 	return n
 }
 
-const fileFields = "id,name,mimeType,size,modifiedTime,createdTime,shared,md5Checksum,trashed,webViewLink,thumbnailLink"
+const fileFields = "id,name,mimeType,size,modifiedTime,createdTime,shared,md5Checksum,trashed,webViewLink,thumbnailLink,parents"
 
 // --- request helpers ---
 
@@ -376,6 +419,20 @@ func (p *Provider) getFile(ctx context.Context, op, id string) (driveFile, error
 	}
 	if f.Trashed {
 		return driveFile{}, p.wrap(op, fmt.Errorf("drive: file is in trash: %s", id))
+	}
+	return f, nil
+}
+
+// getFileRaw is getFile without the trashed rejection: trash
+// operations need to read trashed files (and their trashed
+// parents) that getFile refuses. Callers check f.Trashed
+// themselves.
+func (p *Provider) getFileRaw(ctx context.Context, op, id string) (driveFile, error) {
+	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(id) +
+		"?fields=" + url.QueryEscape(fileFields)
+	var f driveFile
+	if err := p.getJSON(ctx, op, u, &f); err != nil {
+		return driveFile{}, err
 	}
 	return f, nil
 }
@@ -800,6 +857,186 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 }
 
 // --- optional interfaces ---
+
+// ListTrash implements storage.TrashLister (v0.32.0, trash page):
+// files.list q="trashed=true", paginated. Ref is the file ID —
+// trash operations take IDs, never display paths: resolve()
+// walks by name with trashed=false and cannot find a trashed
+// file. DeletedAt is the file's last-modified time: Drive
+// reports no separate trashed-at timestamp. OriginalPath is
+// rebuilt from the first parent's chain (parentPath); "" when
+// the parent is gone (the UI then restores to the root).
+func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
+	var out []storage.TrashItem
+	pageToken := ""
+	parentCache := map[string]string{}
+	for {
+		u := p.apiBase + "/drive/v3/files?q=" + url.QueryEscape("trashed = true") +
+			"&fields=" + url.QueryEscape("nextPageToken,files("+fileFields+")") +
+			"&pageSize=100"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		var resp struct {
+			NextPageToken string      `json:"nextPageToken"`
+			Files         []driveFile `json:"files"`
+		}
+		if err := p.getJSON(ctx, "ListTrash", u, &resp); err != nil {
+			return nil, err
+		}
+		for _, f := range resp.Files {
+			it := storage.TrashItem{
+				Ref:   f.ID,
+				Name:  f.Name,
+				IsDir: f.MimeType == folderMime,
+				Size:  -1,
+			}
+			if !it.IsDir {
+				it.Size = f.Size
+			}
+			if t, err := time.Parse(time.RFC3339, f.ModifiedTime); err == nil {
+				it.DeletedAt = t
+			}
+			if len(f.Parents) > 0 {
+				if parent, ok := parentCache[f.Parents[0]]; ok {
+					it.OriginalPath = parent
+				} else {
+					parent, err := p.parentDisplayPath(ctx, f.Parents[0], parentCache)
+					if err != nil {
+						return nil, err
+					}
+					parentCache[f.Parents[0]] = parent
+					it.OriginalPath = parent
+				}
+				if it.OriginalPath != "" {
+					if it.OriginalPath == "/" {
+						it.OriginalPath = "/" + f.Name
+					} else {
+						it.OriginalPath = it.OriginalPath + "/" + f.Name
+					}
+				}
+			}
+			out = append(out, it)
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+	return out, nil
+}
+
+// parentDisplayPath rebuilds the display path of a folder ID by
+// walking its parents up to the root ("/Photos"). It returns ""
+// (nil error) when the parent is trashed or gone — the caller
+// then treats the item as parentless and restores it to the
+// root. cache memoises IDs already resolved in this call, so a
+// trash listing with N items in one folder costs one walk, not N.
+func (p *Provider) parentDisplayPath(ctx context.Context, id string, cache map[string]string) (string, error) {
+	if id == "" || id == p.rootID {
+		return "/", nil
+	}
+	if cached, ok := cache[id]; ok {
+		return cached, nil
+	}
+	// Walk up, collecting names, then join. Depth is capped:
+	// a parent cycle (or a path deeper than Drive allows) must
+	// not loop forever.
+	var names []string
+	cur := id
+	for depth := 0; depth < 64; depth++ {
+		f, err := p.getFileRaw(ctx, "ListTrash", cur)
+		if err != nil {
+			// A 404 means the parent is gone (deleted forever
+			// after its child was trashed); any other error is
+			// real and fails the listing.
+			if strings.Contains(err.Error(), "404") {
+				return "", nil
+			}
+			return "", err
+		}
+		if f.Trashed {
+			return "", nil
+		}
+		if f.ID == p.rootID {
+			break
+		}
+		names = append([]string{f.Name}, names...)
+		if len(f.Parents) == 0 {
+			break
+		}
+		cur = f.Parents[0]
+		if cur == p.rootID {
+			break
+		}
+	}
+	joined := "/" + strings.Join(names, "/")
+	cache[id] = joined
+	return joined, nil
+}
+
+// RestoreTrash implements storage.TrashLister: files.update
+// trashed=false. When the original parent is gone (404) or
+// itself trashed, the item is restored to the root instead
+// (addParents/removeParents), per the trash page contract —
+// never failed for a parent the user cannot bring back.
+// restoredToRoot reports that fallback so the UI can say so.
+func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
+	f, err := p.getFileRaw(ctx, "RestoreTrash", ref)
+	if err != nil {
+		return false, err
+	}
+	if !f.Trashed {
+		return false, nil // already out of the trash: nothing to do.
+	}
+	restoreToRoot := false
+	if len(f.Parents) > 0 && f.Parents[0] != p.rootID {
+		parent, err := p.getFileRaw(ctx, "RestoreTrash", f.Parents[0])
+		if err != nil {
+			if strings.Contains(err.Error(), "404") {
+				restoreToRoot = true
+			} else {
+				return false, err
+			}
+		} else if parent.Trashed {
+			restoreToRoot = true
+		}
+	}
+	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(f.ID)
+	if restoreToRoot {
+		u += "?addParents=" + url.QueryEscape(p.rootID) +
+			"&removeParents=" + url.QueryEscape(f.Parents[0])
+	}
+	meta, _ := json.Marshal(map[string]any{"trashed": false})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, u, bytes.NewReader(meta))
+	if err != nil {
+		return false, p.wrap("RestoreTrash", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.do(ctx, "RestoreTrash", req)
+	if err != nil {
+		return false, err
+	}
+	resp.Body.Close()
+	return restoreToRoot, nil
+}
+
+// DeleteTrashForever implements storage.TrashLister: files.delete
+// permanently deletes the item. Irreversible; the app layer asks
+// the user to confirm first.
+func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
+		p.apiBase+"/drive/v3/files/"+url.PathEscape(ref), nil)
+	if err != nil {
+		return p.wrap("DeleteTrashForever", err)
+	}
+	resp, err := p.do(ctx, "DeleteTrashForever", req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
 
 // Search implements storage.Searcher via files.list name contains.
 func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, error) {

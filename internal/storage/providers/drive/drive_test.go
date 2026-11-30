@@ -99,7 +99,7 @@ func (m *mockDrive) nextID() string {
 }
 
 func (m *mockDrive) fileJSON(f *mockFile) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id": f.id, "name": f.name, "mimeType": f.mime,
 		"size": strconv.Itoa(len(f.content)), "modifiedTime": f.modified,
 		"createdTime": "2026-11-23T00:00:00Z", "shared": true,
@@ -107,6 +107,10 @@ func (m *mockDrive) fileJSON(f *mockFile) map[string]any {
 		"webViewLink":   "https://drive.google.com/file/d/" + f.id + "/view",
 		"thumbnailLink": "https://drive.google.com/thumbnail?id=" + f.id,
 	}
+	if f.parent != "" {
+		out["parents"] = []string{f.parent}
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -114,12 +118,14 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// matchQuery handles the two query shapes the driver sends:
+// matchQuery handles the query shapes the driver sends:
 // "name = 'x' and 'parent' in parents and trashed = false"
 // "'parent' in parents and trashed = false"
 // "name contains 'x' and trashed = false"
+// "trashed = true" (ListTrash: only trashed files match)
 func (m *mockDrive) matchQuery(q string) []*mockFile {
 	var out []*mockFile
+	trashedOnly := strings.Contains(q, "trashed = true")
 	nameEq := ""
 	if i := strings.Index(q, "name = '"); i >= 0 {
 		rest := q[i+len("name = '"):]
@@ -142,7 +148,14 @@ func (m *mockDrive) matchQuery(q string) []*mockFile {
 		}
 	}
 	for _, f := range m.files {
-		if f.trashed || f.id == "root" {
+		if f.id == "root" {
+			continue
+		}
+		if trashedOnly {
+			if !f.trashed {
+				continue
+			}
+		} else if f.trashed {
 			continue
 		}
 		if nameEq != "" && f.name != nameEq {
@@ -265,14 +278,23 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(p, "/drive/v3/files/")
 		id = strings.SplitN(id, "/", 2)[0]
 		f := m.files[id]
-		if f == nil || f.trashed {
+		if f == nil {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
 			return
 		}
 		switch r.Method {
 		case http.MethodGet:
+			// Media (export/download) of a trashed file is a
+			// 404, like the real API. Metadata GETs answer even
+			// for trashed files: the driver's getFileRaw (trash
+			// operations) reads them, and getFile rejects
+			// trashed files itself.
 			if r.URL.Query().Get("alt") == "media" {
+				if f.trashed {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
 				_, _ = w.Write(f.content)
 				return
 			}
@@ -286,7 +308,16 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 			if t, ok := meta["trashed"].(bool); ok {
 				f.trashed = t
 			}
+			// Restore-to-root passes addParents/removeParents
+			// as query params (files.update semantics).
+			if add := r.URL.Query().Get("addParents"); add != "" {
+				f.parent = add
+			}
 			writeJSON(w, m.fileJSON(f))
+		case http.MethodDelete:
+			// Permanent delete (DeleteTrashForever).
+			delete(m.files, id)
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
@@ -462,6 +493,189 @@ func TestDriveContractAgainstMock(t *testing.T) {
 	p, srv := newTestProvider(t)
 	defer srv.Close()
 	contracttest.Run(t, func() (storage.Provider, error) { return p, nil })
+}
+
+// TestDriveTrash (v0.32.0): ListTrash lists trashed files with
+// their original path, RestoreTrash brings one back (to the root
+// when its parent is trashed), DeleteTrashForever removes one
+// for good. Seeded through the driver itself (Mkdir / Upload /
+// Delete), so the trash round-trip runs end to end against the
+// mock.
+func TestDriveTrash(t *testing.T) {
+	md := newMockDrive()
+	srv := httptest.NewServer(http.HandlerFunc(md.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	ctx := t.Context()
+	if !p.Caps().SupportsTrashList {
+		t.Fatalf("Caps must claim SupportsTrashList")
+	}
+	if err := p.Mkdir(ctx, "photos"); err != nil {
+		t.Fatalf("Mkdir photos: %v", err)
+	}
+	if _, err := p.Upload(ctx, "photos/a.jpg", strings.NewReader("A"), 1); err != nil {
+		t.Fatalf("Upload a.jpg: %v", err)
+	}
+	if _, err := p.Upload(ctx, "b.txt", strings.NewReader("B"), 1); err != nil {
+		t.Fatalf("Upload b.txt: %v", err)
+	}
+	if err := p.Mkdir(ctx, "gone"); err != nil {
+		t.Fatalf("Mkdir gone: %v", err)
+	}
+	if _, err := p.Upload(ctx, "gone/x.txt", strings.NewReader("X"), 1); err != nil {
+		t.Fatalf("Upload x.txt: %v", err)
+	}
+
+	// Trash a.jpg and x.txt; the list shows both, with the
+	// original path rebuilt from the parent chain.
+	if err := p.Delete(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Delete a.jpg: %v", err)
+	}
+	if err := p.Delete(ctx, "gone/x.txt"); err != nil {
+		t.Fatalf("Delete x.txt: %v", err)
+	}
+	items, err := p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListTrash: got %d items, want 2", len(items))
+	}
+	byName := map[string]storage.TrashItem{}
+	for _, it := range items {
+		byName[it.Name] = it
+	}
+	a := byName["a.jpg"]
+	if a.OriginalPath != "/photos/a.jpg" || a.IsDir || a.Size != 1 {
+		t.Fatalf("a.jpg trash item: got %+v, want OriginalPath /photos/a.jpg, file, size 1", a)
+	}
+	if a.DeletedAt.IsZero() {
+		t.Fatalf("a.jpg trash item: DeletedAt must be set (last-modified time)")
+	}
+
+	// Restore a.jpg to its original location.
+	toRoot, err := p.RestoreTrash(ctx, a.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash a.jpg: %v", err)
+	}
+	if toRoot {
+		t.Fatalf("RestoreTrash a.jpg: restoredToRoot must be false (parent is fine)")
+	}
+	if _, err := p.Stat(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Stat after restore: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after restore: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "x.txt" {
+		t.Fatalf("ListTrash after restore: got %+v, want only x.txt", items)
+	}
+
+	// Parent gone: trash the "gone" folder, then restoring x.txt
+	// must land it in the root instead of failing.
+	if err := p.Delete(ctx, "gone"); err != nil {
+		t.Fatalf("Delete gone folder: %v", err)
+	}
+	x := byName["x.txt"]
+	toRoot, err = p.RestoreTrash(ctx, x.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash x.txt: %v", err)
+	}
+	if !toRoot {
+		t.Fatalf("RestoreTrash x.txt: restoredToRoot must be true (parent is trashed)")
+	}
+	if _, err := p.Stat(ctx, "x.txt"); err != nil {
+		t.Fatalf("Stat x.txt at root after restore: %v", err)
+	}
+	if _, err := p.Stat(ctx, "gone/x.txt"); err == nil {
+		t.Fatalf("Stat gone/x.txt after root restore: want an error")
+	}
+
+	// Permanent delete: the "gone" folder is empty now (x.txt
+	// moved out) — delete it forever too — then trash b.txt,
+	// delete it forever, and it is gone from the trash and from
+	// the drive.
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	for _, it := range items {
+		if it.Name == "gone" {
+			if err := p.DeleteTrashForever(ctx, it.Ref); err != nil {
+				t.Fatalf("DeleteTrashForever gone folder: %v", err)
+			}
+		}
+	}
+	if err := p.Delete(ctx, "b.txt"); err != nil {
+		t.Fatalf("Delete b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "b.txt" {
+		t.Fatalf("ListTrash before permanent delete: got %+v, want only b.txt", items)
+	}
+	if err := p.DeleteTrashForever(ctx, items[0].Ref); err != nil {
+		t.Fatalf("DeleteTrashForever b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after permanent delete: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash after permanent delete: got %+v, want empty", items)
+	}
+	if _, err := p.Stat(ctx, "b.txt"); err == nil {
+		t.Fatalf("Stat b.txt after permanent delete: want an error")
+	}
+}
+
+// TestDriveStatByID (v0.32.0): looking a file up by its Drive
+// file ID returns the CURRENT path after a rename, and a
+// trashed ID is storage.ErrNotFound — the lookup favorites /
+// recents use to stay rename-proof on ID-based mounts.
+func TestDriveStatByID(t *testing.T) {
+	p, srv := newTestProvider(t)
+	defer srv.Close()
+	ctx := t.Context()
+	if err := p.Mkdir(ctx, "docs"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := p.Upload(ctx, "docs/a.txt", strings.NewReader("A"), 1); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	nodes, err := p.List(ctx, "docs")
+	if err != nil || len(nodes) != 1 {
+		t.Fatalf("List docs: %v, %d nodes", err, len(nodes))
+	}
+	id := nodes[0].Ref
+	if id == "" || id == "docs/a.txt" {
+		t.Fatalf("List node Ref: got %q, want a Drive file ID", id)
+	}
+	if err := p.Rename(ctx, "docs/a.txt", "docs/b.txt"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	got, err := p.StatByID(ctx, id)
+	if err != nil {
+		t.Fatalf("StatByID after rename: %v", err)
+	}
+	if got.Path != "/docs/b.txt" || got.Name != "b.txt" {
+		t.Fatalf("StatByID after rename: got Path=%q Name=%q, want /docs/b.txt b.txt", got.Path, got.Name)
+	}
+	if _, err := p.StatByID(ctx, "no-such-id"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("StatByID missing: err=%v, want storage.ErrNotFound", err)
+	}
+	if err := p.Delete(ctx, "docs/b.txt"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := p.StatByID(ctx, id); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("StatByID trashed: err=%v, want storage.ErrNotFound", err)
+	}
 }
 
 func TestDriveSearchShareDelta(t *testing.T) {

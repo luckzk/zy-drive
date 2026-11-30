@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+// Favorites page (v0.32.0, local only): stars live on this
+// machine, never synced to any cloud. Rows come from
+// ListFavorites; valid=false means the live Stat proved the
+// file gone ("原文件已不在") — the row is greyed, offers only
+// "移除", and the header offers one-click cleanup when any
+// invalid row exists. Clicking a valid row jumps to the file's
+// mount / directory and selects it; the "打开" button opens the
+// file itself (previewable files in the fullscreen overlay, the
+// rest in the system app).
+import { useEffect, useMemo, useState } from 'react'
+import type { FavoriteItem, Mount } from '../mygo'
+import { api, friendlyError } from '../api/client'
+import { formatTime } from '../lib/format'
+import { parentDirOf, type LocateTarget } from '../lib/locate'
+import { Skeleton } from '../components/motion'
+import { FileTypeIcon } from '../components/icons'
+import StarButton from '../components/StarButton'
+
+export default function FavoritesPage({
+  mounts,
+  onToast,
+  onLocate,
+}: {
+  mounts: Mount[]
+  onToast: (message: string) => void
+  onLocate: (item: LocateTarget, openFile: boolean) => void
+}) {
+  const [items, setItems] = useState<FavoriteItem[] | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const [busyRef, setBusyRef] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    setError(null)
+    api
+      .listFavorites()
+      .then((rows) => {
+        if (cancelled) return
+        setItems(rows)
+        setLoading(false)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        console.error('[favorites] list failed', e)
+        setError(friendlyError(e))
+        setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reloadNonce])
+
+  const mountName = (mountId: string) => mounts.find((m) => m.id === mountId)?.displayName ?? '未知网盘'
+  const hasInvalid = useMemo(() => (items ?? []).some((x) => !x.valid), [items])
+
+  const removeOne = async (item: FavoriteItem) => {
+    if (busyRef) return
+    setBusyRef(item.ref)
+    try {
+      await api.unfavorite(item.mountId, item.ref)
+      setItems((prev) => (prev ?? []).filter((x) => !(x.mountId === item.mountId && x.ref === item.ref)))
+      onToast(item.valid ? '已取消收藏' : '已移除这条失效收藏')
+    } catch (e) {
+      console.error('[favorites] unfavorite failed', item.mountId, item.ref, e)
+      onToast(friendlyError(e))
+    } finally {
+      setBusyRef(null)
+    }
+  }
+
+  const cleanupInvalid = async () => {
+    if (busyRef) return
+    setBusyRef('__cleanup__')
+    try {
+      const n = await api.cleanupInvalidFavorites()
+      setReloadNonce((v) => v + 1)
+      onToast(`已清理 ${n} 个失效收藏`)
+    } catch (e) {
+      console.error('[favorites] cleanup failed', e)
+      onToast(friendlyError(e))
+    } finally {
+      setBusyRef(null)
+    }
+  }
+
+  return (
+    <div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
+        <h1 style={{ margin: 0 }}>收藏</h1>
+        {items && <span className="muted" style={{ fontSize: 13 }}>共 {items.length} 个</span>}
+        <span style={{ flex: 1 }} />
+        {hasInvalid && (
+          <button className="btn btn-sm" disabled={busyRef !== null} onClick={() => void cleanupInvalid()}>
+            清理失效收藏
+          </button>
+        )}
+      </div>
+      <p className="muted" style={{ fontSize: 13, margin: '0 0 12px' }}>
+        收藏只记在这台电脑上，不同步到网盘。文件改名或被删之后，失效的会标出来，可以一键清理。
+      </p>
+
+      {loading ? (
+        <div style={{ display: 'grid', gap: 8 }}>
+          {[0, 1, 2, 3].map((i) => (
+            <Skeleton key={i} height={36} />
+          ))}
+        </div>
+      ) : error ? (
+        <div>
+          <div className="error-box">{error}</div>
+          <button className="btn" onClick={() => setReloadNonce((n) => n + 1)}>
+            重试
+          </button>
+        </div>
+      ) : items !== null && items.length === 0 ? (
+        <div className="empty">
+          <h2>还没有收藏</h2>
+          <p>在文件列表里点文件右边的星星，收藏的文件会出现在这里。</p>
+        </div>
+      ) : (
+        items && (
+          <table className="file-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>所在网盘</th>
+                <th>所在位置</th>
+                <th>收藏时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => {
+                const key = `${item.mountId}\n${item.ref}`
+                return (
+                  <tr
+                    key={key}
+                    className={item.valid ? undefined : 'gone'}
+                    style={{ cursor: item.valid ? 'pointer' : 'default' }}
+                    onClick={() => {
+                      if (item.valid) onLocate({ mountId: item.mountId, ref: item.ref, path: item.path, isDir: item.isDir }, false)
+                    }}
+                  >
+                    <td>
+                      <span className="row-name">
+                        <FileTypeIcon name={item.name} isDir={item.isDir} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.name}>
+                          {item.name}
+                        </span>
+                        {!item.valid && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>原文件已不在</span>}
+                      </span>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <span className="badge">{mountName(item.mountId)}</span>
+                    </td>
+                    <td style={{ maxWidth: 0 }}>
+                      <span
+                        className="muted"
+                        style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        title={parentDirOf(item.path)}
+                      >
+                        {parentDirOf(item.path)}
+                      </span>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{formatTime(item.addedAt)}</td>
+                    <td style={{ whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
+                      {item.valid ? (
+                        <>
+                          <StarButton faved onToggle={() => void removeOne(item)} />{' '}
+                          <button
+                            className="btn btn-sm"
+                            disabled={busyRef !== null}
+                            onClick={() => onLocate({ mountId: item.mountId, ref: item.ref, path: item.path, isDir: item.isDir }, true)}
+                          >
+                            打开
+                          </button>
+                        </>
+                      ) : (
+                        <button className="btn btn-sm" disabled={busyRef !== null} onClick={() => void removeOne(item)}>
+                          移除
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )
+      )}
+    </div>
+  )
+}

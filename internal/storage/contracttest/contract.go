@@ -123,6 +123,8 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 // way: only Dropbox and pCloud have a list-all-links call, so
 // only they may claim it — a driver that claims the list without
 // the method would put a dead mount in the share page's sidebar.
+// v0.32.0 adds SupportsTrashList / storage.TrashLister the same
+// way: only Google Drive and OneDrive have a list-trash call.
 func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	t.Helper()
 	caps := p.Caps()
@@ -145,6 +147,10 @@ func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	if _, ok := any(p).(storage.ShareLister); ok != caps.SupportsShareList {
 		t.Fatalf("contract: %T Caps.SupportsShareList=%v but ShareLister implemented=%v",
 			p, caps.SupportsShareList, ok)
+	}
+	if _, ok := any(p).(storage.TrashLister); ok != caps.SupportsTrashList {
+		t.Fatalf("contract: %T Caps.SupportsTrashList=%v but TrashLister implemented=%v",
+			p, caps.SupportsTrashList, ok)
 	}
 	if _, ok := any(p).(storage.Presigner); ok != caps.SupportsPresignedURL {
 		t.Fatalf("contract: %T Caps.SupportsPresignedURL=%v but Presigner implemented=%v",

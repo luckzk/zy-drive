@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+// contextMenu — the pure builder for the file-list right-click
+// menu (v0.32.0). Extracted from FileBrowser.menuItems so the
+// menu's labels and order are unit-testable without rendering
+// React: the demo-phase probe never managed to click the
+// "收藏/取消收藏" item, so this builder is covered by
+// frontend/tests/contextMenu.test.mjs (Node 24 node:test), which
+// asserts the favorite item exists and sits between "重命名" and
+// "删除". FileBrowser delegates to this function — the menu has
+// exactly one construction site, never two that can drift apart.
+//
+// The builder only decides labels, order and separators from its
+// inputs; every action stays a caller-supplied callback, so the
+// function is pure for test purposes (same inputs → same labels).
+import type { ContextMenuEntry } from '../components/ContextMenu'
+
+/** The per-row facts the menu needs: identity + kind only. */
+export interface FileMenuTarget {
+  ref: string
+  name: string
+  isDir: boolean
+}
+
+/** One callback per menu action; the caller wires them to its own handlers. */
+export interface FileMenuActions {
+  open: () => void
+  preview: () => void
+  download: () => void
+  copyTo: () => void
+  moveTo: () => void
+  rename: () => void
+  toggleFavorite: () => void
+  remove: () => void
+  reveal: () => void
+  systemOpen: () => void
+  details: () => void
+  versions: () => void
+}
+
+export function buildFileContextMenuItems(opts: {
+  targets: FileMenuTarget[]
+  /** current favorite state of the single target (ignored for multi-select) */
+  favorite: boolean
+  canRename: boolean
+  canDelete: boolean
+  supportsVersions: boolean
+  /** OS-appropriate "show in file manager" wording (PreviewPane.revealLabel()); passed in so the builder stays pure. */
+  revealLabel: string
+  actions: FileMenuActions
+}): ContextMenuEntry[] {
+  const { targets, favorite, canRename, canDelete, supportsVersions, revealLabel, actions: a } = opts
+  const single = targets.length === 1 ? targets[0] : null
+  const items: ContextMenuEntry[] = []
+  if (single) {
+    items.push({ label: '打开', onClick: a.open })
+    if (!single.isDir) items.push({ label: '预览', onClick: a.preview })
+  }
+  items.push({ label: '下载', onClick: a.download })
+  items.push({ label: '复制到…', onClick: a.copyTo })
+  items.push({ label: '移动到…', onClick: a.moveTo })
+  if (single && canRename) {
+    items.push({ label: '重命名', onClick: a.rename })
+  }
+  // v0.32.0: favorite toggle — single-file only, same group as
+  // rename, directly after it and before delete.
+  if (single) {
+    items.push({ label: favorite ? '取消收藏' : '收藏', onClick: a.toggleFavorite })
+  }
+  if (canDelete) {
+    items.push({ label: '删除', danger: true, onClick: a.remove })
+  }
+  if (single && !single.isDir) {
+    items.push('sep')
+    items.push({ label: revealLabel, onClick: a.reveal })
+    items.push({ label: '用系统应用打开', onClick: a.systemOpen })
+  }
+  if (single) {
+    items.push('sep')
+    items.push({ label: '详情', onClick: a.details })
+    if (!single.isDir && supportsVersions) {
+      items.push({ label: '历史版本…', onClick: a.versions })
+    }
+  }
+  return items
+}

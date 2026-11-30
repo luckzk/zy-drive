@@ -393,6 +393,43 @@ var migrations = []string{
 	// Default '' (unknown): rows written before this column
 	// existed simply report no update time.
 	`ALTER TABLE nodes ADD COLUMN indexed_at TEXT NOT NULL DEFAULT ''`,
+	// v54 (2026-11-30, v0.32.0 favorites): the local favorites
+	// table. Favorites are a desktop-only feature (never synced):
+	// one row per starred file, keyed by (mount_id, ref) so two
+	// accounts on the same provider never share a star. path /
+	// name are the display values at star time; ListFavorites
+	// re-Stats each row and reports whether the file is still
+	// there (see internal/app/favorites.go). ref is the
+	// driver-native ref — a path for path-based providers, an
+	// ID for ID-based ones — so a rename breaks path-based rows
+	// (marked invalid) and leaves ID-based rows valid.
+	`CREATE TABLE IF NOT EXISTS favorites (
+		mount_id TEXT NOT NULL,
+		ref TEXT NOT NULL,
+		path TEXT NOT NULL DEFAULT '',
+		name TEXT NOT NULL DEFAULT '',
+		is_dir INTEGER NOT NULL DEFAULT 0,
+		added_at TEXT NOT NULL,
+		PRIMARY KEY (mount_id, ref)
+	)`,
+	// v55 (2026-11-30, v0.32.0 recents): the local "recently
+	// used" table, same desktop-only discipline as favorites.
+	// One row per file the user personally opened / previewed /
+	// uploaded / downloaded / renamed (upsert on last_opened_at);
+	// sync runs never write here. kind names the action
+	// ("open" / "preview" / "upload" / "download" / "rename").
+	// ListRecents takes the newest 50 by last_opened_at and
+	// re-Stats each row like favorites do.
+	`CREATE TABLE IF NOT EXISTS recents (
+		mount_id TEXT NOT NULL,
+		ref TEXT NOT NULL,
+		name TEXT NOT NULL DEFAULT '',
+		kind TEXT NOT NULL DEFAULT 'open',
+		size INTEGER NOT NULL DEFAULT -1,
+		is_dir INTEGER NOT NULL DEFAULT 0,
+		last_opened_at TEXT NOT NULL,
+		PRIMARY KEY (mount_id, ref)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.
