@@ -84,3 +84,91 @@ func TestCountMountRefs(t *testing.T) {
 		t.Fatalf("refs(mnt-a, except job-2) = %d, want 1", n)
 	}
 }
+
+func TestSaveManifestIfNewerRefusesOlderBundle(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	newer := &PackageManifest{
+		JobID: "job-1", BundleFile: "/b/job-1.json",
+		ExportedAt: time.Now().UTC(), ReceivedAt: time.Now().UTC(),
+		BundleSHA256: "new-sha", MountIDs: []string{"mnt-a"}, Scope: "task",
+	}
+	if ok, err := db.SaveManifestIfNewer(newer); err != nil || !ok {
+		t.Fatalf("SaveManifestIfNewer(newer) = %v, %v, want written", ok, err)
+	}
+	older := &PackageManifest{
+		JobID: "job-1", BundleFile: "/b/job-1-old.json",
+		ExportedAt: time.Now().UTC().Add(-time.Hour), ReceivedAt: time.Now().UTC(),
+		BundleSHA256: "old-sha", MountIDs: []string{"mnt-a"}, Scope: "agent",
+	}
+	if ok, err := db.SaveManifestIfNewer(older); err != nil || ok {
+		t.Fatalf("SaveManifestIfNewer(older) = %v, %v, want refused", ok, err)
+	}
+	got, err := db.GetManifest("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BundleSHA256 != "new-sha" || got.Scope != "task" {
+		t.Fatalf("manifest = %+v, want the newer row kept (sha new-sha, scope task)", got)
+	}
+	// Same timestamp is not older: a re-push at the same second writes.
+	same := &PackageManifest{
+		JobID: "job-1", BundleFile: "/b/job-1.json",
+		ExportedAt: newer.ExportedAt, ReceivedAt: time.Now().UTC(),
+		BundleSHA256: "same-sha", MountIDs: []string{"mnt-a"}, Scope: "task",
+	}
+	if ok, err := db.SaveManifestIfNewer(same); err != nil || !ok {
+		t.Fatalf("SaveManifestIfNewer(same time) = %v, %v, want written", ok, err)
+	}
+}
+
+func TestPendingCleanupBackoffAndExpiry(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SavePendingCleanup("job-1", "/tmp/stale.json", "delete failed"); err != nil {
+		t.Fatal(err)
+	}
+	items, err := db.ListPendingCleanups()
+	if err != nil || len(items) != 1 {
+		t.Fatalf("pending = %+v, %v, want 1", items, err)
+	}
+	c := items[0]
+	if c.Attempts != 0 || !c.NextRetryAt.IsZero() {
+		t.Fatalf("fresh row = attempts %d nextRetry %v, want 0/zero", c.Attempts, c.NextRetryAt)
+	}
+	if c.ExpiresAt.Sub(c.CreatedAt) != PendingCleanupMaxAge {
+		t.Fatalf("expires %v, want created + %v", c.ExpiresAt, PendingCleanupMaxAge)
+	}
+	// A re-save only refreshes the reason: attempts, timing and
+	// expiry are preserved, so a failing file cannot reset its
+	// own backoff by being re-queued.
+	if _, err := db.BumpPendingCleanup("job-1", "/tmp/stale.json", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SavePendingCleanup("job-1", "/tmp/stale.json", "failed again"); err != nil {
+		t.Fatal(err)
+	}
+	items, _ = db.ListPendingCleanups()
+	if items[0].Attempts != 1 || items[0].Reason != "failed again" {
+		t.Fatalf("re-saved row = %+v, want attempts 1 + new reason", items[0])
+	}
+	if items[0].NextRetryAt.IsZero() {
+		t.Fatal("re-save must preserve the next-retry time")
+	}
+	// Backoff: 1h, 2h, 4h, … capped at 24h.
+	if got := PendingCleanupBackoff(1); got != time.Hour {
+		t.Fatalf("backoff(1) = %v, want 1h", got)
+	}
+	if got := PendingCleanupBackoff(3); got != 4*time.Hour {
+		t.Fatalf("backoff(3) = %v, want 4h", got)
+	}
+	if got := PendingCleanupBackoff(99); got != PendingCleanupMaxBackoff {
+		t.Fatalf("backoff(99) = %v, want %v", got, PendingCleanupMaxBackoff)
+	}
+}

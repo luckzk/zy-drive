@@ -38,7 +38,8 @@ func (a *App) Download(ctx context.Context, mountID, ref, localPath string) erro
 	partPath := localPath + ".part"
 	f, err := os.Create(partPath)
 	if err != nil {
-		return err
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, err)
+		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), err))
 	}
 	_, copyErr := io.Copy(f, rc)
 	closeErr := f.Close()
@@ -49,11 +50,13 @@ func (a *App) Download(ctx context.Context, mountID, ref, localPath string) erro
 	}
 	if closeErr != nil {
 		_ = os.Remove(partPath)
-		return closeErr
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, closeErr)
+		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), closeErr))
 	}
 	if err := os.Rename(partPath, localPath); err != nil {
 		_ = os.Remove(partPath)
-		return err
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, err)
+		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), err))
 	}
 	return nil
 }
@@ -69,12 +72,14 @@ func (a *App) Upload(ctx context.Context, mountID, ref, localPath string) (domai
 	}
 	f, err := os.Open(localPath)
 	if err != nil {
-		return domain.Node{}, err
+		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, ref, err)
+		return domain.Node{}, fmt.Errorf("app: %s", humanCloudError("上传", providerKindOf(a, mountID), err))
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return domain.Node{}, err
+		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, ref, err)
+		return domain.Node{}, fmt.Errorf("app: %s", humanCloudError("上传", providerKindOf(a, mountID), err))
 	}
 	if ru, ok := p.(storage.ResumableUploader); ok {
 		node, err := ru.UploadResumable(ctx, ref, f, st.Size())
@@ -561,11 +566,24 @@ type resumeSnapshot struct {
 // dock shows it and it survives a restart). Best-effort by
 // design: any failure — no DB, no session row, a load error, a
 // non-resumable session, or a session owned by another driver —
-// silently leaves every resume field at zero/false and returns
-// false, so filling can never block the upload itself.
+// leaves the upload itself untouched. But "leaves the upload
+// untouched" is not "leaves the display untouched": every skip
+// clears the transfer's stale resume fields (see
+// clearResumeSnapshot), so a previous attempt's Resumed=true /
+// DoneParts / TotalParts can never survive into an attempt that
+// has no usable session (or takes the plain path).
 // SessionID is the LOCAL session key (e.g. "drime-<sha256>"),
 // never s.RemoteID: that is the server-side handle and must
 // never enter a Transfer record.
+//
+// A session only counts when it could actually resume: it must
+// not be past ExpiresAt, must carry the server handle (RemoteID),
+// must be for this exact file size (TotalSize == t.Size), and
+// its PartSize must match the destination driver's current part
+// size (Box excepted: Box picks the part size per session
+// server-side, so its Caps.MinPartSize is only a typical value,
+// not the session's geometry — the driver itself reconciles
+// PartSize against the live session instead).
 func (a *App) recordResumeSnapshot(t *domain.Transfer, done int64) (resumeSnapshot, bool) {
 	if a == nil || a.DB == nil || a.Queue == nil {
 		return resumeSnapshot{}, false
@@ -575,13 +593,42 @@ func (a *App) recordResumeSnapshot(t *domain.Transfer, done int64) (resumeSnapsh
 	}
 	s, err := a.DB.LoadSession(t.DstMount, t.DstRef, t.Size)
 	if err != nil || s == nil || s.ID == "" || !s.IsResumable() {
+		a.clearResumeSnapshot(t)
 		return resumeSnapshot{}, false
 	}
 	// Only a session owned by this destination's driver may be
 	// reported: "" is a pre-v0.23.0 legacy row (Drime) and is
 	// accepted, anything else must match the mount's provider.
-	if kind := providerKindOf(a, t.DstMount); s.Provider != "" && string(kind) != s.Provider {
+	kind := providerKindOf(a, t.DstMount)
+	if s.Provider != "" && string(kind) != s.Provider {
+		a.clearResumeSnapshot(t)
 		return resumeSnapshot{}, false
+	}
+	// A session that could never resume must not seed the
+	// display: expired, no server handle, a size that is not
+	// this file's, or a part size from another driver/build.
+	// Each of these clears the stale fields and returns false.
+	if s.ExpiresAt != nil && time.Now().After(*s.ExpiresAt) {
+		a.clearResumeSnapshot(t)
+		return resumeSnapshot{}, false
+	}
+	if s.RemoteID == "" {
+		a.clearResumeSnapshot(t)
+		return resumeSnapshot{}, false
+	}
+	if s.TotalSize != t.Size {
+		a.clearResumeSnapshot(t)
+		return resumeSnapshot{}, false
+	}
+	if s.PartSize <= 0 {
+		a.clearResumeSnapshot(t)
+		return resumeSnapshot{}, false
+	}
+	if kind != domain.ProviderBox {
+		if m, merr := a.MountByID(t.DstMount); merr == nil && m != nil && m.Caps.MinPartSize > 0 && s.PartSize != m.Caps.MinPartSize {
+			a.clearResumeSnapshot(t)
+			return resumeSnapshot{}, false
+		}
 	}
 	doneParts := 0
 	for _, p := range s.Parts {
@@ -599,6 +646,22 @@ func (a *App) recordResumeSnapshot(t *domain.Transfer, done int64) (resumeSnapsh
 	}
 	a.Queue.RecordResume(t.ID, snap.sessionID, snap.doneParts, snap.totalParts, snap.partSize, snap.resumedBytes, snap.resumed)
 	return snap, true
+}
+
+// clearResumeSnapshot zeroes the transfer's resume display
+// fields (session, part counts, confirmed bytes, resumed flag)
+// and persists the zeroed state, so a stale snapshot from a
+// previous attempt never outlives the session it described.
+// It is a no-op when the fields are already zero, so a fresh
+// first attempt costs no extra write.
+func (a *App) clearResumeSnapshot(t *domain.Transfer) {
+	if a == nil || a.Queue == nil || t == nil {
+		return
+	}
+	if t.SessionID == "" && t.DoneParts == 0 && t.TotalParts == 0 && t.PartSize == 0 && t.ResumedBytes == 0 && !t.Resumed {
+		return
+	}
+	a.Queue.RecordResume(t.ID, "", 0, 0, 0, 0, false)
 }
 
 func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func(done, speedBps int64)) error {
@@ -782,7 +845,11 @@ func (p *progressReader) Read(b []byte) (int, error) {
 // path. Read is deliberately uncounted: verification reads are
 // local disk reads, not uploads, and counting them would push the
 // bar past the file size (done already starts at the confirmed
-// bytes). Seek passes through to the underlying file.
+// bytes). Seek passes through to the underlying file, and so does
+// Stat: drivers read the file's mtime through it for the resume
+// fingerprint, so the queue path (which always wraps the local
+// file in this reader) keeps a real mtime instead of the zero
+// time.
 type resumableReader struct {
 	rs      storage.SeekableSource
 	report  func(done, speedBps int64)
@@ -799,6 +866,21 @@ func newResumableReader(rs storage.SeekableSource, report func(done, speedBps in
 
 func (r *resumableReader) Read(b []byte) (int, error) {
 	return r.rs.Read(b)
+}
+
+// Stat forwards to the underlying source when it can report
+// file info (a *os.File does). Drivers use it for the resume
+// fingerprint's mtime: without this, the queue path wrapped
+// every local file in a resumableReader that hid the mtime, so
+// the fingerprint's mtime component was always the zero time
+// and a same-size edit outside the fingerprinted head went
+// unnoticed. A source that cannot Stat (e.g. a bytes.Reader in
+// tests) reports an error instead of a fake zero time.
+func (r *resumableReader) Stat() (os.FileInfo, error) {
+	if st, ok := r.rs.(interface{ Stat() (os.FileInfo, error) }); ok {
+		return st.Stat()
+	}
+	return nil, fmt.Errorf("resumableReader: underlying source cannot Stat")
 }
 
 func (r *resumableReader) ReadAt(b []byte, off int64) (int, error) {

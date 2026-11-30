@@ -61,6 +61,57 @@ func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 	return nil
 }
 
+// UpdateSyncJobIfExists updates one sync job, but only when its
+// row still exists (B5): a plain UPDATE, never an upsert. It
+// reports whether a row was actually updated. The runner's
+// markJobRun uses this instead of SaveSyncJob, so a job deleted
+// mid-run can never be resurrected by a write-back landing after
+// the DELETE — the check and the write are one statement, with no
+// TOCTOU window between them.
+func (db *DB) UpdateSyncJobIfExists(j *domain.SyncJob) (bool, error) {
+	excludeJSON, err := json.Marshal(j.Exclude)
+	if err != nil {
+		return false, fmt.Errorf("cache: save sync job: %w", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	var lastRun, nextRun *string
+	if j.LastRunAt != nil {
+		s := j.LastRunAt.UTC().Format(time.RFC3339)
+		lastRun = &s
+	}
+	if j.NextRunAt != nil {
+		s := j.NextRunAt.UTC().Format(time.RFC3339)
+		nextRun = &s
+	}
+	var deleteEnabled *int
+	if j.DeleteEnabled != nil {
+		v := 0
+		if *j.DeleteEnabled {
+			v = 1
+		}
+		deleteEnabled = &v
+	}
+	res, err := db.SQL.Exec(`UPDATE sync_jobs SET
+			name=?, src_mount=?, src_ref=?, dst_mount=?, dst_ref=?,
+			direction=?, compare=?, exclude_json=?, schedule=?,
+			run_on=?, agent_id=?, enabled=?, last_run_at=?,
+			last_run_ok=?, next_run_at=?, updated_at=?,
+			delete_enabled=?
+		WHERE id = ?`,
+		j.Name, j.SrcMount, j.SrcRef, j.DstMount, j.DstRef,
+		string(j.Direction), string(j.Compare), string(excludeJSON),
+		j.Schedule, string(j.RunOn), j.AgentID, boolToInt(j.Enabled),
+		lastRun, boolToInt(j.LastRunOK), nextRun, now, deleteEnabled, j.ID)
+	if err != nil {
+		return false, fmt.Errorf("cache: save sync job: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("cache: save sync job: %w", err)
+	}
+	return n > 0, nil
+}
+
 // ListSyncJobs returns saved jobs in creation order.
 func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 	rows, err := db.SQL.Query(`SELECT id, name, src_mount, src_ref,

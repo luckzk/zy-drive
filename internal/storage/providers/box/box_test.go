@@ -61,14 +61,26 @@ type mockBox struct {
 	// a real commit; nextSessionExpiresAt overrides the expiry
 	// of the next created session (zero = +7d); abortCount counts
 	// DELETE session calls; lastSessionID is the most recently
-	// created session id.
-	partPUTs             int
-	failPartPUTsAfter    int
-	abortCount           int
-	commit202Remaining   int
-	commitAttempts       int
-	nextSessionExpiresAt time.Time
-	lastSessionID        string
+	// created session id. failPartPUT404Once answers the next
+	// part PUT with 404 (R10: the driver must treat it as
+	// session-gone and rebuild inline); nextSessionExpiresRaw,
+	// when set, is the session_expires_at of the next created
+	// session verbatim (R10: an unparsable value must get the
+	// conservative 7-day default, never a nil expiry).
+	partPUTs              int
+	failPartPUTsAfter     int
+	failPartPUT404Once    bool
+	abortCount            int
+	commit202Remaining    int
+	commitAttempts        int
+	nextSessionExpiresAt  time.Time
+	nextSessionExpiresRaw string
+	lastSessionID         string
+	// sharePUTOmitsLink makes the Share PUT answer without
+	// shared_link even when fields=shared_link was asked for, so
+	// the fallback GET path is exercised (real Box only returns
+	// shared_link when the fields query asks for it).
+	sharePUTOmitsLink bool
 }
 
 func newMockBox() *mockBox {
@@ -363,6 +375,8 @@ func (m *mockBox) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if expiresAt.IsZero() {
 		expiresAt = time.Now().Add(7 * 24 * time.Hour)
 	}
+	expiresRaw := m.nextSessionExpiresRaw
+	m.nextSessionExpiresRaw = ""
 	m.lastSessionID = id
 	// Fixed 8 MiB part size, like production.
 	m.sessions[id] = &mockSession{
@@ -371,9 +385,13 @@ func (m *mockBox) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		expiresAt: expiresAt,
 	}
 	totalParts := int((body.FileSize + (8 << 20) - 1) / (8 << 20))
+	expiryStr := expiresAt.Format(time.RFC3339)
+	if expiresRaw != "" {
+		expiryStr = expiresRaw
+	}
 	m.writeJSON(w, http.StatusCreated, map[string]any{
 		"id": id, "part_size": 8 << 20, "total_parts": totalParts,
-		"session_expires_at": expiresAt.Format(time.RFC3339),
+		"session_expires_at": expiryStr,
 	})
 }
 
@@ -452,7 +470,13 @@ func (m *mockBox) handlePutPart(w http.ResponseWriter, r *http.Request) {
 	m.partPUTs++
 	nth := m.partPUTs
 	failAfter := m.failPartPUTsAfter
+	fail404Once := m.failPartPUT404Once
+	m.failPartPUT404Once = false
 	m.mu.Unlock()
+	if fail404Once {
+		m.writeErr(w, http.StatusNotFound, "not_found", "mock: session gone mid-upload")
+		return
+	}
 	if failAfter > 0 && nth > failAfter {
 		m.writeErr(w, http.StatusInternalServerError, "mock_failure", "mock: part PUT failed")
 		return
@@ -687,11 +711,22 @@ func (m *mockBox) handleShare(w http.ResponseWriter, r *http.Request) {
 	// {"shared_link": {"access": "open"}} (Share) or
 	// {"shared_link": null} (RevokeShare). There is no
 	// /shared_links endpoint. The response is the file object,
-	// whose shared_link.url is the link — itemJSON always
-	// carries one for mock entries.
+	// whose shared_link.url is the link — but only when the
+	// request asked for it with ?fields=shared_link: Box does
+	// not return shared_link in the default field set, so the
+	// mock mirrors that and omits it otherwise.
 	id := strings.TrimPrefix(r.URL.Path, "/2.0/files/")
 	if e := m.entryByID(id); e != nil && e.typ == "file" {
-		m.writeJSON(w, http.StatusOK, m.itemJSON(e))
+		if strings.Contains(r.URL.Query().Get("fields"), "shared_link") && !m.sharePUTOmitsLink {
+			m.writeJSON(w, http.StatusOK, m.itemJSON(e))
+			return
+		}
+		// No shared_link in the response: the same file object
+		// minus the link, exactly what real Box returns for a
+		// PUT without the fields query.
+		item := m.itemJSON(e)
+		delete(item, "shared_link")
+		m.writeJSON(w, http.StatusOK, item)
 		return
 	}
 	m.writeErr(w, http.StatusNotFound, "not_found", "no such file")
@@ -852,5 +887,27 @@ func TestBoxShare(t *testing.T) {
 	// file handler answers it with the file JSON.
 	if err := p.RevokeShare(t.Context(), "shared.pdf"); err != nil {
 		t.Fatalf("RevokeShare: %v", err)
+	}
+}
+
+// TestBoxShareWithoutLinkInPUTResponse: the PUT may succeed
+// while its response carries no shared_link (Box only returns
+// shared_link when ?fields=shared_link is asked for). Share must
+// then re-read the file once and return the link — not report a
+// failure for a link that was actually created.
+func TestBoxShareWithoutLinkInPUTResponse(t *testing.T) {
+	mock := newMockBox()
+	mock.addEntry("shared.pdf", "file", "0", []byte("pdf"))
+	// Force the PUT to omit shared_link even with fields asked:
+	// Share must fall back to the GET, which returns it.
+	mock.sharePUTOmitsLink = true
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	info, err := p.Share(t.Context(), "shared.pdf")
+	if err != nil {
+		t.Fatalf("Share with link missing from PUT response: %v", err)
+	}
+	if info.URL != "https://box.test/s/1" {
+		t.Fatalf("Share: got %q, want https://box.test/s/1", info.URL)
 	}
 }

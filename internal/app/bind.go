@@ -131,17 +131,21 @@ type SearchAllResult struct {
 // local index; it is never a bare HTTP status code. (Error is an
 // additive field beyond the §21 contract draft, which had no
 // place to carry a per-mount failure reason — see
-// internal/app/search.go.)
+// internal/app/search.go.) IndexUpdatedAt is the local index's
+// last write for this mount (RFC 3339, "" when never indexed):
+// the freshness the UI shows next to "本地索引" results (S8).
+// Like Error, it is additive — old frontends ignore it.
 type SearchGroup struct {
-	MountID       string        `json:"mountId"`
-	DisplayName   string        `json:"displayName"`
-	Provider      string        `json:"provider"`
-	LiveSupported bool          `json:"liveSupported"`
-	LiveEnabled   bool          `json:"liveEnabled"`
-	Source        string        `json:"source"` // "live" or "local"
-	RateLimited   bool          `json:"rateLimited"`
-	Nodes         []domain.Node `json:"nodes"`
-	Error         string        `json:"error,omitempty"`
+	MountID        string        `json:"mountId"`
+	DisplayName    string        `json:"displayName"`
+	Provider       string        `json:"provider"`
+	LiveSupported  bool          `json:"liveSupported"`
+	LiveEnabled    bool          `json:"liveEnabled"`
+	Source         string        `json:"source"` // "live" or "local"
+	RateLimited    bool          `json:"rateLimited"`
+	Nodes          []domain.Node `json:"nodes"`
+	Error          string        `json:"error,omitempty"`
+	IndexUpdatedAt string        `json:"indexUpdatedAt,omitempty"`
 }
 
 // SearchAll searches every mount for query (cross-mount search,

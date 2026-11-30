@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"log"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -33,10 +34,13 @@ import (
 func (a *App) OpenWithSystemApp(ctx context.Context, mountID, ref string) (string, error) {
 	path, err := a.previewCacheEnsure(ctx, mountID, ref)
 	if err != nil {
+		// Already a plain-language error, raw cause already
+		// logged by previewCacheEnsure/ensure — pass through.
 		return "", err
 	}
 	if err := openWithSystemApp(path); err != nil {
-		return "", fmt.Errorf("app: 打不开这个文件：%w", err)
+		log.Printf("preview: open with system app mount=%s ref=%s path=%s: %v", mountID, ref, path, err)
+		return "", fmt.Errorf("app: %s", humanCloudError("打开这个文件", "", err))
 	}
 	return path, nil
 }
@@ -47,10 +51,13 @@ func (a *App) OpenWithSystemApp(ctx context.Context, mountID, ref string) (strin
 func (a *App) RevealInFinder(ctx context.Context, mountID, ref string) (string, error) {
 	path, err := a.previewCacheEnsure(ctx, mountID, ref)
 	if err != nil {
+		// Already a plain-language error, raw cause already
+		// logged by previewCacheEnsure/ensure — pass through.
 		return "", err
 	}
 	if err := revealInFinder(path); err != nil {
-		return "", fmt.Errorf("app: 打不开所在文件夹：%w", err)
+		log.Printf("preview: reveal in finder mount=%s ref=%s path=%s: %v", mountID, ref, path, err)
+		return "", fmt.Errorf("app: %s", humanCloudError("打开所在文件夹", "", err))
 	}
 	return path, nil
 }

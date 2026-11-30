@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/contracttest"
+	shttp "github.com/luckzk/zy-drive/internal/storage/http"
 )
 
 // mockDrime is an in-memory Drime API v1 for tests. It speaks just
@@ -56,6 +57,11 @@ type mockDrime struct {
 	// a test can prove the driver asked for the mount's workspace
 	// instead of the account default.
 	spaceUsageSeen []int
+	// failModel429 makes the next N /file-entries/{id}/model
+	// calls fail with 429 (only that endpoint — the #14 test needs
+	// the throttle to land mid-rebuild, after a successful search
+	// listing, which the global fail429 cannot aim).
+	failModel429 int
 	// partPUTs counts every presigned part PUT the mock received
 	// (including retries); failPartPUTsAfter, when > 0, makes
 	// every part PUT after that count fail with 500 — the
@@ -356,6 +362,14 @@ func (m *mockDrime) entryByID(w http.ResponseWriter, r *http.Request) (*mockEntr
 }
 
 func (m *mockDrime) handleModel(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	if m.failModel429 > 0 {
+		m.failModel429--
+		m.mu.Unlock()
+		m.writeErr(w, http.StatusTooManyRequests, "Too many requests.")
+		return
+	}
+	m.mu.Unlock()
 	e, ok := m.entryByID(w, r)
 	if !ok {
 		return
@@ -882,6 +896,70 @@ func TestShareAndSearch(t *testing.T) {
 	thumb, err := p.Thumbnail(ctx, "photos/sunset.jpg")
 	if err == nil {
 		t.Fatalf("Thumbnail without one: got %q, want an error", thumb)
+	}
+}
+
+// TestSearchSkipsHitWithUnrebuildablePath (#14): a search hit
+// whose parent no longer exists must be skipped, never silently
+// downgraded to the bare file name — the bare name is not an
+// operable ref, and same-named files in different folders would
+// collide on it. The good hit in the same search still comes back
+// with its rebuilt path.
+func TestSearchSkipsHitWithUnrebuildablePath(t *testing.T) {
+	mock := newMockDrime()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	if err := p.Mkdir(ctx, "photos"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := p.Upload(ctx, "photos/orphan-good.txt", strings.NewReader("hi"), 2); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	// An entry whose parent id points nowhere: the listing finds
+	// it, the rebuild cannot.
+	missing := int64(999999)
+	mock.addEntry("orphan.txt", "file", &missing, []byte("gone"))
+
+	nodes, err := p.Search(ctx, "orphan")
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("Search: got %d nodes, want 1 (only the rebuildable hit)", len(nodes))
+	}
+	if nodes[0].Ref != "photos/orphan-good.txt" {
+		t.Fatalf("Search ref: %q, want photos/orphan-good.txt", nodes[0].Ref)
+	}
+}
+
+// TestSearchRateLimitedMidRebuild (#14): a 429 while rebuilding a
+// hit's path aborts the whole search as rate-limited — the caller
+// marks the mount throttled and no further request goes to the
+// throttled server — instead of degrading the hit to a bare name
+// and carrying on with the next one.
+func TestSearchRateLimitedMidRebuild(t *testing.T) {
+	mock := newMockDrime()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	// Shorten the 429 wait for the test (production waits 60s).
+	p.client.Policy.Backoff429 = time.Millisecond
+	if err := p.Mkdir(ctx, "photos"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := p.Upload(ctx, "photos/sunset.jpg", strings.NewReader("jpeg-bytes"), 10); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	// The listing succeeds; the rebuild's getModel 429s twice
+	// (first call + the one retry) and gives up.
+	mock.mu.Lock()
+	mock.failModel429 = 2
+	mock.mu.Unlock()
+
+	_, err := p.Search(ctx, "sunset")
+	if err == nil || !shttp.IsRateLimited(err) {
+		t.Fatalf("Search under a mid-rebuild 429: err=%v, want a rate-limited error", err)
 	}
 }
 

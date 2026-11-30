@@ -82,7 +82,11 @@ func (db *DB) SaveSession(mountID string, s *upload.Session) error {
 // with the new fields at their defaults (Provider "", Meta nil,
 // Fingerprint "", ExpiresAt nil, Status "active"); the part size
 // comes from chunk_size when it is > 0, otherwise — as before —
-// from the first part in parts_json.
+// from the first part in parts_json. A row whose parts_json
+// fails the integrity check (wrong count, non-contiguous
+// numbers, wrong sizes, sizes not summing to size) is also
+// (nil, nil): the session is discarded and the driver rebuilds
+// it, never trusted into a truncated completion.
 func (db *DB) LoadSession(mountID, ref string, size int64) (*upload.Session, error) {
 	var raw, provider, blob, fingerprint, status string
 	var sessionID, remoteID, remoteKey string
@@ -115,6 +119,11 @@ func (db *DB) LoadSession(mountID, ref string, size int64) (*upload.Session, err
 	s.RemoteID = remoteID
 	s.RemoteKey = remoteKey
 	s.Parts = row.Parts
+	if !s.PartsValid() {
+		// Corrupt part list (hand-edited row, torn write):
+		// discard the session instead of trusting it.
+		return nil, nil
+	}
 	s.Provider = provider
 	s.Fingerprint = fingerprint
 	if status == "" {

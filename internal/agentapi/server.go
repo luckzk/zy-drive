@@ -4,6 +4,7 @@ package agentapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -37,6 +38,10 @@ type Server struct {
 	subMu sync.Mutex
 	subs  map[string][]chan Event
 }
+
+// ErrMountMissing marks a job that references a mount the Agent
+// never imported: a client error (400), not a server failure.
+var ErrMountMissing = errors.New("agentapi: mount not on this Agent")
 
 // Executor runs jobs on the Agent. It is implemented by
 // internal/agentrun.Runner and installed by cmd/agent; the server
@@ -182,6 +187,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		// mounts on the Agent fails at run time with a clear error
 		// telling the user to import the bundle.
 		if err := s.storeJob(req.Job); err != nil {
+			if errors.Is(err, ErrMountMissing) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -192,20 +201,56 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 // storeJob persists a job (when a DB is attached) and notifies the
-// executor so the scheduler picks the new schedule up.
+// executor so the scheduler picks the new schedule up. The mount
+// check and the save run under the DB-wide serializing lock (B7):
+// a job delete counts a mount's references and then deletes the
+// mount under the same lock, so a job can never be created here
+// against a mount deleted a moment earlier — and a job that
+// references a mount the Agent never imported is refused with a
+// clear message instead of failing at 02:00 with a confusing
+// error. Local-folder mounts ("local") are not checked: they have
+// no row on the Agent by design.
 func (s *Server) storeJob(job domain.SyncJob) error {
-	s.mu.Lock()
 	if s.db != nil {
-		if err := s.db.SaveSyncJob(&job); err != nil {
-			s.mu.Unlock()
+		if err := s.db.RunSerialized(func() error {
+			if err := s.mountsExist(job); err != nil {
+				return err
+			}
+			return s.db.SaveSyncJob(&job)
+		}); err != nil {
 			return err
 		}
 	}
+	s.mu.Lock()
 	s.jobs[job.ID] = job
 	exec := s.executor
 	s.mu.Unlock()
 	if exec != nil {
 		exec.JobUpserted(job)
+	}
+	return nil
+}
+
+// mountsExist checks that every cloud mount a job references is
+// actually stored on this Agent. A missing mount means the bundle
+// was never imported (or its job was deleted and took the mount
+// with it) — the job would fail every run until someone notices.
+func (s *Server) mountsExist(job domain.SyncJob) error {
+	mounts, err := s.db.ListMounts()
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, m := range mounts {
+		have[m.Mount.ID] = true
+	}
+	for _, id := range []string{job.SrcMount, job.DstMount} {
+		if id == "" || id == domain.LocalMountID {
+			continue
+		}
+		if !have[id] {
+			return fmt.Errorf("%w：网盘 %q 不在 Agent 上，先导入含这个网盘的配置包，再推任务", ErrMountMissing, id)
+		}
 	}
 	return nil
 }
@@ -306,6 +351,10 @@ func (s *Server) handleJobSub(w http.ResponseWriter, r *http.Request) {
 			}
 			req.Job.ID = id
 			if err := s.storeJob(req.Job); err != nil {
+				if errors.Is(err, ErrMountMissing) {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}

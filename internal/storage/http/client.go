@@ -35,6 +35,25 @@ type RetryPolicy struct {
 	RetryOn429    bool
 	Backoff429    time.Duration // fixed wait for 429 when no Retry-After
 	Max429Retries int
+	// Max429Wait caps any single 429 / 503-throttle wait, including a
+	// server-sent Retry-After: "Retry-After: 3600" waits at most
+	// this long (#15 — an uncapped wait held a search semaphore
+	// slot for an hour). Zero means the 60s default. When the
+	// capped wait still ends in a 429, the call gives up with a
+	// rate-limited error and the caller marks the mount throttled.
+	Max429Wait time.Duration
+}
+
+// max429WaitCap is the default cap for one throttle wait (see
+// RetryPolicy.Max429Wait).
+const max429WaitCap = 60 * time.Second
+
+// max429Wait returns the cap for one throttle wait.
+func (p RetryPolicy) max429Wait() time.Duration {
+	if p.Max429Wait > 0 {
+		return p.Max429Wait
+	}
+	return max429WaitCap
 }
 
 // DefaultPolicy is a conservative starting point for drivers that do not
@@ -120,12 +139,18 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 				continue
 			}
 			return resp, nil
-		case resp.StatusCode == http.StatusTooManyRequests:
+		case resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("Retry-After") != ""):
+			// Rate limiting: a plain 429, or a 503 that carries
+			// Retry-After (OneDrive/Graph throttles with 503 +
+			// Retry-After, S10). Both wait the server-declared
+			// interval — capped (#15) — and give up as a
+			// rate-limited error, never a plain 5xx.
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			if !c.Policy.RetryOn429 || retries429 >= c.Policy.Max429Retries {
-				return nil, fmt.Errorf("http: rate limited (429), giving up after %d retr%s",
-					retries429, plural(retries429))
+				return nil, fmt.Errorf("http: rate limited (%d), giving up after %d retr%s",
+					resp.StatusCode, retries429, plural(retries429))
 			}
 			retries429++
 			wait := c.Policy.Backoff429
@@ -133,6 +158,9 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 				if secs, err := strconv.Atoi(ra); err == nil {
 					wait = time.Duration(secs) * time.Second
 				}
+			}
+			if wait > c.Policy.max429Wait() {
+				wait = c.Policy.max429Wait()
 			}
 			if !sleep(ctx, wait) {
 				return nil, ctx.Err()
@@ -217,7 +245,17 @@ func RedactHeaders(h http.Header) http.Header {
 	return out
 }
 
-// IsRateLimited reports whether err came from a 429 give-up.
+// IsRateLimited reports whether err came from a give-up after rate
+// limiting: a 429, or a 503 that carried Retry-After (OneDrive /
+// Graph throttles with 503 + Retry-After). This is the ONE
+// rate-limit predicate every caller uses (S10): runLiveSearch,
+// humanSearchError's callers, and drivers that need to tell
+// throttling apart from a plain failure all read it here, so a
+// new throttling shape is added in one place.
 func IsRateLimited(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "rate limited (429)")
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "rate limited") || strings.Contains(msg, "429")
 }

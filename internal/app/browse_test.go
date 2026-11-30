@@ -78,8 +78,19 @@ func TestHumanCloudError(t *testing.T) {
 		// Transfer / rename signals, same mapper.
 		{"open /x: no such file or directory", "找不到这个位置"},
 		{"write /dst: no space left on device", "本地磁盘空间不足"},
+		// Windows disk-full wording is the same signal as the
+		// Linux one, not a quota failure.
+		{`write C:\data\x.bin: There is not enough space on the disk`, "本地磁盘空间不足"},
 		{"storage: quota exceeded: insufficient_storage", "网盘空间不足"},
 		{"409 nameAlreadyExists", "已经有同名文件"},
+		// HTTP codes inside filenames must not misfire: 401k.pdf
+		// is a file, not an auth failure; 1401 is not 401.
+		{"storage: drive.Stat: open /files/401k.pdf: unexpected EOF", "失败，请重试"},
+		{"storage: drive.Stat: open /files/report1401.pdf: unexpected EOF", "失败，请重试"},
+		// "timeout" inside a URL/filename is not a network
+		// timeout; a real timeout phrase still maps.
+		{"GET https://cdn.example.com/timeout.pdf: 500 internal error", "失败，请重试"},
+		{"dial tcp: i/o timeout", "网络不通"},
 		// Mount-lookup and local-disk signals (batch / worker paths).
 		{"app: unknown mount \"m-nope\"", "找不到这个网盘"},
 		{"open /x: permission denied", "没有权限"},
@@ -111,5 +122,72 @@ func TestHumanCloudError(t *testing.T) {
 	got = humanCloudError("下载", domain.ProviderDrive, errors.New("app: mount \"m-x\" 未能加载（可能是网络问题），请点“重试”，不行再在设置 → 网盘里重新授权"))
 	if !strings.Contains(got, "没能加载") || strings.Contains(got, "m-x") {
 		t.Errorf("unloadable mount error should map to the load branch, got %q", got)
+	}
+}
+
+// browseCountingListProvider counts List calls so a cold-cache Browse
+// can prove it lists exactly once.
+type browseCountingListProvider struct {
+	fakeBaseProvider
+	calls int
+	err   error
+}
+
+func (c *browseCountingListProvider) List(ctx context.Context, ref string) ([]domain.Node, error) {
+	c.calls++
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.fakeBaseProvider.List(ctx, ref)
+}
+
+// TestBrowseColdCacheListsOnce: a cold cache must do exactly one
+// live List. Regression: Browse used to spawn a background
+// goroutine AND list synchronously, so one failure surfaced twice
+// (toast + error box) and a background/sync disagreement showed
+// the wrong one.
+func TestBrowseColdCacheListsOnce(t *testing.T) {
+	a := newTestApp(t)
+	p := &browseCountingListProvider{fakeBaseProvider: fakeBaseProvider{list: map[string][]domain.Node{
+		"": {{Ref: "a", Path: "/a", Name: "a"}},
+	}}}
+	addTestMount(t, a, "m-l", "本地测试", domain.ProviderLocal, p)
+	nodes, err := a.Browse(context.Background(), "m-l", "")
+	if err != nil {
+		t.Fatalf("Browse cold cache: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].Ref != "a" {
+		t.Fatalf("Browse cold cache returned %+v, want the one live node", nodes)
+	}
+	if p.calls != 1 {
+		t.Fatalf("cold-cache Browse called List %d times, want exactly 1", p.calls)
+	}
+}
+
+// TestBrowseColdCacheFailureListsOnce: even when the single List
+// fails, it must run exactly once — no background goroutine
+// retries the same failure behind the returned error.
+func TestBrowseColdCacheFailureListsOnce(t *testing.T) {
+	a := newTestApp(t)
+	p := &browseCountingListProvider{err: errors.New("storage: s3.List: 500 boom")}
+	addTestMount(t, a, "m-f", "失败测试", domain.ProviderS3, p)
+	if _, err := a.Browse(context.Background(), "m-f", ""); err == nil {
+		t.Fatal("Browse cold cache + List error: want an error")
+	}
+	if p.calls != 1 {
+		t.Fatalf("cold-cache Browse failure called List %d times, want exactly 1", p.calls)
+	}
+}
+
+// TestBrowseCachedLogsFailure: BrowseCached must log the raw
+// failure (E6) instead of silently returning it.
+func TestBrowseCachedLogsFailure(t *testing.T) {
+	a := newTestApp(t)
+	buf := captureLog(t)
+	if _, err := a.BrowseCached("m-nope", ""); err == nil {
+		t.Fatal("BrowseCached(unknown mount): want an error")
+	}
+	if !strings.Contains(buf.String(), "browseCached") || !strings.Contains(buf.String(), "m-nope") {
+		t.Fatalf("BrowseCached failure must be logged with mount id, got %q", buf.String())
 	}
 }

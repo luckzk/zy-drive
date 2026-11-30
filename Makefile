@@ -52,7 +52,7 @@ build-desktop: build-frontend
 	$(GO) build $(GOFLAGS) -o build/zy-drive-desktop ./cmd/desktop
 
 build-agent:
-	$(GO) build $(GOFLAGS) -o build/zy-drive-agent ./cmd/agent
+	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -o build/zy-drive-agent ./cmd/agent
 
 build-cli:
 	$(GO) build $(GOFLAGS) -o build/zy-drive ./cmd/cli

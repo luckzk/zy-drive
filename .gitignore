@@ -46,3 +46,6 @@ scripts/visual-check/package-lock.json
 # OS
 .DS_Store
 Thumbs.db
+
+# 本地编出的二进制，不进仓库
+/agent

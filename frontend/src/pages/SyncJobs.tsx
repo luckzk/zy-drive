@@ -48,6 +48,20 @@ const EXCLUDE_RULE_NOTES: Record<string, string> = {
   '*.log': '日志文件',
 }
 
+// DeletedAgentJob is a tombstone for a job deleted on the desktop
+// that was running on an Agent (B11): the desktop has no remote
+// delete channel yet, so the Agent keeps the job until someone runs
+// `zy-drive-agent delete --task <id>` on the server. The ID is
+// kept here because a rebuilt job (even with the same name) gets a
+// new ID, and without the tombstone the cleanup entry is lost.
+type DeletedAgentJob = {
+  id: string
+  name: string
+  agentId: string
+  agentName: string
+  deletedAt: string
+}
+
 function rootSel(m: Mount): SideSel {
   return { mountId: m.id, ref: m.rootRef, label: m.displayName }
 }
@@ -1011,6 +1025,36 @@ export default function SyncJobsPage({
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [highlightId, setHighlightId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  // Deleted Agent jobs (B11, v0.25.0): deleting a job here only
+  // deletes it on the desktop — there is no remote channel yet,
+  // so the Agent keeps running it at 02:00 until someone runs
+  // `zy-drive-agent delete --task <id>` on the server. The
+  // desktop forgets the ID on delete (a rebuilt job gets a new
+  // one), so the ID + which Agent it was pushed to are kept here
+  // as a tombstone, in localStorage, until the user clears it.
+  // Local jobs never reach an Agent and get no tombstone.
+  const [deletedAgentJobs, setDeletedAgentJobs] = useState<DeletedAgentJob[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('zydrive.deleted-agent-jobs')
+      if (!raw) return []
+      const parsed: unknown = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return []
+      return parsed.filter(
+        (x): x is DeletedAgentJob =>
+          typeof x === 'object' && x !== null && typeof (x as DeletedAgentJob).id === 'string',
+      )
+    } catch {
+      return []
+    }
+  })
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('zydrive.deleted-agent-jobs', JSON.stringify(deletedAgentJobs))
+    } catch {
+      // Storage full/blocked: the tombstone is a convenience,
+      // losing it must not break the delete itself.
+    }
+  }, [deletedAgentJobs])
   // Per-task bundle export (v0.24.0): which card has its passphrase
   // panel open, the typed passphrase, busy state, and the last
   // result/error per job. The target Agent comes from the job
@@ -1281,6 +1325,27 @@ export default function SyncJobsPage({
       setJobs((prev) => prev.filter((j) => j.id !== job.id))
       setDeletingId(null)
       if (expandedId === job.id) setExpandedId(null)
+      // Agent jobs keep running on the Agent after the desktop
+      // delete (no remote channel yet): keep a tombstone with the
+      // task ID + which Agent it went to, so the user can still
+      // clean it up with `zy-drive-agent delete --task <id>`.
+      if (job.runOn !== 'local') {
+        const agentName =
+          agents.find((a) => a.id === (job.agentId ?? ''))?.name ??
+          agents.find((a) => a.default)?.name ??
+          '默认 Agent'
+        const tomb: DeletedAgentJob = {
+          id: job.id,
+          name: job.name,
+          agentId: job.agentId ?? '',
+          agentName,
+          deletedAt: new Date().toISOString(),
+        }
+        setDeletedAgentJobs((prev) => [tomb, ...prev.filter((x) => x.id !== job.id)])
+        setInfo(
+          `任务“${job.name}”已从本机删除，但它在 Agent（${agentName}）上还会继续定时跑——桌面还没有远程删除通道，去服务器上跑 zy-drive-agent delete --task ${job.id} 才能停掉它。清理办法见下方“已删除的 Agent 任务”。`,
+        )
+      }
     } catch (e) {
       setError(friendlyError(e))
     }
@@ -1513,6 +1578,33 @@ export default function SyncJobsPage({
             </Accordion>
           </div>
         ))
+      )}
+
+      {deletedAgentJobs.length > 0 && (
+        <div style={{ marginTop: 24 }}>
+          <h2 style={{ fontSize: 15, margin: '0 0 4px' }}>已删除的 Agent 任务</h2>
+          <p className="muted" style={{ fontSize: 12, margin: '0 0 8px' }}>
+            下面这些任务已从本机删除，但桌面还没有远程删除通道，它们在 Agent 上还会继续定时跑、继续写运行记录。
+            去服务器上跑对应的删除命令才能停掉；清掉后点“已清理”从这里移除。
+          </p>
+          {deletedAgentJobs.map((tomb) => (
+            <div key={tomb.id} className="job-card" style={{ marginBottom: 8 }}>
+              <div className="job-title">{tomb.name}</div>
+              <div className="job-meta">
+                任务 ID：{tomb.id} · Agent：{tomb.agentName} · 删除于 {formatTime(tomb.deletedAt)}
+              </div>
+              <div className="job-actions">
+                <code style={{ fontSize: 12 }}>zy-drive-agent delete --task {tomb.id}</code>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setDeletedAgentJobs((prev) => prev.filter((x) => x.id !== tomb.id))}
+                >
+                  已清理
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
       )}
 
       {gatePending && (

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -203,6 +204,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := probeRoot(probeCtx, p); err != nil {
+			log.Printf("accounts: add mount probe provider=%s: %v", in.Provider, err)
 			return nil, humanProbeError(in.Provider, err)
 		}
 		verified = true
@@ -712,6 +714,7 @@ func (a *App) UpdateMountRoot(ctx context.Context, id, bucket, prefix string) (*
 		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
 	}
 	if _, err := p.List(probeCtx, ""); err != nil {
+		log.Printf("accounts: change bucket mount=%s: %v", id, err)
 		return nil, humanProbeError(domain.ProviderS3, err)
 	}
 	label := bucket
@@ -779,6 +782,7 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := probeRoot(probeCtx, p); err != nil {
+			log.Printf("accounts: reauthorize probe provider=%s: %v", in.Provider, err)
 			return nil, humanProbeError(in.Provider, err)
 		}
 		verified = true
@@ -1021,6 +1025,7 @@ func (a *App) TestMountConfig(ctx context.Context, in AddMountInput) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := probeRoot(probeCtx, p); err != nil {
+		log.Printf("accounts: test mount config probe provider=%s: %v", in.Provider, err)
 		return humanProbeError(in.Provider, err)
 	}
 	// Remember the pass: a save of this exact config within 5
@@ -1108,6 +1113,7 @@ func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := probeRoot(probeCtx, p); err != nil {
+		log.Printf("accounts: test mount probe mount=%s provider=%s: %v", id, h.Mount.Provider, err)
 		return nil, humanProbeError(h.Mount.Provider, err)
 	}
 	return p, nil
@@ -1160,7 +1166,7 @@ func humanProbeError(provider domain.ProviderKind, err error) error {
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "rate limited (429)"):
-		return fmt.Errorf("app: 对方限流了（429）：请等一会儿再试，不要频繁重试——Drime 限流后可能封一段时间，越试越久")
+		return fmt.Errorf("app: 对方限流了：请等一会儿再试，不要频繁重试——Drime 限流后可能封一段时间，越试越久")
 	case strings.Contains(msg, "401"), strings.Contains(msg, "invalid_access_token"),
 		strings.Contains(msg, "invalid_token"), strings.Contains(msg, "unauthorized"),
 		strings.Contains(msg, "token expired"), strings.Contains(msg, "invalid_grant"):

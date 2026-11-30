@@ -334,3 +334,75 @@ func TestBoxFailedPlainUploadRetainsSession(t *testing.T) {
 		t.Fatalf("server sessions=%d after a failed plain upload, want 1 (retained)", len(mock.sessions))
 	}
 }
+
+// TestBoxPartPUT404RebuildsInline (R10): a part PUT that answers
+// 404 means the server forgot the session mid-upload. The driver
+// must recognise it as session-gone immediately and rebuild a
+// fresh session inline — not fail the attempt and wait for the
+// next one to notice. The upload still completes with the exact
+// bytes, and the part that 404'd is re-sent in the new session.
+func TestBoxPartPUT404RebuildsInline(t *testing.T) {
+	mock := newMockBox()
+	p, srv, db := newResumableBoxProvider(t, mock)
+	defer srv.Close()
+	// 25 MiB: 4 parts at the mock's 8 MiB part size (8+8+8+1).
+	size := int64(25 << 20)
+	content := boxBigContent(size)
+
+	// The 2nd part PUT 404s once: part 1 lands, then the
+	// rebuild re-sends parts 1-4 in a fresh session.
+	mock.failPartPUT404Once = true
+	beforePUTs := mock.partPUTs
+	node, err := p.UploadResumable(t.Context(), "big.bin", bytes.NewReader(content), size)
+	if err != nil {
+		t.Fatalf("UploadResumable with a mid-upload 404: %v (must rebuild inline, not fail)", err)
+	}
+	if node.Size != size {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+	// 1 PUT before the 404 + 4 PUTs in the rebuilt session.
+	if got := mock.partPUTs - beforePUTs; got != 5 {
+		t.Fatalf("part PUTs = %d, want 5 (1 before the 404 + 4 in the rebuilt session)", got)
+	}
+	if got := readBoxBack(t, p, "big.bin"); !bytes.Equal(got, content) {
+		t.Fatal("round-trip content mismatch after 404 rebuild")
+	}
+	if s, err := db.LoadSession("mnt-box-test", "big.bin", size); err != nil {
+		t.Fatalf("LoadSession after success: %v", err)
+	} else if s != nil {
+		t.Fatal("LoadSession after success: session row still present")
+	}
+}
+
+// TestBoxDefaultExpiryOnUnparsableCreate (R10): when the server's
+// session_expires_at cannot be parsed, the persisted session
+// gets the conservative 7-day default — never a nil expiry that
+// would make the local row look immortal.
+func TestBoxDefaultExpiryOnUnparsableCreate(t *testing.T) {
+	mock := newMockBox()
+	p, srv, db := newResumableBoxProvider(t, mock)
+	defer srv.Close()
+	size := int64(25 << 20)
+	content := boxBigContent(size)
+
+	mock.nextSessionExpiresRaw = "not-a-date"
+	// Interrupt after part 1 so the session row survives.
+	mock.failPartPUTsAfter = 1
+	if _, err := p.UploadResumable(t.Context(), "big.bin", bytes.NewReader(content), size); err == nil {
+		t.Fatal("attempt 1: expected an error (interrupted), got success")
+	}
+	s, err := db.LoadSession("mnt-box-test", "big.bin", size)
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if s == nil {
+		t.Fatal("LoadSession: no session persisted after the interrupt")
+	}
+	if s.ExpiresAt == nil {
+		t.Fatal("ExpiresAt is nil after an unparsable session_expires_at: the row must carry the 7-day default, never live forever")
+	}
+	remaining := time.Until(*s.ExpiresAt)
+	if remaining < 6*24*time.Hour || remaining > 7*24*time.Hour+time.Minute {
+		t.Fatalf("ExpiresAt = %v (in %v), want ~7 days from now", s.ExpiresAt, remaining)
+	}
+}

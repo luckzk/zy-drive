@@ -152,6 +152,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  false,
 		SupportsVersions:        false,
 		SupportsShare:           true,
+		SupportsRevokeShare:     true,
 		SupportsSearch:          true,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
@@ -220,6 +221,7 @@ func (m pcloudMeta) node(ref string) domain.Node {
 	}
 	if m.id() != 0 {
 		n.Extra["pcloudId"] = strconv.FormatInt(m.id(), 10)
+		n.StableID = strconv.FormatInt(m.id(), 10)
 	}
 	if t := parseModified(m.Modified); !t.IsZero() {
 		n.ModTime = t

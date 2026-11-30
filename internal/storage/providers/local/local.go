@@ -50,6 +50,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  false,
 		SupportsVersions:        false,
 		SupportsShare:           false,
+		SupportsRevokeShare:     false,
 		SupportsSearch:          false,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,

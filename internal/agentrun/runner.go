@@ -37,6 +37,13 @@ import (
 // until a human looks at it.
 const retryDelay = 10 * time.Minute
 
+// deleteWaitTimeout bounds how long DeleteJob waits for a running
+// instance to finish before giving up and deleting around it
+// (mounts are then kept — see DeleteJob). A big library's Preview
+// alone can take minutes, so this is generous on purpose. A var,
+// not a const, so tests can shorten it.
+var deleteWaitTimeout = 10 * time.Minute
+
 // Runner executes jobs stored in the Agent's database.
 type Runner struct {
 	app     *app.App
@@ -53,6 +60,12 @@ type Runner struct {
 	mu      sync.Mutex
 	running map[string]bool
 	retries map[string]*time.Timer
+	// deleting marks jobs whose DeleteJob is in progress (set
+	// before the scheduler is touched, cleared when the delete
+	// returns). A run that fails while its job is being deleted
+	// must not write a run record, mark the job, or arm a retry
+	// for a job that no longer exists (#9).
+	deleting map[string]bool
 }
 
 // New returns a Runner. The scheduler must already be started by
@@ -60,9 +73,10 @@ type Runner struct {
 func New(a *app.App, db *cache.DB, sched *scheduler.Scheduler) *Runner {
 	return &Runner{
 		app: a, db: db, sched: sched,
-		running: map[string]bool{},
-		retries: map[string]*time.Timer{},
-		logf:    log.Printf,
+		running:  map[string]bool{},
+		retries:  map[string]*time.Timer{},
+		deleting: map[string]bool{},
+		logf:     log.Printf,
 	}
 }
 
@@ -142,6 +156,66 @@ func (r *Runner) JobDeleted(jobID string) {
 	r.mu.Unlock()
 }
 
+// markDeleting records that a DeleteJob is in progress for jobID;
+// unmarkDeleting clears it (DeleteJob defers the clear). While
+// the flag is set, a failing or finishing run writes nothing for
+// the job (#9) and no new retry is armed.
+func (r *Runner) markDeleting(jobID string) {
+	r.mu.Lock()
+	r.deleting[jobID] = true
+	r.mu.Unlock()
+}
+
+func (r *Runner) unmarkDeleting(jobID string) {
+	r.mu.Lock()
+	delete(r.deleting, jobID)
+	r.mu.Unlock()
+}
+
+func (r *Runner) isDeleting(jobID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deleting[jobID]
+}
+
+func (r *Runner) isRunning(jobID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running[jobID]
+}
+
+// jobGone reports whether the job row is already gone from the
+// database (or the job is being deleted): a run that ends after
+// its job was deleted must not write run records, mark the job,
+// or arm a retry for a job that no longer exists (#9). A database
+// error is treated as "gone" — a write would fail anyway, and
+// writing a record for a deleted job is the worse outcome.
+func (r *Runner) jobGone(jobID string) bool {
+	if r.isDeleting(jobID) {
+		return true
+	}
+	_, err := r.db.GetSyncJob(jobID)
+	return err != nil
+}
+
+// waitForJobIdle waits for a running instance of jobID to finish,
+// polling the running flag. It reports whether the job became
+// idle within deleteWaitTimeout; a timed-out wait means the caller
+// must delete around the run (keeping the mounts it uses) instead
+// of interrupting it (#9).
+func (r *Runner) waitForJobIdle(jobID string) bool {
+	deadline := time.Now().Add(deleteWaitTimeout)
+	for {
+		if !r.isRunning(jobID) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // RunNow starts an immediate run (async) and returns its run id.
 // A second run while one is already executing is refused: two
 // runners on the same job would copy the same files twice.
@@ -209,6 +283,15 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	_ = r.db.SaveRun(run)
 	r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: "开始执行"})
 	fail := func(err error, retryable bool) {
+		// The job was deleted while this run was in flight (#9):
+		// DeleteJob already removed (or is about to remove) the
+		// run records, so writing a failure record here would
+		// leave an orphan row — and arming a retry for a deleted
+		// job would resurrect its schedule. Write nothing.
+		if r.jobGone(job.ID) {
+			r.logf("agentrun: job %q failed after it was deleted, not recording: %v", job.Name, err)
+			return
+		}
 		now := time.Now().UTC()
 		run.Status = domain.RunFailed
 		run.Error = err.Error()
@@ -270,6 +353,13 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		fail(fmt.Errorf("执行同步失败：%w", err), true)
 		return
 	}
+	// The job was deleted while this run was in flight (#9, the
+	// wait timed out in DeleteJob): the run's rows are already
+	// gone with the job, so do not write them back.
+	if r.jobGone(job.ID) {
+		r.logf("agentrun: job %q completed after it was deleted, not recording", job.Name)
+		return
+	}
 	now := time.Now().UTC()
 	executed.ID = runID
 	executed.Status = domain.RunCompleted
@@ -307,6 +397,13 @@ func planItems(runID string, plan *syncengine.Plan) []domain.RunItem {
 }
 
 func (r *Runner) scheduleRetry(job domain.SyncJob) {
+	// Never arm a retry for a job that is being deleted or is
+	// already gone (#9): JobDeleted cancels the timer, but fail()
+	// can run after that cancellation, when the run it belongs to
+	// is still winding down.
+	if r.jobGone(job.ID) {
+		return
+	}
 	r.mu.Lock()
 	if t, ok := r.retries[job.ID]; ok {
 		t.Stop()
@@ -316,6 +413,13 @@ func (r *Runner) scheduleRetry(job domain.SyncJob) {
 		r.mu.Lock()
 		delete(r.retries, j.ID)
 		r.mu.Unlock()
+		// The job may have been deleted during the 10-minute
+		// wait: check again before running, so a deleted job
+		// never fires its retry.
+		if r.jobGone(j.ID) {
+			r.logf("agentrun: job %q was deleted, skipping its scheduled retry", j.Name)
+			return
+		}
 		r.logf("agentrun: job %q: retrying after failure (10 min later)", j.Name)
 		r.executeJob(context.Background(), j, "", true)
 	})
@@ -326,18 +430,17 @@ func (r *Runner) scheduleRetry(job domain.SyncJob) {
 // markJobRun records the outcome on the stored job row. If the
 // job was deleted mid-run, the row is gone and the write is
 // skipped — SaveSyncJob is an upsert, so writing blindly would
-// resurrect a deleted job.
+// resurrect a deleted job. The check and the write are one
+// conditional UPDATE (B5), so a DELETE landing between them
+// cannot resurrect the row either.
 func (r *Runner) markJobRun(job domain.SyncJob, ok bool) {
-	if _, err := r.db.GetSyncJob(job.ID); err != nil {
-		return
-	}
 	now := time.Now().UTC()
 	job.LastRunAt = &now
 	job.LastRunOK = ok
 	if next, err := scheduler.NextRun(job.Schedule, now); err == nil && !next.IsZero() {
 		job.NextRunAt = &next
 	}
-	_ = r.db.SaveSyncJob(&job)
+	_, _ = r.db.UpdateSyncJobIfExists(&job)
 }
 
 func (r *Runner) updateNextRun(jobID string, next *time.Time) {
@@ -348,7 +451,10 @@ func (r *Runner) updateNextRun(jobID string, next *time.Time) {
 	for _, j := range jobs {
 		if j.ID == jobID {
 			j.NextRunAt = next
-			_ = r.db.SaveSyncJob(j)
+			// Conditional update, same reason as markJobRun:
+			// a blind upsert here could resurrect a job
+			// deleted between the list and the write (B5).
+			_, _ = r.db.UpdateSyncJobIfExists(j)
 			return
 		}
 	}

@@ -14,11 +14,25 @@ type Caps struct {
 	CanDelete     bool `json:"canDelete"`
 	DeleteToTrash bool `json:"deleteToTrash"` // false = permanent delete
 
-	SupportsServerSideCopy  bool `json:"supportsServerSideCopy"`
-	SupportsVersions        bool `json:"supportsVersions"`
-	SupportsShare           bool `json:"supportsShare"`
-	SupportsSearch          bool `json:"supportsSearch"` // server-side search
-	SupportsDelta           bool `json:"supportsDelta"`  // incremental cursor
+	SupportsServerSideCopy bool `json:"supportsServerSideCopy"`
+	SupportsVersions       bool `json:"supportsVersions"`
+	SupportsShare          bool `json:"supportsShare"`
+	// SupportsRevokeShare is the revoke half of sharing: true
+	// only when the driver implements storage.ShareRevoker.
+	// MEGA shares but cannot revoke (no disable-export call),
+	// so it reports SupportsShare=true with this false — the
+	// UI then shows the link with the "remove it on the web"
+	// note and never offers a dead revoke button.
+	SupportsRevokeShare bool `json:"supportsRevokeShare"`
+	// SupportsSearch means server-side search: the provider
+	// answers the query itself. A driver whose Search is only a
+	// client-side walk of a local tree (MEGA) reports false —
+	// Caps is the single source for "local-only": the search
+	// backend, the Settings page and the Inspector's capability
+	// list all read this field, never their own per-provider
+	// lists.
+	SupportsSearch          bool `json:"supportsSearch"`
+	SupportsDelta           bool `json:"supportsDelta"` // incremental cursor
 	SupportsThumbnail       bool `json:"supportsThumbnail"`
 	SupportsResumableUpload bool `json:"supportsResumableUpload"`
 	SupportsEncryption      bool `json:"supportsEncryption"` // SSE / SSE-KMS / SSE-C (S3)

@@ -53,6 +53,28 @@ func TestUploadSessionsMigrationKeepsOldDrimeRows(t *testing.T) {
 	)`); err != nil {
 		t.Fatalf("create transfers: %v", err)
 	}
+	// Minimal v1 nodes table in its v30 shape (storage_class /
+	// created_at / shared added by v30–v32): a real v32 database
+	// has it, and the v47–v48 / v53 migrations ALTER it, so the
+	// fixture needs the table to exist even though no rows are
+	// seeded — same pattern as transfers above.
+	if _, err := raw.Exec(`CREATE TABLE nodes (
+		mount_id TEXT NOT NULL,
+		path TEXT NOT NULL,
+		ref TEXT NOT NULL,
+		is_dir INTEGER NOT NULL DEFAULT 0,
+		size INTEGER NOT NULL DEFAULT -1,
+		mod_time TEXT NOT NULL DEFAULT '',
+		hash TEXT NOT NULL DEFAULT '',
+		hash_kind TEXT NOT NULL DEFAULT '',
+		mime TEXT NOT NULL DEFAULT '',
+		storage_class TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL DEFAULT '',
+		shared INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (mount_id, path)
+	)`); err != nil {
+		t.Fatalf("create nodes: %v", err)
+	}
 	if _, err := raw.Exec(`CREATE TABLE schema_migrations (
 		version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
 		t.Fatalf("create schema_migrations: %v", err)
@@ -94,8 +116,8 @@ func TestUploadSessionsMigrationKeepsOldDrimeRows(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 46 {
-		t.Fatalf("schema version = %d, err = %v, want 46", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 53 {
+		t.Fatalf("schema version = %d, err = %v, want 53", v, err)
 	}
 	// Defaults on the upgraded old row.
 	if err := db.SQL.QueryRow(`SELECT provider, session_blob, chunk_size, fingerprint, expires_at, status
@@ -241,5 +263,43 @@ func TestSessionNewFieldsRoundTrip(t *testing.T) {
 	}
 	if got3.Status != upload.SessionExpired || got3.IsResumable() {
 		t.Fatalf("expired status: Status=%q IsResumable=%v, want expired/false", got3.Status, got3.IsResumable())
+	}
+}
+
+// TestLoadSessionRejectsCorruptParts (R7): a row whose parts_json
+// does not describe the file — a truncated part list, a part
+// with the wrong size — loads as "no session", so the driver
+// rebuilds from scratch instead of completing a truncated object
+// from a corrupt part list.
+func TestLoadSessionRejectsCorruptParts(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("cache.Open: %v", err)
+	}
+	defer db.Close()
+
+	s, err := upload.NewSession("s-corrupt", "a/b.bin", 12_000_000, 5_000_000)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	s.RemoteID = "up-1"
+	s.Provider = "s3"
+	if err := db.SaveSession("mnt-1", s); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+	if got, err := db.LoadSession("mnt-1", "a/b.bin", 12_000_000); err != nil || got == nil {
+		t.Fatalf("LoadSession (valid row): got=%v err=%v, want the session", got, err)
+	}
+	// Corrupt the row in place: drop the last part, so the
+	// sizes no longer sum to the file size.
+	if _, err := db.SQL.Exec(`UPDATE upload_sessions SET parts_json = ?
+		WHERE mount_id = 'mnt-1' AND ref = 'a/b.bin' AND size = 12000000`,
+		`{"sessionId":"s-corrupt","remoteId":"up-1","remoteKey":"","parts":[{"number":1,"size":5000000},{"number":2,"size":5000000}]}`); err != nil {
+		t.Fatalf("corrupt parts_json: %v", err)
+	}
+	if got, err := db.LoadSession("mnt-1", "a/b.bin", 12_000_000); err != nil {
+		t.Fatalf("LoadSession (corrupt row): %v, want (nil, nil)", err)
+	} else if got != nil {
+		t.Fatalf("LoadSession (corrupt row): got a session %+v, want nil (discard and rebuild)", got)
 	}
 }

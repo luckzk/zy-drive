@@ -149,6 +149,26 @@ func TestBundleTaskValidationRejects(t *testing.T) {
 		"missing referenced mount": func(b *Bundle) {
 			b.Jobs[0].DstMount = "mnt-gone"
 		},
+		// B6a: an unknown scope must be rejected, not silently
+		// treated as a whole-Agent bundle (which would skip
+		// every task check below).
+		"scope Task (capitalized)": func(b *Bundle) {
+			b.Scope = "Task"
+		},
+		"scope foo": func(b *Bundle) {
+			b.Scope = "foo"
+		},
+		// B6b: a mount the job does not use must be refused —
+		// it would otherwise be installed wholesale, credentials
+		// included.
+		"spare mount": func(b *Bundle) {
+			b.Mounts = append(b.Mounts, BundleMount{Mount: domain.Mount{ID: "mnt-spare", DisplayName: "别人的盘"}})
+		},
+		// B6d: a job that runs on the desktop can never run on
+		// an Agent; importing it would fail every 02:00 forever.
+		"RunOn local": func(b *Bundle) {
+			b.Jobs[0].RunOn = domain.RunOnLocal
+		},
 	}
 	for name, mutate := range cases {
 		b := base()
@@ -237,5 +257,30 @@ func TestValidJobID(t *testing.T) {
 		if ValidJobID(bad) {
 			t.Errorf("ValidJobID(%q) = true, want false", bad)
 		}
+	}
+}
+
+func TestValidateTaskBundleFilename(t *testing.T) {
+	b := &Bundle{Scope: "task", TaskID: "job-abc123"}
+	// Matching name: no warning.
+	if w := ValidateTaskBundleFilename(b, "/tmp/zy-drive-agent-bundle-task-job-abc123-20261130-120000.json"); w != "" {
+		t.Fatalf("matching filename warned: %q", w)
+	}
+	// A different task ID in the name warns (design §1.4: warn,
+	// do not refuse — renaming is a normal user action).
+	if w := ValidateTaskBundleFilename(b, "zy-drive-agent-bundle-task-job-other-20261130-120000.json"); w == "" {
+		t.Fatal("mismatched filename must warn")
+	} else if !strings.Contains(w, "job-other") || !strings.Contains(w, "job-abc123") {
+		t.Fatalf("warning = %q, want both IDs named", w)
+	}
+	// A name with no task ID at all (e.g. user renamed it
+	// freely) does not warn.
+	if w := ValidateTaskBundleFilename(b, "my-bundle.json"); w != "" {
+		t.Fatalf("plain filename warned: %q", w)
+	}
+	// Whole-Agent bundles have no taskId to compare.
+	whole := &Bundle{Scope: "agent", TaskID: ""}
+	if w := ValidateTaskBundleFilename(whole, "zy-drive-agent-bundle-task-job-x-20261130-120000.json"); w != "" {
+		t.Fatalf("whole-Agent bundle warned: %q", w)
 	}
 }

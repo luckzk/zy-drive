@@ -2,10 +2,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -17,11 +19,23 @@ import (
 // already confirmed, UploadResumable "uploads" without touching
 // any network and counts its calls. It never reads the source —
 // the wiring under test is the resume snapshot, not the bytes.
+// caps, when hasCaps, overrides the embedded Caps(): the
+// snapshot's part-size check reads the mount's Caps, so a test
+// that pins that check sets a real MinPartSize here.
 type fakeResumableProvider struct {
 	fakeBaseProvider
 	resumeDone  int64
 	resumeErr   error
 	uploadCalls int
+	caps        domain.Caps
+	hasCaps     bool
+}
+
+func (f *fakeResumableProvider) Caps() domain.Caps {
+	if f.hasCaps {
+		return f.caps
+	}
+	return f.fakeBaseProvider.Caps()
 }
 
 func (f *fakeResumableProvider) ResumeState(context.Context, string, int64) (int64, error) {
@@ -185,6 +199,129 @@ func TestExecuteUploadNonResumableSessionLeavesFieldsZero(t *testing.T) {
 
 			got := runResumableUpload(t, a, p, localPath)
 			assertResumeFields(t, got, "", 0, 0, 0, 0, false)
+		})
+	}
+}
+
+// TestResumableReaderStatForwardsMtime: the queue path wraps the
+// local file in a resumableReader before handing it to the
+// driver, and the driver's resume fingerprint reads the mtime
+// through Stat — so the wrapper must forward Stat to the file
+// instead of hiding it (the #2 root cause: the fingerprint's
+// mtime was always the zero time on the queue path).
+func TestResumableReaderStatForwardsMtime(t *testing.T) {
+	localPath := writeBigTestFile(t, 12_000_000)
+	f, err := os.Open(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	want, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := newResumableReader(f, func(done, speedBps int64) {}, nil, 0)
+	got, err := rr.Stat()
+	if err != nil {
+		t.Fatalf("resumableReader.Stat: %v", err)
+	}
+	if !got.ModTime().Equal(want.ModTime()) {
+		t.Fatalf("Stat ModTime = %v, want %v (the real file mtime, not zero)", got.ModTime(), want.ModTime())
+	}
+	if got.ModTime().IsZero() {
+		t.Fatal("Stat ModTime is the zero time: the fingerprint would be blind to edits")
+	}
+	// A source that cannot Stat reports an error instead of a
+	// fake zero time.
+	rr2 := newResumableReader(bytes.NewReader(make([]byte, 100)), func(done, speedBps int64) {}, nil, 0)
+	if _, err := rr2.Stat(); err == nil {
+		t.Fatal("Stat on a non-Stat source must fail, not pretend the mtime is zero")
+	}
+}
+
+// TestRecordResumeSnapshotClearsStaleFields (R5): when the
+// persisted session cannot resume — expired, no server handle,
+// or a part size that is not the destination driver's — the
+// snapshot is skipped AND the transfer's stale resume fields
+// from a previous attempt are cleared, so the dock never keeps
+// showing Resumed=true / old part counts for an attempt that
+// has no usable session. A usable session still records.
+func TestRecordResumeSnapshotClearsStaleFields(t *testing.T) {
+	cases := []struct {
+		name       string
+		seed       func(t *testing.T, a *App)
+		wantOK     bool
+		wantFields bool // false = all resume fields zeroed
+	}{
+		{
+			name: "expired session",
+			seed: func(t *testing.T, a *App) {
+				s := seedResumeSession(t, a, "m-drime", "big.bin", 12_000_000, 5_000_000, 2,
+					"drime-9f86d081884c7d659a2feaa0c55ad015", "srv-upload-7f3a9c", "drime", upload.SessionActive)
+				past := time.Now().Add(-time.Hour)
+				s.ExpiresAt = &past
+				if err := a.DB.SaveSession("m-drime", s); err != nil {
+					t.Fatalf("SaveSession: %v", err)
+				}
+			},
+		},
+		{
+			name: "no server handle",
+			seed: func(t *testing.T, a *App) {
+				seedResumeSession(t, a, "m-drime", "big.bin", 12_000_000, 5_000_000, 2,
+					"drime-9f86d081884c7d659a2feaa0c55ad015", "", "drime", upload.SessionActive)
+			},
+		},
+		{
+			name: "part size is not the driver's",
+			seed: func(t *testing.T, a *App) {
+				seedResumeSession(t, a, "m-drime", "big.bin", 12_000_000, 1_000_000, 2,
+					"drime-9f86d081884c7d659a2feaa0c55ad015", "srv-upload-7f3a9c", "drime", upload.SessionActive)
+			},
+		},
+		{
+			name: "usable session records",
+			seed: func(t *testing.T, a *App) {
+				seedResumeSession(t, a, "m-drime", "big.bin", 12_000_000, 5_000_000, 2,
+					"drime-9f86d081884c7d659a2feaa0c55ad015", "srv-upload-7f3a9c", "drime", upload.SessionActive)
+			},
+			wantOK:     true,
+			wantFields: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestApp(t)
+			p := &fakeResumableProvider{
+				resumeDone: 10_000_000,
+				caps:       domain.Caps{MinPartSize: 5_000_000},
+				hasCaps:    true,
+			}
+			addTestMount(t, a, "m-drime", "测试 Drime", domain.ProviderDrime, p)
+			tc.seed(t, a)
+			tr := &domain.Transfer{
+				Kind:     domain.TransferUpload,
+				SrcMount: domain.LocalMountID, SrcRef: writeBigTestFile(t, 12_000_000),
+				DstMount: "m-drime", DstRef: "big.bin", Size: 12_000_000,
+			}
+			if err := a.Queue.Enqueue(tr); err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			// A previous attempt left a snapshot on this row.
+			a.Queue.RecordResume(tr.ID, "drime-9f86d081884c7d659a2feaa0c55ad015", 2, 3, 5_000_000, 10_000_000, true)
+			_, ok := a.recordResumeSnapshot(tr, 10_000_000)
+			if ok != tc.wantOK {
+				t.Fatalf("recordResumeSnapshot ok = %v, want %v", ok, tc.wantOK)
+			}
+			got, found := a.Queue.Get(tr.ID)
+			if !found {
+				t.Fatalf("Get(%q): not found", tr.ID)
+			}
+			if tc.wantFields {
+				assertResumeFields(t, got, "drime-9f86d081884c7d659a2feaa0c55ad015", 2, 3, 5_000_000, 10_000_000, true)
+			} else {
+				assertResumeFields(t, got, "", 0, 0, 0, 0, false)
+			}
 		})
 	}
 }

@@ -61,10 +61,15 @@ type mockGraph struct {
 	// session, simulating an expired session.
 	// chunkGoneFinal answers the chunk that completes the file
 	// with 404, after writing the file (completed session deleted).
-	chunk409Final  bool
-	chunk409Once   bool
-	chunk409Dead   bool
-	chunkGoneFinal bool
+	// chunk409CodeOnce, when set, is the error.code a once409
+	// answer carries instead of "resourceModified" (R6: a 409
+	// with any other code — or an unparseable body — must get
+	// the same recovery chance, not fail outright).
+	chunk409Final    bool
+	chunk409Once     bool
+	chunk409Dead     bool
+	chunkGoneFinal   bool
+	chunk409CodeOnce string
 	// Resume fixtures (v0.23.0): failChunkPUTsAfter, when > 0,
 	// makes every chunk PUT after the first N fail with 500
 	// without writing bytes (an interrupted upload); chunkPUTs
@@ -78,6 +83,10 @@ type mockGraph struct {
 	// delta fixture: items reported by the token=tok1 delta call.
 	deltaChanged []string // item ids
 	deltaDeleted []string // item ids reported with the deleted facet
+	// versionsPaged makes the versions collection answer in two
+	// pages (v1 + @odata.nextLink, then v1+v2) so the Versions
+	// pagination loop is exercised.
+	versionsPaged bool
 }
 
 // chunkPUTCount returns how many chunk PUTs the mock has seen.
@@ -380,7 +389,13 @@ func (m *mockGraph) serveSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if once409 {
 		// The bytes landed, but the answer is a conflict.
-		m.writeErr(w, http.StatusConflict, "resourceModified", "The resource has changed since the caller last read it; usually an eTag mismatch")
+		// chunk409CodeOnce overrides the code (R6 test).
+		code := m.chunk409CodeOnce
+		m.chunk409CodeOnce = ""
+		if code == "" {
+			code = "resourceModified"
+		}
+		m.writeErr(w, http.StatusConflict, code, "The resource has changed since the caller last read it; usually an eTag mismatch")
 		return
 	}
 	m.writeJSON(w, http.StatusAccepted, map[string]any{
@@ -600,10 +615,14 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 		case sub == "permissions" && r.Method == http.MethodGet:
 			// RevokeShare lists permissions and deletes the ones
 			// carrying a link. The mock returns one of each, so
-			// the test pins that only the link permission is
-			// deleted (the mock records the deleted ids).
+			// the test pins that only the view/anonymous link
+			// permission is deleted: the edit link and the
+			// organisation-scoped link (made elsewhere, for other
+			// purposes) and the plain user grant must survive.
 			m.writeJSON(w, http.StatusOK, map[string]any{"value": []any{
-				map[string]any{"id": "perm-link", "link": map[string]any{"webUrl": "https://1drv.ms/u/s!share-" + id}},
+				map[string]any{"id": "perm-link", "link": map[string]any{"type": "view", "scope": "anonymous", "webUrl": "https://1drv.ms/u/s!share-" + id}},
+				map[string]any{"id": "perm-edit", "link": map[string]any{"type": "edit", "scope": "anonymous", "webUrl": "https://1drv.ms/u/s!edit-" + id}},
+				map[string]any{"id": "perm-org", "link": map[string]any{"type": "view", "scope": "organization", "webUrl": "https://1drv.ms/u/s!org-" + id}},
 				map[string]any{"id": "perm-user"},
 			}})
 			return
@@ -614,6 +633,18 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		case sub == "versions" && r.Method == http.MethodGet:
+			if m.versionsPaged && r.URL.Query().Get("page") == "" {
+				m.writeJSON(w, http.StatusOK, map[string]any{"value": []any{
+					map[string]any{"id": "v1", "lastModifiedDateTime": "2026-01-01T00:00:00Z", "size": 3},
+				}, "@odata.nextLink": m.base + "/me/drive/items/" + id + "/versions?page=2"})
+				return
+			}
+			if m.versionsPaged && r.URL.Query().Get("page") == "2" {
+				m.writeJSON(w, http.StatusOK, map[string]any{"value": []any{
+					map[string]any{"id": "v2", "lastModifiedDateTime": "2026-01-02T00:00:00Z", "size": 5},
+				}})
+				return
+			}
 			m.writeJSON(w, http.StatusOK, map[string]any{"value": []any{
 				map[string]any{"id": "v1", "lastModifiedDateTime": "2026-01-01T00:00:00Z", "size": 3},
 				map[string]any{"id": "v2", "lastModifiedDateTime": "2026-01-02T00:00:00Z", "size": 5},
@@ -1112,6 +1143,26 @@ func TestSearchDeltaShareVersionsThumbnail(t *testing.T) {
 	}
 	if !strings.Contains(thumb, "/thumb/large-") {
 		t.Fatalf("Thumbnail=%q, want the large URL", thumb)
+	}
+}
+
+// TestVersionsFollowsNextLink: the versions collection pages with
+// @odata.nextLink — Versions must follow it instead of silently
+// dropping every version past the first page.
+func TestVersionsFollowsNextLink(t *testing.T) {
+	p, _ := newTestProvider(t, func(m *mockGraph) {
+		m.addItem("quarterly-report.docx", "root", false, []byte("report"))
+		m.versionsPaged = true
+	})
+	versions, err := p.Versions(context.Background(), "quarterly-report.docx")
+	if err != nil {
+		t.Fatalf("Versions: %v", err)
+	}
+	if len(versions) != 2 {
+		t.Fatalf("Versions: got %d, want 2 (v1 from page 1, v2 from page 2)", len(versions))
+	}
+	if versions[0].Extra["versionId"] != "v1" || versions[1].Extra["versionId"] != "v2" {
+		t.Fatalf("Versions: %+v, want v1 then v2", versions)
 	}
 }
 

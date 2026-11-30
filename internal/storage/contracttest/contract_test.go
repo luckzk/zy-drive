@@ -57,11 +57,12 @@ func TestDriverConstruction(t *testing.T) {
 // can be built without network access (placeholder credentials
 // only — New validates presence, it never dials out) and asserts
 // Caps.SupportsVersions / SupportsServerSideCopy / SupportsShare /
-// SupportsPresignedURL match the Versioner / Copier / Sharer /
-// Presigner implementations. MEGA is the exception: its
-// New logs in over the network, so it cannot be built here; its
-// match is covered by contracttest.Run against the fake client
-// in the mega package (TestContract).
+// SupportsRevokeShare / SupportsPresignedURL match the Versioner /
+// Copier / Sharer / ShareRevoker / Presigner implementations.
+// MEGA is the exception: its New logs in over the network, so it
+// cannot be built here; its match is covered by
+// contracttest.Run against the fake client in the mega package
+// (TestContract).
 func TestCapsMatchInterfacesAllDrivers(t *testing.T) {
 	token := storage.Config{Token: "placeholder"}
 	drivers := map[string]storage.Provider{}
@@ -134,17 +135,18 @@ func TestCapsMatchInterfacesAllDrivers(t *testing.T) {
 			t.Fatalf("%s must NOT advertise SupportsPresignedURL (its short-lived URL is preview-internal with no API-reported expiry)", name)
 		}
 	}
-	// v0.23.0: Drime, Dropbox, S3, Drive, OneDrive and Box all
-	// have a persisted cross-restart resume (ResumableUploader +
-	// SQLite session). pCloud must NOT advertise
-	// SupportsResumableUpload (no verified resumable API;
-	// MEGA is covered the same way by AssertCapsMatchInterfaces).
-	for _, name := range []string{"drime", "dropbox", "s3", "drive", "onedrive", "box"} {
-		if !drivers[name].Caps().SupportsResumableUpload {
-			t.Fatalf("%s must advertise SupportsResumableUpload (it implements ResumableUploader)", name)
+	// v0.25.0: revoke is a separate capability from share — six
+	// drivers revoke (all sharers except MEGA, which has no
+	// disable-export call); S3/local share nothing so they
+	// revoke nothing either.
+	for _, name := range []string{"box", "drime", "drive", "dropbox", "onedrive", "pcloud"} {
+		if !drivers[name].Caps().SupportsRevokeShare {
+			t.Fatalf("%s must advertise SupportsRevokeShare (it implements ShareRevoker)", name)
 		}
 	}
-	if drivers["pcloud"].Caps().SupportsResumableUpload {
-		t.Fatal("pcloud must NOT advertise SupportsResumableUpload (no verified resumable API)")
+	for _, name := range []string{"s3", "local"} {
+		if drivers[name].Caps().SupportsRevokeShare {
+			t.Fatalf("%s must NOT advertise SupportsRevokeShare (it implements no ShareRevoker)", name)
+		}
 	}
 }

@@ -99,13 +99,25 @@ type fakeS3 struct {
 	// different ETag for a part than UploadPart returned.
 	// abortCalls counts AbortMultipartUpload calls — the resume
 	// path must never abort, so resume tests assert it stays 0.
+	// headSizeOverride, when > 0, is the Content-Length HeadObject
+	// reports instead of the real object size (R7: Complete must
+	// be verified against Stat, so a lying size must fail the
+	// upload instead of reporting success).
 	partPUTs              int
 	failPartPUTsAfter     int
 	failComplete          bool
 	listPartsETagOverride map[int]string
+	headSizeOverride      int64
 	abortCalls            int
 	createCalls           int
 	listPartsCalls        int
+	// lastPutContentType / lastPutStorageClass record the
+	// metadata of the most recent PutObject, so the Restore
+	// test can pin that a restore re-uploads with the original
+	// version's ContentType and StorageClass, not the bucket
+	// defaults.
+	lastPutContentType  string
+	lastPutStorageClass string
 }
 
 func newFakeS3() *fakeS3 {
@@ -182,6 +194,8 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// PutObject (single-part)
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
+		f.lastPutContentType = r.Header.Get("Content-Type")
+		f.lastPutStorageClass = r.Header.Get("x-amz-storage-class")
 		f.putVersionLocked(key, body)
 		f.mu.Unlock()
 		w.Header().Set("ETag", `"single"`)
@@ -248,12 +262,26 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodHead:
 		f.mu.Lock()
 		data, ok := f.objects[key]
+		if vid := q.Get("versionId"); vid != "" {
+			// HeadObject of one version: the version must exist.
+			ok = false
+			for _, v := range f.versions[key] {
+				if v.id == vid {
+					data, ok = v.data, true
+				}
+			}
+		}
+		override := f.headSizeOverride
 		f.mu.Unlock()
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		length := len(data)
+		if override > 0 {
+			length = int(override)
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(length))
 		w.Header().Set("ETag", `"fake-etag"`)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		// v0.22.0: HeadObject reports the storage class, which
@@ -603,6 +631,15 @@ func TestS3VersionsRestore(t *testing.T) {
 	oldID := vs[0].Extra["versionId"]
 	if err := p.Restore(ctx, "doc.txt", oldID); err != nil {
 		t.Fatalf("Restore: %v", err)
+	}
+	// The restore re-upload must carry the original version's
+	// metadata: the fake HeadObject reports Content-Type
+	// application/octet-stream and storage class STANDARD.
+	if fake.lastPutContentType != "application/octet-stream" {
+		t.Fatalf("Restore PutObject Content-Type: got %q, want application/octet-stream", fake.lastPutContentType)
+	}
+	if fake.lastPutStorageClass != "STANDARD" {
+		t.Fatalf("Restore PutObject StorageClass: got %q, want STANDARD", fake.lastPutStorageClass)
 	}
 	rc, err := p.OpenRead(ctx, "doc.txt")
 	if err != nil {

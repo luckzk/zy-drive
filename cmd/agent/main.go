@@ -59,6 +59,9 @@ func main() {
 		case "list":
 			runList(os.Args[2:])
 			return
+		case "list-mounts":
+			runListMounts(os.Args[2:])
+			return
 		case "delete":
 			runDelete(os.Args[2:])
 			return
@@ -83,6 +86,9 @@ func printUsage() {
 	fmt.Println("      <config-dir>/bundles/<taskID>.json（任务在包就在），传入的临时文件会被删除。")
 	fmt.Println("  zy-drive-agent list [--config-dir <dir>]")
 	fmt.Println("      列出 Agent 上已导入的全部任务包（任务表 + bundles/ 目录 + 清单对照，不解密包）。")
+	fmt.Println("  zy-drive-agent list-mounts [--config-dir <dir>]")
+	fmt.Println("      列出 Agent 上已导入的全部网盘，并标出哪些没有任务在用（孤儿挂载：凭证还在，")
+	fmt.Println("      但没有任务引用它——删任务时留下的盘、或导入中途失败 stranded 的盘，都在这里看）。")
 	fmt.Println("  zy-drive-agent delete --task <id> [--config-dir <dir>]")
 	fmt.Println("      删除指定任务：调度注销 → 删任务行与运行记录 → 删清单行 → 删包文件 →")
 	fmt.Println("      按引用计数条件删网盘（还有别的任务在用就保留）。")
@@ -165,6 +171,16 @@ func runImport(args []string) {
 	if err != nil {
 		log.Fatalf("import: 读 %s 失败：%v", *file, err)
 	}
+	// Filename check (B6c, design §1.4): a task bundle's file
+	// name carries its task ID; a name carrying a different ID
+	// is almost certainly the wrong file. Renaming is a normal
+	// user action, so this is a warning, not a refusal — the
+	// taskId inside the (encrypted) envelope is the authority.
+	if peek, err := agentapi.DecryptBundle(data, pass); err == nil {
+		if warn := agentapi.ValidateTaskBundleFilename(peek, *file); warn != "" {
+			log.Printf("import: 警告：%s", warn)
+		}
+	}
 	dir := configDir(*dirFlag)
 	application, db, err := buildAgentApp(dir)
 	if err != nil {
@@ -242,13 +258,50 @@ func runList(args []string) {
 		if !in.HasFile {
 			have = "包文件：无"
 		}
+		scope := "整包"
+		if in.Scope == "task" {
+			scope = "分包"
+		}
 		exported := ""
 		if !in.ExportedAt.IsZero() {
 			exported = "，导出于 " + in.ExportedAt.Format("2006-01-02 15:04")
 		}
-		fmt.Printf("%s  %s（%s，%s%s）\n", in.JobID, in.Name, sched, have, exported)
+		fmt.Printf("%s  %s（%s，%s，%s%s）\n", in.JobID, in.Name, sched, scope, have, exported)
 		if in.Mismatch != "" {
 			fmt.Printf("  注意：%s\n", in.Mismatch)
+		}
+	}
+}
+
+// runListMounts implements `zy-drive-agent list-mounts` (B12):
+// every stored mount, with the jobs using it — orphan mounts
+// (credentials kept, no task using them) are flagged in plain
+// words instead of sitting silently in the secrets table.
+func runListMounts(args []string) {
+	fs := flag.NewFlagSet("list-mounts", flag.ExitOnError)
+	dirFlag := fs.String("config-dir", "", "configuration directory (default ~/.config/zy-drive-agent)")
+	_ = fs.Parse(args)
+	dir := configDir(*dirFlag)
+	application, db, err := buildAgentApp(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	runner := agentrun.New(application, db, scheduler.New())
+	runner.SetConfigDir(dir)
+	mounts, err := runner.ListMounts()
+	if err != nil {
+		log.Fatalf("list-mounts: %v", err)
+	}
+	if len(mounts) == 0 {
+		fmt.Println("Agent 上还没有网盘（先导入配置包）。")
+		return
+	}
+	for _, m := range mounts {
+		if m.Orphan {
+			fmt.Printf("%s  %s（%s）—— 没有任务在用（孤儿挂载：凭证还在库里）\n", m.ID, m.DisplayName, m.Provider)
+		} else {
+			fmt.Printf("%s  %s（%s）—— %d 个任务在用：%s\n", m.ID, m.DisplayName, m.Provider, len(m.UsedBy), strings.Join(m.UsedBy, "、"))
 		}
 	}
 }

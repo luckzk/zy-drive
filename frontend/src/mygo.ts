@@ -165,7 +165,24 @@ export interface Caps {
   supportsServerSideCopy: boolean;
   supportsVersions: boolean;
   supportsShare: boolean;
-  /** server-side search */
+  /**
+   * SupportsRevokeShare is the revoke half of sharing: true
+   * only when the driver implements storage.ShareRevoker.
+   * MEGA shares but cannot revoke (no disable-export call),
+   * so it reports SupportsShare=true with this false — the
+   * UI then shows the link with the "remove it on the web"
+   * note and never offers a dead revoke button.
+   */
+  supportsRevokeShare: boolean;
+  /**
+   * SupportsSearch means server-side search: the provider
+   * answers the query itself. A driver whose Search is only a
+   * client-side walk of a local tree (MEGA) reports false —
+   * Caps is the single source for "local-only": the search
+   * backend, the Settings page and the Inspector's capability
+   * list all read this field, never their own per-provider
+   * lists.
+   */
   supportsSearch: boolean;
   /** incremental cursor */
   supportsDelta: boolean;
@@ -544,6 +561,20 @@ export interface Node {
    * an ID for ID-based backends. Used for operations, never displayed.
    */
   ref: string;
+  /**
+   * StableID is the rename-proof identity of this node, independent
+   * of Ref (whose meaning Ref keeps: a path for path-based backends,
+   * an ID for ID-based backends). It is the server-side item ID
+   * wherever the provider has one — Drive file ID, Dropbox id,
+   * OneDrive item ID, Drime numeric ID, Box file ID, pCloud
+   * file/folder ID, MEGA node handle — so the Inspector can
+   * re-anchor a selection after a rename on another computer.
+   * Empty when the provider has no item ID (S3/R2, local folders):
+   * there the path IS the identity and the UI falls back to a
+   * size+modTime+hash fingerprint match. Never used for
+   * operations; only for re-anchoring a selection.
+   */
+  stableId?: string;
   /** Path is the display logical path, e.g. /照片/2026/. */
   path: string;
   /** Name is the display name (last path segment). */
@@ -570,14 +601,17 @@ export interface Node {
   storageClass?: string;
   /**
    * CreatedAt is the file's creation time in RFC3339, when the
-   * provider reports one: Drive createdTime, Dropbox
-   * client_modified, OneDrive createdDateTime, Drime
-   * created_at, Box created_at, pCloud created, MEGA node
-   * timestamp (a node's ts IS its creation time; the file's
-   * own mtime lives in attributes go-mega does not surface).
-   * Empty when the provider has none: S3 objects carry only
-   * LastModified, local files have no portable birth time.
-   * Never invented — an empty value means "unknown".
+   * provider reports one: Drive createdTime, OneDrive
+   * createdDateTime, Drime created_at, Box created_at, pCloud
+   * created, MEGA node timestamp (a node's ts IS its creation
+   * time; the file's own mtime lives in attributes go-mega
+   * does not surface). Dropbox reports no creation time — its
+   * client_modified is a client mtime, not a creation time —
+   * so Dropbox leaves this empty rather than mislabelling an
+   * mtime as "创建时间". Empty when the provider has none: S3
+   * objects carry only LastModified, local files have no
+   * portable birth time. Never invented — an empty value
+   * means "unknown".
    */
   createdAt?: string;
   /**
@@ -586,10 +620,20 @@ export interface Node {
    * Dropbox `sharing_info`, OneDrive `shared` facet, Box
    * `shared_link`, pCloud `isshared`. It is never guessed:
    * drivers that cannot tell leave it false, and the UI
-   * treats false as "unknown", not as "not shared".
+   * treats false as "unknown", not as "not shared". Drime's
+   * list wire type carries no share flag and MEGA's tree
+   * nodes carry no exported-state (go-mega exposes Link but
+   * no "is this node exported" query), so those two never
+   * fill Shared — filling it would need a per-file share
+   * lookup, and inventing it from nothing would be worse.
    */
   shared?: boolean;
-  /** ThumbURL is short-lived; never persisted in long-term cache. */
+  /**
+   * ThumbURL is short-lived; it is cached in the nodes table only
+   * so a cold-cache open does not lose thumbnails on the first
+   * background refresh (v0.25.0, E9) — a stale cached URL is
+   * replaced by the next live listing, never trusted long-term.
+   */
   thumbUrl?: string;
   /**
    * Extra is a containment zone for vendor-specific fields.
@@ -859,7 +903,10 @@ export interface SearchAllResult {
  * local index; it is never a bare HTTP status code. (Error is an
  * additive field beyond the §21 contract draft, which had no
  * place to carry a per-mount failure reason — see
- * internal/app/search.go.)
+ * internal/app/search.go.) IndexUpdatedAt is the local index's
+ * last write for this mount (RFC 3339, "" when never indexed):
+ * the freshness the UI shows next to "本地索引" results (S8).
+ * Like Error, it is additive — old frontends ignore it.
  */
 export interface SearchGroup {
   mountId: string;
@@ -872,6 +919,7 @@ export interface SearchGroup {
   rateLimited: boolean;
   nodes: Node[];
   error?: string;
+  indexUpdatedAt?: string;
 }
 
 /**
@@ -974,14 +1022,25 @@ export interface Settings {
 
 /**
  * ShareLink is the Inspector's share result: the public URL, the
- * real expiry when the provider reports one ("" = the link does
- * not expire), and whether this app can revoke the link again.
+ * real expiry when the provider reports one ("" = the provider
+ * reported no expiry — the UI must say "有效期未知", never
+ * assert "长期有效"), and whether this app can revoke the link
+ * again.
  */
 export interface ShareLink {
   url: string;
-  /** RFC3339, "" = no expiry */
+  /** RFC3339, "" = no expiry reported */
   expiresAt?: string;
   canRevoke: boolean;
+  /**
+   * RevokeScope tells the UI how wide a revoke is, so the
+   * confirm copy can be honest: "all" means revoking deletes
+   * every share link on this file, not just the one shown here
+   * (OneDrive/Dropbox/pCloud cannot address a single link);
+   * "this" means only this file's own link is removed
+   * (Drive/Box/Drime).
+   */
+  revokeScope?: string;
 }
 
 /**

@@ -130,7 +130,10 @@ func (p *Provider) resumeLock(ref string) func() {
 }
 
 // parseSessionExpiry parses a Box session_expires_at value
-// (RFC 3339). "" or unparsable means "no known expiry".
+// (RFC 3339). "" or unparsable means "no known expiry" —
+// callers that persist a session must then stamp the
+// conservative default (boxSessionTTL) instead of leaving
+// ExpiresAt nil, so a row never claims to live forever.
 func parseSessionExpiry(s string) *time.Time {
 	if s == "" {
 		return nil
@@ -139,6 +142,41 @@ func parseSessionExpiry(s string) *time.Time {
 		return &t
 	}
 	return nil
+}
+
+// boxSessionTTL is the conservative expiry stamped on a new
+// session when the server's session_expires_at is missing or
+// unparsable: Box documents a 7-day session lifetime, so a
+// session with unknown expiry is treated as expiring in 7 days
+// rather than never — a local row must not outlive the server
+// session it describes and then be trusted forever.
+const boxSessionTTL = 7 * 24 * time.Hour
+
+// newPersistedSession creates a server upload session and
+// persists it before the first part goes out, so an interrupt
+// at any point leaves a resumable row. ExpiresAt is the
+// server's session_expires_at when it parses, else creation +
+// boxSessionTTL (never nil: see above).
+func (p *Provider) newPersistedSession(ctx context.Context, parentID, name, ref string, size int64) (*upload.Session, error) {
+	created, err := p.createBoxSession(ctx, parentID, name, size)
+	if err != nil {
+		return nil, err
+	}
+	ns, err := upload.NewSession(sessionIDFor(p.mountID, ref, size), ref, size, created.PartSize)
+	if err != nil {
+		return nil, p.wrap("Upload", err)
+	}
+	ns.RemoteID = created.ID
+	ns.Provider = "box" // v0.23.0: marks the owning driver in upload_sessions.provider
+	ns.ExpiresAt = parseSessionExpiry(created.SessionExpiresAt)
+	if ns.ExpiresAt == nil {
+		exp := time.Now().Add(boxSessionTTL)
+		ns.ExpiresAt = &exp
+	}
+	if err := p.store.SaveSession(p.mountID, ns); err != nil {
+		return nil, p.wrap("Upload", err)
+	}
+	return ns, nil
 }
 
 // createBoxSession creates a server upload session for a new
@@ -229,7 +267,10 @@ func (p *Provider) listBoxParts(ctx context.Context, sessionID string) ([]boxCom
 }
 
 // putBoxPart PUTs one part (Content-Range + SHA-1 Digest) and
-// returns the server's part record for the commit call.
+// returns the server's part record for the commit call. A 404
+// means the server forgot the session: errBoxSessionGone (check
+// with errors.Is), so the caller can rebuild immediately instead
+// of failing the attempt and waiting for the next one to notice.
 func (p *Provider) putBoxPart(ctx context.Context, sessionID string, offset, totalSize int64, data []byte) (boxCommittedPart, error) {
 	var zero boxCommittedPart
 	sum := sha1.Sum(data)
@@ -253,6 +294,9 @@ func (p *Provider) putBoxPart(ctx context.Context, sessionID string, offset, tot
 	}
 	decodeErr := func() error {
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return errBoxSessionGone
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return p.readError(resp)
 		}
@@ -441,6 +485,11 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 // store fall back to plain Upload (fresh session, retained — not
 // aborted — on failure) — resume is only meaningful for large
 // files from a seekable source with a store to remember them in.
+// The 20 MiB boundary is Box's own rule (Box requires >= 20 MiB
+// for upload sessions), so it is legitimately different from the
+// 5 MiB drivers — and the boundary is "<" here because 20 MiB
+// is the session minimum, inclusive on the resumable side (see
+// R8).
 func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
 	if size < 0 || size < chunkedMinSize || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)
@@ -538,19 +587,9 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 	}
 
 	if s == nil {
-		created, err := p.createBoxSession(ctx, parentID, name, size)
+		ns, err := p.newPersistedSession(ctx, parentID, name, ref, size)
 		if err != nil {
 			return domain.Node{}, err
-		}
-		ns, err := upload.NewSession(sessionIDFor(p.mountID, ref, size), ref, size, created.PartSize)
-		if err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
-		}
-		ns.RemoteID = created.ID
-		ns.Provider = "box" // v0.23.0: marks the owning driver in upload_sessions.provider
-		ns.ExpiresAt = parseSessionExpiry(created.SessionExpiresAt)
-		if err := p.store.SaveSession(p.mountID, ns); err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
 		}
 		s = ns
 	}
@@ -559,38 +598,60 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 	// recorded BEFORE its PUT and persisted, so a crash between
 	// PUT and MarkDone still leaves a verifiable record; after
 	// each successful PUT the session is saved again, so a crash
-	// loses at most the part in flight.
-	for n := 1; n <= len(s.Parts); n++ {
-		if err := ctx.Err(); err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
+	// loses at most the part in flight. A part PUT that answers
+	// 404 means the server forgot the session mid-upload: the
+	// session is rebuilt once, inline, and the upload restarts
+	// from part 1 in the fresh session; a second 404 is
+	// returned, and the persisted session stays for the next
+	// attempt. Never abort.
+	rebuilt := false
+uploadLoop:
+	for {
+		for n := 1; n <= len(s.Parts); n++ {
+			if err := ctx.Err(); err != nil {
+				return domain.Node{}, p.wrap("Upload", err)
+			}
+			part := s.Parts[n-1]
+			if part.Done {
+				continue
+			}
+			offset := int64(n-1) * s.PartSize
+			sr := io.NewSectionReader(rs, offset, part.Size)
+			data := make([]byte, part.Size)
+			if _, err := io.ReadFull(sr, data); err != nil {
+				return domain.Node{}, p.wrap("Upload", err)
+			}
+			sum := sha1.Sum(data)
+			sha1hex := hex.EncodeToString(sum[:])
+			s.SetPartHash(n, upload.HashSHA1, sha1hex)
+			if err := p.store.SaveSession(p.mountID, s); err != nil {
+				return domain.Node{}, p.wrap("Upload", err)
+			}
+			cp, err := p.putBoxPart(ctx, s.RemoteID, offset, size, data)
+			if err != nil {
+				if errors.Is(err, errBoxSessionGone) && !rebuilt {
+					// Session died mid-upload: forget the
+					// row and rebuild once, inline.
+					rebuilt = true
+					_ = p.store.DeleteSession(p.mountID, ref, size)
+					ns, cerr := p.newPersistedSession(ctx, parentID, name, ref, size)
+					if cerr != nil {
+						return domain.Node{}, cerr
+					}
+					s = ns
+					continue uploadLoop
+				}
+				return domain.Node{}, err
+			}
+			s.MarkUploaded(n, cp.PartID, sha1hex)
+			parts := boxSessionParts(s)
+			parts = append(parts, cp)
+			setBoxSessionParts(s, parts)
+			if err := p.store.SaveSession(p.mountID, s); err != nil {
+				return domain.Node{}, p.wrap("Upload", err)
+			}
 		}
-		part := s.Parts[n-1]
-		if part.Done {
-			continue
-		}
-		offset := int64(n-1) * s.PartSize
-		sr := io.NewSectionReader(rs, offset, part.Size)
-		data := make([]byte, part.Size)
-		if _, err := io.ReadFull(sr, data); err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
-		}
-		sum := sha1.Sum(data)
-		sha1hex := hex.EncodeToString(sum[:])
-		s.SetPartHash(n, upload.HashSHA1, sha1hex)
-		if err := p.store.SaveSession(p.mountID, s); err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
-		}
-		cp, err := p.putBoxPart(ctx, s.RemoteID, offset, size, data)
-		if err != nil {
-			return domain.Node{}, err
-		}
-		s.MarkUploaded(n, cp.PartID, sha1hex)
-		parts := boxSessionParts(s)
-		parts = append(parts, cp)
-		setBoxSessionParts(s, parts)
-		if err := p.store.SaveSession(p.mountID, s); err != nil {
-			return domain.Node{}, p.wrap("Upload", err)
-		}
+		break
 	}
 
 	parts := boxSessionParts(s)

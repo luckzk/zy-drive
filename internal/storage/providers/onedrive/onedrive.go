@@ -39,10 +39,10 @@
 //     nextExpectedRanges after a restart instead of starting over.
 //     The uploadUrl is a bearer-equivalent secret: it lives only
 //     in the session row (RemoteID), never in logs or in Meta.
-//     A chunk PUT that answers 409 resourceModified (or 404/410,
+//     A chunk PUT that answers 409 (or 404/410,
 //     session gone) is not a failure on its own: the driver first
 //     checks whether the file is already complete on the server
-//     (size, and SHA-1 when the server carries one) and otherwise
+//     (size and SHA-1 — never size alone) and otherwise
 //     resumes from the session's nextExpectedRanges, restarting
 //     with a fresh session when the old one is dead and the source
 //     can be re-read. Unknown size is buffered up to 4 MiB, then
@@ -138,7 +138,7 @@ const (
 	maxPathLen = 400
 	// chunkAttempts is the per-chunk PUT budget on the session URL.
 	chunkAttempts = 3
-	// maxChunkConflicts is the number of 409 resourceModified (or
+	// maxChunkConflicts is the number of 409 (or
 	// 404/410 session-gone) recoveries allowed per upload session
 	// before giving up: a chunk that keeps conflicting is a real
 	// problem (e.g. the file keeps changing on OneDrive), not a
@@ -284,6 +284,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  false,
 		SupportsVersions:        true,
 		SupportsShare:           true,
+		SupportsRevokeShare:     true,
 		SupportsSearch:          true,
 		SupportsDelta:           true,
 		SupportsThumbnail:       true,
@@ -359,6 +360,7 @@ func (it driveItem) node(displayPath string) domain.Node {
 			n.Extra = map[string]string{}
 		}
 		n.Extra["onedriveId"] = it.ID
+		n.StableID = it.ID
 	}
 	if it.Deleted != nil {
 		if n.Extra == nil {
@@ -872,7 +874,7 @@ func (p *Provider) sessionUpload(ctx context.Context, ref, parentID, name string
 // session in the resume store; this function stays the
 // single-attempt engine both paths drive.
 //
-// A 409 resourceModified on a chunk PUT is NOT a final failure.
+// A 409 on a chunk PUT is NOT a final failure.
 // The usual cause is a retried chunk: putChunk retries a chunk
 // whose first attempt landed but whose response was lost, so the
 // second PUT's range no longer matches the session — the chunk,
@@ -880,7 +882,7 @@ func (p *Provider) sessionUpload(ctx context.Context, ref, parentID, name string
 // order (the same re-check pattern as Mkdir's 409 handling):
 //
 //  1. verifyUploadComplete: if the target already holds the whole
-//     file (size, and SHA-1 when the server carries one), the
+//     file (size and the same SHA-1), the
 //     upload is a success.
 //  2. queryUploadSession: ask the session for nextExpectedRanges
 //     and resume from the offset the server expects, with the
@@ -1074,9 +1076,11 @@ func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name
 // complete file, for the 409 recovery path. It only reports success
 // when the whole file was read (bytesRead == size, so hashHex is
 // the SHA-1 of the complete file) and the server item has the
-// expected size — and, when the server carries a SHA-1, the same
-// hash. A size-only match against an earlier, different file of
-// the same name must never pass as success. Any lookup failure
+// expected size AND the same SHA-1. When the server carries no
+// SHA-1, the bytes are unprovable: a size-only match against an
+// earlier, different file of the same name must never pass as
+// success, so the check reports "not verified" and the caller
+// falls through to the session resume instead. Any lookup failure
 // means "not verified", never an error: the caller falls through
 // to the session resume.
 func (p *Provider) verifyUploadComplete(ctx context.Context, ref string, size int64, hashHex string, bytesRead int64) (domain.Node, bool) {
@@ -1090,7 +1094,7 @@ func (p *Provider) verifyUploadComplete(ctx context.Context, ref string, size in
 	if node.IsDir || node.Size != size {
 		return domain.Node{}, false
 	}
-	if node.HashKind == "sha1" && node.Hash != "" && node.Hash != hashHex {
+	if node.HashKind != "sha1" || node.Hash == "" || node.Hash != hashHex {
 		return domain.Node{}, false
 	}
 	return node, true
@@ -1186,7 +1190,7 @@ func (p *Provider) restartSessionOrFail(ctx context.Context, ref, parentID, name
 // every accepted chunk extends the session, so the resumable path
 // refreshes its persisted expiry from it.
 //
-// A 409 resourceModified is NOT retried and NOT a plain failure:
+// A 409 is NOT retried and NOT a plain failure:
 // it is returned as a *chunkConflictError so sessionUpload can
 // verify the target and resume from the server's nextExpectedRanges
 // instead of blind-retrying the same chunk. A 404/410 (the session
@@ -1269,15 +1273,21 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 				}
 				continue
 			}
-			// 409 resourceModified: the chunk's range no longer
-			// matches what the session expects — the chunk may
-			// already be written (a retried PUT whose first
-			// attempt landed but whose response was lost) or the
-			// session's bound item changed. Never blind-retry the
-			// same chunk: return a typed conflict so
-			// sessionUpload can verify the target and resume from
-			// the server's nextExpectedRanges instead.
-			if resp.StatusCode == http.StatusConflict && graphErrorCode(data) == "resourceModified" {
+			// 409: the chunk's range no longer matches what the
+			// session expects — the chunk may already be written
+			// (a retried PUT whose first attempt landed but whose
+			// response was lost) or the session's bound item
+			// changed. Never blind-retry the same chunk: return
+			// a typed conflict so sessionUpload can verify the
+			// target and resume from the server's
+			// nextExpectedRanges instead. This holds for ANY
+			// 409, not just resourceModified: a 409 whose body
+			// carries another code (or no parseable code at all)
+			// gets the same one recovery chance instead of
+			// failing outright — the verify + query steps
+			// decide whether the upload is really complete,
+			// and the capped conflict budget bounds the retry.
+			if resp.StatusCode == http.StatusConflict {
 				return driveItem{}, false, nil, p.wrap("Upload", &chunkConflictError{msg: lastErr.Error()})
 			}
 			// 404/410: the session is gone (it completed and was
@@ -1296,7 +1306,7 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 }
 
 // chunkConflictError is returned by putChunk when the server
-// answers a chunk PUT with 409 resourceModified: the chunk's range
+// answers a chunk PUT with 409: the chunk's range
 // no longer matches the session's expected ranges. sessionUpload
 // recovers from it (verify the target, then resume from the
 // server's nextExpectedRanges); it is never a blind retry.
@@ -1311,20 +1321,6 @@ func (e *chunkConflictError) Error() string { return e.msg }
 type chunkSessionGoneError struct{ msg string }
 
 func (e *chunkSessionGoneError) Error() string { return e.msg }
-
-// graphErrorCode pulls the error.code out of a Graph error body
-// ({"error":{"code":...}}); "" when the body carries no code.
-func graphErrorCode(data []byte) string {
-	var body struct {
-		Error struct {
-			Code string `json:"code"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(data, &body); err != nil {
-		return ""
-	}
-	return body.Error.Code
-}
 
 // Mkdir creates a folder. A folder that already exists is success:
 // a 409 re-checks with resolve, so a real failure (no permission,
@@ -1532,6 +1528,14 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 // permissions and deletes every one that has a link. Plain
 // grants to named people (no link facet) are never touched, and
 // no link permission at all is success, not an error.
+//
+// Scope is narrowed to the kind of link Share creates (a
+// view-only anonymous link): an edit link, or a link scoped to
+// the organisation, is left alone — deleting those would remove
+// links the user made elsewhere for other purposes. A permission
+// whose link carries no type/scope at all is deleted (Graph
+// versions that omit them cannot be told apart from a link
+// ZyDrive created).
 func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
@@ -1540,8 +1544,11 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/permissions"
 	var list struct {
 		Value []struct {
-			ID   string    `json:"id"`
-			Link *struct{} `json:"link,omitempty"`
+			ID   string `json:"id"`
+			Link *struct {
+				Type  string `json:"type,omitempty"`
+				Scope string `json:"scope,omitempty"`
+			} `json:"link,omitempty"`
 		} `json:"value"`
 	}
 	if err := p.doJSON(ctx, "RevokeShare", http.MethodGet, u, nil, &list); err != nil {
@@ -1549,6 +1556,12 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 	}
 	for _, perm := range list.Value {
 		if perm.Link == nil {
+			continue
+		}
+		if perm.Link.Type != "" && perm.Link.Type != "view" {
+			continue
+		}
+		if perm.Link.Scope != "" && perm.Link.Scope != "anonymous" {
 			continue
 		}
 		if err := p.doJSON(ctx, "RevokeShare", http.MethodDelete,
@@ -1561,6 +1574,9 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 
 // Versions implements storage.Versioner via the versions
 // collection; Restore posts restoreVersion for one version id.
+// The collection pages with @odata.nextLink, which is followed
+// until exhausted, so old versions past the first page are not
+// silently dropped.
 func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
@@ -1568,29 +1584,36 @@ func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, err
 	}
 	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/versions" +
 		"?$select=" + url.QueryEscape("id,lastModifiedDateTime,size")
-	var resp struct {
-		Value []struct {
-			ID                   string `json:"id"`
-			LastModifiedDateTime string `json:"lastModifiedDateTime"`
-			Size                 int64  `json:"size"`
-		} `json:"value"`
-	}
-	if err := p.doJSON(ctx, "Versions", http.MethodGet, u, nil, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]domain.Node, 0, len(resp.Value))
-	for _, v := range resp.Value {
-		n := domain.Node{
-			Ref:   strings.Trim(ref, "/"),
-			Path:  "/" + strings.Trim(ref, "/"),
-			Name:  path.Base(strings.Trim(ref, "/")),
-			Size:  v.Size,
-			Extra: map[string]string{"versionId": v.ID},
+	var out []domain.Node
+	for u != "" {
+		var resp struct {
+			Value []struct {
+				ID                   string `json:"id"`
+				LastModifiedDateTime string `json:"lastModifiedDateTime"`
+				Size                 int64  `json:"size"`
+			} `json:"value"`
+			NextLink string `json:"@odata.nextLink"`
 		}
-		if t, err := time.Parse(time.RFC3339, v.LastModifiedDateTime); err == nil {
-			n.ModTime = t
+		if err := p.doJSON(ctx, "Versions", http.MethodGet, u, nil, &resp); err != nil {
+			return nil, err
 		}
-		out = append(out, n)
+		for _, v := range resp.Value {
+			n := domain.Node{
+				Ref:   strings.Trim(ref, "/"),
+				Path:  "/" + strings.Trim(ref, "/"),
+				Name:  path.Base(strings.Trim(ref, "/")),
+				Size:  v.Size,
+				Extra: map[string]string{"versionId": v.ID},
+			}
+			if t, err := time.Parse(time.RFC3339, v.LastModifiedDateTime); err == nil {
+				n.ModTime = t
+			}
+			out = append(out, n)
+		}
+		u = resp.NextLink
+	}
+	if out == nil {
+		out = []domain.Node{}
 	}
 	return out, nil
 }

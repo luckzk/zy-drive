@@ -4,8 +4,11 @@ package onedrive
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"io"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/contracttest"
+	"github.com/luckzk/zy-drive/internal/storage/upload"
 )
 
 // newResumableProvider builds a OneDrive provider whose resume
@@ -469,5 +473,154 @@ func TestUploadResumableNoStore(t *testing.T) {
 	}
 	if node.Size != size {
 		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+}
+
+// TestFingerprintMtimeIsReal (#2): the resume fingerprint's mtime
+// component must come from the file's real mtime — a same-size,
+// same-head edit that only changes the mtime must fingerprint
+// differently. (The queue path used to wrap the file in a
+// resumableReader without Stat, so the mtime was always zero.)
+func TestFingerprintMtimeIsReal(t *testing.T) {
+	p, _, _ := newResumableProvider(t, newMockGraph())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.bin")
+	content := bigContent(2*chunkSize + 100)
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	size := int64(len(content))
+	t1 := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 11, 29, 11, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := p.fingerprintOf(f, size)
+	if err != nil {
+		t.Fatalf("fingerprintOf: %v", err)
+	}
+	if err := os.Chtimes(path, t2, t2); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := p.fingerprintOf(f, size)
+	if err != nil {
+		t.Fatalf("fingerprintOf: %v", err)
+	}
+	if fp1 == fp2 {
+		t.Fatalf("fingerprint did not change when only the mtime changed (%q == %q): the mtime component is dead", fp1, fp2)
+	}
+}
+
+// TestSameSizeEditBeyondHeadDetected (#2): a file edited between
+// attempts — same size, same first 1 MiB (so the fingerprint
+// matches), same mtime (restored), but different bytes past the
+// fingerprinted head — must never mix old server parts with new
+// local bytes. The per-part SHA-256 catches it: the stored
+// session is discarded and the upload restarts from scratch, so
+// the server ends up with exactly the new content.
+func TestSameSizeEditBeyondHeadDetected(t *testing.T) {
+	mock := newMockGraph()
+	p, srv, db := newResumableProvider(t, mock)
+	defer srv.Close()
+	ctx := context.Background()
+	size := int64(2*chunkSize + 100) // 3 parts: 5 MiB, 5 MiB, 100 B
+	content := bigContent(size)
+
+	// Attempt 1: part 1 lands, part 2 fails with 500.
+	mock.failChunkPUTsAfter = 1
+	if _, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size); err == nil {
+		t.Fatal("attempt 1: expected an error (interrupted), got success")
+	}
+	if s, err := db.LoadSession("mnt-test", "big.bin", size); err != nil || s == nil {
+		t.Fatalf("LoadSession after attempt 1: session=%v err=%v, want a persisted session", s, err)
+	}
+
+	// Same size, same head, same mtime — but bytes past the
+	// first 1 MiB changed (inside part 1, past the head hash).
+	changed := append([]byte(nil), content...)
+	for i := int64(2 << 20); i < int64(2<<20)+1024; i++ {
+		changed[i] ^= 0xff
+	}
+	if bytes.Equal(changed, content) {
+		t.Fatal("test setup: changed content equals the original")
+	}
+
+	// Attempt 2 must not complete a mix: it restarts fresh and
+	// lands exactly the new bytes.
+	mock.failChunkPUTsAfter = 0
+	node, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(changed), size)
+	if err != nil {
+		t.Fatalf("attempt 2: %v", err)
+	}
+	if node.Size != size {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+	if got := readBack(t, p, "big.bin"); !bytes.Equal(got, changed) {
+		t.Fatal("server content is not the new file: old and new bytes were mixed")
+	}
+	if s, err := db.LoadSession("mnt-test", "big.bin", size); err != nil {
+		t.Fatalf("LoadSession after success: %v", err)
+	} else if s != nil {
+		t.Fatal("LoadSession after success: session row still present")
+	}
+}
+
+// TestSessionSHA1AlwaysRecomputed (#2): the whole-file SHA-1
+// used by the 409 recovery must be recomputed on every
+// verification — a value cached in the session row goes stale
+// the moment the file is edited, and the next verification
+// would then bless content that was never uploaded.
+func TestSessionSHA1AlwaysRecomputed(t *testing.T) {
+	p, _, _ := newResumableProvider(t, newMockGraph())
+	size := int64(2*chunkSize + 100)
+	a := bigContent(size)
+	b := append([]byte(nil), a...)
+	b[len(b)-1] ^= 0xff
+	// A stale cached value sits in the row, as a previous
+	// attempt would have left it.
+	s, err := upload.NewSession("onedrive-x", "big.bin", size, chunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumA := sha1.Sum(a)
+	s.SetMeta("sha1", hex.EncodeToString(sumA[:]))
+	got, err := p.sessionSHA1(bytes.NewReader(b), size)
+	if err != nil {
+		t.Fatalf("sessionSHA1: %v", err)
+	}
+	sumB := sha1.Sum(b)
+	if got != hex.EncodeToString(sumB[:]) {
+		t.Fatalf("sessionSHA1 returned the cached hash of the old bytes %q, want the recomputed hash of the current bytes", got)
+	}
+}
+
+// TestChunk409OtherCodeRecovers (R6): a 409 whose error.code is
+// NOT resourceModified (here: nameAlreadyExists) gets the same
+// recovery chance as a resourceModified — verify the target,
+// then resume from the session's nextExpectedRanges — instead
+// of failing outright.
+func TestChunk409OtherCodeRecovers(t *testing.T) {
+	mock := newMockGraph()
+	p, srv, _ := newResumableProvider(t, mock)
+	defer srv.Close()
+	ctx := context.Background()
+	size := int64(2*chunkSize + 100)
+	content := bigContent(size)
+	mock.chunk409Once = true
+	mock.chunk409CodeOnce = "nameAlreadyExists"
+	node, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size)
+	if err != nil {
+		t.Fatalf("UploadResumable with a non-resourceModified 409: %v (must recover, not fail)", err)
+	}
+	if node.Size != size {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+	if got := readBack(t, p, "big.bin"); !bytes.Equal(got, content) {
+		t.Fatal("round-trip content mismatch after 409 recovery")
 	}
 }

@@ -24,10 +24,10 @@ import { api, friendlyError } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
-import FileBrowser from './components/FileBrowser'
+import FileBrowser, { type SearchTarget } from './components/FileBrowser'
 import TransferDock from './components/TransferDock'
 import ToastHost, { type ToastItem } from './components/Toasts'
-import CommandPalette from './components/CommandPalette'
+import CommandPalette, { type PaletteResult } from './components/CommandPalette'
 import AddMountDialog from './components/AddMountDialog'
 import ExitDialog from './components/ExitDialog'
 import SyncJobsPage from './pages/SyncJobs'
@@ -35,6 +35,15 @@ import SettingsPage from './pages/Settings'
 
 function applyTheme(theme: string) {
   document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light'
+}
+
+// parentDirOf returns the parent directory of a display path:
+// "/照片/2026/报告.pdf" -> "/照片/2026", "/报告.pdf" -> "/".
+// Display paths always start with "/" (domain.Node.Path).
+function parentDirOf(p: string): string {
+  const trimmed = p.replace(/\/+$/, '')
+  const i = trimmed.lastIndexOf('/')
+  return i <= 0 ? '/' : trimmed.slice(0, i)
 }
 
 export default function App() {
@@ -54,6 +63,11 @@ export default function App() {
   // 重数——任务在同步页里增删，App 靠页面切换感知变化。
   const [syncJobCount, setSyncJobCount] = useState(0)
   const [activeMountId, setActiveMountId] = useState<string | null>(null)
+  // #4: a search result the palette just picked — the directory to
+  // open plus the node to select once it loads. FileBrowser
+  // consumes it (and reports back) once; sidebar navigation clears
+  // it. Null the rest of the time.
+  const [searchTarget, setSearchTarget] = useState<SearchTarget | null>(null)
   const [loading, setLoading] = useState(true)
   // v0.18.0: async startup mount load — true while the backend
   // is still building mounts (the window is already open).
@@ -360,8 +374,45 @@ export default function App() {
   const activeMount = mounts.find((m) => m.id === activeMountId) ?? null
 
   const selectMount = (m: Mount) => {
+    setSearchTarget(null)
     setActiveMount(m.id)
     setPage('browse')
+  }
+
+  // #4: open a search result instead of just switching to its
+  // mount. Refs mean different things per provider, so the target
+  // directory is derived from the result's own shape:
+  // - a folder hit is entered directly (its ref IS the directory
+  //   to list — an ID for Drive, a path for everyone else);
+  // - a file hit opens its parent directory (from the display
+  //   path) and selects the file by ref once the listing loads;
+  // - Drive files are the exception: Drive refs are stable IDs
+  //   and its search results carry no parent path (Path is just
+  //   "/"+name), so the parent cannot be derived — fall back to
+  //   the mount root and select by ref, which only matches a
+  //   root-level file. Full Drive parent resolution needs the
+  //   Drive driver to return parent paths (follow-up, needs a
+  //   real-account check).
+  const pickSearchResult = (m: Mount, r: PaletteResult) => {
+    setActiveMount(m.id)
+    setPage('browse')
+    const nonce = Date.now()
+    if (r.isDir) {
+      setSearchTarget({ mountId: m.id, dirRef: r.ref || r.path, dirPath: r.path, dirName: r.name, selectRef: null, nonce })
+      return
+    }
+    if (m.provider === 'drive') {
+      setSearchTarget({ mountId: m.id, dirRef: m.rootRef, dirPath: '/', selectRef: r.ref || null, nonce })
+      return
+    }
+    const parent = parentDirOf(r.path)
+    setSearchTarget({
+      mountId: m.id,
+      dirRef: parent === '/' ? m.rootRef : parent,
+      dirPath: parent,
+      selectRef: r.ref || null,
+      nonce,
+    })
   }
 
   // Theme/language change from the Settings page: apply immediately
@@ -493,6 +544,8 @@ export default function App() {
                     mount={activeMount}
                     mounts={mounts}
                     onToast={pushToast}
+                    navigateTarget={searchTarget}
+                    onNavigateTargetConsumed={() => setSearchTarget(null)}
                   />
                 ) : null}
               </>
@@ -520,7 +573,7 @@ export default function App() {
         </main>
       </div>
 
-      <TransferDock transfers={transfers} onRetry={() => void loadTransfers()} />
+      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} />
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
 
@@ -528,7 +581,7 @@ export default function App() {
         <CommandPalette
           mounts={mounts}
           onClose={() => setShowPalette(false)}
-          onPick={(m) => selectMount(m)}
+          onPick={pickSearchResult}
         />
       )}
       {showAddMount && (

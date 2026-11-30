@@ -626,10 +626,14 @@ func humanExchangeError(err error) error {
 	case strings.Contains(msg, "invalid_client"):
 		return fmt.Errorf("app: Client ID 不对（或这个应用被删了）：请检查一键授权用的官方应用，或改用“自己的应用”重新生成链接")
 	case strings.Contains(msg, "invalid_request"):
-		return fmt.Errorf("app: 换取请求被对方拒绝了（%s）：请重新点“生成授权链接”再试一次", msg)
+		// No %s echo: msg is the provider's raw English
+		// description, already in the oauth exchange log.
+		return fmt.Errorf("app: 换取请求被对方拒绝了：请重新点“生成授权链接”再试一次")
 	case strings.Contains(msg, "request: "), strings.Contains(msg, "timeout"), strings.Contains(msg, "connection"), strings.Contains(msg, "network"):
 		return fmt.Errorf("app: 连不上对方的换取接口（网络问题），授权码还没用掉：请检查网络或代理设置（设置 → 网络）后点“重新换取”再试一次，不用重新授权")
 	default:
-		return fmt.Errorf("app: 换取 Token 失败：%s（授权码还没用掉，可以点“换取 Token”再试一次；不行就重新点“生成授权链接”）", msg)
+		// No %s echo: msg is the provider's raw English
+		// code/description, already in the oauth exchange log.
+		return fmt.Errorf("app: 换取 Token 失败（授权码还没用掉，可以点“换取 Token”再试一次；不行就重新点“生成授权链接”）")
 	}
 }

@@ -4,13 +4,13 @@
 // count, pops open on click, and shows an unread dot when a transfer
 // finished while it was closed. Inside: two tabs, 传输队列 / 最近同步.
 import { useEffect, useRef, useState } from 'react'
-import type { Transfer } from '../mygo'
+import type { Mount, Transfer } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib/format'
 import { staggerStyle, useClosing } from './motion'
 import { IconClose, IconRefresh } from './icons'
 
-export default function TransferDock({ transfers, onRetry }: { transfers: Transfer[]; onRetry?: () => void }) {
+export default function TransferDock({ transfers, mounts, onRetry }: { transfers: Transfer[]; mounts?: Mount[]; onRetry?: () => void }) {
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<'queue' | 'recent'>('queue')
   const [unread, setUnread] = useState(false)
@@ -20,12 +20,26 @@ export default function TransferDock({ transfers, onRetry }: { transfers: Transf
   const [retryMsg, setRetryMsg] = useState<string | null>(null)
   const [retryBusy, setRetryBusy] = useState(false)
 
-  const retryOne = async (id: string) => {
+  const retryOne = async (t: Transfer) => {
     setRetryBusy(true)
     setRetryMsg(null)
     try {
-      await api.retryTransfer(id)
-      setRetryMsg('已重新排队：已传完的文件不会重传，只传失败的。')
+      await api.retryTransfer(t.id)
+      // Byte-level resume is only true for uploads to a mount
+      // whose driver persists resumable sessions
+      // (caps.supportsResumableUpload): MEGA and pCloud keep no
+      // session, so an interrupted large file restarts from zero
+      // there. Downloads and copies are per-file either way —
+      // finished files are never re-queued, only failed ones —
+      // so the per-file sentence stays true for them.
+      const dst = mounts?.find((m) => m.id === t.dstMount)
+      const noByteResume =
+        t.kind === 'upload' && dst !== undefined && !dst.caps.supportsResumableUpload
+      setRetryMsg(
+        noByteResume
+          ? '已重新排队：这个网盘不支持断点续传，没传完的文件要从头开始传。'
+          : '已重新排队：已传完的文件不会重传，只传失败的。',
+      )
       onRetry?.()
     } catch (e) {
       setRetryMsg(friendlyError(e))
@@ -153,7 +167,7 @@ export default function TransferDock({ transfers, onRetry }: { transfers: Transf
                     {t.error && <div style={{ color: 'var(--danger)', fontSize: 12 }}>{t.error}</div>}
                     {(t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted') && (
                       <div style={{ marginTop: 6 }}>
-                        <button className="btn btn-sm" disabled={retryBusy} onClick={() => void retryOne(t.id)}>
+                        <button className="btn btn-sm" disabled={retryBusy} onClick={() => void retryOne(t)}>
                           重试这个
                         </button>
                       </div>

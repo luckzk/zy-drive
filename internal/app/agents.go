@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -142,6 +143,7 @@ func (a *App) TestAgent(ctx context.Context, id string) (*AgentTestResult, error
 		if a.DB != nil {
 			_ = a.DB.SaveAgent(ag)
 		}
+		log.Printf("agent test: id=%s address=%s: %v", id, addr, err)
 		return &AgentTestResult{Online: false, Message: humanTestError(err)}, nil
 	}
 	defer resp.Body.Close()
@@ -172,6 +174,8 @@ func (a *App) TestAgent(ctx context.Context, id string) (*AgentTestResult, error
 }
 
 // humanTestError turns a dial/timeout error into plain language.
+// It never echoes the raw error: the default is a generic retry
+// prompt, the raw cause goes to the log at the TestAgent call site.
 func humanTestError(err error) string {
 	msg := err.Error()
 	switch {
@@ -182,7 +186,7 @@ func humanTestError(err error) string {
 	case strings.Contains(msg, "no such host"):
 		return "找不到这个主机：检查地址是否写对"
 	default:
-		return "连接失败：" + msg
+		return "连接失败，请检查地址、网络或代理设置后再试"
 	}
 }
 

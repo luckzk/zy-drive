@@ -186,3 +186,42 @@ func TestRequeueKeepsDone(t *testing.T) {
 		t.Fatalf("Get after Requeue: ok=%v Done=%d, want 5000000", ok, stored.Done)
 	}
 }
+
+// TestWorkerCancelReportsHumanError: a cancelled transfer's Error
+// must be plain language ("已取消"), never the bare English
+// "cancelled" — Transfer.Error is the one field the UI shows.
+func TestWorkerCancelReportsHumanError(t *testing.T) {
+	q := NewQueue(testQueueDB(t))
+	started := make(chan struct{})
+	exec := func(ctx context.Context, tr *domain.Transfer, report func(done, speedBps int64)) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	w := NewWorker(q, exec, 1, nil)
+	if err := q.Enqueue(&domain.Transfer{ID: "t-cancel", Kind: domain.TransferUpload, Status: domain.TransferQueued}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Start(ctx)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("executor never started")
+	}
+	w.Cancel("t-cancel")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, tr := range q.List() {
+			if tr.ID == "t-cancel" && tr.Status == domain.TransferCancelled {
+				if tr.Error != "已取消" {
+					t.Fatalf("cancelled transfer Error = %q, want %q", tr.Error, "已取消")
+				}
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("transfer was not marked cancelled within 5s")
+}

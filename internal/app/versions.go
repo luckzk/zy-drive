@@ -4,6 +4,8 @@ package app
 import (
 	"context"
 	"fmt"
+	"log"
+	"strings"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -17,6 +19,10 @@ import (
 // the backend re-checks the interface here — a mount whose driver
 // lost the implementation reports "not supported" instead of
 // failing halfway through a restore.
+//
+// Failures are reported in plain language only: the raw provider
+// error is logged (log.Printf) and the UI gets
+// humanCloudError's wording, never the raw English text.
 
 // ListVersions returns the version history of one file, oldest
 // first. Folders have no versions: the UI never offers this for
@@ -24,7 +30,8 @@ import (
 func (a *App) ListVersions(ctx context.Context, mountID, ref string) ([]domain.Node, error) {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		return nil, err
+		log.Printf("versions: ListVersions mount=%s ref=%s: %v", mountID, ref, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("读历史版本", providerKindOf(a, mountID), err))
 	}
 	v, ok := p.(storage.Versioner)
 	if !ok {
@@ -32,7 +39,8 @@ func (a *App) ListVersions(ctx context.Context, mountID, ref string) ([]domain.N
 	}
 	vs, err := v.Versions(ctx, ref)
 	if err != nil {
-		return nil, fmt.Errorf("app: 读历史版本失败：%w", err)
+		log.Printf("versions: ListVersions mount=%s ref=%s: %v", mountID, ref, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("读历史版本", providerKindOf(a, mountID), err))
 	}
 	if vs == nil {
 		vs = []domain.Node{}
@@ -50,14 +58,19 @@ func (a *App) RestoreVersion(ctx context.Context, mountID, ref, versionID string
 	}
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		return err
+		log.Printf("versions: RestoreVersion mount=%s ref=%s version=%s: %v", mountID, ref, versionID, err)
+		return fmt.Errorf("app: %s", humanCloudError("恢复历史版本", providerKindOf(a, mountID), err))
 	}
 	v, ok := p.(storage.Versioner)
 	if !ok {
 		return fmt.Errorf("app: 这个网盘不支持历史版本")
 	}
 	if err := v.Restore(ctx, ref, versionID); err != nil {
-		return fmt.Errorf("app: 恢复历史版本失败：%w", err)
+		log.Printf("versions: RestoreVersion mount=%s ref=%s version=%s: %v", mountID, ref, versionID, err)
+		if strings.Contains(err.Error(), "Google-native") {
+			return fmt.Errorf("app: 恢复历史版本失败：这是 Google 原生文档（文档/表格/幻灯片），没有可下载的文件内容，无法这样恢复版本")
+		}
+		return fmt.Errorf("app: %s", humanCloudError("恢复历史版本", providerKindOf(a, mountID), err))
 	}
 	return nil
 }

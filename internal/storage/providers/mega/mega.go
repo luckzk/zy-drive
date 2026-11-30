@@ -157,10 +157,21 @@ func (p *Provider) ExportSession(ctx context.Context) (sessionID, secret string,
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
 		CanMkdir: true, CanRename: true, CanDelete: true, DeleteToTrash: true,
-		SupportsServerSideCopy:  false,
-		SupportsVersions:        false,
-		SupportsShare:           true,
-		SupportsSearch:          true, // client-side tree walk, see the package comment
+		SupportsServerSideCopy: false,
+		SupportsVersions:       false,
+		SupportsShare:          true,
+		SupportsRevokeShare:    false,
+		// SupportsSearch is false even though the driver has a
+		// Search method: that method is a client-side walk of
+		// the in-memory tree, not server-side search, and
+		// Caps.SupportsSearch means server-side search (see
+		// domain.Caps). Caps is the single source for
+		// "local-only": the search backend and the Settings page
+		// must read it instead of keeping their own per-provider
+		// lists, and the Inspector's capability list reads it
+		// too — so MEGA no longer shows "服务端搜索" there
+		// while Settings says "仅本地索引".
+		SupportsSearch:          false,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
 		SupportsResumableUpload: false, // chunked, but the session is not persisted — and cannot be: go-mega's Upload holds a per-call random key + in-memory MAC chain with no rebuild path and MEGA exposes no part-list query (v0.23.0 verified, see package comment)
@@ -203,13 +214,17 @@ func (p *Provider) resolve(ctx context.Context, ref string) (megaNode, error) {
 
 func nodeToDomain(n megaNode, ref string) domain.Node {
 	d := domain.Node{
-		Ref:   ref,
-		Path:  "/" + strings.Trim(ref, "/"),
-		Name:  n.Name(),
-		IsDir: n.Type() == nodeFolder || n.Type() == nodeRoot,
-		Size:  -1,
-		Mime:  mimeOf(n.Name()),
-		Extra: map[string]string{"megaHash": n.Hash()},
+		Ref: ref,
+		// go-mega's Node hash IS the server node handle (the `h`
+		// field from the API, used as the FS lookup key), so it
+		// survives a rename — unlike the path-based ref.
+		StableID: n.Hash(),
+		Path:     "/" + strings.Trim(ref, "/"),
+		Name:     n.Name(),
+		IsDir:    n.Type() == nodeFolder || n.Type() == nodeRoot,
+		Size:     -1,
+		Mime:     mimeOf(n.Name()),
+		Extra:    map[string]string{"megaHash": n.Hash()},
 	}
 	if !d.IsDir {
 		d.Size = n.Size()

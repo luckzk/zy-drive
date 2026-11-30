@@ -56,6 +56,9 @@ type mockFS struct {
 	// minted per path, so a second Share of the same file
 	// answers 409 shared_link_already_exists like Dropbox.
 	shared map[string]string
+	// searchRemainder holds the matches a paginated search_v2
+	// has not handed out yet; the continue endpoint drains it.
+	searchRemainder []map[string]any
 	// Upload sessions (v0.23.0 resume tests): sessions holds
 	// live server-side sessions by id; startCalls/appendCalls/
 	// finishCalls count requests (appendCalls counts only
@@ -76,6 +79,13 @@ type mockFS struct {
 	failAppendOnce       int
 	failFinishCalls      int
 	failFinishCommitOnce bool
+	// Share fallback controls: failListSharedLinks makes the
+	// next list_shared_links fail (the 409 fallback must then
+	// report the list error, not the original 409);
+	// listLinksOverride replaces the links list_shared_links
+	// returns, so the fallback's link choice can be pinned.
+	failListSharedLinks bool
+	listLinksOverride   []map[string]any
 }
 
 func newMockFS() *mockFS {
@@ -262,14 +272,40 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Dropbox-API-Result", `{"name":"x"}`)
 		_, _ = w.Write(data)
 	case "/2/files/list_revisions":
-		var entries []map[string]any
-		for _, r := range m.revisions[pth] {
-			entries = append(entries, m.revisionJSON(pth, r))
+		// The real API answers newest first and pages by
+		// revision: limit per page, has_more, and before_rev
+		// ("only revisions older than this one", path mode).
+		revs := m.revisions[pth]
+		var all []map[string]any
+		for i := len(revs) - 1; i >= 0; i-- {
+			all = append(all, m.revisionJSON(pth, revs[i]))
 		}
-		if entries == nil {
-			entries = []map[string]any{}
+		if br, _ := arg["before_rev"].(string); br != "" {
+			cut := -1
+			for i, e := range all {
+				if e["rev"] == br {
+					cut = i
+					break
+				}
+			}
+			if cut >= 0 {
+				all = all[cut+1:]
+			} else {
+				all = nil
+			}
 		}
-		writeJSON(w, map[string]any{"entries": entries, "is_deleted": false})
+		limit := 100
+		if l, ok := arg["limit"].(float64); ok && l > 0 {
+			limit = int(l)
+		}
+		hasMore := len(all) > limit
+		if len(all) > limit {
+			all = all[:limit]
+		}
+		if all == nil {
+			all = []map[string]any{}
+		}
+		writeJSON(w, map[string]any{"entries": all, "has_more": hasMore, "is_deleted": false})
 	case "/2/files/restore":
 		rev, _ := arg["rev"].(string)
 		for _, r := range m.revisions[pth] {
@@ -418,7 +454,20 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 				matches = append(matches, map[string]any{"metadata": m.entryJSON(f)})
 			}
 		}
+		// Paginated at 2 matches per page so the driver's
+		// has_more / continue walk is exercised (S7): more than
+		// 2 matches come back with has_more + a cursor, the rest
+		// on /2/files/search_v2/continue.
+		if len(matches) > 2 {
+			m.searchRemainder = matches[2:]
+			writeJSON(w, map[string]any{"matches": matches[:2], "has_more": true, "cursor": "search-page-2"})
+			return
+		}
 		writeJSON(w, map[string]any{"matches": matches, "has_more": false})
+	case "/2/files/search_v2/continue":
+		rest := m.searchRemainder
+		m.searchRemainder = nil
+		writeJSON(w, map[string]any{"matches": rest, "has_more": false})
 	case "/2/sharing/create_shared_link_with_settings":
 		if m.shared[pth] != "" {
 			writeErr(w, http.StatusConflict, "shared_link_already_exists/")
@@ -428,6 +477,14 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"url": "https://dl.dropboxusercontent.com/s/x"})
 	case "/2/sharing/list_shared_links":
 		// RevokeShare lists direct links, then revokes each.
+		if m.failListSharedLinks {
+			writeErr(w, http.StatusInternalServerError, "internal_error/")
+			return
+		}
+		if m.listLinksOverride != nil {
+			writeJSON(w, map[string]any{"links": m.listLinksOverride, "has_more": false})
+			return
+		}
 		writeJSON(w, map[string]any{"links": []any{
 			map[string]any{"url": "https://dl.dropboxusercontent.com/s/x"},
 		}, "has_more": false})
@@ -481,10 +538,15 @@ func TestDropboxSearchShareThumbnail(t *testing.T) {
 	if err != nil || len(found) != 1 {
 		t.Fatalf("Search: %v, %d results", err, len(found))
 	}
-	// v0.22.0: client_modified is the creation time, sharing_info
-	// marks the file shared.
-	if found[0].CreatedAt != "2026-11-20T00:00:00Z" {
-		t.Fatalf("Search node CreatedAt: got %q, want 2026-11-20T00:00:00Z", found[0].CreatedAt)
+	// v0.25.0: Dropbox reports no creation time — client_modified
+	// is a client mtime, not a creation time, so CreatedAt stays
+	// empty instead of mislabelling it; sharing_info marks the
+	// file shared, and ModTime carries server_modified.
+	if found[0].CreatedAt != "" {
+		t.Fatalf("Search node CreatedAt: got %q, want empty (Dropbox reports no creation time)", found[0].CreatedAt)
+	}
+	if found[0].ModTime.Format("2006-01-02T15:04:05Z") != "2026-11-24T00:00:00Z" {
+		t.Fatalf("Search node ModTime: got %v, want server_modified 2026-11-24T00:00:00Z", found[0].ModTime)
 	}
 	if !found[0].Shared {
 		t.Fatalf("Search node Shared: got false, want true")
@@ -502,6 +564,39 @@ func TestDropboxSearchShareThumbnail(t *testing.T) {
 	}
 	if _, _, err := p.Delta(ctx, ""); err != nil {
 		t.Fatalf("Delta: %v", err)
+	}
+}
+
+// TestDropboxSearchFollowsPagination (S7): search_v2 pages — a
+// has_more + cursor must be followed with search_v2/continue, or
+// matches past the first page are silently dropped. The mock
+// paginates at 2 matches per page, so 5 matching files need 3
+// calls to come back whole.
+func TestDropboxSearchFollowsPagination(t *testing.T) {
+	p, srv := newTestProvider(t)
+	defer srv.Close()
+	ctx := t.Context()
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("report-%d.txt", i)
+		if _, err := p.Upload(ctx, name, strings.NewReader("hi"), 2); err != nil {
+			t.Fatalf("Upload %s: %v", name, err)
+		}
+	}
+	found, err := p.Search(ctx, "report")
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(found) != 5 {
+		t.Fatalf("Search: got %d results, want 5 (all pages)", len(found))
+	}
+	seen := map[string]bool{}
+	for _, n := range found {
+		seen[n.Name] = true
+	}
+	for i := 1; i <= 5; i++ {
+		if !seen[fmt.Sprintf("report-%d.txt", i)] {
+			t.Fatalf("Search missed report-%d.txt: %v", i, seen)
+		}
 	}
 }
 
@@ -529,6 +624,69 @@ func TestDropboxShareTwiceReturnsExistingLink(t *testing.T) {
 	}
 	if second.URL != first.URL {
 		t.Fatalf("second Share: got %q, want the existing link %q", second.URL, first.URL)
+	}
+}
+
+// TestDropboxShareFallbackListFailure: when the 409 fallback's
+// list_shared_links itself fails, Share must report the list
+// error — not the original 409, which would blame the wrong step.
+func TestDropboxShareFallbackListFailure(t *testing.T) {
+	fs := newMockFS()
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	ctx := t.Context()
+	if _, err := p.Upload(ctx, "a.txt", strings.NewReader("hi"), 2); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if _, err := p.Share(ctx, "a.txt"); err != nil {
+		t.Fatalf("first Share: %v", err)
+	}
+	fs.failListSharedLinks = true
+	_, err = p.Share(ctx, "a.txt")
+	if err == nil {
+		t.Fatal("second Share with a failing list must fail")
+	}
+	if strings.Contains(err.Error(), "shared_link_already_exists") {
+		t.Fatalf("Share error %q must be the list error, not the original 409", err.Error())
+	}
+}
+
+// TestDropboxShareFallbackPrefersMatchingLink: when several direct
+// links exist, the fallback returns the one matching the link
+// this call would have created (no expiry, public visibility) —
+// not just the first link in the list.
+func TestDropboxShareFallbackPrefersMatchingLink(t *testing.T) {
+	fs := newMockFS()
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	ctx := t.Context()
+	if _, err := p.Upload(ctx, "a.txt", strings.NewReader("hi"), 2); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if _, err := p.Share(ctx, "a.txt"); err != nil {
+		t.Fatalf("first Share: %v", err)
+	}
+	fs.listLinksOverride = []map[string]any{
+		{"url": "https://dl.dropboxusercontent.com/s/expired",
+			"expires":          "2026-01-01T00:00:00Z",
+			"link_permissions": map[string]any{"requested_visibility": map[string]any{".tag": "public"}}},
+		{"url": "https://dl.dropboxusercontent.com/s/matching",
+			"link_permissions": map[string]any{"requested_visibility": map[string]any{".tag": "public"}}},
+	}
+	second, err := p.Share(ctx, "a.txt")
+	if err != nil {
+		t.Fatalf("second Share: %v", err)
+	}
+	if second.URL != "https://dl.dropboxusercontent.com/s/matching" {
+		t.Fatalf("second Share: got %q, want the no-expiry public link", second.URL)
 	}
 }
 
@@ -754,5 +912,39 @@ func TestDropboxVersionsRestoreCopy(t *testing.T) {
 	}
 	if err := cp.Copy(ctx, "missing.txt", "c.txt"); err == nil {
 		t.Fatal("Copy of a missing source must fail")
+	}
+}
+
+// TestDropboxVersionsPaginatesPast100: list_revisions caps at 100
+// per page — with 101 revisions Versions must follow has_more /
+// before_rev and return all of them, oldest first.
+func TestDropboxVersionsPaginatesPast100(t *testing.T) {
+	p, srv := newTestProvider(t)
+	defer srv.Close()
+	ctx := t.Context()
+	for i := 0; i < 102; i++ {
+		if _, err := p.Upload(ctx, "a.txt", strings.NewReader("v"), 1); err != nil {
+			t.Fatalf("Upload %d: %v", i, err)
+		}
+	}
+	vs, err := p.Versions(ctx, "a.txt")
+	if err != nil {
+		t.Fatalf("Versions: %v", err)
+	}
+	if len(vs) != 101 {
+		t.Fatalf("Versions: got %d, want 101 (100 on page 1, 1 on page 2)", len(vs))
+	}
+	seen := map[string]bool{}
+	for _, v := range vs {
+		if v.Extra["versionId"] == "" {
+			t.Fatalf("version node must carry Extra[versionId], got %+v", v)
+		}
+		seen[v.Extra["versionId"]] = true
+	}
+	if len(seen) != 101 {
+		t.Fatalf("Versions: %d distinct version ids, want 101 (pages must not repeat)", len(seen))
+	}
+	if vs[0].Extra["versionId"] != "rev-1" {
+		t.Fatalf("Versions[0]: got %q, want rev-1 (oldest first)", vs[0].Extra["versionId"])
 	}
 }

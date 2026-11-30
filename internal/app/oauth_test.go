@@ -508,6 +508,18 @@ func TestHumanExchangeErrorProxyKinds(t *testing.T) {
 			want: []string{"重新点“生成授权链接”"},
 			not:  []string{"重新换取"},
 		},
+		{
+			name: "invalid_request never echoes the provider text",
+			err:  fmt.Errorf("auth: token exchange failed: invalid_request: the request was malformed"),
+			want: []string{"换取请求被对方拒绝了", "重新点“生成授权链接”"},
+			not:  []string{"invalid_request"},
+		},
+		{
+			name: "unknown exchange failure is generic, raw stays in the log",
+			err:  fmt.Errorf("auth: token exchange failed: some_weird_provider_code: boom"),
+			want: []string{"换取 Token 失败", "换取 Token", "重新点“生成授权链接”"},
+			not:  []string{"some_weird_provider_code", "boom"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

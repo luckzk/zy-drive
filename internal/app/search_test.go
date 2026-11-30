@@ -623,6 +623,188 @@ func TestSearchLiveSwitchPersistsAndAgreesWithSearch(t *testing.T) {
 	}
 }
 
+// TestSearchAllLiveEmptyMergesLocal (S7): a live search that comes
+// back empty must not throw the local index away — the file may be
+// in a directory the server search missed. The group then honestly
+// reports source "local". When both sources are empty the group
+// stays "live": the server really said nothing, and the local index
+// was asked too, so the empty state is honest.
+func TestSearchAllLiveEmptyMergesLocal(t *testing.T) {
+	a := newTestApp(t)
+	live := &fakeSearchProvider{searchResults: []domain.Node{}}
+	addTestMount(t, a, "m-drive", "工作 Drive", domain.ProviderDrive, live)
+	if err := a.DB.UpsertNodes("m-drive", "", []domain.Node{
+		{Path: "/local-report.pdf", Ref: "/local-report.pdf", Name: "local-report.pdf"},
+	}); err != nil {
+		t.Fatalf("UpsertNodes: %v", err)
+	}
+
+	res, err := a.SearchAll(context.Background(), "report")
+	if err != nil {
+		t.Fatalf("SearchAll: %v", err)
+	}
+	g := searchGroup(t, res, "m-drive")
+	if g.Source != "local" {
+		t.Fatalf("live-empty group must report source local, got %+v", g)
+	}
+	if got := nodeNames(g.Nodes); len(got) != 1 || got[0] != "local-report.pdf" {
+		t.Fatalf("live-empty group nodes: %v, want the local-index match", got)
+	}
+
+	other := &fakeSearchProvider{searchResults: []domain.Node{}}
+	addTestMount(t, a, "m-drop", "Dropbox 盘", domain.ProviderDropbox, other)
+	res, err = a.SearchAll(context.Background(), "zzz-no-such-file")
+	if err != nil {
+		t.Fatalf("SearchAll: %v", err)
+	}
+	g = searchGroup(t, res, "m-drop")
+	if g.Source != "live" || len(g.Nodes) != 0 {
+		t.Fatalf("both-empty group must stay live + empty, got %+v", g)
+	}
+}
+
+// TestSearchAllConcurrentDifferentQueries429NotRetried (#5): the
+// gap the old tests never covered — two DIFFERENT queries racing
+// on one mount. The second waits behind the first, becomes leader,
+// and must re-check the session 429 flag instead of issuing its
+// own query to the just-throttled server.
+func TestSearchAllConcurrentDifferentQueries429NotRetried(t *testing.T) {
+	a := newTestApp(t)
+	limited := &fakeSearchProvider{
+		searchErr: errors.New("http: rate limited (429), giving up after 1 retry"),
+		release:   make(chan struct{}),
+	}
+	addTestMount(t, a, "m-drime", "Drime 盘", domain.ProviderDrime, limited)
+	if err := a.DB.UpsertNodes("m-drime", "", []domain.Node{
+		{Path: "/cached.pdf", Ref: "/cached.pdf", Name: "cached.pdf"},
+	}); err != nil {
+		t.Fatalf("UpsertNodes: %v", err)
+	}
+
+	errs := make(chan error, 2)
+	results := make(chan *SearchAllResult, 2)
+	// Different queries, both matching the cached file — the
+	// point is the second query, not the second spelling.
+	for _, q := range []string{"cache", "cached"} {
+		go func(q string) {
+			res, err := a.SearchAll(context.Background(), q)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- res
+		}(q)
+	}
+	// Wait until the first live query is in flight, then let it
+	// fail with a 429.
+	deadline := time.Now().Add(2 * time.Second)
+	for limited.calls() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if limited.calls() != 1 {
+		t.Fatalf("live query should have started once, calls=%d", limited.calls())
+	}
+	close(limited.release)
+	for i := 0; i < 2; i++ {
+		select {
+		case res := <-results:
+			g := searchGroup(t, res, "m-drime")
+			if g.Source != "local" || !g.RateLimited {
+				t.Fatalf("429 group: %+v", g)
+			}
+			if got := nodeNames(g.Nodes); len(got) != 1 || got[0] != "cached.pdf" {
+				t.Fatalf("429 group nodes (local fallback): %v", got)
+			}
+		case err := <-errs:
+			t.Fatalf("SearchAll: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for searches")
+		}
+	}
+	if limited.calls() != 1 {
+		t.Fatalf("429 mount must be queried exactly once per session, got %d", limited.calls())
+	}
+}
+
+// TestSearchAllCancelKeepsRateLimitedFlag (S6): the cancel branch
+// used to hardcode RateLimited=false. A mount throttled by a
+// sibling query while this query was being cancelled must still
+// report itself throttled — the flag is re-read, not hardcoded.
+func TestSearchAllCancelKeepsRateLimitedFlag(t *testing.T) {
+	a := newTestApp(t)
+	slow := &fakeSearchProvider{release: make(chan struct{})}
+	addTestMount(t, a, "m-drive", "工作 Drive", domain.ProviderDrive, slow)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan *SearchAllResult, 1)
+	go func() {
+		res, _ := a.SearchAll(ctx, "s")
+		done <- res
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for slow.calls() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if slow.calls() != 1 {
+		t.Fatalf("live query should have started once, calls=%d", slow.calls())
+	}
+	// A sibling query's 429 lands while this query is in flight.
+	a.markSearchRateLimited("m-drive")
+	cancel()
+	select {
+	case res := <-done:
+		g := searchGroup(t, res, "m-drive")
+		if !g.RateLimited {
+			t.Fatalf("cancelled search on a throttled mount must still report rate-limited: %+v", g)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for cancelled search")
+	}
+}
+
+// TestSearchAllLiveFailureLogsRawError (#12): the UI gets the human
+// sentence, but the raw provider error must reach the backend log.
+func TestSearchAllLiveFailureLogsRawError(t *testing.T) {
+	buf := captureLog(t)
+	a := newTestApp(t)
+	broken := &fakeSearchProvider{searchErr: errors.New("upstream exploded (503)")}
+	addTestMount(t, a, "m-box", "Box 盘", domain.ProviderBox, broken)
+
+	res, err := a.SearchAll(context.Background(), "pdf")
+	if err != nil {
+		t.Fatalf("SearchAll must not fail for one mount's error: %v", err)
+	}
+	g := searchGroup(t, res, "m-box")
+	if g.Error == "" {
+		t.Fatalf("failed mount must carry a human reason")
+	}
+	if !strings.Contains(buf.String(), "upstream exploded (503)") {
+		t.Fatalf("raw live-search error must be logged, log was: %q", buf.String())
+	}
+}
+
+// TestMountSearchLiveMapFailClosed (S11): a DB read failure must
+// never flip mounts to live search. A mount with no persisted
+// switch row has no entry (off), and a nil DB yields an empty map.
+func TestMountSearchLiveMapFailClosed(t *testing.T) {
+	a := newTestApp(t)
+	m := a.mountSearchLiveMap()
+	if _, ok := m["ghost"]; ok {
+		t.Fatalf("unpersisted mount must have no live-switch entry, got %v", m)
+	}
+	empty := (&App{}).mountSearchLiveMap()
+	if len(empty) != 0 {
+		t.Fatalf("nil-DB map must be empty, got %v", empty)
+	}
+	live := &fakeSearchProvider{searchResults: []domain.Node{
+		{Path: "/a.pdf", Ref: "/a.pdf", Name: "a.pdf"},
+	}}
+	addTestMount(t, a, "m1", "盘一", domain.ProviderDrive, live)
+	if m = a.mountSearchLiveMap(); !m["m1"] {
+		t.Fatalf("persisted fresh mount must read live on, got %v", m)
+	}
+}
+
 // TestSearchLiveFreshMountDefaultsOn covers the other half of
 // the gap-1 fix: a mount added through the wizard must carry
 // SearchLive=true in memory from the start — its persisted

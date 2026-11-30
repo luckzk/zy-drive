@@ -4,6 +4,7 @@ package cache
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 )
@@ -96,5 +97,38 @@ func TestSyncJobsDeleteEnabledRoundTrip(t *testing.T) {
 	jobs, _ = db.ListSyncJobs()
 	if jobs[0].DeleteEnabled != nil {
 		t.Fatalf("cleared override must round-trip as nil, got %+v", jobs[0].DeleteEnabled)
+	}
+}
+
+func TestUpdateSyncJobIfExistsNeverResurrects(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	j := &domain.SyncJob{ID: "job-1", Name: "a", SrcMount: "mnt-a", DstMount: "mnt-b",
+		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent}
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	j.LastRunAt = &now
+	j.LastRunOK = true
+	if ok, err := db.UpdateSyncJobIfExists(j); err != nil || !ok {
+		t.Fatalf("update existing = %v, %v, want true", ok, err)
+	}
+	if got, err := db.GetSyncJob("job-1"); err != nil || !got.LastRunOK {
+		t.Fatalf("job after update = %+v, %v, want LastRunOK", got, err)
+	}
+	// Deleted rows stay deleted: the conditional update reports
+	// false and writes nothing (B5 — no TOCTOU resurrection).
+	if err := db.DeleteSyncJob("job-1"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.UpdateSyncJobIfExists(j); err != nil || ok {
+		t.Fatalf("update deleted = %v, %v, want false", ok, err)
+	}
+	if _, err := db.GetSyncJob("job-1"); err == nil {
+		t.Fatal("conditional update resurrected a deleted job")
 	}
 }

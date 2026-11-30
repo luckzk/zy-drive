@@ -49,6 +49,11 @@ const (
 	defaultUploadBase = "https://www.googleapis.com"
 	folderMime        = "application/vnd.google-apps.folder"
 	// multipartLimit: files up to this size use one multipart call.
+	// 5 MiB is Google Drive's multipart-upload ceiling: a single
+	// multipart request may not exceed 5 MB, so anything larger
+	// needs a resumable session. The boundary is inclusive
+	// ("<="): a file of exactly 5 MiB takes the plain path, like
+	// S3's and Drime's exactly-5 MiB files (see R8).
 	multipartLimit = 5 << 20
 	chunkSize      = 8 << 20
 )
@@ -142,6 +147,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  false, // Drive copy is files.copy, not same semantics
 		SupportsVersions:        true,
 		SupportsShare:           true,
+		SupportsRevokeShare:     true,
 		SupportsSearch:          true,
 		SupportsDelta:           true, // changes.list
 		SupportsThumbnail:       true,
@@ -175,12 +181,13 @@ type driveFile struct {
 
 func (f driveFile) node(displayPath string) domain.Node {
 	n := domain.Node{
-		Ref:   f.ID,
-		Path:  displayPath,
-		Name:  f.Name,
-		IsDir: f.MimeType == folderMime,
-		Size:  -1,
-		Mime:  f.MimeType,
+		Ref:      f.ID,
+		StableID: f.ID,
+		Path:     displayPath,
+		Name:     f.Name,
+		IsDir:    f.MimeType == folderMime,
+		Size:     -1,
+		Mime:     f.MimeType,
 	}
 	if !n.IsDir {
 		n.Size = f.Size
@@ -650,14 +657,14 @@ func (p *Provider) putChunk(ctx context.Context, sessionURL string, offset int64
 		return driveFile{}, false, err
 	}
 	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated:
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated:
 		var f driveFile
 		if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
 			return driveFile{}, false, p.wrap("Upload", err)
 		}
 		return f, true, nil
-	case resp.StatusCode == 308:
+	case 308:
 		// Resume Incomplete: chunk accepted, more to come.
 		// The Range header (which bytes the server holds) is
 		// only needed by the resume path, which asks for it
@@ -665,17 +672,20 @@ func (p *Provider) putChunk(ctx context.Context, sessionURL string, offset int64
 		// discarded like before.
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return driveFile{}, false, nil
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusForbidden:
 		// An auth failure is transient (token refresh, revoked
 		// grant): the session itself may still be alive, so
 		// never report it as session-gone — the persisted
 		// session stays for the next attempt.
 		return driveFile{}, false, p.wrap("Upload", p.readError(resp))
-	case resp.StatusCode >= 400 && resp.StatusCode < 500:
-		// Any other 4xx means the server no longer knows this
-		// session (404/410) or rejects the request: the caller
-		// (UploadResumable) deletes the persisted row and
-		// rebuilds a fresh session.
+	case http.StatusNotFound, http.StatusGone:
+		// Only 404/410 say the server no longer knows this
+		// session: the caller (UploadResumable) deletes the
+		// persisted row and rebuilds a fresh session. Every
+		// other 4xx (429 rate limited, 400, 413, 422, ...) is
+		// a transient failure — the session may still be
+		// alive, so it is reported as a plain error and the
+		// row stays for the next attempt.
 		return driveFile{}, false, p.wrap("Upload", errUploadSessionGone)
 	default:
 		return driveFile{}, false, p.wrap("Upload", p.readError(resp))
@@ -857,28 +867,74 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 // Share implements storage.Sharer: anyone-with-link read, then the
 // file's webViewLink. Drive links have no expiry unless one is
 // set, and ZyDrive never sets one, so ExpiresAt stays zero.
+//
+// Idempotent: Drive answers a duplicate anyone permission with an
+// error, so Share first lists the file's permissions and reuses
+// the existing link when an anyone permission is already there —
+// sharing the same file twice must not create a second permission
+// (and must not fail).
 func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
 		return storage.ShareInfo{}, err
 	}
-	body, _ := json.Marshal(map[string]any{"type": "anyone", "role": "reader"})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		p.apiBase+"/drive/v3/files/"+url.PathEscape(id)+"/permissions", bytes.NewReader(body))
-	if err != nil {
-		return storage.ShareInfo{}, p.wrap("Share", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.do(ctx, "Share", req)
+	anyone, err := p.hasAnyonePermission(ctx, id)
 	if err != nil {
 		return storage.ShareInfo{}, err
 	}
-	resp.Body.Close()
+	if !anyone {
+		body, _ := json.Marshal(map[string]any{"type": "anyone", "role": "reader"})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			p.apiBase+"/drive/v3/files/"+url.PathEscape(id)+"/permissions", bytes.NewReader(body))
+		if err != nil {
+			return storage.ShareInfo{}, p.wrap("Share", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := p.do(ctx, "Share", req)
+		if err != nil {
+			return storage.ShareInfo{}, err
+		}
+		resp.Body.Close()
+	}
 	f, err := p.getFile(ctx, "Share", id)
 	if err != nil {
 		return storage.ShareInfo{}, err
 	}
 	return storage.ShareInfo{URL: f.WebViewLink}, nil
+}
+
+// hasAnyonePermission reports whether the file already carries a
+// type=anyone permission — i.e. it already has a public link.
+func (p *Provider) hasAnyonePermission(ctx context.Context, id string) (bool, error) {
+	perms, err := p.listPermissions(ctx, "Share", id)
+	if err != nil {
+		return false, err
+	}
+	for _, perm := range perms {
+		if perm.Type == "anyone" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// listPermissions returns the file's permissions (id + type only).
+func (p *Provider) listPermissions(ctx context.Context, op, id string) ([]struct {
+	ID   string `json:"id"`
+	Type string `json:"type"`
+}, error) {
+	var resp struct {
+		Permissions []struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		} `json:"permissions"`
+	}
+	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(id) +
+		"/permissions?fields=" + url.QueryEscape("permissions(id,type)")
+	if err := p.getJSON(ctx, op, u, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Permissions, nil
 }
 
 // RevokeShare implements storage.ShareRevoker: Drive has no
@@ -893,18 +949,11 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
-	var resp struct {
-		Permissions []struct {
-			ID   string `json:"id"`
-			Type string `json:"type"`
-		} `json:"permissions"`
-	}
-	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(id) +
-		"/permissions?fields=" + url.QueryEscape("permissions(id,type)")
-	if err := p.getJSON(ctx, "RevokeShare", u, &resp); err != nil {
+	perms, err := p.listPermissions(ctx, "RevokeShare", id)
+	if err != nil {
 		return err
 	}
-	for _, perm := range resp.Permissions {
+	for _, perm := range perms {
 		if perm.Type != "anyone" {
 			continue
 		}
@@ -987,13 +1036,24 @@ func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, err
 // (revisions.get alt=media) and re-uploads it over the same file,
 // which creates a new head version; the old head stays in the
 // revision history, so a restore is itself undoable by restoring
-// the previous head. Google-native files (Docs/Sheets/Slides)
+// the previous head. The download streams straight into the
+// upload (resp.Body is the reader): a whole revision is never
+// held in memory. Google-native files (Docs/Sheets/Slides)
 // have no downloadable revision bytes — alt=media fails for
-// them, and the error surfaces as-is instead of a silent no-op.
+// them — so they are refused up front with a plain error the
+// human-error mapper turns into a readable message, instead of
+// failing mid-download.
 func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
 		return err
+	}
+	f, err := p.getFile(ctx, "Restore", id)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") {
+		return p.wrap("Restore", fmt.Errorf("drive: cannot restore a Google-native document %q (Docs/Sheets/Slides have no downloadable file bytes)", ref))
 	}
 	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(id) +
 		"/revisions/" + url.PathEscape(versionID) + "?alt=media"
@@ -1006,11 +1066,7 @@ func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return p.wrap("Restore", err)
-	}
-	if _, err := p.Upload(ctx, ref, bytes.NewReader(data), int64(len(data))); err != nil {
+	if _, err := p.Upload(ctx, ref, resp.Body, resp.ContentLength); err != nil {
 		return err
 	}
 	return nil

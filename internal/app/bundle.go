@@ -332,6 +332,29 @@ func (a *App) ImportBundle(data []byte, passphrase string) (*agentapi.Bundle, er
 			return nil, fmt.Errorf("app: 配置包里的任务 ID %q 不合法，导不了", j.ID)
 		}
 	}
+	// A job that runs on the desktop can never run on an Agent
+	// (B6d, whole-Agent scope too): importing it would write a
+	// failure run record + retry every 02:00, forever.
+	for _, j := range bundle.Jobs {
+		if j.RunOn == domain.RunOnLocal {
+			return nil, fmt.Errorf("app: 任务 %q 在本机上跑（runOn=local），导不到 Agent 上", j.Name)
+		}
+	}
+	// Old-package guard (#8, checked BEFORE anything is written):
+	// when a manifest already records a newer export of the same
+	// task, this bundle is stale — refuse the whole import rather
+	// than silently rolling the task (and its credentials) back.
+	// Jobs with no manifest (pre-bundle imports) have nothing to
+	// compare against and are always accepted.
+	if a.DB != nil && !bundle.ExportedAt.IsZero() {
+		for _, j := range bundle.Jobs {
+			if m, err := a.DB.GetManifest(j.ID); err == nil && !m.ExportedAt.IsZero() &&
+				bundle.ExportedAt.Before(m.ExportedAt) {
+				return nil, fmt.Errorf("app: 任务 %q 的配置包太旧（导出于 %s），Agent 上已有一份更新的（导出于 %s），不覆盖；请在桌面上重新导出该任务再导入",
+					j.Name, bundle.ExportedAt.Format("2006-01-02 15:04"), m.ExportedAt.Format("2006-01-02 15:04"))
+			}
+		}
+	}
 	// Phase 1 — build every provider before persisting anything.
 	type prepared struct {
 		mount  domain.Mount

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -97,7 +98,10 @@ func ValidJobID(id string) bool { return jobIDPattern.MatchString(id) }
 // ValidateTaskBundle checks the v0.24.0 task-scope rules: exactly
 // one job, taskId present and equal to that job's ID, at most two
 // mounts, and every mount the job references present in the bundle.
-// Whole-Agent bundles (scope "" or "agent") are not checked here.
+// Whole-Agent bundles (scope "" or "agent") are not checked here —
+// except the scope itself: an unknown scope value is rejected
+// outright (v0.25.0, B6a — it used to silently fall through as a
+// whole-Agent bundle and skip every task check).
 func ValidateTaskBundle(b *Bundle) error {
 	if b == nil {
 		return errors.New("agentapi: 配置包为空")
@@ -105,6 +109,11 @@ func ValidateTaskBundle(b *Bundle) error {
 	scope := b.Scope
 	if scope == "" {
 		scope = "agent"
+	}
+	switch scope {
+	case "agent", "task":
+	default:
+		return fmt.Errorf("agentapi: 配置包的范围 %q 不合法（只能是整包 agent 或单任务 task），导不了", b.Scope)
 	}
 	if scope != "task" {
 		return nil
@@ -118,6 +127,13 @@ func ValidateTaskBundle(b *Bundle) error {
 	if b.TaskID != b.Jobs[0].ID {
 		return errors.New("agentapi: 包内任务 ID 与包标识不一致")
 	}
+	job := b.Jobs[0]
+	// (B6d) A job that runs on the desktop can never run on an
+	// Agent: importing it would write a failure run record +
+	// retry every 02:00, forever. Refuse it here, not at run time.
+	if job.RunOn == domain.RunOnLocal {
+		return fmt.Errorf("agentapi: 任务 %q 在本机上跑（runOn=local），导不到 Agent 上", job.Name)
+	}
 	if len(b.Mounts) > 2 {
 		return fmt.Errorf("agentapi: 任务包最多含 2 个网盘，实际 %d 个", len(b.Mounts))
 	}
@@ -125,12 +141,71 @@ func ValidateTaskBundle(b *Bundle) error {
 	for _, m := range b.Mounts {
 		have[m.Mount.ID] = true
 	}
-	for _, id := range []string{b.Jobs[0].SrcMount, b.Jobs[0].DstMount} {
-		if id != "" && !have[id] {
+	for _, id := range []string{job.SrcMount, job.DstMount} {
+		if id != "" && id != domain.LocalMountID && !have[id] {
 			return fmt.Errorf("agentapi: 任务包缺少任务用到的网盘 %q", id)
 		}
 	}
+	// (B6b) No spare mounts: every mount in the bundle must be
+	// one the job actually uses. An unrelated mount (credentials
+	// included) used to be installed wholesale into the Agent's
+	// library, against the "不多不少" design.
+	used := map[string]bool{}
+	for _, id := range []string{job.SrcMount, job.DstMount} {
+		if id != "" {
+			used[id] = true
+		}
+	}
+	for _, m := range b.Mounts {
+		if !used[m.Mount.ID] {
+			return fmt.Errorf("agentapi: 任务包里有多余的网盘 %q（%s），任务没用到它，导不了", m.Mount.DisplayName, m.Mount.ID)
+		}
+	}
 	return nil
+}
+
+// ValidateTaskBundleFilename checks a task bundle's file name
+// against the taskId inside the envelope (design §1.4, B6c): the
+// desktop names the file
+// zy-drive-agent-bundle-task-<taskID>-<timestamp>.json, so a file
+// whose name carries a different task ID is almost certainly the
+// wrong file. A renamed file is a normal user action, so this is
+// a warning, not a rejection — the envelope's taskId is the
+// authority, the file name is only the human-readable half of the
+// double binding. It returns the warning text ("" when the name
+// matches or carries no task ID at all).
+func ValidateTaskBundleFilename(b *Bundle, filename string) string {
+	if b == nil || b.Scope != "task" || b.TaskID == "" {
+		return ""
+	}
+	base := filename
+	if i := strings.LastIndex(filename, "/"); i >= 0 {
+		base = filename[i+1:]
+	}
+	const prefix = "zy-drive-agent-bundle-task-"
+	if !strings.HasPrefix(base, prefix) {
+		return ""
+	}
+	rest := strings.TrimPrefix(base, prefix)
+	// The desktop names the file <taskID>-<YYYYMMDD-HHMMSS>.json;
+	// the task ID itself contains dashes, so strip the timestamp
+	// suffix from the end, not the first dash.
+	rest = strings.TrimSuffix(rest, ".json")
+	id := rest
+	if i := strings.LastIndex(rest, "-"); i >= 0 {
+		tail := rest[i+1:]
+		if len(tail) == 6 {
+			// HHMMSS — check the part before it is YYYYMMDD.
+			head := rest[:i]
+			if j := strings.LastIndex(head, "-"); j >= 0 && len(head[j+1:]) == 8 {
+				id = head[:j]
+			}
+		}
+	}
+	if id == "" || id == b.TaskID {
+		return ""
+	}
+	return fmt.Sprintf("agentapi: 文件名里的任务 ID 是 %q，但包里是 %q：可能拿错了包文件，以包内任务为准继续导入", id, b.TaskID)
 }
 
 // EncryptBundle serializes and encrypts a bundle under passphrase.

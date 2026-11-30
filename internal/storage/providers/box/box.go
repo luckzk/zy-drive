@@ -184,6 +184,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  false,
 		SupportsVersions:        false,
 		SupportsShare:           true,
+		SupportsRevokeShare:     true,
 		SupportsSearch:          true,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
@@ -217,13 +218,14 @@ type boxItem struct {
 
 func (e boxItem) node(ref string) domain.Node {
 	n := domain.Node{
-		Ref:   ref,
-		Path:  "/" + strings.Trim(ref, "/"),
-		Name:  e.Name,
-		IsDir: e.Type == "folder",
-		Size:  -1,
-		Mime:  mimeOf(e.Name),
-		Extra: map[string]string{"boxId": e.ID},
+		Ref:      ref,
+		StableID: e.ID,
+		Path:     "/" + strings.Trim(ref, "/"),
+		Name:     e.Name,
+		IsDir:    e.Type == "folder",
+		Size:     -1,
+		Mime:     mimeOf(e.Name),
+		Extra:    map[string]string{"boxId": e.ID},
 	}
 	if e.Type == "file" {
 		n.Size = e.Size
@@ -658,6 +660,14 @@ func (p *Provider) Quota(ctx context.Context) (int64, int64, error) {
 // PUT /2.0/files/{id} with {"shared_link": {"access": "open"}}
 // — Box has no /shared_links endpoint. Box links have no expiry
 // unless one is set, so ExpiresAt stays zero.
+//
+// The PUT asks for ?fields=shared_link explicitly: shared_link
+// is NOT in Box's default field set, so a bare PUT answers with
+// a file object that has no shared_link.url at all — the old
+// code then reported failure for a link that was in fact created.
+// If the PUT still comes back without a URL (a server that
+// ignores the fields query), Share re-reads the file once with
+// the same fields query instead of failing.
 func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, isDir, err := p.resolve(ctx, ref)
 	if err != nil {
@@ -671,10 +681,19 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 			URL string `json:"url"`
 		} `json:"shared_link"`
 	}
-	u := p.apiBase + "/files/" + url.PathEscape(id)
+	u := p.apiBase + "/files/" + url.PathEscape(id) + "?fields=shared_link"
 	if err := p.doJSON(ctx, "Share", http.MethodPut, u,
 		map[string]any{"shared_link": map[string]any{"access": "open"}}, &out); err != nil {
 		return storage.ShareInfo{}, err
+	}
+	if out.SharedLink.URL == "" {
+		// The PUT succeeded (the link exists server-side) but
+		// the response carried no shared_link: re-read the file
+		// once with the fields query rather than reporting a
+		// failure for a link that was actually created.
+		if err := p.doJSON(ctx, "Share", http.MethodGet, u, nil, &out); err != nil {
+			return storage.ShareInfo{}, err
+		}
 	}
 	if out.SharedLink.URL == "" {
 		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("box: the server returned no shared link for %q", ref))
@@ -864,9 +883,12 @@ func (p *Provider) directUpload(ctx context.Context, ref, name, parentID string,
 // create a session, PUT each part (Content-Range + SHA-1 Digest),
 // commit (retrying a 202 processing answer). On any failure the
 // server session is RETAINED, not aborted: it expires server-side
-// after 7 days, and the resumable path reuses it through the
-// persisted row. Only an explicit user cancel aborts a session,
-// and no cancel entry point exists yet.
+// after 7 days. This plain path does NOT persist the session in
+// SQLite — a later attempt cannot reuse it, it only knows the
+// session is retained server-side until it expires. Only
+// UploadResumable (resume.go) persists the session row and
+// reuses it across attempts. Only an explicit user cancel aborts
+// a session, and no cancel entry point exists yet.
 func (p *Provider) chunkedUpload(ctx context.Context, ref, name, parentID string, r io.Reader, size int64) (domain.Node, error) {
 	created, err := p.createBoxSession(ctx, parentID, name, size)
 	if err != nil {

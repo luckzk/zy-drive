@@ -12,6 +12,18 @@ type Node struct {
 	// Ref is the driver-internal locator: a path for path-based backends,
 	// an ID for ID-based backends. Used for operations, never displayed.
 	Ref string `json:"ref"`
+	// StableID is the rename-proof identity of this node, independent
+	// of Ref (whose meaning Ref keeps: a path for path-based backends,
+	// an ID for ID-based backends). It is the server-side item ID
+	// wherever the provider has one — Drive file ID, Dropbox id,
+	// OneDrive item ID, Drime numeric ID, Box file ID, pCloud
+	// file/folder ID, MEGA node handle — so the Inspector can
+	// re-anchor a selection after a rename on another computer.
+	// Empty when the provider has no item ID (S3/R2, local folders):
+	// there the path IS the identity and the UI falls back to a
+	// size+modTime+hash fingerprint match. Never used for
+	// operations; only for re-anchoring a selection.
+	StableID string `json:"stableId,omitempty"`
 	// Path is the display logical path, e.g. /照片/2026/.
 	Path string `json:"path"`
 	// Name is the display name (last path segment).
@@ -33,23 +45,34 @@ type Node struct {
 	// offers that as an operation, so this field is read-only.
 	StorageClass string `json:"storageClass,omitempty"`
 	// CreatedAt is the file's creation time in RFC3339, when the
-	// provider reports one: Drive createdTime, Dropbox
-	// client_modified, OneDrive createdDateTime, Drime
-	// created_at, Box created_at, pCloud created, MEGA node
-	// timestamp (a node's ts IS its creation time; the file's
-	// own mtime lives in attributes go-mega does not surface).
-	// Empty when the provider has none: S3 objects carry only
-	// LastModified, local files have no portable birth time.
-	// Never invented — an empty value means "unknown".
+	// provider reports one: Drive createdTime, OneDrive
+	// createdDateTime, Drime created_at, Box created_at, pCloud
+	// created, MEGA node timestamp (a node's ts IS its creation
+	// time; the file's own mtime lives in attributes go-mega
+	// does not surface). Dropbox reports no creation time — its
+	// client_modified is a client mtime, not a creation time —
+	// so Dropbox leaves this empty rather than mislabelling an
+	// mtime as "创建时间". Empty when the provider has none: S3
+	// objects carry only LastModified, local files have no
+	// portable birth time. Never invented — an empty value
+	// means "unknown".
 	CreatedAt string `json:"createdAt,omitempty"`
 	// Shared is true only when the driver can tell from the
 	// listing itself that the file is shared: Drive `shared`,
 	// Dropbox `sharing_info`, OneDrive `shared` facet, Box
 	// `shared_link`, pCloud `isshared`. It is never guessed:
 	// drivers that cannot tell leave it false, and the UI
-	// treats false as "unknown", not as "not shared".
+	// treats false as "unknown", not as "not shared". Drime's
+	// list wire type carries no share flag and MEGA's tree
+	// nodes carry no exported-state (go-mega exposes Link but
+	// no "is this node exported" query), so those two never
+	// fill Shared — filling it would need a per-file share
+	// lookup, and inventing it from nothing would be worse.
 	Shared bool `json:"shared,omitempty"`
-	// ThumbURL is short-lived; never persisted in long-term cache.
+	// ThumbURL is short-lived; it is cached in the nodes table only
+	// so a cold-cache open does not lose thumbnails on the first
+	// background refresh (v0.25.0, E9) — a stale cached URL is
+	// replaced by the next live listing, never trusted long-term.
 	ThumbURL string `json:"thumbUrl,omitempty"`
 	// Extra is a containment zone for vendor-specific fields.
 	// Generic logic must never read it.

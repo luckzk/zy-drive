@@ -78,8 +78,10 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 // friendlyQuotaError turns a quota failure into one plain-language
 // reason the UI shows next to "容量暂不可用" (sidebar tooltip,
 // browse header / Inspector inline, Settings drives row). The raw
-// message is only kept in the backend log (see mountQuota) —
-// ProviderError never contains tokens.
+// message is only kept in the backend log (see mountQuota, which
+// logs the raw error before calling this) — ProviderError never
+// contains tokens. The default is a generic retry prompt, never
+// the raw text.
 func friendlyQuotaError(err error) string {
 	msg := err.Error()
 	msg = strings.TrimPrefix(msg, "storage: ")
@@ -97,6 +99,6 @@ func friendlyQuotaError(err error) string {
 	case strings.Contains(msg, "connection"), strings.Contains(msg, "timeout"), strings.Contains(msg, "network"), strings.Contains(msg, "no such host"):
 		return "网络问题，容量暂时查不到：请检查网络或代理设置（设置 → 网络）"
 	default:
-		return msg
+		return "容量暂时查不到，请稍后再试"
 	}
 }

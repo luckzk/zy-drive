@@ -59,6 +59,16 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("删除", providerKindOf(a, mountID), err)})
 			continue
 		}
+		// S8: drop the deleted node (and, for a folder, its
+		// indexed children) from the local search index at once
+		// — otherwise it keeps matching until its old parent
+		// happens to be re-browsed. Best-effort: the delete
+		// itself already succeeded.
+		if a.DB != nil {
+			if err := a.DB.DeleteIndexedNode(mountID, ref); err != nil {
+				log.Printf("delete: mount=%s ref=%s: clear search index: %v", mountID, ref, err)
+			}
+		}
 		res.Done = append(res.Done, ref)
 	}
 	return res, nil
@@ -100,6 +110,14 @@ func (a *App) RenameNode(ctx context.Context, mountID, srcRef, newName string) (
 		// raw error stays in the backend log.
 		log.Printf("rename: mount=%s src=%s dst=%s: %v", mountID, srcRef, dst, err)
 		return "", fmt.Errorf("app: %s", humanCloudError("重命名", providerKindOf(a, mountID), err))
+	}
+	// S8: the old path must stop matching local search at once
+	// (the new path is indexed when its parent is next listed).
+	// Best-effort: the rename itself already succeeded.
+	if a.DB != nil {
+		if err := a.DB.DeleteIndexedNode(mountID, srcRef); err != nil {
+			log.Printf("rename: mount=%s src=%s: clear search index: %v", mountID, srcRef, err)
+		}
 	}
 	return dst, nil
 }
@@ -156,6 +174,15 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("移动", providerKindOf(a, srcMount), err)})
 				continue
 			}
+			// S8: the old path must stop matching local search
+			// at once (the new path is indexed when its parent
+			// is next listed). Best-effort: the move itself
+			// already succeeded.
+			if a.DB != nil {
+				if err := a.DB.DeleteIndexedNode(srcMount, ref); err != nil {
+					log.Printf("move: mount=%s src=%s: clear search index: %v", srcMount, ref, err)
+				}
+			}
 			res.Done = append(res.Done, ref)
 		}
 		return res, nil
@@ -198,6 +225,17 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 			log.Printf("move: mount=%s ref=%s: delete source failed: %v", srcMount, ref, err)
 			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: "目标文件夹已建好，但删除源文件夹失败（源文件夹还在），请稍后重试"})
 			continue
+		}
+		// S8: the moved-away empty folder stops matching local
+		// search at once. (Non-empty cross-mount moves go
+		// through the queue below; their source rows are only
+		// cleared when the old parent is re-browsed — the
+		// transfer worker deletes the source after the copy,
+		// and that path has no index hook yet.)
+		if a.DB != nil {
+			if err := a.DB.DeleteIndexedNode(srcMount, ref); err != nil {
+				log.Printf("move: mount=%s src=%s: clear search index: %v", srcMount, ref, err)
+			}
 		}
 		res.Done = append(res.Done, ref)
 	}

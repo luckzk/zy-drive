@@ -38,10 +38,18 @@ function capsList(caps: Caps): string[] {
   return out
 }
 
-// 有效期文案：expiresAt 为空 = 无有效期（长期有效），绝不编
-// 一个“最长 7 天”之类的数字。
+// 有效期文案：expiresAt 为空 = 服务端没报有效期，写“有效期
+// 未知”，绝不断言“长期有效”（除 Drime 透传服务端 expires_at
+// 外，6 家 Share 的 ExpiresAt 恒为零值）。
 function expiryText(expiresAt?: string): string {
-  return expiresAt ? `有效期至 ${formatTime(expiresAt)}` : '长期有效'
+  return expiresAt ? `有效期至 ${formatTime(expiresAt)}` : '有效期未知'
+}
+
+// 这三家明确拒文件夹分享（Box/pCloud/MEGA 的 Share 都在
+// 后端拦文件夹），文件夹上不显示分享区；Drive/Dropbox/
+// OneDrive/Drime 接受文件夹分享，不受影响。
+function shareForbiddenForDir(provider: string): boolean {
+  return provider === 'box' || provider === 'pcloud' || provider === 'mega'
 }
 
 export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount | null }) {
@@ -175,9 +183,13 @@ export function InspectorDetails({
   }
 
   // 分享链接（v0.22.0）：只在支持的网盘（Caps.supportsShare）
-  // 上出现。链接拿到后按钮变成“复制链接”，不再重复生成。
-  // 撤销按钮只在后端返回 canRevoke 为 true 时出现，不支持
-  // 撤销的盘不要假装有；撤销同样是两步确认。
+  // 上出现，Box/pCloud/MEGA 的文件夹除外（这三家不分享文件
+  // 夹）。链接拿到后按钮变成“复制链接”，不再重复生成；已经
+  // 分享过的文件（node.shared）按钮是“复制分享链接”，后端
+  // 会复用已有链接，不重复建权限。撤销按钮只在后端返回
+  // canRevoke 为 true 时出现，不支持撤销的盘不要假装有；撤销
+  // 同样是两步确认。MEGA 没有撤销：按钮藏对了，但要在界面上
+  // 写明只能去官网删，而不是让用户自己发现。
   const [share, setShare] = useState<ShareLink | null>(null)
   const [shareLoading, setShareLoading] = useState(false)
   const [shareError, setShareError] = useState<string | null>(null)
@@ -227,9 +239,12 @@ export function InspectorDetails({
   }
 
   // 预签名直链（v0.22.0）：只在支持的网盘
-  // （Caps.supportsPresignedUrl）且选中文件时出现。点“复制
-  // 直链”即取即复制，有效期是后端这次返回的真实值，取到
-  // 之前不写任何有效期数字。
+  // （Caps.supportsPresignedUrl）且选中文件时出现。链接生成
+  // 后存进 state 展示出来：剪贴板失败也不丢失，复制按钮可
+  // 以再点一次，与分享区对称。有效期事前说明：直链自生成起
+  // 1 小时内有效（Presigner 只有 S3/R2，后端这次返回的才是
+  // 真实到期时间，取到之前不写任何到期数字）。
+  const [presigned, setPresigned] = useState<{ url: string; expiresAt?: string } | null>(null)
   const [presignedMsg, setPresignedMsg] = useState<string | null>(null)
   const [presignedError, setPresignedError] = useState<string | null>(null)
   const [presignedBusy, setPresignedBusy] = useState(false)
@@ -244,22 +259,35 @@ export function InspectorDetails({
     setShareError(null)
     setShareMsg(null)
     setConfirmRevoke(false)
+    setPresigned(null)
     setPresignedMsg(null)
     setPresignedError(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node.ref, mount?.id])
   const handlePresignedCopy = async () => {
     if (!mount) return
+    // 链接已在手里：直接复制，不重新生成（重新生成会换一条
+    // 链接、重置 1 小时有效期）。
+    if (presigned) {
+      try {
+        await navigator.clipboard.writeText(presigned.url)
+        setPresignedMsg('直链已复制到剪贴板。')
+      } catch {
+        setPresignedError('复制失败：浏览器不允许访问剪贴板。链接已显示在下方，可以手动复制。')
+      }
+      return
+    }
     setPresignedBusy(true)
     setPresignedMsg(null)
     setPresignedError(null)
     try {
       const r = await api.presignedUrl(mount.id, node.ref)
+      setPresigned({ url: r.url, expiresAt: r.expiresAt })
       try {
         await navigator.clipboard.writeText(r.url)
-        setPresignedMsg(`直链已复制到剪贴板，${expiryText(r.expiresAt)}。`)
+        setPresignedMsg('直链已复制到剪贴板。')
       } catch {
-        setPresignedError('直链已生成，但复制失败：浏览器不允许访问剪贴板。')
+        setPresignedError('直链已生成，但复制失败：浏览器不允许访问剪贴板。链接已显示在下方，可以手动复制。')
       }
     } catch (e) {
       setPresignedError(friendlyError(e))
@@ -311,7 +339,7 @@ export function InspectorDetails({
         </div>
       )}
 
-      {mount && mount.caps.supportsShare && (
+      {mount && mount.caps.supportsShare && !(node.isDir && shareForbiddenForDir(mount.provider)) && (
         <div className="insp-section">
           <p className="insp-section-title">分享</p>
           {node.shared !== undefined && (
@@ -334,14 +362,22 @@ export function InspectorDetails({
           )}
           <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button className="btn btn-sm" onClick={() => void handleShareLink()} disabled={shareLoading}>
-              {shareLoading ? '生成中…' : share ? '复制链接' : '生成分享链接'}
+              {shareLoading ? (node.shared ? '获取中…' : '生成中…') : share ? '复制链接' : node.shared ? '复制分享链接' : '生成分享链接'}
             </button>
             {share && share.canRevoke && (
               <button className="btn btn-sm" onClick={() => void handleRevoke()} disabled={revoking}>
-                {revoking ? '撤销中…' : confirmRevoke ? '确认撤销？' : '撤销分享'}
+                {revoking ? '撤销中…' : confirmRevoke ? (share.revokeScope === 'all' ? '确认撤销全部链接？' : '确认撤销？') : '撤销分享'}
               </button>
             )}
           </div>
+          {share && share.canRevoke && confirmRevoke && share.revokeScope === 'all' && (
+            <p style={{ color: 'var(--danger)' }}>
+              撤销将删除该文件的全部共享链接，包括在别处创建的，不只是上面这一条。
+            </p>
+          )}
+          {mount.provider === 'mega' && (
+            <p className="muted">MEGA 的分享链接无法在这里撤销，只能去 MEGA 官网的分享管理里删除。</p>
+          )}
           {shareError && <p style={{ color: 'var(--danger)' }}>{shareError}</p>}
           {shareMsg && <p className="muted">{shareMsg}</p>}
         </div>
@@ -350,9 +386,22 @@ export function InspectorDetails({
       {mount && mount.caps.supportsPresignedUrl && !node.isDir && (
         <div className="insp-section">
           <p className="insp-section-title">预签名直链</p>
+          <p className="muted" style={{ margin: '0 0 8px' }}>直链自生成起 1 小时内有效，过期后需重新生成。</p>
+          {presigned && (
+            <>
+              <div className="insp-kv">
+                <span className="k">直链</span>
+                <span className="v">{presigned.url}</span>
+              </div>
+              <div className="insp-kv">
+                <span className="k">有效期</span>
+                <span className="v">{expiryText(presigned.expiresAt)}</span>
+              </div>
+            </>
+          )}
           <div style={{ marginTop: 8 }}>
             <button className="btn btn-sm" onClick={() => void handlePresignedCopy()} disabled={presignedBusy}>
-              {presignedBusy ? '生成中…' : '复制直链'}
+              {presignedBusy ? '生成中…' : presigned ? '复制直链' : '生成直链'}
             </button>
             {presignedError && <p style={{ color: 'var(--danger)' }}>{presignedError}</p>}
             {presignedMsg && <p className="muted">{presignedMsg}</p>}

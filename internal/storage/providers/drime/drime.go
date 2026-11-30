@@ -69,6 +69,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -255,6 +256,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  false,
 		SupportsVersions:        false,
 		SupportsShare:           true,
+		SupportsRevokeShare:     true,
 		SupportsSearch:          true,
 		SupportsDelta:           false,
 		SupportsThumbnail:       true,
@@ -312,6 +314,7 @@ func (e entry) node(ref string) domain.Node {
 	}
 	if e.ID != 0 {
 		n.Extra["drimeId"] = strconv.FormatInt(e.ID, 10)
+		n.StableID = strconv.FormatInt(e.ID, 10)
 	}
 	if e.Hash != "" {
 		n.Extra["drimeHash"] = e.Hash
@@ -1086,7 +1089,12 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 
 // Search implements storage.Searcher on the list endpoint's query
 // filter. Result paths are rebuilt by walking parent ids, so the
-// returned refs are operable (unlike name-only refs).
+// returned refs are operable (unlike name-only refs). A hit whose
+// path cannot be rebuilt is skipped, never silently downgraded to
+// a bare file name (#14): same-named files in different folders
+// would collide on ref, and the frontend would open the wrong one.
+// A 429 mid-rebuild aborts the whole search as rate-limited, so no
+// further request goes to the throttled server.
 func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, error) {
 	var all []entry
 	page := 1
@@ -1110,7 +1118,19 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 	for _, e := range all {
 		ref, err := p.rebuildPath(ctx, e)
 		if err != nil {
-			ref = e.Name // fallback: root-level ref, may not resolve
+			// #14: never fall back to the bare name. A
+			// rate limit stops the search outright — the
+			// caller marks the mount throttled for the
+			// session and no more request is sent to this
+			// server. Any other rebuild failure (parent
+			// gone, 404, network) drops just this hit and
+			// logs why, so the failure is diagnosable
+			// instead of silently producing a wrong ref.
+			if shttp.IsRateLimited(err) {
+				return nil, err
+			}
+			log.Printf("drime: search: skip hit %q (id %d): rebuild path failed: %v", e.Name, e.ID, err)
+			continue
 		}
 		out = append(out, e.node(ref))
 	}
@@ -1119,7 +1139,8 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 
 // rebuildPath walks parent ids up to the root to rebuild a display
 // path for a search hit. Up to 32 levels; anything deeper or any
-// failed lookup falls back to the bare name.
+// failed lookup is an error — the caller decides what to do with
+// the hit, this function never invents a path.
 func (p *Provider) rebuildPath(ctx context.Context, e entry) (string, error) {
 	parts := []string{e.Name}
 	cur := e.ParentID
@@ -1130,6 +1151,12 @@ func (p *Provider) rebuildPath(ctx context.Context, e entry) (string, error) {
 		}
 		parts = append([]string{parent.Name}, parts...)
 		cur = parent.ParentID
+	}
+	if cur != nil {
+		// Deeper than 32 levels: a partial path would point
+		// at the wrong directory, so this is a failure, not a
+		// shorter answer.
+		return "", fmt.Errorf("drime: search: path for %q is deeper than 32 levels", e.Name)
 	}
 	return strings.Join(parts, "/"), nil
 }

@@ -184,12 +184,17 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 // UploadResumable implements storage.ResumableUploader for Drime.
 // It uploads only the parts that are not already confirmed on the
 // server, resuming a persisted session when one exists. Small
-// files (< 5 MiB), unknown sizes, and mounts without a resume
+// files (<= 5 MiB), unknown sizes, and mounts without a resume
 // store fall back to plain Upload (fresh session, abort on
 // failure) — resume is only meaningful for large files from a
-// seekable source with a store to remember them in.
+// seekable source with a store to remember them in. The 5 MiB
+// boundary is Drime's own rule (docs + drime.py agree: files of
+// 5 MiB or more must use multipart); a file of exactly 5 MiB is
+// a single part with nothing to resume, so it takes the plain
+// path — the boundary is "<= small" on every driver whose limit
+// is a part-size minimum (see R8).
 func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
-	if size < 0 || size < singleUploadLimit || p.store == nil || p.mountID == "" {
+	if size < 0 || size <= singleUploadLimit || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)
 	}
 	parentRef, name := splitRef(ref)

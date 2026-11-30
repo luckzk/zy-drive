@@ -90,3 +90,49 @@ func TestIsResumable(t *testing.T) {
 		}
 	}
 }
+
+// TestPartsValid (R7): a part list is valid only when it is
+// exactly the split NewSession would produce for (TotalSize,
+// PartSize) — right count, contiguous numbers, full-size parts
+// except a smaller last one, sizes summing to TotalSize.
+func TestPartsValid(t *testing.T) {
+	valid, err := NewSession("s1", "a.bin", 12_000_000, 5_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !valid.PartsValid() {
+		t.Fatal("a session built by NewSession must be valid")
+	}
+	empty, err := NewSession("s0", "e.bin", 0, 5_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !empty.PartsValid() {
+		t.Fatal("an empty-file session (zero parts) must be valid")
+	}
+	cases := []struct {
+		name   string
+		mutate func(s *Session)
+	}{
+		{"truncated part list", func(s *Session) { s.Parts = s.Parts[:len(s.Parts)-1] }},
+		{"extra part", func(s *Session) {
+			s.Parts = append(s.Parts, PartState{Number: len(s.Parts) + 1, Size: 1})
+		}},
+		{"non-contiguous numbers", func(s *Session) { s.Parts[1].Number = 99 }},
+		{"wrong middle part size", func(s *Session) { s.Parts[0].Size = 4_000_000 }},
+		{"wrong last part size", func(s *Session) { s.Parts[len(s.Parts)-1].Size = 1 }},
+		{"zero-size part", func(s *Session) { s.Parts[0].Size = 0 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewSession("s1", "a.bin", 12_000_000, 5_000_000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(s)
+			if s.PartsValid() {
+				t.Fatalf("PartsValid() = true for a corrupt part list (%s)", tc.name)
+			}
+		})
+	}
+}

@@ -34,13 +34,18 @@ import (
 // session is never aborted by this path (Graph has no abort for
 // upload sessions; a dead one simply expires server-side).
 //
-// OneDrive reports no per-range hash, so a file edited in place
-// between attempts (same size, different bytes) cannot be caught
-// by comparing part hashes the way Drime does. The guard here is
-// the fingerprint (size + mtime + SHA-256 of the first 1 MiB,
-// see upload.ComputeFingerprint): a session only resumes when
-// the current file recomputes to the same fingerprint, and the
-// 409 recovery additionally compares the whole-file SHA-1
+// OneDrive reports no per-range hash, so the driver records its
+// own: the SHA-256 of every part is computed from the local range
+// BEFORE its chunk PUT and persisted in the session row, and a
+// resumed session only trusts a server-held part when the local
+// range still hashes to the recorded value (see
+// verifyServerParts). A part whose bytes changed, or that was
+// recorded before hashes existed, is never trusted — the session
+// is discarded and rebuilt from scratch rather than completing
+// a mix of old and new bytes. The fingerprint (size + mtime +
+// SHA-256 of the first 1 MiB, see upload.ComputeFingerprint) is
+// the cheap first gate; the per-part hashes are the second, and
+// the 409 recovery additionally compares the whole-file SHA-1
 // against the server item's file.hashes.sha1Hash.
 //
 // The uploadUrl is a pre-authenticated URL — bearer-equivalent.
@@ -124,7 +129,11 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 // exists. Small files (<= 4 MiB), unknown sizes, and mounts
 // without a resume store fall back to plain Upload — resume is
 // only meaningful for large files from a seekable source with a
-// store to remember them in.
+// store to remember them in. The 4 MiB boundary is Microsoft's
+// own guidance for the simple PUT ceiling (a single PUT accepts
+// up to 250 MB, but Graph's guidance draws the line at 4 MiB),
+// so it is legitimately different from the 5 MiB drivers — the
+// boundary is still "<= small" (see R8).
 func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
 	if size < 0 || size <= simpleUploadLimit || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)
@@ -204,7 +213,22 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 				_ = p.store.DeleteSession(p.mountID, ref, size)
 			default:
 				p.refreshExpiry(stored, st.expiration)
-				markPartsDoneTo(stored, st.nextExpected)
+				done, changed, verr := p.verifyServerParts(rs, stored, st.nextExpected)
+				if verr != nil {
+					return domain.Node{}, verr
+				}
+				if changed {
+					// A server-held part no longer hashes to
+					// what was sent (the file changed between
+					// attempts, or the row predates per-part
+					// hashes): the stored ranges belong to the
+					// old bytes and must never be completed
+					// with the new ones. Discard the session
+					// and start fresh below.
+					_ = p.store.DeleteSession(p.mountID, ref, size)
+					break
+				}
+				stored.ResetDone(done)
 				if err := p.store.SaveSession(p.mountID, stored); err != nil {
 					return domain.Node{}, p.wrap("Upload", err)
 				}
@@ -257,21 +281,33 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 			// mid-part offset): send only the unwritten tail.
 			sendFrom = serverOffset
 		}
-		if sendFrom >= partEnd {
-			// The server already holds this whole part (the
-			// expected offset ran past it): mark it done and
-			// move on without a bogus empty PUT.
-			s.MarkDone(part.Number, "")
-			serverOffset = partEnd
-			if err := p.store.SaveSession(p.mountID, s); err != nil {
-				return domain.Node{}, p.wrap("Upload", err)
-			}
-			continue
-		}
+		// When serverOffset has run past this whole part, the
+		// server holds the part but it is NOT marked done:
+		// its bytes failed verification (or were never
+		// verified), so the server's copy must not be
+		// trusted. Re-send the full part from its start
+		// instead of marking it done without sending.
 		last := partEnd >= size
 		chunk := make([]byte, partEnd-sendFrom)
 		sr := io.NewSectionReader(rs, sendFrom, partEnd-sendFrom)
 		if _, err := io.ReadFull(sr, chunk); err != nil {
+			return domain.Node{}, p.wrap("Upload", err)
+		}
+		// Record the SHA-256 of the whole part BEFORE its PUT
+		// (persisted, so a crash between PUT and MarkDone
+		// still leaves a verifiable record). The hash covers
+		// the full part range even when only the tail is sent
+		// — the bytes are re-read from the source with
+		// Seek+Read, which the app layer leaves uncounted —
+		// so a later attempt can verify the server-held part
+		// against the local bytes instead of trusting the
+		// server's byte ranges alone.
+		partHash, herr := p.hashPartRange(rs, partStart, part.Size)
+		if herr != nil {
+			return domain.Node{}, herr
+		}
+		s.SetPartHash(part.Number, upload.HashSHA256, partHash)
+		if err := p.store.SaveSession(p.mountID, s); err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
 		it, done, exp, err := p.putChunk(ctx, s.RemoteID, sendFrom, chunk, size, last)
@@ -329,7 +365,25 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 				continue
 			}
 			p.refreshExpiry(s, st.expiration)
-			markPartsDoneTo(s, st.nextExpected)
+			done, changed, verr := p.verifyServerParts(rs, s, st.nextExpected)
+			if verr != nil {
+				return domain.Node{}, verr
+			}
+			if changed {
+				// A server-held part no longer hashes to what
+				// was sent: the file changed mid-upload. The
+				// stored ranges belong to the old bytes —
+				// discard the session and restart fresh
+				// rather than completing a mix.
+				if restarts >= maxSessionRestarts {
+					return domain.Node{}, p.wrap("Upload", fmt.Errorf("onedrive: uploaded parts no longer match the local file: no fresh-session restart is left"))
+				}
+				restarts++
+				_ = p.store.DeleteSession(p.mountID, ref, size)
+				s = nil
+				continue
+			}
+			s.ResetDone(done)
 			serverOffset = st.nextExpected
 			if err := p.store.SaveSession(p.mountID, s); err != nil {
 				return domain.Node{}, p.wrap("Upload", err)
@@ -397,22 +451,60 @@ func firstNotDonePart(s *upload.Session) *upload.PartState {
 	return nil
 }
 
-// markPartsDoneTo rebuilds the Done set from the server's
-// nextExpectedRanges: a part is done exactly when the server
-// holds all of its bytes (its end is at or below the expected
-// offset). The server's ranges are the ONLY truth here — a part
-// the local record claims but the server lost, and a part the
-// server has but whose local bytes were never confirmed, both
-// land in the right set.
-func markPartsDoneTo(s *upload.Session, expected int64) {
+// hashPartRange returns the SHA-256 of one whole part range of
+// the source. The read uses Seek+Read, which the app layer's
+// resumableReader leaves uncounted (only ReadAt counts toward
+// progress), and the position is left at the end of the range —
+// callers read parts through SectionReader (ReadAt), so no
+// restore is needed.
+func (p *Provider) hashPartRange(rs storage.SeekableSource, start, size int64) (string, error) {
+	if _, err := rs.Seek(start, io.SeekStart); err != nil {
+		return "", p.wrap("Upload", err)
+	}
+	h := sha256.New()
+	if _, err := io.CopyN(h, rs, size); err != nil {
+		return "", p.wrap("Upload", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// verifyServerParts rebuilds the Done set from the server's
+// nextExpectedRanges, trusting a part ONLY when the server holds
+// all of its bytes AND the local range still hashes (SHA-256) to
+// the value recorded when the part was sent. It returns the
+// verified done map and whether any server-held part failed
+// verification (changed bytes, or a row written before per-part
+// hashes existed): changed=true means the session must be
+// discarded and rebuilt, never resumed — the server's copy of
+// that part is old bytes. The server's ranges are the truth for
+// "what is stored"; the local hashes are the truth for "the
+// bytes are still the same".
+func (p *Provider) verifyServerParts(rs storage.SeekableSource, s *upload.Session, expected int64) (map[int]string, bool, error) {
 	done := make(map[int]string, len(s.Parts))
+	changed := false
 	for _, part := range s.Parts {
 		end := int64(part.Number-1)*chunkSize + part.Size
-		if end <= expected {
-			done[part.Number] = part.ETag
+		if end > expected {
+			continue
 		}
+		if part.MD5 == "" || part.HashAlgo != upload.HashSHA256 {
+			// No local record of what was sent: unverified
+			// means untrusted, never trust.
+			changed = true
+			continue
+		}
+		sum, err := p.hashPartRange(rs, int64(part.Number-1)*chunkSize, part.Size)
+		if err != nil {
+			return nil, false, err
+		}
+		if sum != part.MD5 {
+			// Local bytes changed since this part was sent.
+			changed = true
+			continue
+		}
+		done[part.Number] = ""
 	}
-	s.ResetDone(done)
+	return done, changed, nil
 }
 
 // refreshExpiry records a fresh expirationDateTime from the server
@@ -436,13 +528,14 @@ const fingerprintHeadSize = 1 << 20
 
 // fingerprintOf computes the resume fingerprint of the source
 // (size + mtime + SHA-256 of the first 1 MiB). The mtime comes
-// from Stat when the source can report one (*os.File); a source
-// that cannot (the app layer's resumableReader wrapper) falls
-// back to the zero time, and the fingerprint still covers size
-// + head hash. The head read uses Seek+Read, which the app
-// layer's resumableReader deliberately leaves uncounted (only
-// ReadAt counts toward progress), and the position is restored
-// afterwards.
+// from Stat when the source can report one (*os.File, and the
+// app layer's resumableReader, which forwards Stat to the file
+// it wraps — so the queue path's mtime is real, not the zero
+// time); a source that cannot Stat falls back to the zero time,
+// and the fingerprint still covers size + head hash. The head
+// read uses Seek+Read, which the app layer's resumableReader
+// deliberately leaves uncounted (only ReadAt counts toward
+// progress), and the position is restored afterwards.
 func (p *Provider) fingerprintOf(rs storage.SeekableSource, size int64) (string, error) {
 	var modTime time.Time
 	if st, ok := rs.(interface{ Stat() (os.FileInfo, error) }); ok {
@@ -476,19 +569,16 @@ func (p *Provider) fingerprintOf(rs storage.SeekableSource, size int64) (string,
 // what the 409 recovery compares against the server item's
 // file.hashes.sha1Hash (verifyUploadComplete): a retried final
 // chunk can only be declared "already complete" when the bytes
-// on the server hash to the bytes on disk. The hash is restored
-// from the session row (Meta["sha1"]) when a previous attempt
-// already computed it, else recomputed with one sequential pass
-// over the source and persisted for the next attempt. The read
-// uses Seek+Read, which the app layer's resumableReader leaves
-// uncounted (only ReadAt counts toward progress), and the
-// position is restored afterwards.
-func (p *Provider) sessionSHA1(rs storage.SeekableSource, s *upload.Session, size int64) (string, error) {
-	if v, ok := s.MetaValue("sha1"); ok {
-		if sum, ok := v.(string); ok && len(sum) == 40 {
-			return sum, nil
-		}
-	}
+// on the server hash to the bytes on disk. The hash is ALWAYS
+// recomputed with one sequential pass over the source — it is
+// deliberately never cached in the session row: a cached value
+// goes stale the moment the file is edited between attempts,
+// and the next verification would then compare the server
+// against the OLD bytes and report success for content that was
+// never uploaded. The read uses Seek+Read, which the app
+// layer's resumableReader leaves uncounted (only ReadAt counts
+// toward progress), and the position is restored afterwards.
+func (p *Provider) sessionSHA1(rs storage.SeekableSource, size int64) (string, error) {
 	if _, err := rs.Seek(0, io.SeekStart); err != nil {
 		return "", p.wrap("Upload", err)
 	}
@@ -499,13 +589,7 @@ func (p *Provider) sessionSHA1(rs storage.SeekableSource, s *upload.Session, siz
 	if _, err := rs.Seek(0, io.SeekStart); err != nil {
 		return "", p.wrap("Upload", err)
 	}
-	sum := hex.EncodeToString(h.Sum(nil))
-	s.SetMeta("sha1", sum)
-	// Best-effort: the hash is already in memory for this
-	// attempt; a failed store write only means the next
-	// attempt recomputes it.
-	_ = p.store.SaveSession(p.mountID, s)
-	return sum, nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // verifyTargetComplete checks whether the target already holds the
@@ -516,7 +600,7 @@ func (p *Provider) sessionSHA1(rs storage.SeekableSource, s *upload.Session, siz
 // construction. Any lookup failure means "not verified", never an
 // error: the caller falls through to the session resume.
 func (p *Provider) verifyTargetComplete(ctx context.Context, ref string, rs storage.SeekableSource, s *upload.Session, size int64) (domain.Node, bool) {
-	sha1hex, err := p.sessionSHA1(rs, s, size)
+	sha1hex, err := p.sessionSHA1(rs, size)
 	if err != nil {
 		return domain.Node{}, false
 	}

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -49,10 +50,13 @@ import (
 // Google documents a one-week lifetime for resumable session URIs,
 // so ExpiresAt is set to creation + 7 days; a past ExpiresAt is
 // treated exactly like a server-reported unknown session — delete
-// the row and start fresh. A 404 or any other 4xx from the session
-// URI (query or chunk PUT) means the same thing. 401/403 is the
-// exception: that is an auth failure, not a dead session, so the
-// row is kept and the attempt fails transiently.
+// the row and start fresh. A 404/410 from the session URI (query
+// or chunk PUT) means the same thing: the server no longer knows
+// the session. Every other 4xx is a transient failure, NOT a
+// dead session — 429 (rate limited), 400/413/422 (bad or too
+// large a request) and 401/403 (auth) all keep the persisted row
+// for the next attempt, exactly like a network failure, a
+// timeout or a 5xx. Only 404/410 delete the row.
 //
 // Drive tracks byte ranges, not parts, so the server's Range is
 // the truth for "what is stored" and the local MD5s are the truth
@@ -101,7 +105,8 @@ func (p *Provider) resumeLock(ref string) func() {
 // sessionPUT sends a PUT to a resumable session URI and returns
 // the raw response: unlike p.do it does not map >=400 to an
 // error, because callers switch on the status code themselves
-// (200/201 = complete, 308 = accepted, 4xx = session gone).
+// (200/201 = complete, 308 = accepted, 404/410 = session gone,
+// anything else = transient failure that keeps the session).
 // No Authorization header is attached — the session URI is
 // self-authorized (upload_id) — so a token refresh can never
 // misfire on a replayed request. Transport errors (network,
@@ -122,8 +127,10 @@ func (p *Provider) sessionPUT(ctx context.Context, req *http.Request) (*http.Res
 // final chunk landed but its response was lost), the received
 // byte count on a 308 (from the Range header; 0 when the header
 // is absent), or gone=true when the server no longer knows the
-// session (404 or any other 4xx except 401/403). Any other
-// failure is a transient error: the persisted session stays.
+// session (404/410 only). Any other failure is a transient
+// error: the persisted session stays — including 429, 400, 413
+// and 422, which say nothing about whether the session exists,
+// and 401/403, which are auth failures.
 func (p *Provider) queryUploadStatus(ctx context.Context, sessionURL string, total int64) (file *driveFile, received int64, gone bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURL, bytes.NewReader(nil))
 	if err != nil {
@@ -136,19 +143,24 @@ func (p *Provider) queryUploadStatus(ctx context.Context, sessionURL string, tot
 		return nil, 0, false, err
 	}
 	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated:
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated:
 		var f driveFile
 		if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
 			return nil, 0, false, p.wrap("Upload", err)
 		}
 		return &f, total, false, nil
-	case resp.StatusCode == 308:
+	case 308:
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, parseRangeHeader(resp.Header.Get("Range")), false, nil
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return nil, 0, false, p.wrap("Upload", p.readError(resp))
-	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+	case http.StatusNotFound, http.StatusGone:
+		// Only 404/410 say the server no longer knows this
+		// session. Every other 4xx (429 rate limited, 400,
+		// 413, 422, ...) is a transient failure: the session
+		// itself may still be alive, so the row is kept and
+		// the attempt fails instead of rebuilding from zero.
 		return nil, 0, true, nil
 	default:
 		return nil, 0, false, p.wrap("Upload", p.readError(resp))
@@ -169,8 +181,10 @@ func parseRangeHeader(v string) int64 {
 }
 
 // fingerprint builds the resume fingerprint of the source file:
-// upload.ComputeFingerprint(size, modTime, head). The
-// SeekableSource carries no mtime, so the mtime component is the
+// upload.ComputeFingerprint(size, modTime, head). The mtime
+// comes from Stat when the source can report one (*os.File, and
+// the app layer's resumableReader, which forwards Stat to the
+// file it wraps); a source that cannot Stat falls back to the
 // zero time — the head hash (first 1 MiB) plus the per-part MD5
 // verification still catch any same-size edit. The head is read
 // with Seek+Read on purpose, not ReadAt: the app layer wraps the
@@ -195,7 +209,15 @@ func (p *Provider) fingerprint(rs storage.SeekableSource, size int64) (string, e
 	if _, err := io.ReadFull(rs, head); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return "", err
 	}
-	return upload.ComputeFingerprint(size, time.Time{}, head), nil
+	var modTime time.Time
+	if st, ok := rs.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if fi, serr := st.Stat(); serr == nil {
+			modTime = fi.ModTime()
+		}
+		// A Stat failure is not fatal: the fingerprint falls
+		// back to size + head hash.
+	}
+	return upload.ComputeFingerprint(size, modTime, head), nil
 }
 
 // verifyUploadedPrefix keeps only the whole parts that the server
@@ -485,7 +507,7 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 	}
 
 	// Upload the missing parts. A session the server drops
-	// mid-upload (4xx from a chunk PUT) is rebuilt once, inline,
+	// mid-upload (404/410 from a chunk PUT) is rebuilt once, inline,
 	// and the upload restarts from part 1 in the fresh session;
 	// a second failure is returned, and the persisted session
 	// stays for the next attempt. Never abort.

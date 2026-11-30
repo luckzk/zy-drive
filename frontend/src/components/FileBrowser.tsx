@@ -111,19 +111,134 @@ function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange: (v: '
   )
 }
 
-export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; mounts: Mount[]; onToast?: (message: string) => void }) {
+// SearchTarget — v0.25.0 #4: one search result to open, handed
+// from App (which got the full palette result). dirRef is the List
+// ref of the directory to open — a folder ID for Drive, a path for
+// every other provider; dirPath is that directory's display path
+// ("/" for the root); selectRef is the node to select once the
+// directory loads (null when the hit IS the directory). nonce is a
+// one-shot token: each pick gets a fresh one so the same file
+// picked twice still navigates twice.
+export interface SearchTarget {
+  mountId: string
+  dirRef: string
+  dirPath: string
+  dirName?: string
+  selectRef?: string | null
+  nonce: number
+}
+
+export default function FileBrowser({
+  mount,
+  mounts,
+  onToast,
+  navigateTarget,
+  onNavigateTargetConsumed,
+}: {
+  mount: Mount
+  mounts: Mount[]
+  onToast?: (message: string) => void
+  navigateTarget?: SearchTarget | null
+  onNavigateTargetConsumed?: () => void
+}) {
   const nodeKey = (n: Node) => n.ref || n.path
+  // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
+  // overlay. nodeKey is path-based on 7 of 9 providers, so a
+  // rename on another computer changes it; stableId is the
+  // server item ID (Drive/Dropbox/OneDrive/Drime/Box/pCloud/
+  // MEGA) and survives a rename. S3 and local have no item ID,
+  // so they fall back to the path — and to the fingerprint
+  // match in findSelected below. nodeKey is still the key for
+  // selection / checked / batch ops: those address the node by
+  // ref, which Ref semantics require.
+  const stableKey = (n: Node) => n.stableId || nodeKey(n)
+  // parentPath — the directory a node lives in, for the
+  // fingerprint fallback: a rename keeps the parent.
+  const parentPath = (p: string) => {
+    const i = p.lastIndexOf('/')
+    return i <= 0 ? '' : p.slice(0, i)
+  }
+  // findSelected — v0.25.0 #7/E10: locate the selected node in a
+  // fresh listing. Order: (1) stable ID, (2) ref/path (the
+  // unchanged-file case, and the only identity S3/local have),
+  // (3) fingerprint — same folder, same kind, same size, same
+  // modification instant, same hash when both sides have one —
+  // accepted only when exactly one candidate matches, so two
+  // identical files can never be confused. A rename is exactly
+  // the case (3) exists for: the name/path changed but the file
+  // is the same one.
+  const findSelected = (fresh: Node[], sel: Node): Node | undefined => {
+    if (sel.stableId) {
+      const byId = fresh.find((n) => n.stableId === sel.stableId)
+      if (byId) return byId
+    }
+    const byKey = fresh.find((n) => nodeKey(n) === nodeKey(sel))
+    if (byKey) return byKey
+    const selTime = new Date(sel.modTime ?? '').getTime()
+    if (Number.isNaN(selTime)) return undefined
+    const cands = fresh.filter(
+      (n) =>
+        n.isDir === sel.isDir &&
+        n.size === sel.size &&
+        new Date(n.modTime ?? '').getTime() === selTime &&
+        parentPath(n.path) === parentPath(sel.path) &&
+        (!sel.hash || !n.hash || n.hash === sel.hash),
+    )
+    return cands.length === 1 ? cands[0] : undefined
+  }
   const [crumbs, setCrumbs] = useState<Crumb[]>([])
   const [nodes, setNodes] = useState<Node[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Node | null>(null)
+  // #4: a node to select once its directory finishes loading
+  // (a search pick). Cleared once the listing arrives — hit or
+  // miss — so a stale pick never selects a same-ref node in a
+  // later directory.
+  const [pendingSelectRef, setPendingSelectRef] = useState<string | null>(null)
+  // #4: one-shot guard for navigateTarget (same nonce twice is
+  // the same pick; App always sends a fresh nonce per pick).
+  const consumedTargetNonce = useRef(0)
   // loadQuiet 读 selected 时用的镜像 ref：loadQuiet 是
   // useCallback（后台刷新事件订阅依赖它），直接读 state 会让
   // 它随每次选区变化重建、订阅反复重挂；ref 镜像保持它稳定。
   const selectedRef = useRef<Node | null>(null)
+  // loadQuiet guards (v0.25.0 E6/E10):
+  // - loadQuietEpoch: incremented at the start of every
+  //   loadQuiet; a run whose epoch is stale when its fetch
+  //   resolves does nothing — the newer run owns the decision,
+  //   so two overlapping refreshes can never double-toast.
+  // - suspected: a file missing from exactly one listing is
+  //   only "suspected missing" (a List can genuinely miss a
+  //   file once: eventual consistency, paging, a rename in
+  //   flight). Selection stays until the NEXT refresh still
+  //   misses it; if it comes back, the selection is restored
+  //   by the normal found path, no toast ever fired.
+  // - goneToastedKey: the anchor key the "file is gone" toast
+  //   last fired for — one toast per disappearance.
+  // - lastRefreshFailToast: the last "refresh failed" toast
+  //   per directory, so a failing background refresh toasts at
+  //   most once per 30s instead of once per event.
+  const loadQuietEpochRef = useRef(0)
+  const suspectedRef = useRef<{ key: string; node: Node } | null>(null)
+  const suspectedOverlayRef = useRef<string | null>(null)
+  const goneToastedKeyRef = useRef<string | null>(null)
+  const lastRefreshFailToastRef = useRef<{ key: string; at: number } | null>(null)
   useEffect(() => {
     selectedRef.current = selected
+    // A new selection (or an explicit deselect) ends any
+    // "suspected missing" watch for the previous file: the
+    // user has moved on, so a later refresh must not resurrect
+    // the old toast/close decision.
+    if (!selected || !suspectedRef.current || stableKey(selected) !== suspectedRef.current.key) {
+      suspectedRef.current = null
+    }
+    if (!selected || !suspectedOverlayRef.current || stableKey(selected) !== suspectedOverlayRef.current) {
+      suspectedOverlayRef.current = null
+    }
+    // A found file ends a previous "gone" episode: if it
+    // disappears again later, the toast may fire again.
+    if (selected) goneToastedKeyRef.current = null
   }, [selected])
   const [checked, setChecked] = useState<Set<string>>(new Set())
   // List/grid view (v0.13.0): the choice persists in localStorage
@@ -218,9 +333,15 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
   // loadQuiet 按 key 重新锚定下标；下标与 key 都要镜像。
   const overlayIdxRef = useRef<number | null>(null)
   const overlayKeyRef = useRef<string | null>(null)
+  // The overlay node itself, mirrored for loadQuiet: the overlay
+  // re-anchors by identity (stableId / fingerprint), not by
+  // index, so a rename or a resort cannot misplace it.
+  const overlayNodeRef = useRef<Node | null>(null)
   useEffect(() => {
     overlayIdxRef.current = overlayIdx
-    overlayKeyRef.current = overlayIdx !== null && overlayFiles[overlayIdx] ? nodeKey(overlayFiles[overlayIdx]) : null
+    const ovNode = overlayIdx !== null && overlayFiles[overlayIdx] ? overlayFiles[overlayIdx] : null
+    overlayNodeRef.current = ovNode
+    overlayKeyRef.current = ovNode ? stableKey(ovNode) : null
   }, [overlayIdx, overlayFiles])
   const openOverlay = (n: Node) => {
     const i = overlayFiles.findIndex((x) => nodeKey(x) === nodeKey(n))
@@ -633,25 +754,36 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
   // on failure the old listing stays and a toast says to refresh
   // manually.
   const loadQuiet = useCallback(async () => {
+    // E6: epoch guard — only the newest overlapping loadQuiet
+    // may mutate selection or toast. An older run whose fetch
+    // resolves late returns silently; the newer run decides on
+    // fresher data.
+    const epoch = ++loadQuietEpochRef.current
     try {
       const fresh = await api.browseCached(mount.id, ref)
+      if (epoch !== loadQuietEpochRef.current) return
       setNodes(fresh)
       setError(null)
       // Inspector 跟随刷新（用户 2026-11-29 定：直接刷新，不暂
       // 缓）：选中文件还在新列表里 → 就地换成新 Node（名字、
       // 大小、修改时间、分享状态等以新数据为准）；不在了（删
-      // 除/移走/重命名——路径型 ref 下重命名也是移走）→ 清空
-      // 选中并给一句人话提示，不留旧详情吓人。只按 nodeKey
-      // （ref 或路径）匹配，绝不只比名字。内容没变时不换对
-      // 象，免得 Inspector 白重渲染一次。（PreviewPane /
+      // 除/移走）→ 先记“疑似消失”，下一次刷新仍找不到才清
+      // 空选中并给一句人话提示（E10：单次 List 漏文件不立刻
+      // 清空；文件回来后选中自动恢复，因为这里仍按找到处理）。
+      // 重锚定按 stableKey（#7：服务端 ID，改名后仍认得）；
+      // 无 ID 的盘（S3/本地）用指纹兜底（见 findSelected）。
+      // 只按身份匹配，绝不只比名字。内容没变时不换对象，免
+      // 得 Inspector 白重渲染一次。（PreviewPane /
       // InspectorDetails 的 effect 都只依赖 node.ref，ref 不变
       // 时换对象不会重拉预览/版本；关闭动画进行中时换对象也
       // 不影响，定时器照常把面板关掉。）
       const sel = selectedRef.current
       let inspectorGone = false
       if (sel) {
-        const freshSel = fresh.find((n) => nodeKey(n) === nodeKey(sel))
+        const freshSel = findSelected(fresh, sel)
         if (freshSel) {
+          suspectedRef.current = null
+          goneToastedKeyRef.current = null
           if (
             freshSel.name !== sel.name ||
             freshSel.size !== sel.size ||
@@ -664,11 +796,14 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
             freshSel.createdAt !== sel.createdAt ||
             freshSel.shared !== sel.shared ||
             freshSel.thumbUrl !== sel.thumbUrl ||
+            freshSel.stableId !== sel.stableId ||
             freshSel.isDir !== sel.isDir
           ) {
             setSelected(freshSel)
           }
-        } else {
+        } else if (suspectedRef.current?.key === stableKey(sel)) {
+          // 第二次连续刷新仍找不到：这次是真的没了。
+          suspectedRef.current = null
           inspectorGone = true
           // 正在走关闭动画也一并取消：面板已经没了，别让定时
           // 器 300ms 后再碰一次状态。
@@ -678,27 +813,54 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
           }
           setInspectorClosing(false)
           setSelected(null)
-          onToast?.('该文件已被删除或移动，详情已关闭。')
+          // E6: 同一次消失只弹一次 toast（并发 loadQuiet 已由
+          // epoch 守卫串行化，这里再按 key 去重，双保险）。
+          if (goneToastedKeyRef.current !== stableKey(sel)) {
+            goneToastedKeyRef.current = stableKey(sel)
+            onToast?.('该文件已被删除或移动，详情已关闭。')
+          }
+        } else {
+          // 第一次找不到：只记下来，不清空、不提示——等下
+          // 一次刷新再定。自己界面上重命名时 handleRename 已
+          // 先 setSelected(null)，误 toast 只在 loadQuiet 抢跑
+          // 时出现；疑似机制把它也吞掉了（选区已空，下次
+          // loadQuiet 根本不会走到这里）。
+          suspectedRef.current = { key: stableKey(sel), node: sel }
         }
       }
       // 全屏 overlay 同样跟随刷新：它的信息面板复用同一套
       // InspectorInfo，节点来自 files[index]，列表刷新后自动
       // 就是新数据；但下标会随排序变化/删文件错位，所以按
       // key 重新锚定下标。文件不在了就关掉 overlay（Inspector
-      // 已为同一文件报过提示时不再重复报）。
+      // 已为同一文件报过提示时不再重复报）；同样先疑似、再
+      // 确认，免得一次漏列就闪关预览。
       const ovKey = overlayKeyRef.current
-      if (ovKey !== null) {
+      const ovNode = overlayNodeRef.current
+      if (ovKey !== null && ovNode) {
         const sortedFresh = sortNodes(fresh, sortKey, sortDir).filter((n) => !n.isDir)
-        const newIdx = sortedFresh.findIndex((n) => nodeKey(n) === ovKey)
+        const newIdx = sortedFresh.findIndex((n) => findSelected([n], ovNode) !== undefined)
         if (newIdx >= 0) {
+          suspectedOverlayRef.current = null
           if (newIdx !== overlayIdxRef.current) setOverlayIdx(newIdx)
-        } else {
+        } else if (suspectedOverlayRef.current === ovKey) {
+          suspectedOverlayRef.current = null
           setOverlayIdx(null)
           if (!inspectorGone) onToast?.('该文件已被删除或移动，预览已关闭。')
+        } else {
+          suspectedOverlayRef.current = ovKey
         }
       }
     } catch {
-      onToast?.('列表刷新失败，请手动刷新。')
+      if (epoch !== loadQuietEpochRef.current) return
+      // E6: 刷新失败 toast 节流——同一目录 30 秒内只弹一次，
+      // 免得每次后台刷新失败都刷一句。
+      const failKey = `${mount.id}\n${ref}`
+      const now = Date.now()
+      const last = lastRefreshFailToastRef.current
+      if (!last || last.key !== failKey || now - last.at >= 30_000) {
+        lastRefreshFailToastRef.current = { key: failKey, at: now }
+        onToast?.('列表刷新失败，请手动刷新。')
+      }
     }
   }, [mount.id, ref, onToast, sortKey, sortDir])
 
@@ -722,10 +884,63 @@ export default function FileBrowser({ mount, mounts, onToast }: { mount: Mount; 
   useEffect(() => {
     setCrumbs([])
     setSelected(null)
+    setPendingSelectRef(null)
     setChecked(new Set())
     setOverlayIdx(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mount.id])
+
+  // #4: open a search pick. Crumbs are rebuilt from the target
+  // directory: path-based mounts get one crumb per path segment
+  // (so Back walks up the real hierarchy); Drive gets a single
+  // ID-addressed crumb (its search results carry no parent path).
+  // The target is consumed once — App clears it via the callback
+  // — and the selection waits for the listing (pendingSelectRef
+  // below). Declared after the mount-reset effect so a
+  // mount-switch pick navigates after the reset, not before it.
+  useEffect(() => {
+    if (!navigateTarget || navigateTarget.mountId !== mount.id) return
+    if (navigateTarget.nonce === consumedTargetNonce.current) return
+    consumedTargetNonce.current = navigateTarget.nonce
+    const { dirRef, dirPath, dirName, selectRef } = navigateTarget
+    if (!dirPath || dirPath === '/') {
+      setCrumbs([])
+    } else if (mount.provider === 'drive') {
+      const segments = dirPath.split('/').filter(Boolean)
+      setCrumbs([{ name: dirName ?? segments[segments.length - 1] ?? '', ref: dirRef }])
+    } else {
+      const segments = dirPath.split('/').filter(Boolean)
+      const built: Crumb[] = []
+      let acc = ''
+      for (const seg of segments) {
+        acc += `/${seg}`
+        built.push({ name: seg, ref: acc })
+      }
+      setCrumbs(built)
+    }
+    setPendingSelectRef(selectRef ?? null)
+    onNavigateTargetConsumed?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navigateTarget, mount.id])
+
+  // #4: select the picked node once its directory has loaded.
+  // A miss (stale local result, or a Drive file that is not at
+  // the root) gives up silently — the user is already looking at
+  // the right mount, and a toast here would cry wolf.
+  useEffect(() => {
+    if (!pendingSelectRef || loading) return
+    const hit = nodes.find((n) => nodeKey(n) === pendingSelectRef)
+    if (hit) setSelected(hit)
+    setPendingSelectRef(null)
+  }, [nodes, loading, pendingSelectRef])
+
+  // A directory change ends any "suspected missing" watch: the
+  // watch belongs to the previous directory's listing.
+  useEffect(() => {
+    suspectedRef.current = null
+    suspectedOverlayRef.current = null
+    goneToastedKeyRef.current = null
+  }, [mount.id, ref])
 
   useEffect(() => {
     void load()

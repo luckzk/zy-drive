@@ -90,7 +90,11 @@ export const api = {
   // 字段含义：source 是这组结果的实际来源（live = 各家实时
   // 搜索，local = 本地文件名索引，可能不全）；rateLimited
   // 是该盘触发了限流（429），实时搜索已停，只剩本地结果。
-  searchAll: async (query: string) => nonNullOne(await DesktopService.searchAll(query)),
+  // signal（#15，v0.25.0）：mygo 的 bind 支持 .with({signal})，
+  // abort 会取消 Go 方法的 context——改查询词、切目录、关
+  // 对话框时在途搜索是真的被取消，而不只是不显示结果。
+  searchAll: async (query: string, signal?: AbortSignal) =>
+    nonNullOne(await (signal ? DesktopService.searchAll.with({ signal })(query) : DesktopService.searchAll(query))),
   setMountSearchLive: (mountId: string, enabled: boolean) => DesktopService.setMountSearchLive(mountId, enabled),
   previewSync: (job: SyncJob) => DesktopService.previewSync(job),
   runSync: (job: SyncJob, plan: Plan) => DesktopService.runSync(job, plan),

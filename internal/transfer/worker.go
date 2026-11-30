@@ -127,7 +127,7 @@ func (w *Worker) runOne(ctx context.Context, t *domain.Transfer) {
 	_ = start
 	if err != nil {
 		if ctx.Err() != nil || tctx.Err() != nil {
-			_ = w.queue.SetStatus(t.ID, domain.TransferCancelled, "cancelled")
+			_ = w.queue.SetStatus(t.ID, domain.TransferCancelled, "已取消")
 			return
 		}
 		_ = w.queue.SetStatus(t.ID, domain.TransferFailed, err.Error())

@@ -494,7 +494,11 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 // one exists. Small files (<= 150 MiB), unknown sizes, and
 // mounts without a resume store fall back to plain Upload —
 // resume is only meaningful for large files from a seekable
-// source with a store to remember them in.
+// source with a store to remember them in. The 150 MiB boundary
+// is Dropbox's single-call upload limit (a single upload call
+// accepts at most 150 MiB), not a part-size minimum, so it is
+// legitimately different from the 5 MiB drivers — the boundary
+// is still "<= small" (see R8).
 func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
 	if size < 0 || size <= singleUploadLimit || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)

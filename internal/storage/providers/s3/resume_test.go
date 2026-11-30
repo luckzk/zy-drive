@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/cache"
@@ -370,7 +371,12 @@ func TestS3ResumeSmallFileNoSession(t *testing.T) {
 		t.Fatalf("ResumeState missing: got (%d, %v), want (0, nil)", got, err)
 	}
 
-	// Exactly one part: the resumable path, one Create + one PUT.
+	// Exactly one part: the plain path (R8). A file of exactly
+	// 5 MiB is a single part, and a single part has nothing to
+	// resume, so it takes the plain Upload like Drive's
+	// exactly-5 MiB files — the transfer manager may still use
+	// a multipart create internally for it, but no session row
+	// is ever persisted for it.
 	exact := bytes.Repeat([]byte("y"), minPartSize)
 	node, err = p.UploadResumable(t.Context(), "exact.bin", bytes.NewReader(exact), int64(len(exact)))
 	if err != nil {
@@ -389,5 +395,92 @@ func TestS3ResumeSmallFileNoSession(t *testing.T) {
 	}
 	if got := readBackS3(t, p, "exact.bin"); !bytes.Equal(got, exact) {
 		t.Fatalf("exact round-trip content mismatch (%d bytes)", len(got))
+	}
+}
+
+// TestS3Exactly5MiBFailsWithoutSession (R8): a file of exactly
+// 5 MiB takes the plain path, so a Complete failure leaves no
+// session row behind — under the old "<" boundary it went
+// resumable and the failed Complete kept a row that could never
+// resume (a single part has nothing to resume).
+func TestS3Exactly5MiBFailsWithoutSession(t *testing.T) {
+	fake := newFakeS3()
+	p, srv, db := newResumableS3Provider(t, fake)
+	defer srv.Close()
+	exact := bytes.Repeat([]byte("y"), minPartSize)
+
+	fake.mu.Lock()
+	fake.failComplete = true
+	fake.mu.Unlock()
+	if _, err := p.UploadResumable(t.Context(), "exact.bin", bytes.NewReader(exact), int64(len(exact))); err == nil {
+		t.Fatal("UploadResumable exact 5MiB with Complete failing: expected an error, got success")
+	}
+	if s, err := db.LoadSession("mnt-test", "exact.bin", int64(len(exact))); err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	} else if s != nil {
+		t.Fatal("LoadSession: a session row exists for a failed exactly-5MiB upload — the plain path must never persist one")
+	}
+
+	fake.mu.Lock()
+	fake.failComplete = false
+	fake.mu.Unlock()
+	node, err := p.UploadResumable(t.Context(), "exact.bin", bytes.NewReader(exact), int64(len(exact)))
+	if err != nil {
+		t.Fatalf("UploadResumable exact 5MiB (clean): %v", err)
+	}
+	if node.Size != int64(len(exact)) {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, len(exact))
+	}
+	if got := readBackS3(t, p, "exact.bin"); !bytes.Equal(got, exact) {
+		t.Fatal("round-trip content mismatch for exactly-5MiB file")
+	}
+}
+
+// TestS3CompleteSizeMismatchKeepsSession (R7): after Complete,
+// the driver Stats the object and compares sizes. When the
+// server reports a different size than the file, the upload
+// fails with a size-mismatch error and the session row is kept
+// — the next attempt reconciles with the server (the completed
+// UploadId is gone, so it rebuilds) and completes cleanly.
+func TestS3CompleteSizeMismatchKeepsSession(t *testing.T) {
+	fake := newFakeS3()
+	p, srv, db := newResumableS3Provider(t, fake)
+	defer srv.Close()
+	size := int64(3*minPartSize - 1_000_000)
+	content := resumeContent(size)
+
+	fake.mu.Lock()
+	fake.headSizeOverride = size - 1
+	fake.mu.Unlock()
+	_, err := p.UploadResumable(t.Context(), "big.bin", bytes.NewReader(content), size)
+	if err == nil {
+		t.Fatal("UploadResumable with a lying Stat: expected a size-mismatch error, got success")
+	}
+	if !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("error = %v, want it to mention a size mismatch", err)
+	}
+	if s, err := db.LoadSession("mnt-test", "big.bin", size); err != nil || s == nil {
+		t.Fatalf("LoadSession after the mismatch: session=%v err=%v, want the row kept", s, err)
+	}
+
+	// The server now tells the truth: the retry reconciles
+	// (ListParts 404s for the completed upload) and completes.
+	fake.mu.Lock()
+	fake.headSizeOverride = 0
+	fake.mu.Unlock()
+	node, err := p.UploadResumable(t.Context(), "big.bin", bytes.NewReader(content), size)
+	if err != nil {
+		t.Fatalf("UploadResumable retry: %v", err)
+	}
+	if node.Size != size {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+	if got := readBackS3(t, p, "big.bin"); !bytes.Equal(got, content) {
+		t.Fatal("round-trip content mismatch after size-mismatch retry")
+	}
+	if s, err := db.LoadSession("mnt-test", "big.bin", size); err != nil {
+		t.Fatalf("LoadSession after success: %v", err)
+	} else if s != nil {
+		t.Fatal("LoadSession after success: session row still present")
 	}
 }

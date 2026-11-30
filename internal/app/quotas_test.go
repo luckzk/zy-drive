@@ -84,6 +84,7 @@ func TestFriendlyQuotaError(t *testing.T) {
 		name string
 		err  error
 		want []string
+		not  []string
 	}{
 		{
 			name: "dropbox missing_scope",
@@ -101,9 +102,10 @@ func TestFriendlyQuotaError(t *testing.T) {
 			want: []string{"网络问题", "设置 → 网络"},
 		},
 		{
-			name: "unknown error passes through",
+			name: "unknown error is generic human text, raw stays in the log",
 			err:  fmt.Errorf("storage: local Quota: something odd happened"),
-			want: []string{"something odd happened"},
+			want: []string{"容量暂时查不到", "请稍后再试"},
+			not:  []string{"something odd happened"},
 		},
 	}
 	for _, tc := range cases {
@@ -112,6 +114,11 @@ func TestFriendlyQuotaError(t *testing.T) {
 			for _, w := range tc.want {
 				if !strings.Contains(got, w) {
 					t.Fatalf("want %q in %q", w, got)
+				}
+			}
+			for _, w := range tc.not {
+				if strings.Contains(got, w) {
+					t.Fatalf("want no %q in %q", w, got)
 				}
 			}
 		})

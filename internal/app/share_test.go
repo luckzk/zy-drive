@@ -68,6 +68,9 @@ func TestShareLinkRevokePresignedFakeMega(t *testing.T) {
 	if !link.CanRevoke {
 		t.Fatalf("ShareLink CanRevoke: got false, want true")
 	}
+	if link.RevokeScope != "this" {
+		t.Fatalf("ShareLink RevokeScope: got %q, want \"this\" (fake MEGA revokes exactly its own link)", link.RevokeScope)
+	}
 	if !p.shares["a.txt"] {
 		t.Fatalf("ShareLink did not record the link on the provider")
 	}
@@ -112,5 +115,47 @@ func TestSharePresignedUnsupportedLocal(t *testing.T) {
 	}
 	if _, err := a.PresignedURL(ctx, domain.LocalMountID, "x.txt"); err == nil || !strings.Contains(err.Error(), "不支持预签名链接") {
 		t.Fatalf("PresignedURL on local: got err %v, want '不支持预签名链接'", err)
+	}
+}
+
+// TestShareLinkFailureIsHumanLanguage: a share failure must reach
+// the UI as one plain-language sentence, never the raw provider
+// error (no "fake mega", no "storage:" op name). The raw error
+// still goes to the log — that half is covered by the log.Printf
+// calls in share.go, not asserted here.
+func TestShareLinkFailureIsHumanLanguage(t *testing.T) {
+	a := newTestApp(t)
+	registerFakeMega(t)
+	m := addFakeMegaMount(t, a)
+	ctx := context.Background()
+	_, err := a.ShareLink(ctx, m.ID, "gone.txt")
+	if err == nil {
+		t.Fatal("ShareLink of a missing file must fail")
+	}
+	if !strings.Contains(err.Error(), "创建分享链接失败") {
+		t.Fatalf("ShareLink error: got %q, want it to start with the human action", err.Error())
+	}
+	for _, raw := range []string{"fake mega", "storage:", "no such file"} {
+		if strings.Contains(err.Error(), raw) {
+			t.Fatalf("ShareLink error echoes raw text %q: %q", raw, err.Error())
+		}
+	}
+}
+
+// TestPresignedURLMissingFileIsHumanLanguage: presigning a file
+// that no longer exists must fail with the human "not found"
+// wording, not a bare provider error — and must not mint a link
+// that would open to a 404.
+func TestPresignedURLMissingFileIsHumanLanguage(t *testing.T) {
+	a := newTestApp(t)
+	registerFakeMega(t)
+	m := addFakeMegaMount(t, a)
+	ctx := context.Background()
+	_, err := a.PresignedURL(ctx, m.ID, "gone.txt")
+	if err == nil {
+		t.Fatal("PresignedURL of a missing file must fail, not mint a dead link")
+	}
+	if !strings.Contains(err.Error(), "生成预签名链接失败：找不到这个位置") {
+		t.Fatalf("PresignedURL error: got %q, want the human not-found wording", err.Error())
 	}
 }

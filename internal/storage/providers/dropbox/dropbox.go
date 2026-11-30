@@ -114,6 +114,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  true,
 		SupportsVersions:        true,
 		SupportsShare:           true,
+		SupportsRevokeShare:     true,
 		SupportsSearch:          true,
 		SupportsDelta:           true, // list_folder cursor + longpoll
 		SupportsThumbnail:       true,
@@ -169,6 +170,7 @@ func (e dbxEntry) node() domain.Node {
 	}
 	if e.ID != "" {
 		n.Extra["dropboxId"] = e.ID
+		n.StableID = e.ID
 	}
 	for _, f := range []string{e.ServerModified, e.ClientModified} {
 		if t, err := time.Parse(time.RFC3339, f); err == nil {
@@ -176,12 +178,13 @@ func (e dbxEntry) node() domain.Node {
 			break
 		}
 	}
-	// CreatedAt is the client's own timestamp for the file
-	// (closest thing Dropbox reports to "created"); the server
-	// side only ever reports modifications.
-	if t, err := time.Parse(time.RFC3339, e.ClientModified); err == nil {
-		n.CreatedAt = t.Format(time.RFC3339)
-	}
+	// CreatedAt is deliberately NOT set from client_modified:
+	// that is the client's own mtime, not a creation time, and
+	// labelling it "创建时间" in the UI would be dishonest.
+	// Dropbox reports no creation time (server_modified is the
+	// last modification), so CreatedAt stays empty — "unknown",
+	// never invented. ModTime above already carries the best
+	// modification time available.
 	if e.SharingInfo != nil {
 		n.Shared = true
 	}
@@ -564,23 +567,52 @@ func (p *Provider) Copy(ctx context.Context, src, dst string) error {
 // entries are the file's older revisions, oldest first. Each
 // version node names the same file and carries the revision id in
 // Extra["versionId"] — Restore needs exactly that id.
+// list_revisions pages by revision, not by cursor: while the
+// response says has_more, the next page is fetched with
+// before_rev set to the last entry's rev (path mode only, which
+// is the default). The API answers newest first, so the collected
+// pages are reversed to the oldest-first order the UI shows.
+// The loop is capped at 100 pages so a server that always claims
+// more cannot spin forever.
 func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, error) {
-	var resp struct {
-		Entries   []dbxEntry `json:"entries"`
-		IsDeleted bool       `json:"is_deleted"`
-	}
-	if err := p.rpc(ctx, "Versions", "/2/files/list_revisions",
-		map[string]any{"path": normRef(ref), "limit": 100}, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]domain.Node, 0, len(resp.Entries))
-	for _, e := range resp.Entries {
-		n := e.node()
-		if n.Extra == nil {
-			n.Extra = map[string]string{}
+	var out []domain.Node
+	beforeRev := ""
+	for page := 0; page < 100; page++ {
+		arg := map[string]any{"path": normRef(ref), "limit": 100}
+		if beforeRev != "" {
+			arg["before_rev"] = beforeRev
 		}
-		n.Extra["versionId"] = e.Rev
-		out = append(out, n)
+		var resp struct {
+			Entries   []dbxEntry `json:"entries"`
+			HasMore   bool       `json:"has_more"`
+			IsDeleted bool       `json:"is_deleted"`
+		}
+		if err := p.rpc(ctx, "Versions", "/2/files/list_revisions", arg, &resp); err != nil {
+			return nil, err
+		}
+		for _, e := range resp.Entries {
+			n := e.node()
+			if n.Extra == nil {
+				n.Extra = map[string]string{}
+			}
+			n.Extra["versionId"] = e.Rev
+			out = append(out, n)
+		}
+		if !resp.HasMore || len(resp.Entries) == 0 {
+			break
+		}
+		beforeRev = resp.Entries[len(resp.Entries)-1].Rev
+		if beforeRev == "" {
+			break
+		}
+	}
+	// Newest first from the API; the UI shows oldest first, like
+	// Drive's revisions.list.
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	if out == nil {
+		out = []domain.Node{}
 	}
 	return out, nil
 }
@@ -603,22 +635,41 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 
 // --- optional interfaces ---
 
-// Search implements storage.Searcher via files/search_v2.
+// Search implements storage.Searcher via files/search_v2. The
+// endpoint pages: has_more + cursor must be followed with
+// files/search_v2/continue (S7 — the old code read only the first
+// page and silently dropped the rest). The walk is bounded at 10
+// pages so a huge account cannot spin forever; the caller caps
+// each mount at 50 results anyway.
 func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, error) {
-	var resp struct {
-		Matches []struct {
-			Metadata dbxEntry `json:"metadata"`
-		} `json:"matches"`
-		HasMore bool   `json:"has_more"`
-		Cursor  string `json:"cursor"`
-	}
-	if err := p.rpc(ctx, "Search", "/2/files/search_v2",
-		map[string]any{"query": query}, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]domain.Node, 0, len(resp.Matches))
-	for _, m := range resp.Matches {
-		out = append(out, m.Metadata.node())
+	var out []domain.Node
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		var resp struct {
+			Matches []struct {
+				Metadata dbxEntry `json:"metadata"`
+			} `json:"matches"`
+			HasMore bool   `json:"has_more"`
+			Cursor  string `json:"cursor"`
+		}
+		var err error
+		if cursor == "" {
+			err = p.rpc(ctx, "Search", "/2/files/search_v2",
+				map[string]any{"query": query}, &resp)
+		} else {
+			err = p.rpc(ctx, "Search", "/2/files/search_v2/continue",
+				map[string]any{"cursor": cursor}, &resp)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range resp.Matches {
+			out = append(out, m.Metadata.node())
+		}
+		if !resp.HasMore || resp.Cursor == "" {
+			break
+		}
+		cursor = resp.Cursor
 	}
 	return out, nil
 }
@@ -651,7 +702,12 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 // ExpiresAt stays zero. Sharing a file that already has a link
 // answers 409 shared_link_already_exists; that falls back to
 // list_shared_links (direct_only) and returns the existing link
-// instead of surfacing the 409.
+// instead of surfacing the 409. When the fallback list itself
+// fails, the list error is returned — not the original 409, which
+// would blame the wrong step. When several direct links exist,
+// the one matching the link this call would have created is
+// preferred: no expiry and a public requested visibility, i.e.
+// the settings create_shared_link_with_settings uses by default.
 func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	var resp struct {
 		URL string `json:"url"`
@@ -663,19 +719,41 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 		}
 		var list struct {
 			Links []struct {
-				URL string `json:"url"`
+				URL             string  `json:"url"`
+				Expires         *string `json:"expires,omitempty"`
+				LinkPermissions *struct {
+					RequestedVisibility *struct {
+						Tag string `json:".tag"`
+					} `json:"requested_visibility,omitempty"`
+				} `json:"link_permissions,omitempty"`
 			} `json:"links"`
 		}
 		if lerr := p.rpc(ctx, "Share", "/2/sharing/list_shared_links",
 			map[string]any{"path": normRef(ref), "direct_only": true}, &list); lerr != nil {
-			return storage.ShareInfo{}, err
+			return storage.ShareInfo{}, lerr
 		}
+		best := ""
+		bestScore := -1
 		for _, l := range list.Links {
-			if l.URL != "" {
-				return storage.ShareInfo{URL: l.URL}, nil
+			if l.URL == "" {
+				continue
+			}
+			score := 0
+			if l.Expires == nil || *l.Expires == "" {
+				score++
+			}
+			if l.LinkPermissions != nil && l.LinkPermissions.RequestedVisibility != nil &&
+				l.LinkPermissions.RequestedVisibility.Tag == "public" {
+				score++
+			}
+			if score > bestScore {
+				best, bestScore = l.URL, score
 			}
 		}
-		return storage.ShareInfo{}, err
+		if best == "" {
+			return storage.ShareInfo{}, err
+		}
+		return storage.ShareInfo{URL: best}, nil
 	}
 	return storage.ShareInfo{URL: resp.URL}, nil
 }

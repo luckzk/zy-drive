@@ -4,6 +4,7 @@ package drive
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -49,6 +50,12 @@ type mockDrive struct {
 	revs   map[string][]*mockRevision // file ID -> revisions, oldest first
 	sess   map[string]*mockFile       // resumable session URL id -> pending file
 	sessDB map[string][]byte
+	// shared tracks which files already carry an anyone
+	// permission; sharePOSTs counts permission-creation POSTs,
+	// so the Share-twice test can pin that the second Share
+	// reuses the link instead of POSTing again.
+	shared     map[string]bool
+	sharePOSTs int
 
 	// Resume probes (v0.23.0): how many session PUTs the driver
 	// sent, split into status queries (empty PUT, "bytes */total")
@@ -56,6 +63,11 @@ type mockDrive struct {
 	// fail with 500 once sessionPUTCount exceeds it (the shared
 	// client retries 5xx, so one failing chunk costs ~4 requests
 	// and a few seconds of backoff — tests only fail one chunk).
+	// status429 / data429 answer status queries / data PUTs with
+	// 429 + Retry-After: 0 (#10: a 429 must be a transient
+	// failure that keeps the session, never session-gone).
+	status429         bool
+	data429           bool
 	statusQueryCount  int
 	dataPUTCount      int
 	failDataPUTsAfter int
@@ -63,7 +75,7 @@ type mockDrive struct {
 }
 
 func newMockDrive() *mockDrive {
-	m := &mockDrive{files: map[string]*mockFile{}, revs: map[string][]*mockRevision{}, sess: map[string]*mockFile{}, sessDB: map[string][]byte{}}
+	m := &mockDrive{files: map[string]*mockFile{}, revs: map[string][]*mockRevision{}, sess: map[string]*mockFile{}, sessDB: map[string][]byte{}, shared: map[string]bool{}}
 	m.files["root"] = &mockFile{id: "root", name: "My Drive", mime: folderMime, modified: "2026-11-24T00:00:00Z"}
 	return m
 }
@@ -180,13 +192,21 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 		// Share (POST) creates the anyone permission; RevokeShare
 		// (GET) lists it. The mock keeps one anyone permission
 		// per file that was ever shared.
+		id := strings.TrimSuffix(strings.TrimPrefix(p, "/drive/v3/files/"), "/permissions")
 		if r.Method == http.MethodGet {
-			writeJSON(w, map[string]any{"permissions": []any{
-				map[string]any{"id": "perm-anyone", "type": "anyone", "role": "reader"},
+			perms := []any{
 				map[string]any{"id": "perm-user", "type": "user", "role": "reader"},
-			}})
+			}
+			if m.shared[id] {
+				perms = append([]any{
+					map[string]any{"id": "perm-anyone", "type": "anyone", "role": "reader"},
+				}, perms...)
+			}
+			writeJSON(w, map[string]any{"permissions": perms})
 			return
 		}
+		m.shared[id] = true
+		m.sharePOSTs++
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{}"))
 	case strings.HasPrefix(p, "/drive/v3/files/") && strings.Contains(p, "/permissions/") && r.Method == http.MethodDelete:
@@ -360,6 +380,11 @@ func (m *mockDrive) handleSession(w http.ResponseWriter, r *http.Request, sid st
 	// received yet), exactly like Google's resumable protocol.
 	if strings.HasPrefix(cr, "bytes */") {
 		m.statusQueryCount++
+		if m.status429 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 		if n := len(m.sessDB[sid]); n > 0 {
 			w.Header().Set("Range", "bytes=0-"+strconv.Itoa(n-1))
 		}
@@ -367,6 +392,11 @@ func (m *mockDrive) handleSession(w http.ResponseWriter, r *http.Request, sid st
 		return
 	}
 	m.dataPUTCount++
+	if m.data429 {
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
 	if m.failDataPUTsAfter > 0 && m.dataPUTCount > m.failDataPUTsAfter {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -473,6 +503,44 @@ func TestDriveSearchShareDelta(t *testing.T) {
 	}
 }
 
+// TestDriveShareTwiceReusesLink: sharing the same file twice
+// must not POST a second anyone permission — the second Share
+// lists permissions, sees the anyone grant, and returns the same
+// webViewLink.
+func TestDriveShareTwiceReusesLink(t *testing.T) {
+	md := newMockDrive()
+	srv := httptest.NewServer(http.HandlerFunc(md.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	ctx := t.Context()
+	if _, err := p.Upload(ctx, "report.txt", strings.NewReader("hello"), 5); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	first, err := p.Share(ctx, "report.txt")
+	if err != nil {
+		t.Fatalf("first Share: %v", err)
+	}
+	if first.URL == "" {
+		t.Fatal("first Share returned an empty URL")
+	}
+	if md.sharePOSTs != 1 {
+		t.Fatalf("first Share: %d permission POSTs, want 1", md.sharePOSTs)
+	}
+	second, err := p.Share(ctx, "report.txt")
+	if err != nil {
+		t.Fatalf("second Share: %v", err)
+	}
+	if second.URL != first.URL {
+		t.Fatalf("second Share: got %q, want the existing link %q", second.URL, first.URL)
+	}
+	if md.sharePOSTs != 1 {
+		t.Fatalf("second Share: %d permission POSTs, want still 1 (must reuse, not re-create)", md.sharePOSTs)
+	}
+}
+
 func TestDriveResumableUpload(t *testing.T) {
 	p, srv := newTestProvider(t)
 	defer srv.Close()
@@ -514,6 +582,29 @@ func TestDriveGoogleDocExport(t *testing.T) {
 	_ = rc.Close()
 	if string(got) != "exported:企划书" {
 		t.Fatalf("export content: %q", string(got))
+	}
+}
+
+// TestDriveRestoreNativeDocRefused: a Google-native document has
+// no downloadable revision bytes, so Restore must refuse up front
+// with a recognisable error instead of failing mid-download.
+func TestDriveRestoreNativeDocRefused(t *testing.T) {
+	md := newMockDrive()
+	doc := &mockFile{id: "doc-1", name: "企划书", mime: "application/vnd.google-apps.document", parent: "root", modified: "2026-11-24T00:00:00Z"}
+	md.files["doc-1"] = doc
+	md.revs["doc-1"] = []*mockRevision{{id: "rev-1", content: []byte("old"), modified: "2026-11-24T00:00:00Z"}}
+	srv := httptest.NewServer(http.HandlerFunc(md.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	err = p.Restore(t.Context(), "企划书", "rev-1")
+	if err == nil {
+		t.Fatal("Restore of a Google-native document must fail")
+	}
+	if !strings.Contains(err.Error(), "Google-native") {
+		t.Fatalf("Restore error %q must name the Google-native cause", err.Error())
 	}
 }
 
@@ -976,5 +1067,115 @@ func TestDriveUploadResumableNoStore(t *testing.T) {
 	}
 	if node.Size != size {
 		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+}
+
+// TestDriveStatusQuery429KeepsSession (#10): a 429 from the
+// session status query (empty PUT) is a transient failure, not a
+// dead session. The persisted row must survive the attempt, and
+// the next attempt (no longer throttled) must resume from the
+// confirmed bytes instead of rebuilding from zero.
+func TestDriveStatusQuery429KeepsSession(t *testing.T) {
+	mock := newMockDrive()
+	p, srv, db := newResumableTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	size := int64(2*chunkSize + 100) // 3 parts: 8 MiB, 8 MiB, 100 B
+	content := bigDriveContent(size)
+
+	// Attempt 1: part 1 lands, part 2 fails with 500.
+	mock.failDataPUTsAfter = 1
+	if _, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size); err == nil {
+		t.Fatal("attempt 1: expected an error (interrupted), got success")
+	}
+	if s, err := db.LoadSession("mnt-test", "/big.bin", size); err != nil || s == nil {
+		t.Fatalf("LoadSession after attempt 1: session=%v err=%v, want a persisted session", s, err)
+	}
+
+	// Attempt 2: the status query is rate-limited. The attempt
+	// fails, but the session row must survive — a 429 must never
+	// be read as "session gone".
+	mock.failDataPUTsAfter = 0
+	mock.status429 = true
+	_, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size)
+	if err == nil {
+		t.Fatal("attempt 2: expected a rate-limit error, got success")
+	}
+	if errors.Is(err, errUploadSessionGone) {
+		t.Fatalf("attempt 2: a 429 was reported as session-gone: %v", err)
+	}
+	if s, err := db.LoadSession("mnt-test", "/big.bin", size); err != nil || s == nil {
+		t.Fatalf("LoadSession after the 429 attempt: session=%v err=%v, want the row kept", s, err)
+	}
+
+	// Attempt 3: no longer throttled — resumes and completes
+	// with the exact bytes.
+	mock.status429 = false
+	node, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size)
+	if err != nil {
+		t.Fatalf("attempt 3: %v", err)
+	}
+	if node.Size != size {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+	rc, err := p.OpenRead(ctx, "big.bin")
+	if err != nil {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, content) {
+		t.Fatal("round-trip content mismatch after 429 resume")
+	}
+}
+
+// TestDriveDataPUT429KeepsSession (#10): a 429 from a chunk PUT
+// is likewise transient — the session row survives and the next
+// attempt resumes instead of rebuilding.
+func TestDriveDataPUT429KeepsSession(t *testing.T) {
+	mock := newMockDrive()
+	p, srv, db := newResumableTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	size := int64(2*chunkSize + 100)
+	content := bigDriveContent(size)
+
+	mock.failDataPUTsAfter = 1
+	if _, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size); err == nil {
+		t.Fatal("attempt 1: expected an error (interrupted), got success")
+	}
+	if s, err := db.LoadSession("mnt-test", "/big.bin", size); err != nil || s == nil {
+		t.Fatalf("LoadSession after attempt 1: session=%v err=%v, want a persisted session", s, err)
+	}
+
+	mock.failDataPUTsAfter = 0
+	mock.data429 = true
+	_, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size)
+	if err == nil {
+		t.Fatal("attempt 2: expected a rate-limit error, got success")
+	}
+	if errors.Is(err, errUploadSessionGone) {
+		t.Fatalf("attempt 2: a 429 was reported as session-gone: %v", err)
+	}
+	if s, err := db.LoadSession("mnt-test", "/big.bin", size); err != nil || s == nil {
+		t.Fatalf("LoadSession after the 429 attempt: session=%v err=%v, want the row kept", s, err)
+	}
+
+	mock.data429 = false
+	node, err := p.UploadResumable(ctx, "big.bin", bytes.NewReader(content), size)
+	if err != nil {
+		t.Fatalf("attempt 3: %v", err)
+	}
+	if node.Size != size {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+	rc, err := p.OpenRead(ctx, "big.bin")
+	if err != nil {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, content) {
+		t.Fatal("round-trip content mismatch after 429 resume")
 	}
 }

@@ -361,6 +361,38 @@ var migrations = []string{
 		created_at TEXT NOT NULL,
 		PRIMARY KEY (job_id, path)
 	)`,
+	// v47–v48 (2026-11-30, v0.25.0 Inspector fixes E9/#7): the
+	// nodes cache dropped two fields the UI re-anchor compares,
+	// so a cold cache always swapped the selected object on the
+	// first background refresh. v47 stores the thumbnail URL
+	// (short-lived; replaced by the next live listing, never
+	// trusted long-term). v48 stores the rename-proof stable
+	// identity (domain.Node.StableID) so a cached listing can
+	// still re-anchor a selection after a rename on another
+	// computer. Defaults match "unknown": no thumbnail, no
+	// stable ID — rows written before these columns existed
+	// behave exactly as before (path fallback + fingerprint).
+	`ALTER TABLE nodes ADD COLUMN thumb_url TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE nodes ADD COLUMN stable_id TEXT NOT NULL DEFAULT ''`,
+	// v49–v52 (2026-11-30, v0.25.0分包修复轮): package_manifests
+	// gains the bundle scope ("agent" whole-Agent export vs
+	// "task" per-task export) so `list` can tell where a bundle
+	// came from; pending_cleanups gains the retry discipline B9
+	// was missing — attempts, next retry time and a max retention
+	// after which an undeletable file is dropped (and logged)
+	// instead of occupying a row forever.
+	`ALTER TABLE package_manifests ADD COLUMN scope TEXT NOT NULL DEFAULT 'agent'`,
+	`ALTER TABLE pending_cleanups ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE pending_cleanups ADD COLUMN next_retry_at TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE pending_cleanups ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`,
+	// v53 (2026-11-30, v0.25.0 search S8): when a cached row was
+	// last written (RFC 3339, UTC). The local index has no
+	// freshness signal otherwise: a deleted or moved file stays
+	// searchable until its old parent is re-browsed, and the UI
+	// could never say how stale its "本地索引" results are.
+	// Default '' (unknown): rows written before this column
+	// existed simply report no update time.
+	`ALTER TABLE nodes ADD COLUMN indexed_at TEXT NOT NULL DEFAULT ''`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

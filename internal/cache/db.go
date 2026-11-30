@@ -10,6 +10,7 @@ package cache
 import (
 	"database/sql"
 	"fmt"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -17,6 +18,27 @@ import (
 // DB wraps a SQLite connection with the project schema applied.
 type DB struct {
 	SQL *sql.DB
+
+	// mu serializes the two operations that must never interleave
+	// (v0.25.0, B7): the Agent API inserting a job that references
+	// a mount (server.storeJob) and a job delete counting that
+	// mount's references and then deleting it
+	// (agentrun.DeleteJob). Both sides run through RunSerialized
+	// on this same *DB, so a job can never be created against a
+	// mount deleted a moment earlier, and two deletes can never
+	// both count 0 and delete the same mount. It is a plain
+	// in-process mutex: the low-level Exec helpers never take it
+	// themselves, so callers must not nest RunSerialized calls.
+	mu sync.Mutex
+}
+
+// RunSerialized runs fn while holding the DB-wide serializing
+// mutex (see DB.mu). Use it only for the short check-then-act
+// sections listed there; never nest it.
+func (db *DB) RunSerialized(fn func() error) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return fn()
 }
 
 // Open opens (creating if needed) the SQLite file at path and applies

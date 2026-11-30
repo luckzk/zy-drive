@@ -22,10 +22,9 @@ import (
 // per-part hash is driver-defined (v0.23.0): Drime records an
 // MD5, Box a SHA-1 (required by its commit call), Dropbox its
 // content hash (SHA-256 over the concatenated per-block
-// SHA-256s), S3 the part ETag (which for a part IS its MD5, so
-// drivers may store either — they must set HashAlgo to match
-// what they stored). OneDrive needs no per-part hash (the
-// server tracks byte ranges) and leaves both fields empty.
+// SHA-256s), S3 the MD5 of the part bytes, OneDrive a SHA-256
+// of the part bytes (v0.25.0: the server tracks byte ranges but
+// reports no per-range hash, so the driver records its own).
 // MEGA chunk MACs are not hashes: they live in Session.Meta,
 // not here. An empty HashAlgo means HashMD5 — that is what
 // every row written before v0.23.0 carries.
@@ -34,7 +33,6 @@ const (
 	HashSHA1    = "sha1"
 	HashSHA256  = "sha256"
 	HashDropbox = "dropbox-content-hash"
-	HashETag    = "etag"
 )
 
 // Session lifecycle states (upload_sessions.status, v0.23.0).
@@ -61,11 +59,12 @@ const (
 // server-reported part when the hashes match, so a file edited
 // in place between attempts (same size, different bytes) can
 // never silently mix old and new parts. The server's ETag is
-// NOT used for this check unless the driver stored it as the
-// hash (HashAlgo == HashETag, S3) — its format is otherwise
-// provider-defined (R2 returns an MD5, others may not), and
-// the local hash works either way. Empty MD5 means
-// "unverified": re-upload.
+// NOT used for this check: its format is provider-defined (R2
+// returns an MD5, others may not), and the local hash works
+// either way. S3 still compares the ETag it recorded at upload
+// time against the server's list (PartState.ETag, a separate
+// field) — that is an ETag comparison, not a hash. Empty MD5
+// means "unverified": re-upload.
 type PartState struct {
 	Number int    `json:"number"`
 	Size   int64  `json:"size"`
@@ -284,6 +283,45 @@ func (s *Session) ResetDone(done map[int]string) {
 			s.Parts[i].ETag = ""
 		}
 	}
+}
+
+// PartsValid reports whether the part list is complete and
+// consistent with (TotalSize, PartSize): the count must be
+// exactly ceil(TotalSize/PartSize) (zero parts for an empty
+// file), the numbers must run 1..N in order, every part but the
+// last must be exactly PartSize, the last must be the remainder,
+// and the sizes must sum to TotalSize. LoadSession uses it to
+// reject a hand-edited or half-written parts_json: a corrupt
+// part list must never be trusted into a truncated completion.
+// A session built by NewSession always passes.
+func (s *Session) PartsValid() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.TotalSize < 0 || s.PartSize <= 0 {
+		return false
+	}
+	want := 0
+	if s.TotalSize > 0 {
+		want = int((s.TotalSize + s.PartSize - 1) / s.PartSize)
+	}
+	if len(s.Parts) != want {
+		return false
+	}
+	var sum int64
+	for i, p := range s.Parts {
+		if p.Number != i+1 || p.Size <= 0 {
+			return false
+		}
+		wantSize := s.PartSize
+		if i == want-1 {
+			wantSize = s.TotalSize - int64(i)*s.PartSize
+		}
+		if p.Size != wantSize {
+			return false
+		}
+		sum += p.Size
+	}
+	return sum == s.TotalSize
 }
 
 // DoneBytes returns how many bytes are already confirmed uploaded.

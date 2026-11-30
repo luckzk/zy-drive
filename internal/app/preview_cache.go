@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -265,7 +266,8 @@ func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, l
 
 	rc, err := provider.OpenRead(ctx, ref)
 	if err != nil {
-		return "", false, fmt.Errorf("app: 下载预览副本失败：%w", err)
+		log.Printf("preview: cache download mount=%s ref=%s: %v", mountID, ref, err)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
 	defer rc.Close()
 	body := io.Reader(rc)
@@ -277,27 +279,32 @@ func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, l
 	tmp := full + ".part-" + hex.EncodeToString(randBytes[:])
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
-		return "", false, fmt.Errorf("app: 写预览缓存失败：%w", err)
+		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, ref, err)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
 	_, copyErr := io.Copy(f, body)
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmp)
-		return "", false, fmt.Errorf("app: 下载预览副本失败：%w", copyErr)
+		log.Printf("preview: cache download mount=%s ref=%s: %v", mountID, ref, copyErr)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", copyErr))
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmp)
-		return "", false, fmt.Errorf("app: 写预览缓存失败：%w", closeErr)
+		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, ref, closeErr)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", closeErr))
 	}
 	// Read-only after writing: a preview copy must never be
 	// edited in place under the impression it syncs back.
 	if err := os.Chmod(tmp, 0o444); err != nil {
 		_ = os.Remove(tmp)
-		return "", false, fmt.Errorf("app: 写预览缓存失败：%w", err)
+		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, ref, err)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
 	if err := os.Rename(tmp, full); err != nil {
 		_ = os.Remove(tmp)
-		return "", false, fmt.Errorf("app: 写预览缓存失败：%w", err)
+		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, ref, err)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
 	now := time.Now().UTC()
 	if err := pc.db.SavePreviewEntry(&cache.PreviewEntry{
@@ -305,7 +312,8 @@ func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, l
 		Size: size, RemoteMtime: mtime, LastAccess: now,
 	}); err != nil {
 		_ = os.Remove(full)
-		return "", false, fmt.Errorf("app: 写预览缓存失败：%w", err)
+		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, ref, err)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
 	return full, false, nil
 }
@@ -438,7 +446,8 @@ func (a *App) previewCacheEnsure(ctx context.Context, mountID, ref string) (stri
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
-		return "", fmt.Errorf("app: 预览失败：%w", err)
+		log.Printf("preview: stat mount=%s ref=%s: %v", mountID, ref, err)
+		return "", fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	if st.IsDir {
 		return "", fmt.Errorf("app: 文件夹不能用系统应用打开")

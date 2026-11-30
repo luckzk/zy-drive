@@ -6,10 +6,26 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 )
+
+// browseRefreshInflight tracks background refreshes already running
+// for a (mount, ref): Browse is called on every navigation and on
+// every browse.refreshed event, so without this one directory can
+// have N concurrent refresh goroutines publishing N duplicate
+// refreshed/error events (each error event becomes one toast, each
+// refreshed event one loadQuiet round trip). A second Browse for
+// the same directory while one refresh is in flight just reuses
+// the in-flight one's event.
+var (
+	browseRefreshMu       sync.Mutex
+	browseRefreshInflight = map[string]struct{}{}
+)
+
+func browseRefreshKey(mountID, ref string) string { return mountID + "\x00" + ref }
 
 // Browse returns the cached listing of a directory immediately, then
 // refreshes it in the background and pushes the update through the
@@ -24,10 +40,43 @@ func (a *App) Browse(ctx context.Context, mountID, ref string) ([]domain.Node, e
 	}
 	kind := providerKindOf(a, mountID)
 	cached, _ := a.DB.ListCached(mountID, ref)
-	// Background refresh: fresh listing replaces the cache and an event
-	// notifies the UI. Errors are reported as events, not as failures
-	// of this call — the user already sees the cached listing.
+	if cached == nil {
+		// Cold cache: exactly ONE live List, synchronously, so the
+		// first open is not an empty folder. No background
+		// goroutine runs alongside it: the old code spawned one
+		// and then listed again, so one failure surfaced twice
+		// (toast + error box), a background failure toasted even
+		// when the sync List succeeded, and a background success
+		// was covered by a sync error box afterwards.
+		nodes, err := p.List(ctx, ref)
+		if err != nil {
+			log.Printf("browse: mount=%s ref=%s: %v", mountID, ref, err)
+			return nil, fmt.Errorf("app: %s", humanCloudError("打开这个文件夹", kind, err))
+		}
+		_ = a.DB.UpsertNodes(mountID, ref, nodes)
+		return nodes, nil
+	}
+	// Warm cache: the cached listing answers immediately; a
+	// background refresh replaces it and notifies the UI. Errors
+	// are reported as events, not as failures of this call — the
+	// user already sees the cached listing. Only one refresh per
+	// (mount, ref) runs at a time (see browseRefreshInflight):
+	// a duplicate Browse while one is running reuses its event
+	// instead of publishing a second error/refreshed pair.
+	key := browseRefreshKey(mountID, ref)
+	browseRefreshMu.Lock()
+	if _, running := browseRefreshInflight[key]; running {
+		browseRefreshMu.Unlock()
+		return cached, nil
+	}
+	browseRefreshInflight[key] = struct{}{}
+	browseRefreshMu.Unlock()
 	go func() {
+		defer func() {
+			browseRefreshMu.Lock()
+			delete(browseRefreshInflight, key)
+			browseRefreshMu.Unlock()
+		}()
 		nodes, err := p.List(context.Background(), ref)
 		if err != nil {
 			log.Printf("browse: mount=%s ref=%s: %v", mountID, ref, err)
@@ -41,17 +90,6 @@ func (a *App) Browse(ctx context.Context, mountID, ref string) ([]domain.Node, e
 		}
 		a.Events().Publish(Event{Type: EventBrowseRefreshed, MountID: mountID, Ref: ref})
 	}()
-	if cached == nil {
-		// Cold cache: wait for the live listing once so the first open
-		// is not an empty folder.
-		nodes, err := p.List(ctx, ref)
-		if err != nil {
-			log.Printf("browse: mount=%s ref=%s: %v", mountID, ref, err)
-			return nil, fmt.Errorf("app: %s", humanCloudError("打开这个文件夹", kind, err))
-		}
-		_ = a.DB.UpsertNodes(mountID, ref, nodes)
-		return nodes, nil
-	}
 	return cached, nil
 }
 
@@ -65,9 +103,15 @@ func (a *App) Browse(ctx context.Context, mountID, ref string) ([]domain.Node, e
 // reload. An unknown mount still errors, like Browse.
 func (a *App) BrowseCached(mountID, ref string) ([]domain.Node, error) {
 	if _, err := a.ProviderFor(mountID); err != nil {
+		log.Printf("browse: browseCached mount=%s ref=%s: %v", mountID, ref, err)
 		return nil, err
 	}
-	return a.DB.ListCached(mountID, ref)
+	nodes, err := a.DB.ListCached(mountID, ref)
+	if err != nil {
+		log.Printf("browse: browseCached mount=%s ref=%s: %v", mountID, ref, err)
+		return nil, err
+	}
+	return nodes, nil
 }
 
 // Mkdir creates one folder on a mount (upload target picker). S3
@@ -135,7 +179,11 @@ func providerKindOf(a *App, mountID string) domain.ProviderKind {
 // "打开这个文件夹". The mapping mirrors humanSearchError /
 // humanProbeError (same status signals, same S3 wording); the
 // default is a generic retry prompt with no raw detail —
-// diagnosis stays in the logs, not on the screen.
+// diagnosis stays in the logs, not on the screen. HTTP codes
+// (429/401/403/404) only match as standalone tokens, never
+// inside a filename (…/401k.pdf), and "timeout" only counts
+// inside a real timeout phrase — a bare substring misread
+// those as auth/not-found/network failures.
 //
 // Transfer / preview / rename failures reuse the same mapper: a
 // mid-transfer disk-full or quota error and a rename name clash
@@ -149,23 +197,49 @@ func providerKindOf(a *App, mountID string) domain.ProviderKind {
 // and local-disk failures (permission, is-a-directory, name too
 // long, cross-device rename) are mapped here too, so the queued
 // worker and the batch/file-op paths share one wording.
+// containsHTTPCode reports whether msg carries code as a
+// standalone token, not as part of a longer word or a filename:
+// "StatusCode: 401," matches, but "…/401k.pdf" and "1401" do
+// not — a bare substring match misread those as auth/not-found
+// failures. A code counts when neither neighbour is a letter or
+// a digit.
+func containsHTTPCode(msg, code string) bool {
+	for i := 0; i+len(code) <= len(msg); i++ {
+		if msg[i:i+len(code)] != code {
+			continue
+		}
+		if i > 0 && isCodeChar(msg[i-1]) {
+			continue
+		}
+		if i+len(code) < len(msg) && isCodeChar(msg[i+len(code)]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isCodeChar(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
 func humanCloudError(what string, provider domain.ProviderKind, err error) string {
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "rate limited (429)"), strings.Contains(msg, "429"):
+	case strings.Contains(msg, "rate limited (429)"), containsHTTPCode(msg, "429"):
 		return what + "失败：对方限流了，请等一会儿再试，不要频繁重试——限流后可能封一段时间，越试越久"
-	case strings.Contains(msg, "401"), strings.Contains(msg, "invalid_access_token"),
+	case containsHTTPCode(msg, "401"), strings.Contains(msg, "invalid_access_token"),
 		strings.Contains(msg, "invalid_token"), strings.Contains(msg, "unauthorized"),
 		strings.Contains(msg, "token expired"), strings.Contains(msg, "invalid_grant"),
 		strings.Contains(msg, "授权已过期"):
 		return what + "失败：授权已过期或无效，请重新授权后再试"
-	case strings.Contains(msg, "403"), strings.Contains(msg, "SignatureDoesNotMatch"),
+	case containsHTTPCode(msg, "403"), strings.Contains(msg, "SignatureDoesNotMatch"),
 		strings.Contains(msg, "InvalidAccessKeyId"), strings.Contains(msg, "AccessDenied"):
 		if provider == domain.ProviderS3 {
 			return what + "失败：S3 拒绝访问，AccessKey/SecretKey 不对，或该账号没有这个桶的权限"
 		}
 		return what + "失败：没有权限，请检查账号授权范围是否包含读取文件"
-	case strings.Contains(msg, "404"), strings.Contains(msg, "NoSuchBucket"),
+	case containsHTTPCode(msg, "404"), strings.Contains(msg, "NoSuchBucket"),
 		strings.Contains(msg, "not_found"), strings.Contains(msg, "path/not_found"),
 		strings.Contains(msg, "itemNotFound"), strings.Contains(msg, "no such file"):
 		return what + "失败：找不到这个位置，该文件可能已被删除或移动"
@@ -174,8 +248,13 @@ func humanCloudError(what string, provider domain.ProviderKind, err error) strin
 	case strings.Contains(msg, "未能加载"):
 		return what + "失败：网盘没能加载，可能是网络问题，请重试，不行再重新授权"
 	case strings.Contains(msg, "no such host"), strings.Contains(msg, "connection refused"),
-		strings.Contains(msg, "i/o timeout"), strings.Contains(msg, "timeout"),
+		strings.Contains(msg, "i/o timeout"), strings.Contains(msg, "client.timeout"),
+		strings.Contains(msg, "deadline exceeded"), strings.Contains(msg, "timed out"),
+		strings.Contains(msg, "request timeout"), strings.Contains(msg, "operation timed out"),
 		strings.Contains(msg, "network is unreachable"):
+		// No bare "timeout": a filename like timeout.pdf in the
+		// error text is not a network timeout — only the timeout
+		// phrases above count.
 		return what + "失败：网络不通，请检查网络或代理设置后再试"
 	case strings.Contains(msg, "permission denied"):
 		return what + "失败：没有权限，请检查文件或文件夹的权限后再试"
@@ -187,7 +266,13 @@ func humanCloudError(what string, provider domain.ProviderKind, err error) strin
 		return what + "失败：文件名太长了，请改短一点再试"
 	case strings.Contains(msg, "invalid cross-device link"):
 		return what + "失败：不能跨磁盘移动，请换个同盘位置再试"
-	case strings.Contains(msg, "no space left on device"):
+	case strings.Contains(msg, "no space left on device"),
+		strings.Contains(strings.ToLower(msg), "not enough space on the disk"):
+		// Linux "no space left on device" and the Windows
+		// "There is not enough space on the disk" are the same
+		// local-disk-full signal. This branch must stay ahead
+		// of the quota branch below: the Windows wording also
+		// contains "not enough space".
 		return what + "失败：本地磁盘空间不足，请清理后再试"
 	case strings.Contains(msg, "insufficient_storage"), strings.Contains(msg, "insufficient_space"),
 		strings.Contains(msg, "storage quota"), strings.Contains(msg, "not enough space"):

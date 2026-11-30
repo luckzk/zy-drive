@@ -4,6 +4,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -564,5 +565,55 @@ func TestPreviewSettingsRoundTrip(t *testing.T) {
 	s.PreviewCacheLimitMB = 100
 	if err := a.SaveSettings(s); err == nil {
 		t.Fatal("SaveSettings(limit 100): want a validation error")
+	}
+}
+
+// failingOpenProvider is a memProvider whose OpenRead fails with a
+// raw provider error, so previewCacheEnsure can prove it humanises
+// a download failure (Stat succeeds, the download itself fails).
+type failingOpenProvider struct {
+	*memProvider
+	openErr error
+}
+
+func (f *failingOpenProvider) OpenRead(context.Context, string) (io.ReadCloser, error) {
+	return nil, f.openErr
+}
+
+// TestPreviewCacheEnsureHumanErrorLogsRaw: the preview-cache path
+// (Stat + OpenRead + local cache write) must reach the UI as one
+// plain-language sentence, never the raw provider error, while the
+// backend log keeps the raw cause. Regression: preview_cache.go
+// wrapped the raw error with %w and logged nothing.
+func TestPreviewCacheEnsureHumanErrorLogsRaw(t *testing.T) {
+	a := newTestApp(t)
+	mem := newMemProvider()
+	mem.put("doc.pdf", []byte("hello"), time.Now())
+	p := &failingOpenProvider{memProvider: mem, openErr: errors.New("storage: drive.OpenRead: https response error StatusCode: 403, AccessDenied")}
+	addTestMount(t, a, "m-drive", "工作 Drive", domain.ProviderDrive, p)
+	buf := captureLog(t)
+	ctx := context.Background()
+	if _, err := a.previewCacheEnsure(ctx, "m-drive", "doc.pdf"); err == nil {
+		t.Fatal("previewCacheEnsure(OpenRead 403): want an error")
+	} else {
+		msg := err.Error()
+		if strings.Contains(msg, "StatusCode") || strings.Contains(msg, "storage:") || strings.Contains(msg, "AccessDenied") {
+			t.Fatalf("preview cache error leaks raw provider text: %q", msg)
+		}
+		if !strings.Contains(msg, "预览失败") || !strings.Contains(msg, "没有权限") {
+			t.Fatalf("preview cache error should be human, got %q", msg)
+		}
+	}
+	if !strings.Contains(buf.String(), "AccessDenied") {
+		t.Fatalf("backend log must keep the raw download error, got %q", buf.String())
+	}
+	// Stat failure takes the same path: human on screen, raw in log.
+	if _, err := a.previewCacheEnsure(ctx, "m-drive", "gone.txt"); err == nil {
+		t.Fatal("previewCacheEnsure(missing file): want an error")
+	} else if msg := err.Error(); !strings.Contains(msg, "预览失败") || !strings.Contains(msg, "找不到这个位置") {
+		t.Fatalf("preview Stat error should be human, got %q", msg)
+	}
+	if !strings.Contains(buf.String(), "mem: no such file") {
+		t.Fatalf("backend log must keep the raw Stat error, got %q", buf.String())
 	}
 }

@@ -47,6 +47,19 @@ func newTestServer(t *testing.T) (*Server, *cache.DB, *fakeExecutor) {
 	return srv, db, exec
 }
 
+// seedMounts stores bare mount rows so a job referencing them
+// passes the B7a mount-existence check in storeJob.
+func seedMounts(t *testing.T, db *cache.DB, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if err := db.SaveMount(&domain.Mount{
+			ID: id, DisplayName: id, Provider: domain.ProviderS3,
+		}, map[string]string{}); err != nil {
+			t.Fatalf("seed mount %s: %v", id, err)
+		}
+	}
+}
+
 func doReq(t *testing.T, srv *Server, method, path, token string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	var rdr *bytes.Reader
@@ -70,6 +83,7 @@ func doReq(t *testing.T, srv *Server, method, path, token string, body any) *htt
 
 func TestServerJobsPersistAndValidate(t *testing.T) {
 	srv, db, exec := newTestServer(t)
+	seedMounts(t, db, "mnt-a", "mnt-b")
 	job := domain.SyncJob{
 		ID: "job-1", Name: "照片同步", SrcMount: "mnt-a", DstMount: "mnt-b",
 		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
@@ -105,6 +119,18 @@ func TestServerJobsPersistAndValidate(t *testing.T) {
 	rec = doReq(t, srv, http.MethodPost, "/api/jobs", "test-token", JobRequest{Job: bad})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad schedule POST = %d, want 400", rec.Code)
+	}
+	// B7a: a job referencing a mount the Agent never imported
+	// is refused (400), not stored to fail at 02:00.
+	unknown := job
+	unknown.ID = "job-unknown-mount"
+	unknown.DstMount = "mnt-gone"
+	rec = doReq(t, srv, http.MethodPost, "/api/jobs", "test-token", JobRequest{Job: unknown})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown-mount POST = %d, body %s, want 400", rec.Code, rec.Body.String())
+	}
+	if jobs, _ := db.ListSyncJobs(); len(jobs) != 1 {
+		t.Fatalf("jobs in DB = %d, want 1 (the refused job must not be stored)", len(jobs))
 	}
 	// Runs start empty.
 	rec = doReq(t, srv, http.MethodGet, "/api/jobs/job-1/runs", "test-token", nil)
@@ -158,7 +184,8 @@ func TestServerJobsPersistAndValidate(t *testing.T) {
 }
 
 func TestServerRunWithoutExecutor(t *testing.T) {
-	srv, _, _ := newTestServer(t)
+	srv, db, _ := newTestServer(t)
+	seedMounts(t, db, "a", "b")
 	srv.SetExecutor(nil)
 	job := domain.SyncJob{ID: "job-1", Name: "x", SrcMount: "a", DstMount: "b",
 		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent}

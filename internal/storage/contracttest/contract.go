@@ -90,9 +90,9 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 
 	// 7. Caps must match the optional interfaces actually
 	// implemented (v0.12.0, provider-todo.md §0.1; v0.22.0 added
-	// Sharer and Presigner; v0.23.0 added ResumableUploader): a
-	// flag may only be true when the driver really has the
-	// method behind it.
+	// Sharer and Presigner; v0.23.0 added ResumableUploader;
+	// v0.25.0 added ShareRevoker): a flag may only be true when
+	// the driver really has the method behind it.
 	AssertCapsMatchInterfaces(t, p)
 }
 
@@ -111,6 +111,11 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 // v0.23.0: ResumableUploader, which forced four corrections —
 // S3, OneDrive, Drive and Dropbox all claimed resumable upload
 // with no persisted cross-restart implementation.)
+// v0.25.0 adds SupportsRevokeShare / storage.ShareRevoker:
+// revoke is a separate capability from share on purpose (MEGA
+// mints links but has no revoke call), so the flag and the
+// interface must agree too — a driver that claims revoke without
+// the method would get a dead revoke button in the UI.
 func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	t.Helper()
 	caps := p.Caps()
@@ -125,6 +130,10 @@ func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	if _, ok := any(p).(storage.Sharer); ok != caps.SupportsShare {
 		t.Fatalf("contract: %T Caps.SupportsShare=%v but Sharer implemented=%v",
 			p, caps.SupportsShare, ok)
+	}
+	if _, ok := any(p).(storage.ShareRevoker); ok != caps.SupportsRevokeShare {
+		t.Fatalf("contract: %T Caps.SupportsRevokeShare=%v but ShareRevoker implemented=%v",
+			p, caps.SupportsRevokeShare, ok)
 	}
 	if _, ok := any(p).(storage.Presigner); ok != caps.SupportsPresignedURL {
 		t.Fatalf("contract: %T Caps.SupportsPresignedURL=%v but Presigner implemented=%v",

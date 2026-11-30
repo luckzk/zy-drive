@@ -168,13 +168,12 @@ func (p *Provider) verifyDoneParts(rs storage.SeekableSource, s *upload.Session,
 			// never trust.
 			continue
 		}
-		if part.HashAlgo == upload.HashETag {
-			// The stored value IS an ETag, not a content
-			// hash: compare it against the server's ETag
-			// directly, no local re-hash needed.
-			if part.MD5 == sp.ETag {
-				done[n] = sp.ETag
-			}
+		if part.HashAlgo != "" && part.HashAlgo != upload.HashMD5 {
+			// A hash algorithm this driver never records
+			// (a hand-edited row): unverified means
+			// re-upload, never trust. The ETag is compared
+			// through PartState.ETag above, never through
+			// the hash field.
 			continue
 		}
 		if _, err := rs.Seek(int64(n-1)*minPartSize, io.SeekStart); err != nil {
@@ -277,12 +276,17 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 // UploadResumable implements storage.ResumableUploader for S3.
 // It uploads only the parts that are not already confirmed on the
 // server, resuming a persisted session when one exists. Small
-// files (< 5 MiB), unknown sizes, and mounts without a resume
+// files (<= 5 MiB), unknown sizes, and mounts without a resume
 // store fall back to plain Upload (transfer manager, no persisted
 // session) — resume is only meaningful for large files from a
-// seekable source with a store to remember them in.
+// seekable source with a store to remember them in. The 5 MiB
+// boundary is the S3 multipart minimum part size: a file of
+// exactly 5 MiB is a single part, and a single part has nothing
+// to resume, so it takes the plain path like Drive's exactly-
+// 5 MiB files do — the boundary is "<= small" on every driver
+// whose limit is a part-size minimum (see R8).
 func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
-	if size < 0 || size < minPartSize || p.store == nil || p.mountID == "" {
+	if size < 0 || size <= minPartSize || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)
 	}
 
@@ -418,6 +422,23 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 		// Never abort.
 		return domain.Node{}, err
 	}
+	// Complete is not proof on its own: verify the finished
+	// object is really the whole file before deleting the
+	// session and reporting success — a truncated completion
+	// must fail here, not upload "successfully". On a mismatch
+	// (or a Stat failure) the session stays persisted, so the
+	// next attempt reconciles with the server (ListParts
+	// answers NoSuchUpload for a completed upload) and starts
+	// fresh instead of trusting the row.
+	node, err := p.Stat(ctx, ref)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	if node.Size != size {
+		return domain.Node{}, p.wrap("Upload", fmt.Errorf(
+			"s3: size mismatch after complete: S3 says %d, local is %d",
+			node.Size, size))
+	}
 	_ = p.store.DeleteSession(p.mountID, ref, size)
-	return p.Stat(ctx, ref)
+	return node, nil
 }

@@ -907,6 +907,40 @@ func TestSkippedReasonHelpers(t *testing.T) {
 	}
 }
 
+// TestBlockingDownloadUploadLocalDiskErrorsAreHuman (E11): the
+// blocking Download/Upload used to return local disk errors raw
+// (os.Create / Close / Rename / Open / Stat) — no Transfer.Error,
+// no log. They must now come back as a human sentence with the
+// raw error in the backend log, like every other transfer
+// failure.
+func TestBlockingDownloadUploadLocalDiskErrorsAreHuman(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	writeTestFile(t, filepath.Join(srcDir, "a.txt"), "hello")
+	src := addLocalMount(t, a, srcDir, "本地源")
+
+	// Download: the destination's parent directory does not
+	// exist, so os.Create fails.
+	buf := captureLog(t)
+	err := a.Download(ctx, src.ID, "a.txt", filepath.Join(t.TempDir(), "no-such-dir", "a.txt"))
+	assertHumanError(t, buf, err, "no such file", "下载失败")
+
+	// Download: the destination is an existing non-empty
+	// directory, so the atomic Rename fails.
+	dstDir := t.TempDir()
+	writeTestFile(t, filepath.Join(dstDir, "keep.txt"), "keep")
+	buf2 := captureLog(t)
+	err = a.Download(ctx, src.ID, "a.txt", dstDir)
+	assertHumanError(t, buf2, err, "file exists", "下载失败")
+
+	// Upload: the local file does not exist, so os.Open fails.
+	addTestMount(t, a, "m-drime", "测试 Drime", domain.ProviderDrime, &fakeBaseProvider{})
+	buf3 := captureLog(t)
+	_, err = a.Upload(ctx, "m-drime", "a.txt", filepath.Join(t.TempDir(), "missing.txt"))
+	assertHumanError(t, buf3, err, "no such file", "上传失败")
+}
+
 // TestExecuteTransferLocalDiskErrorsAreHuman: the queued worker's
 // local-disk failures (ProviderFor, MkdirAll, Create) land
 // verbatim in Transfer.Error, so they must be human sentences

@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -112,6 +113,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsServerSideCopy:  true,
 		SupportsVersions:        true,
 		SupportsShare:           false, // no per-object share links on S3/R2 (bucket policy is account-level, not a file link); the shareable thing here is the presigned URL below
+		SupportsRevokeShare:     false,
 		SupportsSearch:          false,
 		SupportsDelta:           false, // no cursor; full scan + ETag compare
 		SupportsThumbnail:       false,
@@ -387,8 +389,19 @@ func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, err
 // buffered whole in memory; a plain PutObject cannot take this
 // unseekable stream (the SDK needs TLS for its trailing
 // checksum), which is why the transfer manager does the upload.
+// The restore carries the original version's ContentType and
+// StorageClass, so the new head keeps the old metadata instead
+// of falling back to the bucket defaults.
 func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 	key := p.key(ref)
+	head, err := p.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket:    aws.String(p.bucket),
+		Key:       aws.String(key),
+		VersionId: aws.String(versionID),
+	})
+	if err != nil {
+		return p.wrap("Restore", err)
+	}
 	out, err := p.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket:    aws.String(p.bucket),
 		Key:       aws.String(key),
@@ -402,11 +415,18 @@ func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 		o.PartSizeBytes = minPartSize
 		o.MultipartUploadThreshold = minPartSize
 	})
-	_, err = uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
+	input := &transfermanager.UploadObjectInput{
 		Bucket: aws.String(p.bucket),
 		Key:    aws.String(key),
 		Body:   out.Body,
-	})
+	}
+	if ct := aws.ToString(head.ContentType); ct != "" {
+		input.ContentType = aws.String(ct)
+	}
+	if sc := head.StorageClass; sc != "" {
+		input.StorageClass = tmtypes.StorageClass(sc)
+	}
+	_, err = uploader.UploadObject(ctx, input)
 	return p.wrapErr("Restore", err)
 }
 

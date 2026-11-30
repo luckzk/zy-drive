@@ -343,3 +343,35 @@ func TestSessionStoreRoundTrip(t *testing.T) {
 		t.Fatalf("LoadSession after delete: got a session, want nil")
 	}
 }
+
+// TestUploadResumableExactly5MiBNoMultipart (R8): a file of
+// exactly 5 MiB takes the plain path — no resumable session is
+// persisted, so there is nothing to resume (a single part).
+// Note the Drime nuance: the plain Upload itself still uses a
+// one-shot multipart session for exactly 5 MiB (the constant's
+// own comment: "files of 5 MiB or more must use multipart",
+// docs + drime.py agree), so the server-side session count is
+// NOT asserted here — what R8 pins is that the resume layer
+// never persists a row for it, matching Drive's and S3's
+// exactly-5 MiB behaviour.
+func TestUploadResumableExactly5MiBNoMultipart(t *testing.T) {
+	mock := newMockDrime()
+	p, srv, db := newResumableProvider(t, mock)
+	defer srv.Close()
+	content := bytes.Repeat([]byte("y"), 5<<20)
+	node, err := p.UploadResumable(t.Context(), "exact.bin", bytes.NewReader(content), int64(len(content)))
+	if err != nil {
+		t.Fatalf("UploadResumable (exactly 5MiB): %v", err)
+	}
+	if node.Size != int64(len(content)) {
+		t.Fatalf("node.Size: got %d, want %d", node.Size, len(content))
+	}
+	if s, err := db.LoadSession("mnt-test", "exact.bin", int64(len(content))); err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	} else if s != nil {
+		t.Fatal("LoadSession: a session row exists for an exactly-5MiB file")
+	}
+	if got := readBack(t, p, "exact.bin"); !bytes.Equal(got, content) {
+		t.Fatal("round-trip content mismatch for exactly-5MiB file")
+	}
+}
