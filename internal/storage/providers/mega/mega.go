@@ -206,8 +206,15 @@ func (p *Provider) resolve(ctx context.Context, ref string) (megaNode, error) {
 	}
 	parts := strings.Split(ref, "/")
 	nodes, err := p.client.Lookup(p.client.Root(), parts)
-	if err != nil || len(nodes) != len(parts) {
-		return nil, p.wrap("List", fmt.Errorf("mega: no such file or folder: %q", ref))
+	if err != nil {
+		// A Lookup failure is a transport/auth error, not
+		// evidence the path is missing — report it as-is so
+		// callers never mistake a blip for "not found" (the
+		// old code folded both cases into one message).
+		return nil, p.wrap("List", err)
+	}
+	if len(nodes) != len(parts) {
+		return nil, p.wrap("List", fmt.Errorf("mega: no such file or folder: %q: %w", ref, storage.ErrNotFound))
 	}
 	return nodes[len(nodes)-1], nil
 }

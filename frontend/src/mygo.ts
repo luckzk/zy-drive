@@ -746,7 +746,22 @@ export interface PlanItem {
   action: RunItemAction;
   size: number;
   note?: string;
+  /**
+   * Side is which side the item flows from (source/target).
+   * Empty only for conflict items (see PlanItemSide).
+   */
+  side?: PlanItemSide;
 }
+
+/**
+ * PlanItemSide says which side of the sync an item flows from:
+ * "source" flows left→right (an upload/update from the source),
+ * "target" flows right→left (a Mirror delete on the target, or a
+ * bidirectional change made on the target). Conflict items carry
+ * no side — they involve both sides and are rendered by the
+ * conflict list above the two preview columns, never inside one.
+ */
+export type PlanItemSide = "source" | "target";
 
 /**
  * PlanSummary is the user-visible summary of a plan. The full item list

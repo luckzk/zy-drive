@@ -741,6 +741,12 @@ button {
 .dual-box { border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin: 12px 0; background: var(--paper); }
 .dual-panes { display: flex; gap: 12px; }
 .dual-panes > * { flex: 1; min-width: 0; }
+
+/* 差异预览双栏（v0.27.0）：窄屏上下堆叠，两栏各占整宽。只针
+   对预览列（.plan-columns），不动双栏编辑器本身。 */
+@media (max-width: 720px) {
+  .dual-panes.plan-columns { flex-direction: column; }
+}
 .pane {
   border: 1px solid var(--border); border-radius: 12px; padding: 12px;
   min-height: 280px; display: flex; flex-direction: column;

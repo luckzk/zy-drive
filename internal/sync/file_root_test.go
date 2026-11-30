@@ -68,7 +68,10 @@ func (p *fileTreeProvider) Stat(ctx context.Context, ref string) (domain.Node, e
 	}
 	e, ok := p.nodes[fileTreeKey(ref)]
 	if !ok {
-		return domain.Node{}, fmt.Errorf("tree: no such node %s", ref)
+		// A missing node is a provable absence, like a real
+		// driver: wrap storage.ErrNotFound so ScanTargetForFile
+		// tests exercise the same signal production code sees.
+		return domain.Node{}, fmt.Errorf("tree: no such node %s: %w", ref, storage.ErrNotFound)
 	}
 	return p.nodeFor(fileTreeKey(ref), e), nil
 }

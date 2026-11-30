@@ -146,16 +146,27 @@ export default function DualPane({
   // The multi-select list rides along: the parent reads it for
   // batch creation, and an empty list reports as undefined (no
   // multi-select) rather than an empty array.
+  //
+  // picked rides along too: true once the user has explicitly
+  // chosen something on this side — a clicked row (selectedRef),
+  // a folder entered by double-click (crumbs / localAbs off the
+  // root), or multi-selected entries. Untouched at the mount root
+  // reports false: the ref is only the default root, not a
+  // choice, and the parent must not mistake it for one (the
+  // editor gates its auto-preview on this). Editing an existing
+  // job reports picked=true whenever its saved ref is off the
+  // root, via the initial crumbs/selected split above.
+  const picked = selectedRef !== null || crumbs.length > 0 || multi.length > 0 || (endpoint === 'local' && localAbs !== '/')
   const reportedRef = useRef<string | null>(null)
   useEffect(() => {
-    const sel: SideSel = { mountId: endpoint, ref: effectiveRef, label: displayPath, multi: multi.length > 0 ? multi : undefined }
-    const key = `${sel.mountId}|${sel.ref}|${multi.map((m) => m.ref).join(',')}`
+    const sel: SideSel = { mountId: endpoint, ref: effectiveRef, label: displayPath, multi: multi.length > 0 ? multi : undefined, picked }
+    const key = `${sel.mountId}|${sel.ref}|${multi.map((m) => m.ref).join(',')}|${picked}`
     if (reportedRef.current !== key) {
       reportedRef.current = key
       onChangeRef.current(sel)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [endpoint, currentRef, selectedRef, displayPath, multi])
+  }, [endpoint, currentRef, selectedRef, displayPath, multi, picked])
 
   const pickEndpoint = (ep: string) => {
     setEndpoint(ep)

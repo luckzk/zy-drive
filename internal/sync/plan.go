@@ -5,12 +5,28 @@ import (
 	"github.com/luckzk/zy-drive/internal/domain"
 )
 
+// PlanItemSide says which side of the sync an item flows from:
+// "source" flows left→right (an upload/update from the source),
+// "target" flows right→left (a Mirror delete on the target, or a
+// bidirectional change made on the target). Conflict items carry
+// no side — they involve both sides and are rendered by the
+// conflict list above the two preview columns, never inside one.
+type PlanItemSide string
+
+const (
+	PlanItemSource PlanItemSide = "source"
+	PlanItemTarget PlanItemSide = "target"
+)
+
 // PlanItem is one line of a plan: what will happen to one file.
 type PlanItem struct {
 	Path   string               `json:"path"`
 	Action domain.RunItemAction `json:"action"`
 	Size   int64                `json:"size"`
 	Note   string               `json:"note,omitempty"`
+	// Side is which side the item flows from (source/target).
+	// Empty only for conflict items (see PlanItemSide).
+	Side PlanItemSide `json:"side,omitempty"`
 }
 
 // Plan is the full, user-confirmable result of scan+compare. Mirror and
@@ -176,18 +192,18 @@ func BuildPlan(jobID string, dir domain.SyncDirection, changes []Change) *Plan {
 		case domain.DirectionCopy:
 			switch ch.Kind {
 			case ChangeNew:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason})
+				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
 			case ChangeModified:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason})
+				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
 			}
 		case domain.DirectionMirror:
 			switch ch.Kind {
 			case ChangeNew:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason})
+				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
 			case ChangeModified:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason})
+				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
 			case ChangeDeleted:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionDelete, Size: ch.Dst.Size, Note: "target only — will be deleted to match source"})
+				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionDelete, Size: ch.Dst.Size, Note: "target only — will be deleted to match source", Side: PlanItemTarget})
 				p.HasDeletes = true
 			}
 		}

@@ -71,6 +71,14 @@ export interface SideSel {
       (ref) rules. One entry per job at creation time (SyncJob is
       single-source / single-target), so a batch is N jobs. */
   multi?: { ref: string; label: string }[]
+  /** True when the user has explicitly chosen something on this
+      side: a clicked row, a folder entered by double-click, a
+      local path typed in, or multi-selected entries. False (or
+      absent) = untouched at the mount root — the ref is only the
+      default root, not a choice. DualPane owns this signal; the
+      editor gates its auto-preview on it, so a fresh editor does
+      not scan two whole drive roots on mount. */
+  picked?: boolean
 }
 
 export const api = {

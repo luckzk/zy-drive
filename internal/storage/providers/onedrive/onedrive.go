@@ -467,6 +467,24 @@ func (p *Provider) doJSON(ctx context.Context, op, method, url string, arg any, 
 	return nil
 }
 
+// apiError is a Graph API failure with its HTTP status kept: the
+// Error() text stays the historical "graph api %d ..." form, so
+// existing string checks keep working, and callers that need the
+// status (resolve: 404 means "no such file or folder") read it
+// with errors.As instead of parsing the message.
+type apiError struct {
+	status int
+	code   string
+	msg    string
+}
+
+func (e *apiError) Error() string {
+	if e.code != "" {
+		return fmt.Sprintf("graph api %d (%s): %s", e.status, e.code, e.msg)
+	}
+	return fmt.Sprintf("graph api %d: %s", e.status, e.msg)
+}
+
 func (p *Provider) readError(resp *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	var body struct {
@@ -484,10 +502,7 @@ func (p *Provider) readError(resp *http.Response) error {
 	if msg == "" {
 		msg = resp.Status
 	}
-	if code != "" {
-		return fmt.Errorf("graph api %d (%s): %s", resp.StatusCode, code, msg)
-	}
-	return fmt.Errorf("graph api %d: %s", resp.StatusCode, msg)
+	return &apiError{status: resp.StatusCode, code: code, msg: msg}
 }
 
 func (p *Provider) wrap(op string, err error) error {
@@ -558,10 +573,18 @@ func (p *Provider) resolve(ctx context.Context, ref string) (string, error) {
 		"?$select=" + url.QueryEscape("id")
 	var it driveItem
 	if err := p.doJSON(ctx, "Stat", http.MethodGet, u, nil, &it); err != nil {
+		// Path-addressing a missing path answers 404
+		// (itemNotFound): a provable absence, not an ambiguous
+		// failure — the caller may plan a copy instead of
+		// failing the preview.
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+			return "", p.wrap("Stat", fmt.Errorf("onedrive: no such file or folder: %s: %w", ref, storage.ErrNotFound))
+		}
 		return "", err
 	}
 	if it.ID == "" {
-		return "", p.wrap("Stat", fmt.Errorf("onedrive: no such file or folder: %s", ref))
+		return "", p.wrap("Stat", fmt.Errorf("onedrive: no such file or folder: %s: %w", ref, storage.ErrNotFound))
 	}
 	p.mu.Lock()
 	p.idMap[ref] = it.ID

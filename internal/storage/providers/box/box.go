@@ -384,7 +384,7 @@ func (p *Provider) resolve(ctx context.Context, ref string) (string, bool, error
 			}
 		}
 		if found == nil {
-			return "", false, p.wrap("List", fmt.Errorf("box: no such file or folder: %q", ref))
+			return "", false, p.wrap("List", fmt.Errorf("box: no such file or folder: %q: %w", ref, storage.ErrNotFound))
 		}
 		curRef := parentRef + "/" + name
 		if i == len(parts)-1 {

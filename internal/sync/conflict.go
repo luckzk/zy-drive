@@ -120,15 +120,20 @@ func BuildBidirectionalPlanWithLocal(jobID string, srcChanges, dstChanges []Chan
 			})
 		case sc.Kind == ChangeDeleted && dc.Kind == ChangeModified:
 			// Deleted on source, modified on target: keep the modified
-			// side, flag it. Never apply the delete.
+			// side, flag it. Never apply the delete. The kept
+			// version flows from the target.
 			p.Items = append(p.Items, PlanItem{
 				Path: sc.Path, Action: domain.ActionUpdate, Size: dc.Src.Size,
 				Note: "deleted on source but modified on target — kept, not deleted",
+				Side: PlanItemTarget,
 			})
 		case sc.Kind == ChangeModified && dc.Kind == ChangeDeleted:
+			// Deleted on target but modified on source: keep the
+			// source's version, which flows left→right.
 			p.Items = append(p.Items, PlanItem{
 				Path: sc.Path, Action: domain.ActionUpdate, Size: sc.Src.Size,
 				Note: "deleted on target but modified on source — kept, not deleted",
+				Side: PlanItemSource,
 			})
 		default:
 			p.Items = append(p.Items, changeToItem(sc, "source")...)
@@ -170,7 +175,7 @@ func newConflictDetail(sc, dc Change, localInvolved bool) ConflictDetail {
 	return d
 }
 
-func changeToItem(c Change, side string) []PlanItem {
+func changeToItem(c Change, side PlanItemSide) []PlanItem {
 	switch c.Kind {
 	case ChangeNew, ChangeModified:
 		action := domain.ActionUpload
@@ -181,7 +186,9 @@ func changeToItem(c Change, side string) []PlanItem {
 		if c.Src != nil {
 			size = c.Src.Size
 		}
-		return []PlanItem{{Path: c.Path, Action: action, Size: size, Note: side + ": " + c.Reason}}
+		// Note keeps the "source: "/"target: " prefix: the runner
+		// and the run history read it, and the side field is new.
+		return []PlanItem{{Path: c.Path, Action: action, Size: size, Note: string(side) + ": " + c.Reason, Side: side}}
 	default:
 		return nil
 	}

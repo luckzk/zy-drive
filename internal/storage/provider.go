@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -266,6 +267,33 @@ type DirectURLer interface {
 // them "expired" would send the user to re-authorize for a blip.
 // Drivers wrap it with %w; LoadMounts maps it to MountAuthExpired.
 var ErrSessionExpired = errors.New("storage: saved session expired")
+
+// ErrNotFound marks a lookup for a path the provider provably
+// does not have: the server answered "no such file or folder"
+// (404, a path/not_found error, an empty name search), not a
+// transport failure or an ambiguous error. Drivers wrap it with
+// %w at the exact point they determine non-existence; callers
+// use IsNotFound, never string matching. The distinction matters
+// for single-file sync: a provably-missing target file plans a
+// copy, while any other Stat failure must fail the preview —
+// treating a blip as "missing" would silently drop conflict
+// detection and overwrite the target's newer copy.
+var ErrNotFound = errors.New("storage: not found")
+
+// IsNotFound reports whether err says the looked-up path does not
+// exist. Besides the sentinel, a local-filesystem "does not exist"
+// (os.Stat) counts: the local driver's Stat returns the raw
+// os error through ProviderError, so errors.Is finds
+// fs.ErrNotExist without the driver wrapping anything.
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	return errors.Is(err, fs.ErrNotExist)
+}
 
 // login yields a storable session handle (MEGA, v0.9.1): the app
 // persists the exported session instead of the user's password.

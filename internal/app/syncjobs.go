@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -16,6 +18,12 @@ import (
 // user confirmation. It never deletes or uploads anything.
 // Mirror and bidirectional plans may contain deletions; the UI must
 // show the deletion list and require explicit confirmation.
+//
+// A job whose source root is a single file scans the target
+// differently: only DstRef/<file name> is Stat'ed, never the whole
+// target folder (ScanTargetForFile). The plan — and therefore the
+// run, which executes the plan PreviewJob built — sees exactly
+// the target file that matters.
 func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, error) {
 	src, err := a.ProviderFor(job.SrcMount)
 	if err != nil {
@@ -37,14 +45,12 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 	if err != nil {
 		return nil, fmt.Errorf("app: preview scan source: %w", err)
 	}
-	dstSnap, err := sync.Scan(ctx, dst, job.DstRef)
-	if err != nil {
-		return nil, fmt.Errorf("app: preview scan target: %w", err)
-	}
 	// Root kinds decide the file-root semantics. A Stat error means
 	// "not provably a file": folder behaviour is kept, exactly as
 	// Scan does, so a driver that cannot Stat a root changes
-	// nothing.
+	// nothing. The kinds are read BEFORE the target scan: a
+	// single-file source only needs one targeted Stat on the
+	// target, never a recursive walk of the whole target folder.
 	srcRoot, srcErr := src.Stat(ctx, job.SrcRef)
 	dstRoot, dstErr := dst.Stat(ctx, job.DstRef)
 	srcIsFile := srcErr == nil && !srcRoot.IsDir
@@ -58,6 +64,24 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 	if dstIsFile && !srcIsFile {
 		// A whole folder cannot sync into one file.
 		return nil, fmt.Errorf("app: preview: target %q is a single file but the source is a folder — pick a folder as the target, or a single file as the source", job.DstRef)
+	}
+	var dstSnap *sync.Snapshot
+	if srcIsFile && !dstIsFile {
+		// Single file into a folder: the only target path that
+		// can ever matter is DstRef/<source file name>. One Stat
+		// answers it; the rest of the target folder — however
+		// many files it holds — is not the sync target and must
+		// not be listed, compared, or (Mirror) proposed for
+		// deletion.
+		dstSnap, err = sync.ScanTargetForFile(ctx, dst, job.DstRef, singleFileSnapName(srcSnap, job.SrcRef))
+		if err != nil {
+			return nil, fmt.Errorf("app: preview scan target: %w", err)
+		}
+	} else {
+		dstSnap, err = sync.Scan(ctx, dst, job.DstRef)
+		if err != nil {
+			return nil, fmt.Errorf("app: preview scan target: %w", err)
+		}
 	}
 	if srcIsFile && dstIsFile {
 		// File-to-file: the target file receives the source file's
@@ -91,6 +115,21 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 		plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(dstSnap))
 		return plan, nil
 	}
+}
+
+// singleFileSnapName returns the basename of the one file in a
+// file-root snapshot — the key Scan seeded it with, "/"+name.
+// Falls back to the source ref's basename when the snapshot does
+// not carry exactly one key (defensive; Scan guarantees one, and
+// the empty-snapshot guard above already rejected a file root
+// that scanned to nothing).
+func singleFileSnapName(snap *sync.Snapshot, srcRef string) string {
+	for k := range snap.Nodes {
+		if name := strings.TrimPrefix(k, "/"); name != "" {
+			return name
+		}
+	}
+	return path.Base(strings.Trim(srcRef, "/"))
 }
 
 // countFiles counts the files (not directories) in a snapshot —

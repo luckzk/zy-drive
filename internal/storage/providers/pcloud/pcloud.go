@@ -499,7 +499,7 @@ func (p *Provider) resolve(ctx context.Context, ref string) (int64, bool, error)
 			}
 		}
 		if found == nil {
-			return 0, false, p.wrap("List", fmt.Errorf("pcloud: no such file or folder: %q", ref))
+			return 0, false, p.wrap("List", fmt.Errorf("pcloud: no such file or folder: %q: %w", ref, storage.ErrNotFound))
 		}
 		curRef := parentRef + "/" + name
 		if i == len(parts)-1 {

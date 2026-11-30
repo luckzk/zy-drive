@@ -521,7 +521,7 @@ func (p *Provider) findChild(ctx context.Context, parentID int64, name string) (
 			return e.ID, nil
 		}
 	}
-	return 0, p.wrap("Stat", fmt.Errorf("drime: no such file or folder: %s", name))
+	return 0, p.wrap("Stat", fmt.Errorf("drime: no such file or folder: %s: %w", name, storage.ErrNotFound))
 }
 
 func (p *Provider) invalidate(refs ...string) {

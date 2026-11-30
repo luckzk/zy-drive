@@ -321,7 +321,7 @@ func (p *Provider) findChild(ctx context.Context, parentID, name string) (string
 		return "", err
 	}
 	if len(resp.Files) == 0 {
-		return "", p.wrap("Stat", fmt.Errorf("drive: no such file or folder: %s", name))
+		return "", p.wrap("Stat", fmt.Errorf("drive: no such file or folder: %s: %w", name, storage.ErrNotFound))
 	}
 	return resp.Files[0].ID, nil
 }

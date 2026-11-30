@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -382,6 +383,13 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	var e dbxEntry
 	if err := p.rpc(ctx, "Stat", "/2/files/get_metadata",
 		map[string]any{"path": normRef(ref)}, &e); err != nil {
+		// get_metadata on a missing path answers 409 with
+		// error_summary "path/not_found/": a provable absence,
+		// not an ambiguous failure.
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusConflict && ae.tag == "path" && strings.Contains(ae.summary, "not_found") {
+			return domain.Node{}, p.wrap("Stat", fmt.Errorf("dropbox: no such file or folder: %s: %w", ref, storage.ErrNotFound))
+		}
 		return domain.Node{}, err
 	}
 	return e.node(), nil

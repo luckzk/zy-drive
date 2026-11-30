@@ -201,7 +201,7 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 					Name: baseName(strings.TrimSuffix(ref, "/")), IsDir: true, Size: -1}, nil
 			}
 			return domain.Node{}, &storage.ProviderError{Op: "Stat", Provider: "s3",
-				Err: fmt.Errorf("object not found: %s", ref)}
+				Err: fmt.Errorf("object not found: %s: %w", ref, storage.ErrNotFound)}
 		}
 		return domain.Node{}, p.wrap("Stat", err)
 	}

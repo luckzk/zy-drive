@@ -13,11 +13,12 @@
 //
 // Jobs are persisted in SQLite via listSyncJobs/saveSyncJob. There is
 // no demo data: an empty list is an honest empty state.
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, ExportResult, Mount, Plan, RunResponse, SyncJob } from '../mygo'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, ExportResult, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { directionLabel, formatSize, formatTime, newId, runOnLabel } from '../lib/format'
+import { baseNameOf, buildPlanTree, defaultExpanded, treeTotals, type PlanTreeDir } from '../lib/planTree'
 import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
 import DualPane from '../components/DualPane'
 
@@ -64,6 +65,26 @@ type DeletedAgentJob = {
 
 function rootSel(m: Mount): SideSel {
   return { mountId: m.id, ref: m.rootRef, label: m.displayName }
+}
+
+// isRootTarget: the target selection is the mount root — no folder
+// picked. Cloud mounts address their root as "" (rootRef); local
+// mounts as "local://<abs path>" against rootRef <abs path>; the
+// pseudo-local root is "local:///". A single file is NOT a root:
+// file-to-file sync is legitimate and must not trip this.
+function isRootTarget(mounts: Mount[], sel: { mountId: string; ref: string }): boolean {
+  const ref = (sel.ref ?? '').trim()
+  if (ref === '' || ref === '/') return true
+  const m = mounts.find((x) => x.id === sel.mountId)
+  const root = (m?.rootRef ?? '').trim()
+  if (sel.mountId === 'local' || ref.startsWith('local://') || ref.startsWith('local:')) {
+    const abs = ref.replace(/^local:\/\//, '').replace(/^local:/, '')
+    if (abs === '' || abs === '/') return true
+    if (root !== '' && abs === root) return true
+    return false
+  }
+  if (root !== '' && ref === root) return true
+  return false
 }
 
 function parseExclude(text: string): string[] {
@@ -266,6 +287,110 @@ function ConflictList({
           </div>
         )
       })}
+    </div>
+  )
+}
+
+// ---- Dual-pane diff preview (v0.27.0): one column per side, each
+// a directory tree (lib/planTree) instead of a flat list. Folder
+// rows expand/collapse with the app's existing Accordion (same
+// grid-rows motion as the job cards); file rows reuse .plan-row
+// with their badge, showing only the basename — the folder context
+// is the row above — and the full path as a hover title.
+function PlanItemRow({ item, depth }: { item: PlanItem; depth: number }) {
+  return (
+    <div className="plan-row" style={{ paddingLeft: depth * 16 }} title={item.path}>
+      <span className={item.action === 'delete' ? 'badge badge-red' : item.action === 'conflict' ? 'badge badge-amber' : 'badge badge-green'}>
+        {item.action === 'upload' ? '上传' : item.action === 'update' ? '更新' : item.action === 'delete' ? '删除' : item.action === 'conflict' ? '冲突' : '跳过'}
+      </span>
+      <span className="path">{baseNameOf(item.path)}</span>
+      <span className="muted">{formatSize(item.size)}</span>
+    </div>
+  )
+}
+
+function PlanTreeDirRow({
+  dir,
+  depth,
+  expanded,
+  onToggle,
+}: {
+  dir: PlanTreeDir
+  depth: number
+  expanded: Set<string>
+  onToggle: (path: string) => void
+}) {
+  const totals = treeTotals(dir)
+  const open = expanded.has(dir.path)
+  return (
+    <div>
+      <button
+        type="button"
+        className="plan-row"
+        style={{ width: '100%', paddingLeft: depth * 16, background: 'none', border: 0, cursor: 'pointer', textAlign: 'left', color: 'inherit' }}
+        onClick={() => onToggle(dir.path)}
+        aria-expanded={open}
+        title={dir.path}
+      >
+        <span aria-hidden style={{ width: 12, flexShrink: 0 }}>
+          {open ? '▾' : '▸'}
+        </span>
+        <span className="path">{dir.name}</span>
+        <span className="muted">
+          {totals.count} 项 · {formatSize(totals.size)}
+        </span>
+      </button>
+      <Accordion open={open}>
+        <div>
+          {[...dir.dirs.values()].map((sub) => (
+            <PlanTreeDirRow key={sub.path} dir={sub} depth={depth + 1} expanded={expanded} onToggle={onToggle} />
+          ))}
+          {dir.files.map((it) => (
+            <PlanItemRow key={`${it.action}-${it.path}`} item={it} depth={depth + 1} />
+          ))}
+        </div>
+      </Accordion>
+    </div>
+  )
+}
+
+function PlanColumn({ title, items, total, emptyText }: { title: string; items: PlanItem[]; total: number; emptyText: string }) {
+  // Expand state resets when the item list changes (a fresh
+  // preview lands) — the documented "adjust state during render"
+  // pattern — but survives re-renders and conflict-choice clicks,
+  // because the editor memoizes these lists on plan.items and
+  // choice clicks keep the same items array.
+  const [expanded, setExpanded] = useState<Set<string>>(() => defaultExpanded(items))
+  const [prevItems, setPrevItems] = useState(items)
+  if (prevItems !== items) {
+    setPrevItems(items)
+    setExpanded(defaultExpanded(items))
+  }
+  const tree = useMemo(() => buildPlanTree(items), [items])
+  const toggle = (path: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
+  }
+  return (
+    <div style={{ flex: 1, minWidth: 0 }}>
+      <h4 style={{ margin: '0 0 8px' }}>{title}</h4>
+      {total === 0 ? (
+        <p className="muted">{emptyText}</p>
+      ) : (
+        <div className="plan-list">
+          {[...tree.dirs.values()].map((sub) => (
+            <PlanTreeDirRow key={sub.path} dir={sub} depth={0} expanded={expanded} onToggle={toggle} />
+          ))}
+          {tree.files.map((it) => (
+            <PlanItemRow key={`${it.action}-${it.path}`} item={it} depth={0} />
+          ))}
+          {total > 100 && <p className="muted">…还有 {total - 100} 项</p>}
+        </div>
+      )}
     </div>
   )
 }
@@ -475,9 +600,23 @@ function SyncJobEditor({
   // three-way choice. Only set when plan.gateTriggered is true.
   const [gatePlan, setGatePlan] = useState<Plan | null>(null)
 
-  // Auto re-compare on any input change (debounced). Never clears the
-  // plan on navigation; a stale plan is replaced when the new one lands.
+  // Auto re-compare on any input change (debounced). Only once
+  // both sides have a folder picked (DualPane reports picked on
+  // the SideSel): the default root-on-both-sides state must not
+  // trigger a full scan of two drive roots — that was the
+  // slow-preview complaint, and the root warning above says the
+  // same thing. While unpicked, no scan runs and any stale plan
+  // is cleared, never shown for a selection that no longer holds.
+  // Once picked, navigation keeps the old plan until the new one
+  // lands (no clearing on navigation).
+  const readyToPreview = !!src.picked && !!dst.picked
   useEffect(() => {
+    if (!readyToPreview) {
+      setPlan(null)
+      setPlanLoading(false)
+      setPlanError(null)
+      return
+    }
     setPlanLoading(true)
     setPlanError(null)
     const t = setTimeout(() => {
@@ -493,7 +632,7 @@ function SyncJobEditor({
         })
     }, 600)
     return () => clearTimeout(t)
-  }, [buildJob])
+  }, [buildJob, readyToPreview])
 
   const save = async (): Promise<SyncJob> => {
     const saved = await api.saveSyncJob(buildJob())
@@ -648,6 +787,17 @@ function SyncJobEditor({
   const batchCount = batchSources.length * batchTargets.length
   const isBatch = srcMulti.length > 0 || dstMulti.length > 0
 
+  // Target-must-be-a-folder guard (v0.27.0): a job whose target is
+  // the mount root would mirror/delete against the whole drive.
+  // The editor shows a red banner and blocks saving until the user
+  // picks a folder on the target side. All three directions — the
+  // target must be a folder for copy too. Batch: every effective
+  // target is checked (multi empty = the single root above, so the
+  // same rule covers it). Backend ValidateJob is untouched: jobs
+  // saved before this version keep running, and editing one shows
+  // the same guard until a folder is picked.
+  const dstIsRoot = batchTargets.some((d) => isRootTarget(mounts, { mountId: dst.mountId, ref: d.ref }))
+
   const handleBatchCreate = async () => {
     setBusy(true)
     setError(null)
@@ -699,6 +849,20 @@ function SyncJobEditor({
   const counts = plan ? planCounts(plan) : null
   const deletes = plan?.items.filter((it) => it.action === 'delete') ?? []
 
+  // Dual-pane preview columns (v0.27.0): left = items flowing from
+  // the source side, right = items from the target side. Conflict
+  // items have no side — they live in ConflictList above the
+  // columns. Memoized on plan.items so the tree's expand state
+  // (keyed on these arrays inside PlanColumn) survives
+  // conflict-choice clicks, which replace the plan object but keep
+  // the same items array.
+  const leftItems = useMemo(() => (plan?.items ?? []).filter((it) => it.side === 'source' && it.action !== 'conflict'), [plan?.items])
+  const rightItems = useMemo(() => (plan?.items ?? []).filter((it) => it.side === 'target' && it.action !== 'conflict'), [plan?.items])
+  const srcName = src.label || mounts.find((m) => m.id === src.mountId)?.displayName || '左侧'
+  const dstName = dst.label || mounts.find((m) => m.id === dst.mountId)?.displayName || '右侧'
+  const leftVerb = direction === 'copy' ? '复制到右侧' : '同步到右侧'
+  const rightVerb = direction === 'copy' ? '没有变化' : direction === 'mirror' ? '删除' : '同步到左侧'
+
   return (
     <div className="dual-box">
       <div className="field">
@@ -723,6 +887,11 @@ function SyncJobEditor({
         单击一行选中它作为同步根目录（文件或文件夹都可以；目标选单个文件时，源也须是单个文件，即文件对文件同步）；双击文件夹进入，点面包屑回到当前文件夹。两边各自独立选。
         勾选复选框可多选（Shift 连选、全选本页）：每项生成一个任务，文件夹包含其下全部内容，单个文件只同步该文件。
       </p>
+      {dstIsRoot && (
+        <div className="error-box" role="alert" style={{ marginTop: 12 }}>
+          目标没有选择文件夹，请新建一个文件夹并选择它，再创建同步任务
+        </div>
+      )}
 
       <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', marginTop: 16 }}>
         <div>
@@ -852,55 +1021,63 @@ function SyncJobEditor({
       </div>
 
       <h3 style={{ marginTop: 8 }}>差异预览</h3>
-      {planLoading && <p className="muted">正在比较…</p>}
-      {planError && <div className="error-box">{planError}</div>}
-      {plan && counts && (
+      {!readyToPreview ? (
+        <p className="muted">请在两边各选一个文件夹，开始差异预览</p>
+      ) : (
         <>
-          <div className="plan-summary">
-            <span>
-              待上传 <b>{counts.upload}</b>
-            </span>
-            <span>
-              待更新 <b>{counts.update}</b>
-            </span>
-            <span>
-              待删除 <b>{counts.del}</b>
-            </span>
-            <span>
-              冲突 <b>{counts.conflict}</b>
-            </span>
-            <span className="muted">已排除 {plan.filteredOut} 个（不计入）</span>
-          </div>
-          {plan.items.length > 0 && (
-            <div className="plan-list">
-              {plan.items.slice(0, 100).map((it) => (
-                <div key={`${it.action}-${it.path}`} className="plan-row">
-                  <span className={it.action === 'delete' ? 'badge badge-red' : it.action === 'conflict' ? 'badge badge-amber' : 'badge badge-green'}>
-                    {it.action === 'upload' ? '上传' : it.action === 'update' ? '更新' : it.action === 'delete' ? '删除' : it.action === 'conflict' ? '冲突' : '跳过'}
-                  </span>
-                  <span className="path">{it.path}</span>
-                  <span className="muted">{formatSize(it.size)}</span>
+          {planLoading && <p className="muted">正在比较…</p>}
+          {planError && <div className="error-box">{planError}</div>}
+          {plan && counts && (
+            <>
+              <div className="plan-summary">
+                <span>
+                  待上传 <b>{counts.upload}</b>
+                </span>
+                <span>
+                  待更新 <b>{counts.update}</b>
+                </span>
+                <span>
+                  待删除 <b>{counts.del}</b>
+                </span>
+                <span>
+                  冲突 <b>{counts.conflict}</b>
+                </span>
+                <span className="muted">已排除 {plan.filteredOut} 个（不计入）</span>
+              </div>
+              {plan.conflicts && plan.conflicts.length > 0 && (
+                <ConflictList conflicts={plan.conflicts} onChoice={setConflictChoice} onApplyNewerAll={applyNewerToAll} />
+              )}
+              {plan.items.length > 0 && (
+                <div className="dual-panes plan-columns">
+                  <PlanColumn
+                    title={`${srcName} · ${leftVerb}（${leftItems.length} 项）`}
+                    items={leftItems.slice(0, 100)}
+                    total={leftItems.length}
+                    emptyText="左侧没有变化"
+                  />
+                  <PlanColumn
+                    title={`${dstName} · ${rightVerb}（${rightItems.length} 项）`}
+                    items={rightItems.slice(0, 100)}
+                    total={rightItems.length}
+                    emptyText={direction === 'copy' ? '目标没有变化' : '右侧没有变化'}
+                  />
                 </div>
-              ))}
-              {plan.items.length > 100 && <p className="muted">…还有 {plan.items.length - 100} 项</p>}
-            </div>
-          )}
-          {plan.items.length === 0 && !plan.deletesDeferred && <p className="muted">两边已经一致，没有要同步的内容。</p>}
-          {plan.deletesDeferred && (plan.deferredDeleteCount ?? 0) > 0 && (
-            <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 8 }}>
-              {plan.deferredDeleteCount} 个删除已暂挂（删除开关未开）：这些文件不会被删，仍留在目标端。
-            </div>
-          )}
-          {plan.conflicts && plan.conflicts.length > 0 && (
-            <ConflictList conflicts={plan.conflicts} onChoice={setConflictChoice} onApplyNewerAll={applyNewerToAll} />
-          )}
-          {deletes.length > 0 && (
-            <label className="radio-row" style={{ marginTop: 8 }}>
-              <input type="checkbox" checked={confirmDeletes} onChange={(e) => setConfirmDeletes(e.target.checked)} />
-              <span>
-                我确认删除上面列出的 {deletes.length} 个文件（镜像/双向同步才会删文件，复制不会）。
-              </span>
-            </label>
+              )}
+              {plan.items.length === 0 && !plan.deletesDeferred && <p className="muted">两边已经一致，没有要同步的内容。</p>}
+              {plan.deletesDeferred && (plan.deferredDeleteCount ?? 0) > 0 && (
+                <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 8 }}>
+                  {plan.deferredDeleteCount} 个删除已暂挂（删除开关未开）：这些文件不会被删，仍留在目标端。
+                </div>
+              )}
+              {deletes.length > 0 && (
+                <label className="radio-row" style={{ marginTop: 8 }}>
+                  <input type="checkbox" checked={confirmDeletes} onChange={(e) => setConfirmDeletes(e.target.checked)} />
+                  <span>
+                    我确认删除上面列出的 {deletes.length} 个文件（镜像/双向同步才会删文件，复制不会）。
+                  </span>
+                </label>
+              )}
+            </>
           )}
         </>
       )}
@@ -920,15 +1097,15 @@ function SyncJobEditor({
           取消
         </button>
         {isBatch ? (
-          <button className="btn-primary" disabled={busy} onClick={() => void handleBatchCreate()}>
+          <button className="btn-primary" disabled={busy || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : undefined} onClick={() => void handleBatchCreate()}>
             {busy ? '创建中…' : `创建 ${batchCount} 个任务`}
           </button>
         ) : (
           <>
-            <button className="btn" disabled={busy} onClick={() => void handleSave()}>
+            <button className="btn" disabled={busy || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : undefined} onClick={() => void handleSave()}>
               保存任务
             </button>
-            <button className="btn-primary" disabled={busy || planLoading} onClick={() => void handleRun()}>
+            <button className="btn-primary" disabled={busy || planLoading || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : undefined} onClick={() => void handleRun()}>
               {initial ? '保存并开始同步' : '创建并开始同步'}
             </button>
           </>
