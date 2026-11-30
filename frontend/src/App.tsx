@@ -22,6 +22,7 @@ import type { Agent, AgentStatus, ExitState, FlushResult, Mount, MountQuota, Set
 import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError } from './api/client'
 import { t, type Lang } from './lib/i18n'
+import { createLatestFetcher } from './lib/latestFetch'
 import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
 import FileBrowser, { type SearchTarget } from './components/FileBrowser'
@@ -233,18 +234,30 @@ export default function App() {
     setActiveMountId(id)
   }
 
-  const loadMounts = useCallback(async () => {
-    try {
-      const ms = await api.listMounts()
-      setMounts(ms)
-      setLoadError(null)
-      if (ms.length > 0 && !ms.some((m) => m.id === activeMountIdRef.current)) {
-        setActiveMount(ms[0].id)
-      }
-    } catch (e) {
-      setLoadError(friendlyError(e))
-    }
-  }, [])
+  // v0.30.0: loadMounts goes through the generation guard
+  // (lib/latestFetch.ts) — it is called from the startup effect,
+  // the 2s mountsLoading poll, and every manual refresh, so two
+  // calls in flight can resolve out of order; without the guard a
+  // stale (smaller) snapshot overwrites the fresh list and the
+  // sidebar shows fewer mounts than the backend has. The fetcher
+  // is built once (lazy ref init): its closures only touch stable
+  // setters and activeMountIdRef, so the first render's copy stays
+  // correct. Returns true when this call's list was applied.
+  const loadMountsFetcherRef = useRef<ReturnType<typeof createLatestFetcher<Mount[]>> | null>(null)
+  if (loadMountsFetcherRef.current === null) {
+    loadMountsFetcherRef.current = createLatestFetcher<Mount[]>(
+      () => api.listMounts(),
+      (ms) => {
+        setMounts(ms)
+        setLoadError(null)
+        if (ms.length > 0 && !ms.some((m) => m.id === activeMountIdRef.current)) {
+          setActiveMount(ms[0].id)
+        }
+      },
+      (e) => setLoadError(friendlyError(e)),
+    )
+  }
+  const loadMounts = useCallback(() => loadMountsFetcherRef.current!(), [])
 
   const loadAgents = useCallback(async () => {
     try {
@@ -304,8 +317,13 @@ export default function App() {
   // v0.18.0: the backend loads mounts asynchronously after the
   // window opens, so poll mountsLoading() every 2s and refresh
   // the list while it is true — mounts fill in as they arrive.
-  // Timeout chain (not a resident interval): stops when loading
-  // ends, after 120s, on error, or on unmount.
+  // v0.30.0: the tick that sees loading finished must do one
+  // FINAL loadMounts() before stopping — mounts that finished
+  // loading after the previous tick's fetch would otherwise never
+  // reach the sidebar (that was the "sidebar shows fewer mounts
+  // until a manual refresh" bug). Timeout chain (not a resident
+  // interval): stops when loading ends, after 120s, on error, or
+  // on unmount.
   const mountsPollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     let cancelled = false
@@ -323,6 +341,7 @@ export default function App() {
       if (cancelled) return
       if (!stillLoading) {
         setMountsLoading(false)
+        await loadMounts()
         return
       }
       setMountsLoading(true)
