@@ -247,6 +247,20 @@ export function IconOpenExternal({ size = 18 }: { size?: number }) {
   )
 }
 
+// Share-nodes icon for the Shares nav entry (no match in
+// flat-color-icons, same LineSvg habit as IconCopy above).
+export function IconShare({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <circle cx="18" cy="5" r="3" />
+      <circle cx="6" cy="12" r="3" />
+      <circle cx="18" cy="19" r="3" />
+      <line x1="8.6" y1="13.5" x2="15.4" y2="17.5" />
+      <line x1="15.4" y1="6.5" x2="8.6" y2="10.5" />
+    </LineSvg>
+  )
+}
+
 // Neutral line SVGs (no match in flat-color-icons): a pencil for
 // rename and a chevron for the advanced toggle. 1.8px stroke,
 // currentColor, same 24×24 grid habit as the rest of the UI.
@@ -278,7 +292,8 @@ export function IconChevronDown({ size = 14, open = false }: { size?: number; op
   )
 }
 
-export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'settings'; size?: number }) {
+export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'shares' | 'settings'; size?: number }) {
+  if (page === 'shares') return <IconShare size={size} />
   const data = page === 'browse' ? folderIcon : page === 'sync' ? synchronizeIcon : settingsIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
 }

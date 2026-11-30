@@ -20,7 +20,7 @@
 // （tokens.css），否则每次回切都会重播。加载态是 skeleton 块
 // （no "加载中…" text, no spinner）。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, CacheInfo, Mount, MountQuota, ProxyEntry, Settings, SystemProxyInfo, VersionInfo, VolumeStatus } from '../mygo'
+import type { Agent, CacheInfo, Mount, MountEntryStatus, MountQuota, ProxyEntry, Settings, SystemProxyInfo, VersionInfo, VolumeStatus } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatTime, mountStatusLabel, newId } from '../lib/format'
 import { t, type Lang } from '../lib/i18n'
@@ -90,14 +90,20 @@ function Segmented<T extends string>({
 }
 
 // Switch — Drime 式开关（灰底关 / 品牌绿底开，白圆钮，44×24）。
+// disabled 只在开关自己的后端调用在途时用（点下去没回之前不
+// 让连点）；busy 在外面画一圈转动的绿环（.switch-busy）。
 function Switch({
   checked,
   onChange,
   label,
+  disabled,
+  busy,
 }: {
   checked: boolean
   onChange: (next: boolean) => void
   label: string
+  disabled?: boolean
+  busy?: boolean
 }) {
   return (
     <button
@@ -105,7 +111,8 @@ function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      className={`switch${checked ? ' switch-on' : ''}`}
+      className={`switch${checked ? ' switch-on' : ''}${busy ? ' switch-busy' : ''}`}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
     >
       <span className="switch-knob" />
@@ -155,6 +162,14 @@ export default function SettingsPage({
   onReauth,
   onAddMount,
   onMountsChanged,
+  // v0.26.0：挂载开关搬到这里后，卷状态读 App 的 2 秒轮询
+  // （同一来源，本页不另起轮询）；点开关后调
+  // onVolumeStatusRefresh 立即重读。没传这两个 prop 时
+  // （独立渲染）回退到本页自己拉一次 GetMountStatus。
+  // onToast 是开关失败时的人话提示。
+  volumeStatus: volumeStatusProp,
+  onVolumeStatusRefresh,
+  onToast,
 }: {
   lang: Lang
   theme: string
@@ -168,6 +183,9 @@ export default function SettingsPage({
   onReauth: (m: Mount) => void
   onAddMount: () => void
   onMountsChanged: () => void
+  volumeStatus?: VolumeStatus | null
+  onVolumeStatusRefresh?: () => Promise<void> | void
+  onToast?: (message: string) => void
 }) {
   // ---- persisted settings (draft = form state) ----
   const [draft, setDraft] = useState<Settings | null>(null)
@@ -369,10 +387,11 @@ export default function SettingsPage({
 
   // ---- 挂载（v0.19.0 FUSE 卷 ~/ZyDrive） ----
   // volumeStatus 是卷快照（驱动 + 每盘状态），mountCacheInfo
-  // 是写回缓存的占用 / 未上传数；两者都只在进设置页时读一次、
-  // 操作后重读——开关本身在左侧网盘列表里，状态由 App 的 2 秒
-  // 轮询驱动，这里不另起轮询。
-  const [volumeStatus, setVolumeStatus] = useState<VolumeStatus | null>(null)
+  // 是写回缓存的占用 / 未上传数。v0.26.0：开关搬到这里后卷
+  // 状态优先读 App 传进来的 2 秒轮询快照（同一来源，本页不
+  // 另起轮询）；没传 prop 时回退到进页读一次、操作后重读。
+  const [fallbackVolumeStatus, setFallbackVolumeStatus] = useState<VolumeStatus | null>(null)
+  const volumeStatus = volumeStatusProp ?? fallbackVolumeStatus
   const [volumeLoading, setVolumeLoading] = useState(false)
   const [mountCacheInfo, setMountCacheInfo] = useState<CacheInfo | null>(null)
   const [mountCacheLoading, setMountCacheLoading] = useState(false)
@@ -380,15 +399,52 @@ export default function SettingsPage({
   const [clearingMountCache, setClearingMountCache] = useState(false)
 
   const loadVolumeStatus = useCallback(async () => {
+    if (onVolumeStatusRefresh) {
+      await onVolumeStatusRefresh()
+      return
+    }
     setVolumeLoading(true)
     try {
-      setVolumeStatus(await api.getMountStatus())
+      setFallbackVolumeStatus(await api.getMountStatus())
     } catch {
-      setVolumeStatus(null)
+      setFallbackVolumeStatus(null)
     } finally {
       setVolumeLoading(false)
     }
-  }, [])
+  }, [onVolumeStatusRefresh])
+
+  // v0.26.0：每盘的挂载开关。mountToggling 是正在点开关的那
+  // 一盘：后端没回之前开关禁用（转圈），绝不出现点了没反应
+  // 的静默状态；挂载中 / 卸载中不禁用——关断就是取消进行中
+  // 的挂载（后端状态机在修关断中断），点下去才有取消的入口。
+  // 失败态开关保持开位（entry.enabled 是持久化的开关位），
+  // 重试就是关→开。SetMountEnabled 拒绝时（盘还没加载好、
+  // 授权过期）后端给人话原因：Toast + 行内红字，不静默失败。
+  const [mountToggling, setMountToggling] = useState<Record<string, boolean>>({})
+  const [mountToggleError, setMountToggleError] = useState<Record<string, string>>({})
+  const toggleMount = async (entry: MountEntryStatus, next: boolean) => {
+    if (mountToggling[entry.mountId]) return
+    setMountToggling((prev) => ({ ...prev, [entry.mountId]: true }))
+    setMountToggleError((prev) => {
+      const nextErrors = { ...prev }
+      delete nextErrors[entry.mountId]
+      return nextErrors
+    })
+    try {
+      await api.setMountEnabled(entry.mountId, next)
+      await loadVolumeStatus()
+    } catch (e) {
+      const msg = friendlyError(e)
+      setMountToggleError((prev) => ({ ...prev, [entry.mountId]: msg }))
+      onToast?.(msg)
+    } finally {
+      setMountToggling((prev) => {
+        const nextToggling = { ...prev }
+        delete nextToggling[entry.mountId]
+        return nextToggling
+      })
+    }
+  }
 
   const loadMountCacheInfo = useCallback(async () => {
     setMountCacheLoading(true)
@@ -1812,7 +1868,7 @@ export default function SettingsPage({
         aria-hidden={activeTab !== 'mount'}
       >
         <section className="settings-card">
-        <SectionHead section="mount" title="挂载" desc="把网盘挂到 Finder 里：~/ZyDrive 下每个网盘一个文件夹，像本地文件夹一样打开、编辑，改动会自动传回云端。开关在左侧网盘列表里，每张可挂载的卡片上都有。" />
+        <SectionHead section="mount" title="挂载" desc="把网盘挂到 Finder 里：~/ZyDrive 下每个网盘一个文件夹，像本地文件夹一样打开、编辑，改动会自动传回云端。每盘状态行旁就是开关：打开挂载、关掉取消挂载，挂载中也可以关掉取消。" />
         {settingsLoading || !draft ? (
           <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载挂载设置">
             <Skeleton height={36} width="60%" />
@@ -1840,15 +1896,36 @@ export default function SettingsPage({
               {volumeStatus && volumeStatus.mounts.length > 0 && (
                 <div style={{ display: 'grid', gap: 6 }}>
                   {volumeStatus.mounts.map((e) => (
-                    <div key={e.mountId} style={{ fontSize: 13, display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                      <span className={e.state === 'mounted' ? 'dot dot-green' : e.state === 'failed' ? 'dot dot-red' : 'dot dot-grey'} />
-                      <span>{e.displayName}</span>
-                      <span className="muted">
-                        {mountStateLabel(e.state)}
-                        {e.state === 'mounted' && e.folderName ? ` · ~/ZyDrive/${e.folderName}` : ''}
-                        {e.state === 'failed' && e.error ? `：${e.error}` : ''}
-                        {e.notice ? ` · ${e.notice}` : ''}
-                      </span>
+                    // v0.26.0：每盘状态行旁就是开关（复用本页逐盘
+                    // 行 .agent-row：名 + 状态在左，开关在右）。
+                    // 五个状态与之前一致（mountStateLabel）；开关
+                    // 只在自己的后端调用在途时禁用，挂载中点它就
+                    // 是取消；失败态开关保持开位，重试就是关→开。
+                    <div key={e.mountId} className="agent-row">
+                      <div className="agent-main">
+                        <div className="agent-name">
+                          <span className={e.state === 'mounted' ? 'dot dot-green' : e.state === 'failed' ? 'dot dot-red' : 'dot dot-grey'} />{' '}
+                          {e.displayName}
+                        </div>
+                        <div className="agent-meta">
+                          {mountStateLabel(e.state)}
+                          {e.state === 'mounted' && e.folderName ? ` · ~/ZyDrive/${e.folderName}` : ''}
+                          {e.notice ? ` · ${e.notice}` : ''}
+                        </div>
+                        {e.state === 'failed' && e.error && (
+                          <div style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)' }}>挂载失败：{e.error}</div>
+                        )}
+                        {mountToggleError[e.mountId] && (
+                          <div style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)' }}>{mountToggleError[e.mountId]}</div>
+                        )}
+                      </div>
+                      <Switch
+                        checked={e.enabled}
+                        disabled={mountToggling[e.mountId]}
+                        busy={mountToggling[e.mountId]}
+                        onChange={(next) => void toggleMount(e, next)}
+                        label={`${e.displayName}挂载开关`}
+                      />
                     </div>
                   ))}
                 </div>

@@ -145,6 +145,9 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // pCloud's Search is real server-side search, name-filtered).
 var _ storage.Searcher = (*Provider)(nil)
 
+// ListShares implements storage.ShareLister (v0.26.0, share page).
+var _ storage.ShareLister = (*Provider)(nil)
+
 // Caps declares pCloud capabilities.
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
@@ -153,6 +156,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        false,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
+		SupportsShareList:       true, // v0.26.0, share page
 		SupportsSearch:          true,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
@@ -204,6 +208,25 @@ func (m pcloudMeta) id() int64 {
 		return m.FolderID
 	}
 	return m.FileID
+}
+
+// idString is pCloud's own stable handle for this entry —
+// "f<fileid>" for a file, "d<folderid>" for a folder (the id
+// field of the API metadata). ListShares uses it as the Ref,
+// because listpublinks reports no path; resolve() understands
+// it, so the share page can pass it back to RevokeShare or
+// Browse. "" when the metadata carries no usable id.
+func (m pcloudMeta) idString() string {
+	if m.IsFolder {
+		if m.FolderID == 0 {
+			return ""
+		}
+		return "d" + strconv.FormatInt(m.FolderID, 10)
+	}
+	if m.FileID == 0 {
+		return ""
+	}
+	return "f" + strconv.FormatInt(m.FileID, 10)
 }
 
 func (m pcloudMeta) node(ref string) domain.Node {
@@ -401,10 +424,41 @@ func splitRef(ref string) (parent, name string) {
 	return "", ref
 }
 
+// parseIDRef parses a pCloud id ref — "f123" for a file,
+// "d456" for a folder — the form ListShares returns as Ref
+// (listpublinks reports no path). ok is false for anything
+// else, including a display path that merely starts with
+// "f"/"d".
+func parseIDRef(ref string) (id int64, isDir bool, ok bool) {
+	if len(ref) < 2 {
+		return 0, false, false
+	}
+	switch ref[0] {
+	case 'f':
+	case 'd':
+		isDir = true
+	default:
+		return 0, false, false
+	}
+	n, err := strconv.ParseInt(ref[1:], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false, false
+	}
+	return n, isDir, true
+}
+
 // resolve returns the folderid/fileid and folder flag for a
 // display path, walking from the root with per-folder listings.
 // "" and "/" are the root (id 0). Results are cached in
 // idMap/dirMap; Rename and Delete invalidate the affected paths.
+//
+// An id ref ("f123" / "d456", from ListShares) resolves
+// directly, and a leading id segment anchors a deeper path
+// ("d456/photos"): the walk then starts inside that folder
+// instead of at the root. One honest edge: a root-level file
+// or folder literally named "f123" / "d456" is read as the id
+// ref, not as the name — the API's own id format wins over
+// the display name.
 func (p *Provider) resolve(ctx context.Context, ref string) (int64, bool, error) {
 	ref = strings.Trim(ref, "/")
 	if ref == "" {
@@ -420,6 +474,17 @@ func (p *Provider) resolve(ctx context.Context, ref string) (int64, bool, error)
 	parts := strings.Split(ref, "/")
 	parentID := int64(0)
 	var parentRef string
+	if id, isDir, ok := parseIDRef(parts[0]); ok {
+		if len(parts) == 1 {
+			return id, isDir, nil
+		}
+		if !isDir {
+			return 0, false, p.wrap("List", fmt.Errorf("pcloud: %q is not a folder", parts[0]))
+		}
+		parentID = id
+		parentRef = parts[0]
+		parts = parts[1:]
+	}
 	for i, name := range parts {
 		items, err := p.listChildren(ctx, parentID)
 		if err != nil {
@@ -976,6 +1041,58 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 		}
 	}
 	return nil
+}
+
+// ListShares implements storage.ShareLister: /listpublinks
+// returns every public link on the account (v0.26.0, share
+// page). The parsing reuses RevokeShare's shape — linkid plus
+// the metadata the link points at — extended with the link
+// itself, the name and the folder flag. Ref is the metadata id
+// ("f123" for a file, "d456" for a folder): listpublinks
+// reports no path, and the id is the only stable handle the
+// API gives — resolve() understands it, so the share page can
+// pass it back to RevokeShare or Browse. ExpiresAt stays zero:
+// pCloud links carry no expiry unless a short link was made
+// with one (ZyDrive never does), and a top-level expires is
+// filled only when the API actually reports one.
+func (p *Provider) ListShares(ctx context.Context) ([]storage.SharedItem, error) {
+	var list struct {
+		pcloudError
+		Publinks []struct {
+			LinkID   int64      `json:"linkid"`
+			Link     string     `json:"link"`
+			Expires  string     `json:"expires,omitempty"`
+			Metadata pcloudMeta `json:"metadata"`
+		} `json:"publinks"`
+	}
+	if err := p.doJSON(ctx, "ListShares", "/listpublinks", nil, &list); err != nil {
+		return nil, err
+	}
+	if err := list.err("ListShares"); err != nil {
+		return nil, p.wrap("ListShares", err)
+	}
+	out := make([]storage.SharedItem, 0, len(list.Publinks))
+	for _, l := range list.Publinks {
+		if l.Link == "" {
+			continue
+		}
+		m := l.Metadata
+		ref := m.idString()
+		if ref == "" {
+			continue
+		}
+		item := storage.SharedItem{
+			Ref:   ref,
+			Name:  m.Name,
+			URL:   l.Link,
+			IsDir: m.IsFolder,
+		}
+		if exp := parseModified(l.Expires); !exp.IsZero() {
+			item.ExpiresAt = exp
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 // mimeOf guesses a MIME type from the extension (pCloud's

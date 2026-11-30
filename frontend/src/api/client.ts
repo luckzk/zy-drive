@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -178,6 +178,10 @@ export const api = {
   shareLink: async (mountID: string, ref: string) => nonNullOne(await DesktopService.shareLink(mountID, ref)),
   revokeShare: (mountID: string, ref: string) => DesktopService.revokeShare(mountID, ref),
   presignedUrl: async (mountID: string, ref: string) => nonNullOne(await DesktopService.presignedURL(mountID, ref)),
+  // v0.26.0 分享页：列出一个网盘上的全部分享链接。只在
+  // caps.supportsShareList 的盘上调（Dropbox / pCloud）；其
+  // 他盘调了后端也会拒绝，前端不给这个机会。
+  listShares: async (mountID: string) => (await DesktopService.listShares(mountID)) ?? [],
   retryTransfer: (id: string) => DesktopService.retryTransfer(id),
   retryFailedTransfers: () => DesktopService.retryFailedTransfers(),
   pushJobToAgent: (jobID: string) => DesktopService.pushJobToAgent(jobID),

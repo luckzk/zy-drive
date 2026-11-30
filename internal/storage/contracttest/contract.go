@@ -91,8 +91,9 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 	// 7. Caps must match the optional interfaces actually
 	// implemented (v0.12.0, provider-todo.md §0.1; v0.22.0 added
 	// Sharer and Presigner; v0.23.0 added ResumableUploader;
-	// v0.25.0 added ShareRevoker): a flag may only be true when
-	// the driver really has the method behind it.
+	// v0.25.0 added ShareRevoker; v0.26.0 added ShareLister): a
+	// flag may only be true when the driver really has the
+	// method behind it.
 	AssertCapsMatchInterfaces(t, p)
 }
 
@@ -102,8 +103,10 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 // account and no network. Drivers whose Caps claim Versions must
 // implement storage.Versioner, and vice versa; same for
 // SupportsServerSideCopy / storage.Copier, SupportsShare /
-// storage.Sharer, SupportsPresignedURL / storage.Presigner, and
-// SupportsResumableUpload / storage.ResumableUploader.
+// storage.Sharer, SupportsPresignedURL / storage.Presigner,
+// SupportsResumableUpload / storage.ResumableUploader,
+// SupportsRevokeShare / storage.ShareRevoker and
+// SupportsShareList / storage.ShareLister.
 // (v0.12.0: Versions + Copier; v0.22.0: Sharer + Presigner, which
 // also forced two corrections — S3's SupportsShare was true with
 // no Share method, and Drime/OneDrive's SupportsPresignedURL was
@@ -116,6 +119,10 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 // mints links but has no revoke call), so the flag and the
 // interface must agree too — a driver that claims revoke without
 // the method would get a dead revoke button in the UI.
+// v0.26.0 adds SupportsShareList / storage.ShareLister the same
+// way: only Dropbox and pCloud have a list-all-links call, so
+// only they may claim it — a driver that claims the list without
+// the method would put a dead mount in the share page's sidebar.
 func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	t.Helper()
 	caps := p.Caps()
@@ -134,6 +141,10 @@ func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	if _, ok := any(p).(storage.ShareRevoker); ok != caps.SupportsRevokeShare {
 		t.Fatalf("contract: %T Caps.SupportsRevokeShare=%v but ShareRevoker implemented=%v",
 			p, caps.SupportsRevokeShare, ok)
+	}
+	if _, ok := any(p).(storage.ShareLister); ok != caps.SupportsShareList {
+		t.Fatalf("contract: %T Caps.SupportsShareList=%v but ShareLister implemented=%v",
+			p, caps.SupportsShareList, ok)
 	}
 	if _, ok := any(p).(storage.Presigner); ok != caps.SupportsPresignedURL {
 		t.Fatalf("contract: %T Caps.SupportsPresignedURL=%v but Presigner implemented=%v",

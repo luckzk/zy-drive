@@ -50,6 +50,10 @@ type mockPcloud struct {
 	// failUpload makes /uploadfile return a non-zero result (used
 	// to check that Upload propagates upload errors).
 	failUpload bool
+	// failListPublinks makes /listpublinks return a non-zero
+	// result (used to check that ListShares propagates list
+	// errors instead of an empty list).
+	failListPublinks bool
 	// directHost is the host getfilelink advertises (the test
 	// server's own host, so the link is fetchable).
 	directHost string
@@ -410,19 +414,32 @@ func (m *mockPcloud) handleShare(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleListPublinks answers RevokeShare's lookup: every live
-// public link with the metadata of the file it points at.
+// handleListPublinks answers RevokeShare's lookup and
+// ListShares: every live public link with the metadata of the
+// file it points at (name + folder flag included, so ListShares
+// can fill the item without a second call).
 func (m *mockPcloud) handleListPublinks(w http.ResponseWriter, r *http.Request) {
+	if m.failListPublinks {
+		m.writeErr(w, 5000, "Internal error.")
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var publinks []map[string]any
 	for fileID, linkID := range m.links {
+		meta := map[string]any{"fileid": fileID, "isfolder": false}
+		if e, ok := m.entries[fileID]; ok {
+			meta["name"] = e.name
+			meta["isfolder"] = e.isFolder
+			if e.isFolder {
+				meta["folderid"] = e.id
+				delete(meta, "fileid")
+			}
+		}
 		publinks = append(publinks, map[string]any{
-			"linkid": linkID,
-			"link":   fmt.Sprintf("https://pcloud.test/l/%d", fileID),
-			"metadata": map[string]any{
-				"fileid": fileID, "isfolder": false,
-			},
+			"linkid":   linkID,
+			"link":     fmt.Sprintf("https://pcloud.test/l/%d", fileID),
+			"metadata": meta,
 		})
 	}
 	if publinks == nil {
@@ -641,6 +658,86 @@ func TestPcloudShareRevoke(t *testing.T) {
 	}
 	if err := p.RevokeShare(ctx, "shared.pdf"); err != nil {
 		t.Fatalf("RevokeShare again: %v", err)
+	}
+}
+
+// TestPcloudListShares: /listpublinks lists every public link
+// (v0.26.0, share page) — a shared file and a shared folder,
+// but not the unshared file. Refs are the metadata ids ("f1" /
+// "d2"): listpublinks reports no path, and resolve()
+// understands the id form, so the share page can pass them back
+// to RevokeShare or Browse. pCloud links carry no expiry, so
+// ExpiresAt stays zero.
+func TestPcloudListShares(t *testing.T) {
+	mock := newMockPcloud()
+	mock.addEntry("shared.pdf", false, 0, []byte("pdf"))
+	mock.addEntry("album", true, 0, nil)
+	mock.addEntry("inner.txt", false, 2, []byte("txt"))
+	mock.addEntry("notes.txt", false, 0, []byte("txt"))
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	if _, err := p.Share(ctx, "shared.pdf"); err != nil {
+		t.Fatalf("Share: %v", err)
+	}
+	// The driver cannot share a folder (getfilepublink only), so
+	// the folder link is seeded the way a pre-existing account
+	// link would arrive: straight into the mock's link table.
+	mock.mu.Lock()
+	mock.links[2] = 1002
+	mock.mu.Unlock()
+	items, err := p.ListShares(ctx)
+	if err != nil {
+		t.Fatalf("ListShares: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListShares: got %d items, want 2 (shared file + shared folder, not the unshared notes.txt)", len(items))
+	}
+	byRef := map[string]storage.SharedItem{}
+	for _, it := range items {
+		byRef[it.Ref] = it
+	}
+	f := byRef["f1"]
+	if f.Name != "shared.pdf" || f.URL != "https://pcloud.test/l/1" || f.IsDir {
+		t.Fatalf("shared.pdf item: got %+v", f)
+	}
+	if !f.ExpiresAt.IsZero() {
+		t.Fatalf("shared.pdf ExpiresAt: got %v, want zero (pCloud links have no expiry)", f.ExpiresAt)
+	}
+	d := byRef["d2"]
+	if d.Name != "album" || d.URL != "https://pcloud.test/l/2" || !d.IsDir {
+		t.Fatalf("album item: got %+v", d)
+	}
+	if !d.ExpiresAt.IsZero() {
+		t.Fatalf("album ExpiresAt: got %v, want zero (pCloud links have no expiry)", d.ExpiresAt)
+	}
+	// The id refs resolve back: Stat on "f1" finds the file,
+	// Browse on "d2" lists the folder, and a path under an id
+	// ref ("d2/inner.txt") walks from that folder.
+	if n, err := p.Stat(ctx, "f1"); err != nil || n.Name != "shared.pdf" {
+		t.Fatalf("Stat(f1): got %+v, %v", n, err)
+	}
+	nodes, err := p.List(ctx, "d2")
+	if err != nil {
+		t.Fatalf("List(d2): %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != "inner.txt" {
+		t.Fatalf("List(d2): got %v, want [inner.txt]", nodes)
+	}
+	if n, err := p.Stat(ctx, "d2/inner.txt"); err != nil || n.Name != "inner.txt" {
+		t.Fatalf("Stat(d2/inner.txt): got %+v, %v", n, err)
+	}
+}
+
+// TestPcloudListSharesFailure: a failing listpublinks must fail
+// the list, not return an empty list as if nothing were shared.
+func TestPcloudListSharesFailure(t *testing.T) {
+	mock := newMockPcloud()
+	mock.failListPublinks = true
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	if _, err := p.ListShares(t.Context()); err == nil {
+		t.Fatal("ListShares with a failing listpublinks must fail")
 	}
 }
 

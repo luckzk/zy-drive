@@ -100,6 +100,17 @@ func (a *App) SetMountEnabled(ctx context.Context, mountID string, enabled bool)
 	return a.mountService().SetEnabled(ctx, mountID, enabled)
 }
 
+// CancelMount aborts an in-flight mount ("挂载中") and switches
+// every mount it was mounting off, so the volume lands in
+// "未挂载" and the switches can be turned on again. It is a
+// no-op when nothing is mounting — it never touches a volume
+// that is already mounted. The frontend's cancel button calls
+// this: the switch itself is disabled while mounting, so
+// SetMountEnabled cannot be used to cancel.
+func (a *App) CancelMount() {
+	a.mountService().CancelMount()
+}
+
 // GetMountCacheInfo reports the mount cache (size, count,
 // dirty, limit) for Settings → 挂载.
 func (a *App) GetMountCacheInfo() (mount.CacheInfo, error) {

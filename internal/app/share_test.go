@@ -35,6 +35,25 @@ func (f *fakeMegaProvider) RevokeShare(ctx context.Context, ref string) error {
 	return nil
 }
 
+// ListShares returns the recorded links (v0.26.0 test double for
+// the ShareLister app path): the first file carries an expiry,
+// the rest none — so the app's RFC3339 passthrough and its
+// empty-means-no-expiry rule are both exercised.
+func (f *fakeMegaProvider) ListShares(ctx context.Context) ([]storage.SharedItem, error) {
+	if f.failListShares {
+		return nil, fmt.Errorf("fake mega: list shares failed")
+	}
+	var out []storage.SharedItem
+	for ref := range f.shares {
+		it := storage.SharedItem{Ref: ref, Name: ref, URL: "https://fake.test/s/" + strings.Trim(ref, "/")}
+		if ref == "a.txt" {
+			it.ExpiresAt = time.Now().Add(24 * time.Hour).Truncate(time.Second)
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}
+
 // PresignedURL mints a fake direct link expiring in one hour.
 func (f *fakeMegaProvider) PresignedURL(ctx context.Context, ref string) (string, time.Time, error) {
 	if _, ok := f.files[strings.Trim(ref, "/")]; !ok {
@@ -98,6 +117,91 @@ func TestShareLinkRevokePresignedFakeMega(t *testing.T) {
 		t.Fatalf("PresignedURL ExpiresAt not RFC3339: %q (%v)", presigned.ExpiresAt, err)
 	} else if d := time.Until(exp); d < 59*time.Minute || d > 61*time.Minute {
 		t.Fatalf("PresignedURL ExpiresAt %v is not ~1h out", exp)
+	}
+}
+
+func TestListSharesFakeMega(t *testing.T) {
+	resetFakeMegaFileOps(t)
+	fakeMegaCaps = domain.Caps{CanRename: true, CanDelete: true, DeleteToTrash: true,
+		SupportsShare: true, SupportsShareList: true}
+	a := newTestApp(t)
+	registerFakeMega(t)
+	m := addFakeMegaMount(t, a)
+	p := fakeMegaProviderOf(t, a, m.ID)
+	ctx := context.Background()
+	if _, err := p.Upload(ctx, "a.txt", strings.NewReader("v1"), 2); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if _, err := p.Upload(ctx, "b.txt", strings.NewReader("v1"), 2); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if _, err := a.ShareLink(ctx, m.ID, "a.txt"); err != nil {
+		t.Fatalf("ShareLink a.txt: %v", err)
+	}
+	if _, err := a.ShareLink(ctx, m.ID, "b.txt"); err != nil {
+		t.Fatalf("ShareLink b.txt: %v", err)
+	}
+	items, err := a.ListShares(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("ListShares: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListShares: got %d items, want 2", len(items))
+	}
+	byRef := map[string]SharedFile{}
+	for _, it := range items {
+		byRef[it.Ref] = it
+	}
+	if byRef["a.txt"].URL != "https://fake.test/s/a.txt" {
+		t.Fatalf("a.txt URL: got %q", byRef["a.txt"].URL)
+	}
+	if byRef["a.txt"].ExpiresAt == "" {
+		t.Fatalf("a.txt ExpiresAt: got empty, want the expiry the provider reported")
+	}
+	if exp, err := time.Parse(time.RFC3339, byRef["a.txt"].ExpiresAt); err != nil {
+		t.Fatalf("a.txt ExpiresAt not RFC3339: %q (%v)", byRef["a.txt"].ExpiresAt, err)
+	} else if d := time.Until(exp); d < 23*time.Hour || d > 25*time.Hour {
+		t.Fatalf("a.txt ExpiresAt %v is not ~24h out", exp)
+	}
+	if byRef["b.txt"].URL != "https://fake.test/s/b.txt" {
+		t.Fatalf("b.txt URL: got %q", byRef["b.txt"].URL)
+	}
+	if byRef["b.txt"].ExpiresAt != "" {
+		t.Fatalf("b.txt ExpiresAt: got %q, want empty (no expiry)", byRef["b.txt"].ExpiresAt)
+	}
+}
+
+func TestListSharesUnsupportedLocal(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	// The local driver implements no ShareLister: the list must
+	// fail with a plain-language "not supported".
+	if _, err := a.ListShares(ctx, domain.LocalMountID); err == nil || !strings.Contains(err.Error(), "不支持列出已分享文件") {
+		t.Fatalf("ListShares on local: got err %v, want '不支持列出已分享文件'", err)
+	}
+}
+
+// TestListSharesFailureIsHumanLanguage: a list failure must reach
+// the UI as one plain-language sentence, never the raw provider
+// error (no "fake mega", no "storage:" op name).
+func TestListSharesFailureIsHumanLanguage(t *testing.T) {
+	a := newTestApp(t)
+	registerFakeMega(t)
+	m := addFakeMegaMount(t, a)
+	p := fakeMegaProviderOf(t, a, m.ID)
+	p.failListShares = true
+	ctx := context.Background()
+	_, err := a.ListShares(ctx, m.ID)
+	if err == nil {
+		t.Fatal("ListShares with a failing provider must fail")
+	}
+	if !strings.Contains(err.Error(), "列出已分享文件失败") {
+		t.Fatalf("ListShares error: got %q, want it to start with the human action", err.Error())
+	}
+	for _, raw := range []string{"fake mega", "storage:"} {
+		if strings.Contains(err.Error(), raw) {
+			t.Fatalf("ListShares error echoes raw text %q: %q", raw, err.Error())
+		}
 	}
 }
 

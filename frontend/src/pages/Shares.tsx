@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MIT
+// Shares page (v0.26.0, scheme B — user decision 2026-11-30):
+// one mount at a time, picked in the page-local sidebar (the
+// global Sidebar filters to share-list mounts while this page is
+// open; clicks there only switch the selection below, never the
+// browse mount — see App.handleSelectMount). The list itself is
+// one table per mount: name | link | status | expiry | actions.
+//
+// Status is derived from ExpiresAt, never invented: an expiry in
+// the past is "已过期", anything else is "有效". No expiry
+// reported means the cell shows "—" — the UI never asserts
+// "长期有效" (same rule as the Inspector's expiryText).
+// Errors are human words on screen (friendlyError) with the raw
+// error kept in the console log — the v0.25.0收口 rule.
+import { useEffect, useMemo, useState } from 'react'
+import type { Mount, SharedFile } from '../mygo'
+import { api, friendlyError } from '../api/client'
+import { formatTime } from '../lib/format'
+import { Skeleton, useClosing } from '../components/motion'
+import { FileTypeIcon } from '../components/icons'
+
+// SharedFile.isDir is a plain boolean in mygo.ts (no pointer),
+// so the icon call is direct.
+function isExpired(s: SharedFile): boolean {
+  if (!s.expiresAt) return false
+  const ms = new Date(s.expiresAt).getTime()
+  return !Number.isNaN(ms) && ms < Date.now()
+}
+
+export default function SharesPage({
+  mounts,
+  selectedMountId,
+  onToast,
+}: {
+  mounts: Mount[]
+  // Page-local selection, owned by App (the Sidebar lives
+  // outside this page, so the state has to sit one level up;
+  // it never touches the browse activeMountId). Null = take
+  // the first supported mount. The Sidebar drives it through
+  // App.handleSelectMount — this page only reads it.
+  selectedMountId: string | null
+  onToast: (message: string) => void
+}) {
+  // Only mounts whose driver implements storage.ShareLister
+  // (Caps.supportsShareList — Dropbox and pCloud only) appear
+  // here. The frontend never judges by provider name.
+  const supported = useMemo(() => mounts.filter((m) => m.caps.supportsShareList), [mounts])
+  const selected = useMemo(
+    () => supported.find((m) => m.id === selectedMountId) ?? supported[0] ?? null,
+    [supported, selectedMountId],
+  )
+
+  // Per-mount load state: switching mounts resets all three, so
+  // one mount's error or empty list never leaks into another's.
+  const [shares, setShares] = useState<SharedFile[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const [revoking, setRevoking] = useState(false)
+  // Revoke is a two-step confirm in a modal (Demo v8's
+  // delete-group confirm shape: .dialog-backdrop + .dialog +
+  // .dialog-actions, danger confirm on the right).
+  const [confirmTarget, setConfirmTarget] = useState<SharedFile | null>(null)
+  const [closing, requestClose, resetClosing] = useClosing(() => setConfirmTarget(null))
+
+  // Load whenever the selected mount changes (or a retry asks
+  // for it again). The effect reads selected?.id only — the
+  // Mount object identity changes every App render.
+  const selectedId = selected?.id ?? null
+  useEffect(() => {
+    if (!selectedId) {
+      setShares(null)
+      setLoading(false)
+      setError(null)
+      return
+    }
+    let cancelled = false
+    setLoading(true)
+    setShares(null)
+    setError(null)
+    api
+      .listShares(selectedId)
+      .then((rows) => {
+        if (cancelled) return
+        setShares(rows)
+        setLoading(false)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        // 人话上屏，原始错误进 console（v0.25.0 收口规则）。
+        console.error('[shares] list failed', selectedId, e)
+        setError(friendlyError(e))
+        setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, reloadNonce])
+
+  const handleCopy = async (s: SharedFile) => {
+    try {
+      await navigator.clipboard.writeText(s.url)
+      onToast('链接已复制')
+    } catch {
+      onToast('复制失败：浏览器不允许访问剪贴板。')
+    }
+  }
+
+  const handleRevoke = async () => {
+    if (!selected || !confirmTarget || revoking) return
+    setRevoking(true)
+    try {
+      await api.revokeShare(selected.id, confirmTarget.ref)
+      setShares((prev) => (prev ?? []).filter((x) => x.ref !== confirmTarget.ref))
+      setConfirmTarget(null)
+      onToast('分享链接已撤销。')
+    } catch (e) {
+      // 行留着：撤销没成功，列表不动，只报人话。
+      console.error('[shares] revoke failed', selected.id, confirmTarget.ref, e)
+      setConfirmTarget(null)
+      onToast(friendlyError(e))
+    } finally {
+      setRevoking(false)
+    }
+  }
+
+  const openConfirm = (s: SharedFile) => {
+    resetClosing()
+    setConfirmTarget(s)
+  }
+
+  return (
+    <div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+        <h1 style={{ margin: 0 }}>分享</h1>
+        <span style={{ flex: 1 }} />
+        {selected && <span className="muted" style={{ fontSize: 13 }}>{selected.displayName}</span>}
+      </div>
+
+      {supported.length === 0 ? (
+        <div className="empty">
+          <h2>还没有支持列出分享的网盘</h2>
+          <p>目前只有 Dropbox 和 pCloud 支持在这里列出全部分享链接。其他网盘的分享链接可以在文件详情里查看和撤销。</p>
+        </div>
+      ) : loading ? (
+        <div style={{ display: 'grid', gap: 8 }}>
+          {[0, 1, 2, 3].map((i) => (
+            <Skeleton key={i} height={36} />
+          ))}
+        </div>
+      ) : error ? (
+        <div>
+          <div className="error-box">{error}</div>
+          <button className="btn" onClick={() => setReloadNonce((n) => n + 1)}>
+            重试
+          </button>
+        </div>
+      ) : shares !== null && shares.length === 0 ? (
+        <div className="empty">
+          <h2>这个网盘还没有分享</h2>
+          <p>在文件浏览里选中文件、点详情中的“生成分享链接”，分享就会出现在这里。</p>
+        </div>
+      ) : (
+        shares && (
+          <table className="file-table">
+            <thead>
+              <tr>
+                <th>文件名</th>
+                <th>链接</th>
+                <th>状态</th>
+                <th>有效期</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shares.map((s) => {
+                const expired = isExpired(s)
+                return (
+                  <tr key={s.ref} style={{ cursor: 'default' }}>
+                    <td>
+                      <span className="row-name">
+                        <FileTypeIcon name={s.name} isDir={s.isDir} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={s.name}>
+                          {s.name}
+                        </span>
+                      </span>
+                    </td>
+                    <td style={{ maxWidth: 0 }}>
+                      <a
+                        href={s.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={s.url}
+                        style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      >
+                        {s.url}
+                      </a>
+                    </td>
+                    <td>
+                      <span className={`badge ${expired ? 'badge-red' : 'badge-green'}`}>{expired ? '已过期' : '有效'}</span>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{s.expiresAt ? formatTime(s.expiresAt) : '—'}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <button className="btn btn-sm" onClick={() => void handleCopy(s)}>
+                        复制链接
+                      </button>{' '}
+                      {selected?.caps.supportsRevokeShare && (
+                        <button className="btn btn-sm" onClick={() => openConfirm(s)}>
+                          撤销
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )
+      )}
+
+      {confirmTarget && (
+        <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+          <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+            <h1>撤销分享？</h1>
+            <p style={{ margin: '0 0 8px' }}>
+              撤销后，“{confirmTarget.name}”的这个分享链接就打不开了，别人手里的链接也会失效。
+            </p>
+            <p className="muted" style={{ margin: '0 0 12px' }}>文件本身不受影响，只删链接。</p>
+            <div className="dialog-actions">
+              <button className="btn" disabled={revoking} onClick={requestClose}>
+                取消
+              </button>
+              <button className="btn-danger" disabled={revoking} onClick={() => void handleRevoke()}>
+                {revoking ? '撤销中…' : '确认撤销'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

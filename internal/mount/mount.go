@@ -19,6 +19,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -232,6 +233,12 @@ type Service struct {
 	// mountOp serializes volume mount/unmount operations so two
 	// switch taps cannot race a mount against an unmount.
 	mountOp sync.Mutex
+	// mountCancel cancels the in-flight mount op (guarded by
+	// mu; nil when no mount is running). mountGen counts mount
+	// runs, so a run's exit only clears its own cancel handle —
+	// a newer run's handle is never cleared by an older run.
+	mountCancel context.CancelFunc
+	mountGen    uint64
 
 	cache    *mountCache
 	uploader *uploader
@@ -502,6 +509,43 @@ func (s *Service) Retry(ctx context.Context, mountID string) error {
 	return s.setEnabled(ctx, mountID, true, false)
 }
 
+// cancelMountOp cancels the in-flight mount op, if any. It
+// never blocks on the mount itself (it takes no mountOp): the
+// run observes the cancel and resets the state on its own way
+// out.
+func (s *Service) cancelMountOp() {
+	s.mu.Lock()
+	cancel := s.mountCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// CancelMount aborts an in-flight mount ("挂载中") and switches
+// every mount it was mounting off, so the volume lands in
+// "未挂载" and the switches can be turned on again. It is a
+// no-op when nothing is mounting — in particular it never
+// touches a volume that is already mounted. (The switch itself
+// is disabled while mounting, so the frontend's cancel button
+// calls this instead of SetEnabled.)
+func (s *Service) CancelMount() {
+	s.mu.Lock()
+	if s.volumeState != StateMounting {
+		s.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(s.enabled))
+	for id := range s.enabled {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	s.cancelMountOp()
+	for _, id := range ids {
+		_ = s.disable(id)
+	}
+}
+
 // RestoreEnabled re-applies the persisted switches after the
 // startup mount load finishes: every mount with mount_enabled=1
 // is enabled again. A failure only fails that mount (switch
@@ -524,6 +568,10 @@ func (s *Service) RestoreEnabled(ctx context.Context) {
 // force-unmounts before re-mounting.
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.Stop()
+	// A mount that is still in flight must not complete after
+	// the service stopped: cancel it — a late server is
+	// unmounted by runMount instead of being adopted.
+	s.cancelMountOp()
 	_ = s.FlushDirty(flushTimeout)
 	s.mu.Lock()
 	open := s.cache.openTotal()
@@ -622,24 +670,73 @@ func (s *Service) ensureVolume() {
 	}
 	s.volumeState = StateMounting
 	s.volumeErr = ""
+	// The mount op gets its own cancel handle: a switch-off
+	// (or CancelMount) while the volume is still mounting must
+	// be able to interrupt it. The backend (go-fuse fs.Mount)
+	// takes no context, so the cancel is observed by runMount,
+	// which abandons a blocked backend call instead of adopting
+	// it (see mountWithCancel).
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mountGen++
+	gen := s.mountGen
+	s.mountCancel = cancel
 	s.mu.Unlock()
 	s.mountOp.Unlock()
-	go s.doMount()
+	go s.doMount(ctx, gen)
 }
 
 // doMount is the mount worker: driver pre-check, stale-volume
-// cleanup, then the real FUSE mount.
-func (s *Service) doMount() {
+// cleanup, then the real FUSE mount. It runs under mountOp;
+// when it returns, a cancelled run whose mounts were re-enabled
+// meanwhile restarts the volume — a tap that landed between the
+// cancel and the reset must not strand a mount in "mounting"
+// with the volume down.
+func (s *Service) doMount(ctx context.Context, gen uint64) {
 	s.mountOp.Lock()
-	defer s.mountOp.Unlock()
+	cancelled := s.runMount(ctx)
+	s.mountOp.Unlock()
 	s.mu.Lock()
-	if len(s.enabled) == 0 || s.volumeState != StateMounting {
+	if s.mountGen == gen {
+		s.mountCancel = nil
+	}
+	restart := cancelled && s.volumeState == StateUnmounted && len(s.enabled) > 0 && !s.stopped
+	s.mu.Unlock()
+	if restart {
+		s.ensureVolume()
+	}
+}
+
+// runMount does one mount attempt. It returns whether the run
+// was cancelled: a cancelled run leaves the volume Unmounted
+// (never Mounted, never stuck in Mounting), and the caller
+// restarts it when mounts are enabled again.
+func (s *Service) runMount(ctx context.Context) bool {
+	s.mu.Lock()
+	if s.volumeState != StateMounting {
+		// Someone else already settled the volume before this
+		// run started: nothing to do, and the state stands.
 		s.mu.Unlock()
-		return
+		return false
+	}
+	if len(s.enabled) == 0 || ctx.Err() != nil {
+		// The last mount was disabled (or CancelMount ran)
+		// before this run started: reset to Unmounted instead
+		// of leaving the volume stuck in Mounting — the
+		// original bug: this early return never reset the
+		// state, and ensureVolume then refused every re-mount
+		// (volumeState == Mounting returns early there too).
+		s.volumeState = StateUnmounted
+		s.volumeErr = ""
+		s.mu.Unlock()
+		return true
 	}
 	s.mu.Unlock()
 
 	drv := s.detectDriver()
+	if ctx.Err() != nil {
+		s.finishCancelled()
+		return true
+	}
 	if !drv.Installed {
 		s.mu.Lock()
 		s.volumeState = StateFailed
@@ -649,27 +746,44 @@ func (s *Service) doMount() {
 			s.merr[id] = drv.Detail
 		}
 		s.mu.Unlock()
-		return
+		return false
 	}
 	dir, err := MountPoint()
 	if err != nil {
 		s.failVolume(err.Error())
-		return
+		return false
 	}
 	// A previous crash leaves a stale volume at the mount
 	// point: force-unmount it first (best effort — if it
 	// fails, the mount below fails with a human reason).
 	s.forceUnmountStale(dir)
+	if ctx.Err() != nil {
+		s.finishCancelled()
+		return true
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		s.failVolume(fmt.Sprintf("建挂载点文件夹失败：%s", firstLine(err)))
-		return
+		return false
 	}
 	root := newRootNode(s)
-	server, err := s.backend.mount(dir, root, mountOptions())
+	server, err := s.mountWithCancel(ctx, dir, root)
 	if err != nil {
+		if errors.Is(err, errMountCancelled) {
+			s.finishCancelled()
+			return true
+		}
 		human, _ := ClassifyMountError(err)
 		s.failVolume(human)
-		return
+		return false
+	}
+	if ctx.Err() != nil {
+		// The mount finished in the same instant as the
+		// cancel: do not adopt it — take the volume straight
+		// back down instead of leaving a mounted volume no
+		// mount asked for.
+		_ = server.Unmount()
+		s.finishCancelled()
+		return true
 	}
 	s.mu.Lock()
 	s.server = server
@@ -681,6 +795,53 @@ func (s *Service) doMount() {
 		s.merr[id] = ""
 	}
 	s.mu.Unlock()
+	return false
+}
+
+// errMountCancelled is the mountWithCancel sentinel: the mount
+// op was cancelled while the backend call was still blocked.
+var errMountCancelled = errors.New("mount: 挂载已取消")
+
+// mountWithCancel runs the backend mount. go-fuse's fs.Mount
+// takes no context — it blocks in WaitMount until the kernel
+// answers — so a cancelled mount is abandoned here: the call
+// runs in a goroutine, and a server that shows up late (after
+// the cancel) is unmounted at once instead of being adopted,
+// so a cancelled mount can never leave a live volume behind.
+func (s *Service) mountWithCancel(ctx context.Context, dir string, root *rootNode) (volumeServer, error) {
+	type mountResult struct {
+		server volumeServer
+		err    error
+	}
+	resCh := make(chan mountResult, 1)
+	go func() {
+		server, err := s.backend.mount(dir, root, mountOptions())
+		resCh <- mountResult{server: server, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			if res := <-resCh; res.server != nil {
+				_ = res.server.Unmount()
+			}
+		}()
+		return nil, errMountCancelled
+	case res := <-resCh:
+		return res.server, res.err
+	}
+}
+
+// finishCancelled returns the volume to Unmounted after the
+// mount op was cancelled. Only a volume still in Mounting is
+// reset — a run that already settled (Mounted / Failed) keeps
+// its state.
+func (s *Service) finishCancelled() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.volumeState == StateMounting {
+		s.volumeState = StateUnmounted
+		s.volumeErr = ""
+	}
 }
 
 // failVolume records a volume-level mount failure.
@@ -701,34 +862,53 @@ func (s *Service) failVolume(reason string) {
 // afterClose), so an open editor is never cut off mid-save.
 func (s *Service) maybeUnmount() {
 	s.mu.Lock()
-	if s.volumeState != StateMounted || s.server == nil {
+	switch s.volumeState {
+	case StateMounting:
+		// A mount is still in flight (no server yet): cancel
+		// it. runMount's exit path resets the volume to
+		// Unmounted — the old code returned here without
+		// doing anything, which is how a disabled-while-
+		// mounting volume got stuck in Mounting forever.
+		cancel := s.mountCancel
 		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		return
-	}
-	if s.cache.openTotal() > 0 {
-		s.mu.Unlock()
-		return
-	}
-	s.volumeState = StateUnmounting
-	server := s.server
-	s.mu.Unlock()
-	go func() {
-		if err := server.Unmount(); err != nil {
-			s.mu.Lock()
-			// The volume is still there: report it instead
-			// of pretending it went away.
-			s.volumeState = StateMounted
-			s.volumeErr = "卸载失败：" + firstLine(err)
+	case StateMounted:
+		if s.server == nil {
 			s.mu.Unlock()
 			return
 		}
-		s.mu.Lock()
-		s.server = nil
-		s.root = nil
-		s.volumeState = StateUnmounted
-		s.volumeErr = ""
+		if s.cache.openTotal() > 0 {
+			s.mu.Unlock()
+			return
+		}
+		s.volumeState = StateUnmounting
+		server := s.server
 		s.mu.Unlock()
-	}()
+		go func() {
+			if err := server.Unmount(); err != nil {
+				s.mu.Lock()
+				// The volume is still there: report it instead
+				// of pretending it went away.
+				s.volumeState = StateMounted
+				s.volumeErr = "卸载失败：" + firstLine(err)
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Lock()
+			s.server = nil
+			s.root = nil
+			s.volumeState = StateUnmounted
+			s.volumeErr = ""
+			s.mu.Unlock()
+		}()
+		return
+	default:
+		s.mu.Unlock()
+		return
+	}
 }
 
 // afterClose runs when a file handle closes: with no mounts

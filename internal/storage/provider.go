@@ -141,6 +141,32 @@ type ShareRevoker interface {
 	RevokeShare(ctx context.Context, ref string) error
 }
 
+// SharedItem is one entry of a provider's list of shared files:
+// the file or folder a public link points at, the link itself,
+// and the real expiry when the provider reports one. Ref is the
+// driver-native ref of the item — a Dropbox path, or a pCloud
+// id ref ("f123" / "d456", see pcloud.resolve) — so the share
+// page can pass it back to RevokeShare or Browse. ExpiresAt is
+// zero when the provider reports no expiry: callers must say
+// "有效期未知", never assert "长期有效".
+type SharedItem struct {
+	Ref       string
+	Name      string
+	URL       string
+	ExpiresAt time.Time // zero = no expiry reported
+	IsDir     bool
+}
+
+// ShareLister is the optional interface for listing every shared
+// link on the account (v0.26.0, share page). Only drivers whose
+// API has a list-all-links call implement it (Dropbox
+// sharing/list_shared_links, pCloud /listpublinks); the rest
+// leave the share page's sidebar without that mount instead of
+// faking a list from per-file Share calls.
+type ShareLister interface {
+	ListShares(ctx context.Context) ([]SharedItem, error)
+}
+
 // Presigner is the optional presigned-URL interface: a short-lived
 // direct download URL the user can copy out of the app (the
 // Inspector's "预签名直链"). It is NOT DirectURLer: that one

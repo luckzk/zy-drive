@@ -10,6 +10,7 @@ export type Lang = 'zh' | 'en'
 const DICT = {
   browse: { zh: '文件浏览', en: 'Browse' },
   sync: { zh: '同步任务', en: 'Sync Jobs' },
+  shares: { zh: '分享', en: 'Shares' },
   settings: { zh: '设置', en: 'Settings' },
   searchPlaceholder: { zh: '搜索全部网盘的文件名… (Ctrl+K)', en: 'Search filenames across all drives… (Ctrl+K)' },
   drives: { zh: '网盘', en: 'Drives' },

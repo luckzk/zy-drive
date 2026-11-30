@@ -175,6 +175,14 @@ export interface Caps {
    */
   supportsRevokeShare: boolean;
   /**
+   * SupportsShareList is the list half of sharing: true only
+   * when the driver implements storage.ShareLister. Only
+   * Dropbox and pCloud have a list-all-links API call (v0.26.0,
+   * share page); the rest report false and stay out of the
+   * share page's sidebar.
+   */
+  supportsShareList: boolean;
+  /**
    * SupportsSearch means server-side search: the provider
    * answers the query itself. A driver whose Search is only a
    * client-side walk of a local tree (MEGA) reports false —
@@ -1044,6 +1052,23 @@ export interface ShareLink {
 }
 
 /**
+ * SharedFile is one listed share for the share page (v0.26.0):
+ * the file or folder a public link points at, the link itself,
+ * and the real expiry when the provider reports one ("" = the
+ * provider reported no expiry — the UI must say "有效期未知",
+ * never assert "长期有效"). Ref is the driver-native ref, so the
+ * page can pass it back to RevokeShare or Browse.
+ */
+export interface SharedFile {
+  ref: string;
+  name: string;
+  url: string;
+  /** RFC3339, "" = no expiry reported */
+  expiresAt?: string;
+  isDir: boolean;
+}
+
+/**
  * SyncDirection is the semantics of a sync job. They are written down
  * and frozen — "mirror" must never silently become "copy".
  */
@@ -1281,6 +1306,17 @@ export const DesktopService = {
    */
   builtinOAuthClientID: bind<[ProviderKind], string>("DesktopService.BuiltinOAuthClientID", (provider: ProviderKind) => [provider]),
   /**
+   * CancelMount aborts an in-flight mount ("挂载中") and switches
+   * every mount it was mounting off, so the volume lands in
+   * "未挂载" and the switches can be turned on again. No-op when
+   * nothing is mounting or the volume is already mounted. This
+   * is what the frontend's cancel button calls — the switch
+   * itself is disabled while mounting, so SetMountEnabled cannot
+   * cancel. (mygo.ts is regenerated from this type by the
+   * coordinator; do not hand-edit the generated client.)
+   */
+  cancelMount: bind<[], void>("DesktopService.CancelMount", () => []),
+  /**
    * CancelOAuth drops a pending authorization and frees its loopback
    * port at once (dialog closed, user gave up).
    */
@@ -1424,6 +1460,13 @@ export const DesktopService = {
   listMounts: bind<[], (Mount | null)[]>("DesktopService.ListMounts", () => []),
   /** ListProxies returns the saved per-mount proxy list (v0.18.0). */
   listProxies: bind<[], ProxyEntry[]>("DesktopService.ListProxies", () => []),
+  /**
+   * ListShares lists every shared link on one mount for the share
+   * page (v0.26.0). Only mounts whose driver implements
+   * storage.ShareLister offer this (Caps.SupportsShareList —
+   * Dropbox and pCloud only).
+   */
+  listShares: bind<[string], SharedFile[]>("DesktopService.ListShares", (mountID: string) => [mountID]),
   /** ListSyncJobs returns saved sync jobs (creation order). */
   listSyncJobs: bind<[], (SyncJob | null)[]>("DesktopService.ListSyncJobs", () => []),
   /**

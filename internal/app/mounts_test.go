@@ -1329,6 +1329,9 @@ type fakeMegaProvider struct {
 	// have something real to record (v0.22.0 test double for the
 	// Sharer + ShareRevoker app paths).
 	shares map[string]bool
+	// failListShares makes ListShares fail (v0.26.0 test double
+	// for the ShareLister app path).
+	failListShares bool
 }
 
 func newFakeMegaProvider(sid string) *fakeMegaProvider {

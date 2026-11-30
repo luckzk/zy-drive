@@ -24,6 +24,12 @@ type Caps struct {
 	// UI then shows the link with the "remove it on the web"
 	// note and never offers a dead revoke button.
 	SupportsRevokeShare bool `json:"supportsRevokeShare"`
+	// SupportsShareList is the list half of sharing: true only
+	// when the driver implements storage.ShareLister. Only
+	// Dropbox and pCloud have a list-all-links API call (v0.26.0,
+	// share page); the rest report false and stay out of the
+	// share page's sidebar.
+	SupportsShareList bool `json:"supportsShareList"`
 	// SupportsSearch means server-side search: the provider
 	// answers the query itself. A driver whose Search is only a
 	// client-side walk of a local tree (MEGA) reports false —

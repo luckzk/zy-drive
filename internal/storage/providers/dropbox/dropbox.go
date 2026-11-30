@@ -47,6 +47,10 @@ const (
 // Mount (never a per-type singleton): each account has its own token,
 // its own TokenSource and its own http client, so two Dropbox accounts
 // can never share state.
+//
+// ListShares implements storage.ShareLister (v0.26.0, share page).
+var _ storage.ShareLister = (*Provider)(nil)
+
 type Provider struct {
 	apiBase     string
 	contentBase string
@@ -115,6 +119,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        true,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
+		SupportsShareList:       true, // v0.26.0, share page
 		SupportsSearch:          true,
 		SupportsDelta:           true, // list_folder cursor + longpoll
 		SupportsThumbnail:       true,
@@ -782,6 +787,66 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 		}
 	}
 	return nil
+}
+
+// ListShares implements storage.ShareLister: list_shared_links
+// with no path lists every shared link on the account (v0.26.0,
+// share page). Pagination is followed with the cursor until
+// has_more is false, like search_v2. Expires is filled only when
+// the link reports one — an absent or unparsable value leaves
+// ExpiresAt zero, never a guessed expiry. Ref is the link's
+// path_lower (the driver-native ref); a link without one falls
+// back to "/"+name so the entry stays addressable.
+func (p *Provider) ListShares(ctx context.Context) ([]storage.SharedItem, error) {
+	type dbxLink struct {
+		Tag       string  `json:".tag"`
+		Name      string  `json:"name"`
+		PathLower string  `json:"path_lower"`
+		URL       string  `json:"url"`
+		Expires   *string `json:"expires,omitempty"`
+	}
+	var out []storage.SharedItem
+	var cursor string
+	for {
+		arg := map[string]any{}
+		if cursor != "" {
+			arg["cursor"] = cursor
+		}
+		var list struct {
+			Links   []dbxLink `json:"links"`
+			HasMore bool      `json:"has_more"`
+			Cursor  string    `json:"cursor"`
+		}
+		if err := p.rpc(ctx, "ListShares", "/2/sharing/list_shared_links", arg, &list); err != nil {
+			return nil, err
+		}
+		for _, l := range list.Links {
+			if l.URL == "" {
+				continue
+			}
+			ref := l.PathLower
+			if ref == "" {
+				ref = "/" + l.Name
+			}
+			item := storage.SharedItem{
+				Ref:   ref,
+				Name:  l.Name,
+				URL:   l.URL,
+				IsDir: l.Tag == "folder",
+			}
+			if l.Expires != nil && *l.Expires != "" {
+				if exp, err := time.Parse(time.RFC3339, *l.Expires); err == nil {
+					item.ExpiresAt = exp
+				}
+			}
+			out = append(out, item)
+		}
+		if !list.HasMore {
+			break
+		}
+		cursor = list.Cursor
+	}
+	return out, nil
 }
 
 // DirectURL implements storage.DirectURLer via get_temporary_link:

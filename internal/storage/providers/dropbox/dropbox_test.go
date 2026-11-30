@@ -86,6 +86,11 @@ type mockFS struct {
 	// returns, so the fallback's link choice can be pinned.
 	failListSharedLinks bool
 	listLinksOverride   []map[string]any
+	// listLinksPages serves list_shared_links in pages for the
+	// ListShares test (v0.26.0): page 0 answers the first call,
+	// page 1 the call carrying the cursor, and so on. It takes
+	// precedence over listLinksOverride.
+	listLinksPages [][]map[string]any
 }
 
 func newMockFS() *mockFS {
@@ -481,6 +486,23 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "internal_error/")
 			return
 		}
+		if m.listLinksPages != nil {
+			idx := 0
+			if c, ok := arg["cursor"].(string); ok && c != "" {
+				_, _ = fmt.Sscanf(c, "page-%d", &idx)
+				idx--
+			}
+			if idx < 0 || idx >= len(m.listLinksPages) {
+				idx = len(m.listLinksPages) - 1
+			}
+			hasMore := idx+1 < len(m.listLinksPages)
+			cursor := ""
+			if hasMore {
+				cursor = fmt.Sprintf("page-%d", idx+2)
+			}
+			writeJSON(w, map[string]any{"links": m.listLinksPages[idx], "has_more": hasMore, "cursor": cursor})
+			return
+		}
 		if m.listLinksOverride != nil {
 			writeJSON(w, map[string]any{"links": m.listLinksOverride, "has_more": false})
 			return
@@ -687,6 +709,77 @@ func TestDropboxShareFallbackPrefersMatchingLink(t *testing.T) {
 	}
 	if second.URL != "https://dl.dropboxusercontent.com/s/matching" {
 		t.Fatalf("second Share: got %q, want the no-expiry public link", second.URL)
+	}
+}
+
+// TestDropboxListShares: list_shared_links with no path lists
+// every shared link (v0.26.0, share page) — a file with an
+// expiry, a file without one, and a folder — and pagination is
+// followed to the last page. Ref is the link's path_lower.
+func TestDropboxListShares(t *testing.T) {
+	fs := newMockFS()
+	fs.listLinksPages = [][]map[string]any{
+		{{"url": "https://dl.dropboxusercontent.com/s/a", ".tag": "file",
+			"name": "a.txt", "path_lower": "/a.txt", "expires": "2027-01-15T00:00:00Z"}},
+		{{"url": "https://dl.dropboxusercontent.com/s/b", ".tag": "file",
+			"name": "b.txt", "path_lower": "/docs/b.txt"},
+			{"url": "https://dl.dropboxusercontent.com/s/f", ".tag": "folder",
+				"name": "photos", "path_lower": "/photos"}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	items, err := p.ListShares(t.Context())
+	if err != nil {
+		t.Fatalf("ListShares: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("ListShares: got %d items, want 3 (both pages)", len(items))
+	}
+	byRef := map[string]storage.SharedItem{}
+	for _, it := range items {
+		byRef[it.Ref] = it
+	}
+	a := byRef["/a.txt"]
+	if a.Name != "a.txt" || a.URL != "https://dl.dropboxusercontent.com/s/a" || a.IsDir {
+		t.Fatalf("a.txt item: got %+v", a)
+	}
+	if a.ExpiresAt.Format("2006-01-02") != "2027-01-15" {
+		t.Fatalf("a.txt ExpiresAt: got %v, want 2027-01-15", a.ExpiresAt)
+	}
+	b := byRef["/docs/b.txt"]
+	if b.Name != "b.txt" || b.URL != "https://dl.dropboxusercontent.com/s/b" || b.IsDir {
+		t.Fatalf("b.txt item: got %+v", b)
+	}
+	if !b.ExpiresAt.IsZero() {
+		t.Fatalf("b.txt ExpiresAt: got %v, want zero (no expires in the response)", b.ExpiresAt)
+	}
+	f := byRef["/photos"]
+	if f.Name != "photos" || f.URL != "https://dl.dropboxusercontent.com/s/f" || !f.IsDir {
+		t.Fatalf("photos item: got %+v", f)
+	}
+	if !f.ExpiresAt.IsZero() {
+		t.Fatalf("photos ExpiresAt: got %v, want zero (no expires in the response)", f.ExpiresAt)
+	}
+}
+
+// TestDropboxListSharesFailure: a failing list_shared_links
+// must fail the list, not return an empty list as if nothing
+// were shared.
+func TestDropboxListSharesFailure(t *testing.T) {
+	fs := newMockFS()
+	fs.failListSharedLinks = true
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	if _, err := p.ListShares(t.Context()); err == nil {
+		t.Fatal("ListShares with a failing list_shared_links must fail")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/mount"
 )
 
 // TestSaveMountEnabledPersists verifies the FUSE switch
@@ -83,5 +84,16 @@ func TestSettingsMountCacheLimitGB(t *testing.T) {
 	s.MountCacheLimitGB = 7
 	if err := a.SaveSettings(s); err == nil {
 		t.Fatalf("SaveSettings(7) should reject a non-tier value")
+	}
+}
+
+// TestCancelMountNoopAtAppLayer: App.CancelMount with nothing
+// mounting is a safe no-op (delegation through to the mount
+// service); the volume stays unmounted.
+func TestCancelMountNoopAtAppLayer(t *testing.T) {
+	a := newTestApp(t)
+	a.CancelMount()
+	if got := a.GetMountStatus().State; got != mount.StateUnmounted {
+		t.Fatalf("state = %s, want %s", got, mount.StateUnmounted)
 	}
 }

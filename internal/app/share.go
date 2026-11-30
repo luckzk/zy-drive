@@ -12,7 +12,8 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
-// share.go — share links + presigned URLs (v0.22.0).
+// share.go — share links + presigned URLs (v0.22.0) and the
+// share page's list of shared files (v0.26.0).
 //
 // The Inspector offers these only where Caps says so
 // (SupportsShare / SupportsPresignedURL), and the backend
@@ -122,6 +123,53 @@ func (a *App) RevokeShare(ctx context.Context, mountID, ref string) error {
 		return fmt.Errorf("app: %s", humanCloudError("撤销分享链接", providerKindOf(a, mountID), err))
 	}
 	return nil
+}
+
+// SharedFile is one listed share for the share page (v0.26.0):
+// the file or folder a public link points at, the link itself,
+// and the real expiry when the provider reports one ("" = the
+// provider reported no expiry — the UI must say "有效期未知",
+// never assert "长期有效"). Ref is the driver-native ref, so the
+// page can pass it back to RevokeShare or Browse.
+type SharedFile struct {
+	Ref       string `json:"ref"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	ExpiresAt string `json:"expiresAt,omitempty"` // RFC3339, "" = no expiry reported
+	IsDir     bool   `json:"isDir"`
+}
+
+// ListShares lists every shared link on one mount. Only mounts
+// whose driver implements storage.ShareLister offer this
+// (Caps.SupportsShareList — Dropbox and pCloud only); anything
+// else gets a plain-language "not supported" instead of a
+// half-built list. Failures are reported in plain language only:
+// the raw provider error is logged and the UI gets
+// humanCloudError's wording, never the raw English text.
+func (a *App) ListShares(ctx context.Context, mountID string) ([]SharedFile, error) {
+	p, err := a.ProviderFor(mountID)
+	if err != nil {
+		log.Printf("share: ListShares mount=%s: %v", mountID, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("列出已分享文件", providerKindOf(a, mountID), err))
+	}
+	l, ok := p.(storage.ShareLister)
+	if !ok {
+		return nil, fmt.Errorf("app: 这个网盘不支持列出已分享文件")
+	}
+	items, err := l.ListShares(ctx)
+	if err != nil {
+		log.Printf("share: ListShares mount=%s: %v", mountID, err)
+		return nil, fmt.Errorf("app: %s", humanCloudError("列出已分享文件", providerKindOf(a, mountID), err))
+	}
+	out := make([]SharedFile, 0, len(items))
+	for _, it := range items {
+		sf := SharedFile{Ref: it.Ref, Name: it.Name, URL: it.URL, IsDir: it.IsDir}
+		if !it.ExpiresAt.IsZero() {
+			sf.ExpiresAt = it.ExpiresAt.Format(time.RFC3339)
+		}
+		out = append(out, sf)
+	}
+	return out, nil
 }
 
 // PresignedURL mints a short-lived direct download URL for one

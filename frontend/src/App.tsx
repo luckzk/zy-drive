@@ -31,6 +31,7 @@ import CommandPalette, { type PaletteResult } from './components/CommandPalette'
 import AddMountDialog from './components/AddMountDialog'
 import ExitDialog from './components/ExitDialog'
 import SyncJobsPage from './pages/SyncJobs'
+import SharesPage from './pages/Shares'
 import SettingsPage from './pages/Settings'
 
 function applyTheme(theme: string) {
@@ -373,10 +374,32 @@ export default function App() {
 
   const activeMount = mounts.find((m) => m.id === activeMountId) ?? null
 
+  // v0.26.0：分享页的页内选中盘。Sidebar 在 App 外面，所以这
+  // 个状态只能放在 App 层——但它与浏览的 activeMountId 完全
+  // 隔离：它只决定分享页列哪张盘，绝不改文件浏览的盘。
+  const [sharesMountId, setSharesMountId] = useState<string | null>(null)
+
+  // 进分享页时页内选中默认 = 当前全局 activeMount（离开再回
+  // 来重新取一次）；其他页照常。
+  const navigate = useCallback((p: Page) => {
+    if (p === 'shares') setSharesMountId(activeMountIdRef.current)
+    setPage(p)
+  }, [])
+
   const selectMount = (m: Mount) => {
     setSearchTarget(null)
     setActiveMount(m.id)
     setPage('browse')
+  }
+
+  // v0.26.0：侧栏点盘的路由。分享页里只切页内选中，不跳页、
+  // 不动浏览的盘（绝不复用上面的 selectMount）；其他页照常。
+  const handleSelectMount = (m: Mount) => {
+    if (page === 'shares') {
+      setSharesMountId(m.id)
+      return
+    }
+    selectMount(m)
   }
 
   // #4: open a search result instead of just switching to its
@@ -489,11 +512,14 @@ export default function App() {
           lang={lang}
           loading={loading}
           mountsLoading={mountsLoading}
-          onNavigate={setPage}
+          onNavigate={navigate}
           mounts={mounts}
           quotas={quotas}
           activeMountId={activeMountId}
-          onSelectMount={selectMount}
+          onSelectMount={handleSelectMount}
+          // v0.26.0：分享页的侧栏只列支持列分享的盘
+          // （caps.supportsShareList：Dropbox、pCloud）。
+          mountFilter={page === 'shares' ? (m: Mount) => m.caps.supportsShareList : undefined}
           agentStatus={agentStatus}
           onGroupsChanged={() => void loadMounts()}
           onAddMount={() => setShowAddMount(true)}
@@ -504,8 +530,6 @@ export default function App() {
           onMountsReordered={(next) => setMounts(next)}
           syncJobCount={syncJobCount}
           volumeStatus={volumeStatus}
-          onToast={pushToast}
-          onVolumeStatusRefresh={() => void loadVolumeStatus()}
         />
 
         <main style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -555,6 +579,11 @@ export default function App() {
                 <SyncJobsPage mounts={mounts} agents={agents} onRan={() => void loadTransfers()} />
               </div>
             )}
+            {page === 'shares' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+                <SharesPage mounts={mounts} selectedMountId={sharesMountId} onToast={pushToast} />
+              </div>
+            )}
             {page === 'settings' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
                 <SettingsPage
@@ -566,6 +595,12 @@ export default function App() {
                   onReauth={openReauth}
                   onAddMount={() => setShowAddMount(true)}
                   onMountsChanged={() => void loadMounts()}
+                  // v0.26.0：挂载开关在设置 → 挂载专页，卷状态
+                  // 读这里的 2 秒轮询（同一来源）；点开关后立即
+                  // 重读，失败的人话原因进 Toast。
+                  volumeStatus={volumeStatus}
+                  onVolumeStatusRefresh={loadVolumeStatus}
+                  onToast={pushToast}
                 />
               </div>
             )}

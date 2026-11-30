@@ -57,8 +57,9 @@ func TestDriverConstruction(t *testing.T) {
 // can be built without network access (placeholder credentials
 // only — New validates presence, it never dials out) and asserts
 // Caps.SupportsVersions / SupportsServerSideCopy / SupportsShare /
-// SupportsRevokeShare / SupportsPresignedURL match the Versioner /
-// Copier / Sharer / ShareRevoker / Presigner implementations.
+// SupportsRevokeShare / SupportsShareList / SupportsPresignedURL
+// match the Versioner / Copier / Sharer / ShareRevoker /
+// ShareLister / Presigner implementations.
 // MEGA is the exception: its New logs in over the network, so it
 // cannot be built here; its match is covered by
 // contracttest.Run against the fake client in the mega package
@@ -147,6 +148,20 @@ func TestCapsMatchInterfacesAllDrivers(t *testing.T) {
 	for _, name := range []string{"s3", "local"} {
 		if drivers[name].Caps().SupportsRevokeShare {
 			t.Fatalf("%s must NOT advertise SupportsRevokeShare (it implements no ShareRevoker)", name)
+		}
+	}
+	// v0.26.0: listing all shared links is real on Dropbox and
+	// pCloud only (they have a list-all-links API call); the
+	// other sharers have no such call, so they stay out of the
+	// share page's sidebar instead of faking a list.
+	for _, name := range []string{"dropbox", "pcloud"} {
+		if !drivers[name].Caps().SupportsShareList {
+			t.Fatalf("%s must advertise SupportsShareList (it implements ShareLister)", name)
+		}
+	}
+	for _, name := range []string{"box", "drime", "drive", "onedrive", "s3", "local"} {
+		if drivers[name].Caps().SupportsShareList {
+			t.Fatalf("%s must NOT advertise SupportsShareList (it implements no ShareLister)", name)
 		}
 	}
 }

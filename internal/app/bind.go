@@ -546,6 +546,14 @@ func (s *DesktopService) RevokeShare(ctx context.Context, mountID, ref string) e
 	return s.app.RevokeShare(ctx, mountID, ref)
 }
 
+// ListShares lists every shared link on one mount for the share
+// page (v0.26.0). Only mounts whose driver implements
+// storage.ShareLister offer this (Caps.SupportsShareList —
+// Dropbox and pCloud only).
+func (s *DesktopService) ListShares(ctx context.Context, mountID string) ([]SharedFile, error) {
+	return s.app.ListShares(ctx, mountID)
+}
+
 // PresignedURL mints a short-lived direct download URL for one
 // file, with its real expiry (v0.22.0). Only mounts whose driver
 // implements storage.Presigner offer this
@@ -627,6 +635,18 @@ func (s *DesktopService) GetMountStatus() mount.VolumeStatus {
 // at once (already-open files keep working until closed).
 func (s *DesktopService) SetMountEnabled(ctx context.Context, mountID string, enabled bool) error {
 	return s.app.SetMountEnabled(ctx, mountID, enabled)
+}
+
+// CancelMount aborts an in-flight mount ("挂载中") and switches
+// every mount it was mounting off, so the volume lands in
+// "未挂载" and the switches can be turned on again. No-op when
+// nothing is mounting or the volume is already mounted. This
+// is what the frontend's cancel button calls — the switch
+// itself is disabled while mounting, so SetMountEnabled cannot
+// cancel. (mygo.ts is regenerated from this type by the
+// coordinator; do not hand-edit the generated client.)
+func (s *DesktopService) CancelMount() {
+	s.app.CancelMount()
 }
 
 // GetMountCacheInfo reports the mount cache (size, file count,

@@ -23,7 +23,7 @@ import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
 import { mountStatusLabel } from '../lib/format'
 import QuotaBar from './QuotaBar'
 
-export type Page = 'browse' | 'sync' | 'settings'
+export type Page = 'browse' | 'sync' | 'shares' | 'settings'
 
 const UNGROUPED = ''
 
@@ -45,11 +45,15 @@ export default function Sidebar({
   onMountsReordered,
   syncJobCount,
   // v0.19.0：FUSE 挂载卷状态（App 每 2 秒轮询 GetMountStatus）。
-  // 为 null 时（开发壳里没后端）开关按 Mount.mountEnabled 的
-  // 保存值显示，轮询恢复后以卷状态为准。
+  // 为 null 时（开发壳里没后端）卡片 meta 行只显示授权状态，
+  // 不写挂载态。v0.26.0：挂载开关搬去设置页后，Sidebar 不再
+  // 调 setMountEnabled，volumeStatus 只给状态词用。
   volumeStatus,
-  onToast,
-  onVolumeStatusRefresh,
+  // v0.26.0：分享页只列支持列分享的盘（caps.supportsShareList）。
+  // 传了它就只渲染通过的盘（分组、计数、分组头点选都按可见
+  // 的算），没传就是全部——浏览页不受影响。拖拽排序在过滤
+  // 时禁用：按可见子集算出的新顺序回写会丢掉被滤掉的盘。
+  mountFilter,
 }: {
   page: Page
   lang: Lang
@@ -76,8 +80,7 @@ export default function Sidebar({
   // 不渲染——绝不编一个数字。
   syncJobCount?: number
   volumeStatus?: VolumeStatus | null
-  onToast?: (message: string) => void
-  onVolumeStatusRefresh?: () => void
+  mountFilter?: (m: Mount) => boolean
 }) {
   const [extraGroups, setExtraGroups] = useState<string[]>([])
   const [newGroupName, setNewGroupName] = useState('')
@@ -431,6 +434,9 @@ export default function Sidebar({
   }
 
   const onMountPointerDown = (m: Mount) => (e: React.PointerEvent) => {
+    // v0.26.0：过滤时（分享页）禁用长按拖拽排序——按可见子集
+    // 算出的新顺序回写会丢掉被滤掉的盘。单击选盘不受影响。
+    if (mountFilter) return
     if (e.button !== 0) return
     if ((e.target as HTMLElement).closest('.mount-side-actions')) return
     if (dragRef.current) return
@@ -572,41 +578,22 @@ export default function Sidebar({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  // v0.19.0 挂载开关：每张可挂载卡片上常显一个缩小版 Switch
-  // （开 = 品牌绿）。开关显隐只看 Mount.caps.supportsMount
-  // （后端只在 Drive / Dropbox / OneDrive 置 true），前端绝
-  // 不按 provider 名自己判断；能力缺失就隐藏，不置灰。
-  // toggling 是正在点开关的那一盘：后端没回之前开关禁用，
-  // 绝不出现点了没反应的静默状态；entry.state 是卷状态里
-  // 的 live 状态（mounting / unmounting 时同样转圈禁用）。
-  const [toggling, setToggling] = useState<Record<string, boolean>>({})
+  // v0.19.0：卷状态里的这一盘（没有卷状态时为 undefined）。
+  // v0.26.0：挂载开关搬去了设置 → 挂载专页，这里只留 meta
+  // 行的状态词（· 已挂载 / 挂载中… / 未挂载），开关本身不
+  // 再渲染；mountEntry 只给状态词与失败红字用。
   const mountEntry = (id: string): MountEntryStatus | undefined =>
     volumeStatus?.mounts?.find((e) => e.mountId === id)
-  const toggleMount = async (m: Mount, next: boolean) => {
-    if (toggling[m.id]) return
-    setToggling((prev) => ({ ...prev, [m.id]: true }))
-    try {
-      // SetMountEnabled 拒绝时（盘还没加载好、授权过期）后端
-      // 给人话原因：Toast + 卡片红字（下一轮轮询把 error 写
-      // 进卡片），不静默失败。
-      await api.setMountEnabled(m.id, next)
-      onVolumeStatusRefresh?.()
-    } catch (e) {
-      onToast?.(friendlyError(e))
-    } finally {
-      setToggling((prev) => {
-        const nextToggling = { ...prev }
-        delete nextToggling[m.id]
-        return nextToggling
-      })
-    }
-  }
 
-  const groupsInUse = Array.from(new Set(mounts.map((m) => m.group ?? '')))
-  const allGroups = Array.from(new Set([...groupsInUse, ...extraGroups]))
+  // v0.26.0：mountFilter 生效时只渲染通过的盘；分组、计数、
+  // 分组头点选都按可见的算。空的 session-only 分组在过滤时
+  // 不占位置（只留有可见成员的分组）。
+  const visibleMounts = mountFilter ? mounts.filter(mountFilter) : mounts
+  const groupsInUse = Array.from(new Set(visibleMounts.map((m) => m.group ?? '')))
+  const allGroups = mountFilter ? groupsInUse : Array.from(new Set([...groupsInUse, ...extraGroups]))
   const orderedGroups = [...allGroups.filter((g) => g !== UNGROUPED).sort(), ...(allGroups.includes(UNGROUPED) ? [UNGROUPED] : [])]
   const groupLabel = (g: string) => (g === UNGROUPED ? '未分组' : g)
-  const mountsOf = (g: string) => mounts.filter((m) => (m.group ?? '') === g)
+  const mountsOf = (g: string) => visibleMounts.filter((m) => (m.group ?? '') === g)
 
   const createGroup = () => {
     const name = newGroupName.trim()
@@ -625,7 +612,9 @@ export default function Sidebar({
     setBusy(true)
     setError(null)
     try {
-      for (const m of mountsOf(oldName)) await api.updateMountGroup(m.id, name)
+      // 全量 mounts，不是 mountsOf：过滤时只改可见的盘会把
+      // 分组改劈叉（一半新名一半旧名）。
+      for (const m of mounts.filter((x) => (x.group ?? '') === oldName)) await api.updateMountGroup(m.id, name)
       setExtraGroups(extraGroups.map((g) => (g === oldName ? name : g)))
       setRenaming(null)
       onGroupsChanged()
@@ -637,7 +626,8 @@ export default function Sidebar({
   }
 
   const commitDelete = async (g: string) => {
-    const members = mountsOf(g)
+    // 同 commitRename：按全量 mounts 算成员，过滤时不丢盘。
+    const members = mounts.filter((m) => (m.group ?? '') === g)
     let dest = migrateTo
     if (members.length > 0) {
       if (dest === '__new__') {
@@ -665,7 +655,7 @@ export default function Sidebar({
   return (
     <aside ref={sidebarRef} className={`sidebar${dragMountId ? ' dragging' : ''}`}>
       <nav>
-        {(['browse', 'sync'] as const).map((p, i) => (
+        {(['browse', 'sync', 'shares'] as const).map((p, i) => (
           <button
             key={p}
             className={`nav-item nav-enter${page === p ? ' active' : ''}`}
@@ -733,6 +723,14 @@ export default function Sidebar({
               还没有网盘，点上面网盘旁边的 + 添加一个才能浏览和同步。
             </p>
           )}
+        </div>
+      ) : visibleMounts.length === 0 ? (
+        // v0.26.0：过滤后一张盘都没留下（分享页、且没有
+        // Dropbox/pCloud）。主区有完整空态，这里只留一行弱提示。
+        <div style={{ padding: '4px 4px 8px' }}>
+          <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>
+            没有支持列出分享的网盘。
+          </p>
         </div>
       ) : null}
       {/* 首屏加载时序（2026-11-25 修复）：骨架与网盘行绝不同时
@@ -846,11 +844,9 @@ export default function Sidebar({
             {members.map((m, mi) => {
               const st = mountStatusLabel(m.status)
               // v0.19.0：卷状态里的这一盘（没有卷状态时为
-              // undefined，开关按保存值 mountEnabled 显示）。
+              // undefined）。meta 行的状态词只看它。
               const entry = mountEntry(m.id)
               const mountable = m.caps.supportsMount
-              const switchOn = entry ? entry.enabled : m.mountEnabled
-              const mountBusy = Boolean(toggling[m.id]) || entry?.state === 'mounting' || entry?.state === 'unmounting'
               // v0.19.0 meta 行的挂载状态：可挂载的盘只写一个状态
               // 词——授权过期时写它（要去重新授权），其余写挂载态；
               // 失败原因太长，放下面单独的红字行。meta 绝不因挂载
@@ -889,7 +885,7 @@ export default function Sidebar({
                     onPointerDown={onMountPointerDown(m)}
                   >
                     <BrandLogo provider={m.provider} endpointHost={m.endpointHost} />
-                    <div style={{ flex: 1, minWidth: 0, paddingRight: mountable ? 44 : 28 }}>
+                    <div style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
                       <div className="mount-name" title={m.displayName}>
                         {m.displayName}
                       </div>
@@ -941,29 +937,12 @@ export default function Sidebar({
                       )}
                       <QuotaBar quota={quotas?.[m.id]} compact />
                     </div>
-                    {/* v0.19.0 右端操作列（tokens.css
-                        .mount-side-actions）：挂载开关常显在上
-                        （缩小版 Switch，开关本身就是操作，旁边
-                        不另加“挂载”按钮；挂载中/卸载中转圈并禁
-                        用）；刷新容量 + 移除在下、悬停才出现。
-                        点按不选中卡片、不触发长按拖拽。 */}
+                    {/* v0.26.0 右端操作列（tokens.css
+                        .mount-side-actions）：挂载开关已搬去
+                        设置 → 挂载专页，这里只剩刷新容量 + 移除
+                        （悬停才出现）。点按不选中卡片、不触发
+                        长按拖拽。 */}
                     <div className="mount-side-actions" onPointerDown={(e) => e.stopPropagation()}>
-                      {mountable && (
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={switchOn}
-                          aria-label={`${m.displayName}挂载开关`}
-                          className={`switch switch-sm${switchOn ? ' switch-on' : ''}${mountBusy ? ' switch-busy' : ''}`}
-                          disabled={mountBusy}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void toggleMount(m, !switchOn)
-                          }}
-                        >
-                          <span className="switch-knob" />
-                        </button>
-                      )}
                       <button
                         className="icon-btn mount-refresh mount-side-hover"
                         title="刷新全部容量"
@@ -1079,10 +1058,11 @@ export default function Sidebar({
 
       {/* 设置（v0.17.1）：从顶部导航移到左下角、Agent 卡片下方。
           与顶部导航项同一套 .nav-item 样式与激活态，stagger 序号
-          保持原来的 2（入场延迟不变）。 */}
+          是顶部三项之后（browse 0、sync 1、shares 2 → 这里 3，
+          入场延迟保持顺序）。 */}
       <button
         className={`nav-item nav-enter${page === 'settings' ? ' active' : ''}`}
-        style={staggerStyle(2)}
+        style={staggerStyle(3)}
         onClick={() => onNavigate('settings')}
         aria-current={page === 'settings' ? 'page' : undefined}
       >
