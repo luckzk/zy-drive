@@ -1032,7 +1032,7 @@ export interface Settings {
    */
   mountCacheLimitGB: number;
   /**
-   * Cross-mount live search (Settings → 通用， v0.21.0,
+   * Cross-mount live search (Settings → 搜索， v0.21.0,
    * roadmap §21): the master switch for live (server-side)
    * search across mounts. Off means every mount searches
    * only its local filename index. Default on. Stored as
@@ -1661,7 +1661,7 @@ export const DesktopService = {
   setMountEnabled: bind<[string, boolean], void>("DesktopService.SetMountEnabled", (mountID: string, enabled: boolean) => [mountID, enabled]),
   /**
    * SetMountSearchLive flips one mount's live-search switch
-   * (Settings → 通用 → "支持实时搜索的云盘", §21, v0.21.0). The
+   * (Settings → 搜索 → "支持实时搜索的云盘", §21, v0.21.0). The
    * switch is stored per mount ("search_live" in the mount's
    * config map, default on); local-only mounts (S3 / local / MEGA)
    * have no switch and ignore it.

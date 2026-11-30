@@ -28,7 +28,7 @@ import { FRONTEND_VERSION } from '../version'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { SectionIcon } from '../components/icons'
 
-type SettingsSection = 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount'
+type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount'
 
 // SectionHead — one Settings section's title row: flat-color-icons
 // glyph + 18px title (weight stays 400) + one-line description,
@@ -1055,7 +1055,7 @@ export default function SettingsPage({
   }
 
   // ---- 顶栏 tabs（Drime 式，v0.17.0） ----
-  // 八节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
+  // 九节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
   // 新内容按移动方向滑入（向右切：从右侧进；向左切：从左侧进），
   // 旧内容向反方向滑出；transform + opacity，350ms，40px，基础曲线
   // （220ms 太快看不到过渡，v0.17.1 放慢加长）。
@@ -1064,6 +1064,7 @@ export default function SettingsPage({
   // 未保存的编辑。
   const TABS: { id: SettingsSection; label: string }[] = [
     { id: 'general', label: t(lang, 'general') },
+    { id: 'search', label: '搜索' },
     { id: 'network', label: '网络' },
     { id: 'drives', label: t(lang, 'drives') },
     { id: 'sync', label: t(lang, 'syncDefaults') },
@@ -1109,7 +1110,7 @@ export default function SettingsPage({
         </div>
       )}
 
-      {/* 顶栏 tabs（Drime 式 pill 组）：八节按原顺序排；切 tab 只换
+      {/* 顶栏 tabs（Drime 式 pill 组）：九节按原顺序排；切 tab 只换
           下面一节的内容，节内行为（保存/测试/清理/Agent 操作）原样不动。 */}
       <div className="settings-tabs" role="tablist" aria-label="设置分类">
         {TABS.map((tb) => (
@@ -1207,13 +1208,39 @@ export default function SettingsPage({
               />
             )}
             {loginNote && openAtLogin !== null && <div className="hint">{loginNote}</div>}
-            {/* v0.21.0 跨盘实时搜索（roadmap §21）：总开关 + 每盘
+            <div style={{ marginBottom: 0, marginTop: 16 }}>
+              <button className="btn-primary" disabled={busy} onClick={() => void saveDraft(draft)}>
+                {t(lang, 'save')}
+              </button>
+            </div>
+          </>
+        )}
+        </section>
+      </div>
+
+      {/* ---- 搜索（v0.28.0：跨盘实时搜索从通用单开一节） ---- */}
+      <div
+        className={panelClass('search')}
+        role="tabpanel"
+        id="settings-panel-search"
+        aria-labelledby="settings-tab-search"
+        aria-hidden={activeTab !== 'search'}
+      >
+        <section className="settings-card">
+        <SectionHead section="search" title="跨盘实时搜索" desc="打开时，命令面板一次搜全部网盘：先问各家实时搜索，问不到的用本地文件名索引补。关了只搜本地索引。只搜文件名，不搜文件内容。" />
+        {settingsLoading || !draft ? (
+          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载搜索设置">
+            <Skeleton height={36} width="60%" />
+            <Skeleton height={36} width="40%" />
+          </div>
+        ) : (
+          <>
+            {/* v0.21.0 跨盘实时搜索（roadmap §21），v0.28.0 从通用搬到搜索单开一节：总开关 + 每盘
                 开关清单。总开关关了清单收起，只留一句说明，不留
                 死开关；S3 / 本地 / MEGA 没有服务端搜索，只写
                 “仅本地索引”，不给开关。 */}
             <Row
-              title="跨盘实时搜索"
-              desc="打开时，命令面板一次搜全部网盘：先问各家实时搜索，问不到的用本地文件名索引补。关了只搜本地索引。只搜文件名，不搜文件内容。"
+              title="总开关"
               control={<Switch checked={searchLive} onChange={() => void changeSearchLive(!searchLive)} label="跨盘实时搜索" />}
             >
               {!searchLive ? (
@@ -1255,11 +1282,6 @@ export default function SettingsPage({
                 </>
               )}
             </Row>
-            <div style={{ marginBottom: 0, marginTop: 16 }}>
-              <button className="btn-primary" disabled={busy} onClick={() => void saveDraft(draft)}>
-                {t(lang, 'save')}
-              </button>
-            </div>
           </>
         )}
         </section>

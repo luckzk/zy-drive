@@ -156,7 +156,7 @@ func (s *DesktopService) SearchAll(ctx context.Context, query string) (*SearchAl
 }
 
 // SetMountSearchLive flips one mount's live-search switch
-// (Settings → 通用 → "支持实时搜索的云盘", §21, v0.21.0). The
+// (Settings → 搜索 → "支持实时搜索的云盘", §21, v0.21.0). The
 // switch is stored per mount ("search_live" in the mount's
 // config map, default on); local-only mounts (S3 / local / MEGA)
 // have no switch and ignore it.

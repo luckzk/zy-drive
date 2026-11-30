@@ -234,7 +234,7 @@ export default function CommandPalette({
           {searching && <p className="muted">搜索中…</p>}
           {error && <div className="error-box">{error}</div>}
           {searched && !searching && !error && !masterLiveEnabled && (
-            <p className="muted">跨盘实时搜索已关，这次只搜了本地索引（设置 → 通用里可以打开）。</p>
+            <p className="muted">跨盘实时搜索已关，这次只搜了本地索引（设置 → 搜索里可以打开）。</p>
           )}
           {groups.map((g) => {
             const nodes = g.nodes ?? []

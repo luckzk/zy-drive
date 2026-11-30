@@ -70,7 +70,7 @@ type Settings struct {
 	// MB-denominated key and directory — the two caches never
 	// share a limit, a table or a folder.
 	MountCacheLimitGB int `json:"mountCacheLimitGB"`
-	// Cross-mount live search (Settings → 通用， v0.21.0,
+	// Cross-mount live search (Settings → 搜索， v0.21.0,
 	// roadmap §21): the master switch for live (server-side)
 	// search across mounts. Off means every mount searches
 	// only its local filename index. Default on. Stored as

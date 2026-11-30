@@ -44,6 +44,7 @@ import cancelIcon from '@iconify-icons/flat-color-icons/cancel'
 import fullTrashIcon from '@iconify-icons/flat-color-icons/full-trash'
 import checkmarkIcon from '@iconify-icons/flat-color-icons/checkmark'
 import refreshIcon from '@iconify-icons/flat-color-icons/refresh'
+import searchIcon from '@iconify-icons/flat-color-icons/search'
 import servicesIcon from '@iconify-icons/flat-color-icons/services'
 import infoIcon from '@iconify-icons/flat-color-icons/info'
 import type { ProviderKind } from '../mygo'
@@ -70,12 +71,12 @@ export function IconCheck({ size = 16 }: { size?: number }) {
 // SectionIcon — one flat-color-icons glyph per Settings section
 // (same icon family as the file manager, kept consistent):
 // general → settings, drives → folder, sync defaults →
-// synchronize, Agent → services, about → info. Network has no
-// globe/wifi in the installed flat-color-icons set, so it uses
-// the neutral line globe (IconGlobe) below; cache likewise uses a
-// neutral line database cylinder (IconDatabase), mount a neutral
-// line hard drive (IconHardDrive).
-export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount'; size?: number }) {
+// synchronize, search → search, Agent → services, about → info.
+// Network has no globe/wifi in the installed flat-color-icons set,
+// so it uses the neutral line globe (IconGlobe) below; cache
+// likewise uses a neutral line database cylinder (IconDatabase),
+// mount a neutral line hard drive (IconHardDrive).
+export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'search'; size?: number }) {
   if (section === 'network') return <IconGlobe size={size} />
   if (section === 'cache') return <IconDatabase size={size} />
   if (section === 'mount') return <IconHardDrive size={size} />
@@ -88,7 +89,9 @@ export function SectionIcon({ section, size = 20 }: { section: 'general' | 'driv
           ? synchronizeIcon
           : section === 'agent'
             ? servicesIcon
-            : infoIcon
+            : section === 'search'
+              ? searchIcon
+              : infoIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
 }
 
