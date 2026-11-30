@@ -239,3 +239,33 @@
 
 ### 诚实说明
 - 最终刷新那一行无前端单元测试：仓库没有 React 测试基建；竞态守卫（lib/latestFetch.ts）有 node:test 回归测试 4 例（`node --test frontend/tests/latestFetch.test.mjs`）。
+
+## v0.31.0 文件浏览头栏图标按钮 + 新建文件夹 Drime 样式输入框 + 通知类消息一律走右上角 Toast
+
+### 改了什么（代码已核实）
+- 头栏“新建文件夹 / 上传文件”由文字按钮改为图标按钮（`.icon-btn`，`components/icons.tsx` 新补 `IconNewFolder` 文件夹+加号、`IconUpload` 上箭头，均为现有 LineSvg 中性线条风格，与 `IconDownload` 同款；flat-color-icons 集里没有这两个图形）。`title` 与 `aria-label` 均为原文字，保证可发现性；ViewToggle 与刷新按钮不动。
+- 新建文件夹对话框的输入框加 `className="input"`，复用 `tokens.css` 的 Drime 样式输入框（14px、圆角 8px、焦点 2px 品牌绿环；AddMountDialog、UploadTargetDialog 同款）。重命名对话框的输入框未动，仍是裸 input。
+- 通用规则（用户 2026-11-30 新定）：通知类消息一律走右上角 Toast，不用行内 notice-box。改走 Toast 的结果类消息（文案一字不动）：
+  - FileBrowser：下载入队、复制入队、系统应用打开、重命名、新建文件夹、删除、移动（同盘/跨盘）共 8 条；另默认下载文件夹未设提示由 `throw new Error` 改走 Toast（与 PreviewOverlay 同款）。`batchMsg` 状态与表格下方 notice-box 渲染已删除；批量栏注释同步改了。
+  - Settings：保存成功“已保存”、清理预览缓存成功、清理挂载缓存成功。
+  - SyncJobs：编辑器内开始同步 / 无内容 / 已创建批量任务、页面级同步完成 / 删除已暂挂 / 无内容 / Agent 开始同步 / 安全闸只同步非删除部分 / 后台任务完成或失败事件 / 删除 Agent 任务的墓碑提示。
+  - TransferDock：重试单个 / 重试全部成功。
+  - AddMountDialog：“我的应用”自动保存、手动保存、删除成功。
+- 失败仍留行内 error-box（不进 Toast）：Settings 清理缓存失败（`cacheError` / `mountError`）、TransferDock 重试失败（`retryError`）、AddMountDialog 保存/删除失败与“请先填 Client ID”校验（`customError`）。
+- 留在原地不动的 notice-box：FileBrowser 上传中状态（`uploadInfo`）、Settings 导出结果与“暂未接入检查更新”说明与 Agent 对话框内说明、SyncJobs 删除暂挂计划说明与批量创建说明与单任务导出结果、ExitDialog 退出刷新结果、UploadTargetDialog 目标路径状态、AddMountDialog 授权流程引导（弹窗被拦截、等待授权、`oauthMsg`、`authTest` 三态、各网盘授权指引、Drime/MEGA 指引、一键授权说明、“一键授权还没配置”、已保存应用状态、凭证说明、“正在保存网盘，请稍候…”）。
+
+### Demo v8 比对结论
+- Demo v8 头栏是文字按钮（`<button class="btn" id="btnNewFolder">新建文件夹`），图标按钮与原型不一致——是用户明确要求的改动，不是漏比对。
+- 输入框：Demo v8 对话框的输入框样式与 Drime `.input` 一致，复用即对齐，无偏差。
+- 右上角通知：Demo v8 通篇用 `toast(...)` 做操作反馈（Agent 已保存/已删除、任务已创建、同步已开始），把结果类消息改走 Toast 即对齐原型；留下的常驻说明与对话框内状态在 Demo v8 里同样是行内展示，无偏差。
+
+### 真机验证
+- [ ] 头栏“新建文件夹 / 上传文件”显示为图标按钮（文件夹+加号、上箭头），无文字；悬停标题分别显示“新建文件夹 / 上传文件”
+- [ ] 点图标按钮行为与原来文字按钮一致：新建文件夹弹对话框、上传文件弹系统文件选择框
+- [ ] 新建文件夹对话框的输入框是 Drime 样式（圆角 8px、14px 字、聚焦时品牌绿环），不是浏览器默认样式
+- [ ] 新建文件夹成功后右上角弹出通知“已新建文件夹“X”。”，表格下方不再出现这条行内提示；通知 5 秒消失、悬停暂停
+- [ ] 下载入队、复制入队、重命名、删除、移动成功后，右上角弹出通知，表格下方不再出现行内提示；批量下载时未设默认下载文件夹，右上角弹出“还没有设置默认下载文件夹…”（不再行内报错）
+- [ ] 设置页点保存、清理预览缓存、清理挂载缓存成功后右上角弹出通知；清理失败时行内出现红色 error-box（不弹通知）
+- [ ] 同步任务页：开始同步 / 同步完成 / 删除已暂挂 / 无内容 / 删除 Agent 任务后，右上角弹出通知，页面不再出现带“知道了”按钮的行内提示
+- [ ] 传输胶囊里重试成功后右上角弹出通知；重试失败时胶囊内出现红色 error-box
+- [ ] 添加网盘对话框里保存/删除“我的应用”成功后右上角弹出通知；未填 Client ID 就点保存时对话框内出现红色 error-box

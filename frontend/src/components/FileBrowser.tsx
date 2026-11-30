@@ -27,6 +27,7 @@ import Inspector from './Inspector'
 import PreviewOverlay from './PreviewOverlay'
 import { revealLabel } from './PreviewPane'
 import UploadTargetDialog from './UploadTargetDialog'
+import { IconNewFolder, IconUpload } from './icons'
 
 interface Crumb {
   name: string
@@ -297,7 +298,6 @@ export default function FileBrowser({
   // selection. Upload of local files stays drag-drop (no system
   // file picker exists); the batch bar says so.
   const [batchBusy, setBatchBusy] = useState(false)
-  const [batchMsg, setBatchMsg] = useState<string | null>(null)
   const [batchError, setBatchError] = useState<string | null>(null)
   const [copyMount, setCopyMount] = useState<Mount | null>(null)
   const [copyRefs, setCopyRefs] = useState<string[]>([])
@@ -360,18 +360,20 @@ export default function FileBrowser({
   const handleBatchDownload = async (refs: string[]) => {
     if (refs.length === 0 || batchBusy) return
     setBatchBusy(true)
-    setBatchMsg(null)
     setBatchError(null)
     try {
       const settings = await api.getSettings()
       const dir = settings.downloadDir?.trim()
       if (!dir) {
-        throw new Error('还没有设置默认下载文件夹：先去设置 → 通用里填一个，批量下载会下到那里。')
+        // v0.31.0：与 PreviewOverlay 同款——缺默认下载文件夹是
+        // 提示，不是错误；走右上角 Toast，不进错误框。
+        onToast?.('还没有设置默认下载文件夹：先去设置 → 通用里填一个，批量下载会下到那里。')
+        return
       }
       const res = await api.batchDownload(mount.id, refs, dir)
       if (!res) throw new Error('批量下载没有返回结果。')
       const skipped = res.skipped?.length ? `；${res.skipped.length} 个没下：${res.skipped.map((s) => `${s.path}（${s.reason}）`).join('、')}` : ''
-      setBatchMsg(`已把 ${res.transfers?.length ?? 0} 个文件加入下载队列，进度见右下角传输胶囊${skipped}。`)
+      onToast?.(`已把 ${res.transfers?.length ?? 0} 个文件加入下载队列，进度见右下角传输胶囊${skipped}。`)
       setChecked((prev) => {
         const next = new Set(prev)
         refs.forEach((r) => next.delete(r))
@@ -392,13 +394,12 @@ export default function FileBrowser({
     setCopyMount(null)
     setCopyRefs([])
     setBatchBusy(true)
-    setBatchMsg(null)
     setBatchError(null)
     try {
       const res = await api.batchCopy(mount.id, refs, dst.id, targetRef)
       if (!res) throw new Error('批量复制没有返回结果。')
       const skipped = res.skipped?.length ? `；${res.skipped.length} 个没复制：${res.skipped.map((s) => `${s.path}（${s.reason}）`).join('、')}` : ''
-      setBatchMsg(`已把 ${res.transfers?.length ?? 0} 个文件加入复制队列（${mount.displayName} → ${dst.displayName}），进度见右下角传输胶囊${skipped}。`)
+      onToast?.(`已把 ${res.transfers?.length ?? 0} 个文件加入复制队列（${mount.displayName} → ${dst.displayName}），进度见右下角传输胶囊${skipped}。`)
       setChecked((prev) => {
         const next = new Set(prev)
         refs.forEach((r) => next.delete(r))
@@ -513,7 +514,6 @@ export default function FileBrowser({
   }
 
   const handleReveal = async (n: Node) => {
-    setBatchMsg(null)
     setBatchError(null)
     try {
       await api.revealInFinder(mount.id, nodeKey(n))
@@ -526,11 +526,10 @@ export default function FileBrowser({
   }
 
   const handleSystemOpen = async (n: Node) => {
-    setBatchMsg(null)
     setBatchError(null)
     try {
       await api.openWithSystemApp(mount.id, nodeKey(n))
-      setBatchMsg(`已用系统应用打开 ${n.name}。`)
+      onToast?.(`已用系统应用打开 ${n.name}。`)
     } catch (e) {
       setBatchError(friendlyError(e))
     }
@@ -545,11 +544,10 @@ export default function FileBrowser({
     }
     const target = renameTarget
     setBatchBusy(true)
-    setBatchMsg(null)
     setBatchError(null)
     try {
       await api.renameNode(mount.id, nodeKey(target), name)
-      setBatchMsg(`已重命名为 ${name}。`)
+      onToast?.(`已重命名为 ${name}。`)
       requestRenameClose()
       setChecked((prev) => {
         const next = new Set(prev)
@@ -581,7 +579,7 @@ export default function FileBrowser({
     setNewFolderError(null)
     try {
       await api.mkdir(mount.id, target)
-      setBatchMsg(`已新建文件夹“${name}”。`)
+      onToast?.(`已新建文件夹“${name}”。`)
       requestNewFolderClose()
       setNewFolderName('')
       void load()
@@ -597,13 +595,12 @@ export default function FileBrowser({
     const targets = deleteTargets
     const refs = targets.map(nodeKey)
     setBatchBusy(true)
-    setBatchMsg(null)
     setBatchError(null)
     try {
       const res = await api.deleteNodes(mount.id, refs)
       if (!res) throw new Error('删除没有返回结果。')
       const failed = res.failed?.length ? `；${res.failed.length} 个没删掉：${res.failed.map((s) => `${s.path}（${s.reason}）`).join('、')}` : ''
-      setBatchMsg(`已删除 ${res.done?.length ?? 0} 个${failed}。`)
+      onToast?.(`已删除 ${res.done?.length ?? 0} 个${failed}。`)
       requestDeleteClose()
       setChecked((prev) => {
         const next = new Set(prev)
@@ -626,7 +623,6 @@ export default function FileBrowser({
     setMoveMount(null)
     setMoveRefs([])
     setBatchBusy(true)
-    setBatchMsg(null)
     setBatchError(null)
     try {
       const res = await api.moveNodes(mount.id, refs, dst.id, targetRef)
@@ -639,14 +635,14 @@ export default function FileBrowser({
       })
       if (dst.id === mount.id) {
         // 同盘：Rename 已同步完成，刷新即可。
-        setBatchMsg(`已移动 ${res.done?.length ?? 0} 个到 ${dst.displayName}${failed}。`)
+        onToast?.(`已移动 ${res.done?.length ?? 0} 个到 ${dst.displayName}${failed}。`)
         void load()
       } else {
         // 跨盘：文件在复制队列里跑，源文件由 worker 在各自复制
         // 成功后删除（复制失败的源文件绝不删）；现在不要 load()，
         // 列表里的源文件还真实存在，刷新后等收尾轮询处理。
         const queued = res.transfers?.length ?? 0
-        setBatchMsg(
+        onToast?.(
           `已把 ${queued} 个文件加入移动队列（${mount.displayName} → ${dst.displayName}），复制完成后自动删除源文件，进度见右下角传输胶囊${failed}。`,
         )
         startMoveCleanupPoll((res.transfers ?? []).filter((t): t is Transfer => !!t), refs)
@@ -1226,8 +1222,13 @@ export default function FileBrowser({
           <span className="muted" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>
             {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
           </span>
+          {/* v0.31.0：图标按钮（用户明确要求；Demo v8 头栏是文字
+              按钮“新建文件夹 / 上传文件”，这里与原型不一致）。
+              title 保证可发现性；ViewToggle 与刷新按钮不动。 */}
           <button
-            className="btn btn-sm"
+            className="icon-btn"
+            title="新建文件夹"
+            aria-label="新建文件夹"
             onClick={() => {
               resetNewFolderClose()
               setNewFolderName('')
@@ -1235,10 +1236,10 @@ export default function FileBrowser({
               setNewFolderOpen(true)
             }}
           >
-            新建文件夹
+            <IconNewFolder size={18} />
           </button>
-          <button className="btn btn-sm" onClick={() => void handlePickFiles()}>
-            上传文件
+          <button className="icon-btn" title="上传文件" aria-label="上传文件" onClick={() => void handlePickFiles()}>
+            <IconUpload size={18} />
           </button>
           <ViewToggle view={view} onChange={setView} />
           <button className="btn btn-sm" disabled={loading} onClick={() => void load()}>
@@ -1248,9 +1249,8 @@ export default function FileBrowser({
 
         {/* 批量操作栏（v0.15.0）：挪到表格上方、随滚动固定在主区
             顶部（Demo v8 .bulkbar 淡绿条），不再是灰色的
-            notice-box——操作栏和结果消息必须一眼分清。只在有勾
-            选时出现；结果消息仍留在表格下方（选完即清，写在栏
-            里会跟着消失）。 */}
+            notice-box。只在有勾选时出现；结果消息走右上角
+            Toast（v0.31.0），不写进栏里、也不留在表格下方。 */}
         {checked.size > 0 && (
           <div className="bulkbar">
             <span>已选 {checked.size} 个</span>
@@ -1368,10 +1368,6 @@ export default function FileBrowser({
             onToggleCheckAll={toggleCheckAll}
           />
         )}
-        {/* The result lives OUTSIDE the selection bar on purpose:
-            a successful download/copy clears the selection, and a
-            message inside the bar would vanish with it. */}
-        {batchMsg && <div className="notice-box" style={{ marginTop: 8, fontSize: 13 }}>{batchMsg}</div>}
         {batchError && <div className="error-box" style={{ marginTop: 8, fontSize: 13 }}>{batchError}</div>}
       </div>
       {selected && (
@@ -1474,6 +1470,7 @@ export default function FileBrowser({
             </p>
             <input
               autoFocus
+              className="input"
               value={newFolderName}
               onChange={(e) => {
                 setNewFolderName(e.target.value)

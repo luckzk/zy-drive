@@ -279,9 +279,12 @@ export default function AddMountDialog({
   initialName,
   initialGroup,
   reauthMount,
+  onToast,
 }: {
   onClose: () => void
   onAdded: (m: Mount) => void
+  // v0.31.0：“我的应用”保存/删除成功走右上角 Toast。
+  onToast?: (message: string) => void
   // Re-auth entry (from Settings → 网盘 → 重新授权): open straight at
   // the credentials step for that provider, with the old name/group
   // prefilled. V0.9.0: saving updates the SAME mount in place
@@ -370,7 +373,9 @@ export default function AddMountDialog({
   // the form for the exchange; it is never persisted by the
   // frontend anywhere.
   const [customApp, setCustomApp] = useState<CustomOAuthApp | null>(null)
-  const [customSavedMsg, setCustomSavedMsg] = useState<string | null>(null)
+  // v0.31.0：“我的应用”保存/删除成功走右上角 Toast；校验与失败
+  // 留行内 error-box。旧的 customSavedMsg 行内通知框已删。
+  const [customError, setCustomError] = useState<string | null>(null)
   const [confirmDeleteCustom, setConfirmDeleteCustom] = useState(false)
   // The Client ID / Secret the current authorize link was built
   // with: the exchange must use these, not whatever the form
@@ -510,7 +515,7 @@ export default function AddMountDialog({
     setLinkAt(null)
     setBuiltinClientId(null)
     setCustomApp(null)
-    setCustomSavedMsg(null)
+    setCustomError(null)
     setConfirmDeleteCustom(false)
     setAppSource('builtin')
     void api
@@ -825,7 +830,7 @@ export default function AddMountDialog({
       try {
         await api.saveCustomOAuthApp(provider, clientId.trim(), secretToSave)
         setCustomApp({ clientId: clientId.trim(), clientSecret: secretToSave, hasSecret: secretToSave.trim() !== '' })
-        setCustomSavedMsg('已保存为“我的应用”，下次添加这个网盘时直接用，不用重填。')
+        onToast?.('已保存为“我的应用”，下次添加这个网盘时直接用，不用重填。')
       } catch {
         // Best-effort only: the authorization still proceeds.
       }
@@ -953,7 +958,7 @@ export default function AddMountDialog({
     setOauthMsg(null)
     setExchangeRetryable(false)
     setLinkAt(null)
-    setCustomSavedMsg(null)
+    setCustomError(null)
     setConfirmDeleteCustom(false)
     setAppSource(src)
     if (src === 'custom') {
@@ -973,15 +978,15 @@ export default function AddMountDialog({
   const saveCustomApp = async () => {
     if (!provider || !isOAuthProvider(provider)) return
     if (!clientId.trim()) {
-      setCustomSavedMsg('请先填 Client ID，才能保存为“我的应用”。')
+      setCustomError('请先填 Client ID，才能保存为“我的应用”。')
       return
     }
     try {
       await api.saveCustomOAuthApp(provider, clientId.trim(), clientSecret)
       setCustomApp({ clientId: clientId.trim(), clientSecret, hasSecret: clientSecret.trim() !== '' })
-      setCustomSavedMsg('已保存为“我的应用”：下次添加这个网盘时，选“自己的应用”就能直接用，不用再填。')
+      onToast?.('已保存为“我的应用”：下次添加这个网盘时，选“自己的应用”就能直接用，不用再填。')
     } catch (e) {
-      setCustomSavedMsg(friendlyError(e))
+      setCustomError(friendlyError(e))
     }
   }
 
@@ -999,9 +1004,9 @@ export default function AddMountDialog({
       setClientId('')
       setClientSecret('')
       setConfirmDeleteCustom(false)
-      setCustomSavedMsg('已删除“我的应用”，一键授权（官方应用）不受影响。')
+      onToast?.('已删除“我的应用”，一键授权（官方应用）不受影响。')
     } catch (e) {
-      setCustomSavedMsg(friendlyError(e))
+      setCustomError(friendlyError(e))
       setConfirmDeleteCustom(false)
     }
   }
@@ -1755,7 +1760,7 @@ export default function AddMountDialog({
                     </button>
                   )}
                 </div>
-                {customSavedMsg && <div className="notice-box">{customSavedMsg}</div>}
+                {customError && <div className="error-box">{customError}</div>}
               </>
             )}
 

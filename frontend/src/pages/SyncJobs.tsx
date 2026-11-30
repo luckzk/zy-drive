@@ -494,6 +494,7 @@ function SyncJobEditor({
   onBatchSaved,
   onCancel,
   onRan,
+  onToast,
 }: {
   initial: SyncJob | null
   mounts: Mount[]
@@ -509,6 +510,9 @@ function SyncJobEditor({
   onBatchSaved?: (jobs: SyncJob[]) => void
   onCancel: () => void
   onRan: () => void
+  // v0.31.0：编辑器内的 doneMsg（开始同步 / 无内容 / 已创建）
+  // 改走右上角 Toast，不再行内显示。
+  onToast?: (message: string) => void
 }) {
   const [jobId] = useState(initial?.id ?? newId('job'))
   const [name, setName] = useState(initial?.name ?? '')
@@ -539,7 +543,6 @@ function SyncJobEditor({
   const [confirmDeletes, setConfirmDeletes] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [doneMsg, setDoneMsg] = useState<string | null>(null)
 
   const hasLocalSide = src.mountId === 'local' || dst.mountId === 'local'
   const effectiveRunOn: SyncJob['runOn'] = hasLocalSide ? 'local' : runOn === 'agent' ? 'agent' : 'local'
@@ -671,7 +674,7 @@ function SyncJobEditor({
       await api.triggerAgentJob(saved.id)
       onSaved(saved)
       onRan()
-      setDoneMsg(`已在 Agent 上开始同步。运行记录在任务卡片的“运行记录”里看；桌面关掉也不影响。${deferredNote}`)
+      onToast?.(`已在 Agent 上开始同步。运行记录在任务卡片的“运行记录”里看；桌面关掉也不影响。${deferredNote}`)
       return
     }
     const saved = await save()
@@ -683,7 +686,7 @@ function SyncJobEditor({
     onSaved(done)
     onRan()
     const c = planCounts(runPlan)
-    setDoneMsg(
+    onToast?.(
       `已开始同步：待上传 ${c.upload} 个 · 待更新 ${c.update} 个${c.del > 0 ? ` · 待删除 ${c.del} 个` : ''}。${deferredNote}进度见右下角传输胶囊。`,
     )
   }
@@ -691,7 +694,6 @@ function SyncJobEditor({
   const handleRun = async () => {
     setBusy(true)
     setError(null)
-    setDoneMsg(null)
     try {
       let currentPlan = plan
       if (!currentPlan) {
@@ -709,9 +711,9 @@ function SyncJobEditor({
         // No silent "完成 0/0/0": say what happened instead of
         // running nothing and recording a hollow "completed".
         if (currentPlan.deletesDeferred) {
-          setDoneMsg(`${currentPlan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容；没有运行，也没有记运行记录。`)
+          onToast?.(`${currentPlan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容；没有运行，也没有记运行记录。`)
         } else {
-          setDoneMsg('两边已经一致，没有要同步的内容；没有运行，也没有记运行记录。')
+          onToast?.('两边已经一致，没有要同步的内容；没有运行，也没有记运行记录。')
         }
         return
       }
@@ -736,7 +738,6 @@ function SyncJobEditor({
     setGatePlan(null)
     setBusy(true)
     setError(null)
-    setDoneMsg(null)
     try {
       await executeRun(p)
     } catch (e) {
@@ -751,7 +752,6 @@ function SyncJobEditor({
     setGatePlan(null)
     setBusy(true)
     setError(null)
-    setDoneMsg(null)
     try {
       await executeRun(p)
     } catch (e) {
@@ -801,7 +801,6 @@ function SyncJobEditor({
   const handleBatchCreate = async () => {
     setBusy(true)
     setError(null)
-    setDoneMsg(null)
     try {
       const base = name.trim() || '未命名同步任务'
       const created: SyncJob[] = []
@@ -836,7 +835,7 @@ function SyncJobEditor({
       }
       if (onBatchSaved) onBatchSaved(created)
       else for (const c of created) onSaved(c)
-      setDoneMsg(
+      onToast?.(
         `已创建 ${created.length} 个同步任务（每项一个任务，文件夹包含其下全部内容，单个文件只同步该文件）。只创建、没有运行：请在列表里逐个确认差异后再开始同步。`,
       )
     } catch (e) {
@@ -1083,7 +1082,6 @@ function SyncJobEditor({
       )}
 
       {error && <div className="error-box">{error}</div>}
-      {doneMsg && <div className="notice-box" style={{ borderColor: 'var(--brand)' }}>{doneMsg}</div>}
 
       {isBatch && (
         <div className="notice-box" style={{ borderColor: 'var(--brand)' }}>
@@ -1183,15 +1181,18 @@ export default function SyncJobsPage({
   mounts,
   agents,
   onRan,
+  onToast,
 }: {
   mounts: Mount[]
   agents: Agent[]
   onRan: () => void
+  // v0.31.0：通知类消息走右上角 Toast（本页的 info 与编辑器
+  // 的 doneMsg 都改走这里；App 传 pushToast）。
+  onToast?: (message: string) => void
 }) {
   const [jobs, setJobs] = useState<SyncJob[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [info, setInfo] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
   // Job currently running via "立即同步" (list button): its button
   // is disabled and labelled 同步中…, and a second click on the
@@ -1301,7 +1302,7 @@ export default function SyncJobsPage({
     setJobs((prev) => [...prev, ...created])
     setCreating(false)
     setExpandedId(null)
-    setInfo(`已创建 ${created.length} 个同步任务（每项一个任务，文件夹包含其下全部内容，单个文件只同步该文件）。只创建、没有运行：请逐个点“立即同步”，差异预览在每个任务里看。`)
+    onToast?.(`已创建 ${created.length} 个同步任务（每项一个任务，文件夹包含其下全部内容，单个文件只同步该文件）。只创建、没有运行：请逐个点“立即同步”，差异预览在每个任务里看。`)
     if (created.length > 0) {
       setHighlightId(created[0].id)
       setTimeout(() => {
@@ -1325,7 +1326,7 @@ export default function SyncJobsPage({
       onRan()
       const c = planCounts(plan)
       const deferred = plan.deferredDeleteCount ?? 0
-      setInfo(
+      onToast?.(
         `已完成同步“${job.name}”：上传 ${c.upload} 个 · 更新 ${c.update} 个${c.del > 0 ? ` · 删除 ${c.del} 个` : ''}。${deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''}运行记录已在下方展开。`,
       )
     } catch (e) {
@@ -1338,7 +1339,6 @@ export default function SyncJobsPage({
   const runNow = async (job: SyncJob) => {
     if (runningId === job.id) return // re-entry guard: one run per job at a time
     setError(null)
-    setInfo(null)
     setRunningId(job.id)
     try {
       // Preview first (both local and Agent jobs — both sides are
@@ -1360,9 +1360,9 @@ export default function SyncJobsPage({
         // instead of running nothing and recording a hollow
         // "completed".
         if (plan.deletesDeferred) {
-          setInfo(`“${job.name}”：${plan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容。没有运行，也没有记一条空的运行记录。`)
+          onToast?.(`“${job.name}”：${plan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容。没有运行，也没有记一条空的运行记录。`)
         } else {
-          setInfo(`“${job.name}”没有需要同步的内容：源目录为空，或两边已经一致。没有运行，也没有记一条空的运行记录。`)
+          onToast?.(`“${job.name}”没有需要同步的内容：源目录为空，或两边已经一致。没有运行，也没有记一条空的运行记录。`)
         }
         return
       }
@@ -1373,7 +1373,7 @@ export default function SyncJobsPage({
         // deferred plan runs its non-delete part on the Agent.
         await api.triggerAgentJob(job.id)
         const deferred = plan.deferredDeleteCount ?? 0
-        setInfo(
+        onToast?.(
           `已在 Agent 上开始同步“${job.name}”。${deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''}运行记录在下方“运行记录”里看；桌面关掉也不影响。`,
         )
         await loadRuns(job.id)
@@ -1406,10 +1406,9 @@ export default function SyncJobsPage({
   }
   const handleGateNonDeletesFor = async (job: SyncJob) => {
     setError(null)
-    setInfo(null)
     try {
       await api.triggerAgentJob(job.id)
-      setInfo(`已在 Agent 上开始同步“${job.name}”（只同步非删除部分，删除已暂挂）。运行记录在下方“运行记录”里看；桌面关掉也不影响。`)
+      onToast?.(`已在 Agent 上开始同步“${job.name}”（只同步非删除部分，删除已暂挂）。运行记录在下方“运行记录”里看；桌面关掉也不影响。`)
       await loadRuns(job.id)
       onRan()
     } catch (e) {
@@ -1482,7 +1481,7 @@ export default function SyncJobsPage({
         void loadQuiet()
         if (runsOpenId === job.id) void loadRuns(job.id)
         onRan()
-        setInfo(
+        onToast?.(
           ev.type === 'job.done'
             ? `同步任务“${job.name}”已完成。`
             : `同步任务“${job.name}”失败了，原因见下方运行记录。`,
@@ -1519,7 +1518,7 @@ export default function SyncJobsPage({
           deletedAt: new Date().toISOString(),
         }
         setDeletedAgentJobs((prev) => [tomb, ...prev.filter((x) => x.id !== job.id)])
-        setInfo(
+        onToast?.(
           `任务“${job.name}”已从本机删除，但它在 Agent（${agentName}）上还会继续定时跑——桌面还没有远程删除通道，去服务器上跑 zy-drive-agent delete --task ${job.id} 才能停掉它。清理办法见下方“已删除的 Agent 任务”。`,
         )
       }
@@ -1576,14 +1575,6 @@ export default function SyncJobsPage({
       </div>
 
       {error && <div className="error-box">{error}</div>}
-      {info && (
-        <div className="notice-box" style={{ borderColor: 'var(--brand)' }}>
-          {info}
-          <button className="btn btn-sm" style={{ marginLeft: 8 }} onClick={() => setInfo(null)}>
-            知道了
-          </button>
-        </div>
-      )}
 
       <Accordion open={creating}>
         <SyncJobEditor
@@ -1596,6 +1587,7 @@ export default function SyncJobsPage({
           onBatchSaved={afterBatchSaved}
           onCancel={() => setCreating(false)}
           onRan={onRan}
+          onToast={onToast}
         />
       </Accordion>
 
@@ -1739,6 +1731,7 @@ export default function SyncJobsPage({
                   onBatchSaved={afterBatchSaved}
                   onCancel={() => setExpandedId(null)}
                   onRan={onRan}
+                  onToast={onToast}
                 />
               </div>
             </Accordion>

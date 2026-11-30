@@ -595,7 +595,7 @@ export default function App() {
             )}
             {page === 'sync' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <SyncJobsPage mounts={mounts} agents={agents} onRan={() => void loadTransfers()} />
+                <SyncJobsPage mounts={mounts} agents={agents} onRan={() => void loadTransfers()} onToast={pushToast} />
               </div>
             )}
             {page === 'shares' && (
@@ -627,7 +627,7 @@ export default function App() {
         </main>
       </div>
 
-      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} />
+      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} />
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
 
@@ -649,6 +649,7 @@ export default function App() {
             setShowAddMount(false)
             setReauthMount(null)
           }}
+          onToast={pushToast}
           onAdded={(m) => {
             setShowAddMount(false)
             setReauthMount(null)

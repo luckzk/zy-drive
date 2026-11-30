@@ -10,19 +10,20 @@ import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib
 import { staggerStyle, useClosing } from './motion'
 import { IconClose, IconRefresh } from './icons'
 
-export default function TransferDock({ transfers, mounts, onRetry }: { transfers: Transfer[]; mounts?: Mount[]; onRetry?: () => void }) {
+export default function TransferDock({ transfers, mounts, onRetry, onToast }: { transfers: Transfer[]; mounts?: Mount[]; onRetry?: () => void; onToast?: (message: string) => void }) {
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<'queue' | 'recent'>('queue')
   const [unread, setUnread] = useState(false)
   const seenDoneRef = useRef(0)
   // Panel close animates out (300ms) before unmounting.
   const [panelClosing, requestPanelClose, resetPanelClosing] = useClosing(() => setOpen(false))
-  const [retryMsg, setRetryMsg] = useState<string | null>(null)
+  // v0.31.0：重试成功走右上角 Toast；失败留行内 error-box。
+  const [retryError, setRetryError] = useState<string | null>(null)
   const [retryBusy, setRetryBusy] = useState(false)
 
   const retryOne = async (t: Transfer) => {
     setRetryBusy(true)
-    setRetryMsg(null)
+    setRetryError(null)
     try {
       await api.retryTransfer(t.id)
       // Byte-level resume is only true for uploads to a mount
@@ -35,14 +36,14 @@ export default function TransferDock({ transfers, mounts, onRetry }: { transfers
       const dst = mounts?.find((m) => m.id === t.dstMount)
       const noByteResume =
         t.kind === 'upload' && dst !== undefined && !dst.caps.supportsResumableUpload
-      setRetryMsg(
+      onToast?.(
         noByteResume
           ? '已重新排队：这个网盘不支持断点续传，没传完的文件要从头开始传。'
           : '已重新排队：已传完的文件不会重传，只传失败的。',
       )
       onRetry?.()
     } catch (e) {
-      setRetryMsg(friendlyError(e))
+      setRetryError(friendlyError(e))
     } finally {
       setRetryBusy(false)
     }
@@ -50,13 +51,13 @@ export default function TransferDock({ transfers, mounts, onRetry }: { transfers
 
   const retryAll = async () => {
     setRetryBusy(true)
-    setRetryMsg(null)
+    setRetryError(null)
     try {
       const n = await api.retryFailedTransfers()
-      setRetryMsg(n === 0 ? '没有失败的传输可重试。' : `已重新排队 ${n} 个失败的传输。`)
+      onToast?.(n === 0 ? '没有失败的传输可重试。' : `已重新排队 ${n} 个失败的传输。`)
       onRetry?.()
     } catch (e) {
-      setRetryMsg(friendlyError(e))
+      setRetryError(friendlyError(e))
     } finally {
       setRetryBusy(false)
     }
@@ -147,7 +148,7 @@ export default function TransferDock({ transfers, mounts, onRetry }: { transfers
                     </button>
                   </div>
                 )}
-                {retryMsg && <div className="notice-box" style={{ fontSize: 13 }}>{retryMsg}</div>}
+                {retryError && <div className="error-box" style={{ fontSize: 13 }}>{retryError}</div>}
                 {finished.slice(-20).reverse().map((t, i) => (
                   <div key={t.id} className="transfer-row stagger-item" style={staggerStyle(i)}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>

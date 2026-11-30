@@ -1,5 +1,12 @@
 # 各网盘要做的功能清单（草稿，2026-11-26）
 
+> **状态提示（2026-11-30）：** 本文 §0 的三件收敛工作已解决——
+> 契约测试 `AssertCapsMatchInterfaces` 七项断言已落地、
+> `ShareLink` 已统一改名 `Share`、版本与 Copier 已真做（v0.12.0）、
+> 分享/版本已接线（v0.22.0/v0.26.0）。各家当前能力与缺口以
+> [`docs/provider-capability-matrix.md`](provider-capability-matrix.md)
+> 为准；下面逐家清单里的“Caps 改错”项已过时，只看仍未做的功能项。
+
 依据：`docs/provider-capabilities.md`（2026-11-26 对比，五家）+ 本日对
 9 家驱动 `Caps()` 与已实现方法的逐项核对（`internal/storage/providers/*/*.go`、
 `internal/storage/provider.go`、`internal/app/transfers.go`）。

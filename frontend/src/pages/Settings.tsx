@@ -191,7 +191,6 @@ export default function SettingsPage({
   const [draft, setDraft] = useState<Settings | null>(null)
   const [settingsLoading, setSettingsLoading] = useState(true)
   const [settingsError, setSettingsError] = useState<string | null>(null)
-  const [savedMsg, setSavedMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   // ---- 跨盘实时搜索（v0.21.0，roadmap §21） ----
@@ -363,10 +362,11 @@ export default function SettingsPage({
   // ---- 缓存（v0.9.1 预览缓存） ----
   // cacheInfo is the live size/count/limit from the backend; it is
   // loaded on mount and refreshed after a clear or a limit save.
-  // cacheMsg reports the last clear ("已释放 …") or its error.
+  // v0.31.0：清理成功走右上角 Toast，失败进 cacheError（行内
+  // error-box）；旧的 cacheMsg 行内通知框已删。
   const [cacheInfo, setCacheInfo] = useState<import('../mygo').PreviewCacheInfo | null>(null)
   const [cacheLoading, setCacheLoading] = useState(false)
-  const [cacheMsg, setCacheMsg] = useState<string | null>(null)
+  const [cacheError, setCacheError] = useState<string | null>(null)
   const [clearingCache, setClearingCache] = useState(false)
 
   const loadCacheInfo = useCallback(async () => {
@@ -382,13 +382,14 @@ export default function SettingsPage({
 
   const clearCache = async () => {
     setClearingCache(true)
-    setCacheMsg(null)
+    setCacheError(null)
     try {
       const r = await api.clearPreviewCache()
-      setCacheMsg(`已清理预览缓存，释放了 ${formatSize(r.freedBytes)}（${r.fileCount} 个文件）。云端有原件，什么都没丢。`)
+      // v0.31.0：清理成功走右上角 Toast；失败留行内 error-box。
+      onToast?.(`已清理预览缓存，释放了 ${formatSize(r.freedBytes)}（${r.fileCount} 个文件）。云端有原件，什么都没丢。`)
       await loadCacheInfo()
     } catch (e) {
-      setCacheMsg(friendlyError(e))
+      setCacheError(friendlyError(e))
     } finally {
       setClearingCache(false)
     }
@@ -404,7 +405,7 @@ export default function SettingsPage({
   const [volumeLoading, setVolumeLoading] = useState(false)
   const [mountCacheInfo, setMountCacheInfo] = useState<CacheInfo | null>(null)
   const [mountCacheLoading, setMountCacheLoading] = useState(false)
-  const [mountMsg, setMountMsg] = useState<string | null>(null)
+  const [mountError, setMountError] = useState<string | null>(null)
   const [clearingMountCache, setClearingMountCache] = useState(false)
 
   const loadVolumeStatus = useCallback(async () => {
@@ -468,13 +469,14 @@ export default function SettingsPage({
 
   const clearMountCache = async () => {
     setClearingMountCache(true)
-    setMountMsg(null)
+    setMountError(null)
     try {
       const r = await api.clearMountCache()
-      setMountMsg(`已清理挂载缓存，释放了 ${formatSize(r.freedBytes)}（${r.fileCount} 个文件）。还没上传的文件和正在打开的文件不受影响。`)
+      // v0.31.0：清理成功走右上角 Toast；失败留行内 error-box。
+      onToast?.(`已清理挂载缓存，释放了 ${formatSize(r.freedBytes)}（${r.fileCount} 个文件）。还没上传的文件和正在打开的文件不受影响。`)
       await loadMountCacheInfo()
     } catch (e) {
-      setMountMsg(friendlyError(e))
+      setMountError(friendlyError(e))
     } finally {
       setClearingMountCache(false)
     }
@@ -570,7 +572,6 @@ export default function SettingsPage({
   const saveDraft = async (next: Settings): Promise<boolean> => {
     setBusy(true)
     setSettingsError(null)
-    setSavedMsg(null)
     // v0.20.0: gate thresholds are validated here, before any
     // save — out of range refuses the save with a human reason
     // (the backend rejects them too; this reports it at once).
@@ -588,7 +589,8 @@ export default function SettingsPage({
       await api.saveSettings(next)
       setDraft(next)
       setLastSavedProxy({ mode: next.proxyMode, http: next.proxyHttp, socks5: next.proxySocks5 })
-      setSavedMsg(t(lang, 'saved'))
+      // v0.31.0：保存成功走右上角 Toast（通知类消息一律 Toast）。
+      onToast?.(t(lang, 'saved'))
       return true
     } catch (e) {
       setSettingsError(friendlyError(e))
@@ -1144,11 +1146,6 @@ export default function SettingsPage({
     <div className="settings-page">
       <h1 style={{ marginTop: 0 }}>{t(lang, 'settings')}</h1>
       {(settingsError || agentsError) && <div className="error-box">{settingsError ?? agentsError}</div>}
-      {savedMsg && (
-        <div className="notice-box" style={{ borderColor: 'var(--brand)' }}>
-          {savedMsg}
-        </div>
-      )}
 
       {/* 顶栏 tabs（Drime 式 pill 组）：十节按原顺序排；切 tab 只换
           下面一节的内容，节内行为（保存/测试/清理/Agent 操作）原样不动。 */}
@@ -1919,7 +1916,7 @@ export default function SettingsPage({
                 {clearingCache ? '清理中…' : '清理缓存'}
               </button>
             </div>
-            {cacheMsg && <div className="notice-box">{cacheMsg}</div>}
+            {cacheError && <div className="error-box">{cacheError}</div>}
             <p className="muted" style={{ marginBottom: 0 }}>
               “清理缓存”只清预览缓存，不碰挂载、同步任务和本地索引。
             </p>
@@ -2080,7 +2077,7 @@ export default function SettingsPage({
                 {clearingMountCache ? '清理中…' : '清理缓存'}
               </button>
             </div>
-            {mountMsg && <div className="notice-box">{mountMsg}</div>}
+            {mountError && <div className="error-box">{mountError}</div>}
             <p className="muted" style={{ marginBottom: 0 }}>
               “清理缓存”只清挂载缓存里已传完、没打开的文件，不碰预览缓存、挂载开关和同步任务。
             </p>

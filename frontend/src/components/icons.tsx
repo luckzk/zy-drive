@@ -198,6 +198,29 @@ export function IconDownload({ size = 18 }: { size?: number }) {
   )
 }
 
+// Upload icon for the browse header (v0.31.0): IconDownload mirrored
+// (arrow up out of the tray). New-folder icon: folder outline with
+// a plus. flat-color-icons has neither glyph, so both are drawn here
+// in the same LineSvg habit as IconDownload.
+export function IconUpload({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M12 21v-11" />
+      <path d="M7 14l5-5 5 5" />
+      <path d="M4 20h16" />
+    </LineSvg>
+  )
+}
+
+export function IconNewFolder({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+      <path d="M12 11v6M9 14h6" />
+    </LineSvg>
+  )
+}
+
 export function IconInfoLine({ size = 18 }: { size?: number }) {
   return (
     <LineSvg size={size}>
