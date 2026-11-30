@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -302,6 +303,69 @@ func TestTestProxyCustomURL(t *testing.T) {
 	// test still runs instead of erroring.
 	if got := a.TestProxy(srv.URL, "proxy-nope"); !got.OK {
 		t.Fatalf("TestProxy(unknown proxy id): %+v, want the global fallback to run", got)
+	}
+}
+
+func TestTestProxyAddress(t *testing.T) {
+	a := newTestApp(t)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte("teapot"))
+	}))
+	defer target.Close()
+
+	// A dead address fails as proxy-down naming the proxy, with
+	// no external traffic (the dial fails first).
+	if got := a.TestProxyAddress("https://example.com/", "http", "127.0.0.1:1"); got.OK || !strings.Contains(got.Detail, "连不上代理 127.0.0.1:1") {
+		t.Fatalf("TestProxyAddress(dead): %+v, want OK=false + 连不上代理 127.0.0.1:1", got)
+	}
+	// Validation failures are plain language, not dial errors.
+	if got := a.TestProxyAddress(target.URL, "http", ""); got.OK || !strings.Contains(got.Detail, "请先填代理地址") {
+		t.Fatalf("TestProxyAddress(empty addr): %+v, want OK=false + 请先填代理地址", got)
+	}
+	if got := a.TestProxyAddress(target.URL, "http", "not-a-hostport"); got.OK || !strings.Contains(got.Detail, "主机:端口") {
+		t.Fatalf("TestProxyAddress(bad addr): %+v, want OK=false + 主机:端口", got)
+	}
+	if got := a.TestProxyAddress(target.URL, "socks4", "127.0.0.1:1"); got.OK || !strings.Contains(got.Detail, "http 或 socks5") {
+		t.Fatalf("TestProxyAddress(bad type): %+v, want OK=false + http 或 socks5", got)
+	}
+	// Success path through a real (local, forwarding) proxy. The
+	// target must NOT be loopback: this codebase never proxies
+	// loopback targets (netproxy.isLoopback — the OAuth listener
+	// and the Agent API live there), so a 127.0.0.1 target would
+	// go direct and the test would prove nothing. 0.0.0.0 is not
+	// loopback per net.ParseIP, but dialing it still reaches
+	// this host on Linux/macOS — so the request really travels
+	// through the proxy, and the success Detail names it.
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("net.Listen(0.0.0.0:0): %v", err)
+	}
+	viaTarget := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte("teapot"))
+	}))
+	viaTarget.Listener = ln
+	viaTarget.Start()
+	defer viaTarget.Close()
+	viaURL := "http://" + ln.Addr().String()
+	// The forwarder uses Proxy: nil so sandbox env proxies
+	// cannot interfere.
+	fwd := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp, err := fwd.Get(r.URL.String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+	proxyAddr := strings.TrimPrefix(proxy.URL, "http://")
+	if got := a.TestProxyAddress(viaURL, "http", proxyAddr); !got.OK || !strings.Contains(got.Detail, "正常，经代理") {
+		t.Fatalf("TestProxyAddress(via local proxy): %+v, want OK + 正常，经代理", got)
 	}
 }
 

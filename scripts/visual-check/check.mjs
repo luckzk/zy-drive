@@ -397,6 +397,8 @@ const STUB = `(() => {
       // Detail 的文案照抄后端（internal/app/proxy.go）的格式。
       if (method === 'DesktopService.GetSystemProxy') return { detected: true, http: 'http://127.0.0.1:7890', https: 'http://127.0.0.1:7890', via: '系统代理：http://127.0.0.1:7890' }
       if (method === 'DesktopService.TestProxy') return { ok: true, detail: '正常，经代理 http://127.0.0.1:7890 连通' }
+      // v0.29.0: 新增/编辑代理弹窗里的测试——按填的地址直测。
+      if (method === 'DesktopService.TestProxyAddress') return { ok: true, detail: '正常，经代理 ' + (args[2] || '') + ' 连通' }
       // v0.18.0: 异步启动加载（桩里加载瞬间完成，返回 false）、
       // 代理列表的新增/改名/删除、每盘代理改值（改 live 网盘）。
       if (method === 'DesktopService.MountsLoading') return false
@@ -2990,7 +2992,8 @@ try {
     if (!g.activeShadow || g.activeShadow === 'none') failures.push(`分段选择“${g.label}”激活段应有轻阴影`)
   }
 
-  // 4b2t. 设置页顶栏 tabs（Drime 式，v0.17.0；v0.19.0 加挂载为八节）：八节横排 pill 组，
+  // 4b2t. 设置页顶栏 tabs（Drime 式，v0.17.0；v0.19.0 加挂载为八节；
+  // v0.28.0 加搜索为九节；v0.29.0 加代理为十节）：十节横排 pill 组，
   // 激活项是白色 pill（边框 + 轻阴影）；一次只显示一节；切 tab
   // 时新内容按方向滑入（向右切从右侧进）、旧内容向反方向滑出；
   // 未保存的编辑切走再切回还在；缓存开关是 Drime 式 switch。
@@ -3013,12 +3016,12 @@ try {
   })
   console.log('settings tabs:', JSON.stringify(tabsInfo))
   if (!tabsInfo.hasList) failures.push('设置页没有顶栏 tab 组（.settings-tabs[role="tablist"]）')
-  const EXPECT_TABS = ['通用', '网络', '网盘', '同步默认', '缓存', '挂载', 'Agent', '关于']
-  if (JSON.stringify(tabsInfo.labels) !== JSON.stringify(EXPECT_TABS)) failures.push(`设置顶栏应为八节 ${EXPECT_TABS.join('/')}，实测 ${JSON.stringify(tabsInfo.labels)}`)
+  const EXPECT_TABS = ['通用', '搜索', '网络', '代理', '网盘', '同步默认', '缓存', '挂载', 'Agent', '关于']
+  if (JSON.stringify(tabsInfo.labels) !== JSON.stringify(EXPECT_TABS)) failures.push(`设置顶栏应为十节 ${EXPECT_TABS.join('/')}，实测 ${JSON.stringify(tabsInfo.labels)}`)
   if (tabsInfo.activeLabel !== '通用') failures.push(`默认激活的 tab 应为“通用”，实测 ${tabsInfo.activeLabel}`)
   if (tabsInfo.activeBg !== 'rgb(255, 255, 255)') failures.push(`激活 tab 应是白色 pill，实测背景 ${tabsInfo.activeBg}`)
   if (!tabsInfo.activeShadow || tabsInfo.activeShadow === 'none') failures.push('激活 tab 应有轻阴影')
-  if (tabsInfo.panelCount !== 8) failures.push(`设置面板应为 8 个（八节各一），实测 ${tabsInfo.panelCount}`)
+  if (tabsInfo.panelCount !== 10) failures.push(`设置面板应为 10 个（十节各一），实测 ${tabsInfo.panelCount}`)
   if (tabsInfo.visiblePanelCount !== 1 || tabsInfo.visiblePanelId !== 'settings-panel-general') failures.push(`一次只应显示一节（通用），实测可见 ${tabsInfo.visiblePanelCount} 个（${tabsInfo.visiblePanelId}）`)
   // 未保存的编辑：在通用填下载文件夹（不保存），切走再切回还在。
   await page.locator('#settings-panel-general .input').first().fill('/tmp/zy-drive-draft-keep')
@@ -3387,15 +3390,17 @@ try {
     }
   }
 
-  // 4b2c. 设置页网盘行代理下拉框（v0.18.1，VISUAL_MOUNTS）：
-  // 下拉框里有桩代理列表的两个名字（家里代理 / 备用 SOCKS），
-  // 宽度紧凑（不占满整行）；删掉两个代理后，网盘行出现空列
-  // 表提示；网络区出现快捷"加入列表"，点它能把代理加回来。
+  // 4b2c. 设置页每盘代理下拉框（v0.18.1，VISUAL_MOUNTS；v0.29.0
+  // 从网盘行搬到单开的“代理”节）：下拉框里有桩代理列表的两个
+  // 名字（家里代理 / 备用 SOCKS），宽度紧凑（不占满整行）；删掉
+  // 两个代理后，代理节出现空列表提示；网络区出现快捷"加入列表"，
+  // 点它能把代理加回来。新增代理走弹窗（v0.29.0）：点"新增代理"
+  // 弹对话框，框内测试后保存进列表，取消不保存。
   if (process.env.VISUAL_MOUNTS) {
-    await page.getByRole('tab', { name: '网盘', exact: true }).click()
+    await page.getByRole('tab', { name: '代理', exact: true }).click()
     await page.waitForTimeout(350)
     const mountProxy = await page.evaluate(() => {
-      const section = [...document.querySelectorAll('.settings-card')].find((c) => c.textContent?.includes('已添加的网盘'))
+      const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
       if (!section) return { found: false }
       const sel = section.querySelector('select[id^="mount-proxy-"]')
       if (!sel) return { found: false }
@@ -3403,10 +3408,10 @@ try {
       return { found: true, options, width: sel.getBoundingClientRect().width }
     })
     console.log('mount proxy select:', JSON.stringify(mountProxy))
-    if (!mountProxy.found) failures.push('设置页网盘行没有代理下拉框')
-    if (mountProxy.found && !mountProxy.options?.includes('家里代理')) failures.push('网盘代理下拉框里没有桩代理“家里代理”')
-    if (mountProxy.found && !mountProxy.options?.includes('备用 SOCKS')) failures.push('网盘代理下拉框里没有桩代理“备用 SOCKS”')
-    if (mountProxy.found && mountProxy.width > 240) failures.push(`网盘代理下拉框太宽（应紧凑 ≤240px），实测 ${mountProxy.width}px`)
+    if (!mountProxy.found) failures.push('设置页代理节没有每盘代理下拉框')
+    if (mountProxy.found && !mountProxy.options?.includes('家里代理')) failures.push('代理下拉框里没有桩代理“家里代理”')
+    if (mountProxy.found && !mountProxy.options?.includes('备用 SOCKS')) failures.push('代理下拉框里没有桩代理“备用 SOCKS”')
+    if (mountProxy.found && mountProxy.width > 240) failures.push(`代理下拉框太宽（应紧凑 ≤240px），实测 ${mountProxy.width}px`)
     // 删掉两个桩代理：网络区 → 每行"删除" → 确认弹窗 → 确认删除。
     await page.getByRole('tab', { name: '网络', exact: true }).click()
     await page.waitForTimeout(350)
@@ -3433,27 +3438,78 @@ try {
         return network?.textContent?.includes('全局 HTTP 代理') ?? false
       })
       if (!afterAdd) failures.push('点"加入列表"后代理列表里没有出现"全局 HTTP 代理"')
-      // 再删掉它，回到空列表，去网盘行看提示。
+      // 再删掉它，回到空列表，去代理节看提示。
       const addedRow = page.locator('.settings-card', { hasText: '网络' }).locator('.agent-row', { hasText: '全局 HTTP 代理' }).first()
       await addedRow.getByRole('button', { name: '删除', exact: true }).click()
       await page.waitForTimeout(400)
       await page.locator('.dialog-actions >> text=确认删除').click()
       await page.waitForTimeout(400)
     }
-    await page.getByRole('tab', { name: '网盘', exact: true }).click()
+    await page.getByRole('tab', { name: '代理', exact: true }).click()
     await page.waitForTimeout(350)
     const emptyDrives = await page.evaluate(() => {
-      const section = [...document.querySelectorAll('.settings-card')].find((c) => c.textContent?.includes('已添加的网盘'))
+      const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
       if (!section) return { found: false }
       const sel = section.querySelector('select[id^="mount-proxy-"]')
       const options = sel ? [...sel.options].map((o) => o.textContent?.trim()) : []
       return { found: true, hasHint: (section.textContent ?? '').includes('还没有添加代理'), hasHomeProxy: options.includes('家里代理') }
     })
     console.log('mount proxy empty hint:', JSON.stringify(emptyDrives))
-    if (!emptyDrives.found) failures.push('设置页找不到网盘一节（空列表提示断言）')
-    if (emptyDrives.found && !emptyDrives.hasHint) failures.push('代理列表为空时，网盘行没有出现"还没有添加代理"提示')
+    if (!emptyDrives.found) failures.push('设置页找不到代理一节（空列表提示断言）')
+    if (emptyDrives.found && !emptyDrives.hasHint) failures.push('代理列表为空时，代理节没有出现"还没有添加代理"提示')
     if (emptyDrives.found && emptyDrives.hasHomeProxy) failures.push('删掉全部代理后，网盘下拉框里还留着"家里代理"')
-    await page.screenshot({ path: path.join(SHOTS, '04b2c-settings-mount-proxy.png') })
+    // 新增代理弹窗：网络区点"新增代理"应弹对话框（不再是内联
+    // 表单），填名 + 地址，框内点"测试"出"正常"，点"保存"后
+    // 列表里出现新行；代理节的下拉框也应出现新代理。
+    await page.getByRole('tab', { name: '网络', exact: true }).click()
+    await page.waitForTimeout(350)
+    await page.locator('.settings-card', { hasText: '网络' }).getByRole('button', { name: '新增代理', exact: true }).click()
+    await page.waitForTimeout(400)
+    const proxyDialog = await page.evaluate(() => {
+      const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('新增代理'))
+      if (!d) return { found: false }
+      return {
+        found: true,
+        hasName: !!d.querySelector('input[placeholder*="家里的代理"]'),
+        hasAddr: !!d.querySelector('input[placeholder*="127.0.0.1:7890"]'),
+        hasTestBtn: [...d.querySelectorAll('button')].some((b) => b.textContent?.trim() === '测试'),
+        hasSaveBtn: [...d.querySelectorAll('button')].some((b) => b.textContent?.trim() === '保存'),
+      }
+    })
+    console.log('proxy add dialog:', JSON.stringify(proxyDialog))
+    if (!proxyDialog.found) failures.push('点"新增代理"后没有弹出新增代理对话框')
+    if (proxyDialog.found && (!proxyDialog.hasName || !proxyDialog.hasAddr)) failures.push('新增代理对话框里没有名称/地址输入框')
+    if (proxyDialog.found && !proxyDialog.hasTestBtn) failures.push('新增代理对话框里没有"测试"按钮')
+    if (proxyDialog.found && !proxyDialog.hasSaveBtn) failures.push('新增代理对话框里没有"保存"按钮')
+    if (proxyDialog.found) {
+      await page.locator('.dialog input[placeholder*="家里的代理"]').fill('对话框加的代理')
+      await page.locator('.dialog input[placeholder*="127.0.0.1:7890"]').fill('http://127.0.0.1:7891')
+      await page.locator('.dialog').getByRole('button', { name: '测试', exact: true }).click()
+      await page.waitForTimeout(400)
+      const dialogTest = await page.evaluate(() => {
+        const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('新增代理'))
+        return { hasNormal: d?.textContent?.includes('正常') ?? false }
+      })
+      if (!dialogTest.hasNormal) failures.push('新增代理对话框里点"测试"后没有显示"正常"')
+      await page.locator('.dialog').getByRole('button', { name: '保存', exact: true }).click()
+      await page.waitForTimeout(400)
+      const afterSave = await page.evaluate(() => {
+        const network = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '网络')
+        return network?.textContent?.includes('对话框加的代理') ?? false
+      })
+      if (!afterSave) failures.push('新增代理对话框点"保存"后，代理列表里没有出现"对话框加的代理"')
+      await page.getByRole('tab', { name: '代理', exact: true }).click()
+      await page.waitForTimeout(350)
+      const afterSaveSelect = await page.evaluate(() => {
+        const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
+        const sel = section?.querySelector('select[id^="mount-proxy-"]')
+        const options = sel ? [...sel.options].map((o) => o.textContent?.trim()) : []
+        return { hasNew: options.includes('对话框加的代理'), hasHint: (section?.textContent ?? '').includes('还没有添加代理') }
+      })
+      if (!afterSaveSelect.hasNew) failures.push('新增代理保存后，代理节下拉框里没有新代理"对话框加的代理"')
+      if (afterSaveSelect.hasHint) failures.push('新增代理保存后，代理节还留着"还没有添加代理"提示')
+    }
+    await page.screenshot({ path: path.join(SHOTS, '04b2c-settings-proxy.png') })
   }
 
   // 4e. 设置页“重新测试”（C，VISUAL_MOUNTS）：未验证的网盘

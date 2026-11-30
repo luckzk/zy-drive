@@ -103,8 +103,63 @@ func (a *App) TestProxy(url, proxyRef string) ProxyTestResult {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return ProxyTestResult{OK: false, Detail: "请填写 http(s) 网址，例如 https://api.dropboxapi.com/oauth2/token"}
 	}
-	host := u.Hostname()
-	cfg := a.resolveMountProxyConfig(proxyRef)
+	return testProxyWithConfig(target, a.resolveMountProxyConfig(proxyRef))
+}
+
+// TestProxyAddress tests a proxy that is not saved yet (the
+// add/edit proxy dialog, v0.29.0): same one-shot request and
+// same human-word classification as TestProxy, but the config
+// is built straight from the typed type + address instead of
+// resolving a saved list id. An invalid type or address is a
+// plain-language failure, not a dial error.
+func (a *App) TestProxyAddress(url, proxyType, addr string) ProxyTestResult {
+	target := strings.TrimSpace(url)
+	if target == "" {
+		target = "https://api.dropboxapi.com/oauth2/token"
+	}
+	u, err := neturl.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ProxyTestResult{OK: false, Detail: "请填写 http(s) 网址，例如 https://api.dropboxapi.com/oauth2/token"}
+	}
+	if strings.TrimSpace(addr) == "" {
+		return ProxyTestResult{OK: false, Detail: "请先填代理地址再测试"}
+	}
+	// Validate the type before normalizing: NormalizeAddr would
+	// otherwise accept the bad type as a scheme and report a
+	// confusing protocol error.
+	switch proxyType {
+	case "http", "socks5":
+	default:
+		return ProxyTestResult{OK: false, Detail: "代理类型只能是 http 或 socks5"}
+	}
+	normalized, err := netproxy.NormalizeAddr(addr, proxyType)
+	if err != nil {
+		// NormalizeAddr's own error is already plain language
+		// ("代理地址 … 要写成 主机:端口"); only the "netproxy: "
+		// prefix is stripped so the dialog shows a clean sentence.
+		return ProxyTestResult{OK: false, Detail: strings.TrimPrefix(err.Error(), "netproxy: ")}
+	}
+	var cfg netproxy.Config
+	switch proxyType {
+	case "http":
+		cfg = netproxy.Config{Mode: netproxy.ModeManual, HTTP: normalized}
+	case "socks5":
+		cfg = netproxy.Config{Mode: netproxy.ModeManual, SOCKS5: normalized}
+	}
+	return testProxyWithConfig(target, cfg)
+}
+
+// testProxyWithConfig is the shared body of TestProxy and
+// TestProxyAddress: one GET through cfg, 15s timeout, any HTTP
+// response proves the path works (even 400/404 — the point is
+// reachability, not the status code, so a success Detail never
+// carries the status code). Every Detail is plain language.
+func testProxyWithConfig(target string, cfg netproxy.Config) ProxyTestResult {
+	u, _ := neturl.Parse(target)
+	host := ""
+	if u != nil {
+		host = u.Hostname()
+	}
 	client := netproxy.NewClientFor(cfg, 15)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

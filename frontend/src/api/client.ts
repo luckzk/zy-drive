@@ -215,6 +215,9 @@ export const api = {
   // test ("": global setting, "direct": direct, id: that entry).
   getSystemProxy: () => DesktopService.getSystemProxy(),
   testProxy: (url: string, proxyRef: string) => DesktopService.testProxy(url, proxyRef),
+  // v0.29.0: test an unsaved proxy from the add/edit dialog —
+  // same one-shot test, but the address is typed, not a saved id.
+  testProxyAddress: (url: string, proxyType: string, addr: string) => DesktopService.testProxyAddress(url, proxyType, addr),
   // v0.18.0: per-mount proxy list + async startup mount load.
   mountsLoading: () => DesktopService.mountsLoading(),
   listProxies: async () => (await DesktopService.listProxies()) ?? [],

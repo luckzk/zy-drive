@@ -34,6 +34,40 @@ const (
 	ProviderInstagram ProviderKind = "instagram"
 )
 
+// Label is the one human name for a provider kind, shared by
+// every place that shows it ("Google Drive", not "drive").
+// The frontend has the same table (frontend/src/lib/format.ts,
+// providerLabel) — keep the two in sync. Unknown kinds fall
+// back to the raw kind string instead of inventing a name.
+func (p ProviderKind) Label() string {
+	switch p {
+	case ProviderS3:
+		return "S3/R2"
+	case ProviderDropbox:
+		return "Dropbox"
+	case ProviderDrive:
+		return "Google Drive"
+	case ProviderOneDrive:
+		return "OneDrive"
+	case ProviderDrime:
+		return "Drime"
+	case ProviderBox:
+		return "Box"
+	case ProviderPCloud:
+		return "pCloud"
+	case ProviderMega:
+		return "MEGA"
+	case ProviderLocal:
+		return "本地文件夹"
+	case ProviderFacebook:
+		return "Facebook"
+	case ProviderInstagram:
+		return "Instagram"
+	default:
+		return string(p)
+	}
+}
+
 // MountStatus is the health of one mount as shown in the sidebar.
 type MountStatus string
 

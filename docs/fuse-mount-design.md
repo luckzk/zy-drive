@@ -365,17 +365,48 @@ go-fuse 在 macOS 上**不支持 NOTIFY**（§4），内核不会主动收到变
 
 ## 12. FUSE-T/macFUSE 检测与引导安装
 
-- **预检：** 挂载卷之前检查驱动在不在：macFUSE（`/Library/Filesystems/macfuse.fs`
-  存在）或 FUSE-T（fuse-t 安装存在）。**确切检测路径实现时在用户 Mac 上核实**，
-  本设计不编造路径——只写检查方法（存在性检查 + 挂载试错分类）。
+- **预检（v0.29.0 已按核实后的事实改）：** 挂载卷之前检查驱动在不在。
+  macFUSE 看 `/Library/Filesystems/macfuse.fs` 是否存在；FUSE-T **没有**
+  `/Library/Filesystems/fuse-t.fs`——FUSE-T 官方 wiki 的安装文件清单只有三项：
+  头文件（`/usr/local/include/fuse`）、库（`/usr/local/lib/libfuse-t.dylib`）、
+  NFS 服务与支持文件（`/Library/Application Support/fuse-t`）。只扫
+  `/Library/Filesystems` 会在 FUSE-T-only 的机器上误报"未安装"（2026-11-30
+  用户实测：卸了 macFUSE、只剩 FUSE-T 1.2.9 后挂载报"没有装 FUSE 驱动"，
+  就是这个原因），所以检测同时探 `/usr/local/lib/libfuse-t.dylib` 与
+  `/Library/Application Support/fuse-t`，任一存在即判 FUSE-T 已装
+  （`internal/mount/driver.go`，`classifyDriverEntries` + `fuseTInstalled`）。
+  两家都在时标签优先报 FUSE-T（扫完全部条目再定，不看目录顺序）。
+- **只装 FUSE-T 时不要报"没有装 FUSE 驱动"（v0.29.0）：** 检测到 FUSE-T
+  但挂载跑不起来时，文案是"已检测到 FUSE-T，但当前版本只支持 macFUSE
+  挂载，请安装 macFUSE（`brew install --cask macfuse`），再在隐私与安全里
+  放行 Benjamin Fleischer"。开关保持开位、关→开可重试（与用户实测一致）。
+- **为什么挂载走不了 FUSE-T（v0.29.0 已核实，不是猜测）：** 挂载用的
+  hanwen/go-fuse/v2 v2.12.1 在 darwin 下是纯 Go，不链接任何 libfuse，
+  挂载时 exec 一个 helper，`fusermountBinary()` 只认两条路径——
+  `/Library/Filesystems/macfuse.fs/Contents/Resources/mount_macfuse` 与
+  `osxfuse.fs` 的 `mount_osxfuse`，没有 FUSE-T 的路径；找不到就报
+  "no FUSE mount utility found"。第三方文档（anacrolix/torrent）也明确写
+  go-fuse/v2 在 macOS 上走 macFUSE socket 协议、与 fuse-t 不兼容。
+  设计稿旧说法"mount_darwin.go 不绑定某一家，二进制不挑驱动"是**错的**，
+  以 go-fuse 代码为准。推论：卸掉 macFUSE 后重新 `make build` 也没有用
+  （二进制没有链接任何驱动，驱动选择是挂载时运行时定的）；两家都在时
+  挂载实际走 macFUSE 的 helper，标签报 FUSE-T 只是"已装、优先"的展示。
+- **挂载失败分类（v0.29.0）：** 沿用 gmountie 的做法——挂载错误按模式分类，
+  但删掉了宽泛的 `"no fuse"` 匹配：它会把 "no FUSE mount utility found"
+  误判成"没有装 FUSE 驱动"并给装 FUSE-T 的指引，在 FUSE-T-only 的机器上
+  是错的建议。"no FUSE mount utility found" 单独分类，走上面那段
+  FUSE-T-only 文案；其余错误贴原始错误一行。
 - **缺失时：** 设置页挂载卡片显示"未安装 FUSE 驱动"，首次开开关时弹引导：
   推荐 FUSE-T（`brew install --cask fuse-t` 或官网 pkg，无内核扩展），
-  备选 macFUSE（官网下载，需进恢复模式批内核扩展——Apple Silicon 上很劝退，
-  只作备选）。**ZyDrive 不替用户装驱动**（要管理员密码 + 系统级安装，
-  必须用户自己点）。
-- **挂载失败分类：** 沿用 gmountie 的做法——挂载错误按模式分类：
-  含 `macfuse` / `osxfuse` / `mount_macfuse` / `/dev/macfuse` 等字样 →
-  "没有装 FUSE 驱动"并给安装指引；其余错误贴原始错误一行。
+  备选 macFUSE（官网下载；**macFUSE 5 是系统扩展，不用进恢复模式**，
+  在"系统设置 → 隐私与安全"里放行开发者 Benjamin Fleischer 即可，
+  可能需要重启一次——用户截图为证，旧文案"Apple Silicon 需进恢复模式
+  批准内核扩展"已过时，v0.29.0 已改掉）。**ZyDrive 不替用户装驱动**
+  （要管理员密码 + 系统级安装，必须用户自己点）。
+- **FUSE-T 真支持是另一个大改动（v0.29.0 不做）：** 要换掉 go-fuse，改用
+  cgofuse（C 库，链接 libfuse-t）——gmountie 的 cgofs 适配器就是这个
+  路线（同一套后端接 cgofuse，走 macFUSE/FUSE-T 均可）。涉及挂载后端
+  整体替换 + 回归全量挂载用例，是否做等用户定。
 - **macOS 26 说明：** macOS 26 有官方 FSKit，FUSE-T 1.2.1+ 与 macFUSE 5.1+
   都能走 FSKit（不用内核扩展也不用 NFS 绕路）；用户机器若已是 macOS 26，
   引导文案优先写 FSKit 路径。用户的 macOS 版本实现时再确认（不在本设计里假设）。

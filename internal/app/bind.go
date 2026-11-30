@@ -414,6 +414,14 @@ func (s *DesktopService) TestProxy(url, proxyRef string) ProxyTestResult {
 	return s.app.TestProxy(url, proxyRef)
 }
 
+// TestProxyAddress tests one request through an unsaved proxy
+// (the add/edit proxy dialog, v0.29.0): url is the target, type
+// is "http" or "socks5", addr is the typed address. Same
+// human-word result as TestProxy.
+func (s *DesktopService) TestProxyAddress(url, proxyType, addr string) ProxyTestResult {
+	return s.app.TestProxyAddress(url, proxyType, addr)
+}
+
 // GetSettings loads the persisted user settings (defaults for keys
 // never saved). The frontend applies theme/language immediately.
 func (s *DesktopService) GetSettings() (Settings, error) { return s.app.GetSettings() }

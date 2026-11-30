@@ -1699,6 +1699,13 @@ export const DesktopService = {
    * "direct", or a proxy-list id.
    */
   testProxy: bind<[string, string], ProxyTestResult>("DesktopService.TestProxy", (url: string, proxyRef: string) => [url, proxyRef]),
+  /**
+   * TestProxyAddress tests one request through an unsaved proxy
+   * (the add/edit proxy dialog, v0.29.0): url is the target, type
+   * is "http" or "socks5", addr is the typed address. Same
+   * human-word result as TestProxy.
+   */
+  testProxyAddress: bind<[string, string, string], ProxyTestResult>("DesktopService.TestProxyAddress", (url: string, proxyType: string, addr: string) => [url, proxyType, addr]),
   /** Transfers lists transfers for the bottom queue panel. */
   transfers: bind<[], (Transfer | null)[]>("DesktopService.Transfers", () => []),
   /**

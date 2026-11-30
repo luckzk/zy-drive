@@ -111,6 +111,42 @@ export function mountStatusLabel(s: string): string {
   }
 }
 
+// providerLabel — the one human name for a provider kind, shared
+// by every place that shows it ("Google Drive", not "drive").
+// The backend has the same table (internal/domain/mount.go,
+// ProviderKind.Label) — keep the two in sync. Unknown kinds
+// fall back to the raw kind string instead of inventing a name.
+// v0.29.0: only Settings → 网盘列表 uses it so far; Sidebar
+// cards, the sync editor and other pages keep their own display.
+export function providerLabel(provider: string): string {
+  switch (provider) {
+    case 's3':
+      return 'S3/R2'
+    case 'dropbox':
+      return 'Dropbox'
+    case 'drive':
+      return 'Google Drive'
+    case 'onedrive':
+      return 'OneDrive'
+    case 'drime':
+      return 'Drime'
+    case 'box':
+      return 'Box'
+    case 'pcloud':
+      return 'pCloud'
+    case 'mega':
+      return 'MEGA'
+    case 'local':
+      return '本地文件夹'
+    case 'facebook':
+      return 'Facebook'
+    case 'instagram':
+      return 'Instagram'
+    default:
+      return provider
+  }
+}
+
 export function newId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
