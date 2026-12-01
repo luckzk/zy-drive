@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -53,6 +55,13 @@ type Runner struct {
 	// receiver must be goroutine-safe — copies run in parallel.
 	// A nil hook is never called.
 	OnBytesCopied func(runID string, n int64)
+	// SpoolDir is where large sync copies stage the source file
+	// before a resumable upload (v0.49.0, see copyFileResumable
+	// and spool.go). "" disables spooling: every copy takes the
+	// old pipe path exactly as before. The app sets it from
+	// DefaultSpoolDir at runJob time (desktop and Agent alike);
+	// tests that never set it keep the old behaviour.
+	SpoolDir string
 }
 
 // NewRunner returns a Runner backed by the given transfer queue.
@@ -305,9 +314,41 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// copyFile streams one file from src to dst under dstPath (same
+// copyFile copies one file from src to dst under dstPath (same
 // content, possibly a different name — the conflict-copy case).
+// Large files to a resumable destination go through
+// copyFileResumable; everything else keeps the pipe path.
 func (r *Runner) copyFile(ctx context.Context, srcPath, dstPath string, size int64, src, dst storage.Provider, run *domain.Run) error {
+	if r.useResumable(dst, size) {
+		return r.copyFileResumable(ctx, srcPath, dstPath, size, src, dst, run)
+	}
+	return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
+}
+
+// useResumable reports whether this copy should go through the
+// resumable-upload path: the destination driver supports it, the
+// file is bigger than one part (a single-part file has nothing
+// to resume — a failed part is re-sent whole either way), and a
+// spool directory is configured. Caps is the gate, not just the
+// type assertion: the RootedProvider wrappers always implement
+// ResumableUploader (forwarding to plain Upload when the inner
+// driver has none), so the assertion alone cannot tell a
+// resumable destination from a plain one.
+func (r *Runner) useResumable(dst storage.Provider, size int64) bool {
+	if r.SpoolDir == "" || size <= 0 {
+		return false
+	}
+	caps := dst.Caps()
+	if !caps.SupportsResumableUpload || caps.MinPartSize <= 0 || size <= caps.MinPartSize {
+		return false
+	}
+	_, ok := dst.(storage.ResumableUploader)
+	return ok
+}
+
+// copyFilePipe streams one file from src to dst through io.Pipe,
+// so cross-cloud copies never touch local disk.
+func (r *Runner) copyFilePipe(ctx context.Context, srcPath, dstPath string, size int64, src, dst storage.Provider, run *domain.Run) error {
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 	go func() {
@@ -358,6 +399,162 @@ func (r *Runner) copyFile(ctx context.Context, srcPath, dstPath string, size int
 	}
 	if err := <-errCh; err != nil {
 		return fmt.Errorf("sync: read %s: %w", srcPath, err)
+	}
+	if r.Transfers != nil {
+		r.Transfers.RecordCompleted(run.ID, dstPath, size)
+	}
+	return nil
+}
+
+// copyFileResumable copies one file through the destination
+// driver's resumable upload (v0.49.0). The driver's
+// UploadResumable needs a seekable source — it re-reads parts
+// with Seek/ReadAt — so the source is staged first: a source
+// stream that is already seekable (a local file) is handed to
+// the driver directly, and a cloud stream is downloaded once
+// into a spool file (spool.go) and uploaded from there. The
+// upload session (server upload id + finished part numbers)
+// lives in SQLite and survives Agent restarts; a run that fails
+// mid-file resumes from the last confirmed part on the next run
+// instead of restarting from zero.
+//
+// There is no in-attempt fallback to plain Upload once the
+// resumable upload has started: the session persists, and the
+// next attempt (the Agent's auto-retry, or the user's re-run)
+// resumes it. Falling back would upload from zero anyway and
+// leave a stale session behind. Spooling itself is best-effort,
+// though: when the spool cannot be set up at all (no directory,
+// unwritable disk), the copy falls back to the pipe path before
+// anything has been uploaded.
+func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string, size int64, src, dst storage.Provider, run *domain.Run) error {
+	ru, ok := dst.(storage.ResumableUploader)
+	if !ok {
+		// The gate checked this already; the pipe path is
+		// always safe if the world changed under us.
+		return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
+	}
+	// The source mtime feeds the spool name and the resume
+	// fingerprint (via the counting source's Stat): a source
+	// that changed between attempts must not reuse the old
+	// spool or the old session. Best-effort — a Stat failure
+	// falls back to the zero time, which the drivers accept
+	// (head hash + per-part MD5 still guard the content).
+	var srcModTime time.Time
+	if node, err := src.Stat(ctx, srcPath); err == nil {
+		srcModTime = node.ModTime
+	}
+	rc, err := src.OpenRead(ctx, srcPath)
+	if err != nil {
+		return fmt.Errorf("sync: read %s: %w", srcPath, err)
+	}
+	// Already seekable (a local file): no spool, no extra disk.
+	if rs, ok := rc.(storage.SeekableSource); ok {
+		return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, rs, srcModTime, run, "")
+	}
+	// Cloud source: spool it, then upload from the spool.
+	if err := os.MkdirAll(r.SpoolDir, 0o755); err != nil {
+		log.Printf("sync: spool dir %s: %v (falling back to plain copy)", r.SpoolDir, err)
+		_ = rc.Close()
+		return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
+	}
+	sweepOldSpools(r.SpoolDir, 7*24*time.Hour)
+	spoolPath := filepath.Join(r.SpoolDir, spoolName(run.JobID, srcPath, size, srcModTime))
+	reuse := false
+	if fi, err := os.Stat(spoolPath); err == nil && fi.Size() == size {
+		// Complete spool from an earlier attempt: reuse it,
+		// no re-download. A partial spool (interrupted
+		// download) is discarded below and downloaded again.
+		reuse = true
+	}
+	if !reuse {
+		_ = os.Remove(spoolPath)
+		if err := r.downloadSpool(ctx, rc, spoolPath, size); err != nil {
+			_ = rc.Close()
+			_ = os.Remove(spoolPath)
+			return fmt.Errorf("sync: read %s: %w", srcPath, err)
+		}
+	}
+	_ = rc.Close()
+	f, err := os.Open(spoolPath)
+	if err != nil {
+		log.Printf("sync: open spool %s: %v (falling back to plain copy)", spoolPath, err)
+		return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
+	}
+	return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, f, srcModTime, run, spoolPath)
+}
+
+// downloadSpool streams the source into a temp file and renames
+// it into place, so a partial download never looks like a
+// complete spool. The download is paced by the limiter like the
+// pipe path paces its source read, but its bytes are not
+// reported to OnBytesCopied — only uploaded bytes count toward
+// progress (see countingSeekableSource). A size mismatch fails
+// the download instead of handing a truncated spool to the
+// driver: the driver would fail on part reads with EOF, and a
+// clear error here says what actually happened.
+func (r *Runner) downloadSpool(ctx context.Context, rc io.Reader, spoolPath string, size int64) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(spoolPath), ".spool-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		if err != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err = io.Copy(tmp, transfer.NewLimitedReader(ctxReader{ctx: ctx, r: rc}, r.limiter)); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	fi, err := os.Stat(tmpName)
+	if err != nil {
+		return err
+	}
+	if fi.Size() != size {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("downloaded %d bytes, want %d", fi.Size(), size)
+	}
+	return os.Rename(tmpName, spoolPath)
+}
+
+// uploadSeekable runs one resumable upload from a seekable source
+// and owns closing it. spoolPath, when set, is the spool file to
+// delete on success (a failed upload keeps it for the next run).
+func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, size int64, ru storage.ResumableUploader, rs storage.SeekableSource, srcModTime time.Time, run *domain.Run, spoolPath string) error {
+	if c, ok := rs.(io.Closer); ok {
+		defer c.Close()
+	}
+	// Seed the progress bar with the bytes the server already
+	// holds (ResumeState reads the persisted local row): a
+	// retry continues the bar instead of jumping back to 0, the
+	// same rule the transfer queue uses. The counting source
+	// starts its high-water mark at the same value, so bytes
+	// re-read after a session rebuild are not counted twice.
+	// Best-effort: a ResumeState failure just seeds zero.
+	done, _ := ru.ResumeState(ctx, dstPath, size)
+	if done > 0 && done <= size && r.OnBytesCopied != nil {
+		r.OnBytesCopied(run.ID, done)
+	}
+	cs := &countingSeekableSource{
+		rs:      rs,
+		counted: done,
+		limiter: r.limiter,
+		modTime: srcModTime,
+		onRead: func(n int64) {
+			if r.OnBytesCopied != nil {
+				r.OnBytesCopied(run.ID, n)
+			}
+		},
+	}
+	if _, err := ru.UploadResumable(ctx, dstPath, cs, size); err != nil {
+		return fmt.Errorf("sync: copy %s: %w", srcPath, err)
+	}
+	if spoolPath != "" {
+		_ = os.Remove(spoolPath)
 	}
 	if r.Transfers != nil {
 		r.Transfers.RecordCompleted(run.ID, dstPath, size)

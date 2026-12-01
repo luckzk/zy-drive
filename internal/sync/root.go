@@ -62,7 +62,31 @@ func (p *prefixedProvider) Delete(ctx context.Context, ref string) error {
 }
 func (p *prefixedProvider) Caps() domain.Caps { return p.inner.Caps() }
 
+// ResumeState / UploadResumable forward the resumable-upload
+// interface (v0.49.0): without these, the wrapper would hide the
+// inner driver's ResumableUploader from the sync runner's type
+// assertion, and every sync copy would silently fall back to
+// plain Upload. The session is keyed by the joined ref, so the
+// persisted session matches the real destination path. When the
+// inner driver has no resumable upload, UploadResumable degrades
+// to plain Upload reading the same bytes (callers gate on Caps
+// first, so this is only a safety net) and ResumeState reports
+// nothing confirmed.
+func (p *prefixedProvider) ResumeState(ctx context.Context, ref string, size int64) (int64, error) {
+	if ru, ok := p.inner.(storage.ResumableUploader); ok {
+		return ru.ResumeState(ctx, p.join(ref), size)
+	}
+	return 0, nil
+}
+func (p *prefixedProvider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
+	if ru, ok := p.inner.(storage.ResumableUploader); ok {
+		return ru.UploadResumable(ctx, p.join(ref), rs, size)
+	}
+	return p.inner.Upload(ctx, p.join(ref), rs, size)
+}
+
 var _ storage.Provider = (*prefixedProvider)(nil)
+var _ storage.ResumableUploader = (*prefixedProvider)(nil)
 
 // FileRootProvider wraps a provider whose sync root is a single
 // file. Plan item paths are relative to the sync root; for a file
@@ -107,7 +131,24 @@ func (p *fileRootProvider) Delete(ctx context.Context, ref string) error {
 }
 func (p *fileRootProvider) Caps() domain.Caps { return p.inner.Caps() }
 
+// ResumeState / UploadResumable forward like PrefixedProvider's,
+// resolving every ref to the root file (the same rule Upload
+// follows for a file root).
+func (p *fileRootProvider) ResumeState(ctx context.Context, ref string, size int64) (int64, error) {
+	if ru, ok := p.inner.(storage.ResumableUploader); ok {
+		return ru.ResumeState(ctx, p.root, size)
+	}
+	return 0, nil
+}
+func (p *fileRootProvider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
+	if ru, ok := p.inner.(storage.ResumableUploader); ok {
+		return ru.UploadResumable(ctx, p.root, rs, size)
+	}
+	return p.inner.Upload(ctx, p.root, rs, size)
+}
+
 var _ storage.Provider = (*fileRootProvider)(nil)
+var _ storage.ResumableUploader = (*fileRootProvider)(nil)
 
 // RootedProvider wraps a provider for a job's sync root, picking
 // the wrapper that matches what the root actually is: a file root

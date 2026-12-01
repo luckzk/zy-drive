@@ -281,6 +281,15 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// never the mount root the empty DstRef alone would mean.
 	dst = sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	runner := sync.NewRunner(a.Queue, conc, lim)
+	// Resumable sync copies (v0.49.0): large files spool to a
+	// local cache dir so the destination driver can resume them
+	// part by part across restarts. A missing/unusable spool dir
+	// only disables spooling — the pipe path still runs. One
+	// wiring point covers desktop local runs and Agent runs
+	// alike: both go through runJob.
+	if dir, err := sync.DefaultSpoolDir(); err == nil {
+		runner.SpoolDir = dir
+	}
 	// Per-file progress (v0.44.0): the Agent process installs
 	// SyncProgressHook at startup so its runner can track a live
 	// run; the desktop leaves it nil (local progress already
