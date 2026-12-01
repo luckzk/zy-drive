@@ -17,7 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, JobProgress, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
-import { directionLabel, formatSize, formatTime, newId, runOnLabel } from '../lib/format'
+import { directionLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, newId, runOnLabel } from '../lib/format'
 import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
@@ -1334,12 +1334,29 @@ function SyncJobEditor({
 // for a job's current run, shown above the finished records
 // while it runs. Total is 0 while the Agent is still generating
 // the plan — the line says so instead of showing "0/0".
+//
+// Speed (v0.48.0): bytes and the average speed since start
+// (server-side, stable under the 10s poll — no jittery
+// instantaneous sample), plus ETA while a total is known.
+// Agents older than v0.48.0 leave the byte fields zero and the
+// speed/ETA segments are hidden, not shown as "0 B/s".
 function LiveProgressLine({ progress }: { progress?: JobProgress }) {
   if (!progress?.running) return null
+  const bytesDone = progress.bytesDone ?? 0
+  const totalBytes = progress.totalBytes ?? 0
+  const speed = formatSpeed(progress.speedBps ?? 0)
+  const eta =
+    totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
+      ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / (progress.speedBps as number)))
+      : ''
   return (
     <p style={{ fontSize: 13, margin: '8px 0 0', color: 'var(--brand)' }}>
       {progress.total > 0
-        ? `正在同步：已完成 ${progress.done}/${progress.total} 个${progress.current ? `，当前：${progress.current}` : ''}`
+        ? `正在同步：已完成 ${progress.done}/${progress.total} 个${
+            totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''
+          }${speed ? ` · 平均 ${speed}` : ''}${eta ? ` · 还剩约 ${eta}` : ''}${
+            progress.current ? `，当前：${progress.current}` : ''
+          }`
         : '正在生成同步计划…'}
     </p>
   )
@@ -1357,6 +1374,34 @@ function RunHistory({ runs, loading, error }: { runs: RunResponse[]; loading: bo
         // Deferred deletes survive both as Run.deferredDeletes and
         // inside the plan summary — either one is the same number.
         const deferredShown = p?.deferredDeletes ?? run.deferredDeletes ?? 0
+        // History stats (v0.48.0): transferred bytes are the copy
+        // items' sizes (deletes move nothing); duration is
+        // endedAt - startedAt; average speed is bytes / duration
+        // — the same formula as the live line, so a finished run
+        // reads consistently with how it looked while running.
+        // A failed run shows duration only: how much it actually
+        // moved is unknown (its items are all marked undone),
+        // so neither bytes nor speed is guessed.
+        const items = r.items ?? []
+        const transferred = items.reduce(
+          (s, it) => (it.action === 'upload' || it.action === 'update' || it.action === 'conflict' ? s + (it.size || 0) : s),
+          0,
+        )
+        const durMs =
+          run.endedAt != null ? new Date(run.endedAt).getTime() - new Date(run.startedAt).getTime() : null
+        const durSecs = durMs != null && durMs >= 0 ? Math.floor(durMs / 1000) : null
+        const avgSpeed =
+          run.status === 'completed' && transferred > 0 && durSecs != null && durSecs > 0
+            ? transferred / durSecs
+            : 0
+        const statsLine =
+          durSecs == null
+            ? ''
+            : run.status === 'completed' && transferred > 0 && avgSpeed > 0
+              ? `共传 ${formatSize(transferred)} · 用时 ${formatDurationSecs(durSecs)} · 平均 ${formatSpeed(avgSpeed)}`
+              : durSecs === 0
+                ? '用时不到 1 秒'
+                : `用时 ${formatDurationSecs(durSecs)}`
         return (
           <div key={run.id} className="plan-row" style={{ display: 'block' }}>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1378,6 +1423,11 @@ function RunHistory({ runs, loading, error }: { runs: RunResponse[]; loading: bo
                 </span>
               )}
             </div>
+            {statsLine && (
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                {statsLine}
+              </div>
+            )}
             {run.error && <div style={{ fontSize: 12, color: 'var(--danger, #c0392b)', marginTop: 4 }}>{run.error}</div>}
             {r.items && r.items.length > 0 && (
               <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>

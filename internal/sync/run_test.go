@@ -312,3 +312,70 @@ func TestRunnerProgressHooks(t *testing.T) {
 		}
 	}
 }
+
+// TestRunnerBytesHook (v0.48.0): the byte counter reports every
+// byte the copy pipe reads from the source, summed across files.
+// A 100 KiB file copied through the runner must report exactly
+// 100 KiB — no more (the limiter and the pipe add nothing), no
+// less (no chunk is skipped).
+func TestRunnerBytesHook(t *testing.T) {
+	big := make([]byte, 100*1024)
+	for i := range big {
+		big[i] = byte(i)
+	}
+	src := newMockProvider(map[string][]byte{"big.bin": big}, 0)
+	dst := newMockProvider(map[string][]byte{}, 0)
+	r := NewRunner(nil, 1, nil)
+	var mu sync.Mutex
+	var total int64
+	var seenRunID string
+	r.OnBytesCopied = func(runID string, n int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		if seenRunID == "" {
+			seenRunID = runID
+		}
+		if runID != seenRunID {
+			t.Errorf("hook runID = %q, want %q", runID, seenRunID)
+		}
+		if n <= 0 {
+			t.Errorf("hook chunk = %d, want > 0", n)
+		}
+		total += n
+	}
+	plan := &Plan{JobID: "j1", Direction: domain.DirectionCopy, Items: []PlanItem{
+		{Path: "big.bin", Action: domain.ActionUpload, Size: int64(len(big))},
+	}}
+	run, err := r.Execute(context.Background(), plan, src, dst, "src", "dst")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v, want completed", run.Status)
+	}
+	if total != int64(len(big)) {
+		t.Errorf("bytes reported = %d, want %d", total, len(big))
+	}
+	if seenRunID != run.ID {
+		t.Errorf("hook runID = %q, want run.ID %q", seenRunID, run.ID)
+	}
+}
+
+// TestPlanTotalCopyBytes (v0.48.0): the planned transfer volume
+// sums upload/update/conflict sizes and excludes deletes (they
+// move no bytes). A nil plan is 0, not a panic.
+func TestPlanTotalCopyBytes(t *testing.T) {
+	var nilPlan *Plan
+	if got := nilPlan.TotalCopyBytes(); got != 0 {
+		t.Errorf("nil plan TotalCopyBytes = %d, want 0", got)
+	}
+	p := &Plan{Items: []PlanItem{
+		{Path: "a.txt", Action: domain.ActionUpload, Size: 100},
+		{Path: "b.txt", Action: domain.ActionUpdate, Size: 200},
+		{Path: "c.txt", Action: domain.ActionConflict, Size: 300},
+		{Path: "d.txt", Action: domain.ActionDelete, Size: 400},
+	}}
+	if got := p.TotalCopyBytes(); got != 600 {
+		t.Errorf("TotalCopyBytes = %d, want 600", got)
+	}
+}

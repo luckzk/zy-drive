@@ -291,6 +291,22 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		hook := a.SyncProgressHook
 		runner.OnItemStart = func(runID, path string) { hook(job.ID, "start", path) }
 		runner.OnItemDone = func(runID, path string) { hook(job.ID, "done", path) }
+		if a.SyncBytesHook != nil {
+			bhook := a.SyncBytesHook
+			runner.OnBytesCopied = func(runID string, n int64) { bhook(job.ID, n) }
+		}
+	} else {
+		// Desktop local run (v0.48.0): track the same live
+		// progress in-process so the sync page's poll shows
+		// the same bytes/speed line as Agent jobs. Total is
+		// known up front (the plan is already built); the
+		// entry is dropped when the run ends and the finished
+		// record takes over in /runs.
+		a.initLocalProgress(job.ID, len(plan.Items), plan.TotalCopyBytes())
+		defer a.clearLocalProgress(job.ID)
+		runner.OnItemStart = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "start", path) }
+		runner.OnItemDone = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "done", path) }
+		runner.OnBytesCopied = func(runID string, n int64) { a.recordLocalBytes(job.ID, n) }
 	}
 	// The policy is resolved here, at execution time — not taken
 	// from the plan — so a plan built before the switch was turned

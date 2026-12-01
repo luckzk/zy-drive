@@ -6,6 +6,7 @@
 package agentapi
 
 import (
+	"math"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -67,14 +68,44 @@ type RunResponse struct {
 // behind by a crashed Agent still says "running" in the history
 // (by design — see cache.SaveRun), but it never shows up here,
 // because this endpoint only reports runs live in this process.
+//
+// Bytes (v0.48.0): BytesDone is the bytes read from the source so
+// far, TotalBytes the planned transfer volume (sum of copy-item
+// sizes; 0 while the plan is still being generated), SpeedBps the
+// average speed since StartedAt (bytes / elapsed, not a sliding
+// window — the desktop polls every 10s, so an instantaneous
+// sample would jitter; the average is stable and matches the
+// history card's total-bytes / total-time). Agents older than
+// v0.48.0 leave the three byte fields zero, and the desktop hides
+// the speed line instead of showing 0 B/s.
 type JobProgress struct {
-	JobID     string    `json:"jobId"`
-	Running   bool      `json:"running"`
-	RunID     string    `json:"runId,omitempty"`
-	StartedAt time.Time `json:"startedAt,omitempty"`
-	Done      int       `json:"done"`
-	Total     int       `json:"total"`
-	Current   string    `json:"current,omitempty"`
+	JobID      string    `json:"jobId"`
+	Running    bool      `json:"running"`
+	RunID      string    `json:"runId,omitempty"`
+	StartedAt  time.Time `json:"startedAt,omitempty"`
+	Done       int       `json:"done"`
+	Total      int       `json:"total"`
+	Current    string    `json:"current,omitempty"`
+	BytesDone  int64     `json:"bytesDone,omitempty"`
+	TotalBytes int64     `json:"totalBytes,omitempty"`
+	SpeedBps   int64     `json:"speedBps,omitempty"`
+}
+
+// AverageSpeedBps is the average transfer speed over an elapsed
+// window: bytesDone / elapsed, in bytes per second. Zero bytes or
+// a non-positive window is 0 — a run that has not moved any bytes
+// yet has no speed to show, not a division by zero. Integer math
+// (bytes * 1e9 / nanoseconds) keeps sub-second windows exact;
+// the overflow guard only matters past ~9 exabytes, which no
+// sync will ever move.
+func AverageSpeedBps(bytesDone int64, elapsed time.Duration) int64 {
+	if bytesDone <= 0 || elapsed <= 0 {
+		return 0
+	}
+	if bytesDone > math.MaxInt64/int64(time.Second) {
+		return bytesDone / max(1, int64(elapsed/time.Second))
+	}
+	return bytesDone * int64(time.Second) / elapsed.Nanoseconds()
 }
 
 // Event is one SSE message on GET /api/jobs/:id/events.

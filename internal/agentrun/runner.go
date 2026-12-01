@@ -78,13 +78,17 @@ type Runner struct {
 // liveProgress is one run's in-memory progress (v0.44.0). Done
 // counts finished plan items; Total is the plan size (0 while
 // the plan is still being generated); Current is the most
-// recently started file.
+// recently started file. Bytes (v0.48.0): bytesDone is the bytes
+// read from the source so far, totalBytes the planned transfer
+// volume (0 while the plan is still being generated).
 type liveProgress struct {
-	runID     string
-	startedAt time.Time
-	done      int
-	total     int
-	current   string
+	runID      string
+	startedAt  time.Time
+	done       int
+	total      int
+	current    string
+	bytesDone  int64
+	totalBytes int64
 }
 
 // New returns a Runner. The scheduler must already be started by
@@ -224,6 +228,20 @@ func (r *Runner) RecordSyncProgress(jobID, phase, path string) {
 	p.current = path
 }
 
+// RecordSyncBytes is the App.SyncBytesHook (wired in cmd/agent):
+// bytes read from the source by the sync runner's copy pipe,
+// chunk by chunk (v0.48.0). Same ignore rule as
+// RecordSyncProgress: no live entry, no accounting.
+func (r *Runner) RecordSyncBytes(jobID string, n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return
+	}
+	p.bytesDone += n
+}
+
 // Progress reports a job's live progress for GET
 // /api/jobs/:id/progress (v0.44.0). When nothing is running in
 // this process it reports Running=false with everything else
@@ -242,6 +260,8 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 	return agentapi.JobProgress{
 		JobID: jobID, Running: true, RunID: p.runID, StartedAt: p.startedAt,
 		Done: p.done, Total: p.total, Current: p.current,
+		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
+		SpeedBps: agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
 	}, nil
 }
 
@@ -424,6 +444,7 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	r.mu.Lock()
 	if p, ok := r.progress[job.ID]; ok {
 		p.total = len(items)
+		p.totalBytes = plan.TotalCopyBytes()
 	}
 	r.mu.Unlock()
 	_ = r.db.SaveRunItems(runID, items)

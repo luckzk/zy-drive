@@ -20,6 +20,21 @@ export function formatSpeed(bps: number): string {
   return `${formatSize(bps)}/s`
 }
 
+// formatDurationSecs renders a duration in seconds the way the
+// sync page shows it (v0.48.0): "45 秒", "3 分 20 秒",
+// "1 小时 5 分". Sub-second rounds to 0 秒; the caller decides
+// whether to show "不到 1 秒" instead. Days collapse into hours
+// ("25 小时 10 分") — a sync running longer than a day shows its
+// hours, not a day count nobody reads.
+export function formatDurationSecs(secs: number): string {
+  const s = Math.max(0, Math.floor(secs))
+  if (s < 60) return `${s} 秒`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m} 分 ${s % 60} 秒`
+  const h = Math.floor(m / 60)
+  return `${h} 小时 ${m % 60} 分`
+}
+
 // formatQuotaSize renders a quota number in GB/TB with exactly one
 // decimal ("291.0 GB", "1.0 TB"). Smaller values fall back to
 // formatSize; negative means unknown.

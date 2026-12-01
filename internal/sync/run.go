@@ -47,6 +47,12 @@ type Runner struct {
 	// called, so existing callers pay nothing.
 	OnItemStart func(runID, path string)
 	OnItemDone  func(runID, path string)
+	// OnBytesCopied is the byte counter (v0.48.0): called from
+	// the copy writer goroutine with the bytes just read from
+	// the source, chunk by chunk (io.Copy's 32 KiB reads). The
+	// receiver must be goroutine-safe — copies run in parallel.
+	// A nil hook is never called.
+	OnBytesCopied func(runID string, n int64)
 }
 
 // NewRunner returns a Runner backed by the given transfer queue.
@@ -283,6 +289,22 @@ func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src
 	return err
 }
 
+// countingReader reports every Read's byte count to onRead.
+// It adds no buffering and no error of its own — the wrapped
+// reader's behaviour is unchanged.
+type countingReader struct {
+	r      io.Reader
+	onRead func(n int64)
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 && c.onRead != nil {
+		c.onRead(int64(n))
+	}
+	return n, err
+}
+
 // copyFile streams one file from src to dst under dstPath (same
 // content, possibly a different name — the conflict-copy case).
 func (r *Runner) copyFile(ctx context.Context, srcPath, dstPath string, size int64, src, dst storage.Provider, run *domain.Run) error {
@@ -297,8 +319,16 @@ func (r *Runner) copyFile(ctx context.Context, srcPath, dstPath string, size int
 		}
 		defer rc.Close()
 		// The limiter paces the source read, so the copy
-		// throughput follows the Settings speed limit.
-		_, err = io.Copy(pw, transfer.NewLimitedReader(rc, r.limiter))
+		// throughput follows the Settings speed limit. The
+		// counting reader reports every chunk to OnBytesCopied
+		// (v0.48.0) so live progress can show bytes and speed;
+		// it sits inside the limiter so throttled reads are
+		// what gets counted, not the raw source rate.
+		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, onRead: func(n int64) {
+			if r.OnBytesCopied != nil {
+				r.OnBytesCopied(run.ID, n)
+			}
+		}}, r.limiter))
 		_ = pw.CloseWithError(err)
 		errCh <- err
 	}()

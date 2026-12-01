@@ -62,12 +62,24 @@ type App struct {
 	// queue. Guarded by nothing: set once at startup, read only
 	// while a run executes.
 	SyncProgressHook func(runID, phase, path string)
+	// SyncBytesHook, when set (Agent process only), receives the
+	// bytes read from the source by the sync runner's copy pipe
+	// (v0.48.0): job ID and chunk size. Same nil-on-desktop rule
+	// as SyncProgressHook.
+	SyncBytesHook func(jobID string, n int64)
 	// runningJobs tracks jobs with a run in flight on this
 	// process (v0.44.0): the sync page reads it so "立即同步"
 	// stays disabled while a run executes even after navigating
 	// away and back. Guarded by runningMu.
 	runningJobs map[string]bool
-	runningMu   sync.Mutex
+	// localProgress tracks live progress of desktop (local) runs
+	// (v0.48.0): the sync page's poll reads it so a local run
+	// shows the same bytes/speed line as an Agent run. Agent
+	// runs never land here — the Agent process reports its own
+	// progress. Guarded by runningMu; entries are created when
+	// runJob starts and dropped when it ends.
+	localProgress map[string]*localLiveProgress
+	runningMu     sync.Mutex
 	// secrets encrypts mount credentials at rest (AES-256-GCM, key
 	// from the config dir's master.key). Nil until SetSecrets is
 	// called at startup; cloud mounts cannot be added without it.
@@ -176,12 +188,13 @@ type MountHandle struct {
 // New returns an App. The transfer worker is started by the caller.
 func New(db *cache.DB, registry *storage.Registry, queue *transfer.Queue) *App {
 	return &App{
-		DB:          db,
-		Registry:    registry,
-		Queue:       queue,
-		mounts:      map[string]MountHandle{},
-		agents:      map[string]*domain.Agent{},
-		runningJobs: map[string]bool{},
+		DB:            db,
+		Registry:      registry,
+		Queue:         queue,
+		mounts:        map[string]MountHandle{},
+		agents:        map[string]*domain.Agent{},
+		runningJobs:   map[string]bool{},
+		localProgress: map[string]*localLiveProgress{},
 		// Cross-mount search state (v0.21.0, §21): maps are
 		// created here so SearchAll never touches a nil map;
 		// the semaphore is created lazily on first use.
@@ -211,6 +224,92 @@ func (a *App) isJobRunning(jobID string) bool {
 	a.runningMu.Lock()
 	defer a.runningMu.Unlock()
 	return a.runningJobs[jobID]
+}
+
+// localLiveProgress is one desktop run's in-memory progress
+// (v0.48.0), mirroring agentrun.liveProgress: done/total count
+// plan items, bytesDone/totalBytes count transfer volume.
+type localLiveProgress struct {
+	runID      string
+	startedAt  time.Time
+	done       int
+	total      int
+	current    string
+	bytesDone  int64
+	totalBytes int64
+}
+
+// initLocalProgress creates the live entry for a desktop run
+// before execution starts, so the sync page's poll sees the run
+// from the very start — including the plan-generation window,
+// when Total is still 0 (same shape as the Agent's).
+func (a *App) initLocalProgress(jobID string, total int, totalBytes int64) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	a.localProgress[jobID] = &localLiveProgress{startedAt: time.Now().UTC(), total: total, totalBytes: totalBytes}
+}
+
+// recordLocalProgress is the desktop-side per-file hook: same
+// phase/path shape as the Agent's RecordSyncProgress, plus the
+// run ID the runner created internally (recorded on first sight
+// — runJob never learns it beforehand). A run with no live entry
+// (already ended) is ignored.
+func (a *App) recordLocalProgress(jobID, runID, phase, path string) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	p, ok := a.localProgress[jobID]
+	if !ok {
+		return
+	}
+	if p.runID == "" {
+		p.runID = runID
+	}
+	if phase == "start" {
+		p.current = path
+		return
+	}
+	p.done++
+	p.current = path
+}
+
+// recordLocalBytes adds chunk bytes to a desktop run's live
+// entry (v0.48.0). Same ignore rule as recordLocalProgress.
+func (a *App) recordLocalBytes(jobID string, n int64) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	p, ok := a.localProgress[jobID]
+	if !ok {
+		return
+	}
+	p.bytesDone += n
+}
+
+// clearLocalProgress drops a desktop run's live entry when the
+// run ends; the finished record is read from /runs afterwards.
+func (a *App) clearLocalProgress(jobID string) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	delete(a.localProgress, jobID)
+}
+
+// localProgressSnapshot renders a desktop run's live entry as a
+// JobProgress for the sync page's poll (v0.48.0). False when no
+// run is live — the caller then falls back to the running-only
+// shape. Speed is the average since start, same formula as the
+// Agent's (agentapi.AverageSpeedBps).
+func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	p, ok := a.localProgress[jobID]
+	if !ok {
+		return agentapi.JobProgress{}, false
+	}
+	return agentapi.JobProgress{
+		JobID: jobID, Running: true, RunID: p.runID, StartedAt: p.startedAt,
+		Done: p.done, Total: p.total, Current: p.current,
+		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
+		SpeedBps: agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+	}, true
 }
 
 // Mount returns the live handle for a mount ID.

@@ -510,3 +510,46 @@ func TestRunnerProgressLive(t *testing.T) {
 		}
 	}
 }
+
+// TestRunnerProgressSpeed (v0.48.0): the live progress endpoint
+// reports bytes and the average speed since start. A hand-built
+// entry (1 MiB moved over ~10s of a 2 MiB plan) must come back
+// with BytesDone/TotalBytes exact and SpeedBps within the
+// sampling slop of 1 MiB / 10s — the average formula, not a
+// snapshot of one chunk.
+func TestRunnerProgressSpeed(t *testing.T) {
+	r := &Runner{progress: map[string]*liveProgress{}}
+	r.progress["j1"] = &liveProgress{
+		runID: "run-1", startedAt: time.Now().Add(-10 * time.Second),
+		done: 2, total: 4, current: "c.txt",
+		bytesDone: 1024 * 1024, totalBytes: 2 * 1024 * 1024,
+	}
+	p, err := r.Progress(context.Background(), "j1")
+	if err != nil {
+		t.Fatalf("Progress: %v", err)
+	}
+	if !p.Running || p.RunID != "run-1" || p.Done != 2 || p.Total != 4 || p.Current != "c.txt" {
+		t.Errorf("progress counts = %+v, want running run-1 2/4 c.txt", p)
+	}
+	if p.BytesDone != 1024*1024 || p.TotalBytes != 2*1024*1024 {
+		t.Errorf("bytes = %d/%d, want 1048576/2097152", p.BytesDone, p.TotalBytes)
+	}
+	// 1 MiB over 10s ≈ 104857 B/s; allow ±20% for scheduling slop.
+	if p.SpeedBps < 83886 || p.SpeedBps > 125829 {
+		t.Errorf("speed = %d B/s, want ~104857 (±20%%)", p.SpeedBps)
+	}
+}
+
+// TestRunnerProgressNoRunSpeedZero: with no live entry the
+// endpoint reports not-running and zero bytes/speed — the
+// desktop hides the speed line instead of showing 0 B/s.
+func TestRunnerProgressNoRunSpeedZero(t *testing.T) {
+	r := &Runner{progress: map[string]*liveProgress{}}
+	p, err := r.Progress(context.Background(), "j1")
+	if err != nil {
+		t.Fatalf("Progress: %v", err)
+	}
+	if p.Running || p.BytesDone != 0 || p.TotalBytes != 0 || p.SpeedBps != 0 {
+		t.Errorf("idle progress = %+v, want not-running, all zero", p)
+	}
+}

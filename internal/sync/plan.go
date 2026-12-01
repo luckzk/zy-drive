@@ -99,6 +99,28 @@ func (p *Plan) CountDeletes() int {
 	return n
 }
 
+// TotalCopyBytes is the planned transfer volume (v0.48.0): the
+// summed Size of every item that moves bytes (upload / update /
+// conflict copy). Delete items move nothing and are excluded, so
+// this is the denominator for live speed and ETA, not the plan's
+// raw file count. A keep-right conflict still counts its Size
+// even though it copies nothing — the plan cannot know the
+// choice's byte cost until execution, so the total is a planned
+// upper bound, not a promise. Nil-safe.
+func (p *Plan) TotalCopyBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	var n int64
+	for _, it := range p.Items {
+		switch it.Action {
+		case domain.ActionUpload, domain.ActionUpdate, domain.ActionConflict:
+			n += it.Size
+		}
+	}
+	return n
+}
+
 // ConflictFor returns the conflict detail for a path, or nil.
 func (p *Plan) ConflictFor(path string) *ConflictDetail {
 	for i := range p.Conflicts {

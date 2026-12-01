@@ -426,6 +426,16 @@ export interface FlushResult {
  * behind by a crashed Agent still says "running" in the history
  * (by design — see cache.SaveRun), but it never shows up here,
  * because this endpoint only reports runs live in this process.
+ *
+ * Bytes (v0.48.0): BytesDone is the bytes read from the source so
+ * far, TotalBytes the planned transfer volume (sum of copy-item
+ * sizes; 0 while the plan is still being generated), SpeedBps the
+ * average speed since StartedAt (bytes / elapsed, not a sliding
+ * window — the desktop polls every 10s, so an instantaneous
+ * sample would jitter; the average is stable and matches the
+ * history card's total-bytes / total-time). Agents older than
+ * v0.48.0 leave the three byte fields zero, and the desktop hides
+ * the speed line instead of showing 0 B/s.
  */
 export interface JobProgress {
   jobId: string;
@@ -435,6 +445,9 @@ export interface JobProgress {
   done: number;
   total: number;
   current?: string;
+  bytesDone?: number;
+  totalBytes?: number;
+  speedBps?: number;
 }
 
 /**

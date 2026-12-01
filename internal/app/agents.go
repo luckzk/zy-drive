@@ -497,7 +497,15 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 	for _, j := range jobs {
 		job := j
 		if job.RunOn == domain.RunOnLocal {
-			out = append(out, agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)})
+			// A local run in flight reports its live progress
+			// (v0.48.0: done/total/current + bytes/speed); a
+			// job with no live entry yet (plan still building
+			// or between runs) falls back to the running flag.
+			if p, ok := a.localProgressSnapshot(job.ID); ok {
+				out = append(out, p)
+			} else {
+				out = append(out, agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)})
+			}
 			continue
 		}
 		ag, err := a.AgentForJob(job)

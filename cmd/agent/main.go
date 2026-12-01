@@ -392,7 +392,10 @@ func runServer(args []string) {
 	// Live run progress (v0.44.0): the sync runner reports each
 	// file to the Agent runner, which serves it on
 	// GET /api/jobs/:id/progress for the desktop's poll.
+	// Bytes (v0.48.0): the runner also reports every chunk read
+	// from the source, so the poll shows speed, not just counts.
 	application.SyncProgressHook = runner.RecordSyncProgress
+	application.SyncBytesHook = runner.RecordSyncBytes
 	// Startup: read-only bundle reconcile (warnings only — a
 	// damaged bundle file never stops a runnable job) + retry
 	// bundle deletions promised by earlier job deletes.
