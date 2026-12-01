@@ -39,6 +39,19 @@ func (a *App) AddAgent(ag *domain.Agent) error {
 	if ag.Address == "" {
 		return fmt.Errorf("app: agent address is required")
 	}
+	// Zero timestamps must not survive: the mygo JSON binding rejects
+	// "" for time.Time outright (2026-12-01: adding an Agent from
+	// Settings failed before reaching the DB because the new-agent
+	// form sent createdAt/updatedAt as empty strings), and a zero
+	// time in memory would round-trip back to the UI as year 1.
+	// Same shape as SaveSyncJob's now default (syncjobs.go).
+	now := time.Now().UTC()
+	if ag.CreatedAt.IsZero() {
+		ag.CreatedAt = now
+	}
+	if ag.UpdatedAt.IsZero() {
+		ag.UpdatedAt = now
+	}
 	if len(a.agents) == 0 {
 		ag.Default = true
 	}

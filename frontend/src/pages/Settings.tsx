@@ -995,8 +995,8 @@ export default function SettingsPage({
       online: false,
       jobsRunning: 0,
       default: false,
-      createdAt: '',
-      updatedAt: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     })
     setFormName('')
     setFormAddress('')

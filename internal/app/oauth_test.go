@@ -515,6 +515,12 @@ func TestHumanExchangeErrorProxyKinds(t *testing.T) {
 			not:  []string{"invalid_request"},
 		},
 		{
+			name: "client_secret missing points at own app, not a new link",
+			err:  fmt.Errorf("auth: token exchange failed: invalid_request: client_secret is missing."),
+			want: []string{"Client Secret", "一键授权不发 Secret", "重新生成链接也没用", "自己的应用", "重新点“生成授权链接”"},
+			not:  []string{"client_secret", "invalid_request"},
+		},
+		{
 			name: "unknown exchange failure is generic, raw stays in the log",
 			err:  fmt.Errorf("auth: token exchange failed: some_weird_provider_code: boom"),
 			want: []string{"换取 Token 失败", "换取 Token", "重新点“生成授权链接”"},

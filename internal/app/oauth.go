@@ -625,6 +625,18 @@ func humanExchangeError(err error) error {
 		return fmt.Errorf("app: 重定向地址与应用里注册的不一致：请检查应用控制台里注册的 redirect URI 是不是 http://localhost，再重新点“生成授权链接”")
 	case strings.Contains(msg, "invalid_client"):
 		return fmt.Errorf("app: Client ID 不对（或这个应用被删了）：请检查一键授权用的官方应用，或改用“自己的应用”重新生成链接")
+	case strings.Contains(msg, "client_secret"):
+		// 2026-12-01, user log: Google's built-in app is treated
+		// as a confidential client — its token endpoint demands a
+		// client_secret, but the one-click (public client) flow
+		// never sends one (internal/auth/oauth.go only sets it
+		// when non-empty). Regenerating the link cannot fix this:
+		// the user already tried three times with the same error.
+		// They must switch to "自己的应用" and fill in the
+		// Client Secret from the provider console, then generate
+		// a new link. No %s echo: the raw description stays in
+		// the oauth exchange log.
+		return fmt.Errorf("app: 这个应用需要 Client Secret 才能换取 Token，一键授权不发 Secret，光重新生成链接也没用：请改用“自己的应用”，在应用控制台里填入 Client Secret，再重新点“生成授权链接”")
 	case strings.Contains(msg, "invalid_request"):
 		// No %s echo: msg is the provider's raw English
 		// description, already in the oauth exchange log.
