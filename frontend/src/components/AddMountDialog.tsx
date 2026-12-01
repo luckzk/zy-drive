@@ -17,9 +17,14 @@
 //        builtin) is the second card; switching back to official
 //        always finds the builtin intact. Without a builtin ID
 //        the official card is disabled and "自己的应用" is the
-//        default — never an error, never a blank page. The
-//        per-provider app-console guide is an always-visible
-//        info box, also never a <details> fold.
+//        default — never an error, never a blank page. Exception:
+//        Google Drive defaults to "自己的应用" (recommended,
+//        first card) because the builtin flow sends no Secret
+//        and Google's exchange rejects it (2026-12-01实测);
+//        the official card stays as the secondary path, marked
+//        as a shared client that may be throttled or
+//        unavailable. The per-provider app-console guide is an
+//        always-visible info box, also never a <details> fold.
 //      - Key-based (S3 / Drime / local folder): (C) one page —
 //        fields + "测试连接" + "保存" on the same page, no step 3.
 //        Saving is never blocked by the probe any more: a passed
@@ -502,8 +507,12 @@ export default function AddMountDialog({
   // ZyDrive official Client ID is configured and whether the user
   // has saved their own app for this provider, and reset any
   // leftover authorize state from a previous provider. Default
-  // source is the official app; when no builtin is configured
-  // it flips to "自己的应用" so the step is never a dead end.
+  // source is the official app — except Google Drive, which
+  // defaults to "自己的应用": the builtin flow sends no Secret
+  // and Google's exchange rejects it (2026-12-01实测), so the
+  // own app is the recommended main path there. When no builtin
+  // is configured it flips to "自己的应用" so the step is never
+  // a dead end.
   useEffect(() => {
     const fromStep = prevStepRef.current
     prevStepRef.current = step
@@ -532,7 +541,7 @@ export default function AddMountDialog({
     setCustomApp(null)
     setCustomError(null)
     setConfirmDeleteCustom(false)
-    setAppSource('builtin')
+    setAppSource(provider === 'drive' ? 'custom' : 'builtin')
     void api
       .builtinOAuthClientID(provider)
       .then((id) => {
@@ -1190,8 +1199,8 @@ export default function AddMountDialog({
                 </li>
               ))}
             </ol>
-            <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => window.open('https://github.com/luckzk/zy-drive/blob/main/docs/oauth-apps/google-drive.md', '_blank', 'noopener')}>
-              查看完整注册指南
+            <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => window.open('https://github.com/luckzk/zy-drive/blob/main/docs/google-drive-own-app.md', '_blank', 'noopener')}>
+              查看创建教程
             </button>
           </div>
           <div className="field">
@@ -1682,12 +1691,17 @@ export default function AddMountDialog({
                 className={`provider-card${appSource === 'builtin' ? ' selected' : ''}`}
                 aria-pressed={appSource === 'builtin'}
                 disabled={builtinClientId === ''}
+                style={{ order: provider === 'drive' ? 2 : 1 }}
                 onClick={() => pickAppSource('builtin')}
               >
                 <span style={{ flex: 1, minWidth: 0 }}>
                   <span className="provider-name">官方应用（一键授权）</span>
                   <span className="provider-sub" style={{ display: 'block' }}>
-                    {builtinClientId === '' ? '这个网盘的官方应用还没注册好' : '不用自己建应用，点授权就好'}
+                    {builtinClientId === ''
+                      ? '这个网盘的官方应用还没注册好'
+                      : provider === 'drive'
+                        ? '共用客户端，可能被限流或不可用'
+                        : '不用自己建应用，点授权就好'}
                   </span>
                 </span>
                 {appSource === 'builtin' && (
@@ -1700,10 +1714,18 @@ export default function AddMountDialog({
                 type="button"
                 className={`provider-card${appSource === 'custom' ? ' selected' : ''}`}
                 aria-pressed={appSource === 'custom'}
+                style={{ order: provider === 'drive' ? 1 : 2 }}
                 onClick={() => pickAppSource('custom')}
               >
                 <span style={{ flex: 1, minWidth: 0 }}>
-                  <span className="provider-name">自己的应用</span>
+                  <span className="provider-name">
+                    自己的应用
+                    {provider === 'drive' && (
+                      <span className="badge badge-green" style={{ marginLeft: 6 }}>
+                        推荐
+                      </span>
+                    )}
+                  </span>
                   <span className="provider-sub" style={{ display: 'block' }}>
                     {customApp ? `已保存 ${customApp.clientId}` : '用自己在控制台建的应用，存在本机'}
                   </span>

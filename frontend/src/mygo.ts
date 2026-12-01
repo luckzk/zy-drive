@@ -1904,8 +1904,9 @@ export const DesktopService = {
   /** Transfers lists transfers for the bottom queue panel. */
   transfers: bind<[], (Transfer | null)[]>("DesktopService.Transfers", () => []),
   /**
-   * TriggerAgentJob pushes a job's latest config to its Agent and
-   * starts it there immediately.
+   * TriggerAgentJob pushes a job to its Agent (one-click bundle:
+   * latest config plus the mounts it touches, credentials
+   * included) and starts it there immediately.
    */
   triggerAgentJob: bind<[string], void>("DesktopService.TriggerAgentJob", (jobID: string) => [jobID]),
   /**

@@ -50,8 +50,10 @@
 3. **应用类型**选**桌面应用**。
 4. 名称填 `ZyDrive-app`，点**创建**。
 5. 弹出的窗口里复制 **客户端 ID**（Client ID）。
-   - 客户端密钥（Client Secret）不用复制：ZyDrive 官方应用是公开客户端，
-     用 PKCE，不用 Secret。代码里也没有 Secret 字段。
+   - 客户端密钥（Client Secret）也要复制：2026-12-01 实测，Google 的换取
+     接口对桌面应用客户端也要求 Secret，不带会报 `client_secret is missing`。
+     内置一键授权目前不带 Secret、走不通，用户侧推荐走自己的应用（见
+     [创建自己的应用](../google-drive-own-app.md)）。
    - 桌面应用**不用填重定向 URI**：Google 默认允许 `http://localhost`，
      ZyDrive 运行时用随机端口也能跳回。
 6. 把客户端 ID 填回 ZyDrive 仓库文件 `internal/app/builtin-oauth-clients.json`

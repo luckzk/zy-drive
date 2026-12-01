@@ -688,8 +688,9 @@ func (s *DesktopService) PushTaskBundleToAgent(ctx context.Context, jobID string
 	return s.app.PushTaskBundleToAgent(ctx, jobID)
 }
 
-// TriggerAgentJob pushes a job's latest config to its Agent and
-// starts it there immediately.
+// TriggerAgentJob pushes a job to its Agent (one-click bundle:
+// latest config plus the mounts it touches, credentials
+// included) and starts it there immediately.
 func (s *DesktopService) TriggerAgentJob(ctx context.Context, jobID string) error {
 	return s.app.TriggerAgentJob(ctx, jobID)
 }

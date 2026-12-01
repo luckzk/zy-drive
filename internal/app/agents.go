@@ -367,10 +367,18 @@ func (a *App) PushTaskBundleToAgent(ctx context.Context, jobID string) error {
 }
 
 // TriggerAgentJob pushes the latest job config and triggers an
-// immediate run on its Agent. The run itself is async; the run
-// record appears in ListJobRuns once the Agent reports it.
+// immediate run on its Agent. The push is the one-click bundle
+// push (PushTaskBundleToAgent: config plus the mounts the job
+// touches, credentials included), not the config-only
+// PushJobToAgent — a job that was never pushed before must run
+// on the first "立即同步" instead of failing with "mount not on
+// this Agent". Repeat pushes are safe: the Agent-side import
+// upserts mounts and jobs by ID (see installBundle) and the
+// re-push case is covered by TestImportBundlePlainSuccess in
+// internal/agentrun. The run itself is async; the run record
+// appears in ListJobRuns once the Agent reports it.
 func (a *App) TriggerAgentJob(ctx context.Context, jobID string) error {
-	if err := a.PushJobToAgent(ctx, jobID); err != nil {
+	if err := a.PushTaskBundleToAgent(ctx, jobID); err != nil {
 		return err
 	}
 	var job *domain.SyncJob

@@ -575,6 +575,18 @@ function DeleteGateDialog({
   )
 }
 
+// Resolve the editor's Agent pick to a concrete id (v0.38.0:
+// the "默认 Agent" empty option is gone, so the select must
+// never hold a value that matches no option): keep the saved
+// id when it still names an Agent, else the default Agent,
+// else the first Agent in the list, else '' (no Agents at all
+// — the field then shows a "go add one" hint instead of a
+// blank select).
+function resolveEditorAgentId(wanted: string | undefined, list: Agent[]): string {
+  if (wanted && list.some((a) => a.id === wanted)) return wanted
+  return list.find((a) => a.default)?.id ?? list[0]?.id ?? ''
+}
+
 // ---- Editor: dual-pane + options + plan preview + save/run ----
 function SyncJobEditor({
   initial,
@@ -625,7 +637,15 @@ function SyncJobEditor({
     initial ? (initial?.exclude ?? []).join('\n') : DEFAULT_EXCLUDE_RULES.join('\n'),
   )
   const [runOn, setRunOn] = useState<'local' | 'agent'>(initial?.runOn === 'agent' || initial?.runOn === 'server' ? 'agent' : 'local')
-  const [agentId, setAgentId] = useState(initial?.agentId ?? '')
+  const [agentId, setAgentId] = useState(() => resolveEditorAgentId(initial?.agentId, agents))
+  // Agents can arrive after the editor mounts: fill the
+  // default only while nothing is picked — never override a
+  // choice the user (or the saved job) made.
+  useEffect(() => {
+    if (agentId === '' && agents.length > 0) {
+      setAgentId(resolveEditorAgentId(undefined, agents))
+    }
+  }, [agents, agentId])
   const [scheduleKind, setScheduleKind] = useState<'manual' | 'hourly' | 'daily'>(() => parseSchedule(initial?.schedule).kind)
   const [dailyTime, setDailyTime] = useState(() => parseSchedule(initial?.schedule).time)
   const schedule = buildSchedule(scheduleKind, dailyTime)
@@ -1059,14 +1079,17 @@ function SyncJobEditor({
           {effectiveRunOn === 'agent' && (
             <div className="field">
               <label>Agent</label>
-              <select className="select" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-                <option value="">默认 Agent</option>
-                {agents.map((a) => (
-                  <option key={a.id} value={a.id} disabled={!a.online}>
-                    {a.name}（{a.online ? '在线' : '离线'}）
-                  </option>
-                ))}
-              </select>
+              {agents.length === 0 ? (
+                <div className="hint">还没添加 Agent：先去设置 → Agent 添加一个，再回来选。</div>
+              ) : (
+                <select className="select" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id} disabled={!a.online}>
+                      {a.name}（{a.online ? '在线' : '离线'}）
+                    </option>
+                  ))}
+                </select>
+              )}
               <div className="hint">一键推送会把任务配置和用到的网盘凭证一起推到 Agent（经 SSH 隧道直推，不用导文件、不用口令）；“导出到 Agent”是备用手动路径，导出的包文件只作底层格式/备份导出。</div>
             </div>
           )}
