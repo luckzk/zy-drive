@@ -72,8 +72,18 @@ type Provider struct {
 	rootID     string
 	tokens     *oauth.TokenSource
 	client     *shttp.Client
-	mountID    string       // "" while the mount is unsaved; keys resume sessions
-	store      upload.Store // nil = resume disabled (fresh session, no persistence)
+	// downloadClient serves only the OpenRead body stream
+	// (v0.47.0): same retry policy and 401-refresh hook as client,
+	// but its HTTP client has no total timeout —
+	// http.Client.Timeout covers the whole body read, so a file
+	// that legitimately streams longer than the API client's 120s
+	// died mid-body with "Client.Timeout ... while reading body"
+	// (Drime lost 340-500 MB files that way in v0.46.0; Drive's
+	// download ran on the same 120s client). Cancellation comes
+	// from ctx.
+	downloadClient *shttp.Client
+	mountID        string       // "" while the mount is unsaved; keys resume sessions
+	store          upload.Store // nil = resume disabled (fresh session, no persistence)
 
 	mu    sync.Mutex
 	idMap map[string]string // display path ("/a/b") -> file ID
@@ -174,6 +184,11 @@ func newWithBases(cfg storage.Config, apiBase, uploadBase string) (*Provider, er
 		_, err := ts.Refresh(ctx)
 		return err
 	}
+	// v0.47.0: the OpenRead body stream runs on downloadClient
+	// (no total timeout); see the field comment.
+	p.downloadClient = shttp.NewWithProxy(nil, cfg.Proxy)
+	p.downloadClient.HTTP.Timeout = 0
+	p.downloadClient.OnAuthExpired = p.client.OnAuthExpired
 	return p, nil
 }
 
@@ -265,6 +280,26 @@ func (p *Provider) do(ctx context.Context, op string, req *http.Request) (*http.
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := p.client.Do(ctx, req)
+	if err != nil {
+		return nil, p.wrap(op, err)
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		return nil, p.wrap(op, p.readError(resp))
+	}
+	return resp, nil
+}
+
+// doDownload is do for the OpenRead body stream (v0.47.0): same
+// token attach and error mapping, but the request runs on
+// downloadClient, whose HTTP client has no total timeout.
+func (p *Provider) doDownload(ctx context.Context, op string, req *http.Request) (*http.Response, error) {
+	token, err := p.tokens.Token(ctx)
+	if err != nil {
+		return nil, p.wrap(op, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := p.downloadClient.Do(ctx, req)
 	if err != nil {
 		return nil, p.wrap(op, err)
 	}
@@ -481,7 +516,8 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 }
 
 // OpenRead streams a file. Google-native files are exported to the
-// matching Office format (docx/xlsx/pptx/png).
+// matching Office format (docx/xlsx/pptx/png). The body stream runs
+// on downloadClient (no total timeout, v0.47.0) — see doDownload.
 func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
@@ -502,7 +538,7 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
 	}
-	resp, err := p.do(ctx, "OpenRead", req)
+	resp, err := p.doDownload(ctx, "OpenRead", req)
 	if err != nil {
 		return nil, err
 	}

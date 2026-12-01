@@ -174,6 +174,18 @@ type Provider struct {
 	tokens  *oauth.TokenSource
 	client  *shttp.Client
 	plain   *http.Client // downloadUrl / uploadUrl: no credential, no retry wrapper
+	// download is the raw client for the pre-authenticated
+	// downloadUrl GET in OpenRead (v0.47.0); downloadAPI is the
+	// retrying client for the /content fallback. Both have no
+	// total timeout: http.Client.Timeout covers the whole body
+	// read, so a file that legitimately streams longer than the
+	// API client's 120s died mid-body — Drime lost 340-500 MB
+	// files that way in v0.46.0, and OneDrive's downloadUrl
+	// branch (180s plain client) and /content branch (120s
+	// shttp client) had the same wall. Cancellation comes from
+	// ctx. plain keeps its 180s: it still serves chunk PUTs.
+	download    *http.Client
+	downloadAPI *shttp.Client
 
 	mountID string       // "" while the mount is unsaved; keys resume sessions
 	store   upload.Store // nil = resume disabled (UploadResumable falls back to plain Upload)
@@ -284,11 +296,19 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 		Timeout:   120 * time.Second,
 		Transport: authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts},
 	}
+	// v0.47.0: OpenRead body streams run on clients with no total
+	// timeout (see the download/downloadAPI fields).
+	p.download = &http.Client{Transport: netproxy.TransportOrShared(cfg.Proxy)}
+	p.downloadAPI = shttp.NewWithProxy(graphPolicy, cfg.Proxy)
+	p.downloadAPI.HTTP = &http.Client{
+		Transport: authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts},
+	}
 	if refresher != nil {
 		p.client.OnAuthExpired = func(ctx context.Context) error {
 			_, err := ts.Refresh(ctx)
 			return err
 		}
+		p.downloadAPI.OnAuthExpired = p.client.OnAuthExpired
 	}
 	return p, nil
 }
@@ -768,6 +788,13 @@ func (p *Provider) DirectURL(ctx context.Context, ref string) (string, error) {
 // URL: it is GET directly with a plain client (no bearer token,
 // no Graph round-trip). Falls back to GET .../content when the
 // item carries no download URL.
+//
+// Both body streams run on clients with no total timeout
+// (v0.47.0): http.Client.Timeout covers the whole body read, so a
+// large file legitimately streaming past the budget died mid-body
+// with "Client.Timeout ... while reading body" — the downloadUrl
+// branch used to run on the 180s plain client, the /content
+// fallback on the 120s shttp client. Cancellation comes from ctx.
 func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, error) {
 	u, err := p.downloadURL(ctx, "OpenRead", ref)
 	if err != nil {
@@ -778,7 +805,7 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 		if err != nil {
 			return nil, p.wrap("OpenRead", err)
 		}
-		resp, err := p.plain.Do(req)
+		resp, err := p.download.Do(req)
 		if err != nil {
 			return nil, p.wrap("OpenRead", err)
 		}
@@ -796,7 +823,7 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
 	}
-	resp, err := p.client.Do(ctx, req)
+	resp, err := p.downloadAPI.Do(ctx, req)
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
 	}

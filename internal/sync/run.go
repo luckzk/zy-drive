@@ -3,6 +3,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -302,6 +303,27 @@ func (r *Runner) copyFile(ctx context.Context, srcPath, dstPath string, size int
 		errCh <- err
 	}()
 	if _, err := dst.Upload(ctx, dstPath, pr, size); err != nil {
+		// The upload may have failed only because the source read
+		// failed: a pipe read error surfaces inside Upload as the
+		// destination's own error (v0.46.0: a Drime download
+		// timeout was reported as onedrive.Upload, and the first
+		// step of that investigation chased the wrong side).
+		// Prefer the source error when there is one.
+		// Closing pr lets the writer goroutine finish instead of
+		// leaking on the pipe; its own error then arrives on
+		// errCh (ErrClosedPipe means we closed it ourselves, not
+		// a source failure). The 2s grace covers goroutine
+		// scheduling slop — if the writer is still busy (e.g.
+		// still resolving the source) the run is failing either
+		// way, so report the upload error.
+		_ = pr.Close()
+		select {
+		case srcErr := <-errCh:
+			if srcErr != nil && !errors.Is(srcErr, io.ErrClosedPipe) {
+				return fmt.Errorf("sync: read %s: %w", srcPath, srcErr)
+			}
+		case <-time.After(2 * time.Second):
+		}
 		return fmt.Errorf("sync: copy %s: %w", srcPath, err)
 	}
 	if err := <-errCh; err != nil {

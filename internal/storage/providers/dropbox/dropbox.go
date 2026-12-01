@@ -57,8 +57,18 @@ type Provider struct {
 	contentBase string
 	tokens      *oauth.TokenSource
 	client      *shttp.Client
-	mountID     string       // "" while the mount is unsaved; keys resume sessions
-	store       upload.Store // nil = resume disabled (fresh session, abort on failure)
+	// downloadClient serves only the OpenRead body stream
+	// (v0.47.0): same retry policy and 401-refresh hook as client,
+	// but its HTTP client has no total timeout —
+	// http.Client.Timeout covers the whole body read, so a file
+	// that legitimately streams longer than the API client's 120s
+	// died mid-body with "Client.Timeout ... while reading body"
+	// (Drime lost 340-500 MB files that way in v0.46.0; Dropbox's
+	// download ran on the same 120s client). Cancellation comes
+	// from ctx.
+	downloadClient *shttp.Client
+	mountID        string       // "" while the mount is unsaved; keys resume sessions
+	store          upload.Store // nil = resume disabled (fresh session, abort on failure)
 
 	// resumeMu serialises UploadResumable per ref: two attempts
 	// for the same file must never interleave their part uploads,
@@ -109,6 +119,11 @@ func newWithBases(cfg storage.Config, apiBase, contentBase string) (*Provider, e
 		_, err := ts.Refresh(ctx)
 		return err
 	}
+	// v0.47.0: the OpenRead body stream runs on downloadClient
+	// (no total timeout); see the field comment.
+	p.downloadClient = shttp.NewWithProxy(nil, cfg.Proxy)
+	p.downloadClient.HTTP.Timeout = 0
+	p.downloadClient.OnAuthExpired = p.client.OnAuthExpired
 	return p, nil
 }
 
@@ -395,14 +410,17 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	return e.node(), nil
 }
 
-// OpenRead streams a file for download.
+// OpenRead streams a file for download. The body stream runs on
+// downloadClient (no total timeout, v0.47.0) — the API client's
+// 120s total timeout used to cover the whole body read, so a large
+// file died mid-body. Cancellation comes from ctx.
 func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, error) {
 	req, err := p.contentReq(ctx, http.MethodPost, "/2/files/download",
 		map[string]any{"path": normRef(ref)}, nil)
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
 	}
-	resp, err := p.client.Do(ctx, req)
+	resp, err := p.downloadClient.Do(ctx, req)
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
 	}

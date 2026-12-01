@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/storage"
 )
@@ -1600,5 +1601,55 @@ func TestOneDriveDirectURL(t *testing.T) {
 	}
 	if _, err := du.DirectURL(context.Background(), "missing.png"); err == nil {
 		t.Fatal("DirectURL missing file: want an error")
+	}
+}
+
+// TestOpenReadDownloadHasNoTotalTimeout (v0.47.0): the OpenRead body
+// streams must not run under any total timeout — http.Client.Timeout
+// covers the whole body read, and a file that legitimately streams
+// longer than the budget died mid-body. Cancellation comes from ctx.
+func TestOpenReadDownloadHasNoTotalTimeout(t *testing.T) {
+	p, _ := newTestProvider(t, nil)
+	if p.download == nil {
+		t.Fatal("download client is nil")
+	}
+	if got := p.download.Timeout; got != 0 {
+		t.Fatalf("download.Timeout: got %v want 0 (no total timeout)", got)
+	}
+	if p.downloadAPI == nil {
+		t.Fatal("downloadAPI client is nil")
+	}
+	if got := p.downloadAPI.HTTP.Timeout; got != 0 {
+		t.Fatalf("downloadAPI.HTTP.Timeout: got %v want 0 (no total timeout)", got)
+	}
+}
+
+// TestOpenReadDownloadFlowsThroughDownloadClient: shrinking the
+// download client's timeout must break a slow body read. That pins
+// the wiring — under the old code the byte stream ran on the 180s
+// plain client, so a 400ms stall would have succeeded and this test
+// would fail.
+func TestOpenReadDownloadFlowsThroughDownloadClient(t *testing.T) {
+	m := newMockGraph()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/dl/") {
+			time.Sleep(400 * time.Millisecond)
+		}
+		m.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	m.base = srv.URL
+	m.addItem("slow.bin", "root", false, []byte("slow-bytes"))
+	p, err := New(storage.Config{Token: "test-token", Extra: map[string]string{"api_base": srv.URL}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	pp := p.(*Provider)
+	// Shrink only the download client's budget: the body read must
+	// now fail with a client timeout.
+	pp.download.Timeout = 50 * time.Millisecond
+	_, err = pp.OpenRead(t.Context(), "slow.bin")
+	if err == nil || !strings.Contains(err.Error(), "Client.Timeout") {
+		t.Fatalf("slow body read with a 50ms download timeout: got err %v, want a Client.Timeout error", err)
 	}
 }
