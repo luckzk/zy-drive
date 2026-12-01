@@ -257,6 +257,8 @@ func (a *App) RunJobAsAgent(ctx context.Context, job *domain.SyncJob, plan *sync
 }
 
 func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, persist bool) (*domain.Run, error) {
+	a.markJobRunning(job.ID, true)
+	defer a.markJobRunning(job.ID, false)
 	src, err := a.ProviderFor(job.SrcMount)
 	if err != nil {
 		return nil, err
@@ -279,6 +281,17 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// never the mount root the empty DstRef alone would mean.
 	dst = sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	runner := sync.NewRunner(a.Queue, conc, lim)
+	// Per-file progress (v0.44.0): the Agent process installs
+	// SyncProgressHook at startup so its runner can track a live
+	// run; the desktop leaves it nil (local progress already
+	// shows in the transfer queue). The hook is keyed by job ID,
+	// not run ID: runJob creates its own run internally, so the
+	// runner's run ID is not the one the Agent runner knows.
+	if a.SyncProgressHook != nil {
+		hook := a.SyncProgressHook
+		runner.OnItemStart = func(runID, path string) { hook(job.ID, "start", path) }
+		runner.OnItemDone = func(runID, path string) { hook(job.ID, "done", path) }
+	}
 	// The policy is resolved here, at execution time — not taken
 	// from the plan — so a plan built before the switch was turned
 	// off cannot smuggle deletes past it (see Runner).

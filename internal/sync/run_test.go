@@ -246,3 +246,69 @@ func TestRunnerDeletesDeepestFirst(t *testing.T) {
 		t.Fatalf("delete order = %v, want files first, then /a/b, then /a", deletes)
 	}
 }
+
+// TestRunnerProgressHooks: the per-file hooks (v0.44.0) fire once
+// per item — start before the item, done after it succeeds —
+// including deletes. The Agent runner wires them to its live
+// progress map; a nil hook (the desktop's default) means no
+// behavior change.
+func TestRunnerProgressHooks(t *testing.T) {
+	src := newMockProvider(map[string][]byte{"a.txt": []byte("aaa"), "b.txt": []byte("bbb")}, 0)
+	dst := newMockProvider(map[string][]byte{"old.txt": []byte("old")}, 0)
+	r := NewRunner(nil, 1, nil)
+	var mu sync.Mutex
+	var events []string
+	var seenRunID string
+	record := func(kind, runID, path string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if seenRunID == "" {
+			seenRunID = runID
+		}
+		if runID != seenRunID {
+			t.Errorf("hook runID = %q, want %q", runID, seenRunID)
+		}
+		events = append(events, kind+":"+path)
+	}
+	r.OnItemStart = func(runID, path string) { record("start", runID, path) }
+	r.OnItemDone = func(runID, path string) { record("done", runID, path) }
+	plan := &Plan{JobID: "j1", Direction: domain.DirectionMirror, Items: []PlanItem{
+		{Path: "a.txt", Action: domain.ActionUpload, Size: 3},
+		{Path: "b.txt", Action: domain.ActionUpload, Size: 3},
+		{Path: "old.txt", Action: domain.ActionDelete},
+	}}
+	run, err := r.Execute(context.Background(), plan, src, dst, "src", "dst")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v, want completed", run.Status)
+	}
+	if seenRunID != run.ID {
+		t.Fatalf("hook runID = %q, want run.ID %q", seenRunID, run.ID)
+	}
+	want := []string{"start:a.txt", "done:a.txt", "start:b.txt", "done:b.txt", "start:old.txt", "done:old.txt"}
+	// Execution order across items is not deterministic (the
+	// copies launch as goroutines and race for the semaphore),
+	// so compare as a multiset — but each item's own start must
+	// still precede its done.
+	if len(events) != len(want) {
+		t.Fatalf("hook events = %v, want %v", events, want)
+	}
+	seen := map[string]int{}
+	idx := map[string]int{}
+	for i, e := range events {
+		seen[e]++
+		idx[e] = i
+	}
+	for _, e := range want {
+		if seen[e] != 1 {
+			t.Fatalf("hook events = %v, want each of %v exactly once", events, want)
+		}
+	}
+	for _, p := range []string{"a.txt", "b.txt", "old.txt"} {
+		if idx["start:"+p] > idx["done:"+p] {
+			t.Fatalf("hook events = %v, want start:%s before done:%s", events, p, p)
+		}
+	}
+}

@@ -389,6 +389,10 @@ func runServer(args []string) {
 	sched := scheduler.New()
 	runner := agentrun.New(application, db, sched)
 	runner.SetConfigDir(dir)
+	// Live run progress (v0.44.0): the sync runner reports each
+	// file to the Agent runner, which serves it on
+	// GET /api/jobs/:id/progress for the desktop's poll.
+	application.SyncProgressHook = runner.RecordSyncProgress
 	// Startup: read-only bundle reconcile (warnings only — a
 	// damaged bundle file never stops a runnable job) + retry
 	// bundle deletions promised by earlier job deletes.

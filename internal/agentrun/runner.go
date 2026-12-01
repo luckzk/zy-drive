@@ -66,6 +66,25 @@ type Runner struct {
 	// must not write a run record, mark the job, or arm a retry
 	// for a job that no longer exists (#9).
 	deleting map[string]bool
+	// progress holds one live entry per running job (v0.44.0),
+	// guarded by mu; entries are created when executeJob starts
+	// and dropped when it ends. Keyed by job ID: the sync
+	// runner's hooks report by job (runJob creates its own run
+	// internally, so the Agent runner never learns that run ID),
+	// and two runs of one job cannot overlap (see running).
+	progress map[string]*liveProgress
+}
+
+// liveProgress is one run's in-memory progress (v0.44.0). Done
+// counts finished plan items; Total is the plan size (0 while
+// the plan is still being generated); Current is the most
+// recently started file.
+type liveProgress struct {
+	runID     string
+	startedAt time.Time
+	done      int
+	total     int
+	current   string
 }
 
 // New returns a Runner. The scheduler must already be started by
@@ -76,6 +95,7 @@ func New(a *app.App, db *cache.DB, sched *scheduler.Scheduler) *Runner {
 		running:  map[string]bool{},
 		retries:  map[string]*time.Timer{},
 		deleting: map[string]bool{},
+		progress: map[string]*liveProgress{},
 		logf:     log.Printf,
 	}
 }
@@ -184,6 +204,47 @@ func (r *Runner) isRunning(jobID string) bool {
 	return r.running[jobID]
 }
 
+// RecordSyncProgress is the App.SyncProgressHook (wired in
+// cmd/agent): per-file progress from the sync runner, called
+// with the job ID, the phase ("start"/"done") and the item path.
+// A job with no live progress entry (its run already ended) is
+// ignored.
+func (r *Runner) RecordSyncProgress(jobID, phase, path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return
+	}
+	if phase == "start" {
+		p.current = path
+		return
+	}
+	p.done++
+	p.current = path
+}
+
+// Progress reports a job's live progress for GET
+// /api/jobs/:id/progress (v0.44.0). When nothing is running in
+// this process it reports Running=false with everything else
+// empty — the desktop reads finished runs from /runs instead.
+// A run row left behind by a crashed Agent still says "running"
+// in the history (by design — see cache.SaveRun), but it never
+// shows up here, so a dead run can never wedge the desktop's
+// "立即同步" button into a permanent disabled state.
+func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgress, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return agentapi.JobProgress{JobID: jobID}, nil
+	}
+	return agentapi.JobProgress{
+		JobID: jobID, Running: true, RunID: p.runID, StartedAt: p.startedAt,
+		Done: p.done, Total: p.total, Current: p.current,
+	}, nil
+}
+
 // jobGone reports whether the job row is already gone from the
 // database (or the job is being deleted): a run that ends after
 // its job was deleted must not write run records, mark the job,
@@ -280,6 +341,18 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		ID: runID, JobID: job.ID, Status: domain.RunRunning,
 		StartedAt: time.Now().UTC(),
 	}
+	// Live progress (v0.44.0): created before the run row is
+	// saved, so the desktop's progress poll sees the run from
+	// the very start — including the plan-generation window,
+	// when Total is still 0. Dropped when the run ends.
+	r.mu.Lock()
+	r.progress[job.ID] = &liveProgress{runID: runID, startedAt: run.StartedAt}
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.progress, job.ID)
+		r.mu.Unlock()
+	}()
 	_ = r.db.SaveRun(run)
 	r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: "开始执行"})
 	fail := func(err error, retryable bool) {
@@ -347,6 +420,12 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		run.Plan = &summary
 	}
 	items := planItems(runID, plan)
+	// The plan is ready: the total is now known.
+	r.mu.Lock()
+	if p, ok := r.progress[job.ID]; ok {
+		p.total = len(items)
+	}
+	r.mu.Unlock()
 	_ = r.db.SaveRunItems(runID, items)
 	executed, err := r.app.RunJobAsAgent(ctx, &job, plan)
 	if err != nil {

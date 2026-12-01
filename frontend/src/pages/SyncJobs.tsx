@@ -14,12 +14,12 @@
 // Jobs are persisted in SQLite via listSyncJobs/saveSyncJob. There is
 // no demo data: an empty list is an honest empty state.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, ExportResult, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
+import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, JobProgress, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { directionLabel, formatSize, formatTime, newId, runOnLabel } from '../lib/format'
 import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
-import { IconCheck, IconConflict, IconPushToAgent, IconSync, IconTrash, IconUpload } from '../components/icons'
+import { IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
 
 const LOCAL_ROOT: SideSel = { mountId: 'local', ref: 'local:///', label: '本地 /' }
@@ -1090,7 +1090,7 @@ function SyncJobEditor({
                   ))}
                 </select>
               )}
-              <div className="hint">一键推送会把任务配置和用到的网盘凭证一起推到 Agent（经 SSH 隧道直推，不用导文件、不用口令）；“导出到 Agent”是备用手动路径，导出的包文件只作底层格式/备份导出。</div>
+              <div className="hint">点“立即同步”时，任务配置和用到的网盘凭证会自动一起推到 Agent（不用导文件、不用口令）；整台 Agent 的配置包导出在设置 → Agent 里，只作底层格式/备份导出。</div>
             </div>
           )}
           <div className="field">
@@ -1329,6 +1329,22 @@ function SyncJobEditor({
 // the desktop database; Agent jobs ask the Agent — its database is
 // the source of truth for runs that happened while the desktop
 // was off. ----
+
+// Live progress line (v0.44.0): the poll's in-memory progress
+// for a job's current run, shown above the finished records
+// while it runs. Total is 0 while the Agent is still generating
+// the plan — the line says so instead of showing "0/0".
+function LiveProgressLine({ progress }: { progress?: JobProgress }) {
+  if (!progress?.running) return null
+  return (
+    <p style={{ fontSize: 13, margin: '8px 0 0', color: 'var(--brand)' }}>
+      {progress.total > 0
+        ? `正在同步：已完成 ${progress.done}/${progress.total} 个${progress.current ? `，当前：${progress.current}` : ''}`
+        : '正在生成同步计划…'}
+    </p>
+  )
+}
+
 function RunHistory({ runs, loading, error }: { runs: RunResponse[]; loading: boolean; error: string | null }) {
   if (loading) return <p className="muted">正在拉运行记录…</p>
   if (error) return <div className="error-box">{error}</div>
@@ -1395,10 +1411,13 @@ export default function SyncJobsPage({
   const [error, setError] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
   // Job currently running via "立即同步" (list button): its button
-  // is disabled and labelled 同步中…, and a second click on the
+  // is disabled and labelled 运行中…, and a second click on the
   // same job is ignored — a run with no feedback used to look like
   // nothing happened, so users clicked again and got two identical
-  // run records for one intention.
+  // run records for one intention. Agent jobs keep this set for a
+  // 5s grace after the trigger (see armAgentGrace) until the
+  // progress poll reports the live run; isJobRunning also checks
+  // the poll, so the button stays busy for the whole run.
   const [runningId, setRunningId] = useState<string | null>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [highlightId, setHighlightId] = useState<string | null>(null)
@@ -1433,22 +1452,25 @@ export default function SyncJobsPage({
       // losing it must not break the delete itself.
     }
   }, [deletedAgentJobs])
-  // Per-task bundle export (v0.24.0): which card has its passphrase
-  // panel open, the typed passphrase, busy state, and the last
-  // result/error per job. The target Agent comes from the job
-  // itself; a local job's button is disabled (nothing to export).
-  const [exportOpenId, setExportOpenId] = useState<string | null>(null)
-  const [exportPass, setExportPass] = useState('')
-  const [exportBusyId, setExportBusyId] = useState<string | null>(null)
-  const [exportResult, setExportResult] = useState<Record<string, ExportResult>>({})
-  const [exportError, setExportError] = useState<Record<string, string>>({})
-  // One-click push to Agent (v0.34.0): busy state + the last
-  // error per job, shown under the card's action row. Same
-  // disable rule as the export button: only Agent jobs push —
-  // a local job, or one touching a local folder, has nowhere
-  // to go (the Agent cannot see this machine's folders).
-  const [pushBusyId, setPushBusyId] = useState<string | null>(null)
-  const [pushError, setPushError] = useState<Record<string, string>>({})
+  // Live progress (v0.44.0): one ListJobProgress poll every 10s,
+  // keyed by job ID — the source of truth for the "立即同步"
+  // button's running state (an Agent run outlives the desktop
+  // trigger) and for the live progress line under a running
+  // record. The ref mirrors the state so the poll callback can
+  // spot a running→not-running transition without re-subscribing.
+  const [agentProgress, setAgentProgress] = useState<Record<string, JobProgress>>({})
+  const agentProgressRef = useRef<Record<string, JobProgress>>({})
+  // Grace timers for Agent triggers: after triggerAgentJob
+  // returns, the Agent saves its run row a moment later, so the
+  // button stays busy for 5s until the poll picks the live state
+  // up. The timer clears the busy state; see armAgentGrace.
+  const graceTimersRef = useRef<Record<string, number>>({})
+  useEffect(() => {
+    const timers = graceTimersRef.current
+    return () => {
+      for (const t of Object.values(timers)) window.clearTimeout(t)
+    }
+  }, [])
   // New-job compare default, from Settings → 同步默认 (falls back to
   // size+time when settings can't be read, e.g. dev shell).
   const [defaultCompare, setDefaultCompare] = useState<SyncJob['compare']>('size+time')
@@ -1518,6 +1540,19 @@ export default function SyncJobsPage({
     }
   }
 
+  // Grace after an Agent trigger (v0.44.0): triggerAgentJob
+  // returns before the Agent saves its run row, so the button
+  // stays busy for 5s until the progress poll reports the live
+  // run. The timer clears the busy state; runNow's finally only
+  // clears it when no grace is armed.
+  const armAgentGrace = (job: SyncJob) => {
+    window.clearTimeout(graceTimersRef.current[job.id])
+    graceTimersRef.current[job.id] = window.setTimeout(() => {
+      delete graceTimersRef.current[job.id]
+      setRunningId((cur) => (cur === job.id ? null : cur))
+    }, 5000)
+  }
+
   // Executes a confirmed plan for "立即同步" (local jobs only).
   const doRunNow = async (job: SyncJob, plan: Plan) => {
     if (runningId === job.id) return // re-entry guard: one run per job at a time
@@ -1583,6 +1618,13 @@ export default function SyncJobsPage({
         onToast?.(
           `已在 Agent 上开始同步“${job.name}”。${deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''}运行记录在下方“运行记录”里看；桌面关掉也不影响。`,
         )
+        // The run is now live on the Agent: read its progress
+        // right away (the button stays busy on the poll from
+        // here) and keep the local busy state for a 5s grace —
+        // the Agent saves its run row a moment after the
+        // trigger returns.
+        await refreshAgentProgress()
+        armAgentGrace(job)
         await loadRuns(job.id)
         onRan()
         return
@@ -1591,7 +1633,9 @@ export default function SyncJobsPage({
     } catch (e) {
       setError(friendlyError(e))
     } finally {
-      setRunningId(null)
+      // An armed grace keeps the button busy for its 5s; the
+      // timer clears it. Anything else clears right away.
+      if (!graceTimersRef.current[job.id]) setRunningId(null)
     }
   }
 
@@ -1613,13 +1657,18 @@ export default function SyncJobsPage({
   }
   const handleGateNonDeletesFor = async (job: SyncJob) => {
     setError(null)
+    setRunningId(job.id)
     try {
       await api.triggerAgentJob(job.id)
       onToast?.(`已在 Agent 上开始同步“${job.name}”（只同步非删除部分，删除已暂挂）。运行记录在下方“运行记录”里看；桌面关掉也不影响。`)
+      await refreshAgentProgress()
+      armAgentGrace(job)
       await loadRuns(job.id)
       onRan()
     } catch (e) {
       setError(friendlyError(e))
+    } finally {
+      if (!graceTimersRef.current[job.id]) setRunningId(null)
     }
   }
   const handleGateNonDeletes = async () => {
@@ -1665,6 +1714,51 @@ export default function SyncJobsPage({
       // Keep the old list; the next visit reloads it.
     }
   }, [])
+
+  // Live progress poll (v0.44.0): one bulk call every 10s while
+  // the page is open and at least one Agent job exists — the
+  // source of truth for the "立即同步" button's running state
+  // and the live progress line under a running record. 10s is
+  // timely for a run that lasts minutes without hammering the
+  // SSH tunnel (the mounts poll beside it runs every 2s). A
+  // failed poll keeps the last known state — a transient tunnel
+  // blip must not flash the buttons back to clickable. A job
+  // that disappears from the reply (Agent unreachable / predates
+  // the endpoint) is NOT treated as finished: only a reply that
+  // still names the job with running=false ends the busy state.
+  // A running→not-running transition with the history open
+  // refreshes it (the finished record) and the list (lastRunAt).
+  const refreshAgentProgress = useCallback(async () => {
+    try {
+      const list = await api.listJobProgress()
+      const next: Record<string, JobProgress> = {}
+      for (const p of list) next[p.jobId] = p
+      const prev = agentProgressRef.current
+      agentProgressRef.current = next
+      setAgentProgress(next)
+      let ended = false
+      for (const id of Object.keys(prev)) {
+        if (prev[id]?.running && next[id] && !next[id].running) {
+          ended = true
+          if (runsOpenId === id) void loadRuns(id)
+        }
+      }
+      if (ended) {
+        void loadQuiet()
+        onRan()
+      }
+    } catch {
+      // Best-effort poll: keep the last known state.
+    }
+  }, [runsOpenId, loadRuns, loadQuiet, onRan])
+
+  const hasAgentJob = jobs.some((j) => j.runOn !== 'local')
+  useEffect(() => {
+    if (!hasAgentJob) return
+    void refreshAgentProgress()
+    const t = window.setInterval(() => void refreshAgentProgress(), 10000)
+    return () => window.clearInterval(t)
+  }, [hasAgentJob, refreshAgentProgress])
 
   // Sync completion events (v0.22.0): the same
   // "zydrive:app-event" mygo event as browse refreshes
@@ -1734,62 +1828,12 @@ export default function SyncJobsPage({
     }
   }
 
-  // Export this one task as an encrypted bundle for its Agent
-  // (v0.24.0 per-task model): the file lands next to the other
-  // exports (Settings → DownloadDir), 0600, named
-  // zy-drive-agent-bundle-task-<taskID>-<timestamp>.json — scp it
-  // to the server and import it there. Same passphrase rules as
-  // the whole-Agent export (≥8 chars).
-  const doExportTask = async (job: SyncJob) => {
-    if (exportPass.trim().length < 8) {
-      setExportError((prev) => ({ ...prev, [job.id]: '口令至少 8 位：配置包里有网盘凭证，口令太短不安全。' }))
-      return
-    }
-    setExportBusyId(job.id)
-    setExportError((prev) => {
-      const next = { ...prev }
-      delete next[job.id]
-      return next
-    })
-    try {
-      const res = await api.exportAgentTaskBundle(job.agentId ?? '', job.id, exportPass.trim())
-      if (!res) throw new Error('导出失败：后端没有返回文件路径。')
-      setExportResult((prev) => ({ ...prev, [job.id]: res }))
-    } catch (e) {
-      setExportError((prev) => ({ ...prev, [job.id]: friendlyError(e) }))
-    } finally {
-      setExportBusyId(null)
-    }
-  }
-
-  // One-click push (v0.34.0): the task bundle — config plus
-  // the cloud credentials it touches — goes straight to the
-  // Agent over the SSH tunnel, no file, no passphrase. Success
-  // is a Toast (notification rule); failure stays on the card
-  // as an error-box next to the button, in plain words
-  // (friendlyError unwraps the Agent's {"error": ...} reply).
-  const canPushToAgent = (job: SyncJob) =>
-    job.runOn !== 'local' && job.srcMount !== 'local' && job.dstMount !== 'local'
-  const pushDisabledReason = (job: SyncJob) =>
-    job.runOn === 'local' ? '本机上跑的任务不用推送到 Agent' : '含本地文件夹的任务只能在本机跑，不用推送到 Agent'
-  const doPushTask = async (job: SyncJob) => {
-    if (pushBusyId === job.id || !canPushToAgent(job)) return // re-entry guard, same as doRunNow
-    setPushBusyId(job.id)
-    setPushError((prev) => {
-      const next = { ...prev }
-      delete next[job.id]
-      return next
-    })
-    try {
-      await api.pushTaskBundleToAgent(job.id)
-      const agentName = agents.find((a) => a.id === job.agentId)?.name ?? '默认 Agent'
-      onToast?.(`已把任务“${job.name}”推送到 Agent（${agentName}），连同用到的网盘凭证；Agent 上可以直接跑，桌面关掉也不影响。`)
-    } catch (e) {
-      setPushError((prev) => ({ ...prev, [job.id]: friendlyError(e) }))
-    } finally {
-      setPushBusyId(null)
-    }
-  }
+  // "立即同步" is busy while the local trigger is in flight
+  // (runningId) OR the progress poll says the job has a live run
+  // — an Agent run outlives the desktop trigger by minutes, so
+  // the local state alone used to re-enable the button while the
+  // run was still going (2026-12-01 screenshot).
+  const isJobRunning = (job: SyncJob) => runningId === job.id || agentProgress[job.id]?.running === true
 
   const srcLabel = (job: SyncJob) => {
     if (job.srcMount === 'local') return `本地 ${job.srcRef.replace(/^local:\/\//, '')}`
@@ -1883,35 +1927,9 @@ export default function SyncJobsPage({
               <button
                 className="btn-primary btn-sm"
                 onClick={() => void runNow(job)}
-                disabled={runningId === job.id}
+                disabled={isJobRunning(job)}
               >
-                {runningId === job.id ? '同步中…' : '立即同步'}
-              </button>
-              <button
-                className="btn btn-sm"
-                title={job.runOn === 'local' ? '本机上跑的任务不用导出到 Agent' : '备用手动路径：把这个任务单独导出成加密配置包，传到服务器上导入'}
-                disabled={job.runOn === 'local'}
-                onClick={() => {
-                  setExportOpenId(exportOpenId === job.id ? null : job.id)
-                  setExportPass('')
-                }}
-              >
-                导出到 Agent
-              </button>
-              <button
-                className="icon-btn"
-                title={
-                  pushBusyId === job.id
-                    ? '正在推送到 Agent…'
-                    : canPushToAgent(job)
-                      ? '推送到 Agent：点一下把任务连同用到的网盘凭证直接推过去，不用导文件、不用口令'
-                      : pushDisabledReason(job)
-                }
-                aria-label="推送到 Agent"
-                disabled={pushBusyId === job.id || !canPushToAgent(job)}
-                onClick={() => void doPushTask(job)}
-              >
-                <IconPushToAgent size={18} />
+                {isJobRunning(job) ? '运行中…' : '立即同步'}
               </button>
               <button
                 className="btn btn-sm"
@@ -1938,38 +1956,6 @@ export default function SyncJobsPage({
                 </button>
               )}
             </div>
-            {pushError[job.id] && <div className="error-box" style={{ marginTop: 8 }}>{pushError[job.id]}</div>}
-            <Accordion open={exportOpenId === job.id}>
-              <div className="accordion">
-                <p className="muted" style={{ fontSize: 12, margin: '4px 0 8px' }}>
-                  备用手动路径：只导出“{job.name}”这一个任务（+ 它用到的网盘），加密配置包。导出后用 scp 传到服务器，再用 Agent 的 import 命令导入；导入后包归档在 Agent 上，任务在包就在。平时直接点卡片上的“推送到 Agent”就行，不用走这里。
-                </p>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <input
-                    className="input"
-                    type="password"
-                    placeholder="配置包口令（至少 8 位）"
-                    value={exportPass}
-                    autoComplete="off"
-                    onChange={(e) => setExportPass(e.target.value)}
-                    style={{ width: 220 }}
-                  />
-                  <button className="btn-primary btn-sm" disabled={exportBusyId === job.id} onClick={() => void doExportTask(job)}>
-                    {exportBusyId === job.id ? '导出中…' : '导出'}
-                  </button>
-                  <button className="btn btn-sm" onClick={() => setExportOpenId(null)}>
-                    收起
-                  </button>
-                </div>
-                {exportError[job.id] && <div className="error-box" style={{ marginTop: 8 }}>{exportError[job.id]}</div>}
-                {exportResult[job.id] && (
-                  <div className="notice-box" style={{ marginTop: 8, borderColor: 'var(--brand)' }}>
-                    已导出到：{exportResult[job.id].path}
-                    {exportResult[job.id].note ? `（${exportResult[job.id].note}）` : ''}
-                  </div>
-                )}
-              </div>
-            </Accordion>
             <Accordion open={expandedId === job.id}>
               <div className="accordion">
                 <SyncJobEditor
@@ -1995,6 +1981,7 @@ export default function SyncJobsPage({
                     ? '本机运行记录（存在桌面数据库里）。'
                     : 'Agent 上的运行记录（存在 Agent 的数据库里，桌面关掉时跑的也在里面）。'}
                 </p>
+                <LiveProgressLine progress={agentProgress[job.id]} />
                 <RunHistory runs={runsByJob[job.id] ?? []} loading={runsLoadingId === job.id} error={runsError[job.id] ?? null} />
               </div>
             </Accordion>

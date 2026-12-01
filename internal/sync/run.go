@@ -38,6 +38,14 @@ type Runner struct {
 	// are still sequential and last.
 	concurrency int
 	limiter     *transfer.Limiter
+	// OnItemStart / OnItemDone are optional per-file progress
+	// hooks (v0.44.0), called with the run ID and the item path:
+	// start fires before a copy/delete begins, done after it
+	// succeeds. The Agent runner wires them to its live progress
+	// map; the desktop leaves them nil. A nil hook is never
+	// called, so existing callers pay nothing.
+	OnItemStart func(runID, path string)
+	OnItemDone  func(runID, path string)
 }
 
 // NewRunner returns a Runner backed by the given transfer queue.
@@ -143,10 +151,16 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 		return strings.Count(deletes[i].Path, "/") > strings.Count(deletes[j].Path, "/")
 	})
 	for _, item := range deletes {
+		if r.OnItemStart != nil {
+			r.OnItemStart(run.ID, item.Path)
+		}
 		if err := dst.Delete(ctx, item.Path); err != nil {
 			run.Status = domain.RunFailed
 			run.Error = err.Error()
 			return run, fmt.Errorf("sync: delete %s: %w", item.Path, err)
+		}
+		if r.OnItemDone != nil {
+			r.OnItemDone(run.ID, item.Path)
 		}
 	}
 	run.Status = domain.RunCompleted
@@ -250,14 +264,22 @@ func (r *Runner) executeCopies(ctx context.Context, plan *Plan, items []PlanItem
 }
 
 func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src, dst storage.Provider, srcMount, dstMount string, run *domain.Run) error {
+	if r.OnItemStart != nil {
+		r.OnItemStart(run.ID, item.Path)
+	}
+	var err error
 	switch item.Action {
 	case domain.ActionUpload, domain.ActionUpdate:
-		return r.copyFile(ctx, item.Path, item.Path, item.Size, src, dst, run)
+		err = r.copyFile(ctx, item.Path, item.Path, item.Size, src, dst, run)
 	case domain.ActionConflict:
-		return r.executeConflict(ctx, plan, item, src, dst, run)
+		err = r.executeConflict(ctx, plan, item, src, dst, run)
 	default:
-		return fmt.Errorf("sync: unknown plan action %q for %s", item.Action, item.Path)
+		err = fmt.Errorf("sync: unknown plan action %q for %s", item.Action, item.Path)
 	}
+	if err == nil && r.OnItemDone != nil {
+		r.OnItemDone(run.ID, item.Path)
+	}
+	return err
 }
 
 // copyFile streams one file from src to dst under dstPath (same

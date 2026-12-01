@@ -82,6 +82,16 @@ func (c *Client) ListRuns(ctx context.Context, jobID string) ([]RunResponse, err
 	return out, err
 }
 
+// Progress returns the live progress of a job's current run, if any
+// (GET /api/jobs/:id/progress, v0.44.0). An Agent that predates the
+// endpoint answers 404 — the caller treats that as "no live
+// progress" instead of failing the whole page.
+func (c *Client) Progress(ctx context.Context, jobID string) (JobProgress, error) {
+	var out JobProgress
+	err := c.do(ctx, http.MethodGet, "/api/jobs/"+jobID+"/progress", nil, &out)
+	return out, err
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
 	var rdr io.Reader
 	if body != nil {

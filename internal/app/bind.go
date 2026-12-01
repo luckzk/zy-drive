@@ -722,6 +722,12 @@ func (s *DesktopService) TriggerAgentJob(ctx context.Context, jobID string) erro
 	return s.app.TriggerAgentJob(ctx, jobID)
 }
 
+// ListJobProgress returns the live progress of every sync job
+// for the sync page's 10s poll (v0.44.0).
+func (s *DesktopService) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, error) {
+	return s.app.ListJobProgress(ctx)
+}
+
 // ListJobRuns returns a job's run history. Local jobs read the
 // desktop database; Agent jobs ask the Agent — its database is the
 // source of truth for runs that happened while the desktop was off.

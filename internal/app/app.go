@@ -55,6 +55,19 @@ type App struct {
 	// any mount was loaded). Guarded by mountsMu.
 	mountsLoadDone bool
 	agents         map[string]*domain.Agent
+	// SyncProgressHook, when set (Agent process only), receives
+	// per-file progress from the sync runner: job ID, phase
+	// ("start"/"done") and item path. The desktop leaves it nil
+	// — local runs already show their progress in the transfer
+	// queue. Guarded by nothing: set once at startup, read only
+	// while a run executes.
+	SyncProgressHook func(runID, phase, path string)
+	// runningJobs tracks jobs with a run in flight on this
+	// process (v0.44.0): the sync page reads it so "立即同步"
+	// stays disabled while a run executes even after navigating
+	// away and back. Guarded by runningMu.
+	runningJobs map[string]bool
+	runningMu   sync.Mutex
 	// secrets encrypts mount credentials at rest (AES-256-GCM, key
 	// from the config dir's master.key). Nil until SetSecrets is
 	// called at startup; cloud mounts cannot be added without it.
@@ -163,17 +176,41 @@ type MountHandle struct {
 // New returns an App. The transfer worker is started by the caller.
 func New(db *cache.DB, registry *storage.Registry, queue *transfer.Queue) *App {
 	return &App{
-		DB:       db,
-		Registry: registry,
-		Queue:    queue,
-		mounts:   map[string]MountHandle{},
-		agents:   map[string]*domain.Agent{},
+		DB:          db,
+		Registry:    registry,
+		Queue:       queue,
+		mounts:      map[string]MountHandle{},
+		agents:      map[string]*domain.Agent{},
+		runningJobs: map[string]bool{},
 		// Cross-mount search state (v0.21.0, §21): maps are
 		// created here so SearchAll never touches a nil map;
 		// the semaphore is created lazily on first use.
 		searchInflight:    map[string]*searchCall{},
 		searchRateLimited: map[string]bool{},
 	}
+}
+
+// markJobRunning records a job's run as in flight (or finished)
+// on this process. runJob calls it around execution so the sync
+// page can ask whether a job is running without guessing from
+// the run history — a local run has no row until it finishes,
+// and an Agent run's row lives on the Agent.
+func (a *App) markJobRunning(jobID string, running bool) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	if running {
+		a.runningJobs[jobID] = true
+		return
+	}
+	delete(a.runningJobs, jobID)
+}
+
+// isJobRunning reports whether a job has a run in flight on this
+// process right now.
+func (a *App) isJobRunning(jobID string) bool {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	return a.runningJobs[jobID]
 }
 
 // Mount returns the live handle for a mount ID.

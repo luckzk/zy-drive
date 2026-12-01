@@ -3,6 +3,7 @@ package agentrun
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -413,5 +414,99 @@ func TestRunnerSubfolderRoots(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dstDir, "sub")); err == nil {
 		t.Fatal("the source subfolder was recreated at the destination")
+	}
+}
+
+// TestRunnerProgressLive: while a run is executing, Progress
+// reports it live (running, total from the plan, current file);
+// after it ends, Progress reports not running (v0.44.0). Every
+// item's start hook is blocked until the test has read the live
+// progress, so Done stays 0 deterministically while the run is
+// live — nothing can finish before the release.
+func TestRunnerProgressLive(t *testing.T) {
+	a, db, srcDir, dstDir := newRunnerApp(t)
+	for i := 0; i < 4; i++ {
+		writeFile(t, filepath.Join(srcDir, fmt.Sprintf("f%d.txt", i)), "x")
+	}
+	srcID, dstID := mountIDs(t, a)
+	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionCopy, "")
+	r := New(a, db, scheduler.New())
+
+	started := make(chan string, 1)
+	release := make(chan struct{})
+	a.SyncProgressHook = func(jobID, phase, path string) {
+		r.RecordSyncProgress(jobID, phase, path)
+		if phase == "start" {
+			started <- path
+			<-release
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.RunNow(context.Background(), job.ID)
+		done <- err
+	}()
+
+	// RunNow returns after triggering, not after the run ends.
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunNow: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunNow did not return within 10s")
+	}
+
+	// Wait for the first item to start: the run is now live.
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not start within 10s")
+	}
+
+	p, err := r.Progress(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("Progress: %v", err)
+	}
+	if !p.Running || p.RunID == "" || p.StartedAt.IsZero() ||
+		p.Total != 4 || p.Done != 0 || p.Current == "" {
+		t.Fatalf("live progress = %+v, want running with total 4, done 0, current set", p)
+	}
+
+	close(release)
+	// The remaining starts queue behind the channel buffer; drain
+	// them so the run can finish.
+	go func() {
+		for range started {
+		}
+	}()
+	// RunNow returns after triggering, not after the run ends —
+	// wait for the terminal run row first.
+	run := waitRun(t, db, job.ID, 10*time.Second)
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v (%q), want completed", run.Status, run.Error)
+	}
+	// The progress entry is dropped by executeJob's defer when it
+	// returns, just after the run row is saved — poll until it
+	// is gone.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p, err = r.Progress(context.Background(), job.ID)
+		if err != nil {
+			t.Fatalf("Progress after run: %v", err)
+		}
+		if !p.Running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("progress after run = %+v, want not running", p)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := os.Stat(filepath.Join(dstDir, fmt.Sprintf("f%d.txt", i))); err != nil {
+			t.Fatalf("dst f%d.txt missing: %v", i, err)
+		}
 	}
 }

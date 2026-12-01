@@ -482,6 +482,45 @@ func (a *App) ListJobRuns(ctx context.Context, jobID string) ([]agentapi.RunResp
 	return c.ListRuns(ctx, jobID)
 }
 
+// ListJobProgress returns the live progress of every sync job
+// (v0.44.0), one entry per job, for the sync page's 10s poll —
+// the source of truth for the "立即同步" button's running state
+// and for the live progress line under a running record.
+// Local jobs report the in-flight state tracked on this process
+// (runJob marks it); Agent jobs ask their Agent's /progress
+// endpoint. A job whose Agent cannot be reached, or whose Agent
+// predates the endpoint (404), is simply skipped — the page
+// keeps its last known state instead of failing the whole poll.
+func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, error) {
+	jobs := a.ListSyncJobs()
+	out := make([]agentapi.JobProgress, 0, len(jobs))
+	for _, j := range jobs {
+		job := j
+		if job.RunOn == domain.RunOnLocal {
+			out = append(out, agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)})
+			continue
+		}
+		ag, err := a.AgentForJob(job)
+		if err != nil || ag == nil {
+			continue
+		}
+		c, err := a.agentClient(ctx, ag)
+		if err != nil {
+			log.Printf("app: list job progress: agent %q unreachable: %v", ag.Name, err)
+			continue
+		}
+		p, err := c.Progress(ctx, job.ID)
+		if err != nil {
+			// An Agent that predates /progress answers 404; a
+			// live state is then unavailable, not an error.
+			log.Printf("app: list job progress: job %q: %v", job.Name, err)
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 func (a *App) AgentForJob(job *domain.SyncJob) (*domain.Agent, error) {
 	switch job.RunOn {
 	case domain.RunOnLocal:

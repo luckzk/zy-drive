@@ -57,6 +57,26 @@ type RunResponse struct {
 	Items []domain.RunItem `json:"items,omitempty"`
 }
 
+// JobProgress is GET /api/jobs/:id/progress: the live state of a
+// job's current run, if any (v0.44.0). It is the in-memory progress
+// the runner tracks while a run executes — Done counts finished plan
+// items, Total is the plan size (0 while the plan is still being
+// generated), Current is the most recently started file. When
+// nothing is running, Running is false and the rest is empty: the
+// caller reads finished runs from /runs instead. A run row left
+// behind by a crashed Agent still says "running" in the history
+// (by design — see cache.SaveRun), but it never shows up here,
+// because this endpoint only reports runs live in this process.
+type JobProgress struct {
+	JobID     string    `json:"jobId"`
+	Running   bool      `json:"running"`
+	RunID     string    `json:"runId,omitempty"`
+	StartedAt time.Time `json:"startedAt,omitempty"`
+	Done      int       `json:"done"`
+	Total     int       `json:"total"`
+	Current   string    `json:"current,omitempty"`
+}
+
 // Event is one SSE message on GET /api/jobs/:id/events.
 type Event struct {
 	Type    string `json:"type"` // "progress" | "plan" | "done" | "error"

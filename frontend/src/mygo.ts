@@ -416,6 +416,28 @@ export interface FlushResult {
 }
 
 /**
+ * JobProgress is GET /api/jobs/:id/progress: the live state of a
+ * job's current run, if any (v0.44.0). It is the in-memory progress
+ * the runner tracks while a run executes — Done counts finished plan
+ * items, Total is the plan size (0 while the plan is still being
+ * generated), Current is the most recently started file. When
+ * nothing is running, Running is false and the rest is empty: the
+ * caller reads finished runs from /runs instead. A run row left
+ * behind by a crashed Agent still says "running" in the history
+ * (by design — see cache.SaveRun), but it never shows up here,
+ * because this endpoint only reports runs live in this process.
+ */
+export interface JobProgress {
+  jobId: string;
+  running: boolean;
+  runId?: string;
+  startedAt?: string;
+  done: number;
+  total: number;
+  current?: string;
+}
+
+/**
  * Mount is one account of one cloud as shown in the left sidebar, e.g.
  * "工作 Drive". The UI is organised by Mount, not by vendor: one account
  * may expose several mounts (e.g. two S3 buckets as two entries).
@@ -1644,6 +1666,11 @@ export const DesktopService = {
    * proved the file gone ("原文件已不在").
    */
   listFavorites: bind<[], FavoriteItem[]>("DesktopService.ListFavorites", () => []),
+  /**
+   * ListJobProgress returns the live progress of every sync job
+   * for the sync page's 10s poll (v0.44.0).
+   */
+  listJobProgress: bind<[], JobProgress[]>("DesktopService.ListJobProgress", () => []),
   /**
    * ListJobRuns returns a job's run history. Local jobs read the
    * desktop database; Agent jobs ask the Agent — its database is the

@@ -88,6 +88,15 @@ type BundleImporter interface {
 	ImportBundlePlain(bundle *Bundle, raw []byte) (*Bundle, error)
 }
 
+// ProgressReporter is the optional live-progress path (v0.44.0):
+// the executor reports the in-memory progress of a job's current
+// run, if any. When the executor does not implement it, the
+// server answers 503 (the Agent build predates the endpoint) and
+// the desktop treats that as "no live progress".
+type ProgressReporter interface {
+	Progress(ctx context.Context, jobID string) (JobProgress, error)
+}
+
 // NewServer returns a Server. An empty token disables auth only when
 // explicitly allowed by the caller (local dev); production must pass one.
 func NewServer(apiToken string) *Server {
@@ -431,6 +440,30 @@ func (s *Server) handleJobSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
+	case "progress":
+		// Live progress of the job's current run, if any
+		// (v0.44.0). A 404 here would mean "unknown job"; a
+		// 503 means the executor predates the endpoint — the
+		// desktop then treats the job as having no live
+		// progress instead of failing the page.
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.mu.RLock()
+		exec := s.executor
+		s.mu.RUnlock()
+		rep, ok := exec.(ProgressReporter)
+		if !ok || exec == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent runner does not report progress"})
+			return
+		}
+		p, err := rep.Progress(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
 	case "events":
 		// SSE progress stream. If the client disconnects it re-syncs
 		// via /runs, so no state is lost.

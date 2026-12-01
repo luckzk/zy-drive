@@ -2470,7 +2470,7 @@ export default function SettingsPage({
               <div className="hint">推送任务、立即同步、拉运行记录都要用它。令牌存在本机、加密保存；服务器上改了令牌后，这里也要改成一样的。</div>
             </div>
             <div className="notice-box">
-              定时任务在 Agent 上跑（同步任务页里设定时、点“立即同步”或等定时触发）。任务卡片上的“推送到 Agent”一点就推过去：任务配置 + 用到的网盘凭证一起推（经 SSH 隧道，只推到你自己的 Agent），不用导文件、不用口令。“导出配置包”是备用手动路径，导出的包文件只作底层格式与备份导出。
+              定时任务在 Agent 上跑（同步任务页里设定时、点“立即同步”或等定时触发）。点“立即同步”时，任务配置 + 用到的网盘凭证会自动一起推到 Agent（只推到你自己的 Agent），不用导文件、不用口令。“导出配置包”是备用手动路径，导出的包文件只作底层格式与备份导出。
             </div>
             <div className="dialog-actions">
               <button className="btn" onClick={requestAgentDialogClose}>
