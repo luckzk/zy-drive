@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,94 @@ func TestAgentJSONEmptyTimeRejected(t *testing.T) {
 	}
 	if ag.CreatedAt.IsZero() || ag.UpdatedAt.IsZero() {
 		t.Fatal("ISO timestamps unmarshalled to zero time")
+	}
+}
+
+// TestLoadAgentsRestoresAfterRestart: the 2026-12-01 bug — the
+// Agent list was write-only: AddAgent saved the row to SQLite
+// but nothing read it back at startup, so the Settings page
+// showed "还没有配置 Agent" after every restart even though the
+// row was still in app.db (the user added 凤凰城amd-1 at 09:52,
+// updated to v0.38.0, restarted, and it was gone while mounts
+// and sync jobs survived). A fresh App on the same DB file must
+// see the saved Agent — with Default/Online intact — after
+// LoadAgents, without anyone re-adding it.
+func TestLoadAgentsRestoresAfterRestart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	a1 := newTestAppWithDB(t, dbPath)
+	ag := &domain.Agent{ID: "ag-1", Name: "凤凰城amd-1", Address: "https://agent.myahs.org/", Online: true}
+	if err := a1.AddAgent(ag); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	// Simulate a restart: close the first DB, build a fresh App
+	// on the same file, restore.
+	if err := a1.DB.Close(); err != nil {
+		t.Fatalf("close first DB: %v", err)
+	}
+	a2 := newTestAppWithDB(t, dbPath)
+	if len(a2.ListAgents()) != 0 {
+		t.Fatal("fresh App must start with an empty in-memory registry")
+	}
+	if err := a2.LoadAgents(); err != nil {
+		t.Fatalf("LoadAgents: %v", err)
+	}
+	listed := a2.ListAgents()
+	if len(listed) != 1 {
+		t.Fatalf("want 1 restored agent, got %d", len(listed))
+	}
+	back := listed[0]
+	if back.ID != "ag-1" || back.Name != "凤凰城amd-1" || back.Address != "https://agent.myahs.org/" {
+		t.Fatalf("restored agent mismatch: %+v", back)
+	}
+	if !back.Default {
+		t.Fatal("first Agent must still be the default after restore")
+	}
+	if !back.Online {
+		t.Fatal("Online flag must survive the restore")
+	}
+	if def := a2.DefaultAgent(); def == nil || def.ID != "ag-1" {
+		t.Fatalf("DefaultAgent after restore: %+v", def)
+	}
+	st := a2.AgentStatus()
+	if st.Total != 1 || st.Online != 1 || st.Default != "凤凰城amd-1" {
+		t.Fatalf("AgentStatus after restore: %+v", st)
+	}
+}
+
+// TestLoadAgentsAfterDeleteIsEmpty: the reverse — a row deleted
+// from the DB must not be resurrected by the restore. Restore,
+// delete, then a fresh App restores to empty.
+func TestLoadAgentsAfterDeleteIsEmpty(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	a1 := newTestAppWithDB(t, dbPath)
+	if err := a1.AddAgent(&domain.Agent{ID: "ag-1", Name: "凤凰城amd-1", Address: "https://agent.myahs.org/"}); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	if err := a1.DB.Close(); err != nil {
+		t.Fatalf("close first DB: %v", err)
+	}
+	a2 := newTestAppWithDB(t, dbPath)
+	if err := a2.LoadAgents(); err != nil {
+		t.Fatalf("LoadAgents: %v", err)
+	}
+	if len(a2.ListAgents()) != 1 {
+		t.Fatalf("want 1 restored agent before delete, got %d", len(a2.ListAgents()))
+	}
+	if err := a2.RemoveAgent("ag-1"); err != nil {
+		t.Fatalf("RemoveAgent: %v", err)
+	}
+	if err := a2.DB.Close(); err != nil {
+		t.Fatalf("close second DB: %v", err)
+	}
+	a3 := newTestAppWithDB(t, dbPath)
+	if err := a3.LoadAgents(); err != nil {
+		t.Fatalf("LoadAgents: %v", err)
+	}
+	if got := a3.ListAgents(); len(got) != 0 {
+		t.Fatalf("want 0 agents after delete + restore, got %d", len(got))
+	}
+	if def := a3.DefaultAgent(); def != nil {
+		t.Fatalf("DefaultAgent after delete + restore must be nil, got %+v", def)
 	}
 }
 

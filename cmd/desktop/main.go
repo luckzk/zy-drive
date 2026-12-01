@@ -99,6 +99,18 @@ func main() {
 	// alone.
 	application.SetSearchIndexEnabled(true)
 
+	// Restore the persisted Agent registry from SQLite (v0.39.0):
+	// AddAgent only ever wrote the row — nothing read it back, so
+	// every restart emptied the list even though the rows were
+	// still in app.db. A plain local SELECT, no network: run it
+	// synchronously before the window opens, so the first
+	// ListAgents / AgentStatus already sees the saved Agents.
+	// A failure is only logged — a stale registry must never
+	// block startup.
+	if err := application.LoadAgents(); err != nil {
+		log.Printf("desktop: restore agents: %v", err)
+	}
+
 	// Builtin shared OAuth apps (B, one-click authorization): the
 	// IDs live in internal/app/builtin-oauth-clients.json, embedded
 	// into the binary (see internal/app/builtin_oauth.go). Nothing

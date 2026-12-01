@@ -30,6 +30,39 @@ func (a *App) ListAgents() []*domain.Agent {
 	return out
 }
 
+// LoadAgents restores the persisted Agent registry from SQLite
+// into memory (v0.39.0): AddAgent only ever wrote the row —
+// nothing read it back at startup, so every restart emptied the
+// list even though the rows were still in app.db (the user hit
+// exactly this on 2026-12-01: the Agent added on 09:52 was gone
+// after updating to v0.38.0 and restarting, while mounts and
+// sync jobs survived). A plain local SELECT: no network, no
+// timeouts, no background goroutine — unlike LoadMounts, which
+// dials providers and must run async. The desktop calls this
+// synchronously before the window opens, so the first
+// ListAgents / AgentStatus already sees the saved Agents.
+// A nil DB skips silently; the DB is the source of truth, so
+// the map is rebuilt from it (rows deleted from the DB do not
+// come back).
+func (a *App) LoadAgents() error {
+	if a.DB == nil {
+		return nil
+	}
+	list, err := a.DB.ListAgents()
+	if err != nil {
+		return err
+	}
+	restored := make(map[string]*domain.Agent, len(list))
+	for _, ag := range list {
+		restored[ag.ID] = ag
+	}
+	a.agents = restored
+	if len(list) > 0 {
+		log.Printf("agents: restored %d agent(s) from db", len(list))
+	}
+	return nil
+}
+
 // AddAgent registers an Agent and persists it. The first Agent added
 // becomes the default unless another one already is.
 func (a *App) AddAgent(ag *domain.Agent) error {
