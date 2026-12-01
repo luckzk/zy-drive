@@ -10,9 +10,14 @@
 // here. DeletedAt is the file's last modification time on both
 // providers — neither API reports a separate deletion timestamp
 // — but the column is still called "删除时间" per the design.
-// OneDrive restore only works for personal accounts; a work /
-// school account fails with a human error from the backend,
-// which is shown verbatim in the inline error box.
+// OneDrive recycle bin goes through the drive-scoped endpoints
+// (/drives/{driveId}/recycleBin, v0.33.0): the /me/drive/recycleBin
+// path does not exist on some drives — seen on a work/school
+// account (25 TB quota) answering 400 "Resource not found for
+// the segment 'recycleBin'" — so it is not "school accounts
+// always fail". If the drive still answers 400, the backend
+// reports the human error "这个 OneDrive 账号不支持查看回收站",
+// shown in the inline error box.
 import { useEffect, useMemo, useState } from 'react'
 import type { Mount, TrashItem } from '../mygo'
 import { api, friendlyError } from '../api/client'

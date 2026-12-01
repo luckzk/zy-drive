@@ -14,12 +14,20 @@
 //    from @iconify-icons/flat-color-icons and rendered with
 //    @iconify/react's <Icon icon={data}> — fully offline, no CDN,
 //    no API provider call; only the imported icons are bundled.
-//    Two glyphs have no good match in the set, so they are small
-//    neutral line SVGs drawn here (pencil for rename, chevron for
-//    the advanced toggle) — never emoji, never another icon library.
-//    Colourful icons carry their own fills, so they do not follow
-//    currentColor and do not change colour on hover; hover feedback
-//    is the background only.
+//    A few glyphs have no good match in the set and are drawn here:
+//    pencil (rename) and chevron (advanced toggle) as neutral
+//    lines — never emoji, never another icon library. 2026-11-30,
+//    user decision: the browse header and the batch bar are ALL
+//    colourful. The set has no copy glyph and no folder+action
+//    glyph, so those two are built here in the set's flat palette:
+//    a hand-drawn coloured copy (two pages) and folder+action
+//    badges composed from two set glyphs (folder + plus / up /
+//    right on a white disc). Colourful icons carry their own
+//    fills, so they do not follow currentColor and do not change
+//    colour on hover; hover feedback is the background only.
+//    The fullscreen preview overlay keeps neutral line chrome
+//    (white on a dark bar) — its download/copy are
+//    IconDownloadLine / IconCopyLine, not the coloured ones.
 //
 // File-type icons are picked by extension, not by MIME: the table
 // only ever sees a name. flat-color-icons has no PDF-specific glyph,
@@ -47,6 +55,14 @@ import refreshIcon from '@iconify-icons/flat-color-icons/refresh'
 import searchIcon from '@iconify-icons/flat-color-icons/search'
 import servicesIcon from '@iconify-icons/flat-color-icons/services'
 import infoIcon from '@iconify-icons/flat-color-icons/info'
+import uploadIcon from '@iconify-icons/flat-color-icons/upload'
+import downloadIcon from '@iconify-icons/flat-color-icons/download'
+import exportIcon from '@iconify-icons/flat-color-icons/export'
+import listIcon from '@iconify-icons/flat-color-icons/list'
+import gridIcon from '@iconify-icons/flat-color-icons/grid'
+import plusIcon from '@iconify-icons/flat-color-icons/plus'
+import upIcon from '@iconify-icons/flat-color-icons/up'
+import rightIcon from '@iconify-icons/flat-color-icons/right'
 import type { ProviderKind } from '../mygo'
 
 // ---------------------------------------------------------------- UI icons
@@ -188,7 +204,17 @@ export function IconChevronRight({ size = 20 }: { size?: number }) {
   )
 }
 
+// Download icon for the batch bar (v0.33.0, coloured):
+// flat-color-icons `download` (blue arrow + tray). The fullscreen
+// preview overlay uses IconDownloadLine below — a coloured glyph
+// does not read white on a dark bar.
 export function IconDownload({ size = 18 }: { size?: number }) {
+  return <Icon icon={downloadIcon} width={size} height={size} aria-hidden="true" />
+}
+
+// Line download for the dark preview overlay (v0.14.0 chrome):
+// the paths IconDownload used to carry.
+export function IconDownloadLine({ size = 18 }: { size?: number }) {
   return (
     <LineSvg size={size}>
       <path d="M12 3v11" />
@@ -198,41 +224,80 @@ export function IconDownload({ size = 18 }: { size?: number }) {
   )
 }
 
-// Upload icon for the browse header (v0.31.0): IconDownload mirrored
-// (arrow up out of the tray). New-folder icon: folder outline with
-// a plus. flat-color-icons has neither glyph, so both are drawn here
-// in the same LineSvg habit as IconDownload.
+// Upload icon for the browse header (v0.31.0, coloured since
+// v0.33.0): flat-color-icons `upload` (teal arrow + tray).
 export function IconUpload({ size = 18 }: { size?: number }) {
+  return <Icon icon={uploadIcon} width={size} height={size} aria-hidden="true" />
+}
+
+// Push-to-Agent icon for the sync-job card (v0.34.0, coloured):
+// flat-color-icons `export` (orange arrow leaving a box —
+// "send out"). Distinct from IconUpload above: upload is a file
+// going up into a tray, export is a package going out — the
+// one-click push sends the task bundle out to the Agent.
+export function IconPushToAgent({ size = 18 }: { size?: number }) {
+  return <Icon icon={exportIcon} width={size} height={size} aria-hidden="true" />
+}
+
+// FolderBadge — a yellow folder with a small action badge at the
+// bottom-right corner (2026-11-30): new folder = green plus,
+// upload folder = indigo up arrow, move = indigo right arrow.
+// flat-color-icons has no folder+action glyph, so the badge is
+// composed from two set glyphs on a white disc — same palette,
+// no hand drawing, reads at 18px.
+function FolderBadge({ badge, size = 18 }: { badge: typeof folderIcon; size?: number }) {
+  const b = Math.max(10, Math.round(size * 0.55))
   return (
-    <LineSvg size={size}>
-      <path d="M12 21v-11" />
-      <path d="M7 14l5-5 5 5" />
-      <path d="M4 20h16" />
-    </LineSvg>
+    <span style={{ position: 'relative', display: 'inline-flex', width: size, height: size, flexShrink: 0 }} aria-hidden="true">
+      <Icon icon={folderIcon} width={size} height={size} />
+      <span
+        style={{
+          position: 'absolute',
+          right: -1,
+          bottom: -1,
+          width: b,
+          height: b,
+          borderRadius: '50%',
+          background: '#fff',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <Icon icon={badge} width={b - 2} height={b - 2} />
+      </span>
+    </span>
   )
 }
 
+// New-folder icon for the browse header: folder + green plus
+// badge (v0.33.0, coloured).
 export function IconNewFolder({ size = 18 }: { size?: number }) {
-  return (
-    <LineSvg size={size}>
-      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-      <path d="M12 11v6M9 14h6" />
-    </LineSvg>
-  )
+  return <FolderBadge badge={plusIcon} size={size} />
 }
 
-// Upload-folder icon for the browse header (v0.32.0): the same
-// folder outline as IconNewFolder, but with an up arrow instead
-// of the plus — folder + up arrow (upload folder) vs folder +
-// plus (new folder) vs bare up arrow (upload file). Same
-// LineSvg habit as IconUpload / IconNewFolder.
+// Upload-folder icon for the browse header (v0.32.0, coloured
+// since v0.33.0): folder + up-arrow badge — folder + plus is new
+// folder, bare up arrow is upload file.
 export function IconUploadFolder({ size = 18 }: { size?: number }) {
-  return (
-    <LineSvg size={size}>
-      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-      <path d="M12 17.5v-6M9.3 13.8L12 11.1l2.7 2.7" />
-    </LineSvg>
-  )
+  return <FolderBadge badge={upIcon} size={size} />
+}
+
+// Move icon for the batch bar "移动到…" (v0.33.0, coloured):
+// folder + right-arrow badge — the set has no move glyph, so it
+// is the same FolderBadge composition as new/upload folder.
+export function IconMove({ size = 18 }: { size?: number }) {
+  return <FolderBadge badge={rightIcon} size={size} />
+}
+
+// List / grid icons for the ViewToggle (v0.33.0, coloured):
+// flat-color-icons `list` (blue) and `grid` (light blue).
+export function IconList({ size = 16 }: { size?: number }) {
+  return <Icon icon={listIcon} width={size} height={size} aria-hidden="true" />
+}
+
+export function IconGrid({ size = 16 }: { size?: number }) {
+  return <Icon icon={gridIcon} width={size} height={size} aria-hidden="true" />
 }
 
 // Star icons for favorites (v0.32.0): the hollow line star is
@@ -341,7 +406,27 @@ export function IconExpand({ size = 18 }: { size?: number }) {
   )
 }
 
+// Copy icon for the batch bar "复制到…" (v0.33.0, coloured):
+// flat-color-icons has NO copy glyph (only copyleft/copyright),
+// so this is hand-drawn in the set's flat palette — a solid blue
+// front page with white text lines over a light-blue back page,
+// 48×48 like the set's glyphs. The preview overlay uses
+// IconCopyLine below.
 export function IconCopy({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 48 48" aria-hidden="true">
+      <rect x="16" y="6" width="26" height="32" rx="2" fill="#90CAF9" />
+      <rect x="6" y="12" width="26" height="32" rx="2" fill="#2196F3" />
+      <rect x="11" y="19" width="16" height="3" rx="1.5" fill="#fff" />
+      <rect x="11" y="25" width="16" height="3" rx="1.5" fill="#fff" />
+      <rect x="11" y="31" width="11" height="3" rx="1.5" fill="#fff" />
+    </svg>
+  )
+}
+
+// Line copy for the dark preview overlay (v0.14.0 chrome): the
+// paths IconCopy used to carry.
+export function IconCopyLine({ size = 18 }: { size?: number }) {
   return (
     <LineSvg size={size}>
       <rect x="9" y="9" width="12" height="12" rx="2" />

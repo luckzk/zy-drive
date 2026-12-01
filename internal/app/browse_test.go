@@ -98,6 +98,10 @@ func TestHumanCloudError(t *testing.T) {
 		{"mkdir /x/y: not a directory", "目标路径不对"},
 		{"open /x/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: file name too long", "文件名太长了"},
 		{"rename /a /b: invalid cross-device link", "不能跨磁盘移动"},
+		// OneDrive trash on a drive with no recycle-bin surface
+		// (v0.33.0): the provider's plain-language error passes
+		// through instead of becoming a generic retry.
+		{"onedrive: 这个 OneDrive 账号不支持查看回收站: graph api 400 (BadRequest): Resource not found for the segment 'recycleBin'", "不支持查看回收站"},
 	}
 	for _, c := range cases {
 		got := humanCloudError("打开这个文件夹", domain.ProviderDrive, errors.New(c.raw))

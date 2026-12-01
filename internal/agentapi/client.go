@@ -50,6 +50,17 @@ func (c *Client) PushJob(ctx context.Context, job domain.SyncJob, encryptedToken
 	return &out, err
 }
 
+// PushBundle pushes one plaintext task bundle to the Agent
+// (POST /api/bundles, one-click push). The bundle carries live
+// cloud credentials in the clear — it must only ever travel
+// over the SSH tunnel to the user's own Agent, authenticated
+// by the API token; there is no passphrase on this path.
+func (c *Client) PushBundle(ctx context.Context, bundle *Bundle) (*BundlePushResponse, error) {
+	var out BundlePushResponse
+	err := c.do(ctx, http.MethodPost, "/api/bundles", bundle, &out)
+	return &out, err
+}
+
 // ListJobs returns the Agent's jobs — the execution source of truth
 // when desktop and Agent disagree.
 func (c *Client) ListJobs(ctx context.Context) ([]JobResponse, error) {

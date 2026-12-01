@@ -173,6 +173,10 @@ export default function Sidebar({
   }
 
   const sidebarRef = useRef<HTMLElement | null>(null)
+  // v0.33.0：网盘列表区的滚动容器（设置与 Agent 卡片固定在左下角，
+  // 列表自己滚）。拖拽边缘自动滚动读它的 scrollTop / rect，
+  // 不再读 aside（aside 本身不再滚动）。
+  const scrollRef = useRef<HTMLDivElement | null>(null)
   const lineRef = useRef<HTMLDivElement | null>(null)
   const [dragMountId, setDragMountId] = useState<string | null>(null)
   const [pressMountId, setPressMountId] = useState<string | null>(null)
@@ -354,13 +358,13 @@ export default function Sidebar({
   const frame = () => {
     const d = dragRef.current
     if (!d || !d.dragging || d.dropping || !d.clone) return
-    const aside = sidebarRef.current
-    if (aside) {
-      const r = aside.getBoundingClientRect()
-      if (d.pointerY < r.top + EDGE_SCROLL_PX && aside.scrollTop > 0) aside.scrollTop -= EDGE_SCROLL_STEP
-      else if (d.pointerY > r.bottom - EDGE_SCROLL_PX) aside.scrollTop += EDGE_SCROLL_STEP
-      if (aside.scrollTop !== d.lastScrollTop) {
-        d.lastScrollTop = aside.scrollTop
+    const scroller = scrollRef.current
+    if (scroller) {
+      const r = scroller.getBoundingClientRect()
+      if (d.pointerY < r.top + EDGE_SCROLL_PX && scroller.scrollTop > 0) scroller.scrollTop -= EDGE_SCROLL_STEP
+      else if (d.pointerY > r.bottom - EDGE_SCROLL_PX) scroller.scrollTop += EDGE_SCROLL_STEP
+      if (scroller.scrollTop !== d.lastScrollTop) {
+        d.lastScrollTop = scroller.scrollTop
         const geom = measureGeometry(d.shifts, d.headerShifts)
         if (geom) d.geom = geom
       }
@@ -519,7 +523,7 @@ export default function Sidebar({
         d.cardWidth = cardGeom.width
         d.grabDX = d.pointerX - cardGeom.left
         d.grabDY = d.pointerY - cardGeom.top
-        d.lastScrollTop = sidebarRef.current?.scrollTop ?? 0
+        d.lastScrollTop = scrollRef.current?.scrollTop ?? 0
         const clone = cardEl.cloneNode(true) as HTMLElement
         clone.classList.add('dragging')
         clone.style.position = 'fixed'
@@ -583,9 +587,9 @@ export default function Sidebar({
   const [error, setError] = useState<string | null>(null)
 
   // v0.19.0：卷状态里的这一盘（没有卷状态时为 undefined）。
-  // v0.26.0：挂载开关搬去了设置 → 挂载专页，这里只留 meta
-  // 行的状态词（· 已挂载 / 挂载中… / 未挂载），开关本身不
-  // 再渲染；mountEntry 只给状态词与失败红字用。
+  // v0.26.0：挂载开关搬去了设置 → 挂载专页；v0.33.0：主页卡片
+  // 连挂载状态词也不写了（状态与开关只在挂载专页看），
+  // mountEntry 只给挂载失败红字行用。
   const mountEntry = (id: string): MountEntryStatus | undefined =>
     volumeStatus?.mounts?.find((e) => e.mountId === id)
 
@@ -673,6 +677,10 @@ export default function Sidebar({
         ))}
       </nav>
 
+      {/* v0.33.0：网盘列表区——自己滚动（.sidebar-scroll，flex:1 +
+          min-height:0），设置与 Agent 卡片固定在左下角；网盘再多
+          也不把它们挤下去。导航栏留在滚动区外面，始终可见。 */}
+      <div ref={scrollRef} className="sidebar-scroll">
       <div className="drives-head" ref={drivesHeadRef}>
         <span className="nav-section" style={{ margin: 0, flex: 1 }}>
           {t(lang, 'drives')}
@@ -848,30 +856,11 @@ export default function Sidebar({
             )}
             {members.map((m, mi) => {
               const st = mountStatusLabel(m.status)
-              // v0.19.0：卷状态里的这一盘（没有卷状态时为
-              // undefined）。meta 行的状态词只看它。
+              // v0.33.0：主页卡片不再写挂载状态词（· 已挂载 /
+              // 挂载中… / 未挂载）。st 只剩授权/离线/出错这类
+              // 异常提示（ok 时为空），照常保留。entry 只给下面
+              // 的挂载失败红字行用。
               const entry = mountEntry(m.id)
-              const mountable = m.caps.supportsMount
-              // v0.19.0 meta 行的挂载状态：可挂载的盘只写一个状态
-              // 词——授权过期时写它（要去重新授权），其余写挂载态；
-              // 失败原因太长，放下面单独的红字行。meta 绝不因挂载
-              // 文案换行，卡片高度与 Demo v8 一致（换行会让侧栏变
-              // 长，拖拽目标掉进底部自动滚动区，见 2k 回归）。
-              let mountMetaSuffix: React.ReactNode = null
-              if (mountable && entry) {
-                if (m.status === 'auth_expired' && st) mountMetaSuffix = ` · ${st}`
-                else if (entry.state === 'mounted')
-                  mountMetaSuffix = (
-                    <>
-                      {' · '}
-                      <span className="dot dot-green" style={{ marginRight: 0 }} />
-                      已挂载
-                    </>
-                  )
-                else if (entry.state === 'mounting') mountMetaSuffix = ' · 挂载中…'
-                else if (entry.state === 'unmounting') mountMetaSuffix = ' · 卸载中…'
-                else if (entry.state !== 'failed') mountMetaSuffix = ' · 未挂载'
-              }
               return (
                 <div key={m.id}>
                   <div
@@ -897,7 +886,7 @@ export default function Sidebar({
                       <div className="mount-meta">
                         {m.provider}
                         {m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}
-                        {mountable && entry ? mountMetaSuffix : st ? ` · ${st}` : ''}
+                        {st ? ` · ${st}` : ''}
                         {!m.verified && (
                           <span className="badge badge-amber" style={{ marginLeft: 6 }}>
                             未验证
@@ -1043,8 +1032,7 @@ export default function Sidebar({
           </div>
         </div>
       )}
-
-      <div style={{ flex: 1 }} />
+      </div>
 
       <div className="card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
         <div style={{ fontSize: 13, fontWeight: 400 }}>Agent</div>

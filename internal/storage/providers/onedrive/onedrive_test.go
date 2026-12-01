@@ -88,6 +88,12 @@ type mockGraph struct {
 	// pages (v1 + @odata.nextLink, then v1+v2) so the Versions
 	// pagination loop is exercised.
 	versionsPaged bool
+	// trash400 makes every drive-scoped recycle-bin call
+	// (/drives/{id}/recycleBin/children, .../items/{id}/restore,
+	// .../items/{id} DELETE) answer 400 "Resource not found for
+	// the segment 'recycleBin'" — the work/school drive that has
+	// no recycle-bin surface (v0.33.0).
+	trash400 bool
 }
 
 // chunkPUTCount returns how many chunk PUTs the mock has seen.
@@ -412,11 +418,61 @@ func (m *mockGraph) serveSession(w http.ResponseWriter, r *http.Request) {
 func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 
-	// Drive itself: /me/drive (quota only via $select=quota)
+	// Drive itself: /me/drive (id + quota via $select=id,quota).
+	// The id is what the driver caches for the drive-scoped
+	// trash endpoints (v0.33.0).
 	if p == "/me/drive" {
 		m.writeJSON(w, http.StatusOK, map[string]any{
+			"id":    "drive-123",
 			"quota": map[string]any{"used": 236000000000, "total": 1099511627776, "remaining": 863511627776},
 		})
+		return
+	}
+
+	// Drive-scoped calls (v0.33.0): /drives/{driveId}/recycleBin/children,
+	// /drives/{driveId}/items/{id}/restore,
+	// /drives/{driveId}/items/{id} (DELETE). The drive id must be
+	// the one /me/drive returned ("drive-123"); anything else is
+	// a wrong endpoint, not a wrong fixture. The item calls reuse
+	// the /me/drive/items/{id} handling below — the item logic is
+	// identical, only the drive addressing differs — by
+	// re-dispatching a rewritten request (serveGraph, not
+	// ServeHTTP, so the 429 fixture is not consumed twice).
+	if strings.HasPrefix(p, "/drives/") {
+		rest := strings.TrimPrefix(p, "/drives/")
+		parts := strings.SplitN(rest, "/", 2)
+		driveID, sub := parts[0], ""
+		if len(parts) == 2 {
+			sub = parts[1]
+		}
+		if driveID != "drive-123" {
+			m.writeErr(w, http.StatusNotFound, "itemNotFound", "The resource could not be found.")
+			return
+		}
+		if m.trash400 {
+			m.writeErr(w, http.StatusBadRequest, "BadRequest", "Resource not found for the segment 'recycleBin'.")
+			return
+		}
+		if sub == "recycleBin/children" && r.Method == http.MethodGet {
+			var value []any
+			for _, it := range m.items {
+				if it.id != "root" && it.deleted {
+					value = append(value, m.itemJSON(it))
+				}
+			}
+			if value == nil {
+				value = []any{}
+			}
+			m.writeJSON(w, http.StatusOK, map[string]any{"value": value})
+			return
+		}
+		if strings.HasPrefix(sub, "items/") {
+			r2 := r.Clone(r.Context())
+			r2.URL = &url.URL{Path: "/me/drive/items/" + strings.TrimPrefix(sub, "items/"), RawQuery: r.URL.RawQuery}
+			m.serveGraph(w, r2)
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 
@@ -546,23 +602,6 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.NotFound(w, r)
-		return
-	}
-
-	// Recycle bin (v0.32.0, trash page): /me/drive/recycleBin/children
-	// lists the deleted items. The real API pages with
-	// @odata.nextLink; the mock answers in one page.
-	if p == "/me/drive/recycleBin/children" && r.Method == http.MethodGet {
-		var value []any
-		for _, it := range m.items {
-			if it.id != "root" && it.deleted {
-				value = append(value, m.itemJSON(it))
-			}
-		}
-		if value == nil {
-			value = []any{}
-		}
-		m.writeJSON(w, http.StatusOK, map[string]any{"value": value})
 		return
 	}
 
@@ -1196,6 +1235,102 @@ func TestOneDriveTrash(t *testing.T) {
 	}
 	if _, err := p.Stat(ctx, "b.txt"); err == nil {
 		t.Fatalf("Stat b.txt after permanent delete: want an error")
+	}
+}
+
+// TestOneDriveTrashDriveScoped (v0.33.0): the trash calls go
+// through the drive-scoped endpoints — /drives/{driveId}/
+// recycleBin/children, .../items/{id}/restore,
+// .../items/{id} (DELETE) — with the drive id taken from the
+// /me/drive quota response, not from a second lookup. The mock
+// only answers "drive-123" (the id /me/drive returns) and no
+// longer serves /me/drive/recycleBin at all, so a driver still
+// on the old path fails here instead of passing silently.
+func TestOneDriveTrashDriveScoped(t *testing.T) {
+	var aFile, bFile *mockItem
+	p, _ := newTestProvider(t, func(m *mockGraph) {
+		aFile = m.addItem("a.txt", "root", false, []byte("A"))
+		bFile = m.addItem("b.txt", "root", false, []byte("B"))
+	})
+	ctx := context.Background()
+	if err := p.Delete(ctx, "a.txt"); err != nil {
+		t.Fatalf("Delete a.txt: %v", err)
+	}
+	if err := p.Delete(ctx, "b.txt"); err != nil {
+		t.Fatalf("Delete b.txt: %v", err)
+	}
+	items, err := p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListTrash: got %d items, want 2", len(items))
+	}
+	if p.driveID != "drive-123" {
+		t.Fatalf("driveID: got %q, want %q (the id /me/drive returned)", p.driveID, "drive-123")
+	}
+	toRoot, err := p.RestoreTrash(ctx, aFile.id)
+	if err != nil {
+		t.Fatalf("RestoreTrash a.txt: %v", err)
+	}
+	if toRoot {
+		t.Fatalf("RestoreTrash a.txt: restoredToRoot must be false (parent is root)")
+	}
+	if _, err := p.Stat(ctx, "a.txt"); err != nil {
+		t.Fatalf("Stat after restore: %v", err)
+	}
+	if err := p.DeleteTrashForever(ctx, bFile.id); err != nil {
+		t.Fatalf("DeleteTrashForever b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after permanent delete: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash after permanent delete: got %+v, want empty", items)
+	}
+}
+
+// TestOneDriveTrashUnsupportedDrive (v0.33.0): a drive with no
+// recycle-bin surface answers the drive-scoped calls with 400,
+// and all three trash operations report the plain-language
+// "这个 OneDrive 账号不支持…" error instead of a generic retry.
+func TestOneDriveTrashUnsupportedDrive(t *testing.T) {
+	var aFile *mockItem
+	p, m := newTestProvider(t, func(m *mockGraph) {
+		aFile = m.addItem("a.txt", "root", false, []byte("A"))
+	})
+	ctx := context.Background()
+	if err := p.Delete(ctx, "a.txt"); err != nil {
+		t.Fatalf("Delete a.txt: %v", err)
+	}
+	m.trash400 = true
+	if _, err := p.ListTrash(ctx); err == nil || !strings.Contains(err.Error(), "这个 OneDrive 账号不支持查看回收站") {
+		t.Fatalf("ListTrash on an unsupported drive: got error %v, want it to say 这个 OneDrive 账号不支持查看回收站", err)
+	}
+	if _, err := p.RestoreTrash(ctx, aFile.id); err == nil || !strings.Contains(err.Error(), "这个 OneDrive 账号不支持从回收站恢复文件") {
+		t.Fatalf("RestoreTrash on an unsupported drive: got error %v, want it to say 这个 OneDrive 账号不支持从回收站恢复文件", err)
+	}
+	if err := p.DeleteTrashForever(ctx, aFile.id); err == nil || !strings.Contains(err.Error(), "这个 OneDrive 账号不支持永久删除回收站里的文件") {
+		t.Fatalf("DeleteTrashForever on an unsupported drive: got error %v, want it to say 这个 OneDrive 账号不支持永久删除回收站里的文件", err)
+	}
+}
+
+// TestOneDriveQuotaCachesDriveID (v0.33.0): the quota call
+// (GET /me/drive?$select=id,quota) caches the drive id, so the
+// trash calls reuse it with no extra round trip.
+func TestOneDriveQuotaCachesDriveID(t *testing.T) {
+	p, _ := newTestProvider(t, nil)
+	ctx := context.Background()
+	used, total, err := p.Quota(ctx)
+	if err != nil {
+		t.Fatalf("Quota: %v", err)
+	}
+	if used != 236000000000 || total != 1099511627776 {
+		t.Fatalf("Quota: got used=%d total=%d, want 236000000000 / 1099511627776", used, total)
+	}
+	if p.driveID != "drive-123" {
+		t.Fatalf("driveID after Quota: got %q, want %q", p.driveID, "drive-123")
 	}
 }
 

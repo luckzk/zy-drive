@@ -59,17 +59,27 @@ func IsLocalRef(ref string) bool {
 // SyncJob is a persistent sync configuration. Triggering it produces a
 // Run; it is not itself an execution.
 type SyncJob struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	SrcMount  string        `json:"srcMount"`
-	SrcRef    string        `json:"srcRef"`
-	DstMount  string        `json:"dstMount"`
-	DstRef    string        `json:"dstRef"`
-	Direction SyncDirection `json:"direction"`
-	Compare   CompareMode   `json:"compare"`
-	Exclude   []string      `json:"exclude,omitempty"`  // patterns, applied after scan, before compare
-	Schedule  string        `json:"schedule,omitempty"` // cron expression, empty = manual only
-	RunOn     RunOn         `json:"runOn"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	SrcMount string `json:"srcMount"`
+	SrcRef   string `json:"srcRef"`
+	DstMount string `json:"dstMount"`
+	DstRef   string `json:"dstRef"`
+	// DstCurrentRef is the target pane's current folder at
+	// preview/run time (v0.33.0): when DstRef is empty and
+	// Direction is Copy, the job copies into this folder instead
+	// of the mount root — the folder the user is browsing on the
+	// right, which they never explicitly picked. It is transient:
+	// the editor sends it per call, SaveSyncJob materializes it
+	// into DstRef, and it is never persisted (the sync_jobs table
+	// has no column for it). Mirror / bidirectional ignore it —
+	// an empty DstRef there still means the mount root.
+	DstCurrentRef string        `json:"dstCurrentRef,omitempty"`
+	Direction     SyncDirection `json:"direction"`
+	Compare       CompareMode   `json:"compare"`
+	Exclude       []string      `json:"exclude,omitempty"`  // patterns, applied after scan, before compare
+	Schedule      string        `json:"schedule,omitempty"` // cron expression, empty = manual only
+	RunOn         RunOn         `json:"runOn"`
 	// DeleteEnabled is the per-job delete switch (roadmap §20): nil
 	// means "follow the global sync.delete_default setting"
 	// (default off); true/false override it for this job alone.

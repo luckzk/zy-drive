@@ -181,6 +181,15 @@ type Provider struct {
 	mu    sync.Mutex
 	idMap map[string]string // display path ("/a/b") -> driveItem id
 
+	// driveMu guards driveID: the drive's id, cached from the
+	// quota call (GET /me/drive?$select=id,quota returns it —
+	// v0.33.0). The recycle-bin calls are drive-scoped
+	// (/drives/{driveId}/...), so ListTrash / RestoreTrash /
+	// DeleteTrashForever read the id here instead of a second
+	// /me/drive round trip.
+	driveMu sync.Mutex
+	driveID string
+
 	// resumeMu serialises UploadResumable per ref: two attempts
 	// for the same file must never interleave their part uploads,
 	// or they would overwrite each other's persisted session.
@@ -313,7 +322,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        true,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
-		SupportsTrashList:       true, // v0.32.0, trash page: /me/drive/recycleBin
+		SupportsTrashList:       true, // v0.32.0, trash page: /drives/{driveId}/recycleBin (v0.33.0: drive-scoped — /me/drive/recycleBin does not exist on some drives)
 		SupportsSearch:          true,
 		SupportsDelta:           true,
 		SupportsThumbnail:       true,
@@ -1474,16 +1483,67 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 
 // --- optional interfaces ---
 
-// ListTrash implements storage.TrashLister (v0.32.0, trash page):
-// GET /me/drive/recycleBin/children, paginated via
-// @odata.nextLink. Ref is the driveItem ID — trash operations
-// take IDs, never display paths (resolve() maps paths to IDs
-// and cannot find a trashed item). DeletedAt is the item's
-// last-modified time: Graph reports no separate deleted-at
-// timestamp for recycle-bin items. OriginalPath is rebuilt
-// from parentReference.path ("/drive/root:/Photos" → "/Photos").
+// getDriveID returns the drive's id, cached from the quota call
+// (GET /me/drive?$select=id,quota already returns it — no extra
+// round trip when Quota has run, which the app does at startup).
+// If Quota has not run yet, one /me/drive call fetches and caches
+// it; later trash calls reuse it.
+func (p *Provider) getDriveID(ctx context.Context) (string, error) {
+	p.driveMu.Lock()
+	if p.driveID != "" {
+		id := p.driveID
+		p.driveMu.Unlock()
+		return id, nil
+	}
+	p.driveMu.Unlock()
+	var resp struct {
+		ID string `json:"id"`
+	}
+	if err := p.doJSON(ctx, "DriveID", http.MethodGet, p.apiBase+"/me/drive?$select=id,quota", nil, &resp); err != nil {
+		return "", err
+	}
+	if resp.ID == "" {
+		return "", p.wrap("DriveID", fmt.Errorf("onedrive: Graph 没有返回 drive id"))
+	}
+	p.driveMu.Lock()
+	p.driveID = resp.ID
+	p.driveMu.Unlock()
+	return resp.ID, nil
+}
+
+// trashUnsupported turns a Graph 400 on a drive-scoped
+// recycle-bin call into a plain-language error: the drive has
+// no recycle-bin surface at all (seen on a work/school drive
+// where /me/drive/recycleBin answers 400 "Resource not found
+// for the segment 'recycleBin'"), so retrying cannot help.
+// Other failures pass through unchanged. The raw Graph error
+// stays chained so the app log still carries it.
+func trashUnsupported(action string, err error) error {
+	var ae *apiError
+	if errors.As(err, &ae) && ae.status == http.StatusBadRequest {
+		return fmt.Errorf("onedrive: 这个 OneDrive 账号不支持%s: %w", action, err)
+	}
+	return err
+}
+
+// ListTrash implements storage.TrashLister (v0.32.0, trash page;
+// v0.33.0 drive-scoped): GET /drives/{driveId}/recycleBin/children,
+// paginated via @odata.nextLink. The /me/drive/recycleBin path
+// does not exist on some drives (a work/school account's drive
+// answers 400 "Resource not found for the segment
+// 'recycleBin'"), so the drive id from the quota call is used
+// instead. Ref is the driveItem ID — trash operations take IDs,
+// never display paths (resolve() maps paths to IDs and cannot
+// find a trashed item). DeletedAt is the item's last-modified
+// time: Graph reports no separate deleted-at timestamp for
+// recycle-bin items. OriginalPath is rebuilt from
+// parentReference.path ("/drive/root:/Photos" → "/Photos").
 func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
-	u := p.apiBase + "/me/drive/recycleBin/children?$select=" + url.QueryEscape(itemFields) + "&$top=100"
+	id, err := p.getDriveID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	u := p.apiBase + "/drives/" + url.PathEscape(id) + "/recycleBin/children?$select=" + url.QueryEscape(itemFields) + "&$top=100"
 	var out []storage.TrashItem
 	for u != "" {
 		var resp struct {
@@ -1491,7 +1551,7 @@ func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
 			NextLink string      `json:"@odata.nextLink"`
 		}
 		if err := p.doJSON(ctx, "ListTrash", http.MethodGet, u, nil, &resp); err != nil {
-			return nil, err
+			return nil, trashUnsupported("查看回收站", err)
 		}
 		for _, it := range resp.Value {
 			item := storage.TrashItem{
@@ -1515,17 +1575,17 @@ func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
 }
 
 // RestoreTrash implements storage.TrashLister: POST
-// /me/drive/items/{id}/restore with no body restores the item
-// to its original location (Graph returns 200 with the restored
-// item). restoredToRoot is decided up front: the trashed item's
-// parentReference names its original parent, and a 404 on that
-// parent means the original location is gone — the restore then
-// carries parentReference {id: "root"} so the item lands in the
-// drive root instead of failing. A transient parent lookup
-// failure leaves restoredToRoot false and the restore runs
-// without a parent override (Graph's own fallback then
-// decides). Note the Graph docs say restore is currently only
-// available for OneDrive Personal: a work/school account
+// /drives/{driveId}/items/{id}/restore with no body restores
+// the item to its original location (Graph returns 200 with the
+// restored item). restoredToRoot is decided up front: the
+// trashed item's parentReference names its original parent, and
+// a 404 on that parent means the original location is gone —
+// the restore then carries parentReference {id: "root"} so the
+// item lands in the drive root instead of failing. A transient
+// parent lookup failure leaves restoredToRoot false and the
+// restore runs without a parent override (Graph's own fallback
+// then decides). Note the Graph docs say restore is currently
+// only available for OneDrive Personal: a work/school account
 // answers this call with an error, which the app layer reports
 // in plain language.
 func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
@@ -1538,25 +1598,33 @@ func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
 			}
 		}
 	}
+	id, err := p.getDriveID(ctx)
+	if err != nil {
+		return false, err
+	}
 	var arg any
 	if toRoot {
 		arg = map[string]any{"parentReference": map[string]any{"id": "root"}}
 	}
 	if err := p.doJSON(ctx, "RestoreTrash", http.MethodPost,
-		p.apiBase+"/me/drive/items/"+url.PathEscape(ref)+"/restore", arg, nil); err != nil {
-		return false, err
+		p.apiBase+"/drives/"+url.PathEscape(id)+"/items/"+url.PathEscape(ref)+"/restore", arg, nil); err != nil {
+		return false, trashUnsupported("从回收站恢复文件", err)
 	}
 	return toRoot, nil
 }
 
 // DeleteTrashForever implements storage.TrashLister: DELETE
-// /me/drive/items/{id} on a recycle-bin item permanently
-// deletes it (the same call Delete uses on a live item — the
-// difference is only which item the ID points at).
+// /drives/{driveId}/items/{id} on a recycle-bin item
+// permanently deletes it (the same call Delete uses on a live
+// item — the difference is only which item the ID points at).
 // Irreversible; the app layer asks the user to confirm first.
 func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
-	return p.doJSON(ctx, "DeleteTrashForever", http.MethodDelete,
-		p.apiBase+"/me/drive/items/"+url.PathEscape(ref), nil, nil)
+	id, err := p.getDriveID(ctx)
+	if err != nil {
+		return err
+	}
+	return trashUnsupported("永久删除回收站里的文件", p.doJSON(ctx, "DeleteTrashForever", http.MethodDelete,
+		p.apiBase+"/drives/"+url.PathEscape(id)+"/items/"+url.PathEscape(ref), nil, nil))
 }
 
 // Search implements storage.Searcher via /me/drive/root/search.
@@ -1810,18 +1878,27 @@ func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
 }
 
 // Quota implements storage.QuotaSource via GET /me/drive
-// ($select=quota only): {"quota": {"used": <bytes>, "total":
-// <bytes>, "remaining": <bytes>}}. A zero total is returned as
-// -1: no total is invented.
+// ($select=id,quota): {"id": <drive id>, "quota": {"used":
+// <bytes>, "total": <bytes>, "remaining": <bytes>}}. The id is
+// cached for the drive-scoped trash endpoints
+// (/drives/{id}/...) — the quota call already returns it, so
+// trash never needs its own /me/drive round trip. A zero total
+// is returned as -1: no total is invented.
 func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
 	var resp struct {
+		ID    string `json:"id"`
 		Quota struct {
 			Used  int64 `json:"used"`
 			Total int64 `json:"total"`
 		} `json:"quota"`
 	}
-	if err := p.doJSON(ctx, "Quota", http.MethodGet, p.apiBase+"/me/drive?$select=quota", nil, &resp); err != nil {
+	if err := p.doJSON(ctx, "Quota", http.MethodGet, p.apiBase+"/me/drive?$select=id,quota", nil, &resp); err != nil {
 		return 0, 0, err
+	}
+	if resp.ID != "" {
+		p.driveMu.Lock()
+		p.driveID = resp.ID
+		p.driveMu.Unlock()
 	}
 	total = resp.Quota.Total
 	if total <= 0 {

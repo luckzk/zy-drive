@@ -73,15 +73,21 @@ func newImportRunner(t *testing.T) (*Runner, *cache.DB, string, string) {
 	}
 	r := New(a, db, scheduler.New())
 	r.SetConfigDir(t.TempDir())
+	// One-click pushes seal the archive under the local archive
+	// key (v0.34.0): point it at a fresh temp key file, so
+	// ImportBundlePlain tests exercise the real path. The CLI
+	// path never reads the key, so this is harmless there.
+	t.Setenv(bundleKeyEnvVar, writeBundleArchiveKey(t))
 	return r, db, srcDir, dstDir
 }
 
-// importBundle builds an encrypted task bundle for one job between
-// two fresh S3 mounts (fake endpoint, dummy credentials — import
-// only builds the providers, never calls them).
-func importBundle(t *testing.T, jobID, jobName string, runOn domain.RunOn) []byte {
+// plainTaskBundle builds the plaintext task bundle importBundle
+// encrypts: one job between two fresh S3 mounts (fake endpoint,
+// dummy credentials — import only builds the providers, never
+// calls them).
+func plainTaskBundle(t *testing.T, jobID, jobName string, runOn domain.RunOn) *agentapi.Bundle {
 	t.Helper()
-	b := &agentapi.Bundle{
+	return &agentapi.Bundle{
 		AgentName:  "测试服务器",
 		Scope:      "task",
 		TaskID:     jobID,
@@ -100,6 +106,14 @@ func importBundle(t *testing.T, jobID, jobName string, runOn domain.RunOn) []byt
 			Schedule: "daily 02:00", Enabled: true,
 		}},
 	}
+}
+
+// importBundle builds an encrypted task bundle for one job between
+// two fresh S3 mounts (fake endpoint, dummy credentials — import
+// only builds the providers, never calls them).
+func importBundle(t *testing.T, jobID, jobName string, runOn domain.RunOn) []byte {
+	t.Helper()
+	b := plainTaskBundle(t, jobID, jobName, runOn)
 	data, err := agentapi.EncryptBundle(b, "correct-horse-battery")
 	if err != nil {
 		t.Fatal(err)

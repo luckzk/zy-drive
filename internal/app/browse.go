@@ -226,6 +226,18 @@ func isCodeChar(c byte) bool {
 func humanCloudError(what string, provider domain.ProviderKind, err error) string {
 	msg := err.Error()
 	switch {
+	case strings.Contains(msg, "这个 OneDrive 账号不支持"):
+		// Provider-supplied plain-language error (OneDrive trash on a
+		// drive with no recycle-bin surface, v0.33.0): pass the human
+		// sentence through verbatim instead of rewriting it as a
+		// generic retry. The raw Graph error stays chained in the
+		// log; the UI only needs the sentence before the ": " that
+		// separates it from the chained error.
+		rest := msg[strings.Index(msg, "这个 OneDrive 账号不支持"):]
+		if j := strings.Index(rest, ": "); j >= 0 {
+			return rest[:j]
+		}
+		return rest
 	case strings.Contains(msg, "rate limited (429)"), containsHTTPCode(msg, "429"):
 		return what + "失败：对方限流了，请等一会儿再试，不要频繁重试——限流后可能封一段时间，越试越久"
 	case containsHTTPCode(msg, "401"), strings.Contains(msg, "invalid_access_token"),

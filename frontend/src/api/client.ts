@@ -35,6 +35,20 @@ function nonNullOne<T>(x: T | null | undefined): T {
 export function friendlyError(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e)
   const m = msg.replace(/^(app|cache|sync|transfer|storage):\s*/g, '')
+  // One-click push (and the other agentapi calls) wrap the Agent's
+  // own reply inside the error string, e.g.
+  // `agentapi: POST /api/bundles: status 400: {"error":"..."}` —
+  // the inner {"error": ...} is already plain language from the
+  // Agent, so show it, never the JSON shell or the status code.
+  // The Agent's auth middleware answers 401 with exactly
+  // "unauthorized": that is a wrong Agent API token, not an
+  // expired cloud OAuth session, so it gets its own wording
+  // (the generic 401 branch below would mislabel it).
+  const inner = extractAgentError(m)
+  if (inner !== null) {
+    if (inner === 'unauthorized') return 'Agent 令牌不对：检查设置 → Agent 里的 API Token 是否与服务器上 ZY_DRIVE_AGENT_TOKEN 一致。'
+    return inner
+  }
   if (/mygo\s*:\s*runtime|runtime not found|not in a mygo|mygo runtime|bind|WebView|ipc/i.test(msg) || /Failed to fetch|NetworkError|Load failed/i.test(msg)) {
     return '未能连接到桌面后端。请在 ZyDrive 桌面窗口中打开，不要用浏览器直接访问。'
   }
@@ -45,6 +59,27 @@ export function friendlyError(e: unknown): string {
   if (/i\/o timeout|timeout/i.test(m)) return '连接超时：网络不通或对方没有响应。'
   if (/no such host/i.test(m)) return '找不到这个主机：检查地址是否写对。'
   return m || '操作失败，请重试。'
+}
+
+// extractAgentError pulls the inner {"error": "..."} out of an
+// agentapi error string (`... status 400: {"error":"..."}`) and
+// returns the human sentence, or null when there is no such
+// payload. Takes the LAST match: the innermost reply is the one
+// that describes the failure. The captured value is a JSON
+// string literal, so JSON.parse unescapes it (a server sentence
+// may itself contain quotes).
+function extractAgentError(m: string): string | null {
+  const re = /\{"error"\s*:\s*"((?:[^"\\]|\\.)*)"\}/g
+  let last: RegExpExecArray | null = null
+  let cur: RegExpExecArray | null
+  while ((cur = re.exec(m)) !== null) last = cur
+  if (!last) return null
+  try {
+    const s = JSON.parse(`"${last[1]}"`) as unknown
+    return typeof s === 'string' && s.length > 0 ? s : null
+  } catch {
+    return null
+  }
 }
 
 // v0.21.0 跨盘搜索的返回形状是 mygo.ts 生成的
@@ -220,6 +255,11 @@ export const api = {
   retryTransfer: (id: string) => DesktopService.retryTransfer(id),
   retryFailedTransfers: () => DesktopService.retryFailedTransfers(),
   pushJobToAgent: (jobID: string) => DesktopService.pushJobToAgent(jobID),
+  // v0.34.0 一键推送：把一个任务的分包（任务配置 + 用到的
+  // 网盘凭证，明文 JSON）经 SSH 隧道直接推到 Agent，不用文件、
+  // 不用口令。Agent 未启动 / 令牌不对时后端返回人话错误，
+  // 由 friendlyError 把内层 {"error": ...} 剥出来显示。
+  pushTaskBundleToAgent: (jobID: string) => DesktopService.pushTaskBundleToAgent(jobID),
   triggerAgentJob: (jobID: string) => DesktopService.triggerAgentJob(jobID),
   listJobRuns: async (jobID: string) => nonNull(await DesktopService.listJobRuns(jobID)),
   exportAgentBundle: (agentID: string, passphrase: string) => DesktopService.exportAgentBundle(agentID, passphrase),

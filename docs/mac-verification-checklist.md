@@ -275,7 +275,7 @@
 ### 改了什么（代码已核实）
 - 上传文件夹：文件头栏“上传文件”图标按钮之后新增“上传文件夹”图标按钮（`components/icons.tsx` 新补 `IconUploadFolder` 文件夹+上箭头，现有 LineSvg 中性线条风格；与新建文件夹的文件夹+加号、上传文件的单独上箭头区分；title 与 aria-label 都是“上传文件夹”）。点 → `api.pickFolders()` 原生选文件夹对话框（可多选）→ 选完走现有的 UploadTargetDialog 选目标文件夹（计件文案为“ N 个文件夹”）→ 现有上传流程。成功走右上角 Toast“已把 N 个文件夹加入上传队列”，`UploadResult.excluded > 0` 时追加“，跳过了 N 个（默认排除规则）”。失败进现有 Skipped/行内 error-box，不进 Toast。`api.uploadFiles` 回包新增 `excluded` 字段。
 - 回收站：侧栏顶部导航新增“回收站”（顺序：文件浏览 / 同步任务 / 分享 / 收藏 / 最近文件 / 回收站；图标复用删除用 `IconTrash`）。新页 `frontend/src/pages/Trash.tsx`，复用 Shares 页形态：侧栏只列 Caps `supportsTrashList` 的盘（Google Drive、OneDrive），点侧栏卡片只改页内选中盘 `trashMountId`（与浏览盘隔离，不跳页）；页头 h1“回收站”+ 当前盘名，下方 caption“各家保留期不同，以云端为准”（不写具体天数）；列表 `.file-table`，列：名称 / 原位置 / 删除时间 / 大小 / 操作（恢复 `btn btn-sm`、永久删除 `btn btn-sm btn-danger`）；永久删除用声明式确认弹窗（标题“永久删除？”，正文“删了就找不回来了”，取消左 / 永久删除右 `btn-danger`），成功行移除 + Toast“已永久删除”；恢复成功行移除 + Toast，`restoredToRoot=false` 时“已恢复到原位置”，`true` 时“原文件夹已经不在了，已恢复到根目录”；恢复冲突（原位置已有同名）人话报错行内 error-box；loading 骨架屏；error 用 `.error-box` +“重试”；空态 `.empty`（h2“回收站是空的”+ p“删掉的文件会先到这里，可以恢复，也可以永久删除。”）；没有任何支持的盘挂载时空态说明“这里只显示有回收站的网盘。Dropbox 没有列回收站的接口，S3 和本地没有回收站。”。后端已知限制（前端不编）：两家 `deletedAt` 实际填的都是最后修改时间（API 不提供单独的删除时间戳），列名仍叫“删除时间”；OneDrive 恢复目前仅个人账号可用，工作/学校账号会报人话错误，前端直接展示后端返回的人话错误。
-- 收藏（本地）：文件列表最右新增星星列（列宽 32px，表头无文字；`components/FileTable.tsx` + `components/StarButton.tsx` + `tokens.css` `.star-btn`，样式照演示页原样搬）。已收藏的行星星常显实心（#111111 填充，不用品牌绿——白底对比度不足 3:1）；未收藏的行桌面端悬停该行时出现空心星星（描边用次要文字色）；星星是 `<button>`，aria-label“收藏/取消收藏”，键盘可达；点一下切换，Toast“已收藏”/“已取消收藏”。星星列状态一次 `listFavorites` 建本地集合，不每行调 `isFavorite`。右键菜单新增“收藏/取消收藏”一项，按当前状态切换文案，放在“重命名”之后、“删除”之前；菜单构造抽成纯函数 `frontend/src/lib/contextMenu.ts`（`buildFileContextMenuItems`），由 `frontend/tests/contextMenu.test.mjs`（Node 24 node:test，4 例）断言位置与文案，FileBrowser 只负责接线。Inspector 头部操作区加星星切换按钮，与列表星星同义。侧栏顶部导航新增“收藏”（分享之后、最近文件之前，星星线条图标 `IconStarLine`）。新页 `frontend/src/pages/Favorites.tsx`：h1“收藏”+ 计数；`.file-table`，列：名称 / 所在网盘（徽章）/ 所在位置 / 大小 / 收藏时间 / 操作（星星取消 +“打开”btn-sm）；点行跳到对应盘/目录并定位文件；失效行整行置灰，名称后标“原文件已不在”，操作列只留“移除”；有失效项时页头右侧出现“清理失效收藏”按钮，点后 Toast“已清理 N 个失效收藏”。
+- 收藏（本地）：文件列表最右新增星星列（列宽 32px，表头无文字；`components/FileTable.tsx` + `components/StarButton.tsx` + `tokens.css` `.star-btn`，样式照演示页原样搬）。已收藏的行星星常显实心（#111111 填充，不用品牌绿——白底对比度不足 3:1）；未收藏的行桌面端悬停该行时出现空心星星（描边用次要文字色）；星星是 `<button>`，aria-label“收藏/取消收藏”，键盘可达；点一下切换，Toast“已收藏”/“已取消收藏”。星星列状态一次 `listFavorites` 建本地集合，不每行调 `isFavorite`。右键菜单新增“收藏/取消收藏”一项，按当前状态切换文案，放在“重命名”之后、“删除”之前；菜单构造抽成纯函数 `frontend/src/lib/contextMenu.ts`（`buildFileContextMenuItems`），由 `frontend/tests/contextMenu.test.mjs`（Node 24 node:test，4 例）断言位置与文案，FileBrowser 只负责接线。Inspector 头部操作区加星星切换按钮，与列表星星同义。侧栏顶部导航新增“收藏”（分享之后、最近文件之前，星星线条图标 `IconStarLine`）。新页 `frontend/src/pages/Favorites.tsx`：h1“收藏”+ 计数；`.file-table`，列：名称 / 所在网盘（徽章）/ 所在位置 / 收藏时间 / 操作（星星取消 +“打开”btn-sm）；点行跳到对应盘/目录并定位文件；失效行整行置灰，名称后标“原文件已不在”，操作列只留“移除”；有失效项时页头右侧出现“清理失效收藏”按钮，点后 Toast“已清理 N 个失效收藏”。
 - 最近文件（本地）：侧栏顶部导航新增“最近文件”（收藏之后、回收站之前，时钟线条图标 `IconClock`）。新页 `frontend/src/pages/Recents.tsx`：h1“最近文件”+ caption 口径说明（“只记你打开过的，同步任务跑出来的不算”）；`.file-table`，列：名称 / 所在网盘（徽章）/ 最后打开（相对时间：“3 分钟前”“昨天 14:20”，`lib/format.ts` 新增 `formatRelativeTime`）/ 大小 / 操作（“打开”btn-sm +“所在位置”btn-sm）；点行直接打开文件（可预览的开全屏预览，其余用系统应用打开）；“所在位置”跳到目录并定位；失效行灰掉标“原文件已不在”，页头右侧“清理失效记录”按钮一键清理（Toast“已清理 N 条失效记录”）。打开/预览时调 `api.recordRecent`（kind "open"/"preview"；记在 FileBrowser 的系统应用打开与 PreviewOverlay 的预览/系统应用打开路径里；上传/下载/重命名由后端记，前端不调）。
 - 收藏/最近页的“跳到对应盘/目录并定位文件”走 App 层 `locateFile`（复用搜索结果的 `SearchTarget` 机制，`openFile` 标记表示选中后直接打开）：路径型盘按显示路径取父目录，ID 型盘（Google Drive、OneDrive）无父路径可推、回根目录再按 ref 选中。所有 bind 的 ref 参数一律传显示路径（node.ref 原样传），后端内部换算稳定键。
 
@@ -295,3 +295,63 @@
 - [ ] Inspector 头部星星与列表星星同义切换；收藏页点行跳到对应盘/目录并定位文件，“打开”直接打开文件；失效行置灰标“原文件已不在”，只留“移除”；有失效项时页头右侧“清理失效收藏”可用，点后 Toast“已清理 N 个失效收藏”
 - [ ] 最近文件页 caption 为“只记你打开过的，同步任务跑出来的不算”；点行直接打开文件，“所在位置”跳到目录并定位；“最后打开”显示相对时间（“3 分钟前”“昨天 14:20”）；失效行置灰标“原文件已不在”，可一键清理
 - [ ] 最近文件只记亲手打开过的：打开/预览后出现在这里；同步任务跑出来的、只浏览目录没点开文件的，不出现
+
+## v0.33.0 重命名/全站输入框 Drime 样式 + 刷新改图标 + 设置/Agent 固定左下角 + 主页面挂载状态词去掉 + 单向复制默认当前文件夹 + 两处 Mac 实测 bug
+
+### 改了什么（代码已核实）
+- 重命名输入框 Drime 样式：`FileBrowser.tsx` 重命名对话框的裸 `<input>` 加 `className="input"`，与 v0.31.0 新建文件夹输入框同款；错误提示（error-box）不动。
+- 全站输入框/选择框审计：逐个打开核对了全部 75 个 `<input`（含 1 处注释误报，实 74 个标签）和 14 处 `<select` 命中（实 13 个）。只发现 2 处问题，2 处都已修：重命名输入框（上条）；`AddMountDialog.tsx` pCloud“账号所在区”select 错用 `className="input"`，改 `className="select"`。其余本来就对：Settings 17 个文本输入全 `.input`、2 个 select 全 `.select`；App 搜索框、CommandPalette、Sidebar 3 个输入全 `.input`，Sidebar select 是 `.select`；UploadTargetDialog 复制/移动目标网盘选择框已是 `.select`，新建文件夹名输入是 `.input`；AddMountDialog 其余 30 个输入全 `.input`，代理 select 是 `.select`；DualPane 端点 select 是 `.select`、本地路径输入是 `.input`；SyncJobs 名称/时间/口令 3 个输入全 `.input`，5 个 select 全 `.select`。特意不动：checkbox/radio 共 14 处（非文本输入，不套 `.input`）；PreviewOverlay 页码输入与倍速 select（深色全屏 overlay 专用样式，套 Drime 样式会破坏配色）；MobileHome 搜索框（手机版已搁置，不动）。
+- 右上角刷新改图标：`FileBrowser.tsx` 头栏文字按钮改为 `.icon-btn`，复用 `icons.tsx` 已有的 `IconRefresh`（flat-color-icons）；`title` 与 `aria-label` 保留“刷新”；loading 态图标转圈（新增 `.spin`，复用既有 `@keyframes spin`，800ms 线性无限转），不再写“刷新中…”；`disabled` 时置灰（`.icon-btn:disabled`，0.45 透明度、不上浮）。
+- 图标优先（用户 2026-11-30 新定通用规则）：头栏改完后已全是图标（新建/上传/上传文件夹/ViewToggle/刷新）。批量栏 4 个改图标按钮，`title`/`aria-label` 保留原文字：下载到默认文件夹→`IconDownload`、复制到…→`IconCopy`、删除→`IconTrash`、取消选择→`IconClose`。“移动到…”没改：图标库里没有移动（文件夹+箭头）图标，仍保留文字按钮——批量栏现在是 4 图标 + 1 文字混排，待用户定（补图标或改回文字）。
+- 设置、Agent 固定左下角：`Sidebar.tsx` 网盘列表区（网盘头、分组列表、新建分组输入框）包进新 `<div className="sidebar-scroll">`（`flex:1 + min-height:0 + overflow-y:auto` 自己滚动）；`.sidebar` 改 `overflow:hidden`；原来撑底部的 `<div style={{flex:1}} />` 删掉。导航栏留在滚动区外始终可见。拖拽边缘自动滚动同步改读滚动容器的 `scrollTop`/`rect`。
+- 主页面网盘挂载状态词去掉：`Sidebar.tsx` 删掉 `mountMetaSuffix` 整块（“· 已挂载 / 挂载中… / 未挂载 / 卸载中…”）；meta 行只剩容量/异常状态词——`mountStatusLabel` 返回的 `st` 只在授权过期/离线/出错时显示提示，那是异常提示不是挂载状态词，保留。挂载失败红字行与设置 → 挂载专页的状态词、开关一律不动。
+- 单向复制（Copy）右侧默认当前文件夹 + 浅扫预览：后端 `SyncJob` 新增瞬态字段 `DstCurrentRef`（只传不存，保存时固化进 `DstRef`）；`EffectiveDstRef` 统一解析目标（PreviewJob 与 RunJob 共用，预览与执行不可能不一致）；复制模式下 `DstRef` 为空则目标为右侧当前浏览的文件夹，预览走新 `ScanShallow`（只扫当前文件夹一层，1 次 List，不深度递归）；“目标没有选择文件夹”警告与禁保存规则在复制模式下不再拦截；Mirror/双向模式的门控与警告不动；单文件源仍走 `ScanTargetForFile`（一次 Stat）。代价（UI 与测试里已写明）：浅扫拿准确性换速度——源文件在子文件夹里、目标子文件夹里已有完全相同的文件时，浅扫快照里没有对应项，Compare 会判为“新文件”重新上传一次；复制永不删文件，只多花流量、不丢数据，预览会如实列出这些上传项。
+- Bug 1——OneDrive 回收站 400（用户 Mac 实测）：`/me/drive/recycleBin` 在工作/学校账号的 drive 上不存在（400 "Resource not found for the segment 'recycleBin'"）。OneDrive 的 ListTrash/RestoreTrash/DeleteTrashForever 改走 drive-scoped 端点：drive ID 从配额接口 `GET /me/drive?$select=id,quota` 的返回里复用并缓存（不再多跑一次），再调 `GET /drives/{driveId}/recycleBin/children`、`POST /drives/{driveId}/items/{id}/restore`、`DELETE /drives/{driveId}/items/{id}`；分页与字段不变（$select=itemFields、$top=100、@odata.nextLink）。drive-scoped 仍 400 时后端报人话“这个 OneDrive 账号不支持查看回收站”（恢复/永久删除同理），`humanCloudError` 加直通分支让这句人话原样到达界面，不再被重写为通用“请重试”。Trash.tsx 顶部注释按新结论改写（不是“学校账号一律失败”，是 `/me/drive` 路径在该 drive 上不存在）。Google Drive 回收站不动。
+- Bug 2——首页侧栏第一次加载后不再补全（用户原话：不点重载，后续网盘不出现）：后端 9 个盘加载无超时、无跳过，问题在前端轮询。`App.tsx` tick 全程 try/catch，单次 `mountsLoading()`/`loadMounts()` 抛错只记 `console.error('[mounts] poll tick failed, will retry')` 并继续调度下一 tick，不再直接 return 杀死轮询链；120 秒分支停之前先做一次最终 `loadMounts()`；轮询真正放弃时打 `console.log('[mounts] poll stopped after 120s (final refresh done)')`。后端加载顺序与 30 秒/120 秒限时未动。
+
+### Demo v8 比对结论
+- 头栏：Demo v8 是文字按钮（新建文件夹/上传文件，本来就没有刷新按钮）；App 自 v0.31.0 起按用户要求用图标按钮，刷新改图标与批量栏改图标是**同一方向的有意偏离**。
+- 批量栏：Demo v8 是文字按钮（复制到…/删除/取消选择）；App 按 2026-11-30 图标优先规则改图标，是**有意偏离**；Demo v8 批量栏没有下载到默认文件夹/移动到…（App 后加的功能）。
+- 侧栏：Demo v8 整个 aside 滚动、设置在顶部导航、Agent 卡在底部；App 自 v0.17.1 起设置已在左下角（用户决定），v0.33.0 列表独立滚动、设置/Agent 固定左下角是**本轮用户要求的有意偏离**；顺序（导航→网盘→Agent→设置）与 Demo v8 一致。
+- 网盘卡片：Demo v8 meta 行只有账号 + 容量条 + 已用/总量，**从无挂载状态词**；去掉 `mountMetaSuffix` 后 App 反而更接近 Demo v8。
+- 重命名对话框：Demo v8 无此对话框（分组改名是行内输入）；App 的重命名框与 v0.31.0 新建文件夹框同款 `.input`，样式一致。
+- 输入框/选择框：与 Demo v8 统一样式方向一致；pCloud select 错用 `.input` 是偏离，已修。
+
+### 真机验证
+- [ ] 重命名对话框的输入框是 Drime 样式（圆角 8px、14px 字、聚焦时品牌绿环），不是浏览器默认样式；重命名失败时对话框内仍显示红色 error-box
+- [ ] pCloud 添加网盘时“账号所在区”选择框是 Drime 样式，不是浏览器自带样式
+- [ ] 头栏刷新是图标按钮（无“刷新”文字）；点它刷新，加载时图标转圈、不显示“刷新中…”；悬停标题显示“刷新”
+- [ ] 批量栏下载、复制、删除、取消选择是图标按钮（悬停标题保留原文字），“移动到…”仍是文字按钮（待用户定是否补图标统一）
+- [ ] 挂很多个网盘时，左下角设置、Agent 位置不动，网盘列表区自己滚动；导航栏始终可见
+- [ ] 主页面网盘卡片上不再有“· 已挂载 / 挂载中… / 未挂载”字样；设置 → 挂载专页里每盘的状态词与开关都在
+- [ ] 同步任务单向复制：左侧选完、右侧不选也能开始差异预览，目标默认右侧当前文件夹，预览只看这一层；保存后任务列表里的目标就是当时浏览的文件夹；右侧选了文件夹时行为与原来一致（全量递归预览）
+- [ ] 单向复制预览里，子文件夹中目标端已有的同名文件会显示为“上传”（重新上传一次，只多花流量、不丢数据）；Mirror/双向模式下“目标没有选择文件夹”警告与禁保存仍在
+- [ ] OneDrive 回收站（工作/学校账号）：列表能打开，不再报 400；恢复、永久删除可用；换一个确实没有回收站的盘时，界面显示“这个 OneDrive 账号不支持查看回收站”，而不是通用“请重试”
+- [ ] 首页侧栏第一次打开：不等重载，后续网盘陆续出现、补全；网盘加载中途出错也不卡住（日志里有 `[mounts] poll tick failed` 即为单次失败重试，不是停死）
+
+## v0.34.0 Agent 配对 + 一键推送（SSH 转发临时通道）+ 头栏/批量栏全彩色图标 + 移动图标
+
+### 改了什么（代码已核实）
+- 后端新增 `POST /api/bundles`（`internal/agentapi/server.go`，走现有 Bearer 令牌鉴权）：收 v2 分包结构的明文 JSON，先 `ValidateTaskBundle` + 任务 ID allowlist 校验，再经 executor 上的新可选接口 `BundleImporter`（`ImportBundlePlain`）导入；成功 201 + 任务名/ID/网盘数；失败 `{"error": "<人话>"}`（校验/导入失败 400，无 executor 或未实现时 503 人话）。`internal/agentrun/bundle.go` 新增 `Runner.ImportBundlePlain(bundle, raw)`：与 CLI `ImportBundle` 同样的 snapshot/rollback + `archiveBundle`（先以本地归档密钥加密成信封再存，0600）+ `RegisterJobs` + `RetryPendingCleanups`；`handleBundles` 成功后把任务写进 `Server.jobs` 内存缓存（否则 `GET /api/jobs` 看不到、`/run` 会 404，直到重启）。`internal/app/bundle.go` 从 `ExportAgentTaskBundle` 抽出 `buildAgentTaskBundle`（只构造明文包，不加密不写文件），导出行为不变；新增 `ImportBundlePlain`，安装部分抽成共享 `installBundle`。`internal/agentapi/client.go` 新增 `Client.PushBundle`。`internal/app/agents.go` 新增 `App.PushTaskBundleToAgent`（找任务 → `AgentForJob`/`agentClient` 含 Health 检查 → 构造明文包 → 推）。`internal/app/bind.go` 暴露 `DesktopService.PushTaskBundleToAgent`。`PushJobToAgent`/`TriggerAgentJob` 原样不动。`POST /api/bundles` 与 `ImportBundlePlain` 都有新测试。
+- 前端 `frontend/src/mygo.ts` 跑 `mygo generate` 重生成：`PushTaskBundleToAgent` 已生成。注意：提交版的 mygo.ts 严重过期（567 行 / 20 个接口），重生成后 1960 行 / 55 个接口，补上了自 v0.6 以来后端攒下的绑定，不只是这一个方法；tsc 0 错、构建通过。
+- 前端 `frontend/src/api/client.ts`：加 `api.pushTaskBundleToAgent(jobID)`；`friendlyError` 新增 `extractAgentError`：把 `agentapi: POST /api/bundles: status 400: {"error":"..."}` 里的内层 error 剥出来只显示人话，401 的 `{"error":"unauthorized"}` 单独给提示（核对 API Token 与服务器 `ZY_DRIVE_AGENT_TOKEN`），不再误报成“云端授权过期”。
+- 前端 `frontend/src/components/icons.tsx`：新增 `IconPushToAgent`（flat-color-icons 的 `export`，橙色箭头出框，“推出去”语义）。
+- 前端 `frontend/src/pages/SyncJobs.tsx`：任务卡片“导出到 Agent”旁加图标按钮（`icon-btn` + `IconPushToAgent`，title/aria-label 均为“推送到 Agent”，busy 时禁用防重复点）；成功走右上角 Toast，失败在卡片操作行下方就近显示 error-box；`runOn=local` 或含本地文件夹的任务按钮置灰、title 说清原因；约 971 行过期文案（“推送只传任务配置，不传凭证”）改成一键推送传配置+凭证的准确说法，“导出到 Agent”标注为备用手动路径。
+- 前端 `frontend/src/pages/Settings.tsx`：配对 UI 本来就齐全（名字+地址+API Token+测试连接），只补了一行 hint：走 SSH 转发填本机转发地址（如 `http://127.0.0.1:18080`），隧道由用户在 Mac 终端手动建，桌面不建隧道、不碰 SSH 密钥；编辑框里约 2458 行的过期 notice-box 改成一键推送说法，导出配置包处也标注为备用手动路径。
+- 头栏/批量栏全彩色图标 + 移动图标（用户 2026-11-30 21:45 定，在 0.33.0 树上做完，随 0.34.0 出）：新建/上传/上传文件夹/移动是文件夹+徽章拼出来的彩色图标（图标库没有文件夹+动作的图），复制是手绘彩色双页（库里没有复制图标），视图切换用彩色 list/grid；`IconDownload`/`IconCopy` 改彩色后，全屏预览浮层改用新增的 `IconDownloadLine`/`IconCopyLine`（深色条上彩色看不清）；收藏星星仍是 #111111 不动（对比度规则）。
+- 部署方案 `DEPLOY-PLAN-v3-new-model.md`（取代 v2）：配对→推送→验证→次日 02:00 为主流程，手动导包全文降级为附录 A 备用；隧道命令写给 Mac 终端用（`ssh -N -L 18080:127.0.0.1:8080 root@161.153.90.122`，密钥用 Mac 上能连的那把，不写死 VM 路径）。staging 二进制已重编为 0.34.0 静态构建，SHA-256 `7c2de552a016575f59d2b0f69be385a6506102af3e9aa126e01a5524c9ae2886`，安装脚本期望 SHA 与期望版本已同步改到 0.34.0；安装脚本新增归档加密密钥生成步骤（`/etc/zy-drive-agent.key`，只在缺失时生成、已存在绝不重生成，0600、属主 zy-drive-agent），推送归档改为本地密钥加密信封（AES-256-GCM，见 DEPLOY-PLAN-v3 §8 第 5 条）。
+
+### Demo v8 比对结论
+- 输入框/hint 沿用现有 Drime `.input`/`.hint`，无新样式、无字重变化（400）。
+- 成功反馈走右上角 Toast，与 Demo v8 通篇 `toast(...)` 的操作反馈一致；失败用卡片内 error-box，与该页现有的导出错误展示方式一致。
+- 图标按钮是用户 2026-11-30 定下的有意偏离（Demo v8 原型是文字按钮），与头栏/批量栏的图标化同一方向。
+
+### 真机验证
+- [ ] 配对：设置 → Agent → 新增 Agent，地址填 `http://127.0.0.1:18080`、令牌填安装时生成的那把，点“测试连接”报连接正常；隧道没建时测试连接报连接被拒绝/超时（不是“授权过期”之类误报）
+- [ ] 推送：同步任务页某任务卡片点“推送到 Agent”，成功后右上角 Toast 出现，Agent 上 `GET /api/jobs` 能看到该任务；立即同步能在 Agent 上跑出一次运行记录；次日早上核对 02:00 定时跑没跑
+- [ ] 隧道断了时：测试连接与推送分别报连接被拒绝/超时；重建隧道后不用重配对、直接重推就行
+- [ ] 令牌不对时：推送显示专属提示（核对 API Token 与服务器 `ZY_DRIVE_AGENT_TOKEN` 是否一致），而不是旧的“授权已过期”
+- [ ] Agent 太旧时（不支持 `/api/bundles`）：推送显示 503“当前 Agent 不支持一键推送配置包，请升级 Agent”
+- [ ] 本机跑的任务、用到本地文件夹的任务，推送按钮置灰、悬停说明原因；“导出到 Agent”仍在，是备用手动路径
+- [ ] 头栏/批量栏图标全是彩色的，移动是文件夹+右箭头；视图切换 list/grid 是彩色图标（grid 那个是浅蓝色，白底上看一眼够不够清楚）
+- [ ] 全屏预览浮层里的下载/复制图标仍是白色线条（深色条上），没变成彩色

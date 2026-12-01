@@ -281,7 +281,8 @@ func (a *App) agentClient(ctx context.Context, ag *domain.Agent) (*agentapi.Clie
 // PushJobToAgent pushes a job's config to its Agent (health-checked
 // first, protocol version negotiated). Credentials are NOT pushed:
 // the Agent gets them only from the encrypted bundle the user
-// imports by hand — a push for a job whose mounts are not on the
+// imports by hand, or from a one-click bundle push
+// (PushTaskBundleToAgent) — a push for a job whose mounts are not on the
 // Agent yet succeeds, and the run then fails with a clear "请先导入
 // 配置包" error instead of silently doing nothing.
 func (a *App) PushJobToAgent(ctx context.Context, jobID string) error {
@@ -307,6 +308,46 @@ func (a *App) PushJobToAgent(ctx context.Context, jobID string) error {
 		return err
 	}
 	if _, err := c.PushJob(ctx, *job, ""); err != nil {
+		return fmt.Errorf("app: 推送任务到 Agent %q 失败：%w", ag.Name, err)
+	}
+	return nil
+}
+
+// PushTaskBundleToAgent pushes ONE task — its config plus the
+// 1–2 mounts it touches, credentials included — to its Agent in
+// a single call (health-checked first, protocol version
+// negotiated). This is the one-click push: the plaintext bundle
+// goes over the SSH tunnel, authenticated by the Agent API
+// token; no file, no passphrase. Unlike PushJobToAgent (config
+// only, mounts must already be on the Agent), a bundle push
+// installs the mounts too, so the task can run right away.
+func (a *App) PushTaskBundleToAgent(ctx context.Context, jobID string) error {
+	var job *domain.SyncJob
+	for _, j := range a.ListSyncJobs() {
+		if j.ID == jobID {
+			job = j
+			break
+		}
+	}
+	if job == nil {
+		return fmt.Errorf("app: unknown job %q", jobID)
+	}
+	ag, err := a.AgentForJob(job)
+	if err != nil {
+		return err
+	}
+	if ag == nil {
+		return fmt.Errorf("app: 任务 %q 在本机运行，不用推送到 Agent", job.Name)
+	}
+	c, err := a.agentClient(ctx, ag)
+	if err != nil {
+		return err
+	}
+	bundle, err := a.buildAgentTaskBundle(ag.ID, jobID)
+	if err != nil {
+		return err
+	}
+	if _, err := c.PushBundle(ctx, bundle); err != nil {
 		return fmt.Errorf("app: 推送任务到 Agent %q 失败：%w", ag.Name, err)
 	}
 	return nil

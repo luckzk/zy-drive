@@ -326,35 +326,51 @@ export default function App() {
   // loading after the previous tick's fetch would otherwise never
   // reach the sidebar (that was the "sidebar shows fewer mounts
   // until a manual refresh" bug). Timeout chain (not a resident
-  // interval): stops when loading ends, after 120s, on error, or
-  // on unmount.
+  // interval): stops when loading ends, after 120s, or on
+  // unmount. v0.33.0: a single failed tick must NOT kill the
+  // chain — the old catch returned without scheduling the next
+  // tick, so one mountsLoading() error left the sidebar
+  // permanently short until a manual refresh; a failed tick now
+  // only logs and retries. The 120s branch also does one FINAL
+  // loadMounts() before stopping, like the "no longer loading"
+  // branch, and the chain logs when it gives up so the next
+  // diagnosis has something to look at.
   const mountsPollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     let cancelled = false
     let elapsed = 0
     const tick = async () => {
       if (cancelled) return
-      let stillLoading = false
       try {
-        stillLoading = await api.mountsLoading()
-      } catch {
-        // Dev shell / no backend: no async load to wait for.
-        setMountsLoading(false)
-        return
-      }
-      if (cancelled) return
-      if (!stillLoading) {
-        setMountsLoading(false)
+        const stillLoading = await api.mountsLoading()
+        if (cancelled) return
+        if (!stillLoading) {
+          setMountsLoading(false)
+          await loadMounts()
+          return
+        }
+        setMountsLoading(true)
         await loadMounts()
-        return
-      }
-      setMountsLoading(true)
-      await loadMounts()
-      if (cancelled) return
-      elapsed += 2000
-      if (elapsed >= 120000) {
-        setMountsLoading(false)
-        return
+        if (cancelled) return
+        elapsed += 2000
+        if (elapsed >= 120000) {
+          setMountsLoading(false)
+          await loadMounts()
+          console.log('[mounts] poll stopped after 120s (final refresh done)')
+          return
+        }
+      } catch (e) {
+        // v0.33.0: one failed tick only logs and retries — never
+        // return without scheduling the next tick.
+        console.error('[mounts] poll tick failed, will retry', e)
+        if (cancelled) return
+        elapsed += 2000
+        if (elapsed >= 120000) {
+          setMountsLoading(false)
+          await loadMounts()
+          console.log('[mounts] poll stopped after 120s (final refresh done)')
+          return
+        }
       }
       mountsPollTimer.current = setTimeout(() => void tick(), 2000)
     }

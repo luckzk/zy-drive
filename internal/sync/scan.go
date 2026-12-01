@@ -69,13 +69,41 @@ func Scan(ctx context.Context, p storage.Provider, rootRef string) (*Snapshot, e
 		snap.Nodes[nn.Path] = nn
 		return snap, nil
 	}
-	if err := scanInto(ctx, p, rootRef, root, snap); err != nil {
+	if err := scanInto(ctx, p, rootRef, root, snap, 0); err != nil {
 		return nil, err
 	}
 	return snap, nil
 }
 
-func scanInto(ctx context.Context, p storage.Provider, ref, root string, snap *Snapshot) error {
+// ScanShallow lists one level of a provider tree into a Snapshot:
+// the immediate children of rootRef — files and directories —
+// without recursing into subdirectories. Keys are relative to the
+// scan root, exactly like Scan, so Compare sees the same world
+// for the top level. The caller guarantees rootRef is a folder
+// (PreviewJob checks that first); a file root lists to nothing
+// here, like a List on a file ref.
+//
+// Used for the Copy-mode default target (v0.33.0): the target is
+// the folder the user happens to be browsing, and a deep scan of
+// it on every preview is what made previews slow. The trade-off
+// is explicit and shown in the preview: a source file nested
+// under a subfolder has no target counterpart in a shallow
+// snapshot, so Compare reports it as new and the plan uploads it
+// even when an identical copy already sits in that subfolder.
+// Copy never deletes, so nothing is lost — the cost is a
+// re-upload, and the preview lists it honestly as an upload.
+func ScanShallow(ctx context.Context, p storage.Provider, rootRef string) (*Snapshot, error) {
+	snap := &Snapshot{Nodes: map[string]domain.Node{}}
+	root := strings.TrimPrefix(rootRef, "local://")
+	root = strings.TrimPrefix(root, "local:")
+	root = strings.Trim(root, "/")
+	if err := scanInto(ctx, p, rootRef, root, snap, 1); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+func scanInto(ctx context.Context, p storage.Provider, ref, root string, snap *Snapshot, levels int) error {
 	children, err := p.List(ctx, ref)
 	if err != nil {
 		return err
@@ -90,8 +118,15 @@ func scanInto(ctx context.Context, p storage.Provider, ref, root string, snap *S
 		nn := n
 		nn.Path = disp
 		snap.Nodes[disp] = nn
-		if n.IsDir {
-			if err := scanInto(ctx, p, n.Ref, root, snap); err != nil {
+		// levels caps how deep the walk goes below ref: 1 lists
+		// this level's children only, 2 adds one more level,
+		// <= 0 is unlimited (the old recursive Scan).
+		if n.IsDir && levels != 1 {
+			next := levels
+			if next > 0 {
+				next--
+			}
+			if err := scanInto(ctx, p, n.Ref, root, snap, next); err != nil {
 				return err
 			}
 		}

@@ -6,12 +6,16 @@
 // terminates TLS) with an API token — the port is never exposed bare.
 //
 // Self-hosted model (docs/monetization.md): the Agent runs on the
-// customer's own server. Credentials reach it only one way: the
-// user exports an encrypted config bundle on the desktop, copies
-// the file to the server themselves, and runs
-// `zy-drive-agent import --file <bundle>` here. There is no central
-// server, no account system, and no credential ever travels over
-// the Agent API (jobs are pushed as config only).
+// customer's own server. Credentials reach it two ways, both in
+// the user's own hands: the user exports an encrypted config
+// bundle on the desktop, copies the file to the server
+// themselves, and runs `zy-drive-agent import --file <bundle>`
+// here — or the desktop pushes the same per-task bundle in one
+// click (POST /api/bundles), as plaintext JSON over the SSH
+// tunnel, authenticated by the API token and never by a
+// passphrase. There is no central server, no account system,
+// and no credential ever travels through any of our servers
+// (there are none).
 package main
 
 import (

@@ -23,8 +23,8 @@ import { Skeleton, useClosing } from './motion'
 import {
   IconChevronLeft,
   IconChevronRight,
-  IconCopy,
-  IconDownload,
+  IconCopyLine,
+  IconDownloadLine,
   IconExpand,
   IconInfoLine,
   IconOpenExternal,
@@ -327,7 +327,7 @@ export default function PreviewOverlay({
           {node.name}
         </span>
         <button type="button" className="preview-icon-btn" aria-label="下载" title="下载 (d)" disabled={busy} onClick={() => void handleDownload()}>
-          <IconDownload size={18} />
+          <IconDownloadLine size={18} />
         </button>
         <button
           type="button"
@@ -597,7 +597,7 @@ export default function PreviewOverlay({
                     </span>
                   </button>
                   <button type="button" className="preview-icon-btn" aria-label="复制全文" title="复制全文" onClick={() => void handleCopyText()}>
-                    <IconCopy size={18} />
+                    <IconCopyLine size={18} />
                   </button>
                 </>
               )}

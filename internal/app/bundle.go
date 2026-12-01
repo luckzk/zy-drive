@@ -15,8 +15,13 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
-// bundle.go is the encrypted config bundle: the ONLY way cloud
+// bundle.go is the encrypted config bundle: one way cloud
 // credentials move from the desktop to a self-hosted Agent.
+// The other way is the one-click push (App.PushTaskBundleToAgent):
+// the same per-task bundle (agentapi.Bundle) sent as plaintext
+// JSON to POST /api/bundles over the SSH tunnel, authenticated
+// by the Agent API token — no passphrase, no bundle file. The
+// file export below stays passphrase-encrypted either way.
 //
 // The model (docs/monetization.md, user decision 2026-11-25):
 // Agent scheduled runs are a Pro feature sold as functionality —
@@ -153,6 +158,49 @@ func (a *App) ExportAgentBundle(ctx context.Context, agentID, passphrase string)
 // travels in a bundle).
 func (a *App) ExportAgentTaskBundle(ctx context.Context, agentID, jobID, passphrase string) (*ExportResult, error) {
 	_ = ctx
+	bundle, err := a.buildAgentTaskBundle(agentID, jobID)
+	if err != nil {
+		return nil, err
+	}
+	job := &bundle.Jobs[0]
+	data, err := agentapi.EncryptBundle(bundle, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	dir := ""
+	if s, err := a.GetSettings(); err == nil && strings.TrimSpace(s.DownloadDir) != "" {
+		dir = s.DownloadDir
+	}
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	name := fmt.Sprintf("zy-drive-agent-bundle-task-%s-%s.json", job.ID, time.Now().Format("20060102-150405"))
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return nil, fmt.Errorf("app: 写配置包失败：%w", err)
+	}
+	res := &ExportResult{Path: path}
+	if job.DeleteEnabled == nil {
+		res.Note = "删除开关跟随 Agent 全局默认值"
+	}
+	return res, nil
+}
+
+// buildAgentTaskBundle constructs the plaintext per-task bundle
+// for ONE job (v0.24.0 per-task model): that task plus the 1–2
+// mounts it touches, scope "task", format version 2. It only
+// constructs — no encryption, no file write — so both the file
+// export (ExportAgentTaskBundle, which encrypts it) and the
+// one-click push (PushTaskBundleToAgent, which sends it as
+// plaintext JSON over the tunnel) share the exact same bundle.
+// A local-folder job is refused outright (it cannot run on a
+// server); a nil DeleteEnabled is exported as-is and the caller
+// notes that the delete switch follows the Agent's global
+// default on the Agent side (the global setting itself never
+// travels in a bundle). ExportedAt is stamped here (not only in
+// EncryptBundle) so the old-package guard (#8) also works for
+// the push path, where nothing re-stamps it.
+func (a *App) buildAgentTaskBundle(agentID, jobID string) (*agentapi.Bundle, error) {
 	var job *domain.SyncJob
 	for _, j := range a.ListSyncJobs() {
 		if j.ID == jobID {
@@ -199,7 +247,7 @@ func (a *App) ExportAgentTaskBundle(ctx context.Context, agentID, jobID, passphr
 			persisted[pm.Mount.ID] = pm
 		}
 	}
-	bundle := &agentapi.Bundle{AgentName: ag.Name, Scope: "task", TaskID: job.ID}
+	bundle := &agentapi.Bundle{AgentName: ag.Name, Scope: "task", TaskID: job.ID, Version: 2, ExportedAt: time.Now().UTC()}
 	for id := range mountIDs {
 		h, ok := a.Mount(id)
 		if !ok {
@@ -228,27 +276,7 @@ func (a *App) ExportAgentTaskBundle(ctx context.Context, agentID, jobID, passphr
 		})
 	}
 	bundle.Jobs = append(bundle.Jobs, *job)
-	data, err := agentapi.EncryptBundle(bundle, passphrase)
-	if err != nil {
-		return nil, err
-	}
-	dir := ""
-	if s, err := a.GetSettings(); err == nil && strings.TrimSpace(s.DownloadDir) != "" {
-		dir = s.DownloadDir
-	}
-	if dir == "" {
-		dir = os.TempDir()
-	}
-	name := fmt.Sprintf("zy-drive-agent-bundle-task-%s-%s.json", job.ID, time.Now().Format("20060102-150405"))
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return nil, fmt.Errorf("app: 写配置包失败：%w", err)
-	}
-	res := &ExportResult{Path: path}
-	if job.DeleteEnabled == nil {
-		res.Note = "删除开关跟随 Agent 全局默认值"
-	}
-	return res, nil
+	return bundle, nil
 }
 
 // jobAgentBlocker returns why a job cannot run on a server Agent
@@ -323,6 +351,39 @@ func (a *App) ImportBundle(data []byte, passphrase string) (*agentapi.Bundle, er
 	}
 	bundle, err := agentapi.DecryptBundle(data, passphrase)
 	if err != nil {
+		return nil, err
+	}
+	return a.installBundle(bundle)
+}
+
+// ImportBundlePlain installs an already-decoded (plaintext)
+// bundle — the one-click push path (POST /api/bundles), where
+// there is no passphrase and no encrypted envelope to open.
+// Same semantics as ImportBundle otherwise: task-ID allowlist,
+// RunOn=local refusal, old-package guard (#8), two-phase
+// install (build every provider first, then persist + swap
+// handles, credentials re-encrypted with this machine's master
+// key). A bundle with no ExportedAt is stamped "now" so the
+// old-package guard has something to compare against instead
+// of silently skipping it.
+func (a *App) ImportBundlePlain(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
+	if a.secrets == nil {
+		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
+	}
+	if bundle == nil {
+		return nil, fmt.Errorf("app: 配置包为空，导不了")
+	}
+	if bundle.ExportedAt.IsZero() {
+		bundle.ExportedAt = time.Now().UTC()
+	}
+	return a.installBundle(bundle)
+}
+
+// installBundle is the shared install half of ImportBundle /
+// ImportBundlePlain: validation + two-phase install. The caller
+// owns decryption (or the lack of it).
+func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
+	if err := agentapi.ValidateTaskBundle(bundle); err != nil {
 		return nil, err
 	}
 	// Bundle file names are derived from job IDs (§3.1 allowlist):

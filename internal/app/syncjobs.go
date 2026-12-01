@@ -14,6 +14,39 @@ import (
 	"github.com/luckzk/zy-drive/internal/sync"
 )
 
+// EffectiveDstRef resolves the target folder a job actually
+// syncs into (v0.33.0, Copy default target): the picked DstRef
+// when set; in Copy mode, the right pane's current folder
+// (DstCurrentRef) when nothing was picked; otherwise "" (mount
+// root — the pre-v0.33.0 meaning of an empty DstRef, kept for
+// Mirror / bidirectional and for jobs saved before this change).
+// PreviewJob and runJob both resolve through here, so a preview
+// and the run that executes its plan always target the same
+// folder — the run never re-derives it from different state.
+func EffectiveDstRef(job *domain.SyncJob) string {
+	if job == nil {
+		return ""
+	}
+	if strings.TrimSpace(job.DstRef) != "" {
+		return job.DstRef
+	}
+	if job.Direction == domain.DirectionCopy {
+		return strings.TrimSpace(job.DstCurrentRef)
+	}
+	return ""
+}
+
+// dstTargetDefaulted reports whether the job's target is the
+// Copy-mode default (nothing picked, the current folder stands
+// in). Only then does PreviewJob scan the target shallowly — an
+// explicitly picked target still gets the full recursive scan.
+func dstTargetDefaulted(job *domain.SyncJob) bool {
+	if job == nil || job.Direction != domain.DirectionCopy {
+		return false
+	}
+	return strings.TrimSpace(job.DstRef) == "" && strings.TrimSpace(job.DstCurrentRef) != ""
+}
+
 // PreviewJob scans both sides of a sync job and returns the plan for
 // user confirmation. It never deletes or uploads anything.
 // Mirror and bidirectional plans may contain deletions; the UI must
@@ -24,6 +57,17 @@ import (
 // target folder (ScanTargetForFile). The plan — and therefore the
 // run, which executes the plan PreviewJob built — sees exactly
 // the target file that matters.
+//
+// A Copy job whose target was never picked scans its default
+// target differently again: the target is the right pane's
+// current folder (EffectiveDstRef), and only that folder's top
+// level is listed (ScanShallow) — no deep walk of a folder the
+// user is merely browsing. A source file nested under a
+// subfolder then has no target counterpart and plans as a fresh
+// upload even when an identical copy sits there already; the
+// preview says so, and the run uploads it (Copy never deletes,
+// so nothing is lost). An explicitly picked target is scanned
+// in full, exactly as before.
 func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, error) {
 	src, err := a.ProviderFor(job.SrcMount)
 	if err != nil {
@@ -33,6 +77,9 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 	if err != nil {
 		return nil, err
 	}
+	// The target folder for every check below: the picked folder,
+	// or the Copy-mode default (the right pane's current folder).
+	dstRef := EffectiveDstRef(job)
 	// Scan-side index population (§21, v0.21.0): on the desktop
 	// each List during the scan files its results into the local
 	// search index (same table Browse writes) — zero extra
@@ -52,7 +99,7 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 	// single-file source only needs one targeted Stat on the
 	// target, never a recursive walk of the whole target folder.
 	srcRoot, srcErr := src.Stat(ctx, job.SrcRef)
-	dstRoot, dstErr := dst.Stat(ctx, job.DstRef)
+	dstRoot, dstErr := dst.Stat(ctx, dstRef)
 	srcIsFile := srcErr == nil && !srcRoot.IsDir
 	dstIsFile := dstErr == nil && !dstRoot.IsDir
 	if len(srcSnap.Nodes) == 0 && srcIsFile {
@@ -63,7 +110,7 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 	}
 	if dstIsFile && !srcIsFile {
 		// A whole folder cannot sync into one file.
-		return nil, fmt.Errorf("app: preview: target %q is a single file but the source is a folder — pick a folder as the target, or a single file as the source", job.DstRef)
+		return nil, fmt.Errorf("app: preview: target %q is a single file but the source is a folder — pick a folder as the target, or a single file as the source", dstRef)
 	}
 	var dstSnap *sync.Snapshot
 	if srcIsFile && !dstIsFile {
@@ -73,12 +120,20 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 		// many files it holds — is not the sync target and must
 		// not be listed, compared, or (Mirror) proposed for
 		// deletion.
-		dstSnap, err = sync.ScanTargetForFile(ctx, dst, job.DstRef, singleFileSnapName(srcSnap, job.SrcRef))
+		dstSnap, err = sync.ScanTargetForFile(ctx, dst, dstRef, singleFileSnapName(srcSnap, job.SrcRef))
+		if err != nil {
+			return nil, fmt.Errorf("app: preview scan target: %w", err)
+		}
+	} else if dstTargetDefaulted(job) {
+		// Copy into the folder being browsed (nothing picked):
+		// one level only — no deep walk of a folder the user
+		// is merely standing in.
+		dstSnap, err = sync.ScanShallow(ctx, dst, dstRef)
 		if err != nil {
 			return nil, fmt.Errorf("app: preview scan target: %w", err)
 		}
 	} else {
-		dstSnap, err = sync.Scan(ctx, dst, job.DstRef)
+		dstSnap, err = sync.Scan(ctx, dst, dstRef)
 		if err != nil {
 			return nil, fmt.Errorf("app: preview scan target: %w", err)
 		}
@@ -218,7 +273,11 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// root is a single file reads/writes that file itself
 	// (sync.RootedProvider picks the wrapper by Stat).
 	src = sync.RootedProvider(ctx, src, job.SrcRef)
-	dst = sync.RootedProvider(ctx, dst, job.DstRef)
+	// The run targets the same folder the preview resolved
+	// (EffectiveDstRef) — a Copy job whose target was never
+	// picked executes into the current folder its preview used,
+	// never the mount root the empty DstRef alone would mean.
+	dst = sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	runner := sync.NewRunner(a.Queue, conc, lim)
 	// The policy is resolved here, at execution time — not taken
 	// from the plan — so a plan built before the switch was turned
@@ -274,7 +333,12 @@ func ValidateJob(job *domain.SyncJob) error {
 	if job.SrcMount == "" || job.DstMount == "" {
 		return fmt.Errorf("app: sync job needs source and target mounts")
 	}
-	if job.SrcMount == job.DstMount && job.SrcRef == job.DstRef {
+	// The checks below read the effective target: a Copy job
+	// whose target was never picked resolves to the current
+	// folder (DstCurrentRef), so the same-folder and local-ref
+	// rules judge the folder that will actually be written.
+	dstRef := EffectiveDstRef(job)
+	if job.SrcMount == job.DstMount && job.SrcRef == dstRef {
 		return fmt.Errorf("app: sync source and target are the same folder")
 	}
 	switch job.Direction {
@@ -294,7 +358,7 @@ func ValidateJob(job *domain.SyncJob) error {
 		if job.SrcMount == domain.LocalMountID && !domain.IsLocalRef(job.SrcRef) {
 			return fmt.Errorf("app: local source ref must start with local://")
 		}
-		if job.DstMount == domain.LocalMountID && !domain.IsLocalRef(job.DstRef) {
+		if job.DstMount == domain.LocalMountID && !domain.IsLocalRef(dstRef) {
 			return fmt.Errorf("app: local target ref must start with local://")
 		}
 	}
@@ -319,10 +383,22 @@ func (a *App) ListSyncJobs() []*domain.SyncJob {
 
 // SaveSyncJob validates and persists a job, assigning an ID and
 // timestamps when missing. Returns the stored job.
+//
+// A Copy job saved with no picked target stores the folder that
+// was current when it was saved (DstCurrentRef materialized into
+// DstRef): the stored job is self-contained, so a later run —
+// from the list, on a schedule, or from an Agent bundle —
+// targets that same folder instead of silently falling back to
+// the mount root once the transient DstCurrentRef is gone. The
+// transient field itself is cleared on the returned job.
 func (a *App) SaveSyncJob(job *domain.SyncJob) (*domain.SyncJob, error) {
 	if err := ValidateJob(job); err != nil {
 		return nil, err
 	}
+	if job.Direction == domain.DirectionCopy && strings.TrimSpace(job.DstRef) == "" && strings.TrimSpace(job.DstCurrentRef) != "" {
+		job.DstRef = strings.TrimSpace(job.DstCurrentRef)
+	}
+	job.DstCurrentRef = ""
 	now := time.Now().UTC()
 	if job.ID == "" {
 		var b [8]byte

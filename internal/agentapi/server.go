@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -25,8 +26,16 @@ import (
 // The Agent must sit behind HTTPS (reverse proxy terminates TLS)
 // with an API token — the port is never exposed bare. The API token
 // and cloud credentials are two different secrets: the token guards
-// the API, the credentials arrive only via the user's own encrypted
-// config bundle (see bundle.go), never over this API.
+// the API. Credentials reach the Agent two ways, both in the user's
+// own hands: the encrypted config bundle file (see bundle.go),
+// imported by hand — or the one-click push, POST /api/bundles,
+// which carries the same bundle as plaintext JSON over the
+// SSH tunnel, authenticated by the Bearer token and never by a
+// passphrase. Either way they never pass through any of our
+// servers (there are none). The pushed bundle is sealed under
+// the Agent's local archive key before it is written to disk
+// (see agentrun.ImportBundlePlain), so the archive on disk is
+// ciphertext even though the push itself carries plaintext.
 type Server struct {
 	mu    sync.RWMutex
 	db    *cache.DB
@@ -63,6 +72,20 @@ type Executor interface {
 // that does not exist must succeed (idempotent).
 type JobDeleter interface {
 	DeleteJob(jobID string) error
+}
+
+// BundleImporter is the optional one-click push path: the
+// executor installs an already-decoded (plaintext) bundle
+// received over POST /api/bundles — same install as the CLI
+// import, minus decryption (see agentrun.ImportBundlePlain).
+// The raw bytes are the received bundle JSON verbatim; the
+// executor seals them under the local archive key before
+// archiving (see agentrun/bundlekey.go), so the file on disk is
+// never the plaintext that arrived. When the executor does not
+// implement it, the server answers 503 (the Agent build
+// predates the push endpoint).
+type BundleImporter interface {
+	ImportBundlePlain(bundle *Bundle, raw []byte) (*Bundle, error)
 }
 
 // NewServer returns a Server. An empty token disables auth only when
@@ -115,6 +138,7 @@ func (s *Server) Publish(jobID string, ev Event) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/bundles", s.auth(s.handleBundles))
 	mux.HandleFunc("/api/jobs", s.auth(s.handleJobs))
 	mux.HandleFunc("/api/jobs/", s.auth(s.handleJobSub))
 	return mux
@@ -154,6 +178,79 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		ProtocolVersion: ProtocolVersion, EngineVersion: EngineVersion,
 		Time: time.Now().UTC(),
 	})
+}
+
+// handleBundles serves POST /api/bundles (one-click push): the
+// request body is one agentapi.Bundle as plaintext JSON —
+// credentials included, no passphrase, no encrypted envelope.
+// Transport security is the SSH tunnel + the Bearer token (auth
+// middleware); the body is read as raw bytes first so the
+// executor can seal exactly what arrived under the local
+// archive key before archiving it.
+//
+// Errors follow the handleJobs style: {"error": "<human words>"}
+// — a rejected bundle says why in plain language, never a bare
+// status code and never a raw Go error. Import rejections (bad
+// bundle, stale package, unbuildable mount) are 400: the bundle
+// is the client's to fix. A missing executor / an executor
+// without the push path is 503: the Agent side is not ready.
+func (s *Server) handleBundles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "配置包读取失败，请重试"})
+		return
+	}
+	var bundle Bundle
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "配置包解析失败：不是有效的任务包"})
+		return
+	}
+	if err := ValidateTaskBundle(&bundle); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	for _, j := range bundle.Jobs {
+		if !ValidJobID(j.ID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("配置包里的任务 ID %q 不合法，导不了", j.ID)})
+			return
+		}
+	}
+	s.mu.RLock()
+	exec := s.executor
+	s.mu.RUnlock()
+	if exec == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Agent 还没准备好（任务执行器未配置），请稍后再试"})
+		return
+	}
+	importer, ok := exec.(BundleImporter)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "当前 Agent 不支持一键推送配置包，请升级 Agent"})
+		return
+	}
+	imported, err := importer.ImportBundlePlain(&bundle, raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// The import wrote straight to the DB, bypassing storeJob:
+	// sync the in-memory read cache, or GET /api/jobs (and
+	// POST /run, which checks it) would not see the pushed job
+	// until the Agent restarts.
+	s.mu.Lock()
+	for _, j := range imported.Jobs {
+		s.jobs[j.ID] = j
+	}
+	s.mu.Unlock()
+	resp := BundlePushResponse{MountCount: len(imported.Mounts)}
+	if len(imported.Jobs) > 0 {
+		resp.JobName = imported.Jobs[0].Name
+		resp.JobID = imported.Jobs[0].ID
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {

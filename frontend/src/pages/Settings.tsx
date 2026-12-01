@@ -2154,7 +2154,7 @@ export default function SettingsPage({
                 {exportAgentId === a.id && (
                   <div style={{ marginTop: 8, padding: 12, border: '1px solid var(--border)', borderRadius: 8 }}>
                     <div style={{ fontSize: 13, marginBottom: 8 }}>
-                      导出加密配置包（该 Agent 的任务 + 用到的网盘凭证），自己拷到服务器上导入。凭证只走你自己的手，不经过我们的服务器。
+                      导出加密配置包（备用手动路径：该 Agent 的任务 + 用到的网盘凭证），自己拷到服务器上导入。凭证只走你自己的手，不经过我们的服务器。
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                       <input
@@ -2441,6 +2441,7 @@ export default function SettingsPage({
                 placeholder="例如：192.168.1.10:8080 或 agent.example.com"
               />
               <div className="hint">填 Agent 的 HTTP 地址，不用加 http:// 也行。测试连接调的是这个地址的 /api/health，不需要 Token。</div>
+              <div className="hint">走 SSH 转发连 Agent 时，填本机转发的地址，如 http://127.0.0.1:18080。隧道要在 Mac 终端里手动建好，桌面不建隧道、也不碰你的 SSH 密钥。</div>
             </div>
             <div className="field">
               <label>API Token（Agent 启动时配的 ZY_DRIVE_AGENT_TOKEN）</label>
@@ -2455,7 +2456,7 @@ export default function SettingsPage({
               <div className="hint">推送任务、立即同步、拉运行记录都要用它。令牌存在本机、加密保存；服务器上改了令牌后，这里也要改成一样的。</div>
             </div>
             <div className="notice-box">
-              定时任务在 Agent 上跑（同步任务页里设定时、点“立即同步”或等定时触发）。凭证不随推送走：先在设置 → Agent 里点“导出配置包”，把加密包拷到服务器上导入，Agent 才能跑这些任务。
+              定时任务在 Agent 上跑（同步任务页里设定时、点“立即同步”或等定时触发）。任务卡片上的“推送到 Agent”一点就推过去：任务配置 + 用到的网盘凭证一起推（经 SSH 隧道，只推到你自己的 Agent），不用导文件、不用口令。“导出配置包”是备用手动路径，导出的包文件只作底层格式与备份导出。
             </div>
             <div className="dialog-actions">
               <button className="btn" onClick={requestAgentDialogClose}>

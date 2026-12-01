@@ -1159,6 +1159,18 @@ export interface SyncJob {
   srcRef: string;
   dstMount: string;
   dstRef: string;
+  /**
+   * DstCurrentRef is the target pane's current folder at
+   * preview/run time (v0.33.0): when DstRef is empty and
+   * Direction is Copy, the job copies into this folder instead
+   * of the mount root — the folder the user is browsing on the
+   * right, which they never explicitly picked. It is transient:
+   * the editor sends it per call, SaveSyncJob materializes it
+   * into DstRef, and it is never persisted (the sync_jobs table
+   * has no column for it). Mirror / bidirectional ignore it —
+   * an empty DstRef there still means the mount root.
+   */
+  dstCurrentRef?: string;
   direction: SyncDirection;
   compare: CompareMode;
   /** patterns, applied after scan, before compare */
@@ -1710,6 +1722,15 @@ export const DesktopService = {
    * the encrypted bundle the user imports by hand).
    */
   pushJobToAgent: bind<[string], void>("DesktopService.PushJobToAgent", (jobID: string) => [jobID]),
+  /**
+   * PushTaskBundleToAgent pushes one task to its Agent in a
+   * single call — config plus the mounts it touches, credentials
+   * included. It sends the plaintext per-task bundle
+   * (agentapi.Bundle) to POST /api/bundles over the SSH tunnel,
+   * authenticated by the Agent API token; no file, no passphrase.
+   * The bundle is only ever pushed to the user's own Agent.
+   */
+  pushTaskBundleToAgent: bind<[string], void>("DesktopService.PushTaskBundleToAgent", (jobID: string) => [jobID]),
   /**
    * RecordRecent records one user touch for the recents page
    * (v0.32.0): the frontend calls this when the user opens or

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Package agentapi is the desktop ↔ Agent protocol. Types are defined
 // once here and shared by both ends (desktop client and Agent server),
-// so the two sides cannot drift apart. The Agent API has five core
+// so the two sides cannot drift apart. The Agent API has six core
 // endpoints plus SSE progress (see server.go).
 package agentapi
 
@@ -40,6 +40,15 @@ type JobResponse struct {
 	Job       domain.SyncJob `json:"job"`
 	LastRunAt *time.Time     `json:"lastRunAt,omitempty"`
 	NextRunAt *time.Time     `json:"nextRunAt,omitempty"`
+}
+
+// BundlePushResponse is POST /api/bundles: the task the push
+// installed (task-scoped bundles carry exactly one job), plus
+// how many mounts came with it.
+type BundlePushResponse struct {
+	JobName    string `json:"jobName"`
+	JobID      string `json:"jobId"`
+	MountCount int    `json:"mountCount"`
 }
 
 // RunResponse is one entry of GET /api/jobs/:id/runs.

@@ -47,6 +47,31 @@ func targetTree(t *testing.T) *countingProvider {
 	})}
 }
 
+// TestScanShallowOneLevel (v0.33.0): the target tree holds files
+// at the top level and files nested under a subdirectory. A
+// shallow scan returns exactly the top level — the files and the
+// subdirectory node itself — with one List call and no recursion:
+// the nested files never enter the snapshot.
+func TestScanShallowOneLevel(t *testing.T) {
+	p := targetTree(t)
+	snap, err := ScanShallow(context.Background(), p, "/backup")
+	if err != nil {
+		t.Fatalf("ScanShallow: %v", err)
+	}
+	want := map[string]bool{"/a.iso": true, "/other.txt": true, "/sub": true}
+	if len(snap.Nodes) != len(want) {
+		t.Fatalf("snapshot keys = %v, want %v", keysOf(snap), want)
+	}
+	for k := range want {
+		if _, ok := snap.Nodes[k]; !ok {
+			t.Fatalf("snapshot keys = %v, want %v", keysOf(snap), want)
+		}
+	}
+	if p.listCalls != 1 {
+		t.Fatalf("List ran %d times, want exactly 1 — no recursion into subdirectories", p.listCalls)
+	}
+}
+
 // TestScanTargetForFileExists: the target file is there, among
 // many unrelated files and subdirectories. The snapshot holds
 // exactly that one node, keyed "/a.iso" with the target's own

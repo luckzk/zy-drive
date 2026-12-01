@@ -2,6 +2,8 @@
 package agentrun
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 
 	"github.com/luckzk/zy-drive/internal/agentapi"
@@ -11,12 +13,12 @@ import (
 
 // ImportBundle decrypts a bundle file and installs its mounts and
 // jobs (see app.ImportBundle), archives the received bundle
-// verbatim under bundles/<jobID>.json (v0.24.0, one file per job —
-// a whole-Agent bundle is split per task), then re-registers every
-// job with the scheduler so a newly imported daily job starts
-// firing on its own clock without an Agent restart (in-process
-// callers; the CLI import path restarts the Agent instead — see
-// cmd/agent).
+// envelope verbatim under bundles/<jobID>.json (v0.24.0, one file
+// per job — a whole-Agent bundle is split per task), then
+// re-registers every job with the scheduler so a newly imported
+// daily job starts firing on its own clock without an Agent
+// restart (in-process callers; the CLI import path restarts the
+// Agent instead — see cmd/agent).
 //
 // Atomicity (#6): the import is all-or-nothing. A snapshot of
 // every row and file the bundle could touch is taken first; if
@@ -26,6 +28,80 @@ import (
 // that still fires at 02:00. A successful import also retries any
 // bundle deletions promised by earlier job deletes (B9): an
 // import is a real retry trigger point, not just startup.
+// ImportBundlePlain installs an already-decoded (plaintext)
+// bundle received over the Agent API (POST /api/bundles,
+// one-click push): same snapshot/rollback + archive + scheduler
+// re-registration + pending-cleanup retry as ImportBundle, only
+// the decryption step is skipped. raw is the received bundle
+// JSON verbatim — before archiving it is sealed under the local
+// archive key (see bundlekey.go), so the file under
+// bundles/<jobID>.json holds an encrypted envelope (0600),
+// never the plaintext credentials; the manifest SHA is over the
+// stored (ciphertext) bytes. A nil/empty raw is re-marshalled
+// from the bundle (same content, fresh bytes) instead of
+// archiving nothing.
+//
+// NOTE: the archive key lives outside the config dir
+// (/etc/zy-drive-agent.key by default) on purpose — the archive
+// must stay unreadable when only /var/lib leaks (a backup, a
+// copied config dir). The boundary is that and no more: a
+// whole-machine root compromise defeats it, since the key file
+// is on the same machine as the archives. The CLI path is
+// untouched: it archives the passphrase-encrypted envelope
+// verbatim, and never touches the local archive key.
+func (r *Runner) ImportBundlePlain(bundle *agentapi.Bundle, raw []byte) (*agentapi.Bundle, error) {
+	if bundle == nil {
+		return nil, fmt.Errorf("agentrun: 配置包为空")
+	}
+	if len(raw) == 0 {
+		data, err := json.Marshal(bundle)
+		if err != nil {
+			return nil, fmt.Errorf("agentrun: 配置包序列化失败：%w", err)
+		}
+		raw = data
+	}
+	// The push path archives encrypted (v0.34.0): resolve the
+	// local archive key BEFORE touching the database — a missing
+	// or broken key fails the push outright, never silently
+	// archives plaintext. No config dir means no archiving at
+	// all (tests / in-process use), so no key is needed there.
+	var key []byte
+	if r.bundlesDir() != "" {
+		k, err := loadBundleArchiveKey()
+		if err != nil {
+			return nil, err
+		}
+		key = k
+	}
+	snap := r.snapshotImport(bundle)
+	rollback := func(err error) (*agentapi.Bundle, error) {
+		r.rollbackImport(bundle, snap)
+		return nil, err
+	}
+	if _, err := r.app.ImportBundlePlain(bundle); err != nil {
+		return rollback(err)
+	}
+	// Seal the received bytes under the local archive key, then
+	// archive the sealed envelope — the manifest SHA is over the
+	// stored (ciphertext) bytes, as before.
+	sealed := raw
+	if key != nil {
+		s, err := encryptBundleArchive(raw, key)
+		if err != nil {
+			return rollback(fmt.Errorf("agentrun: 配置包加密归档失败：%w", err))
+		}
+		sealed = s
+	}
+	if err := r.archiveBundle(sealed, bundle); err != nil {
+		return rollback(err)
+	}
+	if err := r.RegisterJobs(); err != nil {
+		return rollback(err)
+	}
+	r.RetryPendingCleanups()
+	return bundle, nil
+}
+
 func (r *Runner) ImportBundle(data []byte, passphrase string) (*agentapi.Bundle, error) {
 	bundle, err := agentapi.DecryptBundle(data, passphrase)
 	if err != nil {

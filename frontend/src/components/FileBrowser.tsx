@@ -29,7 +29,7 @@ import { revealLabel } from './PreviewPane'
 import { tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
 import UploadTargetDialog from './UploadTargetDialog'
-import { IconNewFolder, IconUpload, IconUploadFolder } from './icons'
+import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from './icons'
 
 interface Crumb {
   name: string
@@ -71,9 +71,9 @@ function sortNodes(nodes: Node[], key: SortKey, dir: SortDir): Node[] {
 
 // ViewToggle — the list/grid segmented control (v0.13.0).
 // Built in our own Drime tokens (see .view-toggle in tokens.css).
-// Only the two lucide glyphs are reused from the snippet the user
-// pasted: layout-list and layout-grid SVG paths, inline. The
-// snippet's trailing info button is intentionally not built —
+// The glyphs are flat-color-icons `list` / `grid` (v0.33.0,
+// coloured — user decision: the whole header is colourful).
+// The snippet's trailing info button is intentionally not built —
 // there is nothing to explain about the toggle itself.
 function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange: (v: 'list' | 'grid') => void }) {
   return (
@@ -86,14 +86,7 @@ function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange: (v: '
         title="列表视图"
         onClick={() => onChange('list')}
       >
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-          <rect width="7" height="7" x="3" y="3" rx="1" />
-          <rect width="7" height="7" x="3" y="14" rx="1" />
-          <path d="M14 4h7" />
-          <path d="M14 9h7" />
-          <path d="M14 15h7" />
-          <path d="M14 20h7" />
-        </svg>
+        <IconList size={16} />
       </button>
       <button
         type="button"
@@ -103,12 +96,7 @@ function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange: (v: '
         title="网格视图"
         onClick={() => onChange('grid')}
       >
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-          <rect width="7" height="7" x="3" y="3" rx="1" />
-          <rect width="7" height="7" x="3" y="14" rx="1" />
-          <rect width="7" height="7" x="14" y="3" rx="1" />
-          <rect width="7" height="7" x="14" y="14" rx="1" />
-        </svg>
+        <IconGrid size={16} />
       </button>
     </div>
   )
@@ -1304,7 +1292,8 @@ export default function FileBrowser({
           </span>
           {/* v0.31.0：图标按钮（用户明确要求；Demo v8 头栏是文字
               按钮“新建文件夹 / 上传文件”，这里与原型不一致）。
-              title 保证可发现性；ViewToggle 与刷新按钮不动。 */}
+              title 保证可发现性。v0.33.0：刷新按钮也改图标按钮，
+              loading 态图标转圈、不写“刷新中…”文字。 */}
           <button
             className="icon-btn"
             title="新建文件夹"
@@ -1328,27 +1317,41 @@ export default function FileBrowser({
             <IconUploadFolder size={18} />
           </button>
           <ViewToggle view={view} onChange={setView} />
-          <button className="btn btn-sm" disabled={loading} onClick={() => void load()}>
-            {loading ? '刷新中…' : '刷新'}
+          <button
+            className="icon-btn"
+            title="刷新"
+            aria-label="刷新"
+            disabled={loading}
+            onClick={() => void load()}
+          >
+            <span className={loading ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
+              <IconRefresh size={18} />
+            </span>
           </button>
         </div>
 
         {/* 批量操作栏（v0.15.0）：挪到表格上方、随滚动固定在主区
             顶部（Demo v8 .bulkbar 淡绿条），不再是灰色的
             notice-box。只在有勾选时出现；结果消息走右上角
-            Toast（v0.31.0），不写进栏里、也不留在表格下方。 */}
+            Toast（v0.31.0），不写进栏里、也不留在表格下方。
+            v0.33.0：图标优先、全部彩色——下载 / 复制 / 移动 /
+            删除 / 取消选择都是图标按钮（title 与 aria-label
+            保留原文字）；移动是文件夹+右箭头徽章（图标库没有
+            移动图标，见 icons.tsx 的 FolderBadge）。 */}
         {checked.size > 0 && (
           <div className="bulkbar">
             <span>已选 {checked.size} 个</span>
-            <button className="btn btn-sm" disabled={batchBusy} onClick={() => void handleBatchDownload(checkedRefs())}>
-              {batchBusy ? '处理中…' : '下载到默认文件夹'}
+            <button className="icon-btn" title="下载到默认文件夹" aria-label="下载到默认文件夹" disabled={batchBusy} onClick={() => void handleBatchDownload(checkedRefs())}>
+              <IconDownload size={18} />
             </button>
             {/* 没有别的网盘时不渲染“复制到…”——不支持的能力不
                 出现，而不是灰掉点不动（与 Inspector 的 onCopyTo
                 为空时不渲染一致）。 */}
             {mounts.some((m) => m.id !== mount.id) && (
               <button
-                className="btn btn-sm"
+                className="icon-btn"
+                title="复制到…"
+                aria-label="复制到…"
                 disabled={batchBusy}
                 onClick={() => {
                   const others = mounts.filter((m) => m.id !== mount.id)
@@ -1358,33 +1361,37 @@ export default function FileBrowser({
                   }
                 }}
               >
-                复制到…
+                <IconCopy size={18} />
               </button>
             )}
             <button
-              className="btn btn-sm"
+              className="icon-btn"
+              title="移动到…"
+              aria-label="移动到…"
               disabled={batchBusy}
               onClick={() => {
                 setMoveRefs(checkedRefs())
                 setMoveMount(mount)
               }}
             >
-              移动到…
+              <IconMove size={18} />
             </button>
             {mount.caps.canDelete && (
               <button
-                className="btn btn-sm btn-danger"
+                className="icon-btn"
+                title="删除"
+                aria-label="删除"
                 disabled={batchBusy}
                 onClick={() => {
                   resetDeleteClose()
                   setDeleteTargets([...checked].map((k) => nodes.find((x) => nodeKey(x) === k)).filter((x): x is Node => !!x))
                 }}
               >
-                删除
+                <IconTrash size={18} />
               </button>
             )}
-            <button className="btn btn-sm" disabled={batchBusy} onClick={() => setChecked(new Set())}>
-              取消选择
+            <button className="icon-btn" title="取消选择" aria-label="取消选择" disabled={batchBusy} onClick={() => setChecked(new Set())}>
+              <IconClose size={18} />
             </button>
           </div>
         )}
@@ -1531,6 +1538,7 @@ export default function FileBrowser({
             <h1>重命名</h1>
             <input
               autoFocus
+              className="input"
               value={renameValue}
               onChange={(e) => {
                 setRenameValue(e.target.value)

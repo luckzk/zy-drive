@@ -20,6 +20,7 @@ import { api, friendlyError, type SideSel } from '../api/client'
 import { directionLabel, formatSize, formatTime, newId, runOnLabel } from '../lib/format'
 import { baseNameOf, buildPlanTree, defaultExpanded, treeTotals, type PlanTreeDir } from '../lib/planTree'
 import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
+import { IconPushToAgent } from '../components/icons'
 import DualPane from '../components/DualPane'
 
 const LOCAL_ROOT: SideSel = { mountId: 'local', ref: 'local:///', label: '本地 /' }
@@ -137,7 +138,15 @@ function jobFromEditor(o: {
     srcMount: o.src.mountId,
     srcRef: o.src.ref,
     dstMount: o.dst.mountId,
-    dstRef: o.dst.ref,
+    // Copy default target (v0.33.0): an unpicked target sends no
+    // DstRef — the backend resolves the target from
+    // DstCurrentRef (the right pane's current folder) and scans
+    // it one level only. A picked target sends its ref as before.
+    // When nothing is picked, dst.ref IS the current folder
+    // (DualPane reports the browsed folder as the effective ref),
+    // so it doubles as the default.
+    dstRef: o.dst.picked ? o.dst.ref : '',
+    dstCurrentRef: o.dst.picked ? undefined : o.dst.ref,
     direction: o.direction,
     compare: o.compare,
     // null = follow the global default (omitted on the wire so the
@@ -608,11 +617,14 @@ function SyncJobEditor({
   // the SideSel): the default root-on-both-sides state must not
   // trigger a full scan of two drive roots — that was the
   // slow-preview complaint, and the root warning above says the
-  // same thing. While unpicked, no scan runs and any stale plan
-  // is cleared, never shown for a selection that no longer holds.
-  // Once picked, navigation keeps the old plan until the new one
-  // lands (no clearing on navigation).
-  const readyToPreview = !!src.picked && !!dst.picked
+  // same thing. Copy mode (v0.33.0) needs only the source picked:
+  // the target defaults to the right pane's current folder, so
+  // an unpicked target is not a missing target. While unpicked,
+  // no scan runs and any stale plan is cleared, never shown for
+  // a selection that no longer holds. Once picked, navigation
+  // keeps the old plan until the new one lands (no clearing on
+  // navigation).
+  const readyToPreview = !!src.picked && (direction === 'copy' || !!dst.picked)
   useEffect(() => {
     if (!readyToPreview) {
       setPlan(null)
@@ -790,13 +802,16 @@ function SyncJobEditor({
   // Target-must-be-a-folder guard (v0.27.0): a job whose target is
   // the mount root would mirror/delete against the whole drive.
   // The editor shows a red banner and blocks saving until the user
-  // picks a folder on the target side. All three directions — the
-  // target must be a folder for copy too. Batch: every effective
-  // target is checked (multi empty = the single root above, so the
-  // same rule covers it). Backend ValidateJob is untouched: jobs
-  // saved before this version keep running, and editing one shows
-  // the same guard until a folder is picked.
-  const dstIsRoot = batchTargets.some((d) => isRootTarget(mounts, { mountId: dst.mountId, ref: d.ref }))
+  // picks a folder on the target side. Mirror / bidirectional
+  // only — Copy mode (v0.33.0) is exempt: an unpicked target
+  // means "the folder currently browsed on the right", so there
+  // is no missing-folder state to warn about or block saving on.
+  // Batch: every effective target is checked (multi empty = the
+  // single root above, so the same rule covers it). Backend
+  // ValidateJob is untouched: jobs saved before this version keep
+  // running, and editing one shows the same guard until a folder
+  // is picked.
+  const dstIsRoot = direction !== 'copy' && batchTargets.some((d) => isRootTarget(mounts, { mountId: dst.mountId, ref: d.ref }))
 
   const handleBatchCreate = async () => {
     setBusy(true)
@@ -954,7 +969,7 @@ function SyncJobEditor({
                   </option>
                 ))}
               </select>
-              <div className="hint">推送只传任务配置，不传凭证——凭证只随加密配置包走（设置 → Agent → 导出配置包），Agent 上没导入过包时，跑起来会提示先导包。</div>
+              <div className="hint">一键推送会把任务配置和用到的网盘凭证一起推到 Agent（经 SSH 隧道直推，不用导文件、不用口令）；“导出到 Agent”是备用手动路径，导出的包文件只作底层格式/备份导出。</div>
             </div>
           )}
           <div className="field">
@@ -1021,9 +1036,18 @@ function SyncJobEditor({
 
       <h3 style={{ marginTop: 8 }}>差异预览</h3>
       {!readyToPreview ? (
-        <p className="muted">请在两边各选一个文件夹，开始差异预览</p>
+        <p className="muted">
+          {direction === 'copy'
+            ? '请先在左侧选一个文件夹，开始差异预览（目标默认是右侧当前文件夹）'
+            : '请在两边各选一个文件夹，开始差异预览'}
+        </p>
       ) : (
         <>
+          {direction === 'copy' && !dst.picked && (
+            <p className="muted" style={{ fontSize: 12, margin: '0 0 8px' }}>
+              目标是右侧当前文件夹（没有单独选）：预览只看这一层，子文件夹里已有的同名文件也会按新文件算、重新上传。
+            </p>
+          )}
           {planLoading && <p className="muted">正在比较…</p>}
           {planError && <div className="error-box">{planError}</div>}
           {plan && counts && (
@@ -1242,6 +1266,13 @@ export default function SyncJobsPage({
   const [exportBusyId, setExportBusyId] = useState<string | null>(null)
   const [exportResult, setExportResult] = useState<Record<string, ExportResult>>({})
   const [exportError, setExportError] = useState<Record<string, string>>({})
+  // One-click push to Agent (v0.34.0): busy state + the last
+  // error per job, shown under the card's action row. Same
+  // disable rule as the export button: only Agent jobs push —
+  // a local job, or one touching a local folder, has nowhere
+  // to go (the Agent cannot see this machine's folders).
+  const [pushBusyId, setPushBusyId] = useState<string | null>(null)
+  const [pushError, setPushError] = useState<Record<string, string>>({})
   // New-job compare default, from Settings → 同步默认 (falls back to
   // size+time when settings can't be read, e.g. dev shell).
   const [defaultCompare, setDefaultCompare] = useState<SyncJob['compare']>('size+time')
@@ -1555,6 +1586,35 @@ export default function SyncJobsPage({
     }
   }
 
+  // One-click push (v0.34.0): the task bundle — config plus
+  // the cloud credentials it touches — goes straight to the
+  // Agent over the SSH tunnel, no file, no passphrase. Success
+  // is a Toast (notification rule); failure stays on the card
+  // as an error-box next to the button, in plain words
+  // (friendlyError unwraps the Agent's {"error": ...} reply).
+  const canPushToAgent = (job: SyncJob) =>
+    job.runOn !== 'local' && job.srcMount !== 'local' && job.dstMount !== 'local'
+  const pushDisabledReason = (job: SyncJob) =>
+    job.runOn === 'local' ? '本机上跑的任务不用推送到 Agent' : '含本地文件夹的任务只能在本机跑，不用推送到 Agent'
+  const doPushTask = async (job: SyncJob) => {
+    if (pushBusyId === job.id || !canPushToAgent(job)) return // re-entry guard, same as doRunNow
+    setPushBusyId(job.id)
+    setPushError((prev) => {
+      const next = { ...prev }
+      delete next[job.id]
+      return next
+    })
+    try {
+      await api.pushTaskBundleToAgent(job.id)
+      const agentName = agents.find((a) => a.id === job.agentId)?.name ?? '默认 Agent'
+      onToast?.(`已把任务“${job.name}”推送到 Agent（${agentName}），连同用到的网盘凭证；Agent 上可以直接跑，桌面关掉也不影响。`)
+    } catch (e) {
+      setPushError((prev) => ({ ...prev, [job.id]: friendlyError(e) }))
+    } finally {
+      setPushBusyId(null)
+    }
+  }
+
   const srcLabel = (job: SyncJob) => {
     if (job.srcMount === 'local') return `本地 ${job.srcRef.replace(/^local:\/\//, '')}`
     return mounts.find((m) => m.id === job.srcMount)?.displayName ?? job.srcMount
@@ -1653,7 +1713,7 @@ export default function SyncJobsPage({
               </button>
               <button
                 className="btn btn-sm"
-                title={job.runOn === 'local' ? '本机上跑的任务不用导出到 Agent' : '把这个任务单独导出成加密配置包，传到 Agent 上导入'}
+                title={job.runOn === 'local' ? '本机上跑的任务不用导出到 Agent' : '备用手动路径：把这个任务单独导出成加密配置包，传到服务器上导入'}
                 disabled={job.runOn === 'local'}
                 onClick={() => {
                   setExportOpenId(exportOpenId === job.id ? null : job.id)
@@ -1661,6 +1721,21 @@ export default function SyncJobsPage({
                 }}
               >
                 导出到 Agent
+              </button>
+              <button
+                className="icon-btn"
+                title={
+                  pushBusyId === job.id
+                    ? '正在推送到 Agent…'
+                    : canPushToAgent(job)
+                      ? '推送到 Agent：点一下把任务连同用到的网盘凭证直接推过去，不用导文件、不用口令'
+                      : pushDisabledReason(job)
+                }
+                aria-label="推送到 Agent"
+                disabled={pushBusyId === job.id || !canPushToAgent(job)}
+                onClick={() => void doPushTask(job)}
+              >
+                <IconPushToAgent size={18} />
               </button>
               <button
                 className="btn btn-sm"
@@ -1687,10 +1762,11 @@ export default function SyncJobsPage({
                 </button>
               )}
             </div>
+            {pushError[job.id] && <div className="error-box" style={{ marginTop: 8 }}>{pushError[job.id]}</div>}
             <Accordion open={exportOpenId === job.id}>
               <div className="accordion">
                 <p className="muted" style={{ fontSize: 12, margin: '4px 0 8px' }}>
-                  只导出“{job.name}”这一个任务（+ 它用到的网盘），加密配置包。导出后用 scp 传到服务器，再用 Agent 的 import 命令导入；导入后包归档在 Agent 上，任务在包就在。
+                  备用手动路径：只导出“{job.name}”这一个任务（+ 它用到的网盘），加密配置包。导出后用 scp 传到服务器，再用 Agent 的 import 命令导入；导入后包归档在 Agent 上，任务在包就在。平时直接点卡片上的“推送到 Agent”就行，不用走这里。
                 </p>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <input

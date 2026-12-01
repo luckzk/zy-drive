@@ -19,10 +19,14 @@ import (
 
 // bundles.go — v0.24.0 per-task bundles (agent-per-task-bundle
 // design §2.2/§3). The Agent keeps one archived bundle file per
-// task under <config-dir>/bundles/<jobID>.json (the encrypted
-// envelope verbatim, never decrypted at rest); the job row in
-// agent.db is the truth, the file is the record, and
-// package_manifests is the对照 list between them.
+// task under <config-dir>/bundles/<jobID>.json — the CLI
+// passphrase envelope verbatim, or the push path's locally
+// sealed envelope (v0.34.0, see bundlekey.go); either way
+// ciphertext at rest, never plaintext credentials. The job row
+// in agent.db is the truth, the file is the record, and
+// package_manifests is the对照 list between them. ReconcileBundles
+// only ever decrypts in memory, to verify a seal — nothing is
+// decrypted onto disk.
 //
 // Anti-mistake rules (§3.3), enforced here, not by convention:
 //   - paths derive only from allowlist-checked job IDs;
@@ -59,11 +63,14 @@ func (r *Runner) bundlePath(jobID string) (string, error) {
 	return filepath.Join(r.bundlesDir(), jobID+".json"), nil
 }
 
-// archiveBundle stores the received bundle verbatim, one file per
-// job it contains ("整包进、分包存"): a whole-Agent bundle is split
-// into per-task files, a task bundle lands as its single file.
-// Same taskId re-pushed atomically overwrites the old file; the
-// run history is untouched.
+// archiveBundle stores the bytes it is given verbatim, one file
+// per job it contains ("整包进、分包存"): a whole-Agent bundle
+// is split into per-task files, a task bundle lands as its
+// single file. Same taskId re-pushed atomically overwrites the
+// old file; the run history is untouched. The CLI path hands it
+// the passphrase envelope as received; the push path hands it
+// the locally sealed envelope (see ImportBundlePlain) — either
+// way the file on disk is ciphertext.
 func (r *Runner) archiveBundle(data []byte, b *agentapi.Bundle) error {
 	dir := r.bundlesDir()
 	if dir == "" {
@@ -394,12 +401,14 @@ func (r *Runner) removeMount(mountID string) error {
 
 // ReconcileBundles is the startup对照 (design §3.1): read-only.
 // Every manifest row is checked for file existence + SHA-256
-// match; anything off is a warning, never a repair — a damaged
-// bundle file must never stop a runnable job. Jobs with no
-// manifest are old (pre-bundle) imports and get an info line.
-// The bundles/ directory itself is also scanned (B8): a file
-// with no manifest row is an orphan the manifest-only walk could
-// never see, and it is reported here instead of silently piling up.
+// match, and the file is inspected by envelope kind (see
+// checkArchivedBundle); anything off is a warning, never a
+// repair — a damaged bundle file must never stop a runnable job.
+// Jobs with no manifest are old (pre-bundle) imports and get an
+// info line. The bundles/ directory itself is also scanned (B8):
+// a file with no manifest row is an orphan the manifest-only
+// walk could never see, and it is reported here instead of
+// silently piling up.
 func (r *Runner) ReconcileBundles() {
 	if r.bundlesDir() == "" {
 		return
@@ -408,6 +417,21 @@ func (r *Runner) ReconcileBundles() {
 	if err != nil {
 		r.logf("agentrun: 启动对账：读包清单失败：%v", err)
 		return
+	}
+	// The local archive key is loaded at most once per startup
+	// reconcile, and only if a locally sealed archive is
+	// actually found — a missing key file must not spam one
+	// error per task, and a reconcile over CLI-only archives
+	// must not need the key at all.
+	var key []byte
+	var keyErr error
+	keyLoaded := false
+	loadKey := func() ([]byte, error) {
+		if !keyLoaded {
+			key, keyErr = loadBundleArchiveKey()
+			keyLoaded = true
+		}
+		return key, keyErr
 	}
 	haveManifest := map[string]bool{}
 	for _, m := range manifests {
@@ -421,6 +445,7 @@ func (r *Runner) ReconcileBundles() {
 		if hex.EncodeToString(sum[:]) != m.BundleSHA256 {
 			r.logf("agentrun: 启动对账：任务 %q 的包文件 SHA-256 不匹配（清单 %s），以库为准继续跑", m.JobID, m.BundleSHA256)
 		}
+		r.checkArchivedBundle(m.JobID, data, loadKey)
 	}
 	// Disk scan: files in bundles/ with no manifest row.
 	if entries, err := os.ReadDir(r.bundlesDir()); err == nil {
@@ -449,6 +474,39 @@ func (r *Runner) ReconcileBundles() {
 		if !haveManifest[j.ID] {
 			r.logf("agentrun: 启动对账：任务 %q 没有包清单（导入前就有的老任务，下次重推该任务时补齐）", j.ID)
 		}
+	}
+}
+
+// checkArchivedBundle verifies one archived file beyond the SHA
+// 对照, by envelope kind (read-only, warnings only — startup
+// never fails over an archive problem):
+//   - local archive envelope: try to decrypt with the local
+//     archive key; a failure names the job and says the key is
+//     wrong (or missing) or the file is damaged;
+//   - CLI envelope: passphrase-encrypted by the user, never
+//     decrypted here — the SHA对照 is all there is;
+//   - plaintext JSON (a pre-encryption leftover, which should
+//     not exist any more): a loud warning naming the job —
+//     re-push the task to seal it;
+//   - unparseable: already covered by the SHA-mismatch warning,
+//     nothing more to say.
+func (r *Runner) checkArchivedBundle(jobID string, data []byte, loadKey func() ([]byte, error)) {
+	switch classifyArchive(data) {
+	case archiveLocal:
+		key, err := loadKey()
+		if err != nil {
+			r.logf("agentrun: 启动对账：任务 %q 的包文件解不开（归档密钥缺失或损坏），以库为准继续跑", jobID)
+			return
+		}
+		if _, err := decryptBundleArchive(data, key); err != nil {
+			r.logf("agentrun: 启动对账：任务 %q 的包文件解不开（归档密钥不对或文件已损坏），以库为准继续跑", jobID)
+		}
+	case archiveCLI:
+		// 口令信封：只做 SHA 对照，不解密。
+	case archivePlaintext:
+		r.logf("agentrun: 启动对账：警告：任务 %q 的包文件是未加密的明文（旧格式），请重推该任务以加密归档；以库为准继续跑", jobID)
+	case archiveUnparseable:
+		// 解析不出：SHA 不匹配警告已覆盖。
 	}
 }
 

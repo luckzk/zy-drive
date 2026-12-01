@@ -678,6 +678,16 @@ func (s *DesktopService) PushJobToAgent(ctx context.Context, jobID string) error
 	return s.app.PushJobToAgent(ctx, jobID)
 }
 
+// PushTaskBundleToAgent pushes one task to its Agent in a
+// single call — config plus the mounts it touches, credentials
+// included. It sends the plaintext per-task bundle
+// (agentapi.Bundle) to POST /api/bundles over the SSH tunnel,
+// authenticated by the Agent API token; no file, no passphrase.
+// The bundle is only ever pushed to the user's own Agent.
+func (s *DesktopService) PushTaskBundleToAgent(ctx context.Context, jobID string) error {
+	return s.app.PushTaskBundleToAgent(ctx, jobID)
+}
+
 // TriggerAgentJob pushes a job's latest config to its Agent and
 // starts it there immediately.
 func (s *DesktopService) TriggerAgentJob(ctx context.Context, jobID string) error {

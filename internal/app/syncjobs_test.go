@@ -576,3 +576,258 @@ func TestPreviewMirrorDeleteGateTrips(t *testing.T) {
 		t.Fatalf("confirmed run must delete the stale files")
 	}
 }
+
+// TestEffectiveDstRef (v0.33.0): the Copy default-target
+// resolution, without any provider involved. A picked DstRef
+// always wins; Copy falls back to the current folder; Mirror /
+// bidirectional never consult DstCurrentRef — an empty DstRef
+// there still means the mount root.
+func TestEffectiveDstRef(t *testing.T) {
+	cases := []struct {
+		name string
+		job  *domain.SyncJob
+		want string
+	}{
+		{"picked wins", &domain.SyncJob{Direction: domain.DirectionCopy, DstRef: "/picked", DstCurrentRef: "/current"}, "/picked"},
+		{"copy default", &domain.SyncJob{Direction: domain.DirectionCopy, DstCurrentRef: "/current"}, "/current"},
+		{"copy neither", &domain.SyncJob{Direction: domain.DirectionCopy}, ""},
+		{"mirror ignores current", &domain.SyncJob{Direction: domain.DirectionMirror, DstCurrentRef: "/current"}, ""},
+		{"bidirectional ignores current", &domain.SyncJob{Direction: domain.DirectionBidirectional, DstCurrentRef: "/current"}, ""},
+		{"nil job", nil, ""},
+	}
+	for _, tc := range cases {
+		if got := EffectiveDstRef(tc.job); got != tc.want {
+			t.Errorf("%s: EffectiveDstRef = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// writeDated writes content under dir/name and pins its mtime, so
+// two copies compare equal under CompareSizeTime.
+func writeDated(t *testing.T, dir, name, content string, mtime time.Time) {
+	t.Helper()
+	full := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatalf("mkdir for %s: %v", full, err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", full, err)
+	}
+	if err := os.Chtimes(full, mtime, mtime); err != nil {
+		t.Fatalf("chtimes %s: %v", full, err)
+	}
+}
+
+// TestPreviewCopyDefaultTargetShallow (v0.33.0): a Copy job whose
+// target was never picked previews against the right pane's
+// current folder, scanned one level only. The top-level file
+// that already matches plans nothing; the nested file that
+// already matches plans as a fresh upload — a shallow snapshot
+// has no counterpart for it — and the target-only nested file is
+// never a delete (Copy never deletes). TargetFileCount counts
+// only the top level (1: the top file; the subdirectory is not a
+// file).
+func TestPreviewCopyDefaultTargetShallow(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+
+	mtime := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	writeDated(t, srcDir, "top.txt", "top", mtime)
+	writeDated(t, srcDir, filepath.Join("sub", "nested.txt"), "nested", mtime)
+	writeDated(t, dstDir, "top.txt", "top", mtime)
+	writeDated(t, dstDir, filepath.Join("sub", "nested.txt"), "nested", mtime)
+	writeDated(t, dstDir, filepath.Join("sub", "other.txt"), "other", mtime)
+
+	job := &domain.SyncJob{
+		ID: "j-copy-default", Name: "copy default",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "", DstCurrentRef: "local://" + dstDir,
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal,
+	}
+	plan, err := a.PreviewJob(ctx, job)
+	if err != nil {
+		t.Fatalf("PreviewJob: %v", err)
+	}
+	if len(plan.Items) != 1 || plan.Items[0].Path != "/sub/nested.txt" || plan.Items[0].Action != domain.ActionUpload {
+		t.Fatalf("plan = %+v, want exactly one upload of /sub/nested.txt", plan.Items)
+	}
+	if plan.TargetFileCount != 1 {
+		t.Fatalf("TargetFileCount = %d, want 1 (top level only)", plan.TargetFileCount)
+	}
+	if plan.HasDeletes || plan.DeleteCount != 0 {
+		t.Fatalf("copy plan must carry no deletes, got %+v", plan)
+	}
+	// The run executes the same plan into the same default
+	// target: the nested file lands, the target-only file
+	// survives, and the top-level file is untouched.
+	run, err := a.RunJob(ctx, job, plan)
+	if err != nil {
+		t.Fatalf("RunJob: %v", err)
+	}
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v, want completed", run.Status)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "sub", "other.txt")); err != nil {
+		t.Fatalf("target-only file must survive a copy run: %v", err)
+	}
+}
+
+// TestPreviewCopyExplicitTargetDeep (v0.33.0): the same tree, but
+// the target was explicitly picked — DstCurrentRef (a different,
+// emptier folder) is ignored and the full recursive scan applies,
+// so the nested file that already matches plans nothing and the
+// preview is empty. TargetFileCount proves the deep scan saw the
+// nested files (3).
+func TestPreviewCopyExplicitTargetDeep(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+
+	mtime := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	otherDir := t.TempDir()
+	writeDated(t, srcDir, "top.txt", "top", mtime)
+	writeDated(t, srcDir, filepath.Join("sub", "nested.txt"), "nested", mtime)
+	writeDated(t, dstDir, "top.txt", "top", mtime)
+	writeDated(t, dstDir, filepath.Join("sub", "nested.txt"), "nested", mtime)
+	writeDated(t, dstDir, filepath.Join("sub", "other.txt"), "other", mtime)
+
+	job := &domain.SyncJob{
+		ID: "j-copy-explicit", Name: "copy explicit",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "local://" + dstDir, DstCurrentRef: "local://" + otherDir,
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal,
+	}
+	plan, err := a.PreviewJob(ctx, job)
+	if err != nil {
+		t.Fatalf("PreviewJob: %v", err)
+	}
+	if len(plan.Items) != 0 {
+		t.Fatalf("identical sides must plan nothing, got %+v", plan.Items)
+	}
+	if plan.TargetFileCount != 3 {
+		t.Fatalf("TargetFileCount = %d, want 3 (deep scan saw the nested files)", plan.TargetFileCount)
+	}
+}
+
+// TestPreviewMirrorIgnoresDstCurrentRef (v0.33.0): Mirror with an
+// explicitly picked target never consults DstCurrentRef — the
+// plan is built against DstRef. The picked target holds keep.txt
+// (identical) and nothing else; the "current" folder is empty.
+// A plan built against the current folder would upload keep.txt
+// as well; the real plan uploads only the file the picked target
+// lacks.
+func TestPreviewMirrorIgnoresDstCurrentRef(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+
+	mtime := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	otherDir := t.TempDir()
+	writeDated(t, srcDir, "keep.txt", "keep", mtime)
+	writeDated(t, srcDir, "only-src.txt", "only", mtime)
+	writeDated(t, dstDir, "keep.txt", "keep", mtime)
+
+	job := &domain.SyncJob{
+		ID: "j-mirror-current", Name: "mirror current",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "local://" + dstDir, DstCurrentRef: "local://" + otherDir,
+		Direction: domain.DirectionMirror, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal,
+	}
+	plan, err := a.PreviewJob(ctx, job)
+	if err != nil {
+		t.Fatalf("PreviewJob: %v", err)
+	}
+	if len(plan.Items) != 1 || plan.Items[0].Path != "/only-src.txt" || plan.Items[0].Action != domain.ActionUpload {
+		t.Fatalf("plan = %+v, want exactly one upload of /only-src.txt", plan.Items)
+	}
+	if plan.TargetFileCount != 1 {
+		t.Fatalf("TargetFileCount = %d, want 1 (picked target only)", plan.TargetFileCount)
+	}
+}
+
+// TestSaveSyncJobMaterializesCopyDefaultTarget (v0.33.0): saving
+// a Copy job with no picked target stores the folder that was
+// current when it was saved as DstRef and clears the transient
+// field — the stored job is self-contained, so a later run
+// targets that same folder. Mirror keeps the old meaning: an
+// empty DstRef stays empty (mount root), and the transient field
+// is still cleared.
+func TestSaveSyncJobMaterializesCopyDefaultTarget(t *testing.T) {
+	a := newTestApp(t)
+
+	job := &domain.SyncJob{
+		Name:     "copy default",
+		SrcMount: domain.LocalMountID, SrcRef: "local:///tmp/src",
+		DstMount: domain.LocalMountID, DstRef: "", DstCurrentRef: "local:///tmp/dst",
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal,
+	}
+	saved, err := a.SaveSyncJob(job)
+	if err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	if saved.DstRef != "local:///tmp/dst" {
+		t.Fatalf("saved DstRef = %q, want the materialized current folder", saved.DstRef)
+	}
+	if saved.DstCurrentRef != "" {
+		t.Fatalf("saved DstCurrentRef = %q, want empty (transient)", saved.DstCurrentRef)
+	}
+	jobs := a.ListSyncJobs()
+	if len(jobs) != 1 || jobs[0].DstRef != "local:///tmp/dst" {
+		t.Fatalf("stored jobs = %+v, want one job with DstRef local:///tmp/dst", jobs)
+	}
+
+	// Mirror with an empty DstRef keeps the old meaning (mount
+	// root) and the transient field is still cleared. A cloud
+	// target is used here: a local target with an empty DstRef
+	// never validated, before this change either.
+	mirror := &domain.SyncJob{
+		Name:     "mirror default",
+		SrcMount: domain.LocalMountID, SrcRef: "local:///tmp/src",
+		DstMount: "m1", DstRef: "", DstCurrentRef: "/photos",
+		Direction: domain.DirectionMirror, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal,
+	}
+	savedMirror, err := a.SaveSyncJob(mirror)
+	if err != nil {
+		t.Fatalf("SaveSyncJob mirror: %v", err)
+	}
+	if savedMirror.DstRef != "" || savedMirror.DstCurrentRef != "" {
+		t.Fatalf("mirror saved DstRef=%q DstCurrentRef=%q, want both empty", savedMirror.DstRef, savedMirror.DstCurrentRef)
+	}
+}
+
+// TestValidateJobCopyDefaultTargetLocal (v0.33.0): ValidateJob
+// judges the effective target — a local Copy job with no picked
+// target validates against DstCurrentRef: a proper local:// ref
+// passes, a bare path fails, and the current folder equalling
+// the source fails as same-folder.
+func TestValidateJobCopyDefaultTargetLocal(t *testing.T) {
+	base := &domain.SyncJob{
+		ID: "j-validate-default", Name: "validate default",
+		SrcMount: domain.LocalMountID, SrcRef: "local:///tmp/src",
+		DstMount: domain.LocalMountID, DstRef: "", DstCurrentRef: "local:///tmp/dst",
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal,
+	}
+	if err := ValidateJob(base); err != nil {
+		t.Fatalf("copy with local current folder must validate: %v", err)
+	}
+	bad := *base
+	bad.DstCurrentRef = "/tmp/dst"
+	if err := ValidateJob(&bad); err == nil {
+		t.Fatal("a non-local:// target ref must be rejected")
+	}
+	same := *base
+	same.DstCurrentRef = "local:///tmp/src"
+	if err := ValidateJob(&same); err == nil {
+		t.Fatal("current folder equalling the source must be rejected as same-folder")
+	}
+}

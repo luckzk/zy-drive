@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,13 @@ type fakeExecutor struct {
 	ran      []string
 	upserted []domain.SyncJob
 	deleted  []string
+	// importDB / importDir turn ImportBundlePlain into a
+	// minimal real install for the /api/bundles tests: job rows
+	// land in the test DB and the raw bundle is archived to
+	// importDir/<jobID>.json (0600). Unset, it just records.
+	importDB  *cache.DB
+	importDir string
+	imported  []Bundle
 }
 
 func (f *fakeExecutor) RunNow(ctx context.Context, jobID string) (string, error) {
@@ -30,6 +38,41 @@ func (f *fakeExecutor) RunNow(ctx context.Context, jobID string) (string, error)
 
 func (f *fakeExecutor) JobUpserted(job domain.SyncJob) { f.upserted = append(f.upserted, job) }
 func (f *fakeExecutor) JobDeleted(jobID string)        { f.deleted = append(f.deleted, jobID) }
+
+// ImportBundlePlain records the bundle and, when importDB /
+// importDir are set, persists its jobs and archives the raw
+// bytes — enough for the handler test to assert the job is
+// really stored and the archive file really exists.
+func (f *fakeExecutor) ImportBundlePlain(bundle *Bundle, raw []byte) (*Bundle, error) {
+	f.imported = append(f.imported, *bundle)
+	if f.importDB != nil {
+		for i := range bundle.Jobs {
+			if err := f.importDB.SaveSyncJob(&bundle.Jobs[i]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if f.importDir != "" {
+		for _, j := range bundle.Jobs {
+			if err := os.WriteFile(filepath.Join(f.importDir, j.ID+".json"), raw, 0o600); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return bundle, nil
+}
+
+// bareExecutor implements only Executor, not BundleImporter:
+// an Agent build that predates the push endpoint. It embeds
+// nothing — embedding fakeExecutor would promote its
+// ImportBundlePlain method and defeat the point.
+type bareExecutor struct{}
+
+func (b *bareExecutor) RunNow(ctx context.Context, jobID string) (string, error) {
+	return "run-123", nil
+}
+func (b *bareExecutor) JobUpserted(job domain.SyncJob) {}
+func (b *bareExecutor) JobDeleted(jobID string)        {}
 
 func newTestServer(t *testing.T) (*Server, *cache.DB, *fakeExecutor) {
 	t.Helper()
@@ -264,5 +307,130 @@ func TestServerDeleteJobUsesFullCleanup(t *testing.T) {
 	}
 	if len(d.deletedJobs) != 1 || d.deletedJobs[0] != "job-1" {
 		t.Fatalf("DeleteJob calls = %v, want [job-1]", d.deletedJobs)
+	}
+}
+
+func pushBundle(t *testing.T) Bundle {
+	t.Helper()
+	return Bundle{
+		Version: 2, ExportedAt: time.Now().UTC(),
+		AgentName: "测试服务器", Scope: "task", TaskID: "job-push-1",
+		Mounts: []BundleMount{
+			{Mount: domain.Mount{ID: "mnt-a", DisplayName: "源桶", Provider: domain.ProviderS3},
+				Config:      map[string]string{"endpoint": "http://127.0.0.1:9", "region": "us-east-1", "bucket": "bkt-a"},
+				Credentials: BundleCredentials{AccessKey: "ak-a", SecretKey: "sk-a"}},
+			{Mount: domain.Mount{ID: "mnt-b", DisplayName: "目标桶", Provider: domain.ProviderS3},
+				Config:      map[string]string{"endpoint": "http://127.0.0.1:9", "region": "us-east-1", "bucket": "bkt-b"},
+				Credentials: BundleCredentials{AccessKey: "ak-b", SecretKey: "sk-b"}},
+		},
+		Jobs: []domain.SyncJob{{
+			ID: "job-push-1", Name: "推送任务", SrcMount: "mnt-a", DstMount: "mnt-b",
+			Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
+			Schedule: "daily 02:00", Enabled: true,
+		}},
+	}
+}
+
+func TestServerPushBundle(t *testing.T) {
+	srv, db, exec := newTestServer(t)
+	exec.importDB = db
+	exec.importDir = t.TempDir()
+	b := pushBundle(t)
+
+	// No token: 401, nothing imported.
+	rec := doReq(t, srv, http.MethodPost, "/api/bundles", "", b)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /api/bundles = %d, want 401", rec.Code)
+	}
+	if jobs, _ := db.ListSyncJobs(); len(jobs) != 0 {
+		t.Fatalf("jobs after unauthenticated push = %d, want 0", len(jobs))
+	}
+	// Wrong method: 405.
+	rec = doReq(t, srv, http.MethodGet, "/api/bundles", "test-token", nil)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/bundles = %d, want 405", rec.Code)
+	}
+	// Illegal bundle: taskId does not match the job.
+	bad := pushBundle(t)
+	bad.TaskID = "job-someone-else"
+	rec = doReq(t, srv, http.MethodPost, "/api/bundles", "test-token", bad)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched taskId POST = %d, body %s, want 400", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "error") {
+		t.Fatalf("400 body = %s, want a human error message", rec.Body.String())
+	}
+	// Illegal bundle: a RunOn=local job can never run on an Agent.
+	local := pushBundle(t)
+	local.Jobs[0].RunOn = domain.RunOnLocal
+	rec = doReq(t, srv, http.MethodPost, "/api/bundles", "test-token", local)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("local job POST = %d, want 400", rec.Code)
+	}
+	// Illegal job ID (path traversal): 400.
+	traversal := pushBundle(t)
+	traversal.Jobs[0].ID = "../evil"
+	traversal.TaskID = "../evil"
+	rec = doReq(t, srv, http.MethodPost, "/api/bundles", "test-token", traversal)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("traversal job ID POST = %d, want 400", rec.Code)
+	}
+
+	// Success: 201 + job name/id/mount count.
+	rec = doReq(t, srv, http.MethodPost, "/api/bundles", "test-token", b)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/bundles = %d, body %s, want 201", rec.Code, rec.Body.String())
+	}
+	var resp BundlePushResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.JobID != "job-push-1" || resp.JobName != "推送任务" || resp.MountCount != 2 {
+		t.Fatalf("push response = %+v, want job-push-1/推送任务/2 mounts", resp)
+	}
+	if len(exec.imported) != 1 || exec.imported[0].Jobs[0].ID != "job-push-1" {
+		t.Fatalf("executor imported = %v, want [job-push-1]", exec.imported)
+	}
+	// The job is really in the DB…
+	jobs, err := db.ListSyncJobs()
+	if err != nil || len(jobs) != 1 || jobs[0].ID != "job-push-1" {
+		t.Fatalf("jobs in DB = %+v, %v, want [job-push-1]", jobs, err)
+	}
+	// …the archive file really exists (0600, raw bytes)…
+	arch := filepath.Join(exec.importDir, "job-push-1.json")
+	st, err := os.Stat(arch)
+	if err != nil {
+		t.Fatalf("archive file missing: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("archive perm = %v, want 0600", st.Mode())
+	}
+	// …and the in-memory read cache sees the job without a restart.
+	rec = doReq(t, srv, http.MethodGet, "/api/jobs", "test-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs = %d", rec.Code)
+	}
+	var listed []JobResponse
+	if err := json.NewDecoder(rec.Body).Decode(&listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Job.ID != "job-push-1" {
+		t.Fatalf("listed jobs = %+v, want [job-push-1]", listed)
+	}
+}
+
+func TestServerPushBundleWithoutImporter(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	// Executor without the BundleImporter method: 503.
+	srv.SetExecutor(&bareExecutor{})
+	rec := doReq(t, srv, http.MethodPost, "/api/bundles", "test-token", pushBundle(t))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST without importer = %d, body %s, want 503", rec.Code, rec.Body.String())
+	}
+	// No executor at all: 503 too.
+	srv.SetExecutor(nil)
+	rec = doReq(t, srv, http.MethodPost, "/api/bundles", "test-token", pushBundle(t))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST without executor = %d, want 503", rec.Code)
 	}
 }

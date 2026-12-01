@@ -173,7 +173,6 @@ function OAuthCodeFlow({
   waiting,
   onCancelWait,
   genAuthLink,
-  generateLabel,
   generatePrimary,
   linkAt,
   authTest,
@@ -186,13 +185,15 @@ function OAuthCodeFlow({
   popupBlocked: boolean
   onOpenAuthUrl: () => void
   oauthBusy: boolean
-  oauthMsg: string | null
+  oauthMsg: { text: string; tone: 'info' | 'error' } | null
   waiting: boolean
   onCancelWait: () => void
   genAuthLink: () => void
-  // One-click card: the same button, relabelled as the card's
-  // primary action ("打开浏览器授权").
-  generateLabel?: string
+  // generatePrimary: the one-click card's primary action gets the
+  // green button. The label is always "生成授权链接" in every
+  // flow — the error copy and the step guides all name that
+  // button, so relabelling it here would strand the user looking
+  // for a button that does not exist (2026-11-30 report).
   generatePrimary?: boolean
   // linkAt: when the current link was minted (ms epoch); the
   // code lives 10 minutes and is single-use.
@@ -207,7 +208,7 @@ function OAuthCodeFlow({
     <>
       <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
         <button className={generatePrimary ? 'btn-primary' : 'btn'} disabled={oauthBusy} onClick={genAuthLink}>
-          {oauthBusy ? '生成中…' : (generateLabel ?? '生成授权链接')}
+          {oauthBusy ? '生成中…' : '生成授权链接'}
         </button>
         {authUrl && (
           <button className="btn" onClick={onOpenAuthUrl}>
@@ -236,14 +237,6 @@ function OAuthCodeFlow({
           已打开授权页：等你在浏览器里点允许，拿到 code 会自动换 Token、自动测试连接。
         </div>
       )}
-      {oauthMsg && <div className="notice-box">{oauthMsg}</div>}
-      {exchangeRetryable && (
-        <div style={{ display: 'flex', gap: 8, margin: '12px 0' }}>
-          <button className="btn-primary" disabled={oauthBusy} onClick={onRetryExchange}>
-            重新换取（不用重新授权）
-          </button>
-        </div>
-      )}
       {authTest !== 'idle' && (
         <div className={authTest === 'passed' ? 'success-box' : authTest === 'failed' ? 'error-box' : 'notice-box'}>
           {authTest === 'testing' ? '正在测试连接…' : authTestMsg}
@@ -254,6 +247,18 @@ function OAuthCodeFlow({
               </button>
             </div>
           )}
+        </div>
+      )}
+      {/* v0.33.0: the flow message sits last, right above the
+          manual-paste entry (code box + 换取 Token) — an exchange
+          error used to render up top in a neutral box, far from
+          the button that failed. Errors are error-box (red). */}
+      {oauthMsg && <div className={oauthMsg.tone === 'error' ? 'error-box' : 'notice-box'}>{oauthMsg.text}</div>}
+      {exchangeRetryable && (
+        <div style={{ display: 'flex', gap: 8, margin: '12px 0' }}>
+          <button className="btn-primary" disabled={oauthBusy} onClick={onRetryExchange}>
+            重新换取（不用重新授权）
+          </button>
         </div>
       )}
     </>
@@ -331,7 +336,7 @@ export default function AddMountDialog({
   const [authUrl, setAuthUrl] = useState('')
   const [code, setCode] = useState('')
   const [oauthBusy, setOauthBusy] = useState(false)
-  const [oauthMsg, setOauthMsg] = useState<string | null>(null)
+  const [oauthMsg, setOauthMsg] = useState<{ text: string; tone: 'info' | 'error' } | null>(null)
   // In-component connection test (2026-11-25 redesign): after the
   // token lands, the auth component itself probes the root listing
   // and shows the result here. Next is only enabled when the test
@@ -778,7 +783,7 @@ export default function AddMountDialog({
         // misleading "链接已失效" (Dropbox one-click fix,
         // 2026-11-25). Full cancel only happens on dialog close.
         stopWaiting(false)
-        setOauthMsg('等了 5 分钟，浏览器还没有跳回（可能本机回调端口被挡住了）：请点下面的“手动粘贴”，复制地址栏里的 code 粘贴回来，点“换取 Token”。')
+        setOauthMsg({ text: '等了 5 分钟，浏览器还没有跳回（可能本机回调端口被挡住了）：请点下面的“手动粘贴”，复制地址栏里的 code 粘贴回来，点“换取 Token”。', tone: 'info' })
         return
       }
       void api
@@ -796,7 +801,7 @@ export default function AddMountDialog({
             void exchangeCode(res.code, state)
           } else if (res.status === 'error' || res.status === 'expired') {
             stopWaiting(false)
-            setOauthMsg(res.message || '浏览器没有跳回，请复制地址栏里的 code 粘贴到下面，点“换取 Token”。')
+            setOauthMsg({ text: res.message || '浏览器没有跳回，请复制地址栏里的 code 粘贴到下面，点“换取 Token”。', tone: 'info' })
           }
           // "waiting": keep polling.
         })
@@ -810,7 +815,7 @@ export default function AddMountDialog({
   const genAuthLink = async (id: string, secret: string) => {
     if (!provider || !isOAuthProvider(provider)) return
     if (!id.trim()) {
-      setOauthMsg('请先填 Client ID。')
+      setOauthMsg({ text: '请先填 Client ID。', tone: 'error' })
       return
     }
     // A previous link (other provider, or a retry) is dropped
@@ -866,7 +871,7 @@ export default function AddMountDialog({
       linkClientIdRef.current = id.trim()
       linkClientSecretRef.current = secret
       setLinkAt(Date.now())
-      setOauthMsg('已在浏览器里打开授权页：点允许后会自动跳回、自动换 Token、自动测试连接。')
+      setOauthMsg({ text: '已在浏览器里打开授权页：点允许后会自动跳回、自动换 Token、自动测试连接。', tone: 'info' })
       startWaiting(start.state)
       // One click is the whole flow: open the browser now. If the
       // popup is blocked, show the link + a manual open button
@@ -874,10 +879,10 @@ export default function AddMountDialog({
       const win = window.open(start.authUrl, '_blank', 'noopener')
       if (!win) {
         setPopupBlocked(true)
-        setOauthMsg('浏览器拦截了弹出窗口：请点下面的“在浏览器里打开”，授权后会自动跳回。')
+        setOauthMsg({ text: '浏览器拦截了弹出窗口：请点下面的“在浏览器里打开”，授权后会自动跳回。', tone: 'info' })
       }
     } catch (e) {
-      setOauthMsg(friendlyError(e))
+      setOauthMsg({ text: friendlyError(e), tone: 'error' })
     } finally {
       setOauthBusy(false)
     }
@@ -887,7 +892,7 @@ export default function AddMountDialog({
     if (!provider || !isOAuthProvider(provider)) return
     const useCode = (autoCode ?? code).trim()
     if (!useCode) {
-      setOauthMsg('请先粘贴授权码（code）。')
+      setOauthMsg({ text: '请先粘贴授权码（code）。', tone: 'error' })
       return
     }
     setOauthBusy(true)
@@ -917,7 +922,7 @@ export default function AddMountDialog({
       if (!tokens) throw new Error('换取 Token 失败。')
       setAccessToken(tokens.accessToken)
       if (tokens.refreshToken) setRefreshToken(tokens.refreshToken)
-      setOauthMsg(tokens.refreshToken ? 'Token 已换取成功（拿到 Refresh Token，长期有效）。' : 'Token 已换取成功（只拿到 Access Token，过期后需重新授权）。')
+      setOauthMsg({ text: tokens.refreshToken ? 'Token 已换取成功（拿到 Refresh Token，长期有效）。' : 'Token 已换取成功（只拿到 Access Token，过期后需重新授权）。', tone: 'info' })
       // Auto-test inside the auth component: the exchange just
       // filled the tokens — probe the root listing now, with the
       // fresh tokens, so the result shows here (step 2) and step
@@ -925,7 +930,7 @@ export default function AddMountDialog({
       await runAuthTest({ accessToken: tokens.accessToken, refreshToken: tokens.refreshToken ?? '' })
     } catch (e) {
       const msg = friendlyError(e)
-      setOauthMsg(msg)
+      setOauthMsg({ text: msg, tone: 'error' })
       // A network-kind failure leaves the code usable: offer one
       // retry in the main flow ("重新换取，不用重新授权"). A dead
       // code (used / expired / mismatched) or a bad client gets
@@ -1364,7 +1369,7 @@ export default function AddMountDialog({
           </div>
           <div className="field">
             <label>账号所在区</label>
-            <select className="input" value={pcloudRegion} onChange={(e) => setPcloudRegion(e.target.value)}>
+            <select className="select" value={pcloudRegion} onChange={(e) => setPcloudRegion(e.target.value)}>
               <option value="auto">自动（先试美区）</option>
               <option value="us">美国（api.pcloud.com）</option>
               <option value="eu">欧洲（eapi.pcloud.com）</option>
@@ -1721,7 +1726,6 @@ export default function AddMountDialog({
                   onRetest={() => void runAuthTest()}
                   exchangeRetryable={exchangeRetryable}
                   onRetryExchange={() => void exchangeCode()}
-                  generateLabel="打开浏览器授权"
                   generatePrimary
                 />
                 {manualFallback}
