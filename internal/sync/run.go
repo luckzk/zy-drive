@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -122,6 +124,13 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 		}
 		copies = append(copies, item)
 	}
+	// Create the destination parent directories before the
+	// parallel copies: a fresh destination tree has none of
+	// them, and a cloud Upload that resolves its parent fails
+	// the whole run on the first nested file without them
+	// (v0.42.0: an Agent run on 2026-12-01 failed 39 uploads
+	// to an empty /Drime tree on OneDrive this way).
+	r.ensureParentDirs(ctx, copies, dst)
 	if err := r.executeCopies(ctx, plan, copies, src, dst, srcMount, dstMount, run); err != nil {
 		run.Status = domain.RunFailed
 		run.Error = err.Error()
@@ -144,6 +153,66 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 	now := transfer.Now()
 	run.EndedAt = &now
 	return run, nil
+}
+
+// ensureParentDirs creates the destination parent directories of
+// every copy item before the parallel copies start (mkdir -p
+// semantics). A fresh destination tree has none of them yet, and a
+// cloud Upload that resolves its parent (OneDrive, Google Drive,
+// Dropbox, Box, pCloud, MEGA) fails the whole run on the first
+// nested file without them — v0.42.0: an Agent run on 2026-12-01
+// failed 39 uploads to an empty /Drime tree on OneDrive this way.
+// Single-level Mkdir is not enough: a driver's Mkdir resolves its
+// own parent first, so a three-level-missing chain needs the whole
+// chain built top-down.
+//
+// Best-effort, following the batch-upload precedent in
+// internal/app/transfers.go: Stat first (one call per directory in
+// the common case where they all exist), Mkdir only what is
+// provably missing; any failure is logged and left for Upload to
+// surface — the ensure step never fails the run itself. A
+// concurrent creator (another run, the user) racing the same new
+// folder is harmless: Mkdir is idempotent on every driver
+// (already-exists is success), and a stale Stat miss just makes
+// Upload find the directory already there.
+func (r *Runner) ensureParentDirs(ctx context.Context, copies []PlanItem, dst storage.Provider) {
+	// Collect every ancestor directory of every copy item's
+	// destination path. Conflict copies land in the same
+	// directory as the item (ConflictCopyName only renames the
+	// file), so item.Path covers them too.
+	dirs := map[string]struct{}{}
+	for _, item := range copies {
+		for dir := path.Dir(item.Path); dir != "" && dir != "." && dir != "/"; dir = path.Dir(dir) {
+			dirs[dir] = struct{}{}
+		}
+	}
+	if len(dirs) == 0 {
+		return
+	}
+	// Shallowest first, so a parent exists before its child is
+	// created; lexicographic order keeps the sequence stable.
+	ordered := make([]string, 0, len(dirs))
+	for dir := range dirs {
+		ordered = append(ordered, dir)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		di, dj := strings.Count(ordered[i], "/"), strings.Count(ordered[j], "/")
+		if di != dj {
+			return di < dj
+		}
+		return ordered[i] < ordered[j]
+	})
+	for _, dir := range ordered {
+		if _, err := dst.Stat(ctx, dir); err == nil {
+			continue
+		} else if !storage.IsNotFound(err) {
+			log.Printf("sync: parent check %s: %v (continuing; Upload will report)", dir, err)
+			continue
+		}
+		if err := dst.Mkdir(ctx, dir); err != nil {
+			log.Printf("sync: create parent dir %s: %v (continuing; Upload will report)", dir, err)
+		}
+	}
 }
 
 // executeCopies runs the copy items in parallel up to the
