@@ -6,27 +6,25 @@
 // a folder" step, and navigation never resets the choice. Local
 // folders use the 'local' pseudo-mount with 'local://<abs path>' refs.
 //
-// Selection has TWO levels, kept visibly apart:
-//   - Single-select root (v0.8.0): single-click a row — pale green
-//     fill + left brand edge, no check mark (the checkbox tick is
-//     the only check mark in the pane, 2026-11-27: two check marks
-//     on one row were indistinguishable) — that row (or the
-//     browsed folder when nothing is picked) is the sync root.
-//   - Multi-select (v0.8.3): the checkbox on a row — tick + pale
-//     blue-grey fill — adds the entry to this side's batch list.
-//     Folder entries are recursive (contain all contents). At
-//     creation time each multi-selected entry becomes its own sync
-//     job (SyncJob is single-source / single-target), so a batch
-//     is N jobs sharing the other side's root; when both sides
-//     multi-select, the batch is the cartesian product. The
-//     checkbox never fights the row click: clicking the box only
-//     toggles multi-select, clicking the row only picks the root.
+// Selection（v0.50.0）：复选框已拿掉，选中态就是行本身的绿
+// 色高亮（.pane-row.selected：淡绿底 + 左侧品牌绿边，复用
+// 全站的 --selected）——
+//   - 单击一行：选中它作为同步根目录，并取消其他选中；
+//   - 按住 Ctrl（Mac 上 Cmd 也行）点：把这行加进/移出多选，
+//     其他选中不动；再点一次取消；
+//   - Shift 点：连选上次点到的行到这一行之间的全部行；
+//   - “全选本页”按钮：本页行全进/全出多选。
+// 单选根与多选共用同一套绿色选中态，不再用颜色区分两者：
+// 多选的每一项都会生成一个任务（见 SyncJobs 批量创建），
+// 而单选根就是多选为空时的那一个任务——“选中的行”这个概
+// 念本身就是一致的。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Mount, Node } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { formatSize } from '../lib/format'
 import { Skeleton, staggerStyle } from './motion'
 import { FileTypeIcon, OpenedFolderIcon } from './icons'
+import SearchableSelect from './SearchableSelect'
 
 interface Crumb {
   name: string
@@ -181,23 +179,45 @@ export default function DualPane({
     }
   }
 
+  // SearchableSelect 输字时也会调 onChange（筛选项），只有值
+  // 是已知的网盘/本地、且与当前不同时才算真的换了端点。
+  const commitEndpoint = (v: string) => {
+    if (v === endpoint) return
+    if (v === 'local' || mounts.some((m) => m.id === v)) pickEndpoint(v)
+  }
+
   const goLocal = () => {
     const p = localInput.trim() || '/'
     setLocalAbs(p.startsWith('/') ? p : `/${p}`)
     setSelectedRef(null)
   }
 
-  // Single click selects a row (file or folder) as the sync root.
+  // Single click selects a row (file or folder) as the sync root
+  // and clears any multi-select: one click = one selection.
   // Double-click on a folder still enters it (and clears the row
   // selection: the folder just entered becomes the root).
-  const selectRow = (n: Node) => {
-    lastAnchorRef.current = rowRefOf(n)
-    if (endpoint === 'local') {
-      const p = localAbs === '/' ? `/${n.name}` : `${localAbs}/${n.name}`
-      setSelectedRef(`local://${p}`)
-    } else {
-      setSelectedRef(refOf(n))
+  const selectSingle = (n: Node) => {
+    const r = rowRefOf(n)
+    lastAnchorRef.current = r
+    setSelectedRef(r)
+    setMulti([])
+  }
+
+  // Row click (v0.50.0): plain click = single-select the row as
+  // the sync root (clears other selections); Ctrl or Cmd+click
+  // toggles just this row in the multi-select; Shift+click adds
+  // the range from the last clicked row. Mac 上 Ctrl+点会触发右
+  // 键菜单，所以 Cmd（metaKey）也要认，两边行为一致。
+  const handleRowClick = (n: Node, e: React.MouseEvent) => {
+    if (e.shiftKey) {
+      toggleRow(n, true)
+      return
     }
+    if (e.ctrlKey || e.metaKey) {
+      toggleRow(n, false)
+      return
+    }
+    selectSingle(n)
   }
 
   // The full ref of a row, for multi-select identity: local rows
@@ -205,11 +225,11 @@ export default function DualPane({
   const rowRefOf = (n: Node): string =>
     endpoint === 'local' ? `local://${localAbs === '/' ? `/${n.name}` : `${localAbs}/${n.name}`}` : refOf(n)
 
-  // Multi-select toggle (checkbox click only — the row click never
-  // reaches here, so the two never fight). Shift-click selects the
-  // whole range between the last clicked row and this one, on the
-  // current page. A folder entry is recursive: it contains all
-  // its contents, stated in the summary line and the row title.
+  // Multi-select toggle (v0.50.0: Ctrl/Cmd+click a row toggles
+  // just that row; Shift+click adds the range — the checkbox is
+  // gone, the row itself is the control). A folder entry is
+  // recursive: it contains all its contents, stated in the
+  // summary line and the row title.
   const toggleRow = (n: Node, shiftKey: boolean) => {
     const rowRef = rowRefOf(n)
     if (shiftKey && lastAnchorRef.current) {
@@ -242,7 +262,6 @@ export default function DualPane({
   // what the sync root is for).
   const pageEntries = nodes.map((n) => ({ ref: rowRefOf(n), label: n.name }))
   const allPageSelected = nodes.length > 0 && nodes.every((n) => multi.some((m) => m.ref === rowRefOf(n)))
-  const somePageSelected = nodes.some((n) => multi.some((m) => m.ref === rowRefOf(n)))
   const toggleAllPage = () => {
     if (allPageSelected) {
       setMulti((prev) => prev.filter((m) => !pageEntries.some((p) => p.ref === m.ref)))
@@ -268,14 +287,23 @@ export default function DualPane({
     <div className="pane">
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
         <strong>{label}</strong>
-        <select className="select" style={{ flex: 1 }} value={endpoint} onChange={(e) => pickEndpoint(e.target.value)}>
-          {mounts.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.displayName}（{m.provider}）
-            </option>
-          ))}
-          <option value="local">本地文件夹</option>
-        </select>
+        {/* 端点选择框（v0.50.0）：Drime 样式的 SearchableSelect
+            （输入框 + 自定义下拉卡片），不再用原生 <select>——
+            原生下拉弹出的列表是浏览器默认样式，改不掉。showLabel：
+            框里显示网盘名，不显示 mount-xxx 机器 id。 */}
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <SearchableSelect
+            value={endpoint}
+            onChange={commitEndpoint}
+            options={[
+              ...mounts.map((m) => ({ value: m.id, label: `${m.displayName}（${m.provider}）`, keywords: m.provider })),
+              { value: 'local', label: '本地文件夹', keywords: 'local 本地' },
+            ]}
+            placeholder="选择网盘，输字可筛"
+            showLabel
+            ariaLabel={`${label}网盘`}
+          />
+        </div>
       </div>
 
       {endpoint === 'local' ? (
@@ -329,24 +357,15 @@ export default function DualPane({
       </p>
 
       {/* Multi-select bar: select-all-this-page + the batch list.
-          Shown even when empty, so the checkbox column is not a
-          mystery: the copy says what it is for. */}
+          "全选本页" is a plain button now (v0.50.0: no checkboxes
+          left in this pane) — it toggles the current page's rows
+          in/out of the multi-select. */}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
-        <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 12, cursor: nodes.length === 0 ? 'default' : 'pointer' }}>
-          <input
-            type="checkbox"
-            className="row-checkbox"
-            checked={allPageSelected}
-            ref={(el) => {
-              if (el) el.indeterminate = !allPageSelected && somePageSelected
-            }}
-            disabled={nodes.length === 0}
-            onChange={toggleAllPage}
-          />
-          全选本页
-        </label>
+        <button className="btn btn-sm" disabled={nodes.length === 0} onClick={toggleAllPage} aria-pressed={allPageSelected}>
+          {allPageSelected ? '取消全选' : '全选本页'}
+        </button>
         <span className="muted" style={{ fontSize: 12 }}>
-          勾选复选框多选，Shift 连选；文件夹包含其下全部内容
+          单击选中一行，按住 Ctrl 或 Cmd 点多选，Shift 连选；文件夹包含其下全部内容
         </span>
       </div>
       {multi.length > 0 && (
@@ -406,39 +425,25 @@ export default function DualPane({
             const rowRef = endpoint === 'local' ? `local://${localAbs === '/' ? `/${n.name}` : `${localAbs}/${n.name}`}` : refOf(n)
             const selected = selectedRef === rowRef
             const isMulti = multi.some((m) => m.ref === rowRef)
+            // v0.50.0: one green selected state for both the sync
+            // root and multi-selected rows — a row is green when
+            // it is the root, in the multi-select, or both.
+            const isSelected = selected || isMulti
             return (
               <div
                 key={refOf(n)}
-                className={`pane-row stagger-item${selected ? ' selected' : ''}${isMulti ? ' multiselected' : ''}`}
+                className={`pane-row stagger-item${isSelected ? ' selected' : ''}`}
                 style={staggerStyle(i)}
                 role="option"
-                aria-selected={selected}
+                aria-selected={isSelected}
                 title={
                   n.isDir
-                    ? '单击选中这个文件夹作为同步根目录；勾选复选框加入多选（包含子文件夹）；双击进入'
-                    : '单击选中这个文件作为同步根目录；勾选复选框加入多选'
+                    ? '单击选中这个文件夹作为同步根目录（取消其他选中）；按住 Ctrl 或 Cmd 点加入多选（包含子文件夹）；双击进入'
+                    : '单击选中这个文件作为同步根目录（取消其他选中）；按住 Ctrl 或 Cmd 点加入多选'
                 }
-                onClick={() => selectRow(n)}
+                onClick={(e) => handleRowClick(n, e)}
                 onDoubleClick={() => enterFolder(n)}
               >
-                {/* The checkbox only toggles multi-select (its click
-                    never reaches the row, so it cannot also pick
-                    the sync root). Its visual state (tick + pale
-                    blue-grey row fill) is deliberately different
-                    from the single-select root (pale green + left
-                    brand edge, no check mark). */}
-                <input
-                  type="checkbox"
-                  className="row-checkbox"
-                  checked={isMulti}
-                  aria-label={`多选 ${n.name}`}
-                  title={n.isDir ? '加入多选（包含子文件夹）' : '加入多选'}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    toggleRow(n, e.shiftKey)
-                  }}
-                  onChange={() => undefined}
-                />
                 <span className="file-icon" aria-hidden>
                   <FileTypeIcon name={n.name} isDir={n.isDir} />
                 </span>

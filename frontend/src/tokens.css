@@ -588,8 +588,9 @@ button {
 .file-table tbody tr:hover { background: var(--card); }
 .file-table tbody tr.selected { background: var(--selected); }
 /* 勾选进批量集合的行（v0.15.0）：淡蓝底，与单选的淡绿严格区分——
-   复用 DualPane .pane-row.multiselected 的色值（浅色 #eef4ff /
-   深色 #1c2733），一眼分清“选中看详情”和“勾选进批量”。 */
+   色值浅色 #eef4ff / 深色 #1c2733，一眼分清“选中看详情”和
+   “勾选进批量”。只用于文件浏览页的 FileTable；同步任务的
+   DualPane 自 v0.50.0 起不再有复选框与蓝底多选态。 */
 .file-table tbody tr.checked { background: #eef4ff; }
 .file-table tbody tr.checked:hover { background: #e3edff; }
 .file-table tbody tr.checked.selected { background: #e6f7ec; }
@@ -820,25 +821,14 @@ button {
   padding: 8px; border-radius: 8px; cursor: pointer; font-size: 14px;
 }
 .pane-row:hover { background: var(--card); }
-/* Selected row: pale green fill + a brand-green inset edge + a
-   check mark (see DualPane). The fill alone was too quiet: the
-   inset edge is what makes the selection readable at a glance.
-   The class existed in CSS before but nothing ever applied it —
-   DualPane now wires single-click selection to it. */
+/* Selected row (v0.50.0): pale green fill + a brand-green inset
+   edge — the one selected state for both the sync root and
+   multi-selected rows (Ctrl/Cmd+click). The fill alone was too
+   quiet: the inset edge is what makes the selection readable at
+   a glance. The checkbox + pale blue-grey multi state from
+   v0.8.3 is gone: the user asked for the green state only. */
 .pane-row.selected { background: var(--selected); box-shadow: inset 2px 0 0 var(--brand); }
 .pane-row.selected:hover { background: var(--selected); }
-/* Multi-select (v0.8.3): checkbox tick + a pale blue-grey fill,
-   deliberately different from the single-select root (pale green
-   + left brand edge + check mark) — the user must never confuse
-   "which items are in the batch" with "which folder is the sync
-   root". A row can be both: multi-selected AND the sync root, and
-   then it shows both (green edge + blue-grey fill + both marks).
-   The per-row checkbox is a plain 16px native checkbox, aligned
-   with the row text. */
-.pane-row.multiselected { background: #eef4ff; }
-.pane-row.multiselected:hover { background: #e3edff; }
-.pane-row.multiselected.selected { background: #e6f7ec; }
-.pane-row .row-checkbox { flex-shrink: 0; width: 16px; height: 16px; accent-color: var(--brand); cursor: pointer; }
 .plan-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; padding: 8px 12px; }
 .plan-list .plan-row { display: flex; gap: 8px; font-size: 13px; padding: 3px 0; }
 .plan-list .plan-row .path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -962,9 +952,6 @@ button {
 [data-theme='dark'] .nav-item.active { background: var(--selected); }
 [data-theme='dark'] .file-table tbody tr.selected,
 [data-theme='dark'] .pane-row.selected { background: var(--selected); }
-[data-theme='dark'] .pane-row.multiselected { background: #1c2733; }
-[data-theme='dark'] .pane-row.multiselected:hover { background: #22303d; }
-[data-theme='dark'] .pane-row.multiselected.selected { background: #1d3325; }
 [data-theme='dark'] .file-table tbody tr.checked { background: #1c2733; }
 [data-theme='dark'] .file-table tbody tr.checked:hover { background: #22303d; }
 [data-theme='dark'] .file-table tbody tr.checked.selected { background: #1d3325; }

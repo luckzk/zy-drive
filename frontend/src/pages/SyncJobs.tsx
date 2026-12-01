@@ -1016,8 +1016,8 @@ function SyncJobEditor({
         {isBatch && ` · 多选批量：将创建 ${batchCount} 个任务（源 ${srcMulti.length > 0 ? `${srcMulti.length} 项` : '根目录'} × 目标 ${dstMulti.length > 0 ? `${dstMulti.length} 项` : '根目录'}）`}
       </p>
       <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
-        单击一行选中它作为同步根目录（文件或文件夹都可以；目标选单个文件时，源也须是单个文件，即文件对文件同步）；双击文件夹进入，点面包屑回到当前文件夹。两边各自独立选。
-        勾选复选框可多选（Shift 连选、全选本页）：每项生成一个任务，文件夹包含其下全部内容，单个文件只同步该文件。
+        单击一行选中它作为同步根目录（文件或文件夹都可以；目标选单个文件时，源也须是单个文件，即文件对文件同步），会取消其他选中；按住 Ctrl 或 Cmd 点一行加选/取消（Shift 连选、点“全选本页”全选）。双击文件夹进入，点面包屑回到当前文件夹。两边各自独立选。
+        多选时每项生成一个任务，文件夹包含其下全部内容，单个文件只同步该文件。
       </p>
       {dstIsRoot && (
         <div className="error-box" role="alert" style={{ marginTop: 12 }}>

@@ -1458,10 +1458,16 @@ try {
     await page.waitForTimeout(400)
     const batchBar = await page.evaluate(() => {
       const body = document.body.textContent ?? ''
+      // v0.33.0 起批量栏按钮是纯图标按钮（只有 title / aria-label，
+      // 没有文字），不能再按 textContent 判——那样 hasDownload /
+      // hasCopy 恒为 false，后面“下载后选择被清空”的假设也不成立，
+      // 再点一次复选框反而取消勾选、批量栏消失（v0.50.0 修）。
+      const btnByLabel = (label) =>
+        [...document.querySelectorAll('button')].some((b) => b.getAttribute('aria-label') === label)
       return {
         hasCount: body.includes('已选 1 个'),
-        hasDownload: [...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === '下载到默认文件夹'),
-        hasCopy: [...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === '复制到…'),
+        hasDownload: btnByLabel('下载到默认文件夹'),
+        hasCopy: btnByLabel('复制到…'),
         hasOldNote: body.includes('尚未接入'),
       }
     })
@@ -2448,6 +2454,15 @@ try {
       return cards
     })
     console.log('mount switch inventory:', JSON.stringify(switchInventory))
+    // v0.50.0：挂载开关自 v0.26.0 起在设置 → 挂载专页，侧栏卡片
+    // 上早没开关了；下面 b/c 两段的前提不存在时记一条过期失败、
+    // 跳过 b/c，只跑后面与开关无关的 d) 退出对话框。b/c 改到
+    // 设置页重写是另案，不在本版做。
+    const sidebarHasSwitches = switchInventory.some((c) => c.hasSwitch)
+    if (!sidebarHasSwitches) {
+      failures.push('2z 已过期：侧栏卡片上没有挂载开关（开关自 v0.26.0 起在设置 → 挂载专页），b/c 两段跳过，需改到设置页重写')
+    }
+    if (sidebarHasSwitches) {
     const expectSwitch = ['m-db', 'm-dr', 'm-od', 'm-long']
     const expectNoSwitch = ['m-s3', 'm-s3aws', 'm-drime', 'm-local']
     for (const id of expectSwitch) {
@@ -2535,6 +2550,7 @@ try {
     } catch {
       failures.push('清掉失败探针后 OneDrive 卡片没有回到“已挂载”')
     }
+    } // end if (sidebarHasSwitches)
     // d) 退出对话框：两轮——全传完；还剩 2 个。
     await page.evaluate(() => {
       window.__stubExitState = { dirtyCount: 2, dirtyBytes: 2048, openFiles: 1 }
@@ -2669,9 +2685,10 @@ try {
   if (!restored.includes('.DS_Store') || !restored.includes('node_modules/')) failures.push('点“恢复默认”后默认规则没有回来')
 
   // 3c. 双栏点选（VISUAL_MOUNTS 才有网盘可点）：单击一行即选中，
-  // 选中行有明显选中态（绿底 + 左绿边；对勾只留左侧复选框那一个，
-  // 选中行本身不再画右侧对勾），两栏各自独立；双栏上方回显的
-  // 源/目标路径就是选中的路径；双击文件夹进入后，根目录变为进入的文件夹。
+  // 选中行有明显选中态（绿底 + 左绿边），两栏各自独立；双栏上方
+  // 回显的源/目标路径就是选中的路径；双击文件夹进入后，根目录
+  // 变为进入的文件夹。复选框已拿掉（v0.50.0）：多选走 Ctrl/Cmd
+  // 点行，见 3c2。
   if (process.env.VISUAL_MOUNTS) {
     const srcPane = page.locator('.dual-panes .pane').first()
     await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).click()
@@ -2708,52 +2725,54 @@ try {
     if (enterCheck.stillSelected) failures.push('双击进入文件夹后旧的选中行还留在选中态（进入后应以进入的文件夹为根）')
     await page.screenshot({ path: path.join(SHOTS, '03d-sync-enter-folder.png') })
 
-    // 3c2. 双栏多选（v0.8.3）：复选框多选、已选数量与清单、清空
-    // 选择、Shift 连选、全选本页；多选态（复选框打勾 + 淡底）
-    // 必须与单选根（绿底 + 左绿边 + 勾选标记）区分开；点复选
-    // 框不能同时把行选成同步根。批量创建：每项一个任务。
+    // 3c2. 双栏多选（v0.50.0）：复选框已拿掉，选中态就是行本身
+    // 的绿色高亮（.pane-row.selected：淡绿底 + 左绿边）——单选
+    // 根与多选共用同一套绿态。Ctrl 点行加选/取消，Shift 点连
+    // 选，“全选本页”是按钮。Ctrl 点只应动多选，不应动单选根
+    // （回显的源路径仍是进入的文件夹）。批量创建：每项一个任务。
     const multiState = () =>
       page.evaluate(() => {
         const panes = [...document.querySelectorAll('.dual-panes .pane')]
         const src = panes[0]
         const rows = [...(src?.querySelectorAll('.pane-row') ?? [])]
-        const multi = rows.filter((r) => r.classList.contains('multiselected'))
+        const multi = rows.filter((r) => r.classList.contains('selected'))
         const text = src?.textContent ?? ''
         const first = multi[0] ? getComputedStyle(multi[0]) : null
+        const echo = document.querySelector('.sync-sel-echo')?.textContent ?? ''
         return {
           count: multi.length,
           summary: /已选 \d+ 项/.test(text) ? (text.match(/已选 \d+ 项/) ?? [''])[0] : null,
           names: multi.map((r) => r.textContent ?? ''),
-          selectedRows: rows.filter((r) => r.classList.contains('selected')).length,
           bg: first?.backgroundColor ?? null,
           hasGreenEdge: first ? first.boxShadow.includes('86, 225, 108') : false,
+          echo,
         }
       })
-    // 勾两项：行程.pdf、预算.xlsx。
-    await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).locator('.row-checkbox').click()
+    // Ctrl 点两项：行程.pdf、预算.xlsx。
+    await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).click({ modifiers: ['Control'] })
     await page.waitForTimeout(300)
-    await srcPane.locator('.pane-row', { hasText: '预算.xlsx' }).locator('.row-checkbox').click()
+    await srcPane.locator('.pane-row', { hasText: '预算.xlsx' }).click({ modifiers: ['Control'] })
     await page.waitForTimeout(300)
     let ms = await multiState()
     console.log('multi 2:', JSON.stringify(ms))
-    if (ms.count !== 2) failures.push(`勾了 2 个复选框，多选应为 2 项，实测 ${ms.count}`)
+    if (ms.count !== 2) failures.push(`Ctrl 点了 2 行，多选应为 2 项，实测 ${ms.count}`)
     if (ms.summary !== '已选 2 项') failures.push(`多选 2 项后清单应显示“已选 2 项”，实测 ${JSON.stringify(ms.summary)}`)
     if (!ms.names.some((n) => n.includes('行程.pdf')) || !ms.names.some((n) => n.includes('预算.xlsx'))) {
       failures.push(`多选清单里应有“行程.pdf”和“预算.xlsx”，实测 ${JSON.stringify(ms.names)}`)
     }
-    if (ms.selectedRows !== 0) failures.push('点复选框后行被选成了同步根（复选框只应多选，不应动单选根）')
-    if (ms.bg !== 'rgb(238, 244, 255)') failures.push(`多选行底色应为淡蓝灰 rgb(238, 244, 255)，与单选根的淡绿区分开，实测 ${ms.bg}`)
-    if (ms.hasGreenEdge) failures.push('多选行不应有单选根的左绿边（两者必须区分开）')
-    // Shift 连选：上次勾的是预算.xlsx，Shift 点封面.png，
+    if (ms.bg !== 'rgb(240, 253, 244)') failures.push(`多选行底色应为淡绿 rgb(240, 253, 244)，与单选根同一套绿态，实测 ${ms.bg}`)
+    if (!ms.hasGreenEdge) failures.push('多选行应有左绿边（与单选根同一套绿态）')
+    if (!ms.echo.includes('照片')) failures.push(`Ctrl 点只应动多选，单选根（进入的“照片”文件夹）不应变，实测回显 ${JSON.stringify(ms.echo)}`)
+    // Shift 连选：上次点的是预算.xlsx，Shift 点封面.png，
     // 应连选预算.xlsx、分享.pptx、封面.png，加上行程.pdf 共 4 项。
-    await srcPane.locator('.pane-row', { hasText: '封面.png' }).locator('.row-checkbox').click({ modifiers: ['Shift'] })
+    await srcPane.locator('.pane-row', { hasText: '封面.png' }).click({ modifiers: ['Shift'] })
     await page.waitForTimeout(300)
     ms = await multiState()
     console.log('multi shift:', JSON.stringify(ms))
     if (ms.count !== 4) failures.push(`Shift 连选后多选应为 4 项，实测 ${ms.count}`)
     if (ms.summary !== '已选 4 项') failures.push(`Shift 连选后清单应显示“已选 4 项”，实测 ${JSON.stringify(ms.summary)}`)
     // 全选本页：13 行全选（v0.14.0：桩列表多了 说明.md，从 12 变 13）。
-    await srcPane.locator('label', { hasText: '全选本页' }).click()
+    await srcPane.getByRole('button', { name: '全选本页', exact: true }).click()
     await page.waitForTimeout(300)
     ms = await multiState()
     console.log('multi select-all:', JSON.stringify(ms))
@@ -2764,11 +2783,20 @@ try {
     ms = await multiState()
     if (ms.count !== 0) failures.push(`点“清空选择”后多选应为 0 项，实测 ${ms.count}`)
     if (ms.summary !== null) failures.push('点“清空选择”后“已选 N 项”清单还显示着')
-    // 批量创建：再勾 2 项（行程.pdf、预算.xlsx），填任务名，
-    // 点“创建 2 个任务”，列表里应出现 2 个任务（每项一个）。
-    await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).locator('.row-checkbox').click()
+    // 再 Ctrl 点一次是取消：点行程.pdf 加选，再点一次取消。
+    await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).click({ modifiers: ['Control'] })
     await page.waitForTimeout(200)
-    await srcPane.locator('.pane-row', { hasText: '预算.xlsx' }).locator('.row-checkbox').click()
+    ms = await multiState()
+    if (ms.count !== 1) failures.push(`Ctrl 点“行程.pdf”应加选 1 项，实测 ${ms.count}`)
+    await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).click({ modifiers: ['Control'] })
+    await page.waitForTimeout(200)
+    ms = await multiState()
+    if (ms.count !== 0) failures.push(`再 Ctrl 点“行程.pdf”应取消这一项，多选剩 0 项，实测 ${ms.count}`)
+    // 批量创建：再 Ctrl 点 2 项（行程.pdf、预算.xlsx），填任务名，
+    // 点“创建 2 个任务”，列表里应出现 2 个任务（每项一个）。
+    await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).click({ modifiers: ['Control'] })
+    await page.waitForTimeout(200)
+    await srcPane.locator('.pane-row', { hasText: '预算.xlsx' }).click({ modifiers: ['Control'] })
     await page.waitForTimeout(300)
     await page.locator('.dual-box .field input').first().fill('批量测试')
     await page.waitForTimeout(300)
@@ -2779,7 +2807,9 @@ try {
     await page.waitForTimeout(800)
     const batchResult = await page.evaluate(() => {
       const cards = [...document.querySelectorAll('.job-card')].map((c) => c.textContent ?? '')
-      const info = document.querySelector('.notice-box')?.textContent ?? ''
+      // v0.50.0：创建成功的提示走右上角 Toast（.toast），不是
+      // .notice-box（结果消息自 v0.31.0 起走 Toast）。
+      const info = document.querySelector('.toast')?.textContent ?? ''
       return { cards, info }
     })
     console.log('batch create:', JSON.stringify(batchResult))
@@ -2837,24 +2867,28 @@ try {
 
     // 3f3. runNow 忙态 + 0 项守卫（v0.17.1）：点任务卡片的
     // “立即同步”，预览变慢的 900ms 里按钮必须禁用并显示
-    // “同步中…”，重复点也不能再发一次预览；预览回来是空
+    // “运行中…”（v0.44.0 起的文案），重复点也不能再发一次预览；预览回来是空
     // 计划，runNow 应拦截、不调 RunSync、不记空运行记录，报
-    // “没有需要同步的内容”，按钮恢复可用。
+    // “没有需要同步的内容”（右上角 Toast），按钮恢复可用。
     await page.evaluate(() => { window.__slowPreview = true })
     await page.waitForTimeout(1200) // 让编辑器残留的自动重算先落袋
     const callsBefore = await page.evaluate(() => window.__previewSyncCalls || 0)
     await page.getByRole('button', { name: '立即同步', exact: true }).first().click()
     await page.waitForTimeout(250)
     const busyState = await page.evaluate(() => {
-      const btn = [...document.querySelectorAll('.job-card .btn-primary')].find((b) => b.textContent?.includes('同步中') || b.textContent?.includes('立即同步'))
+      // v0.50.0：忙态文案 v0.44.0 起是“运行中…”，不是“同步中…”——
+      // 查找条件也要认“运行中”，否则抓到的是另一张卡的空闲按钮。
+      const btn = [...document.querySelectorAll('.job-card .btn-primary')].find((b) => b.textContent?.includes('运行中') || b.textContent?.includes('立即同步'))
       return btn ? { disabled: btn.disabled, text: btn.textContent?.trim() ?? '' } : { disabled: null, text: '' }
     })
     console.log('runNow busy:', JSON.stringify(busyState))
-    if (!busyState.disabled || busyState.text !== '同步中…') failures.push(`点“立即同步”后按钮应禁用并显示“同步中…”，实测 disabled=${busyState.disabled} text=${JSON.stringify(busyState.text)}`)
+    if (!busyState.disabled || busyState.text !== '运行中…') failures.push(`点“立即同步”后按钮应禁用并显示“运行中…”，实测 disabled=${busyState.disabled} text=${JSON.stringify(busyState.text)}`)
     // 按钮已禁用，Playwright 点不动它——用桩计数证明重复点
     // 没有多发预览：跑完后总调用只应涨 1。
     await page.waitForFunction(
-      () => [...document.querySelectorAll('.notice-box')].some((el) => el.textContent?.includes('没有需要同步的内容')),
+      // v0.50.0：“没有需要同步的内容”走右上角 Toast（.toast），
+      // 不是 .notice-box（结果消息自 v0.31.0 起走 Toast）。
+      () => [...document.querySelectorAll('.toast')].some((el) => el.textContent?.includes('没有需要同步的内容')),
       { timeout: 5000 },
     )
     const callsAfter = await page.evaluate(() => window.__previewSyncCalls || 0)
@@ -3306,7 +3340,11 @@ try {
       })
       if (!proxyTest) failures.push('关掉测试对话框后，原来的结果展示位没有同步最后一次结果')
     }
-    const networkCard = page.locator('.settings-card').nth(1)
+    // v0.50.0：网络卡不能按 nth(1) 找——各节是 display:none 藏起
+    // 来的面板，DOM 顺序里网络是第 3 张（通用、搜索、网络），
+    // v0.28.0 加了搜索节后 nth(1) 变成隐藏的搜索卡，截图直接
+    // 超时。按标题找，和本节前面填代理地址用的是同一选择器。
+    const networkCard = page.locator('.settings-card').filter({ has: page.locator('h2', { hasText: '网络' }) })
     await networkCard.screenshot({ path: path.join(SHOTS, '04b-settings-network.png') })
   }
 
@@ -3634,9 +3672,12 @@ try {
     if (reauthDialog.found && !reauthDialog.text.includes('还是这个网盘')) failures.push('重新授权对话框没有说明“还是这个网盘”（原地更新）')
     if (reauthDialog.found) {
       // S3 表单：填桶与密钥，测试通过后保存。
+      // v0.50.0：不能按 hasText 'AccessKey'/'SecretKey' 找字段——
+      // v0.41.0 起桶名字段的 hint 里也写着“先填 AccessKey 与
+      // SecretKey”，会误匹配两张卡。按 label 精确匹配。
       await page.locator('.dialog .field', { hasText: '桶名（Bucket）' }).locator('input').fill('test-bucket')
-      await page.locator('.dialog .field', { hasText: 'AccessKey' }).locator('input').fill('ak-reauth')
-      await page.locator('.dialog .field', { hasText: 'SecretKey' }).locator('input').fill('sk-reauth')
+      await page.locator('.dialog .field:has(> label:text-is("AccessKey")) input').fill('ak-reauth')
+      await page.locator('.dialog .field:has(> label:text-is("SecretKey")) input').fill('sk-reauth')
       await page.locator('.dialog').getByRole('button', { name: '测试连接', exact: true }).click()
       await page.waitForTimeout(600)
       const testOut = await page.evaluate(() => document.querySelector('.dialog')?.textContent ?? '')

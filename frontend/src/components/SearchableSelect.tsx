@@ -19,6 +19,10 @@ export default function SearchableSelect({
   disabled,
   allowCustom,
   ariaLabel,
+  // showLabel（v0.50.0）：输入框里显示选中项的 label 而不是
+  // value——value 是机器 id（例如网盘 mount-xxx）时，直接显示
+  // value 没法看；label 才是人话。onChange 仍传 value。
+  showLabel,
 }: {
   value: string
   onChange: (v: string) => void
@@ -27,8 +31,14 @@ export default function SearchableSelect({
   disabled?: boolean
   allowCustom?: boolean
   ariaLabel?: string
+  showLabel?: boolean
 }) {
-  const [text, setText] = useState(value)
+  const displayOf = (v: string) => {
+    if (!showLabel) return v
+    const o = options.find((x) => x.value === v)
+    return o ? o.label : v
+  }
+  const [text, setText] = useState(() => displayOf(value))
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
   const [pos, setPos] = useState({ left: 0, top: 0, width: 0 })
@@ -37,7 +47,8 @@ export default function SearchableSelect({
 
   // 外部改了 value（例如 bucket 列表拉回来后自动选上）时跟进。
   useEffect(() => {
-    setText(value)
+    setText(displayOf(value))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value])
 
   const q = text.trim().toLowerCase()
@@ -101,11 +112,11 @@ export default function SearchableSelect({
 
   const pick = (o: SearchableOption) => {
     onChange(o.value)
-    setText(o.value)
+    setText(showLabel ? o.label : o.value)
     setOpen(false)
   }
 
-  const exact = options.some((o) => o.value === text.trim())
+  const exact = options.some((o) => o.value === text.trim() || (showLabel && o.label === text.trim()))
   return (
     <div className="combo">
       <input
@@ -116,6 +127,11 @@ export default function SearchableSelect({
         disabled={disabled}
         aria-label={ariaLabel}
         autoComplete="off"
+        // 非自由值模式下，框里输了一串没选中的字、焦点一走就
+        // 恢复成当前值的显示文本，别留一串没提交的野字。
+        onBlur={() => {
+          if (!allowCustom) setText(displayOf(value))
+        }}
         onFocus={() => {
           setActive(0)
           setOpen(true)
@@ -173,7 +189,7 @@ export default function SearchableSelect({
               onMouseEnter={() => setActive(i)}
             >
               {o.label}
-              {o.label !== o.value && <span className="muted"> · {o.value}</span>}
+              {!showLabel && o.label !== o.value && <span className="muted"> · {o.value}</span>}
             </button>
           ))}
           {filtered.length === 0 && (
