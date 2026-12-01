@@ -760,6 +760,13 @@ export interface Plan {
    */
   confirmDeletes?: boolean;
   /**
+   * SameCount is how many files are identical on both sides.
+   * Not rows — same files are never plan items, so the
+   * executable plan stays small; the count is only for the
+   * preview's "相同" chip (v0.35.0).
+   */
+  sameCount: number;
+  /**
    * Conflicts (§7) is the per-item conflict list for the plan
    * preview: both sides' info, the options, and the user's
    * per-item choice ("" = default keep-both). Empty when the
@@ -779,6 +786,17 @@ export interface PlanItem {
    * Empty only for conflict items (see PlanItemSide).
    */
   side?: PlanItemSide;
+  /**
+   * DstSize / DstModTime are the target side's size and
+   * modification time when the target file exists (update
+   * rows): the preview shows both sides' numbers on one row
+   * (v0.35.0). Empty when the target has no such file
+   * (uploads) or the value is unknown — bidirectional items
+   * compare against a baseline, not the live target, so they
+   * never carry these.
+   */
+  dstSize?: number;
+  dstModTime?: string;
 }
 
 /**

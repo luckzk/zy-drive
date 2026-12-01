@@ -105,6 +105,13 @@ func BuildBidirectionalPlanWithLocal(jobID string, srcChanges, dstChanges []Chan
 			continue
 		}
 		switch {
+		case sc.Kind == ChangeSame && dc.Kind == ChangeSame:
+			// Unchanged on both sides since the baseline: the two
+			// sides are identical, so no row — counted only (see
+			// Plan.SameCount). Directories are not rows either.
+			if sc.Src != nil && !sc.Src.IsDir {
+				p.SameCount++
+			}
 		case sc.Kind == ChangeModified && dc.Kind == ChangeModified:
 			// Both sides changed: conflict, no automatic
 			// winner. Default keep-both: the target side keeps

@@ -18,9 +18,8 @@ import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, ExportRes
 import { events } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { directionLabel, formatSize, formatTime, newId, runOnLabel } from '../lib/format'
-import { baseNameOf, buildPlanTree, defaultExpanded, treeTotals, type PlanTreeDir } from '../lib/planTree'
 import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
-import { IconPushToAgent } from '../components/icons'
+import { IconCheck, IconConflict, IconPushToAgent, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
 
 const LOCAL_ROOT: SideSel = { mountId: 'local', ref: 'local:///', label: '本地 /' }
@@ -300,106 +299,190 @@ function ConflictList({
   )
 }
 
-// ---- Dual-pane diff preview (v0.27.0): one column per side, each
-// a directory tree (lib/planTree) instead of a flat list. Folder
-// rows expand/collapse with the app's existing Accordion (same
-// grid-rows motion as the job cards); file rows reuse .plan-row
-// with their badge, showing only the basename — the folder context
-// is the row above — and the full path as a hover title.
-function PlanItemRow({ item, depth }: { item: PlanItem; depth: number }) {
-  return (
-    <div className="plan-row" style={{ paddingLeft: depth * 16 }} title={item.path}>
-      <span className={item.action === 'delete' ? 'badge badge-red' : item.action === 'conflict' ? 'badge badge-amber' : 'badge badge-green'}>
-        {item.action === 'upload' ? '上传' : item.action === 'update' ? '更新' : item.action === 'delete' ? '删除' : item.action === 'conflict' ? '冲突' : '跳过'}
-      </span>
-      <span className="path">{baseNameOf(item.path)}</span>
-      <span className="muted">{formatSize(item.size)}</span>
-    </div>
-  )
+// ---- Dual-pane diff preview (v0.35.0): one flat three-column grid
+// (FreeFileSync style) — left file | middle action | right file,
+// one row per file pair, with the reason each row has its state.
+// Replaces the v0.27.0 two-column tree (PlanColumn + planTree):
+// the old split read as "nothing happened on the right" for a
+// one-way copy, where every action lives on the left. Conflict
+// items stay in the grid too (their choices live in the
+// ConflictList above); the old columns filtered them out because
+// a conflict belongs to neither side — the unified grid has no
+// such problem.
+
+// baseNameOf: the last segment of a path ("a/b/c.txt" → "c.txt").
+// Plan item paths are relative to the sync root; a file root
+// seeds "/name" (leading slash), which this also handles.
+function baseNameOf(path: string): string {
+  const trimmed = path.replace(/\/+$/, '')
+  const i = trimmed.lastIndexOf('/')
+  return i >= 0 ? trimmed.slice(i + 1) : trimmed
 }
 
-function PlanTreeDirRow({
-  dir,
-  depth,
-  expanded,
-  onToggle,
-}: {
-  dir: PlanTreeDir
-  depth: number
-  expanded: Set<string>
-  onToggle: (path: string) => void
-}) {
-  const totals = treeTotals(dir)
-  const open = expanded.has(dir.path)
-  return (
-    <div>
-      <button
-        type="button"
-        className="plan-row"
-        style={{ width: '100%', paddingLeft: depth * 16, background: 'none', border: 0, cursor: 'pointer', textAlign: 'left', color: 'inherit' }}
-        onClick={() => onToggle(dir.path)}
-        aria-expanded={open}
-        title={dir.path}
-      >
-        <span aria-hidden style={{ width: 12, flexShrink: 0 }}>
-          {open ? '▾' : '▸'}
-        </span>
-        <span className="path">{dir.name}</span>
-        <span className="muted">
-          {totals.count} 项 · {formatSize(totals.size)}
-        </span>
-      </button>
-      <Accordion open={open}>
-        <div>
-          {[...dir.dirs.values()].map((sub) => (
-            <PlanTreeDirRow key={sub.path} dir={sub} depth={depth + 1} expanded={expanded} onToggle={onToggle} />
-          ))}
-          {dir.files.map((it) => (
-            <PlanItemRow key={`${it.action}-${it.path}`} item={it} depth={depth + 1} />
-          ))}
-        </div>
-      </Accordion>
-    </div>
-  )
+// relPath strips the file-root seed's leading slash ("/name" →
+// "name") so display strings and label joins never double it.
+function relPath(p: string): string {
+  return p.replace(/^\/+/, '')
 }
 
-function PlanColumn({ title, items, total, emptyText }: { title: string; items: PlanItem[]; total: number; emptyText: string }) {
-  // Expand state resets when the item list changes (a fresh
-  // preview lands) — the documented "adjust state during render"
-  // pattern — but survives re-renders and conflict-choice clicks,
-  // because the editor memoizes these lists on plan.items and
-  // choice clicks keep the same items array.
-  const [expanded, setExpanded] = useState<Set<string>>(() => defaultExpanded(items))
-  const [prevItems, setPrevItems] = useState(items)
-  if (prevItems !== items) {
-    setPrevItems(items)
-    setExpanded(defaultExpanded(items))
+// joinLabel joins a side's human label ("sp@sdyun / folder")
+// with a plan item's relative path. File-to-file: the target
+// label already ends with this file, so it is used as-is — the
+// one display-only edge is a target folder coincidentally named
+// exactly like the source file, which then reads one level short.
+function joinLabel(label: string, rel: string): string {
+  const r = relPath(rel)
+  if (r === '') return label
+  if (label.endsWith(` / ${r}`) || label === r) return label
+  return `${label} / ${r}`
+}
+
+// reasonFor maps the backend's compare reason to plain words.
+// Notes arrive in three shapes: the bare compareReason
+// ("only on source", "size differs", ...), the same with a
+// "source: "/"target: " prefix (bidirectional items), and
+// already-Chinese notes (conflict rows, delete rows) that pass
+// through untouched. Raw English is never shown: an unknown
+// string falls back to the action's generic reason.
+function reasonFor(item: PlanItem): string {
+  const raw = (item.note ?? '').replace(/^(source|target):\s*/, '')
+  const known: Record<string, string> = {
+    'only on source': '目标端没有此文件',
+    'size differs': '大小不同',
+    'modification time differs': '大小相同，修改时间不同',
+    'checksum differs': '校验值不同',
+    'target only — will be deleted to match source': '目标端多余的文件',
+    'deleted on source but modified on target — kept, not deleted': '源端已删除、目标端改过，保留目标端、不删除',
+    'deleted on target but modified on source — kept, not deleted': '目标端已删除、源端改过，保留源端',
   }
-  const tree = useMemo(() => buildPlanTree(items), [items])
-  const toggle = (path: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(path)) next.delete(path)
-      else next.add(path)
-      return next
-    })
+  if (known[raw]) return known[raw]
+  if (raw !== '' && /[^\x00-\x7F]/.test(raw)) return raw
+  switch (item.action) {
+    case 'upload':
+      return '目标端没有此文件'
+    case 'update':
+      return '两边内容不同'
+    case 'delete':
+      return '目标端多余的文件'
+    case 'conflict':
+      return '两边都改了'
+    default:
+      return '相同，不处理'
   }
+}
+
+// ActionCell: the middle column — a coloured flat-color-icons
+// glyph plus a text label, never icon-only. Update carries no
+// text colour of its own: the orange synchronize glyph is the
+// distinction (the palette has no blue to spend here).
+function ActionCell({ action }: { action: PlanItem['action'] }) {
+  switch (action) {
+    case 'upload':
+      return (
+        <span className="plan-action plan-action-upload">
+          <IconUpload size={16} />
+          <span>新增 → 目标</span>
+        </span>
+      )
+    case 'update':
+      return (
+        <span className="plan-action">
+          <IconSync size={16} />
+          <span>更新 → 目标</span>
+        </span>
+      )
+    case 'delete':
+      return (
+        <span className="plan-action plan-action-delete">
+          <IconTrash size={16} />
+          <span>删除目标文件</span>
+        </span>
+      )
+    case 'conflict':
+      return (
+        <span className="plan-action plan-action-conflict">
+          <IconConflict size={16} />
+          <span>冲突</span>
+        </span>
+      )
+    default:
+      return (
+        <span className="plan-action plan-action-same">
+          <IconCheck size={16} />
+          <span>相同，不处理</span>
+        </span>
+      )
+  }
+}
+
+// PlanGrid: one row per file pair. Left cell is the source file
+// (name + size); right cell is the target file (name + the
+// target's size/time when the backend knows them, i.e. update
+// rows). A delete row has no source file, so the left cell says
+// so instead of showing the target's size as if it were the
+// source's. Conflict rows point at the ConflictList above for
+// the per-side numbers and the choice.
+function PlanGrid({ items, srcLabel, dstLabel }: { items: PlanItem[]; srcLabel: string; dstLabel: string }) {
   return (
-    <div style={{ flex: 1, minWidth: 0 }}>
-      <h4 style={{ margin: '0 0 8px' }}>{title}</h4>
-      {total === 0 ? (
-        <p className="muted">{emptyText}</p>
-      ) : (
-        <div className="plan-list">
-          {[...tree.dirs.values()].map((sub) => (
-            <PlanTreeDirRow key={sub.path} dir={sub} depth={0} expanded={expanded} onToggle={toggle} />
-          ))}
-          {tree.files.map((it) => (
-            <PlanItemRow key={`${it.action}-${it.path}`} item={it} depth={0} />
-          ))}
-          {total > 100 && <p className="muted">…还有 {total - 100} 项</p>}
-        </div>
-      )}
+    <div className="plan-grid" role="table" aria-label="差异预览">
+      <div className="plan-grid-head" role="row">
+        <span>{srcLabel}</span>
+        <span>动作</span>
+        <span>{dstLabel}</span>
+      </div>
+      {items.map((it) => {
+        const rel = relPath(it.path)
+        const srcFull = joinLabel(srcLabel, rel)
+        const dstFull = joinLabel(dstLabel, rel)
+        const name = baseNameOf(it.path)
+        return (
+          <div key={`${it.action}-${it.path}`} className="plan-grid-row" role="row">
+            <div className="plan-cell" title={srcFull}>
+              {it.action === 'delete' ? (
+                <span className="muted">源端没有此文件</span>
+              ) : (
+                <>
+                  <span className="path">{name}</span>
+                  <span className="muted">{formatSize(it.size)}</span>
+                </>
+              )}
+            </div>
+            <div className="plan-cell">
+              <ActionCell action={it.action} />
+              <span className="muted plan-reason">{reasonFor(it)}</span>
+            </div>
+            <div className="plan-cell" title={dstFull}>
+              {it.action === 'upload' ? (
+                <>
+                  <span className="path">{name}</span>
+                  <span className="muted">目标端没有</span>
+                </>
+              ) : it.action === 'conflict' ? (
+                <>
+                  <span className="path">{name}</span>
+                  <span className="muted">见上方冲突详情</span>
+                </>
+              ) : (
+                <>
+                  <span className="path">{name}</span>
+                  <span className="muted">
+                    {it.action === 'delete' ? (
+                      formatSize(it.size)
+                    ) : it.action === 'update' && it.dstSize != null ? (
+                      <>
+                        {formatSize(it.dstSize)}
+                        {it.dstModTime ? ` · ${formatTime(it.dstModTime)}` : ''}
+                      </>
+                    ) : (
+                      '目标端已有'
+                    )}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -862,20 +945,35 @@ function SyncJobEditor({
 
   const counts = plan ? planCounts(plan) : null
   const deletes = plan?.items.filter((it) => it.action === 'delete') ?? []
-
-  // Dual-pane preview columns (v0.27.0): left = items flowing from
-  // the source side, right = items from the target side. Conflict
-  // items have no side — they live in ConflictList above the
-  // columns. Memoized on plan.items so the tree's expand state
-  // (keyed on these arrays inside PlanColumn) survives
-  // conflict-choice clicks, which replace the plan object but keep
-  // the same items array.
-  const leftItems = useMemo(() => (plan?.items ?? []).filter((it) => it.side === 'source' && it.action !== 'conflict'), [plan?.items])
-  const rightItems = useMemo(() => (plan?.items ?? []).filter((it) => it.side === 'target' && it.action !== 'conflict'), [plan?.items])
   const srcName = src.label || mounts.find((m) => m.id === src.mountId)?.displayName || '左侧'
   const dstName = dst.label || mounts.find((m) => m.id === dst.mountId)?.displayName || '右侧'
-  const leftVerb = direction === 'copy' ? '复制到右侧' : '同步到右侧'
-  const rightVerb = direction === 'copy' ? '没有变化' : direction === 'mirror' ? '删除' : '同步到左侧'
+
+  // Grid filter (v0.35.0): which action the chips show. 'all' is
+  // the default — and the only view that shows everything, since
+  // same files are never rows (see Plan.SameCount). The filter
+  // resets when a fresh preview lands (new items array) — the
+  // documented "adjust state during render" pattern — but
+  // survives conflict-choice clicks, which replace the plan
+  // object while keeping the same items array.
+  type PlanFilter = 'all' | 'upload' | 'update' | 'delete' | 'conflict'
+  const [planFilter, setPlanFilter] = useState<PlanFilter>('all')
+  // planNote is the info line under the chips for the two
+  // categories that have counts but no rows: same files (counted
+  // in plan.sameCount, never listed) and excluded files
+  // (plan.filteredOut). Clicking either chip toggles its note.
+  const [planNote, setPlanNote] = useState<'same' | 'excluded' | null>(null)
+  const [prevPlanItems, setPrevPlanItems] = useState(plan?.items)
+  if (prevPlanItems !== plan?.items) {
+    setPrevPlanItems(plan?.items)
+    setPlanFilter('all')
+    setPlanNote(null)
+  }
+  const visibleItems = useMemo(() => {
+    const items = plan?.items ?? []
+    if (planFilter === 'all') return items
+    return items.filter((it) => it.action === planFilter)
+  }, [plan?.items, planFilter])
+  const shownItems = visibleItems.slice(0, 100)
 
   return (
     <div className="dual-box">
@@ -1048,43 +1146,98 @@ function SyncJobEditor({
               目标是右侧当前文件夹（没有单独选）：预览只看这一层，子文件夹里已有的同名文件也会按新文件算、重新上传。
             </p>
           )}
-          {planLoading && <p className="muted">正在比较…</p>}
+          {planLoading && !plan && (
+            <div aria-label="正在比对">
+              <p className="muted">正在比对…</p>
+              <div className="plan-list" aria-hidden="true">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 0' }}>
+                    <Skeleton height={14} width={14} />
+                    <Skeleton height={14} width={`${60 - i * 10}%`} />
+                    <Skeleton height={14} width={90} />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {planLoading && plan && <p className="muted">旧的预览，正在重新比对…</p>}
           {planError && <div className="error-box">{planError}</div>}
           {plan && counts && (
-            <>
-              <div className="plan-summary">
-                <span>
-                  待上传 <b>{counts.upload}</b>
-                </span>
-                <span>
-                  待更新 <b>{counts.update}</b>
-                </span>
-                <span>
-                  待删除 <b>{counts.del}</b>
-                </span>
-                <span>
-                  冲突 <b>{counts.conflict}</b>
-                </span>
-                <span className="muted">已排除 {plan.filteredOut} 个（不计入）</span>
+            <div className={planLoading ? 'plan-stale' : undefined}>
+              {/* Filter chips (v0.35.0): counts are real rows, except
+                  相同 (plan.sameCount — counted by the backend, never
+                  listed as rows) and 已排除 (plan.filteredOut) — those
+                  two chips toggle an info line instead of filtering. */}
+              <div className="plan-chips" role="group" aria-label="按动作筛选">
+                {(
+                  [
+                    ['all', `全部 ${plan.items.length}`],
+                    ['upload', `新增 ${counts.upload}`],
+                    ['update', `更新 ${counts.update}`],
+                    ['delete', `删除 ${counts.del}`],
+                    ['conflict', `冲突 ${counts.conflict}`],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`plan-chip${planFilter === key ? ' active' : ''}`}
+                    aria-pressed={planFilter === key}
+                    disabled={planLoading}
+                    onClick={() => {
+                      setPlanFilter(key)
+                      setPlanNote(null)
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`plan-chip${planNote === 'same' ? ' active' : ''}`}
+                  aria-pressed={planNote === 'same'}
+                  disabled={planLoading}
+                  onClick={() => setPlanNote(planNote === 'same' ? null : 'same')}
+                >
+                  相同 {plan.sameCount ?? 0}
+                </button>
+                <button
+                  type="button"
+                  className={`plan-chip${planNote === 'excluded' ? ' active' : ''}`}
+                  aria-pressed={planNote === 'excluded'}
+                  disabled={planLoading}
+                  onClick={() => setPlanNote(planNote === 'excluded' ? null : 'excluded')}
+                >
+                  已排除 {plan.filteredOut} 个
+                </button>
               </div>
+              {(plan.sameCount ?? 0) > 0 && planNote !== 'same' && (
+                <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
+                  已隐藏 {plan.sameCount} 个相同项
+                  <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={planLoading} onClick={() => setPlanNote('same')}>
+                    显示
+                  </button>
+                </p>
+              )}
+              {planNote === 'same' && (
+                <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
+                  {plan.sameCount ?? 0} 个文件两边完全相同（大小与修改时间一致），不处理，未逐行列出。
+                </p>
+              )}
+              {planNote === 'excluded' && (
+                <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
+                  {plan.filteredOut} 个文件被过滤规则排除，未列出、不参与同步。
+                </p>
+              )}
               {plan.conflicts && plan.conflicts.length > 0 && (
                 <ConflictList conflicts={plan.conflicts} onChoice={setConflictChoice} onApplyNewerAll={applyNewerToAll} />
               )}
               {plan.items.length > 0 && (
-                <div className="dual-panes plan-columns">
-                  <PlanColumn
-                    title={`${srcName} · ${leftVerb}（${leftItems.length} 项）`}
-                    items={leftItems.slice(0, 100)}
-                    total={leftItems.length}
-                    emptyText="左侧没有变化"
-                  />
-                  <PlanColumn
-                    title={`${dstName} · ${rightVerb}（${rightItems.length} 项）`}
-                    items={rightItems.slice(0, 100)}
-                    total={rightItems.length}
-                    emptyText={direction === 'copy' ? '目标没有变化' : '右侧没有变化'}
-                  />
-                </div>
+                <>
+                  <PlanGrid items={shownItems} srcLabel={srcName} dstLabel={dstName} />
+                  {visibleItems.length > 100 && <p className="muted">仅显示前 100 项，共 {visibleItems.length} 项。</p>}
+                  {visibleItems.length === 0 && <p className="muted">没有符合筛选的项。</p>}
+                </>
               )}
               {plan.items.length === 0 && !plan.deletesDeferred && <p className="muted">两边已经一致，没有要同步的内容。</p>}
               {plan.deletesDeferred && (plan.deferredDeleteCount ?? 0) > 0 && (
@@ -1100,7 +1253,7 @@ function SyncJobEditor({
                   </span>
                 </label>
               )}
-            </>
+            </div>
           )}
         </>
       )}
@@ -1124,7 +1277,7 @@ function SyncJobEditor({
           </button>
         ) : (
           <>
-            <button className="btn" disabled={busy || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : undefined} onClick={() => void handleSave()}>
+            <button className="btn" disabled={busy || planLoading || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : planLoading ? '正在比对，请稍候' : undefined} onClick={() => void handleSave()}>
               保存任务
             </button>
             <button className="btn-primary" disabled={busy || planLoading || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : undefined} onClick={() => void handleRun()}>

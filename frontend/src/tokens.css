@@ -772,10 +772,10 @@ button {
 .dual-panes { display: flex; gap: 12px; }
 .dual-panes > * { flex: 1; min-width: 0; }
 
-/* 差异预览双栏（v0.27.0）：窄屏上下堆叠，两栏各占整宽。只针
-   对预览列（.plan-columns），不动双栏编辑器本身。 */
+/* 差异预览三栏网格（v0.35.0）：窄屏动作列收窄，两边文件列仍
+   弹性分剩余宽度。 */
 @media (max-width: 720px) {
-  .dual-panes.plan-columns { flex-direction: column; }
+  .plan-grid-head, .plan-grid-row { grid-template-columns: minmax(0, 1fr) 150px minmax(0, 1fr); }
 }
 .pane {
   border: 1px solid var(--border); border-radius: 12px; padding: 12px;
@@ -807,11 +807,34 @@ button {
 .pane-row.multiselected:hover { background: #e3edff; }
 .pane-row.multiselected.selected { background: #e6f7ec; }
 .pane-row .row-checkbox { flex-shrink: 0; width: 16px; height: 16px; accent-color: var(--brand); cursor: pointer; }
-.plan-summary { display: flex; gap: 16px; flex-wrap: wrap; font-size: 14px; margin: 8px 0; }
-.plan-summary b { font-size: 16px; }
 .plan-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; padding: 8px 12px; }
 .plan-list .plan-row { display: flex; gap: 8px; font-size: 13px; padding: 3px 0; }
 .plan-list .plan-row .path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ---- 差异预览三栏网格 (v0.35.0, FreeFileSync 式) ----
+   左文件 | 中间动作 | 右文件，一行一个文件对。动作列固定宽，
+   两边文件列弹性分剩余宽度；行高两行（文件名 + 大小/原因）。
+   旧的两栏树（.plan-columns）随 v0.35.0 退役。 */
+.plan-grid { max-height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; padding: 4px 12px; }
+.plan-grid-head, .plan-grid-row { display: grid; grid-template-columns: minmax(0, 1fr) 210px minmax(0, 1fr); gap: 12px; align-items: center; }
+.plan-grid-head { position: sticky; top: 0; z-index: 1; background: var(--paper); font-size: 12px; color: var(--ink-secondary); padding: 6px 0; border-bottom: 1px solid var(--border); }
+.plan-grid-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-grid-row { font-size: 13px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.plan-grid-row:last-child { border-bottom: 0; }
+.plan-cell { min-width: 0; overflow: hidden; }
+.plan-cell .path { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-cell .muted { font-size: 12px; }
+.plan-action { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.plan-action-upload { color: #15803d; }
+.plan-action-delete { color: #b91c1c; }
+.plan-action-conflict { color: #92400e; }
+.plan-action-same { color: var(--ink-secondary); }
+.plan-reason { display: block; margin-top: 2px; font-size: 12px; }
+.plan-chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.plan-chip { border: 1px solid var(--border); background: var(--paper); color: var(--ink); border-radius: 999px; padding: 3px 12px; font-size: 13px; cursor: pointer; }
+.plan-chip.active { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
+.plan-chip:disabled { opacity: 0.45; cursor: default; }
+/* 比对中的旧预览：变淡，标明正在重比对（v0.35.0）。 */
+.plan-stale { opacity: 0.5; }
 .accordion { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 12px; }
 
 /* ---- 右下角传输胶囊 ---- */
@@ -916,6 +939,9 @@ button {
 [data-theme='dark'] .badge-green { background: #1e3a26; color: #7ee2a0; }
 [data-theme='dark'] .badge-red { background: #3a1d1d; color: #fca5a5; }
 [data-theme='dark'] .badge-amber { background: #3a2c14; color: #fcd34d; }
+[data-theme='dark'] .plan-action-upload { color: #7ee2a0; }
+[data-theme='dark'] .plan-action-delete { color: #fca5a5; }
+[data-theme='dark'] .plan-action-conflict { color: #fcd34d; }
 [data-theme='dark'] .error-box { background: #2a1a1a; border-color: #5b2323; color: #fca5a5; }
 [data-theme='dark'] .dialog-backdrop { background: rgba(0, 0, 0, 0.55); }
 [data-theme='dark'] .dock-capsule { background: var(--card); color: var(--ink); border: 1px solid var(--border); }

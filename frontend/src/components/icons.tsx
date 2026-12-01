@@ -47,6 +47,7 @@ import audioFileIcon from '@iconify-icons/flat-color-icons/audio-file'
 import packageIcon from '@iconify-icons/flat-color-icons/package'
 import commandLineIcon from '@iconify-icons/flat-color-icons/command-line'
 import synchronizeIcon from '@iconify-icons/flat-color-icons/synchronize'
+import highPriorityIcon from '@iconify-icons/flat-color-icons/high-priority'
 import settingsIcon from '@iconify-icons/flat-color-icons/settings'
 import cancelIcon from '@iconify-icons/flat-color-icons/cancel'
 import fullTrashIcon from '@iconify-icons/flat-color-icons/full-trash'
@@ -228,6 +229,21 @@ export function IconDownloadLine({ size = 18 }: { size?: number }) {
 // v0.33.0): flat-color-icons `upload` (teal arrow + tray).
 export function IconUpload({ size = 18 }: { size?: number }) {
   return <Icon icon={uploadIcon} width={size} height={size} aria-hidden="true" />
+}
+
+// Sync icon for the diff-preview grid (v0.35.0, coloured):
+// flat-color-icons `synchronize` (orange circular arrows) — the
+// "更新 → 目标" action.
+export function IconSync({ size = 18 }: { size?: number }) {
+  return <Icon icon={synchronizeIcon} width={size} height={size} aria-hidden="true" />
+}
+
+// Conflict icon for the diff-preview grid (v0.35.0, coloured):
+// flat-color-icons `high-priority` (red diamond with a white "!") —
+// the "冲突" action. The amber badge text carries the amber; the
+// glyph itself is the set's own red.
+export function IconConflict({ size = 18 }: { size?: number }) {
+  return <Icon icon={highPriorityIcon} width={size} height={size} aria-hidden="true" />
 }
 
 // Push-to-Agent icon for the sync-job card (v0.34.0, coloured):

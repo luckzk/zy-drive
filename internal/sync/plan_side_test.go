@@ -124,3 +124,67 @@ func TestPlanItemSideBidirectional(t *testing.T) {
 }
 
 func ptrNode(n domain.Node) *domain.Node { return &n }
+
+// TestBuildPlanSameCountAndDstFields (v0.35.0): identical files
+// are counted in SameCount but never become plan rows, and an
+// update row carries the target side's size/time so the preview
+// can show both sides' numbers on one row. Upload rows carry no
+// target numbers (the target has no such file).
+func TestBuildPlanSameCountAndDstFields(t *testing.T) {
+	src := &Snapshot{Nodes: map[string]domain.Node{
+		"/new.txt":  sideNode("/new.txt", 10),
+		"/chg.txt":  sideNode("/chg.txt", 20),
+		"/same.txt": sideNode("/same.txt", 4),
+	}}
+	dst := &Snapshot{Nodes: map[string]domain.Node{
+		"/chg.txt":  sideNode("/chg.txt", 5),
+		"/same.txt": sideNode("/same.txt", 4),
+	}}
+	plan := BuildPlan("j1", domain.DirectionCopy, Compare(src, dst, domain.CompareSizeTime, nil))
+	if plan.SameCount != 1 {
+		t.Errorf("SameCount = %d, want 1 (only /same.txt is identical)", plan.SameCount)
+	}
+	if len(plan.Items) != 2 {
+		t.Fatalf("plan items = %+v, want 2 (upload + update, no same row)", plan.Items)
+	}
+	for _, it := range plan.Items {
+		switch it.Action {
+		case domain.ActionUpdate:
+			if it.DstSize != 5 {
+				t.Errorf("update %q DstSize = %d, want 5 (target's size)", it.Path, it.DstSize)
+			}
+			if it.DstModTime == "" {
+				t.Errorf("update %q DstModTime is empty, want the target's modtime", it.Path)
+			}
+		case domain.ActionUpload:
+			if it.DstSize != 0 || it.DstModTime != "" {
+				t.Errorf("upload %q carries target numbers %+v, want none", it.Path, it)
+			}
+		}
+	}
+}
+
+// TestBidirectionalPlanSameCount (v0.35.0): a file unchanged on
+// both sides since the baseline counts as same and produces no
+// row; a file unchanged on one side but changed on the other is
+// a real update, not same.
+func TestBidirectionalPlanSameCount(t *testing.T) {
+	same := Change{Path: "/s.txt", Kind: ChangeSame, Src: ptrNode(sideNode("/s.txt", 3)), Dst: ptrNode(sideNode("/s.txt", 3))}
+	plan := BuildBidirectionalPlanWithLocal("j1", []Change{same}, []Change{same}, false)
+	if plan.SameCount != 1 {
+		t.Errorf("SameCount = %d, want 1", plan.SameCount)
+	}
+	if len(plan.Items) != 0 {
+		t.Errorf("same-only plan has %d items, want 0", len(plan.Items))
+	}
+
+	modSrc := Change{Path: "/m.txt", Kind: ChangeModified, Src: ptrNode(sideNode("/m.txt", 12)), Dst: ptrNode(sideNode("/m.txt", 9)), Reason: "size differs"}
+	sameDst := Change{Path: "/m.txt", Kind: ChangeSame, Src: ptrNode(sideNode("/m.txt", 9)), Dst: ptrNode(sideNode("/m.txt", 9))}
+	plan = BuildBidirectionalPlanWithLocal("j1", []Change{modSrc}, []Change{sameDst}, false)
+	if plan.SameCount != 0 {
+		t.Errorf("SameCount = %d, want 0 (source changed, so it is an update)", plan.SameCount)
+	}
+	if len(plan.Items) != 1 || plan.Items[0].Action != domain.ActionUpdate || plan.Items[0].Side != PlanItemSource {
+		t.Errorf("plan items = %+v, want one update from source", plan.Items)
+	}
+}

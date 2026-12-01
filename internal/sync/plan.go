@@ -2,6 +2,8 @@
 package sync
 
 import (
+	"time"
+
 	"github.com/luckzk/zy-drive/internal/domain"
 )
 
@@ -27,6 +29,15 @@ type PlanItem struct {
 	// Side is which side the item flows from (source/target).
 	// Empty only for conflict items (see PlanItemSide).
 	Side PlanItemSide `json:"side,omitempty"`
+	// DstSize / DstModTime are the target side's size and
+	// modification time when the target file exists (update
+	// rows): the preview shows both sides' numbers on one row
+	// (v0.35.0). Empty when the target has no such file
+	// (uploads) or the value is unknown — bidirectional items
+	// compare against a baseline, not the live target, so they
+	// never carry these.
+	DstSize    int64  `json:"dstSize,omitempty"`
+	DstModTime string `json:"dstModTime,omitempty"`
 }
 
 // Plan is the full, user-confirmable result of scan+compare. Mirror and
@@ -65,6 +76,11 @@ type Plan struct {
 	// "确认删除并执行" in the gate dialog. The engine only honours
 	// it together with a freshly recomputed gate check.
 	ConfirmDeletes bool `json:"confirmDeletes,omitempty"`
+	// SameCount is how many files are identical on both sides.
+	// Not rows — same files are never plan items, so the
+	// executable plan stays small; the count is only for the
+	// preview's "相同" chip (v0.35.0).
+	SameCount int `json:"sameCount"`
 	// Conflicts (§7) is the per-item conflict list for the plan
 	// preview: both sides' info, the options, and the user's
 	// per-item choice ("" = default keep-both). Empty when the
@@ -185,23 +201,49 @@ func (p *Plan) Summary() domain.PlanSummary {
 //   - Copy: new/modified → upload/update; target-only files untouched.
 //   - Mirror: target ends up identical to source; target-only → delete.
 //   - Bidirectional: handled by BuildBidirectionalPlan (needs baselines).
+//
+// updateItem builds the update row for a modified file, carrying
+// the target side's size/time so the preview can show both sides'
+// numbers on one row (v0.35.0). ch.Dst is the live target node
+// here — BuildPlan only runs on a single live Compare.
+func updateItem(ch Change) PlanItem {
+	item := PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource}
+	if ch.Dst != nil {
+		item.DstSize = ch.Dst.Size
+		if !ch.Dst.ModTime.IsZero() {
+			item.DstModTime = ch.Dst.ModTime.Format(time.RFC3339)
+		}
+	}
+	return item
+}
+
 func BuildPlan(jobID string, dir domain.SyncDirection, changes []Change) *Plan {
 	p := &Plan{JobID: jobID, Direction: dir}
 	for _, ch := range changes {
+		if ch.Kind == ChangeSame {
+			// Identical on both sides: never a plan row (the
+			// executable plan stays small) — counted only, for
+			// the preview's "相同" chip. Directories are not
+			// rows either, so only files count.
+			if ch.Src != nil && !ch.Src.IsDir {
+				p.SameCount++
+			}
+			continue
+		}
 		switch dir {
 		case domain.DirectionCopy:
 			switch ch.Kind {
 			case ChangeNew:
 				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
 			case ChangeModified:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
+				p.Items = append(p.Items, updateItem(ch))
 			}
 		case domain.DirectionMirror:
 			switch ch.Kind {
 			case ChangeNew:
 				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
 			case ChangeModified:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
+				p.Items = append(p.Items, updateItem(ch))
 			case ChangeDeleted:
 				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionDelete, Size: ch.Dst.Size, Note: "target only — will be deleted to match source", Side: PlanItemTarget})
 				p.HasDeletes = true
