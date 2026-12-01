@@ -205,15 +205,21 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 	}
 	p.client = shttp.NewWithProxy(drimePolicy, cfg.Proxy)
 	// The Authorization header is attached by the transport on
-	// EVERY attempt, not when the request is built: after a 401 the
-	// shared client refreshes the token once and replays the
-	// request, and the replay must carry the NEW token — a header
-	// baked in at build time would replay the stale one and 401
-	// again. (Dropbox/Drive build the header up front; their
-	// 401-refresh path has exactly that flaw. Drime does it right.)
+	// every attempt to the API host, not when the request is built:
+	// after a 401 the shared client refreshes the token once and
+	// replays the request, and the replay must carry the NEW token —
+	// a header baked in at build time would replay the stale one
+	// and 401 again. (Dropbox/Drive build the header up front;
+	// their 401-refresh path has exactly that flaw. Drime does it
+	// right.) The token is scoped to the API host on purpose, see
+	// authTransport.
+	apiHost := ""
+	if u, err := url.Parse(p.apiBase); err == nil {
+		apiHost = u.Host
+	}
 	p.client.HTTP = &http.Client{
 		Timeout:   120 * time.Second,
-		Transport: authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts},
+		Transport: authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts, apiHost: apiHost},
 	}
 	// Refresh only when a refresher exists: a personal access token
 	// never expires, so a 401 on it means wrong/revoked — the
@@ -227,14 +233,27 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 	return p, nil
 }
 
-// authTransport attaches the Bearer token on every attempt, so a
-// retried request (after a 401 refresh) carries the fresh token.
+// authTransport attaches the Bearer token on every attempt to the
+// API host, so a retried request (after a 401 refresh) carries the
+// fresh token. It deliberately attaches NOTHING to any other host:
+// GET /file-entries/{id} answers 302 to a presigned R2 URL, and R2
+// rejects a presigned GET that also carries an Authorization header
+// with 400 InvalidRequest "Missing x-amz-content-sha256" (verified
+// against the live API 2026-12-01: the same URL returns 200 with no
+// Authorization header, and 403 when an x-amz-content-sha256 header
+// is added — the presigned URL signs host only). Go's client strips
+// Authorization on a cross-host redirect, but without this guard
+// the transport would re-attach it on the R2 hop (v0.45.0).
 type authTransport struct {
-	base   http.RoundTripper
-	tokens *oauth.TokenSource
+	base    http.RoundTripper
+	tokens  *oauth.TokenSource
+	apiHost string // "" = unparsable apiBase: attach everywhere (old behaviour)
 }
 
 func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.apiHost != "" && req.URL.Host != t.apiHost {
+		return t.base.RoundTrip(req)
+	}
 	token, err := t.tokens.Token(req.Context())
 	if err != nil {
 		return nil, err
@@ -622,7 +641,9 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 
 // OpenRead streams a file for download. A Stat first confirms the
 // ref is a file: GET /file-entries/{id} on a folder would return a
-// ZIP, which is not file content.
+// ZIP, which is not file content. The API answers 302 to a presigned
+// R2 URL; the auth transport must not carry the Bearer token onto
+// that hop (see authTransport, v0.45.0).
 func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {

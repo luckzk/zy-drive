@@ -68,6 +68,13 @@ type mockDrime struct {
 	// interrupt injection for resume tests (v0.9.1).
 	partPUTs          int
 	failPartPUTsAfter int
+	// redirectDownloadTo, when non-empty, makes handleDownload
+	// answer 302 to this URL instead of streaming the content —
+	// the real API redirects GET /file-entries/{id} to a presigned
+	// R2 URL (v0.45.0). The redirect target is expected to be a
+	// separate server (different host:port) so the test can prove
+	// the Bearer token does not leak onto the R2 hop.
+	redirectDownloadTo string
 }
 
 // partPUTCount returns how many presigned part PUTs the mock has
@@ -384,6 +391,10 @@ func (m *mockDrime) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if e.typ == "folder" {
 		m.writeErr(w, http.StatusBadRequest, "cannot download a folder here")
+		return
+	}
+	if m.redirectDownloadTo != "" {
+		http.Redirect(w, r, m.redirectDownloadTo, http.StatusFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -749,6 +760,52 @@ func TestMultipartUpload(t *testing.T) {
 	}
 	if !bytes.Equal(got, content) {
 		t.Fatalf("multipart round-trip content mismatch (%d bytes)", len(got))
+	}
+}
+
+// TestOpenReadRedirectWithoutBearer: the real Drime API answers
+// GET /file-entries/{id} with 302 to a presigned R2 URL. R2 rejects
+// a presigned GET that also carries an Authorization header with
+// 400 InvalidRequest "Missing x-amz-content-sha256" (verified
+// against the live API 2026-12-01: the same URL returns 200 with
+// no Authorization header). The fake R2 below reproduces exactly
+// that: any Authorization header -> the S3 400; without it -> the
+// content. Regression test for v0.45.0 (Drime2sp sync failed on
+// the first copied file with that 400).
+func TestOpenReadRedirectWithoutBearer(t *testing.T) {
+	const r2Body = "bytes-from-r2"
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidRequest</Code><Message>Missing x-amz-content-sha256</Message></Error>`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r2Body))
+	}))
+	defer r2.Close()
+
+	mock := newMockDrime()
+	mock.redirectDownloadTo = r2.URL + "/content"
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+
+	content := []byte("hello drime")
+	if _, err := p.Upload(t.Context(), "hello.txt", bytes.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	rc, err := p.OpenRead(t.Context(), "hello.txt")
+	if err != nil {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(got) != r2Body {
+		t.Fatalf("OpenRead via redirect: got %q want %q", got, r2Body)
 	}
 }
 
