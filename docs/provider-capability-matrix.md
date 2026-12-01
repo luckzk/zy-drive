@@ -365,3 +365,5 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | 5 | 删除语义分散（S3 文件夹删除只删占位对象、内容残留） | **未修。** 见 §5.1 第一行。 |
 | 6 | Extra 是收容区（键名各家自定） | **仍在。** 各家 Extra 键已登记在表 F；通用代码不许读的规则未变。版本恢复仍依赖 Extra 里的 versionId（Google Drive/S3/OneDrive）。 |
 | 7 | 检查器“高级”是能力名清单，不是功能入口（分享、版本后端已实现但界面没接线；能力名里有实现不存在的项） | **已解决。** v0.12.0 版本已接线、v0.22.0 分享与预签名直链已接线（Inspector 入口 + 右键菜单）、v0.26.0 分享页已落地；Inspector 能力清单只列断言通过的项（`InspectorInfo.tsx:29-37`）。 |
+
+> 验证状态（真账号 / 仅 mock / 未测）见 [docs/verification-matrix.md](./verification-matrix.md)。

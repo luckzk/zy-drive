@@ -133,8 +133,21 @@ type Provider struct {
 	tokens      *oauth.TokenSource
 	client      *shttp.Client
 	partClient  *http.Client // presigned R2 PUTs: no credential, no retry wrapper
-	mountID     string       // "" while the mount is unsaved; keys resume sessions
-	store       upload.Store // nil = resume disabled (fresh session, abort on failure)
+	// openReadAPI is the shttp client for OpenRead's API hop (GET
+	// /file-entries/{id}): same retry discipline and 401 refresh as
+	// client, but it does NOT follow redirects — OpenRead follows
+	// the 302 to the R2 presigned URL by hand with downloadClient
+	// below. downloadClient has no total timeout: a download's
+	// wall-clock time is size/throughput, and http.Client.Timeout
+	// covers the whole body read, so a file that legitimately
+	// streams longer than any fixed budget would die mid-body
+	// (v0.46.0: 340-500 MB files died at the 120s wall with
+	// "Client.Timeout ... while reading body"). Cancellation comes
+	// from ctx.
+	openReadAPI    *shttp.Client
+	downloadClient *http.Client
+	mountID        string       // "" while the mount is unsaved; keys resume sessions
+	store          upload.Store // nil = resume disabled (fresh session, abort on failure)
 
 	mu    sync.Mutex
 	idMap map[string]int64 // display path ("/a/b") -> entry id
@@ -217,10 +230,27 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 	if u, err := url.Parse(p.apiBase); err == nil {
 		apiHost = u.Host
 	}
+	apiTransport := authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts, apiHost: apiHost}
 	p.client.HTTP = &http.Client{
 		Timeout:   120 * time.Second,
-		Transport: authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts, apiHost: apiHost},
+		Transport: apiTransport,
 	}
+	// OpenRead's two hops need different clients (v0.46.0): the API
+	// hop keeps the shttp retry discipline but must not follow the
+	// 302, so the byte stream can run on downloadClient, which has
+	// no total timeout. Both share the host-gated auth transport,
+	// so the R2 hop never carries the Bearer token (v0.45.0).
+	p.openReadAPI = &shttp.Client{
+		HTTP: &http.Client{
+			Timeout:   120 * time.Second,
+			Transport: apiTransport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		Policy: *drimePolicy,
+	}
+	p.downloadClient = &http.Client{Transport: apiTransport}
 	// Refresh only when a refresher exists: a personal access token
 	// never expires, so a 401 on it means wrong/revoked — the
 	// original 401 must reach the caller, not a bogus refresh error.
@@ -229,6 +259,7 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 			_, err := ts.Refresh(ctx)
 			return err
 		}
+		p.openReadAPI.OnAuthExpired = p.client.OnAuthExpired
 	}
 	return p, nil
 }
@@ -644,6 +675,15 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 // ZIP, which is not file content. The API answers 302 to a presigned
 // R2 URL; the auth transport must not carry the Bearer token onto
 // that hop (see authTransport, v0.45.0).
+//
+// The 302 is followed by hand, not by the API client (v0.46.0):
+// http.Client.Timeout covers the whole body read, so a file that
+// legitimately streams longer than the API client's 120s died
+// mid-body with "Client.Timeout ... while reading body" — Drime2sp
+// lost 340-500 MB files that way, both failing runs lasting ~142s.
+// The API hop keeps the shttp client (retries + 401 refresh); the
+// R2 hop runs on downloadClient, which has no total timeout —
+// cancellation comes from ctx.
 func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
@@ -661,15 +701,54 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
 	}
-	resp, err := p.client.Do(ctx, req)
+	resp, err := p.openReadAPI.Do(ctx, req)
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
+	}
+	if isRedirect(resp.StatusCode) {
+		loc := resp.Header.Get("Location")
+		resp.Body.Close()
+		if loc == "" {
+			return nil, p.wrap("OpenRead", fmt.Errorf("drime: download redirect without Location"))
+		}
+		locURL, err := resp.Request.URL.Parse(loc)
+		if err != nil {
+			return nil, p.wrap("OpenRead", err)
+		}
+		req2, err := http.NewRequestWithContext(ctx, http.MethodGet, locURL.String(), nil)
+		if err != nil {
+			return nil, p.wrap("OpenRead", err)
+		}
+		resp2, err := p.downloadClient.Do(req2)
+		if err != nil {
+			return nil, p.wrap("OpenRead", err)
+		}
+		if resp2.StatusCode < 200 || resp2.StatusCode >= 300 {
+			defer resp2.Body.Close()
+			return nil, p.wrap("OpenRead", p.readError(resp2))
+		}
+		return resp2.Body, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		return nil, p.wrap("OpenRead", p.readError(resp))
 	}
+	// A 2xx without a redirect is not the documented shape (the API
+	// answers 302); the body streams under the API client's 120s
+	// timeout in that case, as before.
 	return resp.Body, nil
+}
+
+// isRedirect reports whether status is a redirect carrying a
+// Location to follow.
+func isRedirect(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
 }
 
 // Upload writes a file. Under 5 MiB it is one POST /uploads call;

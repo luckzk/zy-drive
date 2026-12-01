@@ -809,6 +809,105 @@ func TestOpenReadRedirectWithoutBearer(t *testing.T) {
 	}
 }
 
+func TestOpenReadDownloadHasNoTotalTimeout(t *testing.T) {
+	mock := newMockDrime()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	// v0.46.0: the R2 byte stream must not run under any total
+	// timeout — http.Client.Timeout covers the whole body read, and
+	// a file that legitimately streams longer than the budget died
+	// mid-body at the 120s wall. Cancellation comes from ctx.
+	if p.downloadClient == nil {
+		t.Fatal("downloadClient is nil")
+	}
+	if got := p.downloadClient.Timeout; got != 0 {
+		t.Fatalf("downloadClient.Timeout: got %v want 0 (no total timeout)", got)
+	}
+}
+
+// TestOpenReadSlowDownload: the fake R2 drips the body one byte at a
+// time, slower than any fixed per-request budget a streaming
+// download should have to fit in. The full body must still come
+// back — the download no longer races a total timeout (v0.46.0).
+func TestOpenReadSlowDownload(t *testing.T) {
+	const r2Body = "slow-drip-bytes"
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		for i := 0; i < len(r2Body); i++ {
+			_, _ = w.Write([]byte{r2Body[i]})
+			fl.Flush()
+			time.Sleep(250 * time.Millisecond)
+		}
+	}))
+	defer r2.Close()
+
+	mock := newMockDrime()
+	mock.redirectDownloadTo = r2.URL + "/content"
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+
+	content := []byte("hello drime")
+	if _, err := p.Upload(t.Context(), "hello.txt", bytes.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	rc, err := p.OpenRead(t.Context(), "hello.txt")
+	if err != nil {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll of a slow-dripping body: %v", err)
+	}
+	if string(got) != r2Body {
+		t.Fatalf("slow download: got %q want %q", got, r2Body)
+	}
+}
+
+// TestOpenReadDownloadFlowsThroughDownloadClient: shrinking the
+// download client's timeout must break a slow body read. That pins
+// the wiring — under the old code the byte stream ran on the API
+// client's 120s timeout, so a 300ms stall would have succeeded and
+// this test would fail.
+func TestOpenReadDownloadFlowsThroughDownloadClient(t *testing.T) {
+	const r2Body = "slow-drip-bytes"
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		fl.Flush()
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write([]byte(r2Body))
+	}))
+	defer r2.Close()
+
+	mock := newMockDrime()
+	mock.redirectDownloadTo = r2.URL + "/content"
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+
+	content := []byte("hello drime")
+	if _, err := p.Upload(t.Context(), "hello.txt", bytes.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	// Shrink only the download client's budget: the body read must
+	// now fail with a client timeout.
+	p.downloadClient.Timeout = 50 * time.Millisecond
+	rc, err := p.OpenRead(t.Context(), "hello.txt")
+	if err != nil {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	_, err = io.ReadAll(rc)
+	_ = rc.Close()
+	if err == nil || !strings.Contains(err.Error(), "Client.Timeout") {
+		t.Fatalf("slow body read with a 50ms download timeout: got err %v, want a Client.Timeout error", err)
+	}
+}
+
 func TestUnknownSizeUpload(t *testing.T) {
 	mock := newMockDrime()
 	p, srv := newTestProvider(t, mock)
