@@ -298,10 +298,21 @@ ss -ltnp 2>/dev/null | grep ':443 ' || true
 
 # ---- 验证：走公网 https，证明整条链路是通的 ----
 step="验证：https://$DOMAIN/api/health（要 online true + 0.34.0）"
-if ! health="$(curl -fsS --max-time 20 "https://$DOMAIN/api/health" 2>/dev/null)"; then
+# 证书是首次握手时才签发的，签发要几秒到几十秒：单次失败不直接判死刑，
+# 最多等 60 秒（12 次 × 5 秒）。这是 2026-12-01 试跑 N1 实测到的竞态——
+# 脚本当时在证书签下来前一刻去验，退 1；一分钟后复查全通。
+health=""
+for i in $(seq 1 12); do
+  if health="$(curl -fsS --max-time 20 "https://$DOMAIN/api/health" 2>/dev/null)"; then
+    break
+  fi
+  echo "第 $i 次还不通（证书可能还在签），等 5 秒再试…"
+  sleep 5
+done
+if [ -z "$health" ]; then
   echo "访问 https://$DOMAIN/api/health 失败：证书可能还没签下来，或 Agent 没在跑。" >&2
   echo "查：journalctl -u caddy -n 50（看证书签发）与 systemctl status zy-drive-agent --no-pager。" >&2
-  echo "证书刚签发时 Caddy 需要几秒到几十秒；等一会儿再 curl 试一次，通了就不用重跑整个脚本。" >&2
+  echo "等一会儿再 curl 试一次，通了就不用重跑整个脚本。" >&2
   exit 1
 fi
 echo "$health"
