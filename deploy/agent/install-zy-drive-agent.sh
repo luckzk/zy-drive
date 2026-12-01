@@ -38,8 +38,15 @@ step="前置检查：架构 x86_64、静态二进制"
 [ "$(uname -m)" = "x86_64" ] || { echo "架构是 $(uname -m)，只要 x86_64。" >&2; exit 1; }
 [ -f "$BIN_SRC" ] || { echo "找不到 $BIN_SRC：先把二进制 scp 上来。" >&2; exit 1; }
 [ -f "$UNIT_SRC" ] || { echo "找不到 $UNIT_SRC：先把单元文件 scp 上来。" >&2; exit 1; }
-file "$BIN_SRC" | grep -q "ELF 64-bit.*x86-64" || { echo "二进制不是 ELF 64-bit x86-64。" >&2; exit 1; }
-file "$BIN_SRC" | grep -q "statically linked" || { echo "二进制不是静态链接。" >&2; exit 1; }
+# ELF 文件头直读（od 是 coreutils，基础系统就有；不用 file 命令——最小化
+# Debian 上可能没装它，file 不在还会让报错变成误导人的“不是 ELF 64-bit”）。
+# 静态链接不单独验：下面的 SHA-256 门已把二进制钉死在已验过的静态 0.34.0 构建上。
+elf_head="$(od -An -tx1 -N 20 "$BIN_SRC" 2>/dev/null | tr -s ' ' | tr -d '\n' | tr -d ' ')"
+case "$elf_head" in
+  7f454c4602*) ;; # 魔数 7f 45 4c 46 + 第 5 字节 02 = 64 位
+  *) echo "二进制不是 ELF 64-bit：$BIN_SRC 的文件头不对（可能传错了文件）。" >&2; exit 1 ;;
+esac
+[ "$(printf '%s' "$elf_head" | cut -c 37-40)" = "3e00" ] || { echo "二进制不是 x86-64：$BIN_SRC 的文件头机器类型不对（可能传错了架构）。" >&2; exit 1; }
 
 step="前置检查：二进制 SHA-256 与期望值比对（0.34.0）"
 actual="$(sha256sum "$BIN_SRC" | awk '{print $1}')"
@@ -50,7 +57,7 @@ actual="$(sha256sum "$BIN_SRC" | awk '{print $1}')"
 
 step="前置检查：8080 空闲、依赖、磁盘"
 if ss -ltn 2>/dev/null | grep -q ":8080 "; then echo "8080 已被占用，先查清占用进程再装。" >&2; exit 1; fi
-for c in openssl install useradd file ss; do
+for c in openssl install useradd ss; do
   command -v "$c" >/dev/null || { echo "缺少依赖：$c。" >&2; exit 1; }
 done
 avail_kb="$(df --output=avail -k / | tail -1 | tr -d ' ')"
