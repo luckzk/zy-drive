@@ -65,6 +65,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { AddMountInput, CustomOAuthApp, Mount, ProviderKind, ProxyEntry } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { useClosing } from './motion'
+import SearchableSelect, { type SearchableOption } from './SearchableSelect'
 import { BrandLogo, IconCheck } from './icons'
 
 type ProviderOption = {
@@ -96,6 +97,34 @@ const isOAuthProvider = (p: ProviderKind | null): p is 'dropbox' | 'drive' | 'on
 // Key-based providers (C): one-page form, no step 3.
 const isKeyProvider = (p: ProviderKind | null): p is 's3' | 'drime' | 'local' | 'mega' =>
   p === 's3' || p === 'drime' || p === 'local' || p === 'mega'
+
+// S3 区域（v0.41.0，可搜索选择框的选项）：常用 AWS 区域 + R2
+// 的 auto。label 是中文名、value 是区域代码，模糊匹配按两者
+// 都算（输“新加坡”或“ap-”都能筛到）。列表里没有的区域照样
+// 能填——选择框允许自定义输入，不拦冷门区域与自建 S3 服务。
+const S3_REGIONS: SearchableOption[] = [
+  { value: 'auto', label: 'Cloudflare R2（区域固定填 auto）', keywords: 'r2 cloudflare' },
+  { value: 'us-east-1', label: '美国东部（弗吉尼亚北部）' },
+  { value: 'us-east-2', label: '美国东部（俄亥俄）' },
+  { value: 'us-west-1', label: '美国西部（加利福尼亚北部）' },
+  { value: 'us-west-2', label: '美国西部（俄勒冈）' },
+  { value: 'ca-central-1', label: '加拿大（中部）' },
+  { value: 'eu-west-1', label: '欧洲（爱尔兰）' },
+  { value: 'eu-west-2', label: '欧洲（伦敦）' },
+  { value: 'eu-west-3', label: '欧洲（巴黎）' },
+  { value: 'eu-central-1', label: '欧洲（法兰克福）' },
+  { value: 'eu-north-1', label: '欧洲（斯德哥尔摩）' },
+  { value: 'ap-northeast-1', label: '亚太（东京）', keywords: '日本' },
+  { value: 'ap-northeast-2', label: '亚太（首尔）', keywords: '韩国' },
+  { value: 'ap-northeast-3', label: '亚太（大阪）', keywords: '日本' },
+  { value: 'ap-southeast-1', label: '亚太（新加坡）' },
+  { value: 'ap-southeast-2', label: '亚太（悉尼）', keywords: '澳大利亚' },
+  { value: 'ap-southeast-3', label: '亚太（雅加达）', keywords: '印度尼西亚' },
+  { value: 'ap-south-1', label: '亚太（孟买）', keywords: '印度' },
+  { value: 'sa-east-1', label: '南美洲（圣保罗）', keywords: '巴西' },
+  { value: 'me-south-1', label: '中东（巴林）' },
+  { value: 'af-south-1', label: '非洲（开普敦）', keywords: '南非' },
+]
 
 const OAUTH_HELP: Record<string, { title: string; steps: string[] }> = {
   dropbox: {
@@ -462,6 +491,40 @@ export default function AddMountDialog({
       setWsError(friendlyError(e))
     } finally {
       setWsLoading(false)
+    }
+  }
+
+  // S3 bucket picker (v0.41.0)：用填好的 key 去列这个 key 能访问
+  // 的 bucket，列出来供选择。做法与 Drime 工作区列表同款（按钮
+  // + 加载态 + 行内人话错误）。手输一直保留：有的 key 只被授
+  // 权了单个 bucket、ListBuckets 会拒绝或返回空，那种情况还
+  // 能自己填。key / 地址 / 区域改了，旧列表就作废。
+  const [buckets, setBuckets] = useState<string[] | null>(null)
+  const [bucketLoading, setBucketLoading] = useState(false)
+  const [bucketError, setBucketError] = useState<string | null>(null)
+  const resetBuckets = () => {
+    setBuckets(null)
+    setBucketError(null)
+  }
+  const fetchBuckets = async () => {
+    if (!accessKey.trim() || !secretKey.trim()) {
+      setBucketError('请先填 AccessKey 与 SecretKey，再获取 bucket 列表。')
+      return
+    }
+    setBucketLoading(true)
+    setBucketError(null)
+    try {
+      const list = await api.listS3Buckets(buildInput())
+      setBuckets(list)
+      if (list.length === 1 && !bucket.trim()) {
+        setBucket(list[0])
+      } else if (list.length === 0) {
+        setBucketError('这个 key 下没有 bucket，或没有列出 bucket 的权限，可以直接手输桶名。')
+      }
+    } catch (e) {
+      setBucketError(friendlyError(e))
+    } finally {
+      setBucketLoading(false)
     }
   }
   // (C) one-page form test state. testedKey is the exact input the
@@ -1505,16 +1568,62 @@ export default function AddMountDialog({
                     className="input"
                     placeholder="R2 例：https://&lt;账号 ID&gt;.r2.cloudflarestorage.com；MinIO 例：http://192.168.1.10:9000"
                     value={endpoint}
-                    onChange={(e) => setEndpoint(e.target.value)}
+                    onChange={(e) => {
+                      setEndpoint(e.target.value)
+                      resetBuckets()
+                    }}
                   />
                 </div>
                 <div className="field">
                   <label>区域（Region）</label>
-                  <input className="input" value={region} onChange={(e) => setRegion(e.target.value)} />
+                  <SearchableSelect
+                    value={region}
+                    onChange={(v) => {
+                      setRegion(v)
+                      resetBuckets()
+                    }}
+                    options={S3_REGIONS}
+                    placeholder="选择或输入区域，例如 us-east-1，R2 填 auto"
+                    allowCustom
+                    ariaLabel="区域"
+                  />
                 </div>
                 <div className="field">
                   <label>桶名（Bucket）</label>
-                  <input className="input" placeholder="例如：my-backup" value={bucket} onChange={(e) => setBucket(e.target.value)} />
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <SearchableSelect
+                        value={bucket}
+                        onChange={setBucket}
+                        options={(buckets ?? []).map((b) => ({ value: b, label: b }))}
+                        placeholder="例如：my-backup，输字可筛"
+                        allowCustom
+                        ariaLabel="桶名"
+                      />
+                    </div>
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={bucketLoading || !accessKey.trim() || !secretKey.trim()}
+                      onClick={() => void fetchBuckets()}
+                      style={{ flexShrink: 0 }}
+                    >
+                      {bucketLoading ? '获取中…' : '获取 bucket 列表'}
+                    </button>
+                  </div>
+                  {(!accessKey.trim() || !secretKey.trim()) && (
+                    <div className="hint">先填 AccessKey 与 SecretKey，再点这里拉列表。</div>
+                  )}
+                  {buckets !== null && buckets.length > 0 && (
+                    <div className="hint">
+                      已列出 {buckets.length} 个 bucket，选一个或直接手输。
+                    </div>
+                  )}
+                  {bucketError && (
+                    <div className="error-box" style={{ marginTop: 8 }}>
+                      {bucketError}
+                    </div>
+                  )}
                 </div>
                 <div className="field">
                   <label>桶内前缀（可选）</label>
@@ -1527,11 +1636,28 @@ export default function AddMountDialog({
                 </label>
                 <div className="field">
                   <label>AccessKey</label>
-                  <input className="input" autoComplete="off" value={accessKey} onChange={(e) => setAccessKey(e.target.value)} />
+                  <input
+                    className="input"
+                    autoComplete="off"
+                    value={accessKey}
+                    onChange={(e) => {
+                      setAccessKey(e.target.value)
+                      resetBuckets()
+                    }}
+                  />
                 </div>
                 <div className="field">
                   <label>SecretKey</label>
-                  <input className="input" type="password" autoComplete="off" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} />
+                  <input
+                    className="input"
+                    type="password"
+                    autoComplete="off"
+                    value={secretKey}
+                    onChange={(e) => {
+                      setSecretKey(e.target.value)
+                      resetBuckets()
+                    }}
+                  />
                 </div>
                 <p className="muted">AccessKey / SecretKey 去哪里拿：AWS 在 IAM → 用户 → 安全凭证；R2 在 Cloudflare 控制台 → R2 → 管理 R2 API 令牌；MinIO 在控制台 → Access Keys。</p>
               </>

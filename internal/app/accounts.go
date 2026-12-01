@@ -14,13 +14,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/luckzk/zy-drive/internal/auth"
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
+	s3provider "github.com/luckzk/zy-drive/internal/storage/providers/s3"
 )
 
 // Account is the stored credential reference for one cloud account.
@@ -1060,6 +1063,81 @@ func (a *App) TestMountConfig(ctx context.Context, in AddMountInput) error {
 	// minutes is stored Verified without probing again.
 	a.rememberTested(in.Provider, cfg, creds)
 	return nil
+}
+
+// ListS3Buckets lists the buckets an S3 AccessKey can see, for the
+// add-mount wizard's bucket picker (v0.41.0). The bucket is NOT
+// part of the call — ListBuckets is service-level — so this
+// deliberately does NOT go through mountConfig (which requires a
+// bucket). The key/secret are used for this one call only: never
+// logged, never persisted. A key scoped to a single bucket usually
+// cannot list buckets (403): the error says so in plain words and
+// the wizard keeps manual bucket entry as the fallback.
+func (a *App) ListS3Buckets(ctx context.Context, in AddMountInput) ([]string, error) {
+	if in.Provider != domain.ProviderS3 {
+		return nil, fmt.Errorf("app: 只有 S3 能列 bucket")
+	}
+	if strings.TrimSpace(in.AccessKey) == "" || strings.TrimSpace(in.SecretKey) == "" {
+		return nil, fmt.Errorf("app: 请先填 AccessKey 和 SecretKey")
+	}
+	cfg := storage.Config{
+		Endpoint:  strings.TrimSpace(in.Endpoint),
+		Region:    strings.TrimSpace(in.Region),
+		AccessKey: in.AccessKey,
+		SecretKey: in.SecretKey,
+		Extra:     map[string]string{},
+	}
+	if in.PathStyle {
+		cfg.Extra["pathStyle"] = "true"
+	}
+	cfg.Proxy = a.resolveMountProxyConfig(strings.TrimSpace(in.ProxyRef))
+	client, err := s3provider.NewClient(cfg)
+	if err != nil {
+		log.Printf("accounts: list s3 buckets new client: %v", err)
+		return nil, humanListBucketsError(err)
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := client.ListBuckets(listCtx, &s3.ListBucketsInput{})
+	if err != nil {
+		log.Printf("accounts: list s3 buckets endpoint=%s region=%s: %v", cfg.Endpoint, cfg.Region, err)
+		return nil, humanListBucketsError(err)
+	}
+	names := make([]string, 0, len(out.Buckets))
+	for _, b := range out.Buckets {
+		if b.Name != nil && *b.Name != "" {
+			names = append(names, *b.Name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// humanListBucketsError turns a ListBuckets failure into plain
+// language for the bucket picker. A 403 here usually means the key
+// is scoped to one bucket and cannot list — the wizard keeps manual
+// entry, so the message says so instead of reading as a dead end.
+// InvalidAccessKeyId / SignatureDoesNotMatch are checked first:
+// they are wrong-key failures, not permission failures.
+func humanListBucketsError(err error) error {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "InvalidAccessKeyId"), strings.Contains(msg, "SignatureDoesNotMatch"):
+		return fmt.Errorf("app: AccessKey 或 SecretKey 不对，请检查后重试")
+	case strings.Contains(msg, "403"), strings.Contains(msg, "AccessDenied"):
+		return fmt.Errorf("app: 这个 key 没有列出 bucket 的权限（常见于只授权了单个 bucket 的 key），可以直接在下面手输桶名")
+	case strings.Contains(msg, "401"), strings.Contains(msg, "unauthorized"):
+		return fmt.Errorf("app: 授权失败：AccessKey 或 SecretKey 不对，请检查后重试")
+	case strings.Contains(msg, "no such host"):
+		return fmt.Errorf("app: 找不到这个主机：检查 Endpoint 地址是否写对")
+	case strings.Contains(msg, "connection refused"):
+		return fmt.Errorf("app: 连接被拒绝：对方服务没在运行，或地址/端口不对")
+	case strings.Contains(msg, "i/o timeout"), strings.Contains(msg, "Client.Timeout"),
+		strings.Contains(msg, "deadline exceeded"):
+		return fmt.Errorf("app: 连接超时：网络不通或对方没有响应")
+	default:
+		return fmt.Errorf("app: 没能列出 bucket，请检查填写的信息后重试，也可以直接手输桶名")
+	}
 }
 
 // testMemoKey hashes the probe inputs (provider + driver config

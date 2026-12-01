@@ -279,6 +279,13 @@ func (s *DesktopService) TestMountConfig(ctx context.Context, in AddMountInput) 
 	return s.app.TestMountConfig(ctx, in)
 }
 
+// ListS3Buckets lists the buckets an S3 AccessKey can see (C,
+// add-mount wizard bucket picker, v0.41.0). One call only: the
+// key/secret are never logged or persisted.
+func (s *DesktopService) ListS3Buckets(ctx context.Context, in AddMountInput) ([]string, error) {
+	return s.app.ListS3Buckets(ctx, in)
+}
+
 // TestMount re-probes a saved mount (C, Settings → "重新测试").
 // On success the mount is marked verified; on failure it stays
 // unverified and the error is returned.

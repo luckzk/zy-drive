@@ -57,17 +57,14 @@ type Provider struct {
 	resumeLocks map[string]*sync.Mutex
 }
 
-// New builds an S3 provider. cfg.Endpoint may point at any S3-compatible
-// service (R2, MinIO...); cfg.Region is required by the SDK even for
-// custom endpoints. cfg.Extra["pathStyle"]="true" enables path-style
-// addressing for MinIO and most self-hosted gateways.
-func New(cfg storage.Config) (storage.Provider, error) {
+// NewClient builds an *s3.Client from cfg without requiring a
+// bucket: ListBuckets is a service-level call (no bucket in the
+// request), so the add-mount wizard's bucket refresh uses this
+// instead of New. Region still defaults to us-east-1 — the SDK
+// needs one for signing even for custom endpoints.
+func NewClient(cfg storage.Config) (*s3.Client, error) {
 	if cfg.Extra == nil {
 		cfg.Extra = map[string]string{}
-	}
-	bucket := cfg.Extra["bucket"]
-	if bucket == "" {
-		return nil, fmt.Errorf("s3: bucket is required (cfg.Extra[\"bucket\"])")
 	}
 	region := cfg.Region
 	if region == "" {
@@ -84,7 +81,7 @@ func New(cfg storage.Config) (storage.Provider, error) {
 	if err != nil {
 		return nil, &storage.ProviderError{Op: "New", Provider: "s3", Err: err}
 	}
-	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if cfg.Endpoint != "" {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 		}
@@ -98,7 +95,25 @@ func New(cfg storage.Config) (storage.Provider, error) {
 		// the environment carries any (sandbox MITM CA). No
 		// timeout: the SDK default had none either.
 		o.HTTPClient = netproxy.NewClientFor(cfg.Proxy, 0)
-	})
+	}), nil
+}
+
+// New builds an S3 provider. cfg.Endpoint may point at any S3-compatible
+// service (R2, MinIO...); cfg.Region is required by the SDK even for
+// custom endpoints. cfg.Extra["pathStyle"]="true" enables path-style
+// addressing for MinIO and most self-hosted gateways.
+func New(cfg storage.Config) (storage.Provider, error) {
+	if cfg.Extra == nil {
+		cfg.Extra = map[string]string{}
+	}
+	bucket := cfg.Extra["bucket"]
+	if bucket == "" {
+		return nil, fmt.Errorf("s3: bucket is required (cfg.Extra[\"bucket\"])")
+	}
+	client, err := NewClient(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &Provider{client: client, bucket: bucket, prefix: strings.Trim(cfg.Extra["prefix"], "/"),
 		mountID: cfg.MountID, store: cfg.ResumeStore, resumeLocks: map[string]*sync.Mutex{}}, nil
 }

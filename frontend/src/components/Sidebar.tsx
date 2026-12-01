@@ -18,7 +18,7 @@ import { flushSync } from 'react-dom'
 import type { AgentStatus, Mount, MountEntryStatus, MountQuota, MountSummary, VolumeStatus } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
-import { Skeleton, staggerStyle } from '../components/motion'
+import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
 import { mountStatusLabel } from '../lib/format'
 import QuotaBar from './QuotaBar'
@@ -93,7 +93,6 @@ export default function Sidebar({
   mountFilterEmptyNote?: string
 }) {
   const [extraGroups, setExtraGroups] = useState<string[]>([])
-  const [newGroupName, setNewGroupName] = useState('')
   const [addingGroup, setAddingGroup] = useState(false)
   // 网盘标题旁的 + 菜单：新建网盘 / 新建分组。点其他地方、按 Esc、
   // 或选完一项后收起。
@@ -640,11 +639,11 @@ export default function Sidebar({
     return rows
   }
 
-  const createGroup = () => {
-    const name = newGroupName.trim()
-    if (!name || allGroups.includes(name)) return
+  // v0.41.0：新建分组走弹窗（NewGroupDialog，和新增网盘一样
+  // 的 .dialog-backdrop + .dialog 声明式弹窗）。空名与重名在
+  // 弹窗里拦住并给人话提示；这里只负责收下合法的名字。
+  const createGroup = (name: string) => {
     setExtraGroups([...extraGroups, name])
-    setNewGroupName('')
     setAddingGroup(false)
   }
 
@@ -1066,33 +1065,9 @@ export default function Sidebar({
           width），平时不渲染。fixed 定位，不随侧栏滚动走。 */}
       {dragMountId && <div ref={lineRef} className="insert-line" aria-hidden />}
 
-      {/* 新建分组输入框：只在从 + 菜单选了“新建分组”后出现，
-          仍是上下两行（输入框独占一行，按钮在下一行），绝不竖排。
-          分组本身是 session-only 的 extraGroups（V0.1 既有行为），
-          这里不改持久化。 */}
-      {addingGroup && !loading && (
-        <div style={{ marginTop: 4 }}>
-          <input
-            className="input"
-            placeholder="分组名"
-            value={newGroupName}
-            autoFocus
-            onChange={(e) => setNewGroupName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') createGroup()
-              if (e.key === 'Escape') setAddingGroup(false)
-            }}
-          />
-          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <button className="btn-primary" onClick={createGroup}>
-              确定
-            </button>
-            <button className="btn" onClick={() => setAddingGroup(false)}>
-              取消
-            </button>
-          </div>
-        </div>
-      )}
+      {/* 分组本身是 session-only 的 extraGroups（V0.1 既有行为），
+          这里不改持久化。新建分组的输入框在 v0.41.0 之前是这
+          里的行内输入，现已改成底部的 NewGroupDialog 弹窗。 */}
       </div>
 
       <div className="card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
@@ -1122,6 +1097,79 @@ export default function Sidebar({
       >
         <NavIcon page="settings" /> {t(lang, 'settings')}
       </button>
+
+      {/* 新建分组弹窗（v0.41.0）：和新增网盘一样的声明式
+          .dialog-backdrop + .dialog，不再是行内输入。 */}
+      {addingGroup && (
+        <NewGroupDialog
+          existing={allGroups}
+          onCreate={createGroup}
+          onClose={() => setAddingGroup(false)}
+        />
+      )}
     </aside>
+  )
+}
+
+// NewGroupDialog — 新建分组弹窗（v0.41.0）。和新增网盘一样的
+// .dialog-backdrop + .dialog 声明式弹窗（ExitDialog 同款结构，
+// useClosing 做退出动画）。空名字不让保存（确定按钮置灰，
+// 回车也拦）；重名给人话提示，不裸报错。
+function NewGroupDialog({
+  existing,
+  onCreate,
+  onClose,
+}: {
+  existing: string[]
+  onCreate: (name: string) => void
+  onClose: () => void
+}) {
+  const [closing, requestClose] = useClosing(onClose)
+  const [name, setName] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const confirm = () => {
+    const n = name.trim()
+    if (!n) {
+      setError('分组名不能为空。')
+      return
+    }
+    if (existing.includes(n)) {
+      setError(`已经有“${n}”这个分组了，换个名字。`)
+      return
+    }
+    onCreate(n)
+  }
+  return (
+    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+      <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <h1>新建分组</h1>
+        <div className="field">
+          <label>分组名</label>
+          <input
+            className="input"
+            placeholder="例如：工作、个人"
+            value={name}
+            autoFocus
+            onChange={(e) => {
+              setName(e.target.value)
+              setError(null)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') confirm()
+              if (e.key === 'Escape') requestClose()
+            }}
+          />
+        </div>
+        {error && <div className="error-box">{error}</div>}
+        <div className="dialog-actions">
+          <button className="btn" onClick={requestClose}>
+            取消
+          </button>
+          <button className="btn-primary" disabled={!name.trim()} onClick={confirm}>
+            确定
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }

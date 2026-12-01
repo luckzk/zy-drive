@@ -226,6 +226,7 @@ export const api = {
   // Drime workspace picker, batch transfer, Agent run control.
   updateMountCredentials: (id: string, input: AddMountInput) => DesktopService.updateMountCredentials(id, input),
   listDrimeWorkspaces: async (accessToken: string) => nonNull(await DesktopService.listDrimeWorkspaces(accessToken)),
+  listS3Buckets: async (input: AddMountInput) => nonNull(await DesktopService.listS3Buckets(input)),
   batchDownload: (mountID: string, refs: string[], destDir: string) => DesktopService.batchDownload(mountID, refs, destDir),
   batchCopy: (srcMount: string, refs: string[], dstMount: string, dstRef: string) =>
     DesktopService.batchCopy(srcMount, refs, dstMount, dstRef),

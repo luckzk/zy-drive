@@ -1645,6 +1645,12 @@ export const DesktopService = {
    */
   listRecents: bind<[], RecentItem[]>("DesktopService.ListRecents", () => []),
   /**
+   * ListS3Buckets lists the buckets an S3 AccessKey can see (C,
+   * add-mount wizard bucket picker, v0.41.0). One call only: the
+   * key/secret are never logged or persisted.
+   */
+  listS3Buckets: bind<[AddMountInput], string[]>("DesktopService.ListS3Buckets", (in_: AddMountInput) => [in_]),
+  /**
    * ListShares lists every shared link on one mount for the share
    * page (v0.26.0). Only mounts whose driver implements
    * storage.ShareLister offer this (Caps.SupportsShareList —

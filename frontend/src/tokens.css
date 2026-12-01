@@ -179,6 +179,38 @@ button {
   border-color: var(--brand);
 }
 .select:disabled { opacity: 0.45; cursor: not-allowed; background-color: var(--card); }
+
+/* 可搜索选择框（v0.41.0，SearchableSelect）：.input 输入框 +
+   下拉卡片。卡片复用 .context-menu 的底色、边框、圆角与阴影；
+   行高 40px、14px 字，悬停 var(--card)、键盘选中行
+   var(--selected)。输入框右侧沿用 .select 的下拉箭头（SVG，
+   不用浏览器默认箭头）。下拉是 fixed 定位（JS 量 rect），
+   不会被 .dialog-body 的滚动裁掉。 */
+.combo { position: relative; }
+.combo > .input {
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%23111111' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px 16px;
+}
+.combo-list {
+  position: fixed; z-index: 70;
+  background: var(--paper); border: 1px solid var(--border);
+  border-radius: 8px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
+  padding: 4px; max-height: 240px; overflow-y: auto;
+  animation: rise-sm 300ms var(--ease) backwards;
+}
+.combo-item {
+  display: block; width: 100%; text-align: left;
+  border: none; background: none; cursor: pointer;
+  padding: 8px 12px; border-radius: 8px;
+  font-size: 14px; font-weight: 400; color: var(--ink);
+}
+.combo-item:hover { background: var(--card); }
+.combo-item.active { background: var(--selected); }
+.combo-item .muted { color: var(--ink-secondary); }
+.combo-empty { padding: 8px 12px; font-size: 13px; color: var(--ink-secondary); }
 .textarea { resize: vertical; min-height: 64px; }
 .field { margin-bottom: 12px; }
 .field > label { display: block; font-size: 13px; font-weight: 400; margin-bottom: 4px; }
@@ -948,6 +980,9 @@ button {
 [data-theme='dark'] .select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%23f2f4f2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
+[data-theme='dark'] .combo > .input {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%23f2f4f2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
 
 /* ---- 动效系统（ai-design-skills landing-page-design，B7/B9） ----
    基础曲线 cubic-bezier(0.22,1,0.36,1)，绝不用 ease/linear/ease-in-out。
@@ -1189,11 +1224,20 @@ button.preview-tb-label:hover { color: #ffffff; }
   font-size: 13px;
   text-align: center;
 }
+/* 预览浮层的播放速度：深色浮层上的控件，底色与文字保持深色，
+   但下拉箭头也要去掉浏览器默认样式（v0.41.0）：appearance
+   none + 白色 SVG 箭头，和 .select 同一套做法，只换颜色。 */
 .preview-speed {
-  padding: 4px 6px;
+  padding: 4px 26px 4px 8px;
   border: 1px solid rgba(255, 255, 255, 0.25);
   border-radius: 6px;
-  background: rgba(0, 0, 0, 0.6);
+  background-color: rgba(0, 0, 0, 0.6);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%23ffffff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 6px center;
+  background-size: 16px 16px;
+  appearance: none;
+  -webkit-appearance: none;
   color: #ffffff;
   font-size: 13px;
 }
