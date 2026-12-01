@@ -131,6 +131,15 @@ export interface BatchResult {
   skipped: UploadSkipped[];
 }
 
+/**
+ * BrowseState is one mount's remembered browse directory.
+ * Ref is "" (nil return) when the mount opens at its root.
+ */
+export interface BrowseState {
+  ref: string;
+  path: string;
+}
+
 /** CacheCleared is the single return value of ClearMountCache. */
 export interface CacheCleared {
   freedBytes: number;
@@ -1567,6 +1576,13 @@ export const DesktopService = {
    */
   flushMountDirty: bind<[], FlushResult | null>("DesktopService.FlushMountDirty", () => []),
   /**
+   * GetBrowseState returns the directory a mount should open at:
+   * the remembered one, validated against the live provider, or
+   * nil for the root (no row, or the remembered directory is
+   * provably gone). See internal/app/browse_state.go.
+   */
+  getBrowseState: bind<[string], BrowseState | null>("DesktopService.GetBrowseState", (mountID: string) => [mountID]),
+  /**
    * GetCustomOAuthApp returns the user's own saved OAuth app for a
    * provider (separate store, never the builtin), or nil when none
    * is saved. The secret, when one is saved, comes back in memory
@@ -1872,6 +1888,12 @@ export const DesktopService = {
    * and calls no provider.
    */
   searchAll: bind<[string], SearchAllResult | null>("DesktopService.SearchAll", (query: string) => [query]),
+  /**
+   * SetBrowseState remembers a mount's browse directory. The root
+   * needs no row, so navigating to the root deletes the row.
+   * A write failure is reported, never fatal to browsing.
+   */
+  setBrowseState: bind<[string, string, string], void>("DesktopService.SetBrowseState", (mountID: string, ref: string, path: string) => [mountID, ref, path]),
   /** SetDefaultAgent flags one Agent as the default executor. */
   setDefaultAgent: bind<[string], void>("DesktopService.SetDefaultAgent", (id: string) => [id]),
   /**

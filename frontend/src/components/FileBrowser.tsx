@@ -36,6 +36,28 @@ interface Crumb {
   ref: string
 }
 
+// buildCrumbs — v0.43.0: rebuild the crumb stack for a directory
+// from its (ref, display path). Path-based mounts get one crumb
+// per path segment (so Back walks up the real hierarchy); Drive
+// gets a single ID-addressed crumb (its refs are folder IDs,
+// not paths, and its search results carry no parent path).
+// Shared by the search-target effect and the browse-state
+// restore, so both navigate identically.
+function buildCrumbs(provider: string, dirRef: string, dirPath: string, dirName?: string): Crumb[] {
+  if (!dirPath || dirPath === '/') return []
+  const segments = dirPath.split('/').filter(Boolean)
+  if (provider === 'drive') {
+    return [{ name: dirName ?? segments[segments.length - 1] ?? '', ref: dirRef }]
+  }
+  const built: Crumb[] = []
+  let acc = ''
+  for (const seg of segments) {
+    acc += `/${seg}`
+    built.push({ name: seg, ref: acc })
+  }
+  return built
+}
+
 // Sorting preference (v0.15.0): stored per mount in localStorage
 // (zydrive.sort.<mountId>), default name asc. A corrupt value
 // falls back to the default — never crashes the page.
@@ -197,6 +219,17 @@ export default function FileBrowser({
   // #4: one-shot guard for navigateTarget (same nonce twice is
   // the same pick; App always sends a fresh nonce per pick).
   const consumedTargetNonce = useRef(0)
+  // v0.43.0: per-mount remembered browse directory. restoreDone
+  // gates the first load so the mount never flashes its root
+  // listing before the remembered directory arrives;
+  // restoredMount guards the restore effect against re-running
+  // when a search pick lands (the pick, not the restore, owns
+  // the crumbs then); restoreDoneRef is the same gate for the
+  // background-refresh event handler, which must not subscribe
+  // to restoreDone state itself.
+  const [restoreDone, setRestoreDone] = useState(false)
+  const restoredMountRef = useRef<string | null>(null)
+  const restoreDoneRef = useRef(false)
   // loadQuiet 读 selected 时用的镜像 ref：loadQuiet 是
   // useCallback（后台刷新事件订阅依赖它），直接读 state 会让
   // 它随每次选区变化重建、订阅反复重挂；ref 镜像保持它稳定。
@@ -756,11 +789,42 @@ export default function FileBrowser({
       setNodes(await api.browse(mount.id, ref))
     } catch (e) {
       setNodes([])
+      // v0.43.0: the remembered directory may have vanished
+      // between restore and this load — re-validate; if the
+      // backend now says the directory is gone, fall back to
+      // the root instead of an error box for a folder that no
+      // longer exists. Any other outcome keeps the error.
+      if (ref !== mount.rootRef) {
+        try {
+          const st = await api.getBrowseState(mount.id)
+          if (!st || !st.ref) {
+            setCrumbs([])
+            setError(null)
+            return
+          }
+        } catch {
+          // Re-validation itself failed: keep the error.
+        }
+      }
       setError(friendlyError(e))
     } finally {
       setLoading(false)
     }
   }, [mount.id, ref])
+
+  // v0.43.0: remember the browse position on every navigation
+  // (entering a directory, going up, crumbs, sidebar picks —
+  // all of them flow through setCrumbs, so one effect covers
+  // them). Fire-and-forget: a failed write must never disturb
+  // browsing. Gated on restoreDone so the mount-switch reset
+  // (crumbs []) cannot overwrite the stored directory before
+  // the restore has read it.
+  useEffect(() => {
+    if (!restoreDone) return
+    const path = crumbs.length === 0 ? '/' : `/${crumbs.map((c) => c.name).join('/')}`
+    void api.setBrowseState(mount.id, ref, path).catch(() => {})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mount.id, ref, crumbs, restoreDone])
 
   // Quiet reload for browse.refreshed events (v0.22.0): the cache
   // is already fresh — the event fires only after the background
@@ -905,8 +969,50 @@ export default function FileBrowser({
     setPendingSelectRef(null)
     setChecked(new Set())
     setOverlayIdx(null)
+    // v0.43.0: the new mount restores its own directory (below),
+    // so the restore gate re-arms here.
+    setRestoreDone(false)
+    restoreDoneRef.current = false
+    restoredMountRef.current = null
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mount.id])
+
+  // v0.43.0: restore the mount's remembered browse directory
+  // (app.db, see internal/app/browse_state.go). A search target
+  // for this mount skips the restore outright; a target arriving
+  // while the fetch is in flight cancels it via the cleanup, so
+  // the restore can never overwrite a pick's crumbs. A failed
+  // read (dev shell, no mygo runtime) means root, never an
+  // error box: browsing must not break over remembering.
+  useEffect(() => {
+    if (restoredMountRef.current === mount.id) return
+    if (navigateTarget && navigateTarget.mountId === mount.id) {
+      restoredMountRef.current = mount.id
+      setRestoreDone(true)
+      restoreDoneRef.current = true
+      return
+    }
+    let cancelled = false
+    void (async () => {
+      try {
+        const st = await api.getBrowseState(mount.id)
+        if (cancelled) return
+        if (st && st.ref) {
+          setCrumbs(buildCrumbs(mount.provider, st.ref, st.path))
+        }
+      } catch {
+        // No stored state / no backend: open at the root.
+      }
+      if (cancelled) return
+      restoredMountRef.current = mount.id
+      setRestoreDone(true)
+      restoreDoneRef.current = true
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mount.id, navigateTarget])
 
   // #4: open a search pick. Crumbs are rebuilt from the target
   // directory: path-based mounts get one crumb per path segment
@@ -921,21 +1027,7 @@ export default function FileBrowser({
     if (navigateTarget.nonce === consumedTargetNonce.current) return
     consumedTargetNonce.current = navigateTarget.nonce
     const { dirRef, dirPath, dirName, selectRef } = navigateTarget
-    if (!dirPath || dirPath === '/') {
-      setCrumbs([])
-    } else if (mount.provider === 'drive') {
-      const segments = dirPath.split('/').filter(Boolean)
-      setCrumbs([{ name: dirName ?? segments[segments.length - 1] ?? '', ref: dirRef }])
-    } else {
-      const segments = dirPath.split('/').filter(Boolean)
-      const built: Crumb[] = []
-      let acc = ''
-      for (const seg of segments) {
-        acc += `/${seg}`
-        built.push({ name: seg, ref: acc })
-      }
-      setCrumbs(built)
-    }
+    setCrumbs(buildCrumbs(mount.provider, dirRef, dirPath, dirName))
     setPendingSelectRef(selectRef ?? null)
     pendingSelectOpenRef.current = navigateTarget.openFile ?? false
     onNavigateTargetConsumed?.()
@@ -974,8 +1066,12 @@ export default function FileBrowser({
   }, [mount.id, ref])
 
   useEffect(() => {
+    // v0.43.0: the first load waits for the restore — without
+    // this the mount would flash its root listing before the
+    // remembered directory arrives.
+    if (!restoreDone) return
     void load()
-  }, [load])
+  }, [load, restoreDone])
 
   // Background-refresh events (v0.22.0): Go forwards the EventBus
   // over the single "zydrive:app-event" mygo event
@@ -992,8 +1088,11 @@ export default function FileBrowser({
     try {
       off = events.zydriveAppEvent.on((ev) => {
         if (ev.mountId !== mount.id || (ev.ref ?? '') !== ref) return
-        if (ev.type === 'browse.refreshed') void loadQuiet()
-        else if (ev.type === 'browse.error' && ev.message) onToast?.(ev.message)
+        if (ev.type === 'browse.refreshed') {
+          // v0.43.0: a refresh for the pre-restore root must not
+          // overwrite the remembered directory's listing.
+          if (restoreDoneRef.current) void loadQuiet()
+        } else if (ev.type === 'browse.error' && ev.message) onToast?.(ev.message)
       })
     } catch {
       // No mygo event source here; manual refresh stays.

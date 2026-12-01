@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+package app
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/storage"
+)
+
+// statFuncProvider is a fakeBaseProvider whose Stat is scripted
+// per test (gone dir / blip / file-not-dir).
+type statFuncProvider struct {
+	fakeBaseProvider
+	stat func(ref string) (domain.Node, error)
+}
+
+func (f *statFuncProvider) Stat(_ context.Context, ref string) (domain.Node, error) {
+	return f.stat(ref)
+}
+
+// idStatProvider is a fakeBaseProvider that also implements
+// storage.IDStatter (Drive / OneDrive): its StatByID is scripted.
+type idStatProvider struct {
+	fakeBaseProvider
+	byID func(id string) (domain.Node, error)
+}
+
+func (f *idStatProvider) StatByID(_ context.Context, id string) (domain.Node, error) {
+	return f.byID(id)
+}
+
+// TestBrowseStateRoundTrip (v0.43.0): remember a directory, read
+// it back, navigate to the root (row deleted), unknown mount
+// rejected.
+func TestBrowseStateRoundTrip(t *testing.T) {
+	a := newTestApp(t)
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, &fakeBaseProvider{})
+	ctx := context.Background()
+
+	if got, err := a.GetBrowseState(ctx, "m-s3"); err != nil || got != nil {
+		t.Fatalf("GetBrowseState empty: got=%v err=%v, want nil", got, err)
+	}
+	if err := a.SetBrowseState(ctx, "m-s3", "/Photos/2026", "/Photos/2026"); err != nil {
+		t.Fatalf("SetBrowseState: %v", err)
+	}
+	got, err := a.GetBrowseState(ctx, "m-s3")
+	if err != nil || got == nil {
+		t.Fatalf("GetBrowseState: got=%v err=%v, want a row", got, err)
+	}
+	if got.Ref != "/Photos/2026" || got.Path != "/Photos/2026" {
+		t.Fatalf("GetBrowseState: got %+v, want /Photos/2026", got)
+	}
+	// Navigating to the root deletes the row (no row = root).
+	if err := a.SetBrowseState(ctx, "m-s3", "", "/"); err != nil {
+		t.Fatalf("SetBrowseState root: %v", err)
+	}
+	if got, _ := a.GetBrowseState(ctx, "m-s3"); got != nil {
+		t.Fatalf("GetBrowseState after root: got %+v, want nil", got)
+	}
+	if err := a.SetBrowseState(ctx, "nope", "/x", "/x"); err == nil {
+		t.Fatalf("SetBrowseState unknown mount: want an error")
+	}
+}
+
+// TestBrowseStateGoneDirFallsBackToRoot: a remembered directory
+// the provider provably no longer has returns nil (open at the
+// root) and the row is deleted, so the next switch does not
+// re-validate a dead row.
+func TestBrowseStateGoneDirFallsBackToRoot(t *testing.T) {
+	a := newTestApp(t)
+	p := &statFuncProvider{stat: func(ref string) (domain.Node, error) {
+		return domain.Node{}, storage.ErrNotFound
+	}}
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, p)
+	ctx := context.Background()
+	if err := a.DB.SetBrowseState("m-s3", "/Gone", "/Gone"); err != nil {
+		t.Fatalf("seed browse state: %v", err)
+	}
+	got, err := a.GetBrowseState(ctx, "m-s3")
+	if err != nil || got != nil {
+		t.Fatalf("GetBrowseState gone dir: got=%v err=%v, want nil", got, err)
+	}
+	if _, found, _ := a.DB.GetBrowseState("m-s3"); found {
+		t.Fatalf("gone row was not deleted")
+	}
+}
+
+// TestBrowseStateStatErrorKeepsRow: an inconclusive Stat failure
+// (network blip, not a provable absence) keeps the remembered
+// directory — a blip must never drop the user to the root.
+func TestBrowseStateStatErrorKeepsRow(t *testing.T) {
+	a := newTestApp(t)
+	p := &statFuncProvider{stat: func(ref string) (domain.Node, error) {
+		return domain.Node{}, errors.New("dial tcp: connection refused")
+	}}
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, p)
+	ctx := context.Background()
+	if err := a.SetBrowseState(ctx, "m-s3", "/Photos", "/Photos"); err != nil {
+		t.Fatalf("SetBrowseState: %v", err)
+	}
+	got, err := a.GetBrowseState(ctx, "m-s3")
+	if err != nil || got == nil || got.Ref != "/Photos" {
+		t.Fatalf("GetBrowseState blip: got=%v err=%v, want the stored row", got, err)
+	}
+}
+
+// TestBrowseStateIDMountRename: on an ID-based mount (Drive) a
+// renamed folder re-resolves through StatByID to its current
+// path; the stored ID stays the key.
+func TestBrowseStateIDMountRename(t *testing.T) {
+	a := newTestApp(t)
+	p := &idStatProvider{byID: func(id string) (domain.Node, error) {
+		if id != "folder-1" {
+			return domain.Node{}, storage.ErrNotFound
+		}
+		return domain.Node{Ref: "folder-1", Path: "/Renamed", Name: "Renamed", IsDir: true}, nil
+	}}
+	addTestMount(t, a, "m-drive", "工作 Drive", domain.ProviderDrive, p)
+	ctx := context.Background()
+	if err := a.DB.SetBrowseState("m-drive", "folder-1", "/Photos"); err != nil {
+		t.Fatalf("seed browse state: %v", err)
+	}
+	got, err := a.GetBrowseState(ctx, "m-drive")
+	if err != nil || got == nil {
+		t.Fatalf("GetBrowseState renamed: got=%v err=%v, want a row", got, err)
+	}
+	if got.Ref != "folder-1" || got.Path != "/Renamed" {
+		t.Fatalf("GetBrowseState renamed: got %+v, want ref folder-1 path /Renamed", got)
+	}
+}
+
+// TestBrowseStateNonDirInvalid: a stored ref that now Stats as a
+// file (not a directory) is not a browse position — root.
+func TestBrowseStateNonDirInvalid(t *testing.T) {
+	a := newTestApp(t)
+	p := &statFuncProvider{stat: func(ref string) (domain.Node, error) {
+		return domain.Node{Ref: ref, Path: ref, Name: "a.txt", IsDir: false}, nil
+	}}
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, p)
+	ctx := context.Background()
+	if err := a.DB.SetBrowseState("m-s3", "/a.txt", "/a.txt"); err != nil {
+		t.Fatalf("seed browse state: %v", err)
+	}
+	if got, _ := a.GetBrowseState(ctx, "m-s3"); got != nil {
+		t.Fatalf("GetBrowseState file ref: got %+v, want nil", got)
+	}
+}
+
+// TestRemoveMountDeletesBrowseState (v0.43.0): removing a mount
+// forgets its remembered directory with the rest of its local
+// rows — a re-added mount with the same id starts at the root.
+func TestRemoveMountDeletesBrowseState(t *testing.T) {
+	a := newTestApp(t)
+	addTestMount(t, a, "m-s3", "备份 R2", domain.ProviderS3, &fakeBaseProvider{})
+	ctx := context.Background()
+	if err := a.SetBrowseState(ctx, "m-s3", "/Photos", "/Photos"); err != nil {
+		t.Fatalf("SetBrowseState: %v", err)
+	}
+	if err := a.RemoveMount("m-s3"); err != nil {
+		t.Fatalf("RemoveMount: %v", err)
+	}
+	if _, found, _ := a.DB.GetBrowseState("m-s3"); found {
+		t.Fatalf("browse state survived RemoveMount")
+	}
+}

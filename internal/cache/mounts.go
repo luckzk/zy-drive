@@ -227,6 +227,7 @@ func (db *DB) DeleteMount(id string) error {
 		`DELETE FROM nodes WHERE mount_id = ?`,
 		`DELETE FROM idmap WHERE mount_id = ?`,
 		`DELETE FROM cursors WHERE mount_id = ?`,
+		`DELETE FROM browse_state WHERE mount_id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return fmt.Errorf("cache: delete mount: %w", err)

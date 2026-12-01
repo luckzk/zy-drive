@@ -55,6 +55,21 @@ func (s *DesktopService) BrowseCached(mountID, ref string) ([]domain.Node, error
 	return s.app.BrowseCached(mountID, ref)
 }
 
+// GetBrowseState returns the directory a mount should open at:
+// the remembered one, validated against the live provider, or
+// nil for the root (no row, or the remembered directory is
+// provably gone). See internal/app/browse_state.go.
+func (s *DesktopService) GetBrowseState(ctx context.Context, mountID string) (*BrowseState, error) {
+	return s.app.GetBrowseState(ctx, mountID)
+}
+
+// SetBrowseState remembers a mount's browse directory. The root
+// needs no row, so navigating to the root deletes the row.
+// A write failure is reported, never fatal to browsing.
+func (s *DesktopService) SetBrowseState(ctx context.Context, mountID, ref, path string) error {
+	return s.app.SetBrowseState(ctx, mountID, ref, path)
+}
+
 // PreviewURL resolves a file to a URL the webview renders
 // directly (images, streaming video/audio, PDF). Kind is
 // "direct" (a provider-issued short-lived URL) or "proxy" (a

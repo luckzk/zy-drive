@@ -430,6 +430,21 @@ var migrations = []string{
 		last_opened_at TEXT NOT NULL,
 		PRIMARY KEY (mount_id, ref)
 	)`,
+	// v56 (2026-12-01, v0.43.0 browse state): one row per mount
+	// remembering the last browsed directory (the crumb ref
+	// verbatim — a folder ID on Google Drive / OneDrive, a path
+	// everywhere else — plus the display path for rebuilding
+	// the crumbs). Desktop-only, never synced; the row is
+	// written on every navigation and deleted when the mount
+	// is removed (see cache.DeleteMount) or when the directory
+	// is provably gone (see internal/app/browse_state.go).
+	// The root needs no row: no row means "open at the root".
+	`CREATE TABLE IF NOT EXISTS browse_state (
+		mount_id TEXT PRIMARY KEY,
+		ref TEXT NOT NULL,
+		path TEXT NOT NULL DEFAULT '',
+		updated_at TEXT NOT NULL
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

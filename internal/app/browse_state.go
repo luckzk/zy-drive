@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+package app
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"strings"
+
+	"github.com/luckzk/zy-drive/internal/storage"
+)
+
+// browse_state.go — per-mount remembered browse directory
+// (v0.43.0): each mount remembers the directory the user was
+// last looking at, so switching to another mount and back
+// restores it. The row lives in the local SQLite `browse_state`
+// table (migration v56) — a new table, not a mounts-table
+// column, so the hot write path (one upsert per navigation)
+// never touches mount config, and DeleteMount already removes
+// per-mount rows in one transaction.
+//
+// The stored ref is the crumb ref verbatim: a folder ID on
+// Google Drive / OneDrive, a display path everywhere else.
+// Validation follows the favorites discipline
+// (validateStoredRef): only a provable absence invalidates
+// the row — any inconclusive failure (mount unloaded, network
+// blip) keeps the stored directory, so a blip never drops the
+// user back to the root. A renamed folder on an ID-based mount
+// re-resolves to its current path via StatByID; a renamed
+// folder on a path-based mount no longer Stats, so it falls
+// back to the root, as specified.
+
+// BrowseState is one mount's remembered browse directory.
+// Ref is "" (nil return) when the mount opens at its root.
+type BrowseState struct {
+	Ref  string `json:"ref"`
+	Path string `json:"path"`
+}
+
+// GetBrowseState returns the directory a mount should open at:
+// the remembered one, validated against the live provider, or
+// nil for the root (no row, or the remembered directory is
+// provably gone — the row is deleted in that case).
+func (a *App) GetBrowseState(ctx context.Context, mountID string) (*BrowseState, error) {
+	if a.DB == nil {
+		return nil, nil
+	}
+	st, found, err := a.DB.GetBrowseState(mountID)
+	if err != nil {
+		log.Printf("browse-state: get mount=%s: %v", mountID, err)
+		return nil, nil
+	}
+	if !found || st.Ref == "" {
+		return nil, nil
+	}
+	path, valid := a.validateBrowseState(ctx, mountID, st.Ref, st.Path)
+	if !valid {
+		// Provably gone (deleted / renamed on a path-based
+		// mount / trashed on an ID-based one): forget it so
+		// the next switch does not re-validate a dead row.
+		if err := a.DB.DeleteBrowseState(mountID); err != nil {
+			log.Printf("browse-state: delete gone mount=%s ref=%s: %v", mountID, st.Ref, err)
+		}
+		return nil, nil
+	}
+	return &BrowseState{Ref: st.Ref, Path: path}, nil
+}
+
+// validateBrowseState checks one stored (ref, path) pair against
+// the live provider and reports the current display path.
+// Only a provable absence yields valid=false; any other failure
+// keeps the stored values with valid=true.
+func (a *App) validateBrowseState(ctx context.Context, mountID, ref, storedPath string) (string, bool) {
+	keep := func() (string, bool) { return storedPath, true }
+	p, err := a.ProviderFor(mountID)
+	if err != nil {
+		return keep()
+	}
+	// ID-based lookup first where the driver has one (Drive /
+	// OneDrive): the stored ref is the server ID, so a rename
+	// re-resolves instead of invalidating.
+	if s, ok := p.(storage.IDStatter); ok {
+		n, err := s.StatByID(ctx, ref)
+		if err == nil {
+			if !n.IsDir {
+				return "", false
+			}
+			if n.Path != "" {
+				return n.Path, true
+			}
+			return storedPath, true
+		}
+		if !storage.IsNotFound(err) {
+			return keep()
+		}
+		return "", false
+	}
+	// Everywhere else the stored ref is itself Stat'able
+	// (a path, or pCloud's "f123" id ref).
+	n, err := p.Stat(ctx, ref)
+	if err == nil {
+		if !n.IsDir {
+			return "", false
+		}
+		if n.Path != "" {
+			return n.Path, true
+		}
+		return storedPath, true
+	}
+	if !storage.IsNotFound(err) {
+		return keep()
+	}
+	return "", false
+}
+
+// SetBrowseState remembers a mount's browse directory. The root
+// needs no row, so navigating to the root deletes the row
+// instead of storing it. A write failure is logged, never
+// returned as a browsing error: remembering must not disturb
+// browsing.
+func (a *App) SetBrowseState(ctx context.Context, mountID, ref, path string) error {
+	if a.DB == nil {
+		return fmt.Errorf("app: 本地数据库不可用")
+	}
+	h, ok := a.Mount(mountID)
+	if !ok {
+		return fmt.Errorf("app: unknown mount %q", mountID)
+	}
+	ref = strings.TrimSpace(ref)
+	path = strings.TrimSpace(path)
+	if ref == "" || ref == h.Mount.RootRef {
+		// At the root: forget the row (no row means root).
+		if err := a.DB.DeleteBrowseState(mountID); err != nil {
+			log.Printf("browse-state: delete root mount=%s: %v", mountID, err)
+			return fmt.Errorf("app: 保存浏览位置失败，请重试")
+		}
+		return nil
+	}
+	if path == "" {
+		path = ref
+	}
+	if err := a.DB.SetBrowseState(mountID, ref, path); err != nil {
+		log.Printf("browse-state: set mount=%s ref=%s: %v", mountID, ref, err)
+		return fmt.Errorf("app: 保存浏览位置失败，请重试")
+	}
+	return nil
+}

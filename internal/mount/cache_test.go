@@ -160,8 +160,8 @@ func TestMountCacheManifestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if v != 55 {
-		t.Fatalf("schema version = %d, want 55 (v26 mount_cache + v27 remote_size + v28 delete_enabled + v29 deferred_deletes + v30–v32 node detail fields + v33–v39 upload_sessions resume columns + v40–v44 transfer resume fields + v45–v46 bundle manifests + v47 thumb_url + v48 stable_id + v49 manifest scope + v50–v52 pending_cleanups retry fields + v53 indexed_at + v54 favorites + v55 recents)", v)
+	if v != 56 {
+		t.Fatalf("schema version = %d, want 56 (v26 mount_cache + v27 remote_size + v28 delete_enabled + v29 deferred_deletes + v30–v32 node detail fields + v33–v39 upload_sessions resume columns + v40–v44 transfer resume fields + v45–v46 bundle manifests + v47 thumb_url + v48 stable_id + v49 manifest scope + v50–v52 pending_cleanups retry fields + v53 indexed_at + v54 favorites + v55 recents + v56 browse_state)", v)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	if err := db.SaveMountCacheEntry(&cache.MountCacheEntry{
