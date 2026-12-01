@@ -703,6 +703,7 @@ export default function App() {
                   onReauth={openReauth}
                   onAddMount={() => setShowAddMount(true)}
                   onMountsChanged={() => void loadMounts()}
+                  onAgentsChanged={() => void loadAgents()}
                   // v0.26.0：挂载开关在设置 → 挂载专页，卷状态
                   // 读这里的 2 秒轮询（同一来源）；点开关后立即
                   // 重读，失败的人话原因进 Toast。

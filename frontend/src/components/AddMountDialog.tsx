@@ -41,9 +41,11 @@
 //   b. Self-built app: paste the app's Client ID / Secret,
 //      generate the authorize link, authorize in your own
 //      browser, the code jumps back automatically (A); manual
-//      paste stays as fallback. OneDrive desktop apps are public
-//      clients: PKCE instead of a secret (a confidential web
-//      registration still works if a secret is filled in).
+//      paste stays as fallback. OneDrive desktop apps are
+//      usually public clients: PKCE instead of a secret (a
+//      confidential web registration still works if a secret is
+//      filled in; if the exchange ever complains the secret is
+//      missing, fill one in).
 //   c. Paste a token directly (fallback): a Dropbox generated
 //      access token, a Google refresh token, or a OneDrive
 //      refresh token.
@@ -116,7 +118,7 @@ const OAUTH_HELP: Record<string, { title: string; steps: string[] }> = {
     steps: [
       '打开 portal.azure.com → Microsoft Entra ID → 应用注册 → 新注册，起个名字（例如 ZyDrive）。',
       '“受支持的帐户类型”选“任何组织目录中的帐户和个人 Microsoft 帐户”，个人与工作 / 学校账号就都能用。',
-      '注册好后，左侧“身份验证”→ 添加平台 → 选“移动和桌面应用程序”，重定向 URI 填 http://localhost（不带端口，运行时用随机端口），点配置。桌面应用是公开客户端，没有 Secret，也不用建。',
+      '注册好后，左侧“身份验证”→ 添加平台 → 选“移动和桌面应用程序”，重定向 URI 填 http://localhost（不带端口，运行时用随机端口），点配置。桌面应用一般是公开客户端，没有 Secret 也可以授权；如果换取 Token 时报错缺少 Secret，再去“证书和密码”里新建一个客户端密码填回来。',
       '左侧“API 权限”→ 添加权限 → Microsoft Graph → 委派的权限 → 勾选 Files.ReadWrite.All 和 offline_access（没有 offline_access 拿不到 Refresh Token），点“代表组织授予管理员同意”（个人账号可跳过）。',
       '左侧“概述”里拿到“应用程序（客户端）ID”，填回来。',
       '点“生成授权链接”，在浏览器里登录微软账号点允许；授权完浏览器会自动跳回 ZyDrive，code 自己换成 Token，不用复制。如果浏览器没跳回，再从地址栏复制 code= 后面的值，粘贴回来点“换取 Token”。',
@@ -354,8 +356,13 @@ export default function AddMountDialog({
   // The auto-opened browser tab was blocked: show the link + a
   // manual "在浏览器里打开" button instead of failing silently.
   const [popupBlocked, setPopupBlocked] = useState(false)
-  // Own-app secret: desktop apps are public clients and need no
-  // secret — the field only appears when the toggle says so.
+  // Own-app secret: whether a self-built app needs a Secret
+  // depends on the provider — Google requires one even for a
+  // desktop-type client (2026-12-01: the exchange fails with
+  // "client_secret is missing" without it), Dropbox / OneDrive
+  // usually do not. The field only appears when the toggle says
+  // so, and the toggle also decides whether the secret is sent
+  // at exchange time.
   const [needSecret, setNeedSecret] = useState(false)
   // "保存为我的应用" checkbox: save the own app when the link is generated.
   const [saveCustomAppChecked, setSaveCustomAppChecked] = useState(true)
@@ -516,7 +523,10 @@ export default function AddMountDialog({
     setExchangeRetryable(false)
     setShowManual(false)
     setPopupBlocked(false)
-    setNeedSecret(false)
+    // Google Drive defaults the Secret toggle on: Google's
+    // exchange requires a Secret even for a desktop-type client
+    // (2026-12-01实测); Dropbox / OneDrive stay off by default.
+    setNeedSecret(provider === 'drive')
     setLinkAt(null)
     setBuiltinClientId(null)
     setCustomApp(null)
@@ -1133,7 +1143,7 @@ export default function AddMountDialog({
           </div>
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
             <input type="checkbox" checked={needSecret} onChange={(e) => setNeedSecret(e.target.checked)} />
-            这个应用需要 Client Secret（仅 Web 应用类型才需要）
+            这个应用需要 Client Secret
           </label>
           {needSecret && (
             <div className="field">
@@ -1141,7 +1151,7 @@ export default function AddMountDialog({
               <input className="input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
             </div>
           )}
-          <p className="muted">桌面应用是公开客户端，不需要填 Secret：建应用时打开“允许公共客户端”即可。</p>
+          <p className="muted">桌面应用一般不需要填 Secret：建应用时打开“允许公共客户端”即可；如果换取 Token 时提示缺少 Secret，再勾上并填上 App secret。</p>
           <p className="muted">本次授权请求的权限：files.metadata.read、files.content.read、files.content.write、files.metadata.write、account_info.read（最后一项是容量显示要的，在应用的 Permissions 页勾选）。</p>
           <OAuthCodeFlow
             authUrl={authUrl}
@@ -1190,7 +1200,7 @@ export default function AddMountDialog({
           </div>
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
             <input type="checkbox" checked={needSecret} onChange={(e) => setNeedSecret(e.target.checked)} />
-            这个应用需要 Client Secret（仅 Web 应用类型才需要）
+            这个应用需要 Client Secret
           </label>
           {needSecret && (
             <div className="field">
@@ -1198,7 +1208,7 @@ export default function AddMountDialog({
               <input className="input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
             </div>
           )}
-          <p className="muted">桌面应用是公开客户端，不需要填 Secret：建 OAuth 客户端时选“桌面应用”类型即可。</p>
+          <p className="muted">谷歌换取 Token 时要求 Secret，即使应用类型选了“桌面应用”也要填（2026-12-01 实测：不填会报 client_secret is missing）；建 OAuth 客户端时选“桌面应用”类型即可。</p>
           <p className="muted">本次授权请求的权限：https://www.googleapis.com/auth/drive（完整访问 Drive；需先在“API 和服务”里启用 Google Drive API）。</p>
           <OAuthCodeFlow
             authUrl={authUrl}
@@ -1224,8 +1234,9 @@ export default function AddMountDialog({
       )}
 
       {/* OneDrive — its own form: 应用程序（客户端）ID from the
-          Azure portal; desktop apps are public clients (PKCE),
-          so the secret is optional. Graph scopes, not Drive's. */}
+          Azure portal; desktop apps are usually public clients
+          (PKCE), so the secret is usually optional. Graph scopes,
+          not Drive's. */}
       {provider === 'onedrive' && (
         <>
           {/* The app-console guide is always visible (no triangle fold). */}
@@ -1248,7 +1259,7 @@ export default function AddMountDialog({
           </div>
           <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
             <input type="checkbox" checked={needSecret} onChange={(e) => setNeedSecret(e.target.checked)} />
-            这个应用需要 Client Secret（仅 Web 应用类型才需要）
+            这个应用需要 Client Secret
           </label>
           {needSecret && (
             <div className="field">
@@ -1256,7 +1267,7 @@ export default function AddMountDialog({
               <input className="input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
             </div>
           )}
-          <p className="muted">桌面应用是公开客户端，不需要填 Secret：建应用时选“移动和桌面应用程序”平台即可。</p>
+          <p className="muted">桌面应用一般不需要填 Secret：建应用时选“移动和桌面应用程序”平台即可；如果换取 Token 时提示缺少 Secret，再去“证书和密码”里新建一个客户端密码，勾上填回来。</p>
           <p className="muted">本次授权请求的权限：Files.ReadWrite.All、offline_access（没有 offline_access 拿不到 Refresh Token）。</p>
           <OAuthCodeFlow
             authUrl={authUrl}

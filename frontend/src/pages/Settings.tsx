@@ -162,6 +162,7 @@ export default function SettingsPage({
   onReauth,
   onAddMount,
   onMountsChanged,
+  onAgentsChanged,
   // v0.26.0：挂载开关搬到这里后，卷状态读 App 的 2 秒轮询
   // （同一来源，本页不另起轮询）；点开关后调
   // onVolumeStatusRefresh 立即重读。没传这两个 prop 时
@@ -183,6 +184,11 @@ export default function SettingsPage({
   onReauth: (m: Mount) => void
   onAddMount: () => void
   onMountsChanged: () => void
+  // v0.37.0 Bug 1：设置页里增删/设默认/测试 Agent 后，App 的
+  // agents/agentStatus 不会自己变（只在启动时拉一次），侧栏
+  // Agent 卡片与同步任务下拉都读 App 的 state——所以每次
+  // Agent 变更后都要调 onAgentsChanged 通知 App 重拉。
+  onAgentsChanged: () => void
   volumeStatus?: VolumeStatus | null
   onVolumeStatusRefresh?: () => Promise<void> | void
   onToast?: (message: string) => void
@@ -1037,6 +1043,9 @@ export default function SettingsPage({
       }
       requestAgentDialogClose()
       await loadAgents()
+      // App 的 agents/agentStatus 也要同步更新（侧栏 Agent
+      // 卡片与同步任务下拉都读 App 的 state）。
+      onAgentsChanged()
     } catch (e) {
       setAgentsError(friendlyError(e))
     } finally {
@@ -1068,6 +1077,7 @@ export default function SettingsPage({
       await api.removeAgent(a.id)
       setDeletingId(null)
       await loadAgents()
+      onAgentsChanged()
     } catch (e) {
       setAgentsError(friendlyError(e))
     }
@@ -1077,6 +1087,7 @@ export default function SettingsPage({
     try {
       await api.setDefaultAgent(id)
       await loadAgents()
+      onAgentsChanged()
     } catch (e) {
       setAgentsError(friendlyError(e))
     }
@@ -1088,6 +1099,9 @@ export default function SettingsPage({
       const res = await api.testAgent(a.id)
       setTestMsg((prev) => ({ ...prev, [a.id]: res?.message ?? '无返回' }))
       await loadAgents()
+      // 测试会改 online/心跳/版本：App 的 agentStatus 也要
+      // 跟着更新，侧栏 Agent 卡片才变。
+      onAgentsChanged()
     } catch (e) {
       setTestMsg((prev) => ({ ...prev, [a.id]: friendlyError(e) }))
     } finally {
