@@ -61,6 +61,29 @@ make build
 
 > 二进制名随产品名：`zy-drive-desktop` / `zy-drive-agent` / `zy-drive`（2026-11-25 从 `mcm-*` 改名；旧的 `./build/mcm-desktop` 已失效，重新 `make build` 即可）。配置目录 `~/.config/zy-drive`（Agent 为 `~/.config/zy-drive-agent`）。
 
+## Agent 一键部署（域名 + HTTPS）
+
+服务器上跑 ZyDrive Agent、桌面经公网直连的最快办法：一个域名 + 一条脚本，其余脚本干。完整试跑方案见 [deploy/agent/DEPLOY-PLAN-v4-domain-https.md](deploy/agent/DEPLOY-PLAN-v4-domain-https.md)，脚本都在 [deploy/agent/](deploy/agent/)。
+
+前置条件：Debian 12 服务器；一个子域名，DNS 里加 A 记录指向服务器公网 IP（Cloudflare 上须是 DNS-only，不能走代理，否则证书验证到不了 Caddy）；443 端口空闲（80 不动，留给别的服务）。
+
+```sh
+# 先在本地编好 Agent 二进制（make build），再从操作机上执行这两条。
+# 域名换成你自己的，例如 agent.myahs.org；只填域名，不要带 https://、不要带端口。
+SSH_OPTS="-i ~/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=yes"
+RAW="https://raw.githubusercontent.com/luckzk/zy-drive/main/deploy/agent"
+
+scp $SSH_OPTS build/zy-drive-agent root@<服务器>:/root/
+
+ssh $SSH_OPTS root@<服务器> "cd /root && curl -fsSLO $RAW/setup-agent-https.sh && curl -fsSLO $RAW/install-zy-drive-agent.sh && curl -fsSLO $RAW/zy-drive-agent.service && bash /root/setup-agent-https.sh <你的域名>"
+```
+
+脚本按顺序做：前置检查（root、Debian 12、443 空闲、域名已解析到本机，不通过就停住明说）→ 没装 Agent 就装上（令牌只打印一次，立刻存进密码管理器）→ 装 Caddy → 写 Caddyfile（只走 443，证书经 TLS-ALPN-01 签发，80 全程不用）→ 验证 `https://<域名>/api/health` 与无令牌 401。已装过的重跑是安全的，令牌与归档密钥不会轮换。
+
+跑完桌面配对：设置 → Agent，地址填 `https://<你的域名>`，令牌填安装时打印的那一个，点测试连接；然后在同步任务页点某任务的“推送到 Agent”即可。
+
+> 注意：二进制是本地编好后 scp 上去的，不从 GitHub 下——快照推送不带二进制文件。Docker 部署仍见 [docs/agent-deploy.md](docs/agent-deploy.md)。
+
 ## macOS 应用图标（Dock / 菜单栏）
 
 `make build` 只产出裸二进制，直接跑它时 Dock 显示通用图标——Dock 图标只存在于 `.app` 包里。拿到带图标的版本（Mac 上）：
