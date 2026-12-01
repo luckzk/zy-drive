@@ -394,6 +394,11 @@ func (s *DesktopService) GetSystemProxy() SystemProxyInfo { return s.app.GetSyst
 // sidebar fills in mount by mount.
 func (s *DesktopService) MountsLoading() bool { return s.app.MountsLoading() }
 
+// MountSummaries returns one lightweight summary per saved mount,
+// straight from SQLite (v0.40.0): the sidebar renders loading
+// skeletons from these before the real mounts finish loading.
+func (s *DesktopService) MountSummaries() []*domain.MountSummary { return s.app.MountSummaries() }
+
 // ListProxies returns the saved per-mount proxy list (v0.18.0).
 func (s *DesktopService) ListProxies() []ProxyEntry { return s.app.ListProxies() }
 

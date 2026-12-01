@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -120,6 +120,9 @@ export const api = {
   health: () => get<{ ok: boolean; version: string }>('/api/health'),
   listMounts: async () => nonNull(await DesktopService.listMounts()),
   mountQuotas: async () => nonNull(await DesktopService.mountQuotas()),
+  // v0.40.0: saved-mount summaries for the sidebar loading
+  // skeletons — one cheap SQLite read at startup, no providers.
+  mountSummaries: async () => nonNull(await DesktopService.mountSummaries()),
   browse: async (mountID: string, ref: string) => nonNull(await DesktopService.browse(mountID, ref)),
   // v0.22.0: cache-only read for browse.refreshed events — the
   // cache is already fresh when the event fires, and calling

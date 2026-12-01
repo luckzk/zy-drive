@@ -47,7 +47,14 @@ type App struct {
 	// is still running (v0.18.0): the frontend polls it while the
 	// sidebar fills in mount by mount. Guarded by mountsMu.
 	mountsLoading bool
-	agents        map[string]*domain.Agent
+	// mountsLoadDone reports whether a LoadMountsAsync has ever
+	// completed (v0.40.0): MountsLoading() stays true until the
+	// first load finishes, so "load hasn't started yet" can never
+	// be mistaken for "load finished" (the old zero-value false
+	// let the frontend's first poll tick stop the chain before
+	// any mount was loaded). Guarded by mountsMu.
+	mountsLoadDone bool
+	agents         map[string]*domain.Agent
 	// secrets encrypts mount credentials at rest (AES-256-GCM, key
 	// from the config dir's master.key). Nil until SetSecrets is
 	// called at startup; cloud mounts cannot be added without it.

@@ -131,6 +131,71 @@ func TestLoadMountsAsyncDoesNotBlock(t *testing.T) {
 	}
 }
 
+// v0.40.0: MountsLoading must be true before the first load has
+// even started — the old zero-value false let the frontend's
+// first poll tick mistake "load hasn't started yet" for "load
+// finished", do one final (empty) loadMounts() and stop polling,
+// leaving the sidebar short until a manual refresh.
+func TestMountsLoadingTrueBeforeFirstLoad(t *testing.T) {
+	reg := storage.NewRegistry()
+	a := newTestAppWithRegistry(t, reg)
+	if !a.MountsLoading() {
+		t.Fatalf("MountsLoading should be true before the first load starts")
+	}
+	// No mounts saved: LoadMountsAsync returns at once, so a
+	// direct (blocking) call is enough to complete the first load.
+	a.LoadMountsAsync()
+	if a.MountsLoading() {
+		t.Fatalf("MountsLoading should be false after the first load completes")
+	}
+}
+
+// v0.40.0: MountSummaries reads the saved mounts straight from
+// SQLite (no provider construction, no network) in sidebar
+// order, so the sidebar can render loading skeletons grouped
+// like the real cards before any mount has loaded.
+func TestMountSummariesFromDB(t *testing.T) {
+	reg := storage.NewRegistry()
+	a := newTestAppWithRegistry(t, reg)
+	if got := a.MountSummaries(); len(got) != 0 {
+		t.Fatalf("MountSummaries on an empty DB: %d summaries, want 0", len(got))
+	}
+	now := time.Now().UTC()
+	save := func(id, name, group string, sort int) {
+		t.Helper()
+		if err := a.DB.SaveMount(&domain.Mount{
+			ID: id, DisplayName: name, Provider: domain.ProviderS3,
+			AccountID: secretIDFor(id), Status: domain.MountOK,
+			Group: group, SortOrder: sort,
+			CreatedAt: now, UpdatedAt: now,
+		}, map[string]string{}); err != nil {
+			t.Fatalf("SaveMount: %v", err)
+		}
+	}
+	save("mnt-a", "盘 A", "工作", 2)
+	save("mnt-b", "盘 B", "工作", 1)
+	save("mnt-c", "盘 C", "", 3)
+	got := a.MountSummaries()
+	if len(got) != 3 {
+		t.Fatalf("MountSummaries: %d summaries, want 3", len(got))
+	}
+	// Sidebar order: sort_order, then created_at — B (1) before
+	// A (2) before C (3).
+	want := []struct {
+		id, name, group string
+		sort            int
+	}{
+		{"mnt-b", "盘 B", "工作", 1},
+		{"mnt-a", "盘 A", "工作", 2},
+		{"mnt-c", "盘 C", "", 3},
+	}
+	for i, w := range want {
+		if got[i].ID != w.id || got[i].DisplayName != w.name || got[i].Group != w.group || got[i].SortOrder != w.sort {
+			t.Fatalf("summary %d: %+v, want %+v", i, got[i], w)
+		}
+	}
+}
+
 func TestLoadMountsSingleMountTimeout(t *testing.T) {
 	oldPer, oldTotal := mountLoadTimeoutPerMount, mountLoadTimeoutTotal
 	mountLoadTimeoutPerMount = 50 * time.Millisecond

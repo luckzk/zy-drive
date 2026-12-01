@@ -166,6 +166,19 @@ type Mount struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// MountSummary is the lightweight shape of a saved mount (v0.40.0):
+// just enough for the sidebar to render loading skeletons grouped
+// like the real cards — id, name, group, sort order. No provider
+// construction, no network: it comes straight from the mounts
+// table, so it is available the moment the window opens, before
+// any mount has finished loading.
+type MountSummary struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"displayName"`
+	Group       string `json:"group"`
+	SortOrder   int    `json:"sortOrder"`
+}
+
 // MountQuota is one mount's storage usage as returned by the batch
 // GetMountQuotas Bind (one call, per-mount isolation: a failure on
 // one mount never blocks the others). Used/Total are bytes.

@@ -15,7 +15,7 @@
 // cloud files are never touched.
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import type { AgentStatus, Mount, MountEntryStatus, MountQuota, VolumeStatus } from '../mygo'
+import type { AgentStatus, Mount, MountEntryStatus, MountQuota, MountSummary, VolumeStatus } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle } from '../components/motion'
@@ -37,6 +37,11 @@ export default function Sidebar({
   quotas,
   activeMountId,
   onSelectMount,
+  // v0.40.0: saved-mount summaries for the loading skeletons —
+  // one SQLite read at startup (App). Null until fetched (or on
+  // failure): then no skeletons, today's behaviour. Only used
+  // while mountsLoading is true and no mountFilter is set.
+  mountSummaries,
   agentStatus,
   onGroupsChanged,
   onAddMount,
@@ -69,6 +74,7 @@ export default function Sidebar({
   quotas?: Record<string, MountQuota>
   activeMountId: string | null
   onSelectMount: (m: Mount) => void
+  mountSummaries?: MountSummary[] | null
   agentStatus: AgentStatus | null
   onGroupsChanged: () => void
   onAddMount: () => void
@@ -597,11 +603,42 @@ export default function Sidebar({
   // 分组头点选都按可见的算。空的 session-only 分组在过滤时
   // 不占位置（只留有可见成员的分组）。
   const visibleMounts = mountFilter ? mounts.filter(mountFilter) : mounts
-  const groupsInUse = Array.from(new Set(visibleMounts.map((m) => m.group ?? '')))
+  // v0.40.0: loading skeletons, grouped like the real cards.
+  // showSkeletons is true only during the startup load, with
+  // summaries in hand, and without a mountFilter (filtered pages
+  // list by caps, which summaries don't carry — those pages keep
+  // today's behaviour). Summary groups join groupsInUse so a
+  // group whose mounts haven't arrived yet still shows its
+  // header + skeletons instead of vanishing until loaded.
+  const showSkeletons = mountsLoading === true && !mountFilter && mountSummaries !== null && mountSummaries !== undefined
+  const groupsInUse = Array.from(new Set([
+    ...visibleMounts.map((m) => m.group ?? ''),
+    ...(showSkeletons ? (mountSummaries ?? []).map((s) => s.group ?? '') : []),
+  ]))
   const allGroups = mountFilter ? groupsInUse : Array.from(new Set([...groupsInUse, ...extraGroups]))
   const orderedGroups = [...allGroups.filter((g) => g !== UNGROUPED).sort(), ...(allGroups.includes(UNGROUPED) ? [UNGROUPED] : [])]
   const groupLabel = (g: string) => (g === UNGROUPED ? '未分组' : g)
   const mountsOf = (g: string) => visibleMounts.filter((m) => (m.group ?? '') === g)
+  // v0.40.0: one group's display rows in sidebar order. Rows
+  // come from the summaries (SQLite order): a row is the real
+  // card once its mount has loaded, a skeleton while it hasn't.
+  // Loaded mounts missing from the summaries (added mid-load)
+  // are appended to their group. When skeletons are off, this
+  // is exactly mountsOf(g) — the rendering below is unchanged.
+  const skeletonRows = (g: string): Array<{ mount: Mount } | { summary: MountSummary }> => {
+    if (!showSkeletons) return mountsOf(g).map((m) => ({ mount: m }))
+    const seen = new Set<string>()
+    const rows: Array<{ mount: Mount } | { summary: MountSummary }> = []
+    for (const s of (mountSummaries ?? []).filter((x) => (x.group ?? '') === g)) {
+      const m = visibleMounts.find((x) => x.id === s.id)
+      rows.push(m ? { mount: m } : { summary: s })
+      seen.add(s.id)
+    }
+    for (const m of mountsOf(g)) {
+      if (!seen.has(m.id)) rows.push({ mount: m })
+    }
+    return rows
+  }
 
   const createGroup = () => {
     const name = newGroupName.trim()
@@ -753,6 +790,11 @@ export default function Sidebar({
           上面转。 */}
       {!loading && orderedGroups.map((g) => {
         const members = mountsOf(g)
+        // v0.40.0: display rows — real cards + skeletons for
+        // mounts that haven't arrived yet (see skeletonRows).
+        // `members` stays the loaded-only list: the delete /
+        // rename flows below keep operating on loaded mounts.
+        const rows = skeletonRows(g)
         const isDeleting = deleting === g
         return (
           <div
@@ -762,7 +804,8 @@ export default function Sidebar({
             <div className="group-row" data-group-header={g}>
               <span
                 onClick={() => {
-                  if (members[0]) onSelectMount(members[0])
+                  const firstLoaded = rows.find((r) => 'mount' in r)
+                  if (firstLoaded) onSelectMount(firstLoaded.mount)
                 }}
                 style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}
               >
@@ -783,7 +826,7 @@ export default function Sidebar({
                 ) : (
                   <>
                     <span className="group-name">{groupLabel(g)}</span>
-                    <span className="badge">{members.length}</span>
+                    <span className="badge">{rows.length}</span>
                   </>
                 )}
               </span>
@@ -854,7 +897,25 @@ export default function Sidebar({
                 </div>
               </div>
             )}
-            {members.map((m, mi) => {
+            {rows.map((row, mi) => {
+              // v0.40.0: a row whose mount hasn't loaded yet is a
+              // skeleton shaped like the card; once loaded it is
+              // the real card. A failed mount IS in `mounts` (with
+              // an error status), so it renders its failure card
+              // here, never a skeleton.
+              if (!('mount' in row)) {
+                const s = row.summary
+                return (
+                  <div key={`sk-${s.id}`} className="mount-card" aria-hidden style={{ cursor: 'default' }}>
+                    <Skeleton width={32} height={32} radius={8} />
+                    <div style={{ flex: 1, minWidth: 0, display: 'grid', gap: 6, paddingRight: 28 }}>
+                      <Skeleton width="55%" height={14} radius={4} />
+                      <Skeleton width="38%" height={12} radius={4} />
+                    </div>
+                  </div>
+                )
+              }
+              const m = row.mount
               const st = mountStatusLabel(m.status)
               // v0.33.0：主页卡片不再写挂载状态词（· 已挂载 /
               // 挂载中… / 未挂载）。st 只剩授权/离线/出错这类

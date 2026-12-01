@@ -585,6 +585,21 @@ export interface MountQuota {
 export type MountStatus = "ok" | "auth_expired" | "offline" | "error";
 
 /**
+ * MountSummary is the lightweight shape of a saved mount (v0.40.0):
+ * just enough for the sidebar to render loading skeletons grouped
+ * like the real cards — id, name, group, sort order. No provider
+ * construction, no network: it comes straight from the mounts
+ * table, so it is available the moment the window opens, before
+ * any mount has finished loading.
+ */
+export interface MountSummary {
+  id: string;
+  displayName: string;
+  group: string;
+  sortOrder: number;
+}
+
+/**
  * Node is the unified file/folder model. Sync, transfer and UI only ever
  * see Node; they never know whether the backend is path-based
  * (Dropbox, S3: the path IS the identity) or ID-based
@@ -1660,6 +1675,12 @@ export const DesktopService = {
    * others — see internal/app/quotas.go).
    */
   mountQuotas: bind<[], (MountQuota | null)[]>("DesktopService.MountQuotas", () => []),
+  /**
+   * MountSummaries returns one lightweight summary per saved mount,
+   * straight from SQLite (v0.40.0): the sidebar renders loading
+   * skeletons from these before the real mounts finish loading.
+   */
+  mountSummaries: bind<[], (MountSummary | null)[]>("DesktopService.MountSummaries", () => []),
   /**
    * MountsLoading reports whether the background startup mount load
    * is still running (v0.18.0): the frontend polls it while the

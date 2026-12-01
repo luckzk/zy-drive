@@ -18,7 +18,7 @@
 // (base curve) via .page-enter, keyed by page; loading states are
 // skeleton blocks shaped like the real content, never "加载中…" text.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, AgentStatus, ExitState, FlushResult, Mount, MountQuota, Settings, Transfer, VolumeStatus } from './mygo'
+import type { Agent, AgentStatus, ExitState, FlushResult, Mount, MountQuota, MountSummary, Settings, Transfer, VolumeStatus } from './mygo'
 import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError } from './api/client'
 import { t, type Lang } from './lib/i18n'
@@ -78,6 +78,12 @@ export default function App() {
   // v0.18.0: async startup mount load — true while the backend
   // is still building mounts (the window is already open).
   const [mountsLoading, setMountsLoading] = useState(false)
+  // v0.40.0: saved-mount summaries for the sidebar loading
+  // skeletons — one cheap SQLite read at startup. Null until the
+  // fetch resolves (or fails: then no skeletons, today's
+  // behaviour). Never re-fetched: skeletons only render while
+  // mountsLoading is true, i.e. during the startup load.
+  const [mountSummaries, setMountSummaries] = useState<MountSummary[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [showPalette, setShowPalette] = useState(false)
   const [showAddMount, setShowAddMount] = useState(false)
@@ -292,12 +298,31 @@ export default function App() {
   const loadQuotas = useCallback(async () => {
     try {
       const qs = await api.mountQuotas()
-      const next: Record<string, MountQuota> = {}
-      for (const q of qs) next[q.mountId] = q
-      setQuotas(next)
+      // v0.40.0: merge into the existing map instead of replacing
+      // it — one fetch only covers the mounts loaded so far, so a
+      // wholesale replace would drop the capacity of mounts that
+      // arrived later (or that this fetch skipped). Entries this
+      // fetch did not cover keep their old values.
+      setQuotas((prev) => {
+        const next = { ...prev }
+        for (const q of qs) next[q.mountId] = q
+        return next
+      })
     } catch {
       // Quota failure never breaks the app: the sidebar simply
       // shows no quota line until the next refresh.
+    }
+  }, [])
+
+  // v0.40.0: saved-mount summaries for the sidebar loading
+  // skeletons (see the state above). One SQLite read, no
+  // providers, no network — a failure just means no skeletons.
+  const loadMountSummaries = useCallback(async () => {
+    try {
+      setMountSummaries(await api.mountSummaries())
+    } catch {
+      // Summaries are display-only: without them the sidebar
+      // behaves exactly as before (no skeletons).
     }
   }, [])
 
@@ -315,8 +340,8 @@ export default function App() {
 
   useEffect(() => {
     setLoading(true)
-    void Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadSyncJobCount()]).finally(() => setLoading(false))
-  }, [loadMounts, loadAgents, loadTransfers, loadSettings, loadQuotas, loadSyncJobCount])
+    void Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadMountSummaries(), loadSyncJobCount()]).finally(() => setLoading(false))
+  }, [loadMounts, loadAgents, loadTransfers, loadSettings, loadQuotas, loadMountSummaries, loadSyncJobCount])
 
   // v0.18.0: the backend loads mounts asynchronously after the
   // window opens, so poll mountsLoading() every 2s and refresh
@@ -335,18 +360,66 @@ export default function App() {
   // loadMounts() before stopping, like the "no longer loading"
   // branch, and the chain logs when it gives up so the next
   // diagnosis has something to look at.
+  // v0.40.0: two more holes closed. (1) The final refresh is
+  // now loadMounts() + loadQuotas(): quotas were fetched once at
+  // startup while mounts were still loading, so slow mounts had
+  // no capacity line until the 5-minute timer or a manual
+  // refresh. (2) The chain must not die on a failed final
+  // refresh: the 120s catch branch used to await loadMounts()
+  // unguarded, so one error escaped tick() (called as
+  // void tick()) and killed the poll; the final refresh now
+  // retries (bounded) instead of stopping. The startup race is
+  // fixed on the backend: MountsLoading() is true until the
+  // first load completes, so the first tick can never mistake
+  // "not started yet" for "finished".
   const mountsPollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     let cancelled = false
     let elapsed = 0
+    let finalRetries = 0
+    const scheduleNext = () => {
+      if (!cancelled) mountsPollTimer.current = setTimeout(() => void tick(), 2000)
+    }
+    // v0.40.0: the refresh that runs when the chain ends —
+    // mounts first, then quotas for the mounts that just
+    // arrived. Returns false instead of throwing: a failure is
+    // a retryable outcome, never an escaped exception that kills
+    // the chain. (loadMounts() reports false when its fetch
+    // errored or was superseded by a newer call, so a false
+    // counts as failed too.)
+    const finalRefresh = async (): Promise<boolean> => {
+      try {
+        if (!(await loadMounts())) return false
+        await loadQuotas()
+        return true
+      } catch (e) {
+        console.error('[mounts] final refresh failed, will retry', e)
+        return false
+      }
+    }
+    // v0.40.0: end the chain, but only after a successful final
+    // refresh — a failed one is retried (bounded), then the chain
+    // logs and gives up instead of dying silently.
+    const finishPoll = async (reason: string): Promise<void> => {
+      setMountsLoading(false)
+      if (await finalRefresh()) {
+        console.log(`[mounts] poll stopped (${reason}, final refresh done)`)
+        return
+      }
+      finalRetries += 1
+      if (finalRetries >= 5) {
+        console.log(`[mounts] poll stopped (${reason}): final refresh failed 5 times`)
+        return
+      }
+      scheduleNext()
+    }
     const tick = async () => {
       if (cancelled) return
       try {
         const stillLoading = await api.mountsLoading()
         if (cancelled) return
         if (!stillLoading) {
-          setMountsLoading(false)
-          await loadMounts()
+          await finishPoll('loading finished')
           return
         }
         setMountsLoading(true)
@@ -354,9 +427,7 @@ export default function App() {
         if (cancelled) return
         elapsed += 2000
         if (elapsed >= 120000) {
-          setMountsLoading(false)
-          await loadMounts()
-          console.log('[mounts] poll stopped after 120s (final refresh done)')
+          await finishPoll('after 120s')
           return
         }
       } catch (e) {
@@ -366,20 +437,18 @@ export default function App() {
         if (cancelled) return
         elapsed += 2000
         if (elapsed >= 120000) {
-          setMountsLoading(false)
-          await loadMounts()
-          console.log('[mounts] poll stopped after 120s (final refresh done)')
+          await finishPoll('after 120s')
           return
         }
       }
-      mountsPollTimer.current = setTimeout(() => void tick(), 2000)
+      scheduleNext()
     }
     void tick()
     return () => {
       cancelled = true
       if (mountsPollTimer.current) clearTimeout(mountsPollTimer.current)
     }
-  }, [loadMounts])
+  }, [loadMounts, loadQuotas])
 
   // 回到文件浏览页时重数一次（任务在同步页里增删）。
   useEffect(() => {
@@ -393,7 +462,8 @@ export default function App() {
   }, [loadTransfers])
 
   // Refresh quotas every 5 minutes (and on manual refresh from the
-  // browse header); never per file listing.
+  // browse header, plus once when the mounts poll finishes loading
+  // — v0.40.0); never per file listing.
   useEffect(() => {
     const t = setInterval(() => void loadQuotas(), 5 * 60 * 1000)
     return () => clearInterval(t)
@@ -596,6 +666,7 @@ export default function App() {
           lang={lang}
           loading={loading}
           mountsLoading={mountsLoading}
+          mountSummaries={mountSummaries}
           onNavigate={navigate}
           mounts={mounts}
           quotas={quotas}

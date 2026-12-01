@@ -621,6 +621,34 @@ func (a *App) ListMounts() []*domain.Mount {
 	return a.listMountsLocked()
 }
 
+// MountSummaries returns one lightweight summary per persisted
+// mount, in sidebar order — straight from SQLite, no provider
+// construction, no network (v0.40.0): the sidebar renders
+// loading skeletons from these while the real mounts are still
+// loading, so each group shows its real count from the start.
+// A nil DB (or a read failure, logged) yields no summaries and
+// the sidebar falls back to today's behaviour.
+func (a *App) MountSummaries() []*domain.MountSummary {
+	if a.DB == nil {
+		return nil
+	}
+	persisted, err := a.DB.ListMounts()
+	if err != nil {
+		log.Printf("mounts: summaries: %v", err)
+		return nil
+	}
+	out := make([]*domain.MountSummary, 0, len(persisted))
+	for _, pm := range persisted {
+		out = append(out, &domain.MountSummary{
+			ID:          pm.Mount.ID,
+			DisplayName: pm.Mount.DisplayName,
+			Group:       pm.Mount.Group,
+			SortOrder:   pm.Mount.SortOrder,
+		})
+	}
+	return out
+}
+
 // RemoveMount unregisters a mount and deletes its local records
 // (mount row, cached listings, encrypted credential blob). It never
 // deletes cloud data: the files stay where they are. The rest of

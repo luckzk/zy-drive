@@ -97,6 +97,9 @@ func (a *App) LoadMountsAsync() {
 	defer func() {
 		a.mountsMu.Lock()
 		a.mountsLoading = false
+		// v0.40.0: the first load has completed — only now may
+		// MountsLoading() report false (see below).
+		a.mountsLoadDone = true
 		a.mountsMu.Unlock()
 	}()
 	if err := a.LoadMounts(); err != nil {
@@ -104,12 +107,23 @@ func (a *App) LoadMountsAsync() {
 	}
 }
 
-// MountsLoading reports whether a background LoadMountsAsync is
-// still running. The frontend polls it while the sidebar fills in.
+// MountsLoading reports whether the startup mount load is still
+// pending or running. The frontend polls it while the sidebar
+// fills in.
+//
+// v0.40.0: this used to be just the mountsLoading flag, whose
+// zero value is false — so a frontend tick that ran before the
+// LoadMountsAsync goroutine had even started saw "not loading",
+// did one final loadMounts() (empty: nothing loaded yet) and
+// stopped polling, leaving the sidebar short until a manual
+// refresh. mountsLoadDone is false until the first load
+// completes, so the answer is true until loading has really
+// finished. The RestoreMounts waiter in main shares the same
+// fix: it no longer risks exiting before the load starts.
 func (a *App) MountsLoading() bool {
 	a.mountsMu.RLock()
 	defer a.mountsMu.RUnlock()
-	return a.mountsLoading
+	return !a.mountsLoadDone || a.mountsLoading
 }
 
 // loadPersistedMountWithTimeout builds one persisted mount, giving
