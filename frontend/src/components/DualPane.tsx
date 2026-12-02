@@ -22,6 +22,7 @@
 // 不含单选根——之前两行同绿 + 回显照常写“源：…/照片”，
 // 用户会按错误预期创建任务。
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { isMyGo } from 'mygo-runtime'
 import type { Mount, Node } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { formatSize } from '../lib/format'
@@ -195,6 +196,27 @@ export default function DualPane({
     setSelectedRef(null)
   }
 
+  // 本地文件夹（v0.56.0）：原生文件夹选择器（DesktopService.
+  // PickFolders，可多选，取第一个），选完直接跳到该文件夹，
+  // 不用再点“前往”。取消返回空数组，什么都不做。
+  const pickLocal = async () => {
+    if (!isMyGo()) {
+      setError('选择文件夹仅在 ZyDrive 桌面窗口中可用。')
+      return
+    }
+    try {
+      const paths = await api.pickFolders()
+      if (paths.length > 0) {
+        const p = paths[0]
+        setLocalInput(p)
+        setLocalAbs(p.startsWith('/') ? p : `/${p}`)
+        setSelectedRef(null)
+      }
+    } catch (e) {
+      setError(friendlyError(e))
+    }
+  }
+
   // Single click selects a row (file or folder) as the sync root
   // and clears any multi-select: one click = one selection.
   // Double-click on a folder still enters it (and clears the row
@@ -321,6 +343,9 @@ export default function DualPane({
             placeholder="/Users/你的名字/照片"
             aria-label="本地文件夹路径"
           />
+          <button className="btn" onClick={() => void pickLocal()}>
+            选择文件夹
+          </button>
           <button className="btn" onClick={goLocal}>
             前往
           </button>

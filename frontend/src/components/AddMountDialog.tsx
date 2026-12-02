@@ -63,6 +63,7 @@
 // (AES-256-GCM, master key in the config dir), and never uploaded.
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { isMyGo } from 'mygo-runtime'
 import type { AddMountInput, CustomOAuthApp, Mount, ProviderKind, ProxyEntry } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { useClosing } from './motion'
@@ -781,6 +782,25 @@ export default function AddMountDialog({
         return null
       default:
         return '请先选一个网盘。'
+    }
+  }
+
+  // 本地文件夹（v0.56.0）：原生文件夹选择器（DesktopService.
+  // PickFolders，可多选，取第一个），不用手敲路径。取消选择
+  // 返回空数组，什么都不做；失败走 formError。
+  const handlePickLocalFolder = async () => {
+    if (!isMyGo()) {
+      setFormError('选择文件夹仅在 ZyDrive 桌面窗口中可用。')
+      return
+    }
+    try {
+      const paths = await api.pickFolders()
+      if (paths.length > 0) {
+        setLocalPath(paths[0])
+        setFormError(null)
+      }
+    } catch (e) {
+      setFormError(friendlyError(e))
     }
   }
 
@@ -1834,9 +1854,14 @@ export default function AddMountDialog({
               <>
                 <div className="field">
                   <label>本地文件夹绝对路径</label>
-                  <input className="input" placeholder="例如：/Users/zy/照片" value={localPath} onChange={(e) => setLocalPath(e.target.value)} />
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input className="input" style={{ flex: 1, minWidth: 0 }} placeholder="例如：/Users/zy/照片" value={localPath} onChange={(e) => setLocalPath(e.target.value)} />
+                    <button className="btn" onClick={() => void handlePickLocalFolder()}>
+                      选择文件夹
+                    </button>
+                  </div>
                 </div>
-                <p className="muted">填这台 Mac 上的完整路径。同步任务里选本地文件夹时，同样可以直接用这个网盘。</p>
+                <p className="muted">点“选择文件夹”挑一个，也能直接填这台 Mac 上的完整路径。同步任务里选本地文件夹时，同样可以直接用这个网盘。</p>
               </>
             )}
 
