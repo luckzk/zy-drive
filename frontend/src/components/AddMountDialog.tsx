@@ -62,6 +62,7 @@
 // Credentials are typed on the user's own Mac, encrypted at rest
 // (AES-256-GCM, master key in the config dir), and never uploaded.
 import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { AddMountInput, CustomOAuthApp, Mount, ProviderKind, ProxyEntry } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { useClosing } from './motion'
@@ -298,11 +299,64 @@ function OAuthCodeFlow({
 // “?”悬浮提示：鼠标悬停或键盘聚焦时在图标上方弹出说明气泡。
 // 气泡朝上弹：弹窗底部是操作栏，朝下弹会被挡住。
 // v0.53.0：Sidebar 的网盘区标题旁复用同一枚气泡。
-export function HelpTip({ text }: { text: string }) {
+// v0.55.0：气泡在滚动容器里会被裁掉——侧栏只有 248px 宽，
+// 250px 的气泡上下左右都放不下（.sidebar-scroll 的 overflow-y
+// 是 auto，CSS 规定另一轴也会被算成 auto，改 CSS 救不了）。
+// 所以 Sidebar 那一处用 portal：气泡经 createPortal 挂到
+// document.body，用 fixed 定位按图标的 bounding rect 算位置
+// （图标下方、右对齐、夹进视口），彻底脱离滚动容器的裁剪；
+// 任何滚动都直接关掉（fixed 气泡不会跟着触发器走）。
+// 弹窗里的用法不变，仍走原来的 CSS 绝对定位气泡。
+export function HelpTip({ text, portal }: { text: string; portal?: boolean }) {
+  const triggerRef = useRef<HTMLSpanElement>(null)
+  const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
+
+  const show = () => {
+    if (portal && triggerRef.current) {
+      const r = triggerRef.current.getBoundingClientRect()
+      const width = 250
+      const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8))
+      setPos({ top: r.bottom + 8, left })
+    }
+    setOpen(true)
+  }
+  const hide = () => setOpen(false)
+
+  useEffect(() => {
+    if (!portal || !open) return
+    const onScroll = () => setOpen(false)
+    window.addEventListener('scroll', onScroll, true)
+    return () => window.removeEventListener('scroll', onScroll, true)
+  }, [portal, open])
+
   return (
-    <span className="help-tip" tabIndex={0} aria-label={text}>
+    <span
+      ref={triggerRef}
+      className="help-tip"
+      tabIndex={0}
+      aria-label={text}
+      onMouseEnter={show}
+      onMouseLeave={hide}
+      onFocus={show}
+      onBlur={hide}
+    >
       ?
-      <span className="help-tip-bubble">{text}</span>
+      {portal
+        ? open &&
+          pos &&
+          createPortal(
+            <span
+              className="help-tip-bubble"
+              style={{ position: 'fixed', top: pos.top, left: pos.left, bottom: 'auto', transform: 'none', opacity: 1, visibility: 'visible' }}
+            >
+              {text}
+            </span>,
+            document.body,
+          )
+        : (
+          <span className="help-tip-bubble">{text}</span>
+        )}
     </span>
   )
 }

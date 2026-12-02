@@ -786,7 +786,7 @@ export default function Sidebar({
         </span>
         {/* v0.53.0：长按拖拽的可见提示（不加握手柄，用户已否决）。
             卡片上另有 title="长按拖动可排序 / 换组"。 */}
-        <HelpTip text="长按网盘卡片可以拖动排序、换分组。" />
+        <HelpTip text="长按网盘卡片可以拖动排序、换分组。" portal />
         <button
           className="icon-btn"
           title="添加网盘或分组"
@@ -1168,7 +1168,10 @@ export default function Sidebar({
           里的行内输入，现已改成底部的 NewGroupDialog 弹窗。 */}
       </div>
 
-      <div className="card agent-card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
+      {/* v0.55.0：整卡点开跳到设置 → Agent 节（与“管理 Agent”
+          按钮同一目的地）；之前只去设置页顶，用户要点两次才到
+          Agent 节。“管理 Agent”按钮保留，同一动作。 */}
+      <div className="card agent-card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}>
         <div style={{ fontSize: 13, fontWeight: 400 }}>Agent</div>
         {agentStatus ? (
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
@@ -1187,8 +1190,8 @@ export default function Sidebar({
             在跑 {runningTransfers} 个任务
           </div>
         )}
-        {/* v0.54.0：真的“管理 Agent”按钮（首轮建议），跳到设置
-            → Agent 节；整卡可点保留，点卡片其他地方仍去设置页。 */}
+        {/* v0.54.0：真的“管理 Agent”按钮，跳到设置 → Agent 节；
+            v0.55.0 起整卡点开也是同一目的地。 */}
         <button
           className="btn btn-sm"
           style={{ marginTop: 8 }}
