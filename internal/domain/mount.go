@@ -26,6 +26,10 @@ const (
 	// ProviderMega is MEGA, encrypted private protocol via the
 	// go-mega client library, email+password login, v0.9.1.
 	ProviderMega ProviderKind = "mega"
+	// ProviderCloud189 is China Telecom Cloud Drive （天翼云盘）,
+	// reverse-engineered PC-client protocol (QR-code login first,
+	// password login as backup), v0.57.0. No official open API.
+	ProviderCloud189 ProviderKind = "cloud189"
 	// ProviderLocal is a folder on this machine ("local://..."). It is
 	// not a cloud; it only ever runs on the desktop itself.
 	ProviderLocal ProviderKind = "local"
@@ -57,6 +61,8 @@ func (p ProviderKind) Label() string {
 		return "pCloud"
 	case ProviderMega:
 		return "MEGA"
+	case ProviderCloud189:
+		return "天翼云盘"
 	case ProviderLocal:
 		return "本地文件夹"
 	case ProviderFacebook:

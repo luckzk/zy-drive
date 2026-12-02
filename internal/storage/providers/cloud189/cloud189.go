@@ -1,0 +1,880 @@
+// SPDX-License-Identifier: MPL-2.0
+// Package cloud189 implements storage.Provider for China Telecom
+// Cloud Drive （天翼云盘） using the PC-client protocol, reimplemented
+// from observed behavior.
+//
+// There is no public open API for third-party desktop apps, so this
+// driver speaks the protocol the official PC client (version 7.2.4.0,
+// appId 9317140619) uses: signed API calls to api.cloud.189.cn,
+// logbox login on open.e.189.cn, QR-code login via getUUID.do, and
+// password login via loginSubmit.do. The behavior reference is the
+// OpenList drivers/189pc driver (AGPL-3.0), frozen at main
+// ef02ff04 in ~/workspace/research_notes/OpenList — read as a
+// specification only. No OpenList code is copied here and this
+// package does not depend on OpenList: every function below is
+// hand-written from the observed wire shapes (see
+// docs/189-integration-plan.md §2 for the full API reference).
+//
+// Auth model: a login yields an accessToken + refreshToken plus a
+// sessionKey/sessionSecret pair used to sign every API call, plus a
+// DEVICEID cookie and a user-finger that identify the device. The
+// driver never persists credentials itself: it reads the session
+// from cfg.Extra (memory only, injected by the app from the
+// encrypted blob) and reports rotations back through
+// cfg.OnSessionUpdated, so the app can write them back (plan §4.2,
+// scheme B — driver-internal refresh + injected callback).
+//
+// Lifecycle (plan §4.4): there is NO keep-alive timer in this
+// driver. storage.Provider has no Close, so a timer started in New
+// could never be stopped. Sessions are refreshed on demand: the
+// signed-request layer replays once after a session-invalid body
+// marker, and a 401/403 refreshes once via the shared client's
+// OnAuthExpired hook.
+package cloud189
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/storage"
+	"github.com/luckzk/zy-drive/internal/storage/upload"
+)
+
+// API base URLs. The *_base Extra keys override them (tests only;
+// normally empty).
+const (
+	defaultAPIBase    = "https://api.cloud.189.cn"
+	defaultAuthBase   = "https://open.e.189.cn"
+	defaultWebBase    = "https://cloud.189.cn"
+	defaultUploadBase = "https://upload.cloud.189.cn"
+	// returnURL is the PC login callback page the server redirects
+	// to after a successful login (observed value).
+	returnURL = "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html"
+)
+
+// newTimeout bounds the network inside New (session restore +
+// probe). LoadMounts gives each mount 30s; 25s leaves a margin
+// for the wrapper to report the timeout instead of racing it.
+const newTimeout = 25 * time.Second
+
+// rootFolderID is the personal cloud's root folder id (plan
+// §2.6): the family cloud root is "" instead, but v1 is personal
+// cloud only (D2).
+const rootFolderID = "-11"
+
+// listPageSize is the page size listFolder asks for (plan §2.6:
+// 1000, matching the reference's getFiles).
+const listPageSize = 1000
+
+// Provider is a 189-backed storage.Provider. One instance per
+// Mount (never a per-type singleton): each account has its own
+// session, its own DEVICEID and its own http client, so two 189
+// accounts can never share state.
+type Provider struct {
+	cfg   storage.Config
+	login *LoginClient
+	api   *signedClient // signed API calls (retry + on-demand refresh)
+	dl    *downloadClient
+	put   *http.Client // unsigned part PUTs for chunked upload (Phase 3)
+
+	mu   sync.RWMutex // guards sess
+	sess Session
+
+	// refreshMu serialises refreshOnce: concurrent callers share
+	// one in-flight refresh (like oauth.TokenSource), so a burst
+	// of session-invalid answers does not mint several new
+	// sessions.
+	refreshMu sync.Mutex
+
+	// idMap is the logical-path -> 189-id cache (plan §3.0):
+	// List fills it for every child it returns, resolve() walks
+	// it from the deepest cached ancestor. It is memory-only and
+	// best-effort: a stale entry is dropped and re-walked when an
+	// operation fails on the cached id (see resolveNode/List).
+	idMu  sync.Mutex
+	idMap map[string]string
+
+	// mountID + store key resumable uploads (plan §3.2/§5 Phase
+	// 4, Drime's pattern): the session (server upload id +
+	// finished part numbers) lives in cfg.ResumeStore under
+	// (mountID, ref, size) and survives restarts. ""/nil means
+	// resume is disabled — UploadResumable falls back to plain
+	// Upload (fresh session, abort on failure).
+	mountID string
+	store   upload.Store
+
+	// resumeMu serialises UploadResumable per ref: two attempts
+	// for the same file must never interleave their part uploads,
+	// or they would overwrite each other's persisted session.
+	// Different files still upload in parallel.
+	resumeMu    sync.Mutex
+	resumeLocks map[string]*sync.Mutex
+}
+
+// New builds a 189 provider and restores the saved session. The
+// session comes from cfg.Extra (memory only, injected by the app
+// from the encrypted blob): token/refresh_token for the OAuth-ish
+// tokens, cloud189_session_key/secret for the signing keys,
+// cloud189_device_id / cloud189_user_finger for the device
+// identity, cloud189_login_name for the account name (display
+// only). New never performs an interactive login: when the stored
+// session keys are missing it re-establishes the session from the
+// stored tokens (accessToken -> refreshSession, else refreshToken
+// -> refreshToken.do -> refreshSession), then probes the session
+// with getUserInfo.action. A server-rejected session fails New
+// with storage.ErrSessionExpired (only a fresh login revives the
+// mount); a transport failure is a plain error, never "expired".
+func New(cfg storage.Config) (storage.Provider, error) {
+	login := NewLoginClient(cfg)
+	p := &Provider{
+		cfg:         cfg,
+		login:       login,
+		idMap:       map[string]string{},
+		mountID:     cfg.MountID,
+		store:       cfg.ResumeStore,
+		resumeLocks: map[string]*sync.Mutex{},
+	}
+	// The signed client must exist before the session is
+	// established: ensureSession/probeSession already use it.
+	p.api = newSignedClient(cfg, p)
+	p.dl = newDownloadClient(cfg)
+	p.put = newPutClient(cfg)
+	p.sess = sessionFromExtra(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), newTimeout)
+	defer cancel()
+	if err := p.ensureSession(ctx); err != nil {
+		return nil, err
+	}
+	if err := p.probeSession(ctx); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// ensureSession re-establishes the signing session when the stored
+// session keys are missing: an accessToken refreshes the session
+// directly, otherwise the refreshToken is exchanged first. When
+// session keys are already present there is nothing to do here —
+// the probe below (and the request layer) refreshes on demand.
+func (p *Provider) ensureSession(ctx context.Context) error {
+	p.mu.RLock()
+	sess := p.sess
+	p.mu.RUnlock()
+	if sess.SessionKey != "" && sess.SessionSecret != "" {
+		return nil
+	}
+	var err error
+	if sess.AccessToken != "" {
+		sess, err = p.login.RefreshSession(ctx, sess)
+	} else if sess.RefreshToken != "" {
+		sess, err = p.login.RefreshTokenChain(ctx, sess)
+	} else {
+		return fmt.Errorf("cloud189: 没有保存的会话，请先扫码或用账号密码登录")
+	}
+	if err != nil {
+		if isRefreshTokenDead(err) {
+			p.notifyRefreshTokenCleared()
+			return fmt.Errorf("cloud189: 会话已过期，请重新扫码登录: %w", storage.ErrSessionExpired)
+		}
+		return err
+	}
+	p.setSession(sess)
+	p.notifySessionUpdated(sess)
+	return nil
+}
+
+// probeSession checks the session is alive with getUserInfo.action
+// (the login-state probe, plan §2.1). The signed-request layer
+// refreshes once and replays once on a session-invalid answer, so
+// this is a single call: a refresh the server rejects surfaces
+// here as storage.ErrSessionExpired.
+func (p *Provider) probeSession(ctx context.Context) error {
+	return p.getUserInfo(ctx)
+}
+
+// getUserInfo is GET {API}/getUserInfo.action: success (HTTP 200,
+// no RespErr) means the session is alive. The body is discarded.
+func (p *Provider) getUserInfo(ctx context.Context) error {
+	_, err := p.api.get(ctx, "/getUserInfo.action", nil, nil)
+	return err
+}
+
+// setSession replaces the in-memory session (refresh path).
+func (p *Provider) setSession(sess Session) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sess = sess
+}
+
+// currentSession returns a copy of the in-memory session.
+func (p *Provider) currentSession() Session {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.sess
+}
+
+// notifySessionUpdated reports a rotated session to the app
+// (scheme B, plan §4.2) so it can persist the new values. The map
+// is keyed by the cfg.Extra keys the driver reads; an empty value
+// clears the stored value. A nil hook (unit tests, probe builds)
+// is a no-op — the driver never persists credentials itself.
+func (p *Provider) notifySessionUpdated(sess Session) {
+	if p.cfg.OnSessionUpdated == nil {
+		return
+	}
+	p.cfg.OnSessionUpdated(storage.SessionUpdate{
+		"access_token":            sess.AccessToken,
+		"refresh_token":           sess.RefreshToken,
+		"cloud189_session_key":    sess.SessionKey,
+		"cloud189_session_secret": sess.SessionSecret,
+		"cloud189_device_id":      sess.DeviceID,
+		"cloud189_user_finger":    sess.UserFinger,
+	})
+}
+
+// notifyRefreshTokenCleared reports a refresh token the server
+// rejected: the app must clear the stored value so the next start
+// does not retry a dead token forever (snapshot behavior).
+func (p *Provider) notifyRefreshTokenCleared() {
+	if p.cfg.OnSessionUpdated == nil {
+		return
+	}
+	p.cfg.OnSessionUpdated(storage.SessionUpdate{"refresh_token": ""})
+}
+
+// refreshOnce is the single-flight refresh: concurrent callers
+// share one in-flight refresh (like oauth.TokenSource), so a burst
+// of session-invalid answers does not mint several new sessions.
+// On success the in-memory session is replaced and the app is
+// notified; on a server-rejected refresh the stored refresh token
+// is cleared and the error is storage.ErrSessionExpired.
+func (p *Provider) refreshOnce(ctx context.Context) error {
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	sess := p.currentSession()
+	next, err := p.login.RefreshSession(ctx, sess)
+	if err != nil {
+		if isRefreshTokenDead(err) {
+			p.setSession(Session{DeviceID: sess.DeviceID, UserFinger: sess.UserFinger, LoginName: sess.LoginName})
+			p.notifyRefreshTokenCleared()
+			return fmt.Errorf("cloud189: 会话已过期，请重新扫码登录: %w", storage.ErrSessionExpired)
+		}
+		return err
+	}
+	p.setSession(next)
+	p.notifySessionUpdated(next)
+	return nil
+}
+
+// ExportCloud189Session returns the current in-memory session for
+// the app to persist encrypted at rest (plan §4.1). It is a local
+// read — no network — and is called after a successful login
+// (wizard save / re-auth), so the stored session is always the
+// live one, including any rotation that happened during the probe.
+func (p *Provider) ExportCloud189Session(ctx context.Context) (Session, error) {
+	_ = ctx
+	sess := p.currentSession()
+	if sess.AccessToken == "" && sess.RefreshToken == "" {
+		return Session{}, fmt.Errorf("cloud189: 没有可保存的会话")
+	}
+	return sess, nil
+}
+
+// ExportSession implements storage.SessionExporter: the session
+// handle is the access token, the secret is the refresh token.
+// The full session (signing keys, device id) is available via
+// ExportCloud189Session; the app persists that (plan §4.1).
+func (p *Provider) ExportSession(ctx context.Context) (sessionID, secret string, err error) {
+	sess, err := p.ExportCloud189Session(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	return sess.AccessToken, sess.RefreshToken, nil
+}
+
+// Caps returns the v1 capability table (plan §3.3). Every flag
+// claims only an interface the driver actually implements — the
+// contract test pins that (matrix §4.1): SupportsServerSideCopy
+// flipped true in Phase 3 (Copier.Copy), SupportsThumbnail in
+// Phase 2, SupportsResumableUpload in Phase 4.
+func (p *Provider) Caps() domain.Caps {
+	return domain.Caps{
+		CanMkdir:      true,
+		CanRename:     true,
+		CanDelete:     true,
+		DeleteToTrash: true,
+
+		SupportsServerSideCopy:  true, // Phase 3: Copier.Copy (batch COPY)
+		SupportsVersions:        false,
+		SupportsShare:           false,
+		SupportsRevokeShare:     false,
+		SupportsShareList:       false,
+		SupportsTrashList:       false,
+		SupportsSearch:          false,
+		SupportsDelta:           false,
+		SupportsThumbnail:       true, // Phase 2: Thumber.Thumbnail (icon tiers)
+		SupportsResumableUpload: true, // Phase 4: ResumableUploader (resume.go)
+		SupportsEncryption:      false,
+		SupportsStorageClass:    false,
+		SupportsPresignedURL:    false,
+		SupportsMount:           false,
+
+		IDBased: true,
+
+		// Free accounts cap at 2 GiB per file and 2 GB/day total
+		// upload (plan §2.10); MaxPathLen/IllegalChars stay 0/empty
+		// until the Phase 2 real-account probes fill them — never
+		// invent a number. MinPartSize is the CAS slice floor
+		// (10 MiB, plan §2.7): the sync engine only routes files
+		// bigger than one part through UploadResumable.
+		MaxFileSize:  2 << 30,
+		MinPartSize:  10 << 20,
+		MaxPathLen:   0,
+		IllegalChars: "",
+	}
+}
+
+// wrap attaches the operation to an error. An error that is
+// already a storage.ProviderError (a business error from the API
+// layer, op "cloud189.request") passes through untouched —
+// wrapping it again would only nest the same text.
+func (p *Provider) wrap(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pe *storage.ProviderError
+	if errors.As(err, &pe) {
+		return err
+	}
+	return &storage.ProviderError{Op: op, Provider: "cloud189", Err: err}
+}
+
+// isBusinessError reports whether err is a server business error
+// (a storage.ProviderError from the API layer). Transport errors
+// and session-expiry are NOT business errors: the shared client
+// already retried the transport ones, and a dead session must
+// surface as "re-login", never trigger a re-walk.
+func isBusinessError(err error) bool {
+	var pe *storage.ProviderError
+	return errors.As(err, &pe)
+}
+
+// --- logical path <-> 189 id (plan §3.0) ---
+
+// cleanRef normalises a logical path to the idMap/Node form:
+// "/photos/2026"; "" and "/" are the root.
+func cleanRef(ref string) string { return "/" + strings.Trim(ref, "/") }
+
+// splitParentRef splits a logical path into parent ref + name.
+func splitParentRef(ref string) (parent, name string) {
+	ref = cleanRef(ref)
+	return path.Dir(ref), path.Base(ref)
+}
+
+// joinLogicalPath joins a parent logical ref and a child name.
+func joinLogicalPath(parent, name string) string {
+	return path.Join(parent, name)
+}
+
+// cachedID reads the idMap.
+func (p *Provider) cachedID(ref string) (string, bool) {
+	p.idMu.Lock()
+	defer p.idMu.Unlock()
+	id, ok := p.idMap[ref]
+	return id, ok
+}
+
+// cacheID writes one idMap entry.
+func (p *Provider) cacheID(ref, id string) {
+	p.idMu.Lock()
+	defer p.idMu.Unlock()
+	p.idMap[ref] = id
+}
+
+// invalidate drops idMap entries for ref and everything under it
+// (a rename/move/delete outside ZyDrive, or a failed operation on
+// a cached id, makes the cached subtree untrustworthy).
+func (p *Provider) invalidate(refs ...string) {
+	p.idMu.Lock()
+	defer p.idMu.Unlock()
+	for _, ref := range refs {
+		ref = cleanRef(ref)
+		for cached := range p.idMap {
+			if cached == ref || strings.HasPrefix(cached, ref+"/") {
+				delete(p.idMap, cached)
+			}
+		}
+	}
+}
+
+// resolve returns the 189 id for a logical path ("" / "/" is the
+// root folder, -11). It is resolveNode without the node.
+func (p *Provider) resolve(ctx context.Context, op, ref string) (string, error) {
+	id, _, err := p.resolveNode(ctx, op, ref)
+	return id, err
+}
+
+// resolveNode walks a logical path from the root, listing each
+// level whose id is not cached, and returns the id plus the node
+// the walk found at the final level (nil when the id came from
+// the cache — the caller then verifies against a fresh parent
+// listing, see Stat). A level whose listing lacks the child is
+// ErrNotFound. A level whose listing fails on a cached parent id
+// drops that parent and re-walks it once, so an external
+// rename/delete fails over to a fresh walk instead of reporting
+// the cached id as "not found" (plan §3.0: "resolve 失败后逐级
+// 重解析一次再报错").
+func (p *Provider) resolveNode(ctx context.Context, op, ref string) (string, *domain.Node, error) {
+	ref = cleanRef(ref)
+	if ref == "/" {
+		return rootFolderID, nil, nil
+	}
+	if id, ok := p.cachedID(ref); ok {
+		return id, nil, nil
+	}
+	segments := strings.Split(strings.Trim(ref, "/"), "/")
+	parentID := rootFolderID
+	cur := ""
+	var found *domain.Node
+	for i, seg := range segments {
+		cur += "/" + seg
+		if id, ok := p.cachedID(cur); ok {
+			parentID = id
+			continue
+		}
+		parentRef := path.Dir(cur)
+		nodes, err := p.listFolder(ctx, parentID, parentRef)
+		if err != nil && isBusinessError(err) {
+			// The parent id may be stale: drop it, re-resolve
+			// the parent from its own parent, and list once
+			// more. (A dead session or transport failure is
+			// not retried here.)
+			p.invalidate(parentRef)
+			if parentID, _, err = p.resolveNode(ctx, op, parentRef); err != nil {
+				return "", nil, err
+			}
+			nodes, err = p.listFolder(ctx, parentID, parentRef)
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		var match *domain.Node
+		for j := range nodes {
+			if nodes[j].Name == seg {
+				m := nodes[j]
+				match = &m
+				break
+			}
+		}
+		if match == nil {
+			return "", nil, p.wrap(op, fmt.Errorf("cloud189: 找不到 %s: %w", ref, storage.ErrNotFound))
+		}
+		parentID = match.StableID
+		if i == len(segments)-1 {
+			found = match
+		}
+	}
+	return parentID, found, nil
+}
+
+// normalize189Name undoes the server's escaping of single quotes
+// in names (the reference's normalizeCloud189Name).
+func normalize189Name(name string) string {
+	return strings.ReplaceAll(name, `\'`, "'")
+}
+
+// fileNode maps one listFiles file entry to a domain.Node (plan
+// §3.4). Ref/Path are the logical path, StableID the 189 id.
+// Directories are Size -1; an empty md5 leaves Hash empty (the
+// engine then falls back to size+time, never treats empty as a
+// value — G11). Mime is left empty: 189 returns none, and it
+// must not be invented.
+func (p *Provider) fileNode(f Cloud189File, parentLogicalRef string) domain.Node {
+	name := normalize189Name(f.Name)
+	ref := joinLogicalPath(parentLogicalRef, name)
+	n := domain.Node{
+		Ref: ref, StableID: string(f.ID), Path: ref, Name: name,
+		IsDir:   false,
+		Size:    f.Size,
+		ModTime: time.Time(f.LastOpTime),
+	}
+	if t := time.Time(f.CreateDate); !t.IsZero() {
+		n.CreatedAt = t.Format(time.RFC3339)
+	}
+	if f.Md5 != "" {
+		n.Hash = f.Md5
+		n.HashKind = "md5"
+	}
+	if f.Icon.SmallURL != "" {
+		n.ThumbURL = f.Icon.SmallURL
+	}
+	// The preview tiers ride in Extra (driver-only, plan §3.4):
+	// Thumbnail reads them without another listing.
+	if f.Icon.LargeURL != "" || f.Icon.Max600 != "" {
+		n.Extra = map[string]string{}
+		if f.Icon.LargeURL != "" {
+			n.Extra["icon_large"] = f.Icon.LargeURL
+		}
+		if f.Icon.Max600 != "" {
+			n.Extra["icon_max600"] = f.Icon.Max600
+		}
+	}
+	return n
+}
+
+// folderNode maps one listFiles folder entry to a domain.Node.
+func (p *Provider) folderNode(f Cloud189Folder, parentLogicalRef string) domain.Node {
+	name := normalize189Name(f.Name)
+	ref := joinLogicalPath(parentLogicalRef, name)
+	n := domain.Node{
+		Ref: ref, StableID: string(f.ID), Path: ref, Name: name,
+		IsDir:   true,
+		Size:    -1,
+		ModTime: time.Time(f.LastOpTime),
+	}
+	if t := time.Time(f.CreateDate); !t.IsZero() {
+		n.CreatedAt = t.Format(time.RFC3339)
+	}
+	return n
+}
+
+// listFolder lists one 189 folder by id, consuming pagination
+// inside the driver (plan §2.6: pageSize 1000, stop when a page
+// returns count==0 or fewer than pageSize items — both
+// conditions, matching the reference's getFiles). Folders come
+// first, then files. Every child is written into idMap under its
+// logical path, and each file's parentId is filled in by the
+// driver (the server does not return it).
+func (p *Provider) listFolder(ctx context.Context, folderID, logicalRef string) ([]domain.Node, error) {
+	var out []domain.Node
+	for pageNum := 1; ; pageNum++ {
+		q := url.Values{
+			"folderId":   {folderID},
+			"fileType":   {"0"},
+			"mediaAttr":  {"0"},
+			"iconOption": {"5"},
+			"pageNum":    {strconv.Itoa(pageNum)},
+			"pageSize":   {strconv.Itoa(listPageSize)},
+			"recursive":  {"0"},
+			"orderBy":    {"filename"},
+			"descending": {"false"},
+		}
+		var resp Cloud189FilesResp
+		if _, err := p.api.get(ctx, "/listFiles.action", q, &resp); err != nil {
+			return nil, err
+		}
+		for _, f := range resp.FileListAO.FolderList {
+			n := p.folderNode(f, logicalRef)
+			out = append(out, n)
+			p.cacheID(n.Ref, n.StableID)
+		}
+		for _, f := range resp.FileListAO.FileList {
+			f.ParentID = folderID
+			n := p.fileNode(f, logicalRef)
+			out = append(out, n)
+			p.cacheID(n.Ref, n.StableID)
+		}
+		pageItems := len(resp.FileListAO.FolderList) + len(resp.FileListAO.FileList)
+		if resp.FileListAO.Count == 0 || pageItems < listPageSize {
+			break
+		}
+	}
+	return out, nil
+}
+
+// List returns the direct children of a logical path (""/"/" is
+// the root). A business error on a cached folder id drops the
+// entry and re-walks once, so a folder renamed or deleted
+// outside ZyDrive does not stay broken on its stale id.
+func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) {
+	logicalRef := cleanRef(ref)
+	id, err := p.resolve(ctx, "List", ref)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := p.listFolder(ctx, id, logicalRef)
+	if err != nil && isBusinessError(err) {
+		p.invalidate(logicalRef)
+		if id2, rerr := p.resolve(ctx, "List", ref); rerr == nil {
+			nodes, err = p.listFolder(ctx, id2, logicalRef)
+		} else {
+			err = rerr
+		}
+	}
+	if err != nil {
+		return nil, p.wrap("List", err)
+	}
+	return nodes, nil
+}
+
+// Stat returns metadata for one logical path. The root is a
+// synthetic folder node. Otherwise the walk's node is returned
+// directly; when the id came from the cache, a fresh parent
+// listing verifies it by id (plan §3.1: match by id, so a file
+// renamed outside ZyDrive is still found), and a miss drops the
+// entry and re-walks once before reporting not-found.
+func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
+	if cleanRef(ref) == "/" {
+		return domain.Node{Ref: "", Path: "/", IsDir: true, Size: -1, StableID: rootFolderID}, nil
+	}
+	id, node, err := p.resolveNode(ctx, "Stat", ref)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	if node != nil {
+		return *node, nil
+	}
+	parentRef, _ := splitParentRef(ref)
+	nodes, err := p.List(ctx, parentRef)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	for _, n := range nodes {
+		if n.StableID == id {
+			return n, nil
+		}
+	}
+	p.invalidate(cleanRef(ref))
+	if _, node2, err := p.resolveNode(ctx, "Stat", ref); err != nil {
+		return domain.Node{}, err
+	} else if node2 != nil {
+		return *node2, nil
+	}
+	return domain.Node{}, p.wrap("Stat", fmt.Errorf("cloud189: 找不到 %s: %w", ref, storage.ErrNotFound))
+}
+
+// OpenRead streams a file for download: resolve to the file id,
+// fetch a fresh direct link, then GET it on the no-total-timeout
+// download client (Drime v0.46.0 lesson — a large file
+// legitimately streams longer than any fixed timeout). The direct
+// link carries its own signature, so no 189 headers are sent
+// with the body request, and a 302 hop after the link is
+// resolved inside getDownloadURL.
+func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, error) {
+	id, err := p.resolve(ctx, "OpenRead", ref)
+	if err != nil {
+		return nil, err
+	}
+	rc, err := p.openReadByID(ctx, id)
+	if err != nil && isBusinessError(err) {
+		p.invalidate(cleanRef(ref))
+		if id2, rerr := p.resolve(ctx, "OpenRead", ref); rerr == nil {
+			rc, err = p.openReadByID(ctx, id2)
+		}
+	}
+	if err != nil {
+		return nil, p.wrap("OpenRead", err)
+	}
+	return rc, nil
+}
+
+// openReadByID GETs the body behind a fresh direct link.
+func (p *Provider) openReadByID(ctx context.Context, id string) (io.ReadCloser, error) {
+	u, err := p.getDownloadURL(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("cloud189: 建请求失败：%w", err)
+	}
+	req.Header.Set("User-Agent", downloadUserAgent)
+	resp, err := p.dl.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cloud189: 下载失败：%w", err)
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return nil, fmt.Errorf("cloud189: 下载失败，对方返回 HTTP %d：%s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return resp.Body, nil
+}
+
+// Mkdir creates one folder (plan §2.6): POST
+// /createFolder.action with folderName + relativePath="" +
+// parentFolderId (query params, empty body — the reference POSTs
+// with query params only). The answer's folder id is cached.
+// When the call fails, a re-check decides: if the folder now
+// exists (same-named folder created by another client, or the
+// first call actually succeeded and the answer was lost), Mkdir
+// is idempotent and returns nil (Drime's pattern) instead of an
+// error.
+func (p *Provider) Mkdir(ctx context.Context, ref string) error {
+	if cleanRef(ref) == "/" {
+		return p.wrap("Mkdir", fmt.Errorf("cloud189: 不能创建根目录"))
+	}
+	parentRef, name := splitParentRef(ref)
+	if name == "" || name == "/" || name == "." {
+		return p.wrap("Mkdir", fmt.Errorf("cloud189: 文件夹名无效：%q", ref))
+	}
+	parentID, err := p.resolve(ctx, "Mkdir", parentRef)
+	if err != nil {
+		return p.wrap("Mkdir", err)
+	}
+	query := url.Values{}
+	query.Set("folderName", name)
+	query.Set("relativePath", "")
+	query.Set("parentFolderId", parentID)
+	var folder Cloud189Folder
+	if _, err := p.api.postQuery(ctx, "/createFolder.action", query, &folder); err != nil {
+		if id, _, serr := p.resolveNode(ctx, "Mkdir", ref); serr == nil && id != "" {
+			return nil
+		}
+		return p.wrap("Mkdir", err)
+	}
+	if id := string(folder.ID); id != "" {
+		p.cacheID(cleanRef(ref), id)
+	}
+	return nil
+}
+
+// Rename renames a file or folder, within one directory or
+// across directories (plan §2.6/§2.8). Same directory: one
+// renameFile/renameFolder call. Across directories: a MOVE batch
+// task, then a rename when the name changes too. The rename
+// answer's id is adopted into the idMap (G10: the server may
+// mint a new id on rename); when the answer carries no id, the
+// destination parent is re-listed to learn it.
+func (p *Provider) Rename(ctx context.Context, src, dst string) error {
+	srcID, srcNode, err := p.resolveNode(ctx, "Rename", src)
+	if err != nil {
+		return p.wrap("Rename", err)
+	}
+	if srcNode == nil {
+		n, err := p.Stat(ctx, src)
+		if err != nil {
+			return p.wrap("Rename", err)
+		}
+		srcNode = &n
+	}
+	srcParentRef, srcName := splitParentRef(src)
+	dstParentRef, dstName := splitParentRef(dst)
+	if dstName == "" || dstName == "/" || dstName == "." {
+		return p.wrap("Rename", fmt.Errorf("cloud189: 目标文件名无效：%q", dst))
+	}
+	srcParentID, err := p.resolve(ctx, "Rename", srcParentRef)
+	if err != nil {
+		return p.wrap("Rename", err)
+	}
+	dstParentID, err := p.resolve(ctx, "Rename", dstParentRef)
+	if err != nil {
+		return p.wrap("Rename", err)
+	}
+	if srcParentID == dstParentID {
+		return p.renameSameDir(ctx, src, dst, srcID, srcNode.IsDir, dstName)
+	}
+	taskID, err := p.createBatchTask(ctx, batchTaskMove, dstParentID, []BatchTaskInfo{{
+		FileID:   srcID,
+		FileName: srcName,
+		IsFolder: boolInt(srcNode.IsDir),
+	}}, map[string]string{"targetFileName": batchTargetName(dstParentRef)})
+	if err != nil {
+		return err
+	}
+	if _, err := p.waitBatchTask(ctx, batchTaskMove, taskID); err != nil {
+		return err
+	}
+	// The move kept the id (G10: the reference returns the
+	// original object and assumes id stability; the real account
+	// is probed in Phase 6); only the name may still change.
+	if dstName != srcName {
+		return p.renameSameDir(ctx, joinLogicalPath(dstParentRef, srcName), dst, srcID, srcNode.IsDir, dstName)
+	}
+	p.invalidate(src)
+	p.cacheID(cleanRef(dst), srcID)
+	return nil
+}
+
+// renameSameDir renames src to dst inside one directory via
+// renameFile/renameFolder (plan §2.6). The answer's id is
+// adopted (G10); an empty answer id falls back to re-listing
+// the destination parent.
+func (p *Provider) renameSameDir(ctx context.Context, src, dst, id string, isDir bool, newName string) error {
+	newID, err := p.renameByID(ctx, id, newName, isDir)
+	if err != nil {
+		return err
+	}
+	p.invalidate(src)
+	if newID == "" {
+		dstParentRef, _ := splitParentRef(dst)
+		if id2, _, err := p.findChildID(ctx, dstParentRef, newName); err == nil {
+			newID = id2
+		}
+	}
+	if newID != "" {
+		p.cacheID(cleanRef(dst), newID)
+	}
+	return nil
+}
+
+// renameByID is POST /renameFile.action (fileId + destFileName)
+// or /renameFolder.action (folderId + destFolderName), and
+// returns the id the answer carries (possibly a new one — G10).
+// A same-name collision answers res_code "FileAlreadyExists"
+// and maps to "同名文件已存在" (mapAPIError).
+func (p *Provider) renameByID(ctx context.Context, id, newName string, isDir bool) (string, error) {
+	query := url.Values{}
+	endpoint := "/renameFile.action"
+	if isDir {
+		endpoint = "/renameFolder.action"
+		query.Set("folderId", id)
+		query.Set("destFolderName", newName)
+	} else {
+		query.Set("fileId", id)
+		query.Set("destFileName", newName)
+	}
+	var resp RenameResp
+	if _, err := p.api.postQuery(ctx, endpoint, query, &resp); err != nil {
+		return "", p.wrap("Rename", err)
+	}
+	return string(resp.ID), nil
+}
+
+// Delete moves a file or folder to the recycle bin (plan §2.6):
+// one DELETE batch task (Caps.DeleteToTrash=true). Folder
+// delete is recursive on the server — the reference sends a
+// single DELETE with isFolder and never expands the folder
+// itself; the mock models the same behavior and Phase 3's test
+// deletes a folder with children to pin it. If the real server
+// turns out NOT to be recursive, the driver must expand first
+// (Phase 6 probe).
+func (p *Provider) Delete(ctx context.Context, ref string) error {
+	if cleanRef(ref) == "/" {
+		return p.wrap("Delete", fmt.Errorf("cloud189: 不能删除根目录"))
+	}
+	id, node, err := p.resolveNode(ctx, "Delete", ref)
+	if err != nil {
+		return p.wrap("Delete", err)
+	}
+	if node == nil {
+		n, err := p.Stat(ctx, ref)
+		if err != nil {
+			return p.wrap("Delete", err)
+		}
+		node = &n
+	}
+	taskID, err := p.createBatchTask(ctx, batchTaskDelete, "", []BatchTaskInfo{{
+		FileID:   id,
+		FileName: node.Name,
+		IsFolder: boolInt(node.IsDir),
+	}}, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := p.waitBatchTask(ctx, batchTaskDelete, taskID); err != nil {
+		return err
+	}
+	p.invalidate(ref)
+	return nil
+}

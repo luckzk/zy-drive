@@ -676,6 +676,26 @@ export function BrandLogo({ provider, endpointHost, size = 20 }: { provider: Pro
       </svg>
     )
   }
+  // 天翼云盘 (cloud189) has NO mark in Simple Icons (v12 / v16) —
+  // the only telecom hits are the wrong products (and 天翼云 /
+  // State Cloud is a different service). So this is a hand-drawn
+  // APPROXIMATION, same approach as pCloud above: a cloud
+  // (Material's cloud path) in China Telecom brand blue #02489D
+  // with white "189" — the shape the 189 app icon carries (blue
+  // cloud + 189). Replace it with the real mark if one ever
+  // becomes available under a usable licence. (The "189" is the
+  // brand mark, not UI text — the 400-weight rule is for
+  // interface copy.)
+  if (provider === 'cloud189') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" role="img" aria-label="天翼云盘" data-brand="cloud189" style={style}>
+        <path d={PCLOUD_CLOUD_PATH} fill="#02489D" />
+        <text x="12" y="16" textAnchor="middle" fontSize="7.5" fontWeight="700" fill="#ffffff" fontFamily="sans-serif">
+          189
+        </text>
+      </svg>
+    )
+  }
   const key = provider === 's3' ? ((endpointHost ?? '').includes('r2.cloudflarestorage.com') ? 'cloudflare' : 's3') : provider
   const b = BRAND[key]
   if (!b) return <Icon icon={folderIcon} width={size} height={size} aria-hidden="true" style={style} />

@@ -343,6 +343,29 @@ func TestRunnerRetryOnce(t *testing.T) {
 	r.mu.Unlock()
 }
 
+// TestRunnerNonRetryableSkipsRetry (G12, scheme (a)): a failure
+// carrying the non-retryable marker — e.g. a 189 daily-quota
+// error — earns no 10-minute retry; an ordinary transient
+// failure still earns exactly one. The quota error is wrapped
+// with %w exactly the way fail() wraps a preview failure, so
+// the marker must survive the wrap.
+func TestRunnerNonRetryableSkipsRetry(t *testing.T) {
+	quotaErr := fmt.Errorf("生成同步计划失败：%w",
+		fmt.Errorf("cloud189: 今日上传额度已用完，明天再试或换账号/会员: %w", storage.ErrNonRetryable))
+	if shouldRetry(quotaErr, true, false) {
+		t.Fatal("a quota-exhausted error must not schedule a retry")
+	}
+	if !shouldRetry(fmt.Errorf("transient network blip"), true, false) {
+		t.Fatal("an ordinary transient error must still retry once")
+	}
+	if shouldRetry(fmt.Errorf("transient network blip"), true, true) {
+		t.Fatal("a retry itself must not schedule another retry")
+	}
+	if shouldRetry(quotaErr, false, false) {
+		t.Fatal("a non-retryable failure must not retry")
+	}
+}
+
 // TestRunnerScheduledRunFires is the item-1 acceptance test: a job
 // scheduled "daily HH:MM" one minute ahead fires on the scheduler
 // and leaves a completed run record — with the desktop (App)

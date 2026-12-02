@@ -23,6 +23,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/providers/box"
+	"github.com/luckzk/zy-drive/internal/storage/providers/cloud189"
 	"github.com/luckzk/zy-drive/internal/storage/providers/drime"
 	"github.com/luckzk/zy-drive/internal/storage/providers/drive"
 	"github.com/luckzk/zy-drive/internal/storage/providers/dropbox"
@@ -82,6 +83,7 @@ func main() {
 	registry.Register(domain.ProviderS3, s3.New)
 	registry.Register(domain.ProviderDropbox, dropbox.New)
 	registry.Register(domain.ProviderDrive, drive.New)
+	registry.Register(domain.ProviderCloud189, cloud189.New)
 	registry.Register(domain.ProviderDrime, drime.New)
 	registry.Register(domain.ProviderOneDrive, onedrive.New)
 	registry.Register(domain.ProviderBox, box.New)

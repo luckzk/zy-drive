@@ -70,7 +70,22 @@ type Config struct {
 	// json:"-" for the same memo reason as MountID (it holds a
 	// *cache.DB, which must never be marshalled into a hash).
 	ResumeStore upload.Store `json:"-"`
+	// OnSessionUpdated, when set, is called by drivers that rotate
+	// stored credentials on refresh (189: access/refresh tokens
+	// plus session keys and device id — plan §4.2, scheme B).
+	// The app layer persists the new values; drivers never
+	// persist credentials themselves. The map is keyed by the
+	// driver's cfg.Extra keys; an empty value clears the stored
+	// value (a refresh token the server rejected). json:"-"
+	// like MountID/ResumeStore: it must never be marshalled
+	// into the test memo key (a func value is not JSON).
+	OnSessionUpdated func(SessionUpdate) `json:"-"`
 }
+
+// SessionUpdate is the set of rotated credential values a driver
+// reports after a successful refresh, keyed by the driver's
+// cfg.Extra keys. An empty value means "clear the stored value".
+type SessionUpdate map[string]string
 
 // Provider is the small core interface every cloud implements. Only
 // operations every cloud has belong here; anything else is an optional
@@ -321,6 +336,20 @@ type DirectURLer interface {
 // them "expired" would send the user to re-authorize for a blip.
 // Drivers wrap it with %w; LoadMounts maps it to MountAuthExpired.
 var ErrSessionExpired = errors.New("storage: saved session expired")
+
+// ErrNonRetryable marks an error the Agent runner must NOT retry
+// (plan §3.5 G12, scheme (a)): a failure that cannot succeed on a
+// second attempt soon — e.g. the day's upload quota is exhausted,
+// where a retry 10 minutes later can only fail again and, on 189,
+// still counts against the quota. Drivers wrap the concrete error
+// with this marker (fmt.Errorf("...: %w", ErrNonRetryable)) and the
+// runner checks it with IsNonRetryable before arming the single
+// 10-minute retry.
+var ErrNonRetryable = errors.New("storage: non-retryable")
+
+// IsNonRetryable reports whether err (or any cause it wraps)
+// carries the ErrNonRetryable marker.
+func IsNonRetryable(err error) bool { return errors.Is(err, ErrNonRetryable) }
 
 // ErrNotFound marks a lookup for a path the provider provably
 // does not have: the server answered "no such file or folder"

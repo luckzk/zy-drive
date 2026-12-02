@@ -169,6 +169,13 @@ type App struct {
 	// no secret is stored or logged here.
 	testedMu sync.Mutex
 	testedOK map[string]time.Time
+	// cloud189Mu guards cloud189Login.
+	cloud189Mu sync.Mutex
+	// cloud189Login holds the in-flight 189 login state (plan
+	// §4.1/§4.2a, G5): pending QR/password logins, held sessions
+	// waiting for the wizard save, and stashed token rotations.
+	// Lazily created by cloud189Logins(); never nil after that.
+	cloud189Login *cloud189LoginStore
 }
 
 // Events returns the app event bus.

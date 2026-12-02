@@ -72,6 +72,15 @@ export function friendlyErrorOrNull(e: unknown): string | null {
     return '未能连接到桌面后端。请在 ZyDrive 桌面窗口中打开，不要用浏览器直接访问。'
   }
   if (/auth_expired|unauthorized|401|token expired|session expired|reauthor/i.test(m)) return '授权已过期，请重新授权后再试。'
+  // 189 天翼云盘（Phase 5，G7）：驱动直接出中文人话错误（源头
+  // 翻译），这里只认它的中文形态——额度错与会话过期都只有 189
+  // 一家用这句中文（grep "会话已过期" 只有 cloud189 驱动），
+  // 扫码过期同理；匹配到就返回后端自己的那句话，不硬凑通用文案。
+  if (/每日.*额度|流量已用完|上传额度已用完/.test(m)) return '今日上传额度已用完，明天再试或换账号/会员。'
+  // 会话过期先判：它的后端文案里也有“重新扫码”四个字，
+  // 放扫码过期后面会被误判成二维码过期。
+  if (/会话已过期/.test(m)) return '会话已过期，请重新扫码登录。'
+  if (/扫码.*过期|二维码.*过期|重新扫码/.test(m)) return '扫码已过期，请重新获取二维码。'
   if (/unknown mount/i.test(m)) return '找不到这个网盘，它可能已被移除。'
   if (/unknown agent/i.test(m)) return '找不到这个 Agent，它可能已被删除。'
   if (/connection refused/i.test(m)) return '连接被拒绝：对方服务没在运行，或地址/端口不对。'
@@ -239,6 +248,16 @@ export const api = {
   beginOAuth: (provider: ProviderKind, clientID: string, region = '') => DesktopService.beginOAuth(provider, clientID, region),
   pollOAuthCallback: (state: string) => DesktopService.pollOAuthCallback(state),
   cancelOAuth: (state: string) => DesktopService.cancelOAuth(state),
+  // 189 天翼云盘扫码 / 密码登录（Phase 5 向导）：后端返回的
+  // loginID 是单次交接 id（G5），token 永不经过前端；扫码的
+  // uuid 由前端画成二维码（`qrcode` 包），密码的 -133 短信
+  // 分支走 SubmitCloud189SMSCode。null 返回按 bug 处理。
+  beginCloud189QRCode: async (proxyRef = '') => nonNullOne(await DesktopService.beginCloud189QRCode(proxyRef)),
+  pollCloud189QRCode: (loginID: string) => DesktopService.pollCloud189QRCode(loginID),
+  cancelCloud189QRCode: (loginID: string) => DesktopService.cancelCloud189QRCode(loginID),
+  beginCloud189PasswordLogin: async (account: string, password: string, proxyRef = '') =>
+    nonNullOne(await DesktopService.beginCloud189PasswordLogin(account, password, proxyRef)),
+  submitCloud189SMSCode: (loginID: string, code: string) => DesktopService.submitCloud189SMSCode(loginID, code),
   builtinOAuthClientID: (provider: ProviderKind) => DesktopService.builtinOAuthClientID(provider),
   // The user's OWN OAuth app for a provider (separate store,
   // custom-oauth-clients.json) — never the builtin. The secret,

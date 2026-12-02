@@ -27,7 +27,7 @@
 
 ## 1. 现状盘点（到 v0.8.4/v0.8.5，一句话一个）
 
-- **驱动**：S3/R2、Dropbox、Google Drive、OneDrive、Drime、Box、pCloud、MEGA、本地文件夹九家全部原生真实现（官方 API，无 rclone；MEGA 走 go-mega 客户端库（已加进 go.mod，pin c6acd6a，与 Alist/rclone 同一 commit））。
+- **驱动**：S3/R2、Dropbox、Google Drive、OneDrive、Drime、Box、pCloud、MEGA、天翼云盘、本地文件夹十家全部原生真实现（官方 API，无 rclone；MEGA 走 go-mega 客户端库（已加进 go.mod，pin c6acd6a，与 Alist/rclone 同一 commit）；天翼云盘暂无官方开放接口，走 PC 客户端登录方式逆向接入，见 `docs/189-integration-plan.md`，v0.57.0 待发）。
 - **浏览**：双栏文件浏览、按需 Inspector、分组挂载（分组 session-only，未持久化）、多账号按 Mount 隔离。
 - **上传**：拖拽上传（mygo onFileDrop，流式、200ms 进度节流、目标文件夹选择、只重传失败项），无上传按钮/系统文件选框；**单文件断点续传已做（v0.9.1，Drime 先行）**，其他云未做。
 - **下载/复制**：单文件下载、复制有驱动级能力；批量上传/下载/复制未接线。
