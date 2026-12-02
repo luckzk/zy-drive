@@ -9,7 +9,7 @@
 // S3 / local have no recycle bin at all, so they never appear
 // here. DeletedAt is the file's last modification time on both
 // providers — neither API reports a separate deletion timestamp
-// — but the column is still called "删除时间" per the design.
+// — so the column is called "最后修改", not "删除时间".
 // OneDrive recycle bin goes through the drive-scoped endpoints
 // (/drives/{driveId}/recycleBin, v0.33.0): the /me/drive/recycleBin
 // path does not exist on some drives — seen on a work/school
@@ -23,14 +23,19 @@ import type { Mount, TrashItem } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatTime } from '../lib/format'
 import { Skeleton, useClosing } from '../components/motion'
-import { FileTypeIcon } from '../components/icons'
+import { FileTypeIcon, IconRotate, IconTrash } from '../components/icons'
 
 export default function TrashPage({
   mounts,
+  mountsLoading,
   selectedMountId,
   onToast,
+  onAddMount,
 }: {
   mounts: Mount[]
+  // v0.53.0：App 启动时 mounts 初始是 []，先渲染骨架而不是
+  // 错误的空态（见下面的渲染顺序）。
+  mountsLoading: boolean
   // Page-local selection, owned by App (the Sidebar lives
   // outside this page, so the state has to sit one level up;
   // it never touches the browse activeMountId). Null = take
@@ -38,6 +43,8 @@ export default function TrashPage({
   // App.handleSelectMount — this page only reads it.
   selectedMountId: string | null
   onToast: (message: string) => void
+  // v0.53.0：空态里的下一步——添加网盘（设置页同款入口）。
+  onAddMount: () => void
 }) {
   // Only mounts whose driver implements storage.TrashLister
   // (Caps.supportsTrashList — Google Drive and OneDrive only)
@@ -140,19 +147,83 @@ export default function TrashPage({
     setConfirmTarget(item)
   }
 
+  // 清空回收站（v0.53.0）：后端 EmptyTrash 逐条删，返回实际
+  // 删掉的条数；中途失败也返回已删条数 + 人话错误，列表
+  // 重新拉一次以对齐实际状态。
+  const [confirmEmpty, setConfirmEmpty] = useState(false)
+  const [emptying, setEmptying] = useState(false)
+  const [emptyClosing, requestEmptyClose, resetEmptyClosing] = useClosing(() => setConfirmEmpty(false))
+  const handleEmptyTrash = async () => {
+    if (!selected || emptying) return
+    setEmptying(true)
+    try {
+      const n = await api.emptyTrash(selected.id)
+      setItems([])
+      setConfirmEmpty(false)
+      onToast(n === 0 ? '回收站已经是空的。' : `已清空回收站，共删除 ${n} 条。`)
+    } catch (e) {
+      console.error('[trash] empty failed', selected.id, e)
+      setConfirmEmpty(false)
+      setActionError(friendlyError(e))
+      setReloadNonce((n) => n + 1)
+    } finally {
+      setEmptying(false)
+    }
+  }
+
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
         <h1 style={{ margin: 0 }}>回收站</h1>
         <span style={{ flex: 1 }} />
-        {selected && <span className="muted" style={{ fontSize: 13 }}>{selected.displayName}</span>}
+        {/* v0.53.0：页眉统一成“盘名 · 共 N 条”。加载中还没数
+            字，只显示盘名。 */}
+        {selected && (
+          <span className="muted" style={{ fontSize: 13 }}>
+            {selected.displayName}
+            {items !== null ? ` · 共 ${items.length} 条` : ''}
+          </span>
+        )}
+        {selected && items !== null && items.length > 0 && (
+          <button
+            className="btn btn-sm btn-danger"
+            disabled={emptying}
+            onClick={() => {
+              resetEmptyClosing()
+              setConfirmEmpty(true)
+            }}
+          >
+            清空回收站
+          </button>
+        )}
       </div>
-      <p className="muted" style={{ fontSize: 13, margin: '0 0 12px' }}>各家保留期不同，以云端为准</p>
+      {selected && (
+        <p className="muted" style={{ fontSize: 13, margin: '0 0 12px' }}>
+          {selected.provider === 'drive'
+            ? '回收站里的文件 30 天后自动彻底删除。'
+            : selected.provider === 'onedrive'
+              ? '回收站里的文件 30 天后自动彻底删除（工作 / 学校账号为 93 天）。'
+              : ''}
+          时间列是最后修改时间：两家网盘都不提供单独的删除时间。
+        </p>
+      )}
 
-      {supported.length === 0 ? (
+      {/* v0.53.0：mounts 还在加载时先渲染骨架——App 启动时
+          mounts 初始是 []，旧顺序会先闪一下“还没有支持回收
+          站的网盘”的错误空态。 */}
+      {mountsLoading ? (
+        <div style={{ display: 'grid', gap: 8 }}>
+          {[0, 1, 2, 3].map((i) => (
+            <Skeleton key={i} height={36} />
+          ))}
+        </div>
+      ) : supported.length === 0 ? (
         <div className="empty">
           <h2>还没有支持回收站的网盘</h2>
-          <p>这里只显示有回收站的网盘。Dropbox 没有列回收站的接口，S3 和本地没有回收站。</p>
+          <p>目前只有 Google Drive 和 OneDrive 支持在这里查看回收站。</p>
+          <button className="btn-primary" onClick={onAddMount}>
+            添加网盘
+          </button>
         </div>
       ) : loading ? (
         <div style={{ display: 'grid', gap: 8 }}>
@@ -181,7 +252,7 @@ export default function TrashPage({
                 <tr>
                   <th>名称</th>
                   <th>原位置</th>
-                  <th>删除时间</th>
+                  <th>最后修改</th>
                   <th className="num">大小</th>
                   <th>操作</th>
                 </tr>
@@ -209,11 +280,18 @@ export default function TrashPage({
                     <td style={{ whiteSpace: 'nowrap' }}>{formatTime(item.deletedAt)}</td>
                     <td className="num">{item.isDir ? '—' : formatSize(item.size)}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      <button className="btn btn-sm" disabled={busyRef === item.ref} onClick={() => void handleRestore(item)}>
-                        恢复
+                      <button className="icon-btn" title="恢复" aria-label="恢复" disabled={busyRef === item.ref} onClick={() => void handleRestore(item)}>
+                        <IconRotate size={18} />
                       </button>{' '}
-                      <button className="btn btn-sm btn-danger" disabled={busyRef === item.ref} onClick={() => openConfirm(item)}>
-                        永久删除
+                      <button
+                        className="icon-btn"
+                        title="永久删除"
+                        aria-label="永久删除"
+                        style={{ color: 'var(--danger)' }}
+                        disabled={busyRef === item.ref}
+                        onClick={() => openConfirm(item)}
+                      >
+                        <IconTrash size={18} />
                       </button>
                     </td>
                   </tr>
@@ -236,6 +314,25 @@ export default function TrashPage({
               </button>
               <button className="btn-danger" disabled={busyRef !== null} onClick={() => void handleDeleteForever()}>
                 {busyRef ? '删除中…' : '永久删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmEmpty && selected && items !== null && (
+        <div className={`dialog-backdrop${emptyClosing ? ' closing' : ''}`} onClick={requestEmptyClose}>
+          <div className={`dialog${emptyClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+            <h1>清空回收站？</h1>
+            <p style={{ margin: '0 0 12px' }}>
+              这会永久删除 {selected.displayName} 回收站里的全部 {items.length} 个项目，删了就找不回来了。
+            </p>
+            <div className="dialog-actions">
+              <button className="btn" disabled={emptying} onClick={requestEmptyClose}>
+                取消
+              </button>
+              <button className="btn-danger" disabled={emptying} onClick={() => void handleEmptyTrash()}>
+                {emptying ? '清空中…' : '清空全部'}
               </button>
             </div>
           </div>

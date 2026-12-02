@@ -63,8 +63,11 @@ export default function Inspector({
 }) {
   return (
     <aside
-      className={closing ? 'inspector-exit' : 'inspector-enter'}
-      style={{ width: 280, flexShrink: 0, borderLeft: '1px solid var(--border)', padding: 16, overflowY: 'auto' }}
+      // v0.53.0：宽度由父级 .browser-layout 的 grid 列控制
+      // （280px，500ms 过渡），这里不再写死 width: 280；窄
+      // 窗时同一列改浮层（tokens.css 的断点）。
+      className={`inspector${closing ? ' inspector-exit' : ' inspector-enter'}`}
+      style={{ minWidth: 0, borderLeft: '1px solid var(--border)', padding: 16, overflowY: 'auto' }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <h2 style={{ margin: 0 }}>详情</h2>
@@ -133,6 +136,7 @@ export default function Inspector({
         autoLoadVersions={autoLoadVersions}
         onVersionsAutoLoaded={onVersionsAutoLoaded}
         onChanged={onChanged}
+        onToast={onToast}
       />
     </aside>
   )

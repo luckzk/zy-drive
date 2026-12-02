@@ -260,6 +260,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 			SrcRef:       e.srcRef,
 			DstMount:     dstMount,
 			DstRef:       dst,
+			DisplayName:  e.name,
 			Size:         max(int64(0), e.size),
 			DeleteSource: true,
 		}

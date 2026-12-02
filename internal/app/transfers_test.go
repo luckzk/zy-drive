@@ -24,11 +24,14 @@ import (
 
 // startTestWorker runs the transfer worker with the app's executor
 // (the same code path cmd/desktop wires up) until the test ends.
+// The worker is also assigned to a.Worker, like main does —
+// CancelTransfer needs it.
 func startTestWorker(t *testing.T, a *App) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	w := transfer.NewWorker(a.Queue, a.ExecuteTransfer, 2, nil)
+	a.Worker = w
 	go w.Start(ctx)
 }
 
@@ -1144,5 +1147,103 @@ func TestExecuteTransferLocalDiskErrorsAreHuman(t *testing.T) {
 	assertHumanError(t, buf6, err, "is a directory", "下载失败")
 	if !strings.Contains(err.Error(), "目标位置是个文件夹") {
 		t.Fatalf("blocked Create should name the occupied path in plain language, got %q", err.Error())
+	}
+}
+
+// TestCancelTransfer (v0.53.0): a queued transfer cancels
+// synchronously; a running one stops through the worker's
+// context and comes back cancelled; a finished (cancelled)
+// transfer cannot be cancelled again.
+func TestCancelTransfer(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+
+	// Queued: no worker running, so the row is marked
+	// cancelled directly and never picked up.
+	queued := &domain.Transfer{
+		Kind: domain.TransferDownload, SrcMount: domain.LocalMountID, SrcRef: "/a.txt",
+		DstMount: domain.LocalMountID, DstRef: "/tmp/a.txt", Size: 10,
+	}
+	if err := a.Queue.Enqueue(queued); err != nil {
+		t.Fatalf("Enqueue queued: %v", err)
+	}
+	got, err := a.CancelTransfer(ctx, queued.ID)
+	if err != nil {
+		t.Fatalf("CancelTransfer queued: %v", err)
+	}
+	if got.Status != domain.TransferCancelled {
+		t.Fatalf("queued cancel: status = %v, want cancelled", got.Status)
+	}
+	if _, err := a.CancelTransfer(ctx, queued.ID); err == nil {
+		t.Fatal("cancelling an already-cancelled transfer must fail")
+	}
+	if _, err := a.CancelTransfer(ctx, "no-such-id"); err == nil {
+		t.Fatal("cancelling an unknown transfer must fail")
+	}
+
+	// Running: a worker whose executor blocks until its
+	// context is cancelled, so the cancel path is exercised
+	// deterministically instead of racing a real upload.
+	started := make(chan struct{})
+	var once sync.Once
+	w := transfer.NewWorker(a.Queue, func(wctx context.Context, tr *domain.Transfer, report func(int64, int64)) error {
+		once.Do(func() { close(started) })
+		<-wctx.Done()
+		return wctx.Err()
+	}, 1, nil)
+	a.Worker = w
+	wctx, wcancel := context.WithCancel(context.Background())
+	t.Cleanup(wcancel)
+	go w.Start(wctx)
+	running := &domain.Transfer{
+		Kind: domain.TransferDownload, SrcMount: domain.LocalMountID, SrcRef: "/b.txt",
+		DstMount: domain.LocalMountID, DstRef: "/tmp/b.txt", Size: 10,
+	}
+	if err := a.Queue.Enqueue(running); err != nil {
+		t.Fatalf("Enqueue running: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not start the transfer in 5s")
+	}
+	got, err = a.CancelTransfer(ctx, running.ID)
+	if err != nil {
+		t.Fatalf("CancelTransfer running: %v", err)
+	}
+	if got.Status != domain.TransferCancelled {
+		t.Fatalf("running cancel: status = %v, want cancelled (CancelTransfer waits for runOne to mark it)", got.Status)
+	}
+}
+
+// TestTransferDisplayNamePersisted (v0.53.0): the dock title
+// survives a round-trip through SQLite — an upload enqueued
+// via UploadFiles carries the file name, and a reload from
+// the store still has it.
+func TestTransferDisplayNamePersisted(t *testing.T) {
+	src := t.TempDir()
+	writeTestFile(t, filepath.Join(src, "report.pdf"), "pdf-bytes")
+	dst := t.TempDir()
+	a := newTestApp(t)
+	ctx := context.Background()
+	m, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "本地目标", Provider: domain.ProviderLocal, LocalPath: dst,
+	})
+	if err != nil {
+		t.Fatalf("AddMountWithCredentials(local): %v", err)
+	}
+	res, err := a.UploadFiles(ctx, m.ID, "", []string{filepath.Join(src, "report.pdf")})
+	if err != nil {
+		t.Fatalf("UploadFiles: %v", err)
+	}
+	if len(res.Transfers) != 1 || res.Transfers[0].DisplayName != "report.pdf" {
+		t.Fatalf("upload DisplayName: got %+v, want report.pdf", res.Transfers)
+	}
+	loaded, err := a.DB.LoadTransfers(domain.TransferQueued)
+	if err != nil {
+		t.Fatalf("LoadTransfers: %v", err)
+	}
+	if len(loaded) != 1 || loaded[0].DisplayName != "report.pdf" {
+		t.Fatalf("loaded DisplayName: got %+v, want report.pdf", loaded)
 	}
 }

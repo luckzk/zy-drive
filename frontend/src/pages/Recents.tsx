@@ -15,7 +15,7 @@ import { api, friendlyError } from '../api/client'
 import { formatRelativeTime, formatSize, formatTime } from '../lib/format'
 import { type LocateTarget } from '../lib/locate'
 import { Skeleton } from '../components/motion'
-import { FileTypeIcon } from '../components/icons'
+import { FileTypeIcon, IconFolder, IconOpenExternal, IconTrash } from '../components/icons'
 
 export default function RecentsPage({
   mounts,
@@ -31,6 +31,23 @@ export default function RecentsPage({
   const [error, setError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
   const [busy, setBusy] = useState(false)
+  // 单条移除（v0.53.0）：后端 RemoveRecent，后端没有这条时
+  // 也是成功（no-op），所以失败只可能是网络/服务问题。
+  const [busyRef, setBusyRef] = useState<string | null>(null)
+  const removeOne = async (item: RecentItem) => {
+    if (busyRef) return
+    setBusyRef(item.ref)
+    try {
+      await api.removeRecent(item.mountId, item.ref)
+      setItems((prev) => (prev ?? []).filter((x) => !(x.mountId === item.mountId && x.ref === item.ref)))
+      onToast('已从最近文件移除')
+    } catch (e) {
+      console.error('[recents] remove failed', item.mountId, item.ref, e)
+      onToast(friendlyError(e))
+    } finally {
+      setBusyRef(null)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -77,7 +94,9 @@ export default function RecentsPage({
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
         <h1 style={{ margin: 0 }}>最近文件</h1>
-        {items && <span className="muted" style={{ fontSize: 13 }}>最近 50 条</span>}
+        {/* v0.53.0：四页页眉统一成“共 N 条”（实际条数，不是
+            写死的“最近 50 条”）。 */}
+        {items && <span className="muted" style={{ fontSize: 13 }}>共 {items.length} 条</span>}
         <span style={{ flex: 1 }} />
         {hasInvalid && (
           <button className="btn btn-sm" disabled={busy} onClick={() => void cleanupInvalid()}>
@@ -149,14 +168,25 @@ export default function RecentsPage({
                     <td style={{ whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
                       {item.valid && (
                         <>
-                          <button className="btn btn-sm" onClick={() => onLocate(target, true)}>
-                            打开
+                          <button className="icon-btn" title="打开" aria-label="打开" onClick={() => onLocate(target, true)}>
+                            <IconOpenExternal size={18} />
                           </button>{' '}
-                          <button className="btn btn-sm" onClick={() => onLocate(target, false)}>
-                            所在位置
-                          </button>
+                          <button className="icon-btn" title="所在位置" aria-label="所在位置" onClick={() => onLocate(target, false)}>
+                            <IconFolder size={18} />
+                          </button>{' '}
                         </>
                       )}
+                      {/* v0.53.0：单条移除（失效的行也可以单独
+                          删，不用等一键清理）。 */}
+                      <button
+                        className="icon-btn"
+                        title="移除"
+                        aria-label="移除"
+                        disabled={busyRef !== null}
+                        onClick={() => void removeOne(item)}
+                      >
+                        <IconTrash size={18} />
+                      </button>
                     </td>
                   </tr>
                 )

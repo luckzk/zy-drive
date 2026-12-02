@@ -154,7 +154,7 @@ export default function FileBrowser({
 }: {
   mount: Mount
   mounts: Mount[]
-  onToast?: (message: string) => void
+  onToast?: (message: string, tone?: 'ok' | 'error') => void
   navigateTarget?: SearchTarget | null
   onNavigateTargetConsumed?: () => void
 }) {
@@ -206,6 +206,9 @@ export default function FileBrowser({
   const [crumbs, setCrumbs] = useState<Crumb[]>([])
   const [nodes, setNodes] = useState<Node[]>([])
   const [loading, setLoading] = useState(true)
+  // v0.54.0: 手动刷新是 quiet 的（不置 loading、不闪骨架），
+  // 刷新按钮自己的转圈用这个状态，不再复用 loading。
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Node | null>(null)
   // #4: a node to select once its directory finishes loading
@@ -291,23 +294,39 @@ export default function FileBrowser({
       cancelled = true
     }
   }, [mount.id])
+  // v0.53.0：星星切换的 in-flight 锁（见 toggleFavorite）。
+  const favoriteInFlight = useRef<Set<string>>(new Set())
   const toggleFavorite = async (n: Node) => {
     const key = nodeKey(n)
+    // v0.53.0：乐观更新 + in-flight 锁。先变星，失败再回滚
+    // 并 Toast；双击星星不再闪回（第二次点按在请求进行中
+    // 直接忽略）。
+    if (favoriteInFlight.current.has(key)) return
     const faved = favoriteRefs.has(key)
+    favoriteInFlight.current.add(key)
+    setFavoriteRefs((prev) => {
+      const next = new Set(prev)
+      if (faved) next.delete(key)
+      else next.add(key)
+      return next
+    })
     setBatchError(null)
     try {
       if (faved) await api.unfavorite(mount.id, key)
       else await api.favorite(mount.id, key)
-      setFavoriteRefs((prev) => {
-        const next = new Set(prev)
-        if (faved) next.delete(key)
-        else next.add(key)
-        return next
-      })
       onToast?.(faved ? '已取消收藏' : '已收藏')
     } catch (e) {
-      // 失败留行内 error-box，不进 Toast（通知类才走 Toast）。
-      setBatchError(friendlyError(e))
+      // 失败回滚星星，原因走 Toast（通知类才走 Toast，
+      // 但这里的失败是用户操作的结果，不是行内校验）。
+      setFavoriteRefs((prev) => {
+        const next = new Set(prev)
+        if (faved) next.add(key)
+        else next.delete(key)
+        return next
+      })
+      onToast?.(friendlyError(e), 'error')
+    } finally {
+      favoriteInFlight.current.delete(key)
     }
   }
   // List/grid view (v0.13.0): the choice persists in localStorage
@@ -343,6 +362,16 @@ export default function FileBrowser({
     }
   }, [sortKey, sortDir, mount.id])
   const sortedNodes = useMemo(() => sortNodes(nodes, sortKey, sortDir), [nodes, sortKey, sortDir])
+  // 当前文件夹内筛选（v0.53.0，Demo v8 #filterInput）：只对
+  // 已加载的 nodes 按名字过滤，纯前端，不走后端搜索。筛选
+  // 只影响展示的列表（全选、overlay 翻页都按筛选后的算），
+  // crumbs 行的“共 N 项”仍是本文件夹的总数。
+  const [filter, setFilter] = useState('')
+  const visibleNodes = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return sortedNodes
+    return sortedNodes.filter((n) => n.name.toLowerCase().includes(q))
+  }, [sortedNodes, filter])
   const handleSort = (key: SortKey) => {
     if (key === sortKey) setSortDir(sortDir === 'asc' ? 'desc' : 'asc')
     else {
@@ -352,13 +381,13 @@ export default function FileBrowser({
   }
   // Select-all (v0.15.0): the header checkbox toggles the visible
   // (sorted) rows only — it never reaches into other folders.
-  const allChecked = sortedNodes.length > 0 && sortedNodes.every((n) => checked.has(nodeKey(n)))
-  const someChecked = sortedNodes.some((n) => checked.has(nodeKey(n)))
+  const allChecked = visibleNodes.length > 0 && visibleNodes.every((n) => checked.has(nodeKey(n)))
+  const someChecked = visibleNodes.some((n) => checked.has(nodeKey(n)))
   const toggleCheckAll = () => {
     setChecked((prev) => {
       const next = new Set(prev)
-      if (allChecked) sortedNodes.forEach((n) => next.delete(nodeKey(n)))
-      else sortedNodes.forEach((n) => next.add(nodeKey(n)))
+      if (allChecked) visibleNodes.forEach((n) => next.delete(nodeKey(n)))
+      else visibleNodes.forEach((n) => next.add(nodeKey(n)))
       return next
     })
   }
@@ -395,7 +424,7 @@ export default function FileBrowser({
   // 着走。overlayFiles 由 nodes 现算；目录刷新导致下标失效
   // 时 overlay 不渲染（渲染处守卫）。
   const [overlayIdx, setOverlayIdx] = useState<number | null>(null)
-  const overlayFiles = sortedNodes.filter((n) => !n.isDir)
+  const overlayFiles = visibleNodes.filter((n) => !n.isDir)
   // loadQuiet 的镜像 ref（见 selectedRef 的注释）：overlay 按
   // 下标渲染，刷新后排序变化/删文件会让下标错位，所以
   // loadQuiet 按 key 重新锚定下标；下标与 key 都要镜像。
@@ -447,7 +476,7 @@ export default function FileBrowser({
         refs.forEach((r) => next.delete(r))
         return next
       })
-      void load()
+      void load(true)
     } catch (e) {
       setBatchError(friendlyError(e))
     } finally {
@@ -517,8 +546,10 @@ export default function FileBrowser({
       actions: {
         open: () => {
           if (!single) return
+          // v0.53.0：右键“打开”对文件开全屏预览，与双击一致；
+          // “详情”仍只选中（见下面的 details）。
           if (single.isDir) openDir(single)
-          else setSelected(single)
+          else openOverlay(single)
         },
         preview: () => {
           if (single) openOverlay(single)
@@ -610,7 +641,7 @@ export default function FileBrowser({
         return next
       })
       if (selected && nodeKey(selected) === nodeKey(target)) setSelected(null)
-      void load()
+      void load(true)
     } catch (e) {
       setRenameError(friendlyError(e))
     } finally {
@@ -637,7 +668,7 @@ export default function FileBrowser({
       onToast?.(`已新建文件夹“${name}”。`)
       requestNewFolderClose()
       setNewFolderName('')
-      void load()
+      void load(true)
     } catch (e) {
       setNewFolderError(friendlyError(e))
     } finally {
@@ -655,7 +686,7 @@ export default function FileBrowser({
       const res = await api.deleteNodes(mount.id, refs)
       if (!res) throw new Error('删除没有返回结果。')
       const failed = res.failed?.length ? `；${res.failed.length} 个没删掉：${res.failed.map((s) => `${s.path}（${s.reason}）`).join('、')}` : ''
-      onToast?.(`已删除 ${res.done?.length ?? 0} 个${failed}。`)
+      onToast?.(`已删除 ${res.done?.length ?? 0} 个${failed}。`, res.failed?.length ? 'error' : undefined)
       requestDeleteClose()
       setChecked((prev) => {
         const next = new Set(prev)
@@ -663,7 +694,7 @@ export default function FileBrowser({
         return next
       })
       if (selected && refs.includes(nodeKey(selected))) setSelected(null)
-      void load()
+      void load(true)
     } catch (e) {
       setBatchError(friendlyError(e))
     } finally {
@@ -690,8 +721,8 @@ export default function FileBrowser({
       })
       if (dst.id === mount.id) {
         // 同盘：Rename 已同步完成，刷新即可。
-        onToast?.(`已移动 ${res.done?.length ?? 0} 个到 ${dst.displayName}${failed}。`)
-        void load()
+        onToast?.(`已移动 ${res.done?.length ?? 0} 个到 ${dst.displayName}${failed}。`, res.failed?.length ? 'error' : undefined)
+        void load(true)
       } else {
         // 跨盘：文件在复制队列里跑，源文件由 worker 在各自复制
         // 成功后删除（复制失败的源文件绝不删）；现在不要 load()，
@@ -719,7 +750,7 @@ export default function FileBrowser({
   const startMoveCleanupPoll = (transfers: Transfer[], refs: string[]) => {
     const ids = new Set(transfers.map((t) => t.id))
     if (ids.size === 0) {
-      void load()
+      void load(true)
       return
     }
     const folderRefs = refs.filter((r) => nodes.find((n) => nodeKey(n) === r)?.isDir)
@@ -737,7 +768,7 @@ export default function FileBrowser({
       const missing = [...ids].filter((id) => !mine.some((t) => t.id === id))
       if (terminal.length + missing.length < ids.size) {
         if (Date.now() - started > 30 * 60 * 1000) {
-          void load()
+          void load(true)
           return
         }
         movePollTimer.current = setTimeout(() => void tick(), 2000)
@@ -758,7 +789,7 @@ export default function FileBrowser({
           // 空文件夹删不掉不报错：它不占数据，用户可手动删。
         }
       }
-      void load()
+      void load(true)
     }
     movePollTimer.current = setTimeout(() => void tick(), 2000)
   }
@@ -782,12 +813,22 @@ export default function FileBrowser({
 
   const ref = crumbs.length > 0 ? crumbs[crumbs.length - 1].ref : mount.rootRef
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  // v0.54.0: load(quiet=true) 是刷新路径——重命名、删除、上传
+  // 完成、手动刷新都不再经过 loading 骨架：列表不卸载，行 key
+  // 不变，stagger 入场动画不重播（清单第 7 条，裁决“倾向仍在”）。
+  // 只有换文件夹/换网盘（初次 load）才走骨架 + 入场动画。
+  // quiet 与 loadQuiet 共用同一个 epoch：后发起的那次获胜，
+  // 先发起的晚到结果直接丢弃，不会把旧目录的列表盖到新目录上。
+  const load = useCallback(async (quiet = false) => {
+    const epoch = ++loadQuietEpochRef.current
+    if (!quiet) setLoading(true)
     setError(null)
     try {
-      setNodes(await api.browse(mount.id, ref))
+      const fresh = await api.browse(mount.id, ref)
+      if (epoch !== loadQuietEpochRef.current) return
+      setNodes(fresh)
     } catch (e) {
+      if (epoch !== loadQuietEpochRef.current) return
       setNodes([])
       // v0.43.0: the remembered directory may have vanished
       // between restore and this load — re-validate; if the
@@ -808,7 +849,7 @@ export default function FileBrowser({
       }
       setError(friendlyError(e))
     } finally {
-      setLoading(false)
+      if (!quiet) setLoading(false)
     }
   }, [mount.id, ref])
 
@@ -941,7 +982,7 @@ export default function FileBrowser({
       const last = lastRefreshFailToastRef.current
       if (!last || last.key !== failKey || now - last.at >= 30_000) {
         lastRefreshFailToastRef.current = { key: failKey, at: now }
-        onToast?.('列表刷新失败，请手动刷新。')
+        onToast?.('列表刷新失败，请手动刷新。', 'error')
       }
     }
   }, [mount.id, ref, onToast, sortKey, sortDir])
@@ -1092,7 +1133,7 @@ export default function FileBrowser({
           // v0.43.0: a refresh for the pre-restore root must not
           // overwrite the remembered directory's listing.
           if (restoreDoneRef.current) void loadQuiet()
-        } else if (ev.type === 'browse.error' && ev.message) onToast?.(ev.message)
+        } else if (ev.type === 'browse.error' && ev.message) onToast?.(ev.message, 'error')
       })
     } catch {
       // No mygo event source here; manual refresh stays.
@@ -1111,7 +1152,6 @@ export default function FileBrowser({
   const dragCount = useRef(0)
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [dragOver, setDragOver] = useState(false)
-  const [uploadInfo, setUploadInfo] = useState<string | null>(null)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [skipped, setSkipped] = useState<UploadSkipped[]>([])
   const [failedPaths, setFailedPaths] = useState<string[]>([])
@@ -1159,27 +1199,23 @@ export default function FileBrowser({
       setUploadError(null)
       setFailedPaths([])
       setSkipped([])
-      setUploadInfo(`正在上传 ${paths.length} 个文件…进度见右下角传输胶囊。`)
       let res
       try {
         res = await api.uploadFiles(mount.id, dest, paths)
       } catch (e) {
-        setUploadInfo(null)
         setUploadError(friendlyError(e))
         return
       }
       if (res.skipped.length > 0) setSkipped(res.skipped)
-      // v0.32.0 上传文件夹：入队成功走右上角 Toast（设计文案），
-      // 被默认排除规则跳过的只报数量，不逐条列出。
-      if (opts?.folders) {
-        const excludedNote = res.excluded > 0 ? `，跳过了 ${res.excluded} 个（默认排除规则）` : ''
-        onToast?.(`已把 ${paths.length} 个文件夹加入上传队列${excludedNote}。`)
-      }
       const ids = new Set(res.transfers.map((t) => t.id))
       if (ids.size === 0) {
-        setUploadInfo(null)
         return
       }
+      // v0.52.0: 上传开始走右上角 Toast（通知类消息一律 Toast），
+      // 不再用行内 notice-box 把列表往下顶；文件与文件夹两路文
+      // 案统一，被默认排除规则跳过的只报数量，不逐条列出。
+      const excludedNote = res.excluded > 0 ? `，跳过了 ${res.excluded} 个（默认排除规则）` : ''
+      onToast?.(`已把 ${paths.length} 个${opts?.folders ? '文件夹' : '文件'}加入上传队列${excludedNote}。`)
       const started = Date.now()
       const tick = async () => {
         let all: Transfer[]
@@ -1197,19 +1233,17 @@ export default function FileBrowser({
         )
         const failed = mine.filter((t) => t.status === 'failed')
         if (mine.length > 0 && terminal.length >= mine.length) {
-          setUploadInfo(null)
           if (failed.length > 0) {
             setFailedPaths(failed.map((t) => t.srcRef))
             setUploadError(`${failed.length} 个文件上传失败，可以只重试失败的文件。`)
           }
-          void load()
+          void load(true)
           return
         }
         if (Date.now() - started > 30 * 60 * 1000) {
           // Give up watching (very large batch); the dock still
           // shows the transfers, and the user can refresh manually.
-          setUploadInfo(null)
-          void load()
+          void load(true)
           return
         }
         pollTimer.current = setTimeout(() => void tick(), 2000)
@@ -1288,7 +1322,7 @@ export default function FileBrowser({
   // same selection, same context menu, same open behaviour) — one
   // object so the two can't drift apart.
   const listProps = {
-    nodes: sortedNodes,
+    nodes: visibleNodes,
     selectedId: selected ? nodeKey(selected) : null,
     checked,
     onSelect: setSelected,
@@ -1312,7 +1346,8 @@ export default function FileBrowser({
   return (
     <div
       ref={zoneRef}
-      style={{ display: 'flex', flex: 1, minHeight: 0, position: 'relative' }}
+      className={`browser-layout${selected ? ' has-inspector' : ''}`}
+      style={{ flex: 1, minHeight: 0, position: 'relative' }}
       onDragEnter={(e) => {
         e.preventDefault()
         dragCount.current += 1
@@ -1384,6 +1419,15 @@ export default function FileBrowser({
             </span>
           ))}
           <span style={{ flex: 1 }} />
+          {/* v0.53.0：当前文件夹内筛选（只对已加载 nodes 按名字
+              过滤，纯前端）。 */}
+          <input
+            className="input filter-input"
+            placeholder="在当前文件夹筛选"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            aria-label="在当前文件夹筛选"
+          />
           {/* 本文件夹条目数 + 文件总大小：nodes 已加载，本地算，
               无后端成本。 */}
           <span className="muted" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>
@@ -1409,6 +1453,9 @@ export default function FileBrowser({
           <button className="icon-btn" title="上传文件" aria-label="上传文件" onClick={() => void handlePickFiles()}>
             <IconUpload size={18} />
           </button>
+          {/* v0.53.0：上传文件与上传文件夹之间加 1px 竖分隔，
+              减少点错（不改回文字按钮）。 */}
+          <span className="crumb-v-div" aria-hidden />
           {/* v0.32.0 上传文件夹：文件夹+上箭头（与新建文件夹的
               文件夹+加号、上传文件的单独上箭头区分），顺序在上传
               文件之后；演示页同款图标。 */}
@@ -1420,10 +1467,14 @@ export default function FileBrowser({
             className="icon-btn"
             title="刷新"
             aria-label="刷新"
-            disabled={loading}
-            onClick={() => void load()}
+            disabled={loading || refreshing}
+            onClick={() => {
+              if (refreshing) return
+              setRefreshing(true)
+              void load(true).finally(() => setRefreshing(false))
+            }}
           >
-            <span className={loading ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
+            <span className={loading || refreshing ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
               <IconRefresh size={18} />
             </span>
           </button>
@@ -1495,7 +1546,6 @@ export default function FileBrowser({
           </div>
         )}
 
-        {uploadInfo && <div className="notice-box">{uploadInfo}</div>}
         {skipped.length > 0 && (
           <div className="error-box">
             以下文件没有上传：
@@ -1547,8 +1597,20 @@ export default function FileBrowser({
               ))}
             </div>
           </div>
+        ) : filter.trim() !== '' && visibleNodes.length === 0 ? (
+          <div className="empty">
+            <h2>没有匹配“{filter.trim()}”的文件</h2>
+            <p>换个关键词试试，或清空筛选。</p>
+          </div>
         ) : view === 'grid' ? (
-          <FileGrid {...listProps} />
+          <FileGrid
+            {...listProps}
+            mountID={mount.id}
+            favoriteRefs={favoriteRefs}
+            onToggleFavorite={(n) => void toggleFavorite(n)}
+            onDownload={(n) => void handleBatchDownload([nodeKey(n)])}
+            onUploadFiles={() => void handlePickFiles()}
+          />
         ) : (
           <FileTable
             {...listProps}
@@ -1560,6 +1622,7 @@ export default function FileBrowser({
             onToggleCheckAll={toggleCheckAll}
             favoriteRefs={favoriteRefs}
             onToggleFavorite={(n) => void toggleFavorite(n)}
+            onUploadFiles={() => void handlePickFiles()}
           />
         )}
         {batchError && <div className="error-box" style={{ marginTop: 8, fontSize: 13 }}>{batchError}</div>}
@@ -1572,7 +1635,7 @@ export default function FileBrowser({
           onClose={closeInspector}
           autoLoadVersions={versionsAutoLoad}
           onVersionsAutoLoaded={() => setVersionsAutoLoad(false)}
-          onChanged={() => void load()}
+          onChanged={() => void load(true)}
           onToast={onToast}
           onFullscreen={() => openOverlay(selected)}
           // v0.32.0: Inspector 头部星星，与列表星星同义切换。

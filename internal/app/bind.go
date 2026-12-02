@@ -614,6 +614,14 @@ func (s *DesktopService) RestoreTrash(ctx context.Context, mountID, ref string) 
 	return s.app.RestoreTrash(ctx, mountID, ref)
 }
 
+// EmptyTrash permanently deletes every trashed item on one
+// mount (v0.53.0) and returns how many were deleted.
+// Irreversible; the UI asks the user to confirm first, with
+// the count.
+func (s *DesktopService) EmptyTrash(ctx context.Context, mountID string) (int, error) {
+	return s.app.EmptyTrash(ctx, mountID)
+}
+
 // DeleteTrashForever permanently deletes one trashed item
 // (v0.32.0). Irreversible; the UI asks the user to confirm
 // first.
@@ -678,12 +686,27 @@ func (s *DesktopService) CleanupInvalidRecents(ctx context.Context) (int, error)
 	return s.app.CleanupInvalidRecents(ctx)
 }
 
+// RemoveRecent deletes one recent row (v0.53.0). ref is the
+// stored ref ListRecents returned. Removing a row that is not
+// there is a no-op, not an error.
+func (s *DesktopService) RemoveRecent(ctx context.Context, mountID, ref string) error {
+	return s.app.RemoveRecent(ctx, mountID, ref)
+}
+
 // PresignedURL mints a short-lived direct download URL for one
 // file, with its real expiry (v0.22.0). Only mounts whose driver
 // implements storage.Presigner offer this
 // (Caps.SupportsPresignedURL — S3/R2 only).
 func (s *DesktopService) PresignedURL(ctx context.Context, mountID, ref string) (PresignedLink, error) {
 	return s.app.PresignedURL(ctx, mountID, ref)
+}
+
+// CancelTransfer cancels one queued or running transfer
+// (v0.53.0). A running transfer stops through the worker's
+// context; the returned row reflects the outcome (cancelled),
+// not the in-flight state.
+func (s *DesktopService) CancelTransfer(ctx context.Context, id string) (*domain.Transfer, error) {
+	return s.app.CancelTransfer(ctx, id)
 }
 
 // RetryTransfer re-queues one failed/cancelled transfer; finished

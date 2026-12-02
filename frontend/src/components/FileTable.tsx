@@ -12,6 +12,7 @@
 // and reports header clicks back.
 import type { Node } from '../mygo'
 import { formatSize, formatTime } from '../lib/format'
+import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
 import { FileTypeIcon } from './icons'
 import StarButton from './StarButton'
@@ -39,6 +40,9 @@ export default function FileTable({
   // per row). Absent = no star column (grid view, dialogs).
   favoriteRefs,
   onToggleFavorite,
+  // v0.53.0: empty-state upload button (the parent's
+  // handlePickFiles). Absent = the plain empty state.
+  onUploadFiles,
 }: {
   nodes: Node[]
   selectedId: string | null
@@ -63,12 +67,32 @@ export default function FileTable({
   onToggleCheckAll?: () => void
   favoriteRefs?: Set<string>
   onToggleFavorite?: (n: Node) => void
+  onUploadFiles?: () => void
 }) {
+  // Arrow-key navigation (v0.53.0, shared with the grid):
+  // ↑/↓ moves the selection, Enter / Space activates the row
+  // (folder → enter, file → fullscreen preview, same as
+  // double-click).
+  const { getRowProps } = useListKeyboard({
+    items: nodes,
+    keyOf: (n) => n.ref || n.path,
+    selectedKey: selectedId,
+    onSelect,
+    onActivate: (n) => {
+      if (n.isDir) onOpen(n)
+      else onPreview?.(n)
+    },
+  })
   if (nodes.length === 0) {
     return (
       <div className="empty">
         <h2>这个文件夹是空的</h2>
-        <p>把文件拖进来上传。</p>
+        <p>把文件拖进来，或点上传文件按钮。</p>
+        {onUploadFiles && (
+          <button type="button" className="btn" onClick={onUploadFiles}>
+            上传文件
+          </button>
+        )}
       </div>
     )
   }
@@ -109,28 +133,11 @@ export default function FileTable({
               key={key}
               className={`stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}`}
               style={staggerStyle(i)}
-              tabIndex={0}
+              {...getRowProps(i, n)}
               onClick={() => onSelect(isSelected ? null : n)}
               onDoubleClick={() => {
                 if (n.isDir) onOpen(n)
                 else onPreview?.(n)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  if (n.isDir) onOpen(n)
-                  else onSelect(n)
-                } else if (e.key === ' ') {
-                  // Space opens the fullscreen preview for files
-                  // (Finder behaviour) — even with a multi-select,
-                  // Space still previews (report §四). Folders
-                  // ignore it. Guard: the checkbox input is its
-                  // own focus target, so Space there still toggles
-                  // the checkbox, never the preview.
-                  if (n.isDir) return
-                  if ((e.target as HTMLElement).tagName === 'INPUT') return
-                  e.preventDefault()
-                  onPreview?.(n)
-                }
               }}
               onContextMenu={(e) => {
                 e.preventDefault()

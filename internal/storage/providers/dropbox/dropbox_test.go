@@ -723,7 +723,8 @@ func TestDropboxListShares(t *testing.T) {
 		{{"url": "https://dl.dropboxusercontent.com/s/a", ".tag": "file",
 			"name": "a.txt", "path_lower": "/a.txt", "expires": "2027-01-15T00:00:00Z"}},
 		{{"url": "https://dl.dropboxusercontent.com/s/b", ".tag": "file",
-			"name": "b.txt", "path_lower": "/docs/b.txt"},
+			"name": "b.txt", "path_lower": "/docs/b.txt",
+			"link_permissions": map[string]any{"require_password": true}},
 			{"url": "https://dl.dropboxusercontent.com/s/f", ".tag": "folder",
 				"name": "photos", "path_lower": "/photos"}},
 	}
@@ -754,6 +755,15 @@ func TestDropboxListShares(t *testing.T) {
 	b := byRef["/docs/b.txt"]
 	if b.Name != "b.txt" || b.URL != "https://dl.dropboxusercontent.com/s/b" || b.IsDir {
 		t.Fatalf("b.txt item: got %+v", b)
+	}
+	// link_permissions.require_password (v0.53.0): b.txt is the
+	// password-protected link; a.txt has no link_permissions
+	// and must not be reported as password-protected.
+	if !b.HasPassword {
+		t.Fatalf("b.txt HasPassword: got false, want true")
+	}
+	if a.HasPassword {
+		t.Fatalf("a.txt HasPassword: got true, want false (no link_permissions reported)")
 	}
 	if !b.ExpiresAt.IsZero() {
 		t.Fatalf("b.txt ExpiresAt: got %v, want zero (no expires in the response)", b.ExpiresAt)

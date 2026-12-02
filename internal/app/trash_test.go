@@ -118,3 +118,46 @@ func TestTrashBinds(t *testing.T) {
 		t.Fatalf("DeleteTrashForever on a mount without TrashLister: want an error")
 	}
 }
+
+// TestEmptyTrash (v0.53.0): every trashed item is deleted one
+// at a time and the count is returned; a mount without a
+// TrashLister gets the plain-language "not supported" error.
+func TestEmptyTrash(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	stub := &trashStubProvider{
+		items: []storage.TrashItem{
+			{Ref: "id-1", Name: "a.txt", Size: 5},
+			{Ref: "id-2", Name: "gone", IsDir: true},
+			{Ref: "id-3", Name: "b.txt", Size: 7},
+		},
+	}
+	a.mounts["m-trash"] = MountHandle{
+		Mount: &domain.Mount{
+			ID: "m-trash", DisplayName: "云盘", Provider: domain.ProviderDrive,
+			Caps: domain.Caps{SupportsTrashList: true}, Status: domain.MountOK,
+		},
+		Provider: stub,
+	}
+	n, err := a.EmptyTrash(ctx, "m-trash")
+	if err != nil {
+		t.Fatalf("EmptyTrash: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("EmptyTrash count = %d, want 3", n)
+	}
+	if len(stub.deletedFor) != 3 || stub.deletedFor[0] != "id-1" || stub.deletedFor[1] != "id-2" || stub.deletedFor[2] != "id-3" {
+		t.Fatalf("deletedFor: got %v, want [id-1 id-2 id-3]", stub.deletedFor)
+	}
+
+	a.mounts["m-plain"] = MountHandle{
+		Mount: &domain.Mount{
+			ID: "m-plain", DisplayName: "本地", Provider: domain.ProviderLocal,
+			Status: domain.MountOK,
+		},
+		Provider: failUploadProvider{},
+	}
+	if _, err := a.EmptyTrash(ctx, "m-plain"); err == nil {
+		t.Fatal("EmptyTrash on a mount without TrashLister: want an error")
+	}
+}

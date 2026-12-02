@@ -12,6 +12,7 @@ import type { Node } from '../mygo'
 import { formatSize } from '../lib/format'
 import { Skeleton } from './motion'
 import { FileTypeIcon } from './icons'
+import { revealLabel } from './PreviewPane'
 import { codeLanguage, extOf, highlightCode, renderMarkdownSafe } from './previewShared'
 // highlight.js dark theme: the overlay is dark, so code gets
 // the dark theme. It only styles .hljs elements, which the
@@ -479,17 +480,22 @@ export function TextViewer({
 // Formats the app cannot render in-house: file icon + size +
 // reason, then Download + system-open. Never a blank area, never
 // a broken player pretending to work.
+// v0.53.0: third button "在 Finder 中显示" — the same reveal
+// entry PreviewPane's systemButtons has (revealLabel + the
+// overlay's onReveal, which calls api.revealInFinder).
 export function SystemViewer({
   node,
   reason,
   onDownload,
   onSystemOpen,
+  onReveal,
   busy,
 }: {
   node: Node
   reason: string
   onDownload: () => void
   onSystemOpen: () => void
+  onReveal?: () => void
   busy: boolean
 }) {
   return (
@@ -506,6 +512,11 @@ export function SystemViewer({
         <button className="btn" disabled={busy} onClick={onSystemOpen}>
           用系统应用打开
         </button>
+        {onReveal && (
+          <button className="btn" disabled={busy} onClick={onReveal}>
+            {revealLabel()}
+          </button>
+        )}
       </div>
     </div>
   )

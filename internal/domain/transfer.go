@@ -30,20 +30,27 @@ const (
 // copy. Sync jobs decompose their plans into Transfers, so pause, speed
 // limit, retry and progress exist in exactly one implementation.
 type Transfer struct {
-	ID       string         `json:"id"`
-	Kind     TransferKind   `json:"kind"`
-	JobID    string         `json:"jobId,omitempty"` // owning SyncJob, if any
-	RunID    string         `json:"runId,omitempty"`
-	SrcMount string         `json:"srcMount"`
-	SrcRef   string         `json:"srcRef"`
-	DstMount string         `json:"dstMount"`
-	DstRef   string         `json:"dstRef"`
-	Size     int64          `json:"size"`
-	Done     int64          `json:"done"`
-	Status   TransferStatus `json:"status"`
-	SpeedBps int64          `json:"speedBps"`
-	Retries  int            `json:"retries"`
-	Error    string         `json:"error,omitempty"`
+	ID       string       `json:"id"`
+	Kind     TransferKind `json:"kind"`
+	JobID    string       `json:"jobId,omitempty"` // owning SyncJob, if any
+	RunID    string       `json:"runId,omitempty"`
+	SrcMount string       `json:"srcMount"`
+	SrcRef   string       `json:"srcRef"`
+	DstMount string       `json:"dstMount"`
+	DstRef   string       `json:"dstRef"`
+	// DisplayName is the human-readable row title shown in the
+	// transfer dock (v0.53.0): the file name, not an ID or a
+	// path. Set at creation time from the source node name
+	// (batch entries) or the local path basename (uploads);
+	// old rows have "" and the UI falls back to the ref.
+	// Persisted (transfers.display_name, migration v57).
+	DisplayName string         `json:"displayName,omitempty"`
+	Size        int64          `json:"size"`
+	Done        int64          `json:"done"`
+	Status      TransferStatus `json:"status"`
+	SpeedBps    int64          `json:"speedBps"`
+	Retries     int            `json:"retries"`
+	Error       string         `json:"error,omitempty"`
 	// SessionID references a resumable upload session persisted by the
 	// transfer engine, so an interrupted upload continues, not restarts.
 	SessionID string `json:"sessionId,omitempty"`

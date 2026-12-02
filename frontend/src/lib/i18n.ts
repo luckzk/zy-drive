@@ -15,7 +15,7 @@ const DICT = {
   recents: { zh: '最近文件', en: 'Recents' },
   trash: { zh: '回收站', en: 'Trash' },
   settings: { zh: '设置', en: 'Settings' },
-  searchPlaceholder: { zh: '搜索全部网盘的文件名… (Ctrl+K)', en: 'Search filenames across all drives… (Ctrl+K)' },
+  searchPlaceholder: { zh: '搜索全部网盘的文件名… (⌘K)', en: 'Search filenames across all drives… (⌘K)' },
   drives: { zh: '网盘', en: 'Drives' },
   general: { zh: '通用', en: 'General' },
   syncDefaults: { zh: '同步默认', en: 'Sync Defaults' },

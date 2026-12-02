@@ -9,7 +9,7 @@
 // 不拦；否则只允许选列表里的值。
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-export type SearchableOption = { value: string; label: string; keywords?: string }
+export type SearchableOption = { value: string; label: string; keywords?: string; disabled?: boolean }
 
 export default function SearchableSelect({
   value,
@@ -41,6 +41,12 @@ export default function SearchableSelect({
   const [text, setText] = useState(() => displayOf(value))
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
+  // filtering (v0.52.0): the input shows the current selection's
+  // label, so filtering by its text on open would hide every
+  // other option (the 定时 dropdown opened with only "手动" in
+  // it). Standard combobox behaviour: opening shows all options;
+  // only typing filters. Focus/blur/pick reset the flag.
+  const [filtering, setFiltering] = useState(false)
   const [pos, setPos] = useState({ left: 0, top: 0, width: 0 })
   const inputRef = useRef<HTMLInputElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
@@ -51,7 +57,7 @@ export default function SearchableSelect({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value])
 
-  const q = text.trim().toLowerCase()
+  const q = filtering ? text.trim().toLowerCase() : ''
   const filtered =
     q === ''
       ? options
@@ -111,9 +117,26 @@ export default function SearchableSelect({
   }, [open, active])
 
   const pick = (o: SearchableOption) => {
+    if (o.disabled) return
     onChange(o.value)
     setText(showLabel ? o.label : o.value)
+    setFiltering(false)
     setOpen(false)
+  }
+
+  // Arrow keys skip disabled options (v0.52.0: the Agent picker
+  // keeps offline agents visible-but-disabled, like the native
+  // select it replaces).
+  const stepActive = (dir: 1 | -1) => {
+    setActive((a) => {
+      let next = a
+      for (let i = 0; i < filtered.length; i++) {
+        next += dir
+        if (next < 0 || next >= filtered.length) return a
+        if (!filtered[next].disabled) return next
+      }
+      return a
+    })
   }
 
   const exact = options.some((o) => o.value === text.trim() || (showLabel && o.label === text.trim()))
@@ -131,14 +154,17 @@ export default function SearchableSelect({
         // 恢复成当前值的显示文本，别留一串没提交的野字。
         onBlur={() => {
           if (!allowCustom) setText(displayOf(value))
+          setFiltering(false)
         }}
         onFocus={() => {
-          setActive(0)
+          setFiltering(false)
+          setActive(Math.max(0, options.findIndex((o) => o.value === value)))
           setOpen(true)
         }}
         onChange={(e) => {
           const v = e.target.value
           setText(v)
+          setFiltering(true)
           onChange(v)
           setActive(0)
           setOpen(true)
@@ -150,13 +176,13 @@ export default function SearchableSelect({
               setOpen(true)
               setActive(0)
             } else {
-              setActive((a) => Math.min(a + 1, filtered.length - 1))
+              stepActive(1)
             }
           } else if (e.key === 'ArrowUp') {
             e.preventDefault()
-            setActive((a) => Math.max(a - 1, 0))
+            stepActive(-1)
           } else if (e.key === 'Enter') {
-            if (open && filtered[active]) {
+            if (open && filtered[active] && !filtered[active].disabled) {
               e.preventDefault()
               pick(filtered[active])
             } else {
@@ -181,6 +207,8 @@ export default function SearchableSelect({
               data-idx={i}
               role="option"
               aria-selected={i === active}
+              aria-disabled={o.disabled ? true : undefined}
+              disabled={o.disabled}
               className={`combo-item${i === active ? ' active' : ''}`}
               onMouseDown={(e) => {
                 e.preventDefault()

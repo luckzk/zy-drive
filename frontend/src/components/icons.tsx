@@ -85,6 +85,18 @@ export function IconCheck({ size = 16 }: { size?: number }) {
   return <Icon icon={checkmarkIcon} width={size} height={size} aria-hidden="true" />
 }
 
+// v0.54.0: error Toast 的红色感叹号（线条图标，与 IconDatabase
+// 等同款 stroke 画法；flat-color-icons 里没有合适的错误图标）。
+export function IconAlert({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <line x1="12" y1="7.5" x2="12" y2="13.5" />
+      <circle cx="12" cy="17" r="0.5" fill="currentColor" />
+    </svg>
+  )
+}
+
 // SectionIcon — one flat-color-icons glyph per Settings section
 // (same icon family as the file manager, kept consistent):
 // general → settings, drives → folder, sync defaults →
@@ -304,6 +316,13 @@ export function IconUploadFolder({ size = 18 }: { size?: number }) {
 // is the same FolderBadge composition as new/upload folder.
 export function IconMove({ size = 18 }: { size?: number }) {
   return <FolderBadge badge={rightIcon} size={size} />
+}
+
+// Bare folder for "所在位置" (v0.52.0): the same flat-color-icons
+// yellow folder the FolderBadge compositions start from, without
+// an action badge — it means "the containing folder", not an action.
+export function IconFolder({ size = 18 }: { size?: number }) {
+  return <Icon icon={folderIcon} width={size} height={size} aria-hidden="true" />
 }
 
 // List / grid icons for the ViewToggle (v0.33.0, coloured):

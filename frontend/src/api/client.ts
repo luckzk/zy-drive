@@ -31,8 +31,27 @@ function nonNullOne<T>(x: T | null | undefined): T {
   return x
 }
 
-/** friendlyError turns a backend/Bind error into plain language. */
+/** friendlyError turns a backend/Bind error into plain language.
+    When no human wording applies it falls back to the raw message
+    (existing call sites rely on that); callers that must never
+    paste a raw engine error on screen use friendlyErrorOrNull
+    instead and show a generic line + a details toggle. */
 export function friendlyError(e: unknown): string {
+  const translated = friendlyErrorOrNull(e)
+  if (translated !== null) return translated
+  const raw = e instanceof Error ? e.message : String(e)
+  const stripped = raw.replace(/^(app|cache|sync|transfer|storage):\s*/g, '')
+  return stripped || '操作失败，请重试。'
+}
+
+// friendlyErrorOrNull is friendlyError without the raw fallback:
+// null means "no human translation applies" — the caller shows a
+// generic line ("同步失败。" / "传输失败。") and keeps the raw
+// error behind a "查看原始错误" toggle or in the console log,
+// never pasted verbatim on screen (v0.52.0: run.error /
+// transfer error). The prefix strip runs first so a wrapped
+// human sentence ("sync: 授权已过期…") still matches.
+export function friendlyErrorOrNull(e: unknown): string | null {
   const msg = e instanceof Error ? e.message : String(e)
   const m = msg.replace(/^(app|cache|sync|transfer|storage):\s*/g, '')
   // One-click push (and the other agentapi calls) wrap the Agent's
@@ -58,7 +77,7 @@ export function friendlyError(e: unknown): string {
   if (/connection refused/i.test(m)) return '连接被拒绝：对方服务没在运行，或地址/端口不对。'
   if (/i\/o timeout|timeout/i.test(m)) return '连接超时：网络不通或对方没有响应。'
   if (/no such host/i.test(m)) return '找不到这个主机：检查地址是否写对。'
-  return m || '操作失败，请重试。'
+  return null
 }
 
 // extractAgentError pulls the inner {"error": "..."} out of an
@@ -105,7 +124,7 @@ export interface SideSel {
       Empty or absent = no multi-select; the single sync root
       (ref) rules. One entry per job at creation time (SyncJob is
       single-source / single-target), so a batch is N jobs. */
-  multi?: { ref: string; label: string }[]
+  multi?: { ref: string; label: string; isDir?: boolean }[]
   /** True when the user has explicitly chosen something on this
       side: a clicked row, a folder entered by double-click, a
       local path typed in, or multi-selected entries. False (or
@@ -136,7 +155,8 @@ export const api = {
   // browse() here would spawn another background refresh whose
   // event would reload again (unbounded refresh loop).
   browseCached: async (mountID: string, ref: string) => nonNull(await DesktopService.browseCached(mountID, ref)),
-  search: (mountID: string, query: string) => DesktopService.search(mountID, query),
+  search: (mountID: string, query: string, signal?: AbortSignal) =>
+    signal ? DesktopService.search.with({ signal })(mountID, query) : DesktopService.search(mountID, query),
   // v0.21.0 跨盘搜索（roadmap §21）：一次搜全部挂载的盘，
   // 结果按盘分组。走 mygo.ts 生成的 DesktopService.searchAll
   // / .setMountSearchLive（与上面其它 bind 同一机制）。
@@ -177,6 +197,9 @@ export const api = {
   listTrash: async (mountID: string) => (await DesktopService.listTrash(mountID)) ?? [],
   restoreTrash: (mountID: string, ref: string) => DesktopService.restoreTrash(mountID, ref),
   deleteTrashForever: (mountID: string, ref: string) => DesktopService.deleteTrashForever(mountID, ref),
+  // v0.53.0: empty the whole recycle bin at once; returns how
+  // many items were deleted.
+  emptyTrash: (mountID: string) => DesktopService.emptyTrash(mountID),
   // v0.32.0: local favorites (this machine only, never synced).
   // Same display-ref contract as trash: pass node.ref verbatim.
   favorite: (mountID: string, ref: string) => DesktopService.favorite(mountID, ref),
@@ -192,6 +215,9 @@ export const api = {
     DesktopService.recordRecent(mountID, ref, name, kind, size, isDir),
   listRecents: async () => (await DesktopService.listRecents()) ?? [],
   cleanupInvalidRecents: () => DesktopService.cleanupInvalidRecents(),
+  // v0.53.0: remove one recent row (ref is the stored ref
+  // ListRecents returned).
+  removeRecent: (mountID: string, ref: string) => DesktopService.removeRecent(mountID, ref),
   listAgents: async () => nonNull(await DesktopService.listAgents()),
   agentStatus: () => DesktopService.agentStatus(),
   validateJob: (job: SyncJob) => DesktopService.validateJob(job),
@@ -264,6 +290,8 @@ export const api = {
   // 他盘调了后端也会拒绝，前端不给这个机会。
   listShares: async (mountID: string) => (await DesktopService.listShares(mountID)) ?? [],
   retryTransfer: (id: string) => DesktopService.retryTransfer(id),
+  // v0.53.0: cancel one queued or running transfer.
+  cancelTransfer: (id: string) => DesktopService.cancelTransfer(id),
   retryFailedTransfers: () => DesktopService.retryFailedTransfers(),
   pushJobToAgent: (jobID: string) => DesktopService.pushJobToAgent(jobID),
   // v0.34.0 一键推送：把一个任务的分包（任务配置 + 用到的

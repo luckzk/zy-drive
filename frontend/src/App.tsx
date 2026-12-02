@@ -27,7 +27,7 @@ import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
 import FileBrowser, { type SearchTarget } from './components/FileBrowser'
 import TransferDock from './components/TransferDock'
-import ToastHost, { type ToastItem } from './components/Toasts'
+import ToastHost, { type ToastItem, type ToastTone } from './components/Toasts'
 import CommandPalette, { type PaletteResult } from './components/CommandPalette'
 import AddMountDialog from './components/AddMountDialog'
 import ExitDialog from './components/ExitDialog'
@@ -36,7 +36,7 @@ import SharesPage from './pages/Shares'
 import TrashPage from './pages/Trash'
 import FavoritesPage from './pages/Favorites'
 import RecentsPage from './pages/Recents'
-import SettingsPage from './pages/Settings'
+import SettingsPage, { type SettingsSection } from './pages/Settings'
 import type { LocateTarget } from './lib/locate'
 
 function applyTheme(theme: string) {
@@ -93,9 +93,13 @@ export default function App() {
   // oldest dropped first.
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const toastId = useRef(0)
-  const pushToast = useCallback((message: string) => {
+  // v0.54.0: second arg picks the tone — ok (default, 5s) or error
+  // (red left edge + icon, never auto-dismisses). Every onToast
+  // prop in the tree takes the same (message, tone?) signature, so
+  // failure call sites pass 'error' and success sites stay as-is.
+  const pushToast = useCallback((message: string, tone?: ToastTone) => {
     const id = ++toastId.current
-    setToasts((prev) => [...prev.slice(-2), { id, message }])
+    setToasts((prev) => [...prev.slice(-2), { id, message, tone: tone ?? 'ok' }])
   }, [])
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -114,7 +118,7 @@ export default function App() {
         for (const e of vs.mounts ?? []) {
           const p = (prev.mounts ?? []).find((x) => x.mountId === e.mountId)
           if (p && p.state !== 'failed' && e.state === 'failed') {
-            pushToast(`“${e.displayName}”挂载失败：${e.error ?? '原因未知'}，开关还开着，关掉再打开可以重试。`)
+            pushToast(`“${e.displayName}”挂载失败：${e.error ?? '原因未知'}，开关还开着，关掉再打开可以重试。`, 'error')
           }
         }
       }
@@ -469,17 +473,8 @@ export default function App() {
     return () => clearInterval(t)
   }, [loadQuotas])
 
-  // Ctrl+K opens the command palette.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setShowPalette((v) => !v)
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  // Ctrl+K opens the command palette (shortcuts live below,
+  // next to navigate, so they can call it — see below).
 
   const activeMount = mounts.find((m) => m.id === activeMountId) ?? null
 
@@ -500,6 +495,43 @@ export default function App() {
     if (p === 'trash') setTrashMountId(activeMountIdRef.current)
     setPage(p)
   }, [])
+
+  // v0.54.0: 侧栏 Agent 卡片“管理 Agent”按钮带的 Tab 请求——
+  // SettingsPage 消费后清掉（onInitialTabConsumed），这样在设置
+  // 页里切走后、再点按钮还能重新切过去。
+  const [settingsTab, setSettingsTab] = useState<SettingsSection | null>(null)
+  const openSettingsTab = useCallback((tab: SettingsSection) => {
+    setSettingsTab(tab)
+    setPage('settings')
+  }, [])
+
+  // v0.53.0：导航快捷键——⌘/Ctrl+K 开命令面板，⌘/Ctrl+1/2/3
+  // 切文件浏览 / 同步任务 / 分享（Sidebar 导航的 title 里
+  // 写了提示）。在输入框里也生效：切页比先点出输入框再点
+  // 导航更快；⌘K 在输入框里开面板同理。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setShowPalette((v) => !v)
+        return
+      }
+      if (e.metaKey || e.ctrlKey) {
+        if (e.key === '1') {
+          e.preventDefault()
+          navigate('browse')
+        } else if (e.key === '2') {
+          e.preventDefault()
+          navigate('sync')
+        } else if (e.key === '3') {
+          e.preventDefault()
+          navigate('shares')
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [navigate])
 
   const selectMount = (m: Mount) => {
     setSearchTarget(null)
@@ -689,11 +721,16 @@ export default function App() {
           onAddMount={() => setShowAddMount(true)}
           onRemoveMount={() => void loadMounts()}
           onRefreshQuota={() => void loadQuotas()}
+          // v0.53.0：网盘卡片右键菜单里的“改名”——复用重新授权
+          // 对话框（它本来就能改名字/分组）。
+          onRenameMount={openReauth}
           // v0.11.0：拖拽排序松手时先乐观更新本地顺序（Sidebar
           // 内部算好新数组直接 setMounts），再调后端确认。
           onMountsReordered={(next) => setMounts(next)}
           syncJobCount={syncJobCount}
           volumeStatus={volumeStatus}
+          runningTransfers={transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}
+          onManageAgents={() => openSettingsTab('agent')}
         />
 
         <main style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -745,7 +782,17 @@ export default function App() {
             )}
             {page === 'shares' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <SharesPage mounts={mounts} selectedMountId={sharesMountId} onToast={pushToast} />
+                <SharesPage
+                  mounts={mounts}
+                  mountsLoading={mountsLoading}
+                  selectedMountId={sharesMountId}
+                  onToast={pushToast}
+                  onAddMount={() => setShowAddMount(true)}
+                  onGoBrowse={(mountId) => {
+                    const m = mounts.find((x) => x.id === mountId)
+                    if (m) selectMount(m)
+                  }}
+                />
               </div>
             )}
             {page === 'favorites' && (
@@ -760,7 +807,13 @@ export default function App() {
             )}
             {page === 'trash' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <TrashPage mounts={mounts} selectedMountId={trashMountId} onToast={pushToast} />
+                <TrashPage
+                  mounts={mounts}
+                  mountsLoading={mountsLoading}
+                  selectedMountId={trashMountId}
+                  onToast={pushToast}
+                  onAddMount={() => setShowAddMount(true)}
+                />
               </div>
             )}
             {page === 'settings' && (
@@ -781,6 +834,8 @@ export default function App() {
                   volumeStatus={volumeStatus}
                   onVolumeStatusRefresh={loadVolumeStatus}
                   onToast={pushToast}
+                  initialTab={settingsTab}
+                  onInitialTabConsumed={() => setSettingsTab(null)}
                 />
               </div>
             )}
@@ -788,13 +843,14 @@ export default function App() {
         </main>
       </div>
 
-      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} />
+      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} onGoToSyncJobs={() => navigate('sync')} />
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
 
       {showPalette && (
         <CommandPalette
           mounts={mounts}
+          activeMount={activeMount}
           onClose={() => setShowPalette(false)}
           onPick={pickSearchResult}
         />

@@ -108,6 +108,10 @@ button {
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
+/* v0.54.0: 侧栏 Agent 卡片整卡可点，悬停要有底色反馈（之前
+   看起来像静态信息卡）。 */
+.agent-card { transition: background-color 300ms var(--ease); }
+.agent-card:hover { background: var(--card); }
 .muted {
   color: var(--ink-secondary);
 }
@@ -209,6 +213,8 @@ button {
 }
 .combo-item:hover { background: var(--card); }
 .combo-item.active { background: var(--selected); }
+.combo-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.combo-item:disabled:hover { background: none; }
 .combo-item .muted { color: var(--ink-secondary); }
 .combo-empty { padding: 8px 12px; font-size: 13px; color: var(--ink-secondary); }
 .textarea { resize: vertical; min-height: 64px; }
@@ -328,6 +334,54 @@ button {
 .switch-on .switch-knob { transform: translateX(20px); }
 .switch:disabled { opacity: 0.45; cursor: not-allowed; }
 
+/* 复选框（Drime 式，v0.52.0）：全站原生方框到此为止——
+   input[type='checkbox'] 全局走这套样式（文件列表全选/行选、
+   网格卡片勾选、添加网盘向导的“需要 Client Secret”/路径样式/
+   保存自建应用、同步编辑器的删除确认），不用每处再套 class。
+   未勾选是白底细边框，勾选是品牌绿底 + 白勾（与 .switch 同一
+   品牌绿），半选（indeterminate，全选表头）是绿底 + 白横线。
+   appearance:none 后尺寸固定 16×16，行内与文字基线对齐。 */
+input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid #c8c8c8;
+  border-radius: 4px;
+  background: var(--paper);
+  cursor: pointer;
+  vertical-align: middle;
+}
+input[type='checkbox']:hover { border-color: var(--brand); }
+input[type='checkbox']:checked { background: var(--brand); border-color: var(--brand); }
+input[type='checkbox']:checked::after {
+  content: '';
+  position: absolute;
+  left: 4.5px;
+  top: 1.5px;
+  width: 4px;
+  height: 8px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+input[type='checkbox']:indeterminate { background: var(--brand); border-color: var(--brand); }
+input[type='checkbox']:indeterminate::after {
+  content: '';
+  position: absolute;
+  left: 2.5px;
+  top: 6px;
+  width: 8px;
+  height: 2px;
+  background: #fff;
+}
+input[type='checkbox']:disabled { opacity: 0.45; cursor: not-allowed; }
+input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+
 /* 挂载开关（v0.19.0）：设置页 Switch 的缩小版，36×20，常显在
    侧栏卡片右端——不沿用删除按钮的“悬停才出现”规则。开 = 品牌绿。
    挂载中 / 卸载中：开关禁用，外面一圈转动的绿环（.switch-busy），
@@ -445,7 +499,7 @@ button {
    above them is always visible. Touch devices have no hover, so
    the whole column stays visible there. Rules live with the switch
    styles above (.mount-side-actions). */
-.mount-card.active { border-color: var(--brand); box-shadow: 0 0 0 1px var(--brand); }
+.mount-card.active { border-color: var(--brand); box-shadow: 0 0 0 1px var(--brand); background: var(--selected); }
 /* Long names stay on one line with an ellipsis; the full name is
    on the title attribute (Sidebar sets it). */
 .mount-card .mount-name { font-size: 14px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -710,8 +764,15 @@ button {
   display: inline-flex; align-items: center; justify-content: center;
 }
 .toast .toast-close:hover { opacity: 1; background: none; transform: none; }
+/* v0.54.0: error tone — red left edge + error icon, same dark pill
+   otherwise; never auto-dismisses (Toasts.tsx), so the failure
+   reason stays until the user closes it. Dark theme keeps the light
+   pill, only the icon red deepens. */
+.toast-error { border-left: 4px solid var(--danger); }
+.toast-error .toast-icon { color: #f87171; flex-shrink: 0; display: inline-flex; margin-top: 1px; }
 [data-theme='dark'] .toast { background: #e8f2eb; color: #0d130f; }
 [data-theme='dark'] .toast .toast-close { color: #0d130f; }
+[data-theme='dark'] .toast-error .toast-icon { color: var(--danger); }
 .crumbs .crumb-sep { color: var(--ink-secondary); }
 
 /* ---- 空态 / 错误 ---- */
@@ -728,6 +789,11 @@ button {
   border: 1px solid #86efac; background: #f0fdf4; color: #166534;
   border-radius: 12px; padding: 12px 16px; margin-bottom: 12px; font-size: 14px;
 }
+/* v0.54.0: 行内测试结果（设置页第 9 条规则）——附着在操作行
+   上的即时测试结果一律用行内小字呈现，不用彩色盒子；成功是
+   默认文字色带 ✓，失败是红色带 ✕。 */
+.test-result { font-size: 13px; margin-top: 4px; }
+.test-result-error { color: var(--danger); }
 .notice-box {
   border: 1px solid var(--border); background: var(--card);
   border-radius: 12px; padding: 12px 16px; margin-bottom: 12px; font-size: 14px;
@@ -822,11 +888,14 @@ button {
 }
 .pane-row:hover { background: var(--card); }
 /* Selected row (v0.50.0): pale green fill + a brand-green inset
-   edge — the one selected state for both the sync root and
-   multi-selected rows (Ctrl/Cmd+click). The fill alone was too
-   quiet: the inset edge is what makes the selection readable at
-   a glance. The checkbox + pale blue-grey multi state from
-   v0.8.3 is gone: the user asked for the green state only. */
+   edge — the multi-select state (Ctrl/Cmd+click). The fill alone
+   was too quiet: the inset edge is what makes the selection
+   readable at a glance. v0.53.0: the single-select root (the
+   current folder) no longer shares this green — it has its own
+   blue-tinted .root-selected (see the v0.53.0 appendix), so the
+   two states are distinguishable in a multi-select. The checkbox
+   + pale blue-grey multi state from v0.8.3 is gone: the user
+   asked for the green state only. */
 .pane-row.selected { background: var(--selected); box-shadow: inset 2px 0 0 var(--brand); }
 .pane-row.selected:hover { background: var(--selected); }
 .plan-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; padding: 8px 12px; }
@@ -1366,4 +1435,230 @@ button.preview-tb-label:hover { color: #ffffff; }
   padding: 24px;
   text-align: center;
   color: #ffffff;
+}
+
+/* ================= v0.53.0 — 交互类 ================= */
+
+/* ---- 文件浏览主区 + Inspector 的 grid 布局（第 18 项） ----
+   主区与 Inspector 同处 .browser-layout 的两列；Inspector
+   开合时 grid-template-columns 走 500ms 过渡，表格平滑收窄
+   而不是瞬间跳变。Inspector 的入场 rise-x 动画保留，两者
+   都是 500ms、同步。窄窗时 Inspector 改浮层（见下方断点）。 */
+.browser-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  transition: grid-template-columns 500ms var(--ease);
+}
+.browser-layout.has-inspector {
+  grid-template-columns: minmax(0, 1fr) 280px;
+}
+.browser-layout > .inspector {
+  min-width: 0;
+}
+
+/* ---- 窄窗口断点（第 4 项） ----
+   <1100px：侧栏收成 64px 图标轨（导航文字、分组名、卡片
+   文字、Agent 卡片全部隐藏，只留图标；title 仍可读），
+   Inspector 改浮层盖在主区右侧，不再挤表格。1100px 以上
+   一切不动。 */
+@media (max-width: 1100px) {
+  .sidebar {
+    width: 64px;
+    padding: 12px 8px;
+  }
+  .sidebar .nav-item {
+    justify-content: center;
+    padding: 8px;
+  }
+  .sidebar .nav-item .nav-label,
+  .sidebar .nav-item .cnt {
+    display: none;
+  }
+  .sidebar .drives-head,
+  .sidebar .group-row,
+  .sidebar .agent-card {
+    display: none;
+  }
+  .sidebar .mount-card {
+    justify-content: center;
+    padding: 8px;
+  }
+  .sidebar .mount-card .mount-card-text,
+  .sidebar .mount-card .mount-side-actions {
+    display: none;
+  }
+  .browser-layout.has-inspector {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .browser-layout > .inspector {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 280px;
+    max-width: 85vw;
+    z-index: 20;
+    background: var(--paper);
+    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.18);
+  }
+}
+
+/* ---- 分组折叠 chevron 与空分组提示（第 1 项） ---- */
+.group-chevron {
+  border: none;
+  background: none;
+  cursor: pointer;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  flex: none;
+  line-height: 1;
+}
+.group-chevron:hover {
+  background: var(--card);
+  color: var(--ink);
+}
+.group-empty-note {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  margin: 0 0 8px 24px;
+}
+
+/* ---- crumbs 行：筛选输入框与竖分隔（第 20、35 项） ---- */
+.crumbs .filter-input {
+  width: 180px;
+  flex: none;
+}
+.crumbs .crumb-v-div {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+
+/* ---- 网格复选框：悬停 / 选中 / 已有勾选时才显示（第 21 项） ----
+   触屏无悬停时，只要有任何勾选就全部显示（兜底）。 */
+.file-grid-card {
+  position: relative;
+}
+.file-grid-card .file-grid-check {
+  opacity: 0;
+  transition: opacity 300ms var(--ease);
+}
+.file-grid-card:hover .file-grid-check,
+.file-grid-card.selected .file-grid-check,
+.file-grid-card:has(.file-grid-check input:checked) .file-grid-check {
+  opacity: 1;
+}
+@media (hover: none) {
+  .file-grid:has(.file-grid-check input:checked) .file-grid-card .file-grid-check {
+    opacity: 1;
+  }
+}
+
+/* ---- 网格勾选底色（第 22 项） ---- 复用表格的淡蓝底
+   （浅色 #eef4ff / 深色 #1c2733），与单选的淡绿严格区分。 */
+.file-grid-card.checked {
+  background: #eef4ff;
+}
+[data-theme='dark'] .file-grid-card.checked {
+  background: #1c2733;
+}
+.file-grid-card.checked:hover {
+  background: #e3edff;
+}
+
+/* ---- 网格收藏星星（第 29 项） ---- 与表格同一套显隐规则：
+   未收藏的平时不显示，悬停卡片（或键盘焦点落进卡片）时出现；
+   已收藏的常显。触屏无悬停时半透明可见。 */
+.file-grid-card .file-grid-star {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+}
+.file-grid-card .star-btn:not(.faved) {
+  opacity: 0;
+}
+.file-grid-card:hover .star-btn:not(.faved),
+.file-grid-card:focus-within .star-btn:not(.faved) {
+  opacity: 1;
+}
+@media (hover: none) {
+  .file-grid-card .star-btn:not(.faved) {
+    opacity: 0.55;
+  }
+}
+
+/* ---- 网格悬停快捷操作（第 34 项） ---- 缩略图区右下角浮出
+   预览 / 下载两个小图标按钮；平时隐藏，悬停卡片（或键盘
+   焦点落进卡片）时出现。 */
+.file-grid-card .file-grid-thumb {
+  position: relative;
+}
+.file-grid-card .file-grid-quick {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 300ms var(--ease);
+}
+.file-grid-card .file-grid-quick .icon-btn {
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+.file-grid-card:hover .file-grid-quick,
+.file-grid-card:focus-within .file-grid-quick {
+  opacity: 1;
+}
+
+/* ---- 传输胶囊：失败红点与轻提示（第 8 项） ----
+   未读点平时品牌绿，有失败时改危险红；胶囊文字里直接写
+   “N 个失败”。dock-peek 是 Demo v8 的弹出条：失败刚出现
+   且面板收起时在胶囊上方轻提示一次，点它打开面板。 */
+.dock-capsule .unread-dot.danger {
+  background: var(--danger);
+}
+.dock-peek {
+  position: fixed;
+  right: 16px;
+  bottom: 72px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
+  padding: 10px 14px;
+  font-size: 14px;
+  cursor: pointer;
+  animation: rise-sm 500ms var(--ease) backwards;
+}
+.dock-peek .peek-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  flex: none;
+}
+
+/* ---- 双栏单选根的独立选中态（第 13 项，方案 B） ----
+   多选时单选根（当前文件夹）不再与多选行同绿：它用表格
+   勾选态的淡蓝底（浅色 #eef4ff / 深色 #1c2733）+ 蓝色
+   左缘，与多选行的品牌绿区分。回显行文字另作说明（见
+   DualPane 的注释），这里只管颜色。 */
+.pane-row.root-selected {
+  background: #eef4ff;
+  box-shadow: inset 2px 0 0 #3b82f6;
+}
+[data-theme='dark'] .pane-row.root-selected {
+  background: #1c2733;
 }

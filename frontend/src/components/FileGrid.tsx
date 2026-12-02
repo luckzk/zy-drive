@@ -8,13 +8,33 @@
 // same context menu as the table. The parent (FileBrowser)
 // switches between the two views; the choice persists in
 // localStorage (key zydrive.view, default list).
+import { useState } from 'react'
 import type { Node } from '../mygo'
 import { formatSize, formatTime } from '../lib/format'
+import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
-import { FileTypeIcon } from './icons'
+import { FileTypeIcon, IconDownload, IconExpand } from './icons'
+import StarButton from './StarButton'
+import { tierOf, usePreviewSource } from './previewShared'
+
+// ImageThumb (v0.53.0): an image file with no driver thumbnail
+// falls back to the preview URL as its thumbnail — the same
+// usePreviewSource the fullscreen preview uses (DirectURL
+// first, otherwise zydrive-preview://). A failed load falls
+// back to the big type icon, so a broken preview never leaves
+// a broken-image box on the card.
+function ImageThumb({ mountID, node }: { mountID: string; node: Node }) {
+  const [failed, setFailed] = useState(false)
+  const source = usePreviewSource(mountID, node.ref, 'image', 0)
+  if (failed || source.status !== 'ready' || !source.url) {
+    return <FileTypeIcon name={node.name} isDir={node.isDir} size={40} />
+  }
+  return <img src={source.url} alt="" onError={() => setFailed(true)} />
+}
 
 export default function FileGrid({
   nodes,
+  mountID,
   selectedId,
   checked,
   onSelect,
@@ -22,8 +42,15 @@ export default function FileGrid({
   onOpen,
   onContextMenu,
   onPreview,
+  onDownload,
+  favoriteRefs,
+  onToggleFavorite,
+  onUploadFiles,
 }: {
   nodes: Node[]
+  // v0.53.0: the thumbnail fallback needs the mount to ask
+  // for a preview URL. Absent = no fallback, big icon only.
+  mountID?: string
   selectedId: string | null
   checked: Set<string>
   onSelect: (n: Node | null) => void
@@ -34,12 +61,41 @@ export default function FileGrid({
   onContextMenu?: (n: Node, e: React.MouseEvent) => void
   // Fullscreen preview (v0.14.0): double-click / Space on a file.
   onPreview?: (n: Node) => void
+  // v0.53.0: hover quick action — download this one file.
+  onDownload?: (n: Node) => void
+  // v0.53.0: favorite stars — same StarButton show/hide rules
+  // as the table (hover the card, or already starred). Absent =
+  // no star on the card.
+  favoriteRefs?: Set<string>
+  onToggleFavorite?: (n: Node) => void
+  // v0.53.0: empty-state upload button (the parent's
+  // handlePickFiles). Absent = the plain empty state.
+  onUploadFiles?: () => void
 }) {
+  // Arrow-key navigation (v0.53.0, shared with the table):
+  // ↑/↓ moves the selection, Enter / Space activates the card
+  // (folder → enter, file → fullscreen preview, same as
+  // double-click).
+  const { getRowProps } = useListKeyboard({
+    items: nodes,
+    keyOf: (n) => n.ref || n.path,
+    selectedKey: selectedId,
+    onSelect,
+    onActivate: (n) => {
+      if (n.isDir) onOpen(n)
+      else onPreview?.(n)
+    },
+  })
   if (nodes.length === 0) {
     return (
       <div className="empty">
         <h2>这个文件夹是空的</h2>
-        <p>把文件拖进来上传。</p>
+        <p>把文件拖进来，或点上传文件按钮。</p>
+        {onUploadFiles && (
+          <button type="button" className="btn" onClick={onUploadFiles}>
+            上传文件
+          </button>
+        )}
       </div>
     )
   }
@@ -48,34 +104,18 @@ export default function FileGrid({
       {nodes.map((n, i) => {
         const key = n.ref || n.path
         const isSelected = selectedId === key
+        const isChecked = checked.has(key)
         return (
           <div
             key={key}
-            className={`file-grid-card stagger-item${isSelected ? ' selected' : ''}`}
+            className={`file-grid-card stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}`}
             style={staggerStyle(i)}
-            tabIndex={0}
+            {...getRowProps(i, n)}
             aria-label={n.name}
             onClick={() => onSelect(isSelected ? null : n)}
             onDoubleClick={() => {
               if (n.isDir) onOpen(n)
               else onPreview?.(n)
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                if (n.isDir) onOpen(n)
-                else onSelect(n)
-              } else if (e.key === ' ') {
-                // Space opens the fullscreen preview for files
-                // (Finder behaviour) — even with a multi-select,
-                // Space still previews (report §四). Folders
-                // ignore it. Guard: the checkbox input is its
-                // own focus target, so Space there still toggles
-                // the checkbox, never the preview.
-                if (n.isDir) return
-                if ((e.target as HTMLElement).tagName === 'INPUT') return
-                e.preventDefault()
-                onPreview?.(n)
-              }
             }}
             onContextMenu={(e) => {
               e.preventDefault()
@@ -85,23 +125,58 @@ export default function FileGrid({
             <span className="file-grid-check" onClick={(e) => e.stopPropagation()}>
               <input
                 type="checkbox"
-                checked={checked.has(key)}
+                checked={isChecked}
                 onChange={() => onToggleCheck(n)}
                 aria-label={`选择 ${n.name}`}
               />
             </span>
-            <span className="file-grid-thumb" aria-hidden>
+            {favoriteRefs && (
+              <span className="file-grid-star" onClick={(e) => e.stopPropagation()}>
+                <StarButton faved={favoriteRefs.has(key)} onToggle={() => onToggleFavorite?.(n)} />
+              </span>
+            )}
+            <span className="file-grid-thumb">
               {n.thumbUrl ? (
                 <img src={n.thumbUrl} alt="" />
+              ) : mountID && tierOf(n) === 'image' ? (
+                <ImageThumb mountID={mountID} node={n} />
               ) : (
                 <FileTypeIcon name={n.name} isDir={n.isDir} size={40} />
               )}
+              <span className="file-grid-quick">
+                {!n.isDir && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="预览"
+                    aria-label={`预览 ${n.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onPreview?.(n)
+                    }}
+                  >
+                    <IconExpand size={16} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="下载"
+                  aria-label={`下载 ${n.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onDownload?.(n)
+                  }}
+                >
+                  <IconDownload size={16} />
+                </button>
+              </span>
             </span>
             <span className="file-grid-name" title={n.name}>
               {n.name}
             </span>
             <span className="file-grid-meta">
-              {n.isDir ? '文件夹' : formatSize(n.size)} · {formatTime(n.modTime)}
+              {n.isDir ? '—' : formatSize(n.size)} · {formatTime(n.modTime)}
             </span>
           </div>
         )

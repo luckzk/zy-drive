@@ -618,16 +618,18 @@ func writeDated(t *testing.T, dir, name, content string, mtime time.Time) {
 	}
 }
 
-// TestPreviewCopyDefaultTargetShallow (v0.33.0): a Copy job whose
-// target was never picked previews against the right pane's
-// current folder, scanned one level only. The top-level file
-// that already matches plans nothing; the nested file that
-// already matches plans as a fresh upload — a shallow snapshot
-// has no counterpart for it — and the target-only nested file is
-// never a delete (Copy never deletes). TargetFileCount counts
-// only the top level (1: the top file; the subdirectory is not a
-// file).
-func TestPreviewCopyDefaultTargetShallow(t *testing.T) {
+// TestPreviewCopyDefaultTargetRecursive (v0.53.0, was
+// TestPreviewCopyDefaultTargetShallow in v0.33.0): a Copy job
+// whose target was never picked previews against the right
+// pane's current folder, scanned in full like every other
+// direction. The top-level file that already matches plans
+// nothing — and now the nested file that already matches
+// plans nothing too (the shallow scan used to plan it as a
+// fresh upload, re-uploading every nested file). The
+// target-only nested file is never a delete (Copy never
+// deletes). TargetFileCount counts the whole tree (3: the top
+// file + both nested files).
+func TestPreviewCopyDefaultTargetRecursive(t *testing.T) {
 	a := newTestApp(t)
 	ctx := t.Context()
 
@@ -651,17 +653,17 @@ func TestPreviewCopyDefaultTargetShallow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PreviewJob: %v", err)
 	}
-	if len(plan.Items) != 1 || plan.Items[0].Path != "/sub/nested.txt" || plan.Items[0].Action != domain.ActionUpload {
-		t.Fatalf("plan = %+v, want exactly one upload of /sub/nested.txt", plan.Items)
+	if len(plan.Items) != 0 {
+		t.Fatalf("plan = %+v, want empty (nested file already matches)", plan.Items)
 	}
-	if plan.TargetFileCount != 1 {
-		t.Fatalf("TargetFileCount = %d, want 1 (top level only)", plan.TargetFileCount)
+	if plan.TargetFileCount != 3 {
+		t.Fatalf("TargetFileCount = %d, want 3 (whole tree)", plan.TargetFileCount)
 	}
 	if plan.HasDeletes || plan.DeleteCount != 0 {
 		t.Fatalf("copy plan must carry no deletes, got %+v", plan)
 	}
 	// The run executes the same plan into the same default
-	// target: the nested file lands, the target-only file
+	// target: nothing is re-uploaded, the target-only file
 	// survives, and the top-level file is untouched.
 	run, err := a.RunJob(ctx, job, plan)
 	if err != nil {
@@ -829,5 +831,61 @@ func TestValidateJobCopyDefaultTargetLocal(t *testing.T) {
 	same.DstCurrentRef = "local:///tmp/src"
 	if err := ValidateJob(&same); err == nil {
 		t.Fatal("current folder equalling the source must be rejected as same-folder")
+	}
+}
+
+// TestPreviewCopyDefaultTargetRecursiveLocal (v0.53.0): the Copy
+// default target — nothing picked, the right pane's current
+// folder stands in via DstCurrentRef — is now scanned
+// recursively, like every other direction. The source holds a
+// file nested under a subfolder, and the target folder holds an
+// identical copy of it (same bytes, same size): the plan must
+// NOT propose an upload for it. Under the old shallow scan
+// (v0.33.0) the nested target file never entered the snapshot
+// and Compare reported a fresh upload.
+func TestPreviewCopyDefaultTargetRecursiveLocal(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	content := []byte("nested-bytes")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir src sub: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dstDir, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir dst sub: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "deep.txt"), content, 0o644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "sub", "deep.txt"), content, 0o644); err != nil {
+		t.Fatalf("write dst: %v", err)
+	}
+	// A file that really is new on the target, so the plan is
+	// not empty and the test proves the nested one — and only
+	// the nested one — was matched.
+	if err := os.WriteFile(filepath.Join(srcDir, "new.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatalf("write src new: %v", err)
+	}
+	job := &domain.SyncJob{
+		ID: "j-copy-default-recursive", Name: "copy default recursive",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "",
+		DstCurrentRef: "local://" + dstDir,
+		Direction:     domain.DirectionCopy, Compare: domain.CompareSize,
+		RunOn: domain.RunOnLocal,
+	}
+	plan, err := a.PreviewJob(ctx, job)
+	if err != nil {
+		t.Fatalf("PreviewJob copy default: %v", err)
+	}
+	for _, it := range plan.Items {
+		if it.Path == "/sub/deep.txt" {
+			t.Fatalf("plan contains %s as %v — the nested target file must be matched, not re-uploaded", it.Path, it.Action)
+		}
+	}
+	if len(plan.Items) != 1 || plan.Items[0].Path != "/new.txt" || plan.Items[0].Action != domain.ActionUpload {
+		t.Fatalf("plan = %+v, want exactly one upload of /new.txt", plan.Items)
 	}
 }

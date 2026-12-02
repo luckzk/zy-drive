@@ -20,7 +20,8 @@ import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
-import { mountStatusLabel } from '../lib/format'
+import { HelpTip } from './AddMountDialog'
+import { mountStatusLabel, providerLabel } from '../lib/format'
 import QuotaBar from './QuotaBar'
 
 export type Page = 'browse' | 'sync' | 'shares' | 'favorites' | 'recents' | 'trash' | 'settings'
@@ -49,11 +50,14 @@ export default function Sidebar({
   onRefreshQuota,
   onMountsReordered,
   syncJobCount,
+  onRenameMount,
   // v0.19.0：FUSE 挂载卷状态（App 每 2 秒轮询 GetMountStatus）。
   // 为 null 时（开发壳里没后端）卡片 meta 行只显示授权状态，
   // 不写挂载态。v0.26.0：挂载开关搬去设置页后，Sidebar 不再
   // 调 setMountEnabled，volumeStatus 只给状态词用。
   volumeStatus,
+  runningTransfers,
+  onManageAgents,
   // v0.26.0：分享页只列支持列分享的盘（caps.supportsShareList）。
   // 传了它就只渲染通过的盘（分组、计数、分组头点选都按可见
   // 的算），没传就是全部——浏览页不受影响。拖拽排序在过滤
@@ -88,7 +92,15 @@ export default function Sidebar({
   // v0.15.0：已保存同步任务数（Demo v8 .navitem .cnt）。0 时
   // 不渲染——绝不编一个数字。
   syncJobCount?: number
+  // v0.53.0：右键菜单里的“改名”——打开已有网盘的重新填写
+  // 凭证弹窗（名字就在里面改）。App 传 openReauth。
+  onRenameMount?: (m: Mount) => void
   volumeStatus?: VolumeStatus | null
+  // v0.54.0: 进行中的传输数（running + queued），Agent 卡片
+  // 有在跑任务时显示“在跑 N 个任务”。
+  runningTransfers?: number
+  // v0.54.0: Agent 卡片“管理 Agent”按钮——跳到设置 → Agent 节。
+  onManageAgents?: () => void
   mountFilter?: (m: Mount) => boolean
   mountFilterEmptyNote?: string
 }) {
@@ -118,6 +130,49 @@ export default function Sidebar({
   const [deleting, setDeleting] = useState<string | null>(null)
   const [removingMount, setRemovingMount] = useState<string | null>(null)
   const [removingBusy, setRemovingBusy] = useState(false)
+  // 分组折叠（v0.53.0）：状态按组名存 localStorage，点分组
+  // 标题折叠/展开；折叠时该组的卡片不渲染。空分组也一样。
+  const [collapsedGroups, setCollapsedGroups] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('zydrive.groups.collapsed')
+      const parsed = raw ? (JSON.parse(raw) as unknown) : []
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
+    } catch {
+      return []
+    }
+  })
+  const toggleGroupCollapsed = (g: string) => {
+    setCollapsedGroups((prev) => {
+      const next = prev.includes(g) ? prev.filter((x) => x !== g) : [...prev, g]
+      try {
+        localStorage.setItem('zydrive.groups.collapsed', JSON.stringify(next))
+      } catch {
+        // 隐私模式之类写不进去时，折叠只在本次会话生效。
+      }
+      return next
+    })
+  }
+  // 网盘卡片右键菜单（v0.53.0）：fixed 定位在指针处，点别
+  // 处 / 按 Esc / 选完一项后收起。
+  const [menuMount, setMenuMount] = useState<{ mount: Mount; x: number; y: number } | null>(null)
+  useEffect(() => {
+    if (!menuMount) return
+    const onPointer = (e: MouseEvent) => {
+      // 点菜单本身不关——mousedown 先于 click，关早了 click
+      // 收不到，菜单项就点不动。
+      if ((e.target as HTMLElement).closest?.('.sidebar-menu')) return
+      setMenuMount(null)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuMount(null)
+    }
+    document.addEventListener('mousedown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [menuMount])
   // 长按拖拽排序（v0.11.0，重写 v0.10.0 的换组拖拽；v0.12.0
   // 分组标题跟随 + 丝滑化）：按住卡片 400ms 且移动 ≤6px 进入
   // 拖拽；拖拽中原卡片留在原位（visibility: hidden 占位），一
@@ -699,18 +754,26 @@ export default function Sidebar({
   return (
     <aside ref={sidebarRef} className={`sidebar${dragMountId ? ' dragging' : ''}`}>
       <nav>
-        {(['browse', 'sync', 'shares', 'favorites', 'recents', 'trash'] as const).map((p, i) => (
-          <button
-            key={p}
-            className={`nav-item nav-enter${page === p ? ' active' : ''}`}
-            style={staggerStyle(i)}
-            onClick={() => onNavigate(p)}
-            aria-current={page === p ? 'page' : undefined}
-          >
-            <NavIcon page={p} /> {t(lang, p)}
-            {p === 'sync' && syncJobCount !== undefined && syncJobCount > 0 && <span className="cnt">{syncJobCount}</span>}
-          </button>
-        ))}
+        {(['browse', 'sync', 'shares', 'favorites', 'recents', 'trash'] as const).map((p, i) => {
+          // v0.53.0：导航快捷键（⌘1 文件浏览 / ⌘2 同步任务 /
+          // ⌘3 分享，见 App 的 keydown）。只有这三项有快捷键，
+          // 其余项 title 就是名字本身。
+          const label = t(lang, p)
+          const shortcut = p === 'browse' ? '⌘1' : p === 'sync' ? '⌘2' : p === 'shares' ? '⌘3' : ''
+          return (
+            <button
+              key={p}
+              className={`nav-item nav-enter${page === p ? ' active' : ''}`}
+              style={staggerStyle(i)}
+              title={shortcut ? `${label} (${shortcut})` : label}
+              onClick={() => onNavigate(p)}
+              aria-current={page === p ? 'page' : undefined}
+            >
+              <NavIcon page={p} /> <span className="nav-label">{label}</span>
+              {p === 'sync' && syncJobCount !== undefined && syncJobCount > 0 && <span className="cnt">{syncJobCount}</span>}
+            </button>
+          )
+        })}
       </nav>
 
       {/* v0.33.0：网盘列表区——自己滚动（.sidebar-scroll，flex:1 +
@@ -721,6 +784,9 @@ export default function Sidebar({
         <span className="nav-section" style={{ margin: 0, flex: 1 }}>
           {t(lang, 'drives')}
         </span>
+        {/* v0.53.0：长按拖拽的可见提示（不加握手柄，用户已否决）。
+            卡片上另有 title="长按拖动可排序 / 换组"。 */}
+        <HelpTip text="长按网盘卡片可以拖动排序、换分组。" />
         <button
           className="icon-btn"
           title="添加网盘或分组"
@@ -763,9 +829,13 @@ export default function Sidebar({
       ) : mounts.length === 0 ? (
         <div style={{ padding: '4px 4px 8px' }}>
           {mountsLoading ? (
-            <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>
-              正在加载网盘…
-            </p>
+            // v0.52.0: 加载中只留骨架，不写“正在加载网盘…”文字
+            // （与设置页“加载态只用骨架”的规范一致）。
+            <div style={{ display: 'grid', gap: 8, padding: '4px 0' }} aria-label="正在加载网盘">
+              {[0, 1, 2].map((i) => (
+                <Skeleton key={i} height={56} radius={12} />
+              ))}
+            </div>
           ) : (
             <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>
               还没有网盘，点上面网盘旁边的 + 添加一个才能浏览和同步。
@@ -795,18 +865,26 @@ export default function Sidebar({
         // rename flows below keep operating on loaded mounts.
         const rows = skeletonRows(g)
         const isDeleting = deleting === g
+        // v0.53.0：分组折叠——点标题折叠/展开，不再选盘。
+        const collapsed = collapsedGroups.includes(g)
         return (
           <div
             key={g || '__ungrouped__'}
             data-group={g}
           >
             <div className="group-row" data-group-header={g}>
+              <button
+                type="button"
+                className="group-chevron"
+                aria-label={collapsed ? `展开分组 ${groupLabel(g)}` : `折叠分组 ${groupLabel(g)}`}
+                aria-expanded={!collapsed}
+                onClick={() => toggleGroupCollapsed(g)}
+              >
+                {collapsed ? '▸' : '▾'}
+              </button>
               <span
-                onClick={() => {
-                  const firstLoaded = rows.find((r) => 'mount' in r)
-                  if (firstLoaded) onSelectMount(firstLoaded.mount)
-                }}
-                style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}
+                onClick={() => toggleGroupCollapsed(g)}
+                style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0, cursor: 'pointer' }}
               >
                 {renaming === g ? (
                   <input
@@ -830,20 +908,27 @@ export default function Sidebar({
                 )}
               </span>
               <span className="group-actions">
-                <button
-                  className="icon-btn"
-                  title="改名"
-                  aria-label="改名"
-                  onClick={() => {
-                    setRenaming(g)
-                    setRenameValue(g)
-                  }}
-                >
-                  <IconPencil />
-                </button>
-                <button className="icon-btn" title="删除分组" aria-label="删除分组" onClick={() => setDeleting(g)}>
-                  <IconTrash />
-                </button>
+                {/* v0.53.0：给“未分组”改名等于把一批无组网盘批量
+                    改组，删它等于批量迁移——语义不清，入口直接
+                    隐藏。 */}
+                {g !== UNGROUPED && (
+                  <>
+                    <button
+                      className="icon-btn"
+                      title="改名"
+                      aria-label="改名"
+                      onClick={() => {
+                        setRenaming(g)
+                        setRenameValue(g)
+                      }}
+                    >
+                      <IconPencil />
+                    </button>
+                    <button className="icon-btn" title="删除分组" aria-label="删除分组" onClick={() => setDeleting(g)}>
+                      <IconTrash />
+                    </button>
+                  </>
+                )}
               </span>
             </div>
             {isDeleting && (
@@ -896,7 +981,12 @@ export default function Sidebar({
                 </div>
               </div>
             )}
-            {rows.map((row, mi) => {
+            {/* v0.53.0：空分组的提示行（折叠时不显示）。 */}
+            {!collapsed && members.length === 0 && (
+              <p className="group-empty-note">空分组，把盘拖到这里</p>
+            )}
+            {!collapsed &&
+              rows.map((row, mi) => {
               // v0.40.0: a row whose mount hasn't loaded yet is a
               // skeleton shaped like the card; once loaded it is
               // the real card. A failed mount IS in `mounts` (with
@@ -907,7 +997,7 @@ export default function Sidebar({
                 return (
                   <div key={`sk-${s.id}`} className="mount-card" aria-hidden style={{ cursor: 'default' }}>
                     <Skeleton width={32} height={32} radius={8} />
-                    <div style={{ flex: 1, minWidth: 0, display: 'grid', gap: 6, paddingRight: 28 }}>
+                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, display: 'grid', gap: 6, paddingRight: 28 }}>
                       <Skeleton width="55%" height={14} radius={4} />
                       <Skeleton width="38%" height={12} radius={4} />
                     </div>
@@ -915,11 +1005,12 @@ export default function Sidebar({
                 )
               }
               const m = row.mount
-              const st = mountStatusLabel(m.status)
+              const st = mountStatusLabel(m.status, m.provider)
               // v0.33.0：主页卡片不再写挂载状态词（· 已挂载 /
               // 挂载中… / 未挂载）。st 只剩授权/离线/出错这类
-              // 异常提示（ok 时为空），照常保留。entry 只给下面
-              // 的挂载失败红字行用。
+              // 异常提示（ok 时为空），照常保留；v0.52.0：未验
+              // 证的盘只留“未验证”徽章，状态词不再并排出现——
+              // 具体原因仍在设置 → 网盘列表里看得到。
               const entry = mountEntry(m.id)
               return (
                 <div key={m.id}>
@@ -927,6 +1018,7 @@ export default function Sidebar({
                     data-mount-id={m.id}
                     className={`mount-card stagger-item${m.id === activeMountId ? ' active' : ''}${pressMountId === m.id ? ' pressing' : ''}`}
                     style={staggerStyle(mi)}
+                    title="长按拖动可排序 / 换组"
                     onClick={() => {
                       if (suppressClickRef.current) {
                         suppressClickRef.current = false
@@ -934,19 +1026,25 @@ export default function Sidebar({
                       }
                       onSelectMount(m)
                     }}
-                    // 长按期间不弹浏览器原生菜单。
-                    onContextMenu={(e) => e.preventDefault()}
+                    // v0.53.0：右键开卡片菜单（刷新容量 / 改名 /
+                    // 打开所在分组 / 移除），不再静默吞掉。
+                    // 长按拖拽期间仍不弹浏览器原生菜单。
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      if (pressMountId === m.id) return
+                      setMenuMount({ mount: m, x: e.clientX, y: e.clientY })
+                    }}
                     onPointerDown={onMountPointerDown(m)}
                   >
                     <BrandLogo provider={m.provider} endpointHost={m.endpointHost} />
-                    <div style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
+                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
                       <div className="mount-name" title={m.displayName}>
                         {m.displayName}
                       </div>
                       <div className="mount-meta">
-                        {m.provider}
+                        {providerLabel(m.provider)}
                         {m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}
-                        {st ? ` · ${st}` : ''}
+                        {st && m.verified ? ` · ${st}` : ''}
                         {!m.verified && (
                           <span className="badge badge-amber" style={{ marginLeft: 6 }}>
                             未验证
@@ -1070,7 +1168,7 @@ export default function Sidebar({
           里的行内输入，现已改成底部的 NewGroupDialog 弹窗。 */}
       </div>
 
-      <div className="card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
+      <div className="card agent-card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => onNavigate('settings')}>
         <div style={{ fontSize: 13, fontWeight: 400 }}>Agent</div>
         {agentStatus ? (
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
@@ -1082,7 +1180,25 @@ export default function Sidebar({
             未配置 Agent
           </div>
         )}
-        <div className="muted" style={{ fontSize: 12 }}>点此去设置 →</div>
+        {/* v0.54.0：在跑传输数（App 的 transfers 状态）；有在跑
+            任务时才多这一行，平时卡片高度不变。 */}
+        {runningTransfers != null && runningTransfers > 0 && (
+          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            在跑 {runningTransfers} 个任务
+          </div>
+        )}
+        {/* v0.54.0：真的“管理 Agent”按钮（首轮建议），跳到设置
+            → Agent 节；整卡可点保留，点卡片其他地方仍去设置页。 */}
+        <button
+          className="btn btn-sm"
+          style={{ marginTop: 8 }}
+          onClick={(e) => {
+            e.stopPropagation()
+            onManageAgents?.()
+          }}
+        >
+          管理 Agent
+        </button>
       </div>
 
       {/* 设置（v0.17.1）：从顶部导航移到左下角、Agent 卡片下方。
@@ -1092,10 +1208,11 @@ export default function Sidebar({
       <button
         className={`nav-item nav-enter${page === 'settings' ? ' active' : ''}`}
         style={staggerStyle(6)}
+        title={t(lang, 'settings')}
         onClick={() => onNavigate('settings')}
         aria-current={page === 'settings' ? 'page' : undefined}
       >
-        <NavIcon page="settings" /> {t(lang, 'settings')}
+        <NavIcon page="settings" /> <span className="nav-label">{t(lang, 'settings')}</span>
       </button>
 
       {/* 新建分组弹窗（v0.41.0）：和新增网盘一样的声明式
@@ -1106,6 +1223,69 @@ export default function Sidebar({
           onCreate={createGroup}
           onClose={() => setAddingGroup(false)}
         />
+      )}
+
+      {/* 网盘卡片右键菜单（v0.53.0）：fixed 定位在指针处，
+          超出视口时往里收。 */}
+      {menuMount && (
+        <div
+          className="sidebar-menu"
+          role="menu"
+          style={{
+            position: 'fixed',
+            left: Math.min(menuMount.x, window.innerWidth - 180),
+            top: Math.min(menuMount.y, window.innerHeight - 190),
+            right: 'auto',
+            zIndex: 60,
+          }}
+        >
+          <button
+            role="menuitem"
+            onClick={() => {
+              setMenuMount(null)
+              onRefreshQuota?.()
+            }}
+          >
+            刷新容量
+          </button>
+          {onRenameMount && (
+            <button
+              role="menuitem"
+              onClick={() => {
+                const m = menuMount.mount
+                setMenuMount(null)
+                onRenameMount(m)
+              }}
+            >
+              改名
+            </button>
+          )}
+          <button
+            role="menuitem"
+            onClick={() => {
+              const m = menuMount.mount
+              setMenuMount(null)
+              // 所在分组：先展开（折叠时卡片不在 DOM 里），再
+              // 滚到卡片处。
+              setCollapsedGroups((prev) => prev.filter((x) => x !== (m.group ?? '')))
+              requestAnimationFrame(() => {
+                document.querySelector(`[data-mount-id="${m.id}"]`)?.scrollIntoView({ block: 'nearest' })
+              })
+            }}
+          >
+            打开所在分组
+          </button>
+          <button
+            role="menuitem"
+            onClick={() => {
+              const m = menuMount.mount
+              setMenuMount(null)
+              setRemovingMount(m.id)
+            }}
+          >
+            移除
+          </button>
+        </div>
       )}
     </aside>
   )

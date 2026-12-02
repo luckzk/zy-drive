@@ -264,7 +264,7 @@ const STUB = `(() => {
         // v0.17.1 runNow 忙态测试用：计数 + 可选慢速。慢速只在
         // 测试把 window.__slowPreview 置 true 后才生效，平时不
         // 拖慢编辑器的自动重算。空计划是故意的：runNow 的 0 项
-        // 守卫应拦截它、报“没有需要同步的内容”，而不是调 RunSync。
+        // 守卫应拦截它、报“没有要同步的内容”，而不是调 RunSync。
         window.__previewSyncCalls = (window.__previewSyncCalls || 0) + 1
         if (window.__slowPreview) await new Promise((r) => setTimeout(r, 900))
         return { jobId: '', direction: 'copy', items: [], filteredOut: 0, hasDeletes: false }
@@ -1423,8 +1423,10 @@ try {
   }
 
   // 2d. 上传目标文件夹选择（问题 2，VISUAL_MOUNTS）：模拟一次拖放，
-  // 必须先弹目标选择框（默认当前文件夹、显示完整路径），而不是
-  // 立即上传；框里有新建文件夹入口。
+  // 必须先弹目标选择框（默认当前文件夹、目标由面包屑显示），而不是
+  // 立即上传；框里有新建文件夹入口。v0.52.0 起“目标：xxx”那行
+  // notice-box 已删（UX 清单第 2 批 23 项），只留面包屑 + 标题下
+  // 那句“将上传到下面选中的文件夹”。
   if (process.env.VISUAL_MOUNTS) {
     await page.evaluate(() => window.__fireFileDrop(['/tmp/照片/a.jpg', '/tmp/照片/b.jpg'], 700, 400))
     await page.waitForTimeout(600)
@@ -1440,7 +1442,7 @@ try {
     })
     console.log('upload target dialog:', JSON.stringify(uploadDialog))
     if (!uploadDialog.found) failures.push('拖放文件后没有弹出上传目标选择框')
-    if (uploadDialog.found && !uploadDialog.text?.includes('目标：我的 R2')) failures.push('上传目标框没有显示完整路径“目标：我的 R2”')
+    if (uploadDialog.found && !uploadDialog.text?.includes('我的 R2')) failures.push('上传目标框面包屑里没有显示目标网盘“我的 R2”')
     if (uploadDialog.found && !uploadDialog.hasConfirm) failures.push('上传目标框没有“上传到这里”按钮')
     if (uploadDialog.found && !uploadDialog.hasMkdir) failures.push('上传目标框没有“新建文件夹”入口')
     await page.screenshot({ path: path.join(SHOTS, '02d-upload-target.png') })
@@ -1560,7 +1562,9 @@ try {
     if (goPrev.hasPre && !goPrev.preText.includes('package main')) failures.push(`代码预览的 <pre> 里没有桩文本，实测 ${JSON.stringify(goPrev.preText.slice(0, 100))}`)
     await page.screenshot({ path: path.join(SHOTS, '02g-preview-text.png') })
     // Office：不假装能预览，只给两个系统入口；点“用系统应用
-    // 打开”后桩返回假缓存路径，显示“已用系统应用打开”。
+    // 打开”后桩返回假缓存路径，右上角 Toast 显示“已用系统应用
+    // 打开 …”（v0.52.0 起成功提示走 Toast，不再是 Inspector 内
+    // 的 openedMsg 行，UX 清单第 2 批 2 项）。
     const xlsxPrev = await openPreview('预算.xlsx')
     console.log('preview xlsx:', JSON.stringify(xlsxPrev))
     if (!xlsxPrev.hasSystemOpen) failures.push('Office 预览里没有“用系统应用打开”按钮')
@@ -1568,15 +1572,16 @@ try {
     if (xlsxPrev.hasImg || xlsxPrev.hasVideo || xlsxPrev.hasIframe) failures.push('Office 文件不应在应用内渲染（不应出现 img/video/iframe）')
     await page.getByRole('button', { name: '用系统应用打开', exact: true }).click()
     await page.waitForTimeout(500)
-    const openedMsg = await page.evaluate(() => document.querySelector('aside.inspector-enter, aside.inspector-exit')?.textContent ?? '')
-    if (!openedMsg.includes('已用系统应用打开')) failures.push(`点“用系统应用打开”后没有成功提示，实测 ${JSON.stringify(openedMsg.slice(0, 200))}`)
+    const openedMsg = await page.evaluate(() => [...document.querySelectorAll('.toast')].map((t) => t.textContent ?? '').join(' '))
+    if (!openedMsg.includes('已用系统应用打开')) failures.push(`点“用系统应用打开”后没有成功提示（Toast），实测 ${JSON.stringify(openedMsg.slice(0, 200))}`)
     await page.screenshot({ path: path.join(SHOTS, '02g-preview-xlsx.png') })
     // 视频：<video> 存在（桩浏览器播不出是预期的，降级文案也
-    // 接受），两种状态都不能是空白。
+    // 接受），两种状态都不能是空白。v0.51.0 起“流式播放中”
+    // 只留全屏预览，一瞥里不再显示。
     const mp4Prev = await openPreview('旅行.mp4')
     console.log('preview mp4:', JSON.stringify(mp4Prev))
     if (!mp4Prev.hasVideo && !mp4Prev.hasVideoFallback) failures.push('视频预览既没有 <video> 也没有降级文案（空白）')
-    if (mp4Prev.hasVideo && !mp4Prev.hasStreamNote) failures.push('视频预览有 <video> 但没有“流式播放中”的说明')
+    if (mp4Prev.hasVideo && mp4Prev.hasStreamNote) failures.push('一瞥预览里不应再显示“流式播放中”（只留全屏预览）')
     if (!mp4Prev.hasVideo && mp4Prev.hasStreamNote) failures.push('视频播不出来时不应再显示“流式播放中”')
     if (!mp4Prev.hasVideo && !mp4Prev.hasSystemOpen) failures.push('视频播不出来时应给出系统应用打开入口')
     await page.screenshot({ path: path.join(SHOTS, '02g-preview-video.png') })
@@ -2665,13 +2670,18 @@ try {
     }
   })
   console.log('exclude defaults:', JSON.stringify({ value: excludeDefaults.value, hasReset: excludeDefaults.hasReset, hasClear: excludeDefaults.hasClear }))
+  // v0.51.0 起 9 条人话说明默认收在“默认规则说明”里，先点
+  // 开再断言说明文本（textarea 的值不受折叠影响）。
+  await page.getByRole('button', { name: '▸ 默认规则说明', exact: true }).click()
+  await page.waitForTimeout(200)
+  const excludeNotes = await page.evaluate(() => document.querySelector('.dual-box')?.textContent ?? '')
   const wantRules = ['.DS_Store', 'Thumbs.db', 'desktop.ini', '._*', '*.tmp', '~$*', '.git/', 'node_modules/', '*.log']
   for (const r of wantRules) {
     if (!excludeDefaults.value?.split('\n').includes(r)) failures.push(`新建任务的过滤规则默认没有 ${r}`)
   }
-  if (!excludeDefaults.notes.includes('macOS 文件夹配置文件')) failures.push('过滤规则没有 .DS_Store 的人话说明')
-  if (!excludeDefaults.notes.includes('Office')) failures.push('过滤规则没有 ~$* 的人话说明（Office 临时锁文件）')
-  if (!excludeDefaults.notes.includes('Git 仓库')) failures.push('过滤规则没有 .git/ 的人话说明')
+  if (!excludeNotes.includes('macOS 文件夹配置文件')) failures.push('过滤规则没有 .DS_Store 的人话说明')
+  if (!excludeNotes.includes('Office')) failures.push('过滤规则没有 ~$* 的人话说明（Office 临时锁文件）')
+  if (!excludeNotes.includes('Git 仓库')) failures.push('过滤规则没有 .git/ 的人话说明')
   if (!excludeDefaults.hasReset) failures.push('过滤规则旁没有“恢复默认”按钮')
   if (!excludeDefaults.hasClear) failures.push('过滤规则旁没有“清空”按钮')
   // 清空 → 恢复默认，来回都生效。
@@ -2685,10 +2695,11 @@ try {
   if (!restored.includes('.DS_Store') || !restored.includes('node_modules/')) failures.push('点“恢复默认”后默认规则没有回来')
 
   // 3c. 双栏点选（VISUAL_MOUNTS 才有网盘可点）：单击一行即选中，
-  // 选中行有明显选中态（绿底 + 左绿边），两栏各自独立；双栏上方
-  // 回显的源/目标路径就是选中的路径；双击文件夹进入后，根目录
-  // 变为进入的文件夹。复选框已拿掉（v0.50.0）：多选走 Ctrl/Cmd
-  // 点行，见 3c2。
+  // 选中行有明显选中态（v0.53.0 方案 B：单选根是淡蓝底 + 蓝
+  // 左缘 .root-selected，多选行才是绿底 .selected——两套态不
+  // 再共用），两栏各自独立；双栏上方回显的源/目标路径就是选
+  // 中的路径；双击文件夹进入后，根目录变为进入的文件夹。复选
+  // 框已拿掉（v0.50.0）：多选走 Ctrl/Cmd 点行，见 3c2。
   if (process.env.VISUAL_MOUNTS) {
     const srcPane = page.locator('.dual-panes .pane').first()
     await srcPane.locator('.pane-row', { hasText: '行程.pdf' }).click()
@@ -2697,37 +2708,45 @@ try {
       const panes = [...document.querySelectorAll('.dual-panes .pane')]
       const src = panes[0]
       const dst = panes[1]
-      const sel = src?.querySelector('.pane-row.selected')
-      const echo = document.querySelector('.sync-sel-echo')?.textContent ?? ''
+      // v0.53.0：单选根是 .root-selected（淡蓝），多选行是
+      // .selected（绿）——单选只找前者也行，这里两个都认。
+      const sel = src?.querySelector('.pane-row.selected, .pane-row.root-selected')
+      // v0.51.0 起编辑器回显行只在多选批量时出现；单选根的见证
+      // 改成双栏自己的“已选同步根目录”行（pane 文本里）。
+      const paneText = src?.textContent ?? ''
       return {
         srcSelectedName: sel?.textContent ?? '',
         paneCheckCount: document.querySelectorAll('.dual-panes .pane-check').length,
-        dstHasSelection: !!dst?.querySelector('.pane-row.selected'),
-        echo,
+        dstHasSelection: !!dst?.querySelector('.pane-row.selected, .pane-row.root-selected'),
+        echo: document.querySelector('.sync-sel-echo')?.textContent ?? '',
+        paneText,
       }
     })
     console.log('dual-pane selection:', JSON.stringify(selCheck))
-    if (!selCheck.srcSelectedName.includes('行程.pdf')) failures.push('双栏单击“行程.pdf”后该行没有选中态（.pane-row.selected）')
+    if (!selCheck.srcSelectedName.includes('行程.pdf')) failures.push('双栏单击“行程.pdf”后该行没有选中态（.pane-row.selected / .root-selected）')
     if (selCheck.paneCheckCount !== 0) failures.push(`双栏里不应再有右侧对勾（.pane-check），实测 ${selCheck.paneCheckCount} 个`)
     if (selCheck.dstHasSelection) failures.push('点源栏一行后目标栏也被选中了（两栏选中态必须各自独立）')
-    if (!selCheck.echo.includes('行程.pdf')) failures.push(`双栏上方回显的源路径没有选中的“行程.pdf”，实测 ${JSON.stringify(selCheck.echo)}`)
+    if (!selCheck.paneText.includes('已选同步根目录：我的 R2 / 行程.pdf')) failures.push(`双栏上方回显的源路径没有选中的“行程.pdf”，实测 ${JSON.stringify(selCheck.paneText.slice(0, 120))}`)
     await page.screenshot({ path: path.join(SHOTS, '03c-sync-select.png') })
     // 双击文件夹进入：根目录变为该文件夹，回显随之变化。
     await srcPane.locator('.pane-row', { hasText: '照片' }).dblclick()
     await page.waitForTimeout(600)
     const enterCheck = await page.evaluate(() => {
-      const echo = document.querySelector('.sync-sel-echo')?.textContent ?? ''
       const src = [...document.querySelectorAll('.dual-panes .pane')][0]
-      return { echo, stillSelected: !!src?.querySelector('.pane-row.selected') }
+      // v0.51.0 起编辑器回显行只在多选批量时出现；单选根的见证
+      // 改成双栏自己的“已选同步根目录”行（pane 文本里）。
+      const paneText = src?.textContent ?? ''
+      return { echo: document.querySelector('.sync-sel-echo')?.textContent ?? '', paneText, stillSelected: !!src?.querySelector('.pane-row.selected, .pane-row.root-selected') }
     })
     console.log('dual-pane enter folder:', JSON.stringify(enterCheck))
-    if (!enterCheck.echo.includes('照片')) failures.push(`双击“照片”进入后回显的源路径没有“照片”，实测 ${JSON.stringify(enterCheck.echo)}`)
+    if (!enterCheck.paneText.includes('已选同步根目录：我的 R2 / 照片')) failures.push(`双击“照片”进入后回显的源路径没有“照片”，实测 ${JSON.stringify(enterCheck.paneText.slice(0, 120))}`)
     if (enterCheck.stillSelected) failures.push('双击进入文件夹后旧的选中行还留在选中态（进入后应以进入的文件夹为根）')
     await page.screenshot({ path: path.join(SHOTS, '03d-sync-enter-folder.png') })
 
     // 3c2. 双栏多选（v0.50.0）：复选框已拿掉，选中态就是行本身
-    // 的绿色高亮（.pane-row.selected：淡绿底 + 左绿边）——单选
-    // 根与多选共用同一套绿态。Ctrl 点行加选/取消，Shift 点连
+    // 的绿色高亮（.pane-row.selected：淡绿底 + 左绿边）——
+    // v0.53.0 方案 B 起单选根改走淡蓝 .root-selected，不再与
+    // 多选共用同一套绿态。Ctrl 点行加选/取消，Shift 点连
     // 选，“全选本页”是按钮。Ctrl 点只应动多选，不应动单选根
     // （回显的源路径仍是进入的文件夹）。批量创建：每项一个任务。
     const multiState = () =>
@@ -2739,6 +2758,9 @@ try {
         const text = src?.textContent ?? ''
         const first = multi[0] ? getComputedStyle(multi[0]) : null
         const echo = document.querySelector('.sync-sel-echo')?.textContent ?? ''
+        // v0.51.0 起编辑器回显行只在多选批量时出现；单选根的
+        // 见证改成双栏自己的“已选同步根目录”行（pane 文本里）。
+        const paneText = text
         return {
           count: multi.length,
           summary: /已选 \d+ 项/.test(text) ? (text.match(/已选 \d+ 项/) ?? [''])[0] : null,
@@ -2746,6 +2768,7 @@ try {
           bg: first?.backgroundColor ?? null,
           hasGreenEdge: first ? first.boxShadow.includes('86, 225, 108') : false,
           echo,
+          paneText,
         }
       })
     // Ctrl 点两项：行程.pdf、预算.xlsx。
@@ -2762,7 +2785,7 @@ try {
     }
     if (ms.bg !== 'rgb(240, 253, 244)') failures.push(`多选行底色应为淡绿 rgb(240, 253, 244)，与单选根同一套绿态，实测 ${ms.bg}`)
     if (!ms.hasGreenEdge) failures.push('多选行应有左绿边（与单选根同一套绿态）')
-    if (!ms.echo.includes('照片')) failures.push(`Ctrl 点只应动多选，单选根（进入的“照片”文件夹）不应变，实测回显 ${JSON.stringify(ms.echo)}`)
+    if (!ms.paneText.includes('照片')) failures.push(`Ctrl 点只应动多选，单选根（进入的“照片”文件夹）不应变，实测双栏 ${JSON.stringify(ms.paneText.slice(0, 120))}`)
     // Shift 连选：上次点的是预算.xlsx，Shift 点封面.png，
     // 应连选预算.xlsx、分享.pptx、封面.png，加上行程.pdf 共 4 项。
     await srcPane.locator('.pane-row', { hasText: '封面.png' }).click({ modifiers: ['Shift'] })
@@ -2815,7 +2838,7 @@ try {
     console.log('batch create:', JSON.stringify(batchResult))
     if (!batchResult.cards.some((t) => t.includes('批量测试 — 行程.pdf'))) failures.push('批量创建后列表里没有“批量测试 — 行程.pdf”任务')
     if (!batchResult.cards.some((t) => t.includes('批量测试 — 预算.xlsx'))) failures.push('批量创建后列表里没有“批量测试 — 预算.xlsx”任务')
-    if (!batchResult.info.includes('已创建 2 个同步任务')) failures.push('批量创建后没有“已创建 2 个同步任务”的提示')
+    if (!batchResult.info.includes('已创建 2 个任务')) failures.push('批量创建后没有“已创建 2 个任务”的提示')
     await page.screenshot({ path: path.join(SHOTS, '03f-sync-batch-created.png') })
     await page.locator('.dual-box >> text=取消').click().catch(() => {})
     await page.waitForTimeout(400)
@@ -2826,17 +2849,25 @@ try {
     // 显示真实的空记录（桩返回 []），不是假数据。
     await page.getByRole('button', { name: '创建同步任务' }).click()
     await page.waitForTimeout(800)
+    // v0.53.0: “定时”收进了“高级选项”折叠区（默认收起）——
+    // 先展开再点“定时”（产品逻辑不变，只改 harness）。
+    await page.getByRole('button', { name: '高级选项' }).click()
+    await page.waitForTimeout(300)
+    // v0.52.0: “定时”是 SearchableSelect（输入框 + 下拉卡片），
+    // 不再是原生 select——点开下拉再读三选项，点选项再验时间输入。
+    await page.getByLabel('定时').click()
+    await page.waitForTimeout(300)
     const sched = await page.evaluate(() => {
       const box = document.querySelector('.dual-box')
       if (!box) return { found: false }
-      const text = box.textContent ?? ''
-      const selects = [...box.querySelectorAll('select')].map((s) => [...s.options].map((o) => o.textContent))
-      return { found: true, hasManual: text.includes('只在点“立即同步”时跑'), hasHourly: text.includes('每小时跑一次'), hasDaily: text.includes('每天固定时间跑'), selects }
+      const list = document.querySelector('.combo-list')
+      const text = `${box.textContent ?? ''} ${list?.textContent ?? ''}`
+      return { found: true, hasManual: text.includes('只在点“立即同步”时跑'), hasHourly: text.includes('每小时跑一次'), hasDaily: text.includes('每天固定时间跑') }
     })
     console.log('schedule ui:', JSON.stringify(sched))
     if (!sched.hasManual || !sched.hasHourly || !sched.hasDaily) failures.push(`编辑器里“定时”三选项不全（手动/每小时/每天），实测 ${JSON.stringify(sched)}`)
     // 选每天 → 时间输入出现。
-    await page.locator('.dual-box select').last().selectOption({ label: '每天固定时间跑' })
+    await page.locator('.combo-list >> text=每天固定时间跑').click()
     await page.waitForTimeout(300)
     const dailyTime = await page.evaluate(() => {
       const box = document.querySelector('.dual-box')
@@ -2869,7 +2900,7 @@ try {
     // “立即同步”，预览变慢的 900ms 里按钮必须禁用并显示
     // “运行中…”（v0.44.0 起的文案），重复点也不能再发一次预览；预览回来是空
     // 计划，runNow 应拦截、不调 RunSync、不记空运行记录，报
-    // “没有需要同步的内容”（右上角 Toast），按钮恢复可用。
+    // “没有要同步的内容”（右上角 Toast），按钮恢复可用。
     await page.evaluate(() => { window.__slowPreview = true })
     await page.waitForTimeout(1200) // 让编辑器残留的自动重算先落袋
     const callsBefore = await page.evaluate(() => window.__previewSyncCalls || 0)
@@ -2883,12 +2914,10 @@ try {
     })
     console.log('runNow busy:', JSON.stringify(busyState))
     if (!busyState.disabled || busyState.text !== '运行中…') failures.push(`点“立即同步”后按钮应禁用并显示“运行中…”，实测 disabled=${busyState.disabled} text=${JSON.stringify(busyState.text)}`)
-    // 按钮已禁用，Playwright 点不动它——用桩计数证明重复点
-    // 没有多发预览：跑完后总调用只应涨 1。
+    // v0.51.0 起空计划 Toast 是“两边已经一致，没有要同步的
+    // 内容。”（旧文案“没有需要同步的内容”已改，断言跟进）。
     await page.waitForFunction(
-      // v0.50.0：“没有需要同步的内容”走右上角 Toast（.toast），
-      // 不是 .notice-box（结果消息自 v0.31.0 起走 Toast）。
-      () => [...document.querySelectorAll('.toast')].some((el) => el.textContent?.includes('没有需要同步的内容')),
+      () => [...document.querySelectorAll('.toast')].some((el) => el.textContent?.includes('没有要同步的内容')),
       { timeout: 5000 },
     )
     const callsAfter = await page.evaluate(() => window.__previewSyncCalls || 0)
@@ -3057,7 +3086,8 @@ try {
   if (!tabsInfo.activeShadow || tabsInfo.activeShadow === 'none') failures.push('激活 tab 应有轻阴影')
   if (tabsInfo.panelCount !== 10) failures.push(`设置面板应为 10 个（十节各一），实测 ${tabsInfo.panelCount}`)
   if (tabsInfo.visiblePanelCount !== 1 || tabsInfo.visiblePanelId !== 'settings-panel-general') failures.push(`一次只应显示一节（通用），实测可见 ${tabsInfo.visiblePanelCount} 个（${tabsInfo.visiblePanelId}）`)
-  // 未保存的编辑：在通用填下载文件夹（不保存），切走再切回还在。
+  // 即时保存（v0.54.0）：在通用填下载文件夹（离开输入框自动保存，
+  // 没有保存按钮了），切走再切回还在。
   await page.locator('#settings-panel-general .input').first().fill('/tmp/zy-drive-draft-keep')
   // 向右切（通用→缓存）：350ms/40px 滑动，新内容应从右侧滑入、
   // 旧内容向左滑出；80ms 处新内容 tx 应已明显大于 0（约 11px，旧 220ms/24px
@@ -3098,8 +3128,8 @@ try {
   if (JSON.stringify(cacheVisible.visible) !== JSON.stringify(['settings-panel-cache'])) failures.push(`落定后应只显示缓存一节，实测 ${JSON.stringify(cacheVisible.visible)}`)
   if (!cacheVisible.cacheText.includes('1.2 MB')) failures.push('切到缓存后没有显示缓存占用（桩 1.2 MB）')
   await page.screenshot({ path: path.join(SHOTS, '04b0-settings-tabs-cache.png') })
-  // 开关（Drime 式）：退出时清理缓存是 role=switch，44×24，关时灰底；
-  // 点一下开（轨道变品牌绿），再点一下恢复关（草稿不保存，不影响后文）。
+  // 开关（Drime 式）：退出时清理预览缓存是 role=switch，44×24，关时灰底；
+  // 点一下开（轨道变品牌绿，v0.54.0：点下即存），再点一下恢复关（不影响后文）。
   const switchInfo = await page.evaluate(() => {
     const sw = document.querySelector('#settings-panel-cache [role="switch"]')
     if (!sw) return { found: false }
@@ -3157,7 +3187,7 @@ try {
     const input = document.querySelector('#settings-panel-general .input')
     return { value: input?.value ?? null }
   })
-  if (draftKept.value !== '/tmp/zy-drive-draft-keep') failures.push(`切走再切回后未保存的下载文件夹编辑应还在，实测 ${JSON.stringify(draftKept.value)}`)
+  if (draftKept.value !== '/tmp/zy-drive-draft-keep') failures.push(`切走再切回后下载文件夹的值应还在（即时保存），实测 ${JSON.stringify(draftKept.value)}`)
   await page.screenshot({ path: path.join(SHOTS, '04b0b-settings-tabs-general.png') })
   // 通用“开机启动”已改为常显行（v0.17.1：不再有“高级”折叠）：不点任何东西
   // 就应看到开机启动行（桩里 GetOpenAtLogin 抛错，显示诚实说明而非假开关）。
@@ -3289,7 +3319,8 @@ try {
     if (!networkSection.detectedLine) failures.push('网络区没有显示检测到的系统代理（桩：http://127.0.0.1:7890）')
     if (!networkSection.hasTestBtn) failures.push('网络区没有“测试代理”按钮')
     if (networkSection.hasManualFields) failures.push('手动地址字段在“跟随系统代理”模式下不应显示')
-    // 切到手动设置：地址字段出现，填 HTTP 代理、保存、测试。
+    // 切到手动设置：地址字段出现，填 HTTP 代理（v0.54.0：离开输入框
+    // 自动保存，没有“保存代理设置”按钮了——按 Tab 离开输入框即提交）、测试。
     await page.getByRole('button', { name: '手动设置', exact: true }).click()
     await page.waitForTimeout(300)
     const manualShown = await page.evaluate(() => {
@@ -3298,7 +3329,7 @@ try {
     })
     if (!manualShown) failures.push('切到“手动设置”后没有出现 HTTP 代理地址字段')
     await page.locator('.settings-card', { hasText: '网络' }).locator('input[placeholder*="127.0.0.1:7890"]').first().fill('http://127.0.0.1:7890')
-    await page.getByRole('button', { name: '保存代理设置', exact: true }).click()
+    await page.keyboard.press('Tab')
     await page.waitForTimeout(300)
     // v0.18.1: "测试代理" 改走弹窗 —— 点按钮弹出对话框
     // （默认填 Dropbox token 地址），在框里点"测试"，结果
@@ -3348,9 +3379,10 @@ try {
     await networkCard.screenshot({ path: path.join(SHOTS, '04b-settings-network.png') })
   }
 
-  // 4b2a. 设置页缓存卡（v0.9.1）：显示当前占用 + 文件数 + 上限
-  // （桩：1.2 MB、3 个文件、上限 2 GB）、上限选择框默认 2 GB、
-  // “退出时清理缓存”开关、点“清理缓存”后提示释放了多少。
+  // 4b2a. 设置页缓存卡（v0.9.1；v0.54.0 两缓存节合并、行标题与按钮
+  // 都带定语）：显示预览缓存占用 + 文件数 + 上限（桩：1.2 MB、3 个文件、
+  // 上限 2 GB）、上限选择框默认 2 GB、“退出时清理预览缓存”开关、
+  // 点“清理预览缓存”后提示释放了多少。
   {
     // 切 tab 后再操作：平时藏起来的节是 display:none，先切到对应 tab。
     await page.getByRole('tab', { name: '缓存', exact: true }).click()
@@ -3358,14 +3390,14 @@ try {
     const cacheCard = await page.evaluate(() => {
       const card = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '缓存')
       if (!card) return { found: false }
-      const seg = card.querySelector('.segmented[aria-label="缓存上限"]')
+      const seg = card.querySelector('.segmented[aria-label="预览缓存上限"]')
       const activeSeg = seg?.querySelector('.segmented-btn[aria-pressed="true"]')
       return {
         found: true,
         text: card.textContent ?? '',
         limitValue: activeSeg?.textContent?.trim() ?? null,
-        hasClearBtn: [...card.querySelectorAll('button')].some((b) => b.textContent?.trim() === '清理缓存'),
-        hasExitToggle: !!card.querySelector('[role="switch"][aria-label="退出时清理缓存"]'),
+        hasClearBtn: [...card.querySelectorAll('button')].some((b) => b.textContent?.trim() === '清理预览缓存'),
+        hasExitToggle: !!card.querySelector('[role="switch"][aria-label="退出时清理预览缓存"]'),
       }
     })
     console.log('cache card:', JSON.stringify(cacheCard))
@@ -3373,16 +3405,16 @@ try {
     if (cacheCard.found && !cacheCard.text.includes('1.2 MB')) failures.push(`缓存卡没有显示当前占用“1.2 MB”（桩 PreviewCacheInfo.sizeBytes=1234567），实测 ${JSON.stringify(cacheCard.text.slice(0, 200))}`)
     if (cacheCard.found && !cacheCard.text.includes('3 个文件')) failures.push('缓存卡没有显示文件数“3 个文件”')
     if (cacheCard.found && cacheCard.limitValue !== '2 GB') failures.push(`缓存上限默认激活段应是 2 GB，实测 ${cacheCard.limitValue}`)
-    if (cacheCard.found && !cacheCard.hasClearBtn) failures.push('缓存卡里没有“清理缓存”按钮')
-    if (cacheCard.found && !cacheCard.hasExitToggle) failures.push('缓存卡里没有“退出时清理缓存”开关')
+    if (cacheCard.found && !cacheCard.hasClearBtn) failures.push('缓存卡里没有“清理预览缓存”按钮')
+    if (cacheCard.found && !cacheCard.hasExitToggle) failures.push('缓存卡里没有“退出时清理预览缓存”开关')
     if (cacheCard.found && cacheCard.hasClearBtn) {
-      await page.locator('#settings-panel-cache .settings-card').getByRole('button', { name: '清理缓存', exact: true }).click()
+      await page.locator('#settings-panel-cache .settings-card').getByRole('button', { name: '清理预览缓存', exact: true }).click()
       await page.waitForTimeout(500)
       const cleared = await page.evaluate(() => {
         const card = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '缓存')
         return card?.textContent ?? ''
       })
-      if (!cleared.includes('已清理预览缓存，释放了 1.2 MB（3 个文件）')) failures.push(`点“清理缓存”后没有释放提示，实测 ${JSON.stringify(cleared.slice(0, 200))}`)
+      if (!cleared.includes('已清理预览缓存，释放了 1.2 MB（3 个文件）')) failures.push(`点“清理预览缓存”后没有释放提示，实测 ${JSON.stringify(cleared.slice(0, 200))}`)
       await page.locator('#settings-panel-cache .settings-card').screenshot({ path: path.join(SHOTS, '04b2a-settings-cache.png') })
     }
   }
@@ -3398,7 +3430,9 @@ try {
       const section = [...document.querySelectorAll('.settings-card')].find((c) => c.textContent?.includes('已添加的网盘'))
       if (!section) return { found: false }
       const text = section.textContent ?? ''
-      const btn = [...section.querySelectorAll('button')].find((b) => b.textContent.trim() === '修改桶 / 前缀')
+      // v0.52.0: 网盘行操作改成 icon-btn（UX 清单第 2 批 15 项），
+      // 按钮上没文字了，按 title/aria-label 找。
+      const btn = [...section.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === '修改桶 / 前缀' || b.getAttribute('title') === '修改桶 / 前缀')
       return { found: true, showsBucketLabel: text.includes('test-bucket'), hasEditButton: !!btn }
     })
     console.log('settings edit-root:', JSON.stringify(editRoot))
@@ -3429,11 +3463,13 @@ try {
   }
 
   // 4b2c. 设置页每盘代理下拉框（v0.18.1，VISUAL_MOUNTS；v0.29.0
-  // 从网盘行搬到单开的“代理”节）：下拉框里有桩代理列表的两个
-  // 名字（家里代理 / 备用 SOCKS），宽度紧凑（不占满整行）；删掉
-  // 两个代理后，代理节出现空列表提示；网络区出现快捷"加入列表"，
-  // 点它能把代理加回来。新增代理走弹窗（v0.29.0）：点"新增代理"
-  // 弹对话框，框内测试后保存进列表，取消不保存。
+  // 从网盘行搬到单开的“代理”节；v0.54.0 代理列表也搬进代理节
+  // 顶部，网络节只留全局模式 + 手动地址 + 测试）：下拉框里有桩
+  // 代理列表的两个名字（家里代理 / 备用 SOCKS），宽度紧凑（不占
+  // 满整行）；删掉两个代理后，代理节出现空列表提示；代理列表里
+  // 出现快捷"加入列表"，点它能把代理加回来。新增代理走弹窗
+  // （v0.29.0）：点"新增代理"弹对话框，框内测试后保存进列表，
+  // 取消不保存。
   if (process.env.VISUAL_MOUNTS) {
     await page.getByRole('tab', { name: '代理', exact: true }).click()
     await page.waitForTimeout(350)
@@ -3450,34 +3486,41 @@ try {
     if (mountProxy.found && !mountProxy.options?.includes('家里代理')) failures.push('代理下拉框里没有桩代理“家里代理”')
     if (mountProxy.found && !mountProxy.options?.includes('备用 SOCKS')) failures.push('代理下拉框里没有桩代理“备用 SOCKS”')
     if (mountProxy.found && mountProxy.width > 240) failures.push(`代理下拉框太宽（应紧凑 ≤240px），实测 ${mountProxy.width}px`)
-    // 删掉两个桩代理：网络区 → 每行"删除" → 确认弹窗 → 确认删除。
-    await page.getByRole('tab', { name: '网络', exact: true }).click()
-    await page.waitForTimeout(350)
+    // 删掉两个桩代理：代理节列表 → 每行"删除" → 确认弹窗 → 确认删除
+    // （v0.54.0：代理列表已搬进代理节顶部，不在网络区了；行定位按
+    // .agent-name 里的名字找，免得每盘行的下拉框选项（也含代理名）
+    // 被 hasText 误命中）。
     for (const name of ['家里代理', '备用 SOCKS']) {
-      const row = page.locator('.settings-card', { hasText: '网络' }).locator('.agent-row', { hasText: name }).first()
+      const row = page
+        .locator('#settings-panel-proxy .agent-row')
+        .filter({ has: page.locator('.agent-name', { hasText: name }) })
+        .first()
       await row.getByRole('button', { name: '删除', exact: true }).click()
       await page.waitForTimeout(400)
       await page.locator('.dialog-actions >> text=确认删除').click()
       await page.waitForTimeout(400)
     }
-    // 空列表后：网络区出现快捷加入（4b3 里刚保存的手动 7890
+    // 空列表后：代理列表里出现快捷加入（4b3 里刚保存的手动 7890
     // 与检测到的系统 7890 是同一地址，去重后只留一行）。
     const quickAdd = await page.evaluate(() => {
-      const network = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '网络')
-      return { hasJoinBtn: network?.textContent?.includes('加入列表') ?? false }
+      const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
+      return { hasJoinBtn: section?.textContent?.includes('加入列表') ?? false }
     })
     console.log('proxy quick-add:', JSON.stringify(quickAdd))
-    if (!quickAdd.hasJoinBtn) failures.push('删掉全部代理后，网络区没有出现快捷"加入列表"')
+    if (!quickAdd.hasJoinBtn) failures.push('删掉全部代理后，代理列表里没有出现快捷"加入列表"')
     if (quickAdd.hasJoinBtn) {
-      await page.locator('.settings-card', { hasText: '网络' }).getByRole('button', { name: '加入列表', exact: true }).first().click()
+      await page.locator('#settings-panel-proxy').getByRole('button', { name: '加入列表', exact: true }).first().click()
       await page.waitForTimeout(400)
       const afterAdd = await page.evaluate(() => {
-        const network = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '网络')
-        return network?.textContent?.includes('全局 HTTP 代理') ?? false
+        const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
+        return section?.textContent?.includes('全局 HTTP 代理') ?? false
       })
       if (!afterAdd) failures.push('点"加入列表"后代理列表里没有出现"全局 HTTP 代理"')
       // 再删掉它，回到空列表，去代理节看提示。
-      const addedRow = page.locator('.settings-card', { hasText: '网络' }).locator('.agent-row', { hasText: '全局 HTTP 代理' }).first()
+      const addedRow = page
+        .locator('#settings-panel-proxy .agent-row')
+        .filter({ has: page.locator('.agent-name', { hasText: '全局 HTTP 代理' }) })
+        .first()
       await addedRow.getByRole('button', { name: '删除', exact: true }).click()
       await page.waitForTimeout(400)
       await page.locator('.dialog-actions >> text=确认删除').click()
@@ -3496,12 +3539,11 @@ try {
     if (!emptyDrives.found) failures.push('设置页找不到代理一节（空列表提示断言）')
     if (emptyDrives.found && !emptyDrives.hasHint) failures.push('代理列表为空时，代理节没有出现"还没有添加代理"提示')
     if (emptyDrives.found && emptyDrives.hasHomeProxy) failures.push('删掉全部代理后，网盘下拉框里还留着"家里代理"')
-    // 新增代理弹窗：网络区点"新增代理"应弹对话框（不再是内联
+    // 新增代理弹窗：代理节顶部点"新增代理"应弹对话框（不再是内联
     // 表单），填名 + 地址，框内点"测试"出"正常"，点"保存"后
     // 列表里出现新行；代理节的下拉框也应出现新代理。
-    await page.getByRole('tab', { name: '网络', exact: true }).click()
-    await page.waitForTimeout(350)
-    await page.locator('.settings-card', { hasText: '网络' }).getByRole('button', { name: '新增代理', exact: true }).click()
+    // （已在代理 tab 上，不用再切。）
+    await page.locator('#settings-panel-proxy').getByRole('button', { name: '新增代理', exact: true }).click()
     await page.waitForTimeout(400)
     const proxyDialog = await page.evaluate(() => {
       const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('新增代理'))
@@ -3532,8 +3574,8 @@ try {
       await page.locator('.dialog').getByRole('button', { name: '保存', exact: true }).click()
       await page.waitForTimeout(400)
       const afterSave = await page.evaluate(() => {
-        const network = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '网络')
-        return network?.textContent?.includes('对话框加的代理') ?? false
+        const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
+        return section?.textContent?.includes('对话框加的代理') ?? false
       })
       if (!afterSave) failures.push('新增代理对话框点"保存"后，代理列表里没有出现"对话框加的代理"')
       await page.getByRole('tab', { name: '代理', exact: true }).click()
@@ -3566,7 +3608,9 @@ try {
       return {
         found: true,
         hasBadge: row.textContent?.includes('未验证') ?? false,
-        hasButton: [...row.querySelectorAll('button')].some((b) => b.textContent.trim() === '重新测试'),
+        // v0.52.0: 网盘行操作改成 icon-btn（UX 清单第 2 批 15 项），
+        // 按钮上没文字了，按 title/aria-label 找。
+        hasButton: [...row.querySelectorAll('button')].some((b) => b.getAttribute('aria-label') === '重新测试' || b.getAttribute('title') === '重新测试'),
       }
     })
     console.log('settings retest before:', JSON.stringify(retestBefore))
@@ -3592,8 +3636,12 @@ try {
 
   // 4b4. Agent 对话框与导出配置包（V0.9.0）：添加 Agent 对话框
   // 里有 API Token 字段（留空 = 不改），不再有“V0.2 接入”的
-  // 旧提示；保存后 Agent 行上有“导出配置包”，填口令导出后
-  // 显示文件路径。
+  // 旧提示；v0.51.0 起对话框里的导出配置包 notice-box 已删，
+  // 改由 Token 字段 hint 说明“任务配置和凭证会自动推过去，
+  // 不用导文件”；v0.52.0 起每行 Agent 的“导出配置包”一级按钮
+  // 也已降级（UX 清单第 2 批 18 项）：节脚只剩小链接“备份导出
+  // 配置包（底层格式）”，点开小弹窗（选 Agent + 口令）导出，
+  // 成功只 Toast 一句文件路径。
   // 切 tab 后再操作：平时藏起来的节是 display:none，先切到对应 tab。
   await page.getByRole('tab', { name: 'Agent', exact: true }).click()
   await page.waitForTimeout(350)
@@ -3607,14 +3655,16 @@ try {
       found: true,
       hasToken: text.includes('API Token'),
       hasV02: text.includes('V0.2'),
-      hasExportHint: text.includes('导出配置包'),
+      hasAutoPushHint: text.includes('自动推过去'),
+      hasExportBox: text.includes('导出配置包'),
     }
   })
   console.log('agent dialog:', JSON.stringify(agentDialog))
   if (!agentDialog.found) failures.push('点“添加 Agent”后没有弹出对话框')
   if (agentDialog.found && !agentDialog.hasToken) failures.push('Agent 对话框里没有 API Token 字段（V0.9.0 应新增）')
   if (agentDialog.found && agentDialog.hasV02) failures.push('Agent 对话框里还留着“V0.2 接入”的旧提示')
-  if (agentDialog.found && !agentDialog.hasExportHint) failures.push('Agent 对话框里没有提“导出配置包”')
+  if (agentDialog.found && !agentDialog.hasAutoPushHint) failures.push('Agent 对话框 Token 字段没有“自动推过去”的说明')
+  if (agentDialog.found && agentDialog.hasExportBox) failures.push('Agent 对话框里不应再有导出配置包 notice-box（v0.51.0 已删）')
   if (agentDialog.found) {
     await page.locator('.dialog input').nth(0).fill('测试服务器')
     await page.locator('.dialog input').nth(1).fill('127.0.0.1:18080')
@@ -3625,31 +3675,45 @@ try {
       const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === 'Agent')
       if (!section) return { found: false }
       const text = section.textContent ?? ''
-      return { found: true, hasRow: text.includes('测试服务器'), hasExport: [...section.querySelectorAll('button')].some((b) => b.textContent.trim() === '导出配置包') }
+      return { found: true, hasRow: text.includes('测试服务器'), hasExportLink: text.includes('备份导出配置包（底层格式）'), hasRowExport: [...section.querySelectorAll('button')].some((b) => b.textContent.trim() === '导出配置包') }
     })
     console.log('agent row:', JSON.stringify(agentRow))
     if (!agentRow.hasRow) failures.push('保存 Agent 后列表里没有“测试服务器”')
-    if (agentRow.hasRow && !agentRow.hasExport) failures.push('Agent 行上没有“导出配置包”按钮')
-    if (agentRow.hasExport) {
-      await page.getByRole('button', { name: '导出配置包', exact: true }).click()
+    if (agentRow.hasRow && agentRow.hasRowExport) failures.push('Agent 行上不应再有一级“导出配置包”按钮（v0.52.0 已降级为节脚小链接）')
+    if (agentRow.hasRow && !agentRow.hasExportLink) failures.push('Agent 节脚没有“备份导出配置包（底层格式）”小链接')
+    if (agentRow.hasExportLink) {
+      await page.getByRole('button', { name: '备份导出配置包（底层格式）', exact: true }).click()
       await page.waitForTimeout(400)
-      await page.locator('.settings-card input[type="password"]').fill('export-pass-123')
-      await page.locator('.settings-card', { hasText: '测试服务器' }).getByRole('button', { name: '导出', exact: true }).click()
-      await page.waitForTimeout(600)
-      const exportOut = await page.evaluate(() => {
-        const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === 'Agent')
-        const text = section?.textContent ?? ''
-        return { hasPath: text.includes('zy-drive-agent-bundle-ag-1-20261125-000000.json'), hasImportHint: text.includes('zy-drive-agent import') }
+      const exportDialog = await page.evaluate(() => {
+        const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('备份导出配置包'))
+        if (!d) return { found: false }
+        return { found: true, hasImportHint: d.textContent?.includes('zy-drive-agent import') ?? false }
       })
-      console.log('agent export:', JSON.stringify(exportOut))
-      if (!exportOut.hasPath) failures.push('点“导出”后没有显示配置包文件路径')
-      if (!exportOut.hasImportHint) failures.push('导出后没有提示服务器上的导入命令')
-      await page.screenshot({ path: path.join(SHOTS, '04f-settings-agent-export.png') })
+      console.log('agent export dialog:', JSON.stringify(exportDialog))
+      if (!exportDialog.found) failures.push('点节脚链接后没有弹出“备份导出配置包”小弹窗')
+      if (exportDialog.found && !exportDialog.hasImportHint) failures.push('导出弹窗里没有提示服务器上的导入命令')
+      if (exportDialog.found) {
+        await page.locator('.dialog input[type="password"]').fill('export-pass-123')
+        await page.locator('.dialog').getByRole('button', { name: '导出', exact: true }).click()
+        await page.waitForTimeout(600)
+        const exportOut = await page.evaluate(() => {
+          const toast = [...document.querySelectorAll('.toast')].map((t) => t.textContent ?? '').join(' ')
+          const dialogStillOpen = !!document.querySelector('.dialog')
+          return { hasPath: toast.includes('zy-drive-agent-bundle-ag-1-20261125-000000.json'), toast, dialogStillOpen }
+        })
+        console.log('agent export:', JSON.stringify(exportOut))
+        if (!exportOut.hasPath) failures.push('点“导出”后 Toast 里没有显示配置包文件路径')
+        if (exportOut.dialogStillOpen) failures.push('导出成功后小弹窗没有关闭')
+        await page.screenshot({ path: path.join(SHOTS, '04f-settings-agent-export.png') })
+      }
     }
   }
 
-  // 4b5. 原地重新授权（V0.9.0，VISUAL_MOUNTS）：点“重新授权”
-  // 后对话框标题是“重新授权：<名字>”，走完保存后还是同一个
+  // 4b5. 原地重新授权（V0.9.0，VISUAL_MOUNTS）：点“重新填写凭
+  // 证”（v0.51.0 起密钥类网盘的按钮改名，S3 没有 OAuth 流程）
+  // 后对话框标题是“重新填写凭证：<名字>”（v0.52.0 起按 provider
+  // 类型区分标题，密钥类叫“重新填写凭证”，OAuth 类才是“重新授
+  // 权”，UX 清单第 2 批 25 项），走完保存后还是同一个
   // 网盘（侧栏里没有多出一个），任务/分组/缓存都在——不是新建。
   // 注意：按名字找“我的 R2”那行点——2i/2j 拖拽改了顺序，
   // 不能再假设列表第一行是 S3 网盘（v0.11.0 修）。
@@ -3659,7 +3723,7 @@ try {
     await page.waitForTimeout(350)
     const sidebarBefore = await page.locator('.sidebar').textContent()
     const mountCountBefore = (sidebarBefore?.match(/我的 R2/g) ?? []).length
-    await page.locator('.settings-card', { hasText: '已添加的网盘' }).locator('.agent-row', { hasText: '我的 R2' }).getByRole('button', { name: '重新授权' }).click()
+    await page.locator('.settings-card', { hasText: '已添加的网盘' }).locator('.agent-row', { hasText: '我的 R2' }).getByRole('button', { name: '重新填写凭证' }).click()
     await page.waitForTimeout(500)
     const reauthDialog = await page.evaluate(() => {
       const d = document.querySelector('.dialog')
@@ -3667,8 +3731,8 @@ try {
       return { found: true, title: d.querySelector('h1')?.textContent ?? '', text: d.textContent ?? '' }
     })
     console.log('reauth dialog:', JSON.stringify(reauthDialog))
-    if (!reauthDialog.found) failures.push('点“重新授权”后没有弹出对话框')
-    if (reauthDialog.found && !reauthDialog.title.startsWith('重新授权：')) failures.push(`重新授权对话框标题应为“重新授权：<名字>”，实测 ${JSON.stringify(reauthDialog.title)}`)
+    if (!reauthDialog.found) failures.push('点“重新填写凭证”后没有弹出对话框')
+    if (reauthDialog.found && !reauthDialog.title.startsWith('重新填写凭证：')) failures.push(`密钥类网盘的重新授权对话框标题应为“重新填写凭证：<名字>”，实测 ${JSON.stringify(reauthDialog.title)}`)
     if (reauthDialog.found && !reauthDialog.text.includes('还是这个网盘')) failures.push('重新授权对话框没有说明“还是这个网盘”（原地更新）')
     if (reauthDialog.found) {
       // S3 表单：填桶与密钥，测试通过后保存。

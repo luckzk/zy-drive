@@ -16,11 +16,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, JobProgress, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
 import { events } from '../mygo'
-import { api, friendlyError, type SideSel } from '../api/client'
-import { directionLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, newId, runOnLabel } from '../lib/format'
+import { api, friendlyError, friendlyErrorOrNull, type SideSel } from '../api/client'
+import { compareLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, newId } from '../lib/format'
 import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
+import SearchableSelect from '../components/SearchableSelect'
+import Segmented from '../components/Segmented'
 
 const LOCAL_ROOT: SideSel = { mountId: 'local', ref: 'local:///', label: '本地 /' }
 
@@ -137,13 +139,14 @@ function jobFromEditor(o: {
     srcMount: o.src.mountId,
     srcRef: o.src.ref,
     dstMount: o.dst.mountId,
-    // Copy default target (v0.33.0): an unpicked target sends no
-    // DstRef — the backend resolves the target from
-    // DstCurrentRef (the right pane's current folder) and scans
-    // it one level only. A picked target sends its ref as before.
-    // When nothing is picked, dst.ref IS the current folder
-    // (DualPane reports the browsed folder as the effective ref),
-    // so it doubles as the default.
+    // Copy default target (v0.33.0, v0.53.0 改递归)：an unpicked
+    // target sends no DstRef — the backend resolves the target
+    // from DstCurrentRef (the right pane's current folder) and
+    // scans it recursively, like mirror/bidirectional. A picked
+    // target sends its ref as before. When nothing is picked,
+    // dst.ref IS the current folder (DualPane reports the
+    // browsed folder as the effective ref), so it doubles as
+    // the default.
     dstRef: o.dst.picked ? o.dst.ref : '',
     dstCurrentRef: o.dst.picked ? undefined : o.dst.ref,
     direction: o.direction,
@@ -260,7 +263,7 @@ function ConflictList({
         )}
       </div>
       <p className="muted" style={{ fontSize: 12, margin: '4px 0 8px' }}>
-        两边都改过的文件，默认保留双方。同步只写目标端：选“保留目标”后源端仍保留左版本，下次同步可能再次提示；处理完不代表两边已一致。
+        两边都改过的文件，默认保留双方。
       </p>
       {conflicts.map((c) => {
         const effective = c.choice || c.defaultChoice
@@ -538,18 +541,15 @@ function DeleteGateDialog({
         <p style={{ margin: '0 0 8px' }}>
           本次同步要删除 {deleteCountOf(plan)} 个文件。{plan.gateReason || '删除数量超过了安全闸上限。'}
         </p>
-        <p className="muted" style={{ margin: '0 0 8px' }}>
-          目标端文件很少时，删 1 个也可能因比例触发安全闸；上面就是触发的实际原因。
-        </p>
         {policy && (
-          <p className="muted" style={{ margin: '0 0 12px' }}>
-            当前策略：删除{policy.allowed ? '已开' : '未开'}（
+          <p className="muted" style={{ margin: '0 0 12px', fontSize: 12 }}>
+            删除：
             {policy.jobOverride == null
-              ? `跟随全局，全局${policy.globalDefault ? '开' : '关'}`
+              ? `跟随全局（${policy.globalDefault ? '开' : '关'}）`
               : policy.jobOverride
                 ? '本任务单独开'
                 : '本任务单独关'}
-            ）· 安全闸上限 {policy.gateMaxCount} 个 / {policy.gateMaxPercent}%
+            {' · '}上限 {policy.gateMaxCount} 个 / {policy.gateMaxPercent}%
           </p>
         )}
         {!canConfirmDeletes && (
@@ -616,7 +616,7 @@ function SyncJobEditor({
   onRan: () => void
   // v0.31.0：编辑器内的 doneMsg（开始同步 / 无内容 / 已创建）
   // 改走右上角 Toast，不再行内显示。
-  onToast?: (message: string) => void
+  onToast?: (message: string, tone?: 'ok' | 'error') => void
 }) {
   const [jobId] = useState(initial?.id ?? newId('job'))
   const [name, setName] = useState(initial?.name ?? '')
@@ -653,12 +653,21 @@ function SyncJobEditor({
   const [planLoading, setPlanLoading] = useState(false)
   const [planError, setPlanError] = useState<string | null>(null)
   const [confirmDeletes, setConfirmDeletes] = useState(false)
+  // Default-rules notes are folded by default: nine lines of
+  // commentary used to sit open under the filter textarea.
+  const [showDefaultRules, setShowDefaultRules] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const hasLocalSide = src.mountId === 'local' || dst.mountId === 'local'
   const effectiveRunOn: SyncJob['runOn'] = hasLocalSide ? 'local' : runOn === 'agent' ? 'agent' : 'local'
   const exclude = parseExclude(excludeText)
+
+  // 高级选项折叠（v0.53.0）：比较方式、删除、执行位置/Agent、
+  // 定时默认收起；摘要行写清当前值，首屏只留名称、双栏、
+  // 方向、过滤规则。
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  const advancedSummary = `比较：${compareLabel(compare)} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'} · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`
 
   const buildJob = useCallback((): SyncJob => {
     return jobFromEditor({
@@ -673,7 +682,10 @@ function SyncJobEditor({
       schedule,
       runOn: effectiveRunOn,
       agentId: effectiveRunOn === 'agent' ? agentId : '',
-      enabled: true,
+      // v0.53.0：编辑已有任务时保留它原来的 enabled——之前
+      // 这里写死 true，打开一个已停用的任务点保存会被静默
+      // 改回启用。新建任务默认启用。
+      enabled: initial?.enabled ?? true,
       createdAt: initial?.createdAt ?? new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     })
@@ -759,6 +771,7 @@ function SyncJobEditor({
   }
 
   const handleSave = async () => {
+    if (guardBlocked()) return
     setBusy(true)
     setError(null)
     try {
@@ -789,7 +802,7 @@ function SyncJobEditor({
       await api.triggerAgentJob(saved.id)
       onSaved(saved)
       onRan()
-      onToast?.(`已在 Agent 上开始同步。运行记录在任务卡片的“运行记录”里看；桌面关掉也不影响。${deferredNote}`)
+      onToast?.(`已在 Agent 上开始同步。${deferredNote}`)
       return
     }
     const saved = await save()
@@ -800,13 +813,11 @@ function SyncJobEditor({
     await api.saveSyncJob(done)
     onSaved(done)
     onRan()
-    const c = planCounts(runPlan)
-    onToast?.(
-      `已开始同步：待上传 ${c.upload} 个 · 待更新 ${c.update} 个${c.del > 0 ? ` · 待删除 ${c.del} 个` : ''}。${deferredNote}进度见右下角传输胶囊。`,
-    )
+    onToast?.(`已开始同步。${deferredNote}`)
   }
 
   const handleRun = async () => {
+    if (guardBlocked()) return
     setBusy(true)
     setError(null)
     try {
@@ -826,9 +837,9 @@ function SyncJobEditor({
         // No silent "完成 0/0/0": say what happened instead of
         // running nothing and recording a hollow "completed".
         if (currentPlan.deletesDeferred) {
-          onToast?.(`${currentPlan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容；没有运行，也没有记运行记录。`)
+          onToast?.(`“${name.trim() || '未命名同步任务'}”：${currentPlan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容。`)
         } else {
-          onToast?.('两边已经一致，没有要同步的内容；没有运行，也没有记运行记录。')
+          onToast?.(`“${name.trim() || '未命名同步任务'}”两边已经一致，没有要同步的内容。`)
         }
         return
       }
@@ -916,7 +927,21 @@ function SyncJobEditor({
   // is picked.
   const dstIsRoot = direction !== 'copy' && batchTargets.some((d) => isRootTarget(mounts, { mountId: dst.mountId, ref: d.ref }))
 
+  // v0.53.0：目标未选时按钮保持可点，点后 Toast 说清原因，
+  // 而不是直接置灰（置灰的按钮点不动，原因只能靠旁边的
+  // error-box 猜）。保存按钮同时不再被比对进行中禁用（第
+  // 31 项）——正在比对时保存用的是当前编辑值，不用等预览。
+  const blockedReason = dstIsRoot ? '目标没有选择文件夹，请新建一个文件夹并选择它，再创建同步任务' : null
+  const guardBlocked = (): boolean => {
+    if (blockedReason) {
+      onToast?.(blockedReason)
+      return true
+    }
+    return false
+  }
+
   const handleBatchCreate = async () => {
+    if (guardBlocked()) return
     setBusy(true)
     setError(null)
     try {
@@ -953,9 +978,8 @@ function SyncJobEditor({
       }
       if (onBatchSaved) onBatchSaved(created)
       else for (const c of created) onSaved(c)
-      onToast?.(
-        `已创建 ${created.length} 个同步任务（每项一个任务，文件夹包含其下全部内容，单个文件只同步该文件）。只创建、没有运行：请在列表里逐个确认差异后再开始同步。`,
-      )
+      // No Toast here: the page's afterBatchSaved reports the
+      // batch once (two Toasts used to stack — screenshot 03f).
     } catch (e) {
       setError(friendlyError(e))
     } finally {
@@ -1006,19 +1030,13 @@ function SyncJobEditor({
         <DualPane key={`src-${initial?.id ?? 'new'}`} label="源" value={src} onChange={setSrc} mounts={mounts} />
         <DualPane key={`dst-${initial?.id ?? 'new'}`} label="目标" value={dst} onChange={setDst} mounts={mounts} />
       </div>
-      {/* 选中回显：创建/保存任务用的就是这两条路径，与双栏里选
-          中的完全一致。没选中的行时，默认就是当前文件夹（双栏里
-          标“当前文件夹”），所以这里永远有值，不存在“以为选了其
-          实没选”的空态，按钮也不需要为此禁用。多选时回显批量
-          数量：每项一个任务，文件夹包含其下全部内容。 */}
-      <p className="sync-sel-echo" style={{ fontSize: 13, margin: '8px 0 0', wordBreak: 'break-all' }}>
-        源：{src.label || '（未选）'} → 目标：{dst.label || '（未选）'}
-        {isBatch && ` · 多选批量：将创建 ${batchCount} 个任务（源 ${srcMulti.length > 0 ? `${srcMulti.length} 项` : '根目录'} × 目标 ${dstMulti.length > 0 ? `${dstMulti.length} 项` : '根目录'}）`}
-      </p>
-      <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
-        单击一行选中它作为同步根目录（文件或文件夹都可以；目标选单个文件时，源也须是单个文件，即文件对文件同步），会取消其他选中；按住 Ctrl 或 Cmd 点一行加选/取消（Shift 连选、点“全选本页”全选）。双击文件夹进入，点面包屑回到当前文件夹。两边各自独立选。
-        多选时每项生成一个任务，文件夹包含其下全部内容，单个文件只同步该文件。
-      </p>
+      {/* 多选批量时只留批量后缀那半句：两条完整路径双栏里
+          各自已经显示，编辑器不再重复回显。 */}
+      {isBatch && (
+        <p className="sync-sel-echo" style={{ fontSize: 13, margin: '8px 0 0', wordBreak: 'break-all' }}>
+          多选批量：将创建 {batchCount} 个任务（源 {srcMulti.length > 0 ? `${srcMulti.length} 项` : '根目录'} × 目标 {dstMulti.length > 0 ? `${dstMulti.length} 项` : '根目录'}）
+        </p>
+      )}
       {dstIsRoot && (
         <div className="error-box" role="alert" style={{ marginTop: 12 }}>
           目标没有选择文件夹，请新建一个文件夹并选择它，再创建同步任务
@@ -1041,88 +1059,6 @@ function SyncJobEditor({
             </label>
           ))}
         </div>
-        <div>
-          <div className="field" style={{ marginBottom: 8 }}>
-            <label>比较方式</label>
-            <select className="select" value={compare} onChange={(e) => setCompare(e.target.value as SyncJob['compare'])}>
-              <option value="size+time">大小 + 修改时间（默认）</option>
-              <option value="size">仅大小</option>
-              <option value="checksum">校验值</option>
-            </select>
-          </div>
-          <div className="field" style={{ marginBottom: 8 }}>
-            <label>删除目标端文件</label>
-            <select
-              className="select"
-              value={deleteEnabled === null ? 'follow' : deleteEnabled ? 'on' : 'off'}
-              onChange={(e) => setDeleteEnabled(e.target.value === 'follow' ? null : e.target.value === 'on')}
-            >
-              <option value="follow">跟随全局（当前全局：{globalDeleteDefault ? '开' : '关'}）</option>
-              <option value="on">本任务允许删除</option>
-              <option value="off">本任务不删除</option>
-            </select>
-            <div className="hint">关着时同步永远不删文件：目标端删掉的文件，下次同步会从源端拷回来。</div>
-          </div>
-          <div className="field">
-            <label>执行位置</label>
-            <select
-              className="select"
-              value={effectiveRunOn}
-              disabled={hasLocalSide}
-              onChange={(e) => setRunOn(e.target.value as 'local' | 'agent')}
-            >
-              <option value="local">本机</option>
-              <option value="agent">指定 Agent</option>
-            </select>
-            {hasLocalSide && <div className="hint">含本地文件夹，只能在本机执行，Agent 选项已置灰。</div>}
-          </div>
-          {effectiveRunOn === 'agent' && (
-            <div className="field">
-              <label>Agent</label>
-              {agents.length === 0 ? (
-                <div className="hint">还没添加 Agent：先去设置 → Agent 添加一个，再回来选。</div>
-              ) : (
-                <select className="select" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-                  {agents.map((a) => (
-                    <option key={a.id} value={a.id} disabled={!a.online}>
-                      {a.name}（{a.online ? '在线' : '离线'}）
-                    </option>
-                  ))}
-                </select>
-              )}
-              <div className="hint">点“立即同步”时，任务配置和用到的网盘凭证会自动一起推到 Agent（不用导文件、不用口令）；整台 Agent 的配置包导出在设置 → Agent 里，只作底层格式/备份导出。</div>
-            </div>
-          )}
-          <div className="field">
-            <label>定时</label>
-            <select
-              className="select"
-              value={scheduleKind}
-              onChange={(e) => setScheduleKind(e.target.value as 'manual' | 'hourly' | 'daily')}
-            >
-              <option value="manual">手动：只在点“立即同步”时跑</option>
-              <option value="hourly">每小时跑一次</option>
-              <option value="daily">每天固定时间跑</option>
-            </select>
-            {scheduleKind === 'daily' && (
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
-                <input
-                  className="input"
-                  style={{ width: 96 }}
-                  type="time"
-                  value={dailyTime}
-                  onChange={(e) => setDailyTime(e.target.value)}
-                />
-                <span className="hint" style={{ margin: 0 }}>
-                  {effectiveRunOn === 'agent' ? 'Agent 上按这个时间跑，桌面关掉也跑。' : '本机按这个时间跑（桌面要开着）。'}
-                </span>
-              </div>
-            )}
-            {scheduleKind === 'hourly' && (
-              <div className="hint">{effectiveRunOn === 'agent' ? 'Agent 上每小时跑一次，桌面关掉也跑。' : '本机每小时跑一次（桌面要开着）。'}</div>
-            )}
-          </div>
-        </div>
         <div style={{ flex: 1, minWidth: 220 }}>
           <div className="field">
             <label>过滤规则（排除规则，一行一个，留空 = 全部同步）</label>
@@ -1143,16 +1079,142 @@ function SyncJobEditor({
             {/* Plain-language notes for the default rules, so the
                 field is not just a string of symbols. The list
                 documents the defaults; the textarea above is what
-                actually runs (edit / delete freely). */}
-            <ul style={{ margin: '8px 0 0', paddingLeft: 16, fontSize: 12 }} className="muted">
-              {DEFAULT_EXCLUDE_RULES.map((r) => (
-                <li key={r} style={{ marginBottom: 2 }}>
-                  <code>{r}</code> — {EXCLUDE_RULE_NOTES[r]}
-                </li>
-              ))}
-            </ul>
+                actually runs (edit / delete freely). Folded by
+                default — a plain button toggles it, no triangle. */}
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ marginTop: 6 }}
+              aria-expanded={showDefaultRules}
+              onClick={() => setShowDefaultRules((v) => !v)}
+            >
+              {showDefaultRules ? '▾ 默认规则说明' : '▸ 默认规则说明'}
+            </button>
+            {showDefaultRules && (
+              <ul style={{ margin: '8px 0 0', paddingLeft: 16, fontSize: 12 }} className="muted">
+                {DEFAULT_EXCLUDE_RULES.map((r) => (
+                  <li key={r} style={{ marginBottom: 2 }}>
+                    <code>{r}</code> — {EXCLUDE_RULE_NOTES[r]}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </div>
+      </div>
+
+      {/* 高级选项（v0.53.0）：比较方式、删除、执行位置/Agent、
+          定时收进折叠区，默认收起；摘要行写清当前值。首屏只留
+          名称、双栏、方向、过滤规则。 */}
+      <div style={{ marginTop: 16 }}>
+        <button
+          type="button"
+          className="btn btn-sm"
+          aria-expanded={showAdvanced}
+          onClick={() => setShowAdvanced((v) => !v)}
+        >
+          {showAdvanced ? '▾ 高级选项' : '▸ 高级选项'}
+        </button>
+        <span className="muted" style={{ fontSize: 12, marginLeft: 8 }}>
+          {advancedSummary}
+        </span>
+        {showAdvanced && (
+          <div style={{ marginTop: 12 }}>
+          <div className="field" style={{ marginBottom: 8 }}>
+            <label>比较方式</label>
+            <SearchableSelect
+              value={compare}
+              onChange={(v) => setCompare(v as SyncJob['compare'])}
+              ariaLabel="比较方式"
+              showLabel
+              options={(['size+time', 'size', 'checksum'] as const).map((v) => ({
+                value: v,
+                label: `${compareLabel(v)}${defaultCompare === v ? '（默认）' : ''}`,
+              }))}
+            />
+          </div>
+          <div className="field" style={{ marginBottom: 8 }}>
+            <label>删除目标端文件</label>
+            <SearchableSelect
+              value={deleteEnabled === null ? 'follow' : deleteEnabled ? 'on' : 'off'}
+              onChange={(v) => setDeleteEnabled(v === 'follow' ? null : v === 'on')}
+              ariaLabel="删除目标端文件"
+              showLabel
+              options={[
+                { value: 'follow', label: `跟随全局（当前全局：${globalDeleteDefault ? '开' : '关'}）` },
+                { value: 'on', label: '本任务允许删除' },
+                { value: 'off', label: '本任务不删除' },
+              ]}
+            />
+            <div className="hint">关着时同步永远不删文件：目标端删掉的文件，下次同步会从源端拷回来。</div>
+          </div>
+          <div className="field">
+            <label>执行位置</label>
+            <Segmented
+              ariaLabel="执行位置"
+              value={effectiveRunOn === 'agent' ? 'agent' : 'local'}
+              onChange={(v) => setRunOn(v)}
+              options={[
+                { value: 'local' as const, label: '本机' },
+                { value: 'agent' as const, label: '指定 Agent', disabled: hasLocalSide },
+              ]}
+            />
+            {hasLocalSide && <div className="hint">含本地文件夹，只能在本机执行，Agent 选项已置灰。</div>}
+          </div>
+          {effectiveRunOn === 'agent' && (
+            <div className="field">
+              <label>Agent</label>
+              {agents.length === 0 ? (
+                <div className="hint">还没添加 Agent：先去设置 → Agent 添加一个，再回来选。</div>
+              ) : (
+                <SearchableSelect
+                  value={agentId}
+                  onChange={(v) => setAgentId(v)}
+                  ariaLabel="Agent"
+                  showLabel
+                  options={agents.map((a) => ({
+                    value: a.id,
+                    label: `${a.name}（${a.online ? '在线' : '离线'}）`,
+                    disabled: !a.online,
+                  }))}
+                />
+              )}
+              <div className="hint">点“立即同步”时，任务配置和用到的网盘凭证会自动一起推到 Agent（不用导文件、不用口令）；桌面关掉也跑。</div>
+            </div>
+          )}
+          <div className="field">
+            <label>定时</label>
+            <SearchableSelect
+              value={scheduleKind}
+              onChange={(v) => setScheduleKind(v as 'manual' | 'hourly' | 'daily')}
+              ariaLabel="定时"
+              showLabel
+              options={[
+                { value: 'manual', label: '手动：只在点“立即同步”时跑' },
+                { value: 'hourly', label: '每小时跑一次' },
+                { value: 'daily', label: '每天固定时间跑' },
+              ]}
+            />
+            {scheduleKind === 'daily' && (
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
+                <input
+                  className="input"
+                  style={{ width: 96 }}
+                  type="time"
+                  value={dailyTime}
+                  onChange={(e) => setDailyTime(e.target.value)}
+                />
+                <span className="hint" style={{ margin: 0 }}>
+                  {effectiveRunOn === 'agent' ? 'Agent 上按这个时间跑。' : '本机按这个时间跑（桌面要开着）。'}
+                </span>
+              </div>
+            )}
+            {scheduleKind === 'hourly' && (
+              <div className="hint">{effectiveRunOn === 'agent' ? 'Agent 上每小时跑一次。' : '本机每小时跑一次（桌面要开着）。'}</div>
+            )}
+          </div>
+          </div>
+        )}
       </div>
 
       <h3 style={{ marginTop: 8 }}>差异预览</h3>
@@ -1164,11 +1226,6 @@ function SyncJobEditor({
         </p>
       ) : (
         <>
-          {direction === 'copy' && !dst.picked && (
-            <p className="muted" style={{ fontSize: 12, margin: '0 0 8px' }}>
-              目标是右侧当前文件夹（没有单独选）：预览只看这一层，子文件夹里已有的同名文件也会按新文件算、重新上传。
-            </p>
-          )}
           {planLoading && !plan && (
             <div aria-label="正在比对">
               <p className="muted">正在比对…</p>
@@ -1231,17 +1288,9 @@ function SyncJobEditor({
                   disabled={planLoading}
                   onClick={() => setPlanNote(planNote === 'excluded' ? null : 'excluded')}
                 >
-                  已排除 {plan.filteredOut} 个
+                  已排除 {plan.filteredOut}
                 </button>
               </div>
-              {(plan.sameCount ?? 0) > 0 && planNote !== 'same' && (
-                <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
-                  已隐藏 {plan.sameCount} 个相同项
-                  <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={planLoading} onClick={() => setPlanNote('same')}>
-                    显示
-                  </button>
-                </p>
-              )}
               {planNote === 'same' && (
                 <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
                   {plan.sameCount ?? 0} 个文件两边完全相同（大小与修改时间一致），不处理，未逐行列出。
@@ -1283,28 +1332,21 @@ function SyncJobEditor({
 
       {error && <div className="error-box">{error}</div>}
 
-      {isBatch && (
-        <div className="notice-box" style={{ borderColor: 'var(--brand)' }}>
-          多选批量创建：源已选 {srcMulti.length} 项、目标已选 {dstMulti.length} 项，将创建 {batchCount} 个任务（每项一个任务，文件夹包含其下全部内容）。
-          只创建、不运行——上面差异预览只对应根目录这一对，批量任务请在列表里逐个确认后再开始同步。
-        </div>
-      )}
-
       <div className="dialog-actions">
         <button className="btn" onClick={onCancel}>
           取消
         </button>
         {isBatch ? (
-          <button className="btn-primary" disabled={busy || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : undefined} onClick={() => void handleBatchCreate()}>
+          <button className="btn-primary" disabled={busy} title={blockedReason ?? undefined} onClick={() => void handleBatchCreate()}>
             {busy ? '创建中…' : `创建 ${batchCount} 个任务`}
           </button>
         ) : (
           <>
-            <button className="btn" disabled={busy || planLoading || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : planLoading ? '正在比对，请稍候' : undefined} onClick={() => void handleSave()}>
-              保存任务
+            <button className="btn" disabled={busy} title={blockedReason ?? undefined} onClick={() => void handleSave()}>
+              {busy ? '保存中…' : '保存任务'}
             </button>
-            <button className="btn-primary" disabled={busy || planLoading || dstIsRoot} title={dstIsRoot ? '目标没有选择文件夹' : undefined} onClick={() => void handleRun()}>
-              {initial ? '保存并开始同步' : '创建并开始同步'}
+            <button className="btn-primary" disabled={busy || planLoading} title={blockedReason ?? undefined} onClick={() => void handleRun()}>
+              {busy ? '正在比对并开始…' : initial ? '保存并开始同步' : '创建并开始同步'}
             </button>
           </>
         )}
@@ -1362,7 +1404,53 @@ function LiveProgressLine({ progress }: { progress?: JobProgress }) {
   )
 }
 
-function RunHistory({ runs, loading, error }: { runs: RunResponse[]; loading: boolean; error: string | null }) {
+// RunError (v0.52.0): a failed run's reason in human words. The
+// record stores the raw engine error (needed for diagnosis —
+// backend run.go keeps err.Error() verbatim); the page renders
+// friendlyErrorOrNull of it. When no human wording applies, only
+// "同步失败。" is shown, with a retry button and a "查看原始错误"
+// toggle — the raw text is one click away, never pasted on screen
+// unasked.
+function RunError({ error, onRetry, retryBusy }: { error: string; onRetry?: () => void; retryBusy?: boolean }) {
+  const [showRaw, setShowRaw] = useState(false)
+  const friendly = friendlyErrorOrNull(error)
+  if (friendly !== null) {
+    return <div style={{ fontSize: 12, color: 'var(--danger, #c0392b)', marginTop: 4 }}>{friendly}</div>
+  }
+  return (
+    <div style={{ fontSize: 12, marginTop: 4 }}>
+      <span style={{ color: 'var(--danger, #c0392b)' }}>同步失败。</span>
+      {onRetry && (
+        <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={retryBusy} onClick={onRetry}>
+          {retryBusy ? '运行中…' : '重新同步'}
+        </button>
+      )}
+      <button className="btn btn-sm" style={{ marginLeft: 8 }} onClick={() => setShowRaw((v) => !v)}>
+        {showRaw ? '收起原始错误' : '查看原始错误'}
+      </button>
+      {showRaw && (
+        <div className="muted" style={{ marginTop: 4, wordBreak: 'break-all' }}>
+          {error}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function RunHistory({
+  runs,
+  loading,
+  error,
+  onRetry,
+  retryBusy,
+}: {
+  runs: RunResponse[]
+  loading: boolean
+  error: string | null
+  // v0.52.0: 失败行的重试入口（调卡片的“立即同步”同一路）。
+  onRetry?: () => void
+  retryBusy?: boolean
+}) {
   if (loading) return <p className="muted">正在拉运行记录…</p>
   if (error) return <div className="error-box">{error}</div>
   if (runs.length === 0) return <p className="muted">还没有运行记录。</p>
@@ -1428,10 +1516,10 @@ function RunHistory({ runs, loading, error }: { runs: RunResponse[]; loading: bo
                 {statsLine}
               </div>
             )}
-            {run.error && <div style={{ fontSize: 12, color: 'var(--danger, #c0392b)', marginTop: 4 }}>{run.error}</div>}
+            {run.error && <RunError error={run.error} onRetry={onRetry} retryBusy={retryBusy} />}
             {r.items && r.items.length > 0 && (
               <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                {r.items.slice(0, 10).map((it) => `${it.action === 'upload' ? '上传' : it.action === 'update' ? '更新' : it.action === 'delete' ? '删除' : it.action}${it.path}`).join(' · ')}
+                {r.items.slice(0, 10).map((it) => `${it.action === 'upload' ? '上传' : it.action === 'update' ? '更新' : it.action === 'delete' ? '删除' : it.action === 'conflict' ? '冲突' : it.action}${it.path}`).join(' · ')}
                 {r.items.length > 10 && ` · …还有 ${r.items.length - 10} 项`}
               </div>
             )}
@@ -1454,7 +1542,7 @@ export default function SyncJobsPage({
   onRan: () => void
   // v0.31.0：通知类消息走右上角 Toast（本页的 info 与编辑器
   // 的 doneMsg 都改走这里；App 传 pushToast）。
-  onToast?: (message: string) => void
+  onToast?: (message: string, tone?: 'ok' | 'error') => void
 }) {
   const [jobs, setJobs] = useState<SyncJob[]>([])
   const [loading, setLoading] = useState(true)
@@ -1472,6 +1560,8 @@ export default function SyncJobsPage({
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [highlightId, setHighlightId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  // 暂停/恢复进行中的任务（v0.53.0）：按钮在保存+推送期间禁用。
+  const [togglingId, setTogglingId] = useState<string | null>(null)
   // Deleted Agent jobs (B11, v0.25.0): deleting a job here only
   // deletes it on the desktop — there is no remote channel yet,
   // so the Agent keeps running it at 02:00 until someone runs
@@ -1581,7 +1671,7 @@ export default function SyncJobsPage({
     setJobs((prev) => [...prev, ...created])
     setCreating(false)
     setExpandedId(null)
-    onToast?.(`已创建 ${created.length} 个同步任务（每项一个任务，文件夹包含其下全部内容，单个文件只同步该文件）。只创建、没有运行：请逐个点“立即同步”，差异预览在每个任务里看。`)
+    onToast?.(`已创建 ${created.length} 个任务，只创建、没有运行，请在列表里逐个确认后再开始同步。`)
     if (created.length > 0) {
       setHighlightId(created[0].id)
       setTimeout(() => {
@@ -1616,11 +1706,7 @@ export default function SyncJobsPage({
       await loadRuns(job.id)
       setRunsOpenId(job.id) // the record is visible without hunting for it
       onRan()
-      const c = planCounts(plan)
-      const deferred = plan.deferredDeleteCount ?? 0
-      onToast?.(
-        `已完成同步“${job.name}”：上传 ${c.upload} 个 · 更新 ${c.update} 个${c.del > 0 ? ` · 删除 ${c.del} 个` : ''}。${deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''}运行记录已在下方展开。`,
-      )
+      onToast?.(`同步任务“${job.name}”已完成。`)
     } catch (e) {
       setError(friendlyError(e))
     } finally {
@@ -1652,9 +1738,9 @@ export default function SyncJobsPage({
         // instead of running nothing and recording a hollow
         // "completed".
         if (plan.deletesDeferred) {
-          onToast?.(`“${job.name}”：${plan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容。没有运行，也没有记一条空的运行记录。`)
+          onToast?.(`“${job.name}”：${plan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容。`)
         } else {
-          onToast?.(`“${job.name}”没有需要同步的内容：源目录为空，或两边已经一致。没有运行，也没有记一条空的运行记录。`)
+          onToast?.(`“${job.name}”两边已经一致，没有要同步的内容。`)
         }
         return
       }
@@ -1666,7 +1752,7 @@ export default function SyncJobsPage({
         await api.triggerAgentJob(job.id)
         const deferred = plan.deferredDeleteCount ?? 0
         onToast?.(
-          `已在 Agent 上开始同步“${job.name}”。${deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''}运行记录在下方“运行记录”里看；桌面关掉也不影响。`,
+          `已在 Agent 上开始同步“${job.name}”。${deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''}`,
         )
         // The run is now live on the Agent: read its progress
         // right away (the button stays busy on the poll from
@@ -1710,7 +1796,7 @@ export default function SyncJobsPage({
     setRunningId(job.id)
     try {
       await api.triggerAgentJob(job.id)
-      onToast?.(`已在 Agent 上开始同步“${job.name}”（只同步非删除部分，删除已暂挂）。运行记录在下方“运行记录”里看；桌面关掉也不影响。`)
+      onToast?.(`已在 Agent 上开始同步“${job.name}”（只同步非删除部分，删除已暂挂）。`)
       await refreshAgentProgress()
       armAgentGrace(job)
       await loadRuns(job.id)
@@ -1802,13 +1888,17 @@ export default function SyncJobsPage({
     }
   }, [runsOpenId, loadRuns, loadQuiet, onRan])
 
-  const hasAgentJob = jobs.some((j) => j.runOn !== 'local')
+  // v0.53.0: the 10s poll is no longer gated on hasAgentJob —
+  // ListJobProgress serves local runs through the same channel
+  // (v0.48.0), so a local run shows live progress on its card
+  // without any Agent job present. (A desktop has no scheduler:
+  // only Agent jobs run on a timer; local jobs run when the
+  // user clicks "立即同步" — the poll only reports those runs.)
   useEffect(() => {
-    if (!hasAgentJob) return
     void refreshAgentProgress()
     const t = window.setInterval(() => void refreshAgentProgress(), 10000)
     return () => window.clearInterval(t)
-  }, [hasAgentJob, refreshAgentProgress])
+  }, [refreshAgentProgress])
 
   // Sync completion events (v0.22.0): the same
   // "zydrive:app-event" mygo event as browse refreshes
@@ -1818,8 +1908,10 @@ export default function SyncJobsPage({
   // overwrite the detailed one. Runs started elsewhere (Agent,
   // scheduled) have no inline reporter: reload the list (+ the
   // open run history, the source of truth for the failure reason
-  // — job.failed's message is the raw engine error and is never
-  // shown verbatim) and leave an info line naming the job.
+  // — the record stores the raw engine error, but the page
+  // renders it through friendlyErrorOrNull and only shows the raw
+  // text behind a "查看原始错误" toggle, never verbatim) and
+  // leave an info line naming the job.
   // Outside a mygo window there is no event source and
   // subscribing throws; the page still reloads on visit.
   useEffect(() => {
@@ -1836,6 +1928,7 @@ export default function SyncJobsPage({
           ev.type === 'job.done'
             ? `同步任务“${job.name}”已完成。`
             : `同步任务“${job.name}”失败了，原因见下方运行记录。`,
+          ev.type === 'job.failed' ? 'error' : undefined,
         )
       })
     } catch {
@@ -1845,6 +1938,34 @@ export default function SyncJobsPage({
       off?.()
     }
   }, [jobs, runningId, runsOpenId, loadQuiet, loadRuns, onRan])
+
+  // 暂停/恢复（v0.53.0，Demo v8 卡片同款）：翻转 enabled 并
+  // 保存。Agent 任务要把新配置推过去——Agent 的调度器收到
+  // 已停用的任务会把它移除（JobUpserted），否则 Agent 上
+  // 还会继续定时跑。推送失败时不静默：保存已生效，Toast 说
+  // 清推送没过去。
+  const toggleEnabled = async (job: SyncJob) => {
+    const next: SyncJob = { ...job, enabled: !(job.enabled ?? true), updatedAt: new Date().toISOString() }
+    setTogglingId(job.id)
+    try {
+      const saved = await api.saveSyncJob(next)
+      if (!saved) throw new Error('保存任务失败')
+      setJobs((prev) => prev.map((j) => (j.id === job.id ? saved : j)))
+      if (next.runOn !== 'local') {
+        try {
+          await api.pushJobToAgent(job.id)
+        } catch (e) {
+          onToast?.(`任务“${job.name}”已${next.enabled ? '恢复' : '暂停'}，但推送到 Agent 失败（${friendlyError(e)}），Agent 上还是旧状态，请稍后在设置页重试推送。`, 'error')
+          return
+        }
+      }
+      onToast?.(`任务“${job.name}”已${next.enabled ? '恢复' : '暂停'}。`)
+    } catch (e) {
+      setError(friendlyError(e))
+    } finally {
+      setTogglingId(null)
+    }
+  }
 
   const deleteJob = async (job: SyncJob) => {
     try {
@@ -1869,9 +1990,7 @@ export default function SyncJobsPage({
           deletedAt: new Date().toISOString(),
         }
         setDeletedAgentJobs((prev) => [tomb, ...prev.filter((x) => x.id !== job.id)])
-        onToast?.(
-          `任务“${job.name}”已从本机删除，但它在 Agent（${agentName}）上还会继续定时跑——桌面还没有远程删除通道，去服务器上跑 zy-drive-agent delete --task ${job.id} 才能停掉它。清理办法见下方“已删除的 Agent 任务”。`,
-        )
+        onToast?.(`任务“${job.name}”已从本机删除，Agent 上还会继续定时跑。`)
       }
     } catch (e) {
       setError(friendlyError(e))
@@ -1939,8 +2058,7 @@ export default function SyncJobsPage({
       ) : jobs.length === 0 && !creating ? (
         <div className="empty">
           <h2>还没有同步任务</h2>
-          <p>点右上角“创建同步任务”，左右各选一个文件夹，就能开始同步。</p>
-          <p>同步可以在本机跑，也可以指定一台服务器 Agent 跑（定时、立即执行与运行记录都在 Agent 上，桌面关掉也跑）。</p>
+          <p>点右上角“创建同步任务”，左右各选一个文件夹，就能开始同步。也能指定 Agent 跑，桌面关掉也跑。</p>
         </div>
       ) : (
         jobs.map((job, ji) => (
@@ -1952,15 +2070,24 @@ export default function SyncJobsPage({
             className={`job-card stagger-item${highlightId === job.id ? ' highlight' : ''}`}
             style={staggerStyle(ji)}
           >
-            <div className="job-title">{job.name}</div>
+            <div className="job-title">
+              {job.name}{' '}
+              {/* v0.53.0：运行状态 pill（Demo v8 卡片同款）。 */}
+              {job.enabled === false ? (
+                <span className="badge badge-amber">已暂停</span>
+              ) : (
+                <span className="badge badge-green">运行正常</span>
+              )}
+            </div>
             <div className="job-meta">
-              {srcLabel(job)} → {dstLabel(job)} · {directionLabel(job.direction)} · 比较：{job.compare}
-              {' · '}删除：{job.deleteEnabled == null ? '跟随全局' : job.deleteEnabled ? '开' : '关'}
-              {job.exclude && job.exclude.length > 0 ? ` · 排除 ${job.exclude.length} 条规则` : ''}
+              {srcLabel(job)} → {dstLabel(job)}
               {' · '}定时：{scheduleLabel(job.schedule)}
-              {' · '}执行：{runOnLabel(job, agents)}
               {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
             </div>
+            {/* v0.53.0：实时进度移到卡片层（本地运行也走同一条
+                ListJobProgress 通道）；不运行时 LiveProgressLine
+                返回 null，不重复。 */}
+            <LiveProgressLine progress={agentProgress[job.id]} />
             <div className="job-actions">
               <button
                 className="btn btn-sm"
@@ -1968,16 +2095,23 @@ export default function SyncJobsPage({
               >
                 {expandedId === job.id ? '收起双栏' : '在双栏中打开'}
               </button>
+              {/* v0.54.0：删“预览差异”——它与“在双栏中打开”只是展
+                  开同一个编辑器，编辑器已展开时点它毫无可见变化，
+                  像死按钮（清单漏网项，现补进本批）。 */}
+              {/* v0.53.0：暂停/恢复按钮。已暂停时“立即同步”禁
+                  用（title 说清原因）。 */}
               <button
                 className="btn btn-sm"
-                onClick={() => setExpandedId(job.id)}
+                disabled={togglingId === job.id}
+                onClick={() => void toggleEnabled(job)}
               >
-                预览差异
+                {togglingId === job.id ? '保存中…' : job.enabled === false ? '恢复' : '暂停'}
               </button>
               <button
                 className="btn-primary btn-sm"
                 onClick={() => void runNow(job)}
-                disabled={isJobRunning(job)}
+                disabled={isJobRunning(job) || job.enabled === false}
+                title={job.enabled === false ? '任务已暂停，恢复后才能同步' : undefined}
               >
                 {isJobRunning(job) ? '运行中…' : '立即同步'}
               </button>
@@ -1993,6 +2127,13 @@ export default function SyncJobsPage({
               </button>
               {deletingId === job.id ? (
                 <>
+                  {/* v0.53.0：删除确认态先写清 Agent 上的后果，
+                      Toast 只作重复提醒（见 deleteJob）。 */}
+                  {job.runOn !== 'local' && (
+                    <span style={{ fontSize: 12, color: 'var(--danger)' }}>
+                      注意：删了本机这条，Agent 上还会继续定时跑。
+                    </span>
+                  )}
                   <button className="btn-danger btn-sm" onClick={() => void deleteJob(job)}>
                     确认删除？
                   </button>
@@ -2001,8 +2142,8 @@ export default function SyncJobsPage({
                   </button>
                 </>
               ) : (
-                <button className="btn btn-sm" onClick={() => setDeletingId(job.id)}>
-                  删除
+                <button className="icon-btn" title="删除" aria-label="删除" onClick={() => setDeletingId(job.id)}>
+                  <IconTrash size={18} />
                 </button>
               )}
             </div>
@@ -2027,12 +2168,15 @@ export default function SyncJobsPage({
               <div className="accordion">
                 <h3 style={{ margin: '4px 0 0' }}>运行记录</h3>
                 <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
-                  {job.runOn === 'local'
-                    ? '本机运行记录（存在桌面数据库里）。'
-                    : 'Agent 上的运行记录（存在 Agent 的数据库里，桌面关掉时跑的也在里面）。'}
+                  {job.runOn === 'local' ? '本机运行记录。' : 'Agent 上的运行记录。'}
                 </p>
-                <LiveProgressLine progress={agentProgress[job.id]} />
-                <RunHistory runs={runsByJob[job.id] ?? []} loading={runsLoadingId === job.id} error={runsError[job.id] ?? null} />
+                <RunHistory
+                  runs={runsByJob[job.id] ?? []}
+                  loading={runsLoadingId === job.id}
+                  error={runsError[job.id] ?? null}
+                  onRetry={() => void runNow(job)}
+                  retryBusy={isJobRunning(job)}
+                />
               </div>
             </Accordion>
           </div>

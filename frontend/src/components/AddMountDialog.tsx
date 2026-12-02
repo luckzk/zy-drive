@@ -126,59 +126,53 @@ const S3_REGIONS: SearchableOption[] = [
   { value: 'af-south-1', label: '非洲（开普敦）', keywords: '南非' },
 ]
 
+// The authorize-link jump-back works the same for all five OAuth
+// providers, so it lives in one place instead of being pasted at
+// the end of every guide: generate the link, allow in the browser,
+// it jumps back and the code is exchanged automatically; if the
+// browser does not jump back, paste the code manually.
+const OAUTH_JUMPBACK_NOTE =
+  '点“生成授权链接”，在浏览器里登录点允许；授权完浏览器会自动跳回 ZyDrive，code 自己换成 Token，不用复制。如果浏览器没跳回，再从地址栏复制 code= 后面的值，粘贴回来点“换取 Token”。'
+
 const OAUTH_HELP: Record<string, { title: string; steps: string[] }> = {
   dropbox: {
     title: '去哪里拿 Client ID / Secret（Dropbox App Console）',
     steps: [
-      '打开 dropbox.com/developers/apps，点 Create app。',
-      '选 Scoped access，权限选 Full Dropbox（或 App folder，只访问它自己的文件夹）。',
+      '打开 dropbox.com/developers/apps，点 Create app；选 Scoped access，权限选 Full Dropbox（或 App folder，只访问它自己的文件夹）。',
       'Permissions 页勾选 files.metadata.read、files.metadata.write、files.content.read、files.content.write、account_info.read（最后一项是容量显示要的，没有它文件照常用、容量会报 missing_scope）。',
       'Settings 页拿到 App key（就是 Client ID）和 App secret；Redirect URIs 里加一行 http://localhost（不带端口，运行时用随机端口）。',
-      '点“生成授权链接”，在浏览器里登录 Dropbox 点允许；授权完浏览器会自动跳回 ZyDrive，code 自己换成 Token，不用复制。如果浏览器没跳回，再从地址栏复制 code= 后面的值，粘贴回来点“换取 Token”。',
     ],
   },
   drive: {
     title: '去哪里拿 Client ID / Secret（Google Cloud Console）',
     steps: [
-      '打开 console.cloud.google.com，新建一个项目。',
-      '“API 和服务”里启用 Google Drive API。',
-      '“凭据” → 创建凭据 → OAuth 客户端 ID，应用类型选“桌面应用”。',
-      '拿到 Client ID 和 Client Secret；OAuth 同意屏幕先把你自己的 Google 账号加为测试用户。',
-      'Authorized redirect URIs 里加 http://localhost（不带端口，运行时用随机端口）。点“生成授权链接”，在浏览器里登录 Google 点允许；授权完浏览器会自动跳回 ZyDrive，code 自己换成 Token，不用复制。如果浏览器没跳回，再从地址栏复制 code= 后面的值，粘贴回来点“换取 Token”。',
+      '打开 console.cloud.google.com，新建一个项目；“API 和服务”里启用 Google Drive API。',
+      '“凭据” → 创建凭据 → OAuth 客户端 ID，应用类型选“桌面应用”；OAuth 同意屏幕先把你自己的 Google 账号加为测试用户。',
+      '拿到 Client ID 和 Client Secret；Authorized redirect URIs 里加 http://localhost（不带端口，运行时用随机端口）。',
     ],
   },
   onedrive: {
     title: '去哪里拿 Client ID（Azure 门户 → 应用注册）',
     steps: [
-      '打开 portal.azure.com → Microsoft Entra ID → 应用注册 → 新注册，起个名字（例如 ZyDrive）。',
-      '“受支持的帐户类型”选“任何组织目录中的帐户和个人 Microsoft 帐户”，个人与工作 / 学校账号就都能用。',
+      '打开 portal.azure.com → Microsoft Entra ID → 应用注册 → 新注册，起个名字（例如 ZyDrive）；“受支持的帐户类型”选“任何组织目录中的帐户和个人 Microsoft 帐户”，个人与工作 / 学校账号就都能用。',
       '注册好后，左侧“身份验证”→ 添加平台 → 选“移动和桌面应用程序”，重定向 URI 填 http://localhost（不带端口，运行时用随机端口），点配置。桌面应用一般是公开客户端，没有 Secret 也可以授权；如果换取 Token 时报错缺少 Secret，再去“证书和密码”里新建一个客户端密码填回来。',
-      '左侧“API 权限”→ 添加权限 → Microsoft Graph → 委派的权限 → 勾选 Files.ReadWrite.All 和 offline_access（没有 offline_access 拿不到 Refresh Token），点“代表组织授予管理员同意”（个人账号可跳过）。',
-      '左侧“概述”里拿到“应用程序（客户端）ID”，填回来。',
-      '点“生成授权链接”，在浏览器里登录微软账号点允许；授权完浏览器会自动跳回 ZyDrive，code 自己换成 Token，不用复制。如果浏览器没跳回，再从地址栏复制 code= 后面的值，粘贴回来点“换取 Token”。',
+      '左侧“API 权限”→ 添加权限 → Microsoft Graph → 委派的权限 → 勾选 Files.ReadWrite.All 和 offline_access（没有 offline_access 拿不到 Refresh Token），点“代表组织授予管理员同意”（个人账号可跳过）；左侧“概述”里拿到“应用程序（客户端）ID”，填回来。',
     ],
   },
   box: {
     title: '去哪里拿 Client ID / Secret（Box 开发者控制台）',
     steps: [
-      '打开 app.box.com/developers/console，点 Create New App，选 Custom App，名字例如 ZyDrive。',
-      '应用类型选 User Authentication (OAuth 2.0)，不要选 Server Authentication（那是 JWT / 服务账号，走另一套）。',
-      '左侧 Configuration → OAuth 2.0 Redirect URI 里加一行 http://localhost:57103（带端口，固定端口 57103）。',
-      '同一页 Scopes 里勾选 Read and write all files and folders stored in Box（root_readwrite）。',
-      'Configuration 页拿到 Client ID 和 Client Secret，填回来。',
-      '点“生成授权链接”，在浏览器里登录 Box 点允许；授权完浏览器会自动跳回 ZyDrive，code 自己换成 Token，不用复制。如果浏览器没跳回，再从地址栏复制 code= 后面的值，粘贴回来点“换取 Token”。',
-      '注意：Box 换 Token 必须带 Client Secret，所以 Box 没有一键授权，只能用自己的应用。',
+      '打开 app.box.com/developers/console，点 Create New App，选 Custom App，名字例如 ZyDrive；应用类型选 User Authentication (OAuth 2.0)，不要选 Server Authentication（那是 JWT / 服务账号，走另一套）。',
+      '左侧 Configuration → OAuth 2.0 Redirect URI 里加一行 http://localhost:57103（带端口，固定端口 57103）；同一页 Scopes 里勾选 Read and write all files and folders stored in Box（root_readwrite）。',
+      'Configuration 页拿到 Client ID 和 Client Secret，填回来。注意：Box 换 Token 必须带 Client Secret，所以 Box 没有一键授权，只能用自己的应用。',
     ],
   },
   pcloud: {
     title: '去哪里拿 Client ID / Secret（pCloud 控制台）',
     steps: [
-      '打开 docs.pcloud.com，点 Create App（要先登录 pCloud 账号），名字例如 ZyDrive。',
-      'Redirect URIs 里加一行 http://localhost:57104（带端口，固定端口 57104）。',
-      '建好后拿到 Client ID 和 Client Secret，填回来。',
+      '打开 docs.pcloud.com，点 Create App（要先登录 pCloud 账号），名字例如 ZyDrive；Redirect URIs 里加一行 http://localhost:57104（带端口，固定端口 57104）。',
+      '建好后拿到 Client ID 和 Client Secret，填回来。注意：pCloud 换 Token 必须带 Client Secret，所以 pCloud 没有一键授权，只能用自己的应用。',
       '先选好账号所在区再生成链接：自动会先按美区授权；如果你的账号在欧洲，换 Token 时会失败，改选“欧洲”再重新生成链接。',
-      '点“生成授权链接”，在浏览器里登录 pCloud 点允许；授权完浏览器会自动跳回 ZyDrive，code 自己换成 Token，不用复制。如果浏览器没跳回，再从地址栏复制 code= 后面的值，粘贴回来点“换取 Token”。',
-      '注意：pCloud 换 Token 必须带 Client Secret，所以 pCloud 没有一键授权，只能用自己的应用。',
     ],
   },
 }
@@ -303,12 +297,48 @@ function OAuthCodeFlow({
 
 // “?”悬浮提示：鼠标悬停或键盘聚焦时在图标上方弹出说明气泡。
 // 气泡朝上弹：弹窗底部是操作栏，朝下弹会被挡住。
-function HelpTip({ text }: { text: string }) {
+// v0.53.0：Sidebar 的网盘区标题旁复用同一枚气泡。
+export function HelpTip({ text }: { text: string }) {
   return (
     <span className="help-tip" tabIndex={0} aria-label={text}>
       ?
       <span className="help-tip-bubble">{text}</span>
     </span>
+  )
+}
+
+// OwnAppSecretField — the "这个应用需要 Client Secret" checkbox +
+// secret input, shared by the three OAuth branches that take a
+// self-built app (Dropbox / Google Drive / OneDrive; v0.52.0: was
+// three copies). Only the secret field's label differs per
+// provider, so it comes in as a prop. The checkbox itself gets
+// the global Drime checkbox style from tokens.css.
+function OwnAppSecretField({
+  needSecret,
+  onNeedSecretChange,
+  clientSecret,
+  onClientSecretChange,
+  secretLabel,
+}: {
+  needSecret: boolean
+  onNeedSecretChange: (v: boolean) => void
+  clientSecret: string
+  onClientSecretChange: (v: string) => void
+  secretLabel: string
+}) {
+  return (
+    <>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
+        <input type="checkbox" checked={needSecret} onChange={(e) => onNeedSecretChange(e.target.checked)} />
+        这个应用需要 Client Secret
+      </label>
+      {needSecret && (
+        <div className="field">
+          <label>{secretLabel}</label>
+          <input className="input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => onClientSecretChange(e.target.value)} />
+        </div>
+      )}
+    </>
   )
 }
 
@@ -670,8 +700,8 @@ export default function AddMountDialog({
         {
           const p = prefix.trim().replace(/^\/+|\/+$/g, '')
           const b = bucket.trim()
-          if (p === b) return '桶内前缀不能就是桶名本身：前缀是桶里面的子文件夹，例如 photos/2024；想挂整个桶就把前缀留空。'
-          if (p.startsWith(`${b}/`)) return '桶内前缀不要把桶名再填一遍：前缀是桶里面的子文件夹，例如 photos/2024；想挂整个桶就把前缀留空。'
+          if (p === b) return '桶内前缀不能就是桶名本身。'
+          if (p.startsWith(`${b}/`)) return '前缀里不要再填桶名。'
         }
         if (!accessKey.trim() || !secretKey.trim()) return '请填 AccessKey 和 SecretKey。'
         return null
@@ -1205,6 +1235,7 @@ export default function AddMountDialog({
                 </li>
               ))}
             </ol>
+            <p className="muted" style={{ margin: '8px 0 0' }}>{OAUTH_JUMPBACK_NOTE}</p>
             <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => window.open('https://github.com/luckzk/zy-drive/blob/main/docs/oauth-apps/dropbox.md', '_blank', 'noopener')}>
               查看完整注册指南
             </button>
@@ -1213,16 +1244,13 @@ export default function AddMountDialog({
             <label>App key（就是 Client ID，必填）</label>
             <input className="input" autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} />
           </div>
-          <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
-            <input type="checkbox" checked={needSecret} onChange={(e) => setNeedSecret(e.target.checked)} />
-            这个应用需要 Client Secret
-          </label>
-          {needSecret && (
-            <div className="field">
-              <label>App secret（Client Secret，加密存在本机）</label>
-              <input className="input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
-            </div>
-          )}
+          <OwnAppSecretField
+            needSecret={needSecret}
+            onNeedSecretChange={setNeedSecret}
+            clientSecret={clientSecret}
+            onClientSecretChange={setClientSecret}
+            secretLabel="App secret（Client Secret，加密存在本机）"
+          />
           <p className="muted">桌面应用一般不需要填 Secret：建应用时打开“允许公共客户端”即可；如果换取 Token 时提示缺少 Secret，再勾上并填上 App secret。</p>
           <p className="muted">本次授权请求的权限：files.metadata.read、files.content.read、files.content.write、files.metadata.write、account_info.read（最后一项是容量显示要的，在应用的 Permissions 页勾选）。</p>
           <OAuthCodeFlow
@@ -1262,6 +1290,7 @@ export default function AddMountDialog({
                 </li>
               ))}
             </ol>
+            <p className="muted" style={{ margin: '8px 0 0' }}>{OAUTH_JUMPBACK_NOTE}</p>
             <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => window.open('https://github.com/luckzk/zy-drive/blob/main/docs/google-drive-own-app.md', '_blank', 'noopener')}>
               查看创建教程
             </button>
@@ -1270,16 +1299,13 @@ export default function AddMountDialog({
             <label>OAuth 客户端 ID（必填）</label>
             <input className="input" autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} />
           </div>
-          <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
-            <input type="checkbox" checked={needSecret} onChange={(e) => setNeedSecret(e.target.checked)} />
-            这个应用需要 Client Secret
-          </label>
-          {needSecret && (
-            <div className="field">
-              <label>客户端密钥（Client Secret，加密存在本机）</label>
-              <input className="input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
-            </div>
-          )}
+          <OwnAppSecretField
+            needSecret={needSecret}
+            onNeedSecretChange={setNeedSecret}
+            clientSecret={clientSecret}
+            onClientSecretChange={setClientSecret}
+            secretLabel="客户端密钥（Client Secret，加密存在本机）"
+          />
           <p className="muted">谷歌换取 Token 时要求 Secret，即使应用类型选了“桌面应用”也要填（2026-12-01 实测：不填会报 client_secret is missing）；建 OAuth 客户端时选“桌面应用”类型即可。</p>
           <p className="muted">本次授权请求的权限：https://www.googleapis.com/auth/drive（完整访问 Drive；需先在“API 和服务”里启用 Google Drive API）。</p>
           <OAuthCodeFlow
@@ -1321,6 +1347,7 @@ export default function AddMountDialog({
                 </li>
               ))}
             </ol>
+            <p className="muted" style={{ margin: '8px 0 0' }}>{OAUTH_JUMPBACK_NOTE}</p>
             <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => window.open('https://github.com/luckzk/zy-drive/blob/main/docs/oauth-apps/onedrive.md', '_blank', 'noopener')}>
               查看完整注册指南
             </button>
@@ -1329,16 +1356,13 @@ export default function AddMountDialog({
             <label>应用程序（客户端）ID（必填）</label>
             <input className="input" autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} />
           </div>
-          <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 12 }}>
-            <input type="checkbox" checked={needSecret} onChange={(e) => setNeedSecret(e.target.checked)} />
-            这个应用需要 Client Secret
-          </label>
-          {needSecret && (
-            <div className="field">
-              <label>Client Secret（加密存在本机）</label>
-              <input className="input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
-            </div>
-          )}
+          <OwnAppSecretField
+            needSecret={needSecret}
+            onNeedSecretChange={setNeedSecret}
+            clientSecret={clientSecret}
+            onClientSecretChange={setClientSecret}
+            secretLabel="Client Secret（加密存在本机）"
+          />
           <p className="muted">桌面应用一般不需要填 Secret：建应用时选“移动和桌面应用程序”平台即可；如果换取 Token 时提示缺少 Secret，再去“证书和密码”里新建一个客户端密码，勾上填回来。</p>
           <p className="muted">本次授权请求的权限：Files.ReadWrite.All、offline_access（没有 offline_access 拿不到 Refresh Token）。</p>
           <OAuthCodeFlow
@@ -1382,6 +1406,7 @@ export default function AddMountDialog({
                 </li>
               ))}
             </ol>
+            <p className="muted" style={{ margin: '8px 0 0' }}>{OAUTH_JUMPBACK_NOTE}</p>
             <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => window.open('https://github.com/luckzk/zy-drive/blob/main/docs/oauth-apps/box.md', '_blank', 'noopener')}>
               查看完整注册指南
             </button>
@@ -1438,6 +1463,7 @@ export default function AddMountDialog({
                 </li>
               ))}
             </ol>
+            <p className="muted" style={{ margin: '8px 0 0' }}>{OAUTH_JUMPBACK_NOTE}</p>
             <button className="btn btn-sm" style={{ marginTop: 8 }} onClick={() => window.open('https://github.com/luckzk/zy-drive/blob/main/docs/oauth-apps/pcloud.md', '_blank', 'noopener')}>
               查看完整注册指南
             </button>
@@ -1487,7 +1513,7 @@ export default function AddMountDialog({
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
       <div className={`dialog dialog-wide dialog-flex${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-        <h1>{reauthMount ? `重新授权：${reauthMount.displayName}` : '添加网盘'}</h1>
+        <h1>{reauthMount ? `${isOAuthProvider(reauthMount.provider) ? '重新授权' : '重新填写凭证'}：${reauthMount.displayName}` : '添加网盘'}</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
           {reauthMount
             ? `原地更新凭证：保存后还是这个网盘，同步任务、分组和缓存都在，不会新建一个盘。厂商是固定的（${chosen?.name ?? provider}）。`

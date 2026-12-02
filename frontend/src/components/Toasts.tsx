@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Toasts — top-right transient notifications (v0.13.0).
 //
-// One toast auto-dismisses after 5s. Hovering pauses the
+// One ok toast auto-dismisses after 5s. Hovering pauses the
 // countdown, mouse-leave resumes it (the remaining time is kept,
 // not restarted), the X button closes immediately, and several
-// toasts stack vertically. The host itself is pointer-events:
-// none so toasts never block clicks on the page underneath —
-// only the toast cards themselves receive pointer events.
+// toasts stack vertically. An error toast (tone 'error', v0.54.0)
+// never auto-dismisses and carries a red left edge + error icon,
+// so a failure reason stays on screen until the user closes it.
+// The host itself is pointer-events: none so toasts never block
+// clicks on the page underneath — only the toast cards themselves
+// receive pointer events.
 import { useEffect, useRef, useState } from 'react'
-import { IconClose } from './icons'
+import { IconAlert, IconClose } from './icons'
+
+// v0.54.0: Toast 分 tone——ok 是原来的深色 pill，5 秒自动消失；
+// error 用红色左沿 + 错误图标，且不自动消失（必须点 X 关掉，
+// 失败原因不能 5 秒后就无处可查）。调用方传第二个参数选 tone，
+// 不传默认 ok；旧的单参数调用全部仍是 ok，不用改。
+export type ToastTone = 'ok' | 'error'
 
 export interface ToastItem {
   id: number
   message: string
+  tone?: ToastTone
 }
 
 const TOAST_DURATION_MS = 5000
@@ -22,6 +32,7 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
   const remainingRef = useRef(TOAST_DURATION_MS)
   const startedAtRef = useRef(0)
   const [paused, setPaused] = useState(false)
+  const isError = toast.tone === 'error'
 
   const clearTimer = () => {
     if (timerRef.current !== null) {
@@ -36,13 +47,18 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
     timerRef.current = setTimeout(() => onDismiss(toast.id), ms)
   }
 
+  // Error toasts never auto-dismiss: the failure reason must stay
+  // on screen until the user closes it (v0.54.0). Ok toasts keep
+  // the 5s countdown, pausable on hover.
   useEffect(() => {
+    if (isError) return clearTimer
     startTimer(remainingRef.current)
     return clearTimer
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const onMouseEnter = () => {
+    if (isError) return
     // Pause: stop the clock and remember what's left.
     remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current))
     clearTimer()
@@ -50,6 +66,7 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
   }
 
   const onMouseLeave = () => {
+    if (isError) return
     // Resume from the remaining time, not from scratch.
     setPaused(false)
     startTimer(remainingRef.current)
@@ -57,12 +74,17 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
 
   return (
     <div
-      className="toast"
-      role="status"
+      className={`toast${isError ? ' toast-error' : ''}`}
+      role={isError ? 'alert' : 'status'}
       data-paused={paused ? 'true' : undefined}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
+      {isError && (
+        <span className="toast-icon" aria-hidden="true">
+          <IconAlert size={16} />
+        </span>
+      )}
       <span className="toast-msg">{toast.message}</span>
       <button className="toast-close" type="button" aria-label="关闭通知" onClick={() => onDismiss(toast.id)}>
         <IconClose size={14} />

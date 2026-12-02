@@ -12,14 +12,15 @@ import (
 // SaveTransfer persists a transfer. It implements transfer.Store.
 func (db *DB) SaveTransfer(t *domain.Transfer) error {
 	_, err := db.SQL.Exec(`INSERT INTO transfers
-		(id, kind, job_id, run_id, src_mount, src_ref, dst_mount, dst_ref,
+		(id, kind, job_id, run_id, src_mount, src_ref, dst_mount, dst_ref, display_name,
 		 size, done, status, speed_bps, retries, error, session_id, delete_source,
 		 done_parts, total_parts, part_size, resumed_bytes, resumed, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 		kind=excluded.kind, job_id=excluded.job_id, run_id=excluded.run_id,
 		src_mount=excluded.src_mount, src_ref=excluded.src_ref,
 		dst_mount=excluded.dst_mount, dst_ref=excluded.dst_ref,
+		display_name=excluded.display_name,
 		size=excluded.size, done=excluded.done, status=excluded.status,
 		speed_bps=excluded.speed_bps, retries=excluded.retries,
 		error=excluded.error, session_id=excluded.session_id,
@@ -28,7 +29,7 @@ func (db *DB) SaveTransfer(t *domain.Transfer) error {
 		part_size=excluded.part_size, resumed_bytes=excluded.resumed_bytes,
 		resumed=excluded.resumed,
 		updated_at=excluded.updated_at`,
-		t.ID, string(t.Kind), t.JobID, t.RunID, t.SrcMount, t.SrcRef, t.DstMount, t.DstRef,
+		t.ID, string(t.Kind), t.JobID, t.RunID, t.SrcMount, t.SrcRef, t.DstMount, t.DstRef, t.DisplayName,
 		t.Size, t.Done, string(t.Status), t.SpeedBps, t.Retries, t.Error, t.SessionID, boolToInt(t.DeleteSource),
 		t.DoneParts, t.TotalParts, t.PartSize, t.ResumedBytes, boolToInt(t.Resumed),
 		t.CreatedAt.UTC().Format(time.RFC3339), t.UpdatedAt.UTC().Format(time.RFC3339))
@@ -38,7 +39,7 @@ func (db *DB) SaveTransfer(t *domain.Transfer) error {
 // LoadTransfers returns transfers in the given status.
 func (db *DB) LoadTransfers(status domain.TransferStatus) ([]*domain.Transfer, error) {
 	rows, err := db.SQL.Query(`SELECT id, kind, job_id, run_id, src_mount, src_ref,
-		dst_mount, dst_ref, size, done, status, speed_bps, retries, error, session_id, delete_source,
+		dst_mount, dst_ref, display_name, size, done, status, speed_bps, retries, error, session_id, delete_source,
 		done_parts, total_parts, part_size, resumed_bytes, resumed,
 		created_at, updated_at FROM transfers WHERE status = ? ORDER BY created_at ASC`,
 		string(status))
@@ -53,7 +54,7 @@ func (db *DB) LoadTransfers(status domain.TransferStatus) ([]*domain.Transfer, e
 // died, so the queue can mark them interrupted on startup.
 func (db *DB) LoadInterrupted() ([]*domain.Transfer, error) {
 	rows, err := db.SQL.Query(`SELECT id, kind, job_id, run_id, src_mount, src_ref,
-		dst_mount, dst_ref, size, done, status, speed_bps, retries, error, session_id, delete_source,
+		dst_mount, dst_ref, display_name, size, done, status, speed_bps, retries, error, session_id, delete_source,
 		done_parts, total_parts, part_size, resumed_bytes, resumed,
 		created_at, updated_at FROM transfers WHERE status IN ('running','queued') ORDER BY created_at ASC`)
 	if err != nil {
@@ -70,7 +71,7 @@ func scanTransfers(rows *sql.Rows) ([]*domain.Transfer, error) {
 		var kind, status, createdAt, updatedAt string
 		var deleteSource, resumed int
 		if err := rows.Scan(&t.ID, &kind, &t.JobID, &t.RunID, &t.SrcMount, &t.SrcRef,
-			&t.DstMount, &t.DstRef, &t.Size, &t.Done, &status, &t.SpeedBps, &t.Retries,
+			&t.DstMount, &t.DstRef, &t.DisplayName, &t.Size, &t.Done, &status, &t.SpeedBps, &t.Retries,
 			&t.Error, &t.SessionID, &deleteSource,
 			&t.DoneParts, &t.TotalParts, &t.PartSize, &t.ResumedBytes, &resumed,
 			&createdAt, &updatedAt); err != nil {

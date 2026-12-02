@@ -156,6 +156,11 @@ type SharedItem struct {
 	URL       string
 	ExpiresAt time.Time // zero = no expiry reported
 	IsDir     bool
+	// HasPassword reports the link needs a password to open
+	// (v0.53.0). Only drivers whose list API reports it set
+	// this (Dropbox link_permissions.require_password); the
+	// rest leave it false — "not reported", never "no password".
+	HasPassword bool
 }
 
 // ShareLister is the optional interface for listing every shared

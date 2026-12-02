@@ -830,6 +830,11 @@ func (p *Provider) ListShares(ctx context.Context) ([]storage.SharedItem, error)
 		PathLower string  `json:"path_lower"`
 		URL       string  `json:"url"`
 		Expires   *string `json:"expires,omitempty"`
+		// link_permissions.require_password (v0.53.0): the link
+		// needs a password to open. Absent = not reported.
+		LinkPermissions *struct {
+			RequirePassword bool `json:"require_password"`
+		} `json:"link_permissions,omitempty"`
 	}
 	var out []storage.SharedItem
 	var cursor string
@@ -859,6 +864,9 @@ func (p *Provider) ListShares(ctx context.Context) ([]storage.SharedItem, error)
 				Name:  l.Name,
 				URL:   l.URL,
 				IsDir: l.Tag == "folder",
+			}
+			if l.LinkPermissions != nil {
+				item.HasPassword = l.LinkPermissions.RequirePassword
 			}
 			if l.Expires != nil && *l.Expires != "" {
 				if exp, err := time.Parse(time.RFC3339, *l.Expires); err == nil {

@@ -445,6 +445,11 @@ var migrations = []string{
 		path TEXT NOT NULL DEFAULT '',
 		updated_at TEXT NOT NULL
 	)`,
+	// v57 (2026-12-01, v0.53.0 transfer display name): the file
+	// name shown in the transfer dock, so rows read as names
+	// instead of IDs / paths (see domain.Transfer.DisplayName).
+	// Old rows keep "" and the UI falls back to the ref.
+	`ALTER TABLE transfers ADD COLUMN display_name TEXT NOT NULL DEFAULT ''`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

@@ -4,17 +4,18 @@
 // ListFavorites; valid=false means the live Stat proved the
 // file gone ("原文件已不在") — the row is greyed, offers only
 // "移除", and the header offers one-click cleanup when any
-// invalid row exists. Clicking a valid row jumps to the file's
-// mount / directory and selects it; the "打开" button opens the
-// file itself (previewable files in the fullscreen overlay, the
-// rest in the system app).
+// invalid row exists. Clicking a valid row opens the file
+// itself (previewable files in the fullscreen overlay, the
+// rest in the system app) — the same as Recents (v0.53.0);
+// "所在位置" in the actions column jumps to its directory
+// instead. The "打开" button does the same as clicking the row.
 import { useEffect, useMemo, useState } from 'react'
 import type { FavoriteItem, Mount } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatTime } from '../lib/format'
 import { parentDirOf, type LocateTarget } from '../lib/locate'
 import { Skeleton } from '../components/motion'
-import { FileTypeIcon } from '../components/icons'
+import { FileTypeIcon, IconFolder, IconOpenExternal, IconTrash } from '../components/icons'
 import StarButton from '../components/StarButton'
 
 export default function FavoritesPage({
@@ -92,7 +93,8 @@ export default function FavoritesPage({
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
         <h1 style={{ margin: 0 }}>收藏</h1>
-        {items && <span className="muted" style={{ fontSize: 13 }}>共 {items.length} 个</span>}
+        {/* v0.53.0：四页页眉统一成“共 N 条”。 */}
+        {items && <span className="muted" style={{ fontSize: 13 }}>共 {items.length} 条</span>}
         <span style={{ flex: 1 }} />
         {hasInvalid && (
           <button className="btn btn-sm" disabled={busyRef !== null} onClick={() => void cleanupInvalid()}>
@@ -101,7 +103,7 @@ export default function FavoritesPage({
         )}
       </div>
       <p className="muted" style={{ fontSize: 13, margin: '0 0 12px' }}>
-        收藏只记在这台电脑上，不同步到网盘。文件改名或被删之后，失效的会标出来，可以一键清理。
+        只保存在这台电脑上，不同步到网盘；失效的可一键清理。
       </p>
 
       {loading ? (
@@ -143,7 +145,9 @@ export default function FavoritesPage({
                     className={item.valid ? undefined : 'gone'}
                     style={{ cursor: item.valid ? 'pointer' : 'default' }}
                     onClick={() => {
-                      if (item.valid) onLocate({ mountId: item.mountId, ref: item.ref, path: item.path, isDir: item.isDir }, false)
+                      // v0.53.0：点行打开文件（与最近页一致），
+                      // 不再跳到所在目录。
+                      if (item.valid) onLocate({ mountId: item.mountId, ref: item.ref, path: item.path, isDir: item.isDir }, true)
                     }}
                   >
                     <td>
@@ -173,16 +177,30 @@ export default function FavoritesPage({
                         <>
                           <StarButton faved onToggle={() => void removeOne(item)} />{' '}
                           <button
-                            className="btn btn-sm"
+                            className="icon-btn"
+                            title="打开"
+                            aria-label="打开"
                             disabled={busyRef !== null}
                             onClick={() => onLocate({ mountId: item.mountId, ref: item.ref, path: item.path, isDir: item.isDir }, true)}
                           >
-                            打开
+                            <IconOpenExternal size={18} />
+                          </button>{' '}
+                          {/* v0.53.0：“所在位置”按钮（最近页已
+                              有，收藏页补上）——点行不再跳目录，
+                              跳目录走这个按钮。 */}
+                          <button
+                            className="icon-btn"
+                            title="所在位置"
+                            aria-label="所在位置"
+                            disabled={busyRef !== null}
+                            onClick={() => onLocate({ mountId: item.mountId, ref: item.ref, path: item.path, isDir: item.isDir }, false)}
+                          >
+                            <IconFolder size={18} />
                           </button>
                         </>
                       ) : (
-                        <button className="btn btn-sm" disabled={busyRef !== null} onClick={() => void removeOne(item)}>
-                          移除
+                        <button className="icon-btn" title="移除" aria-label="移除" disabled={busyRef !== null} onClick={() => void removeOne(item)}>
+                          <IconTrash size={18} />
                         </button>
                       )}
                     </td>

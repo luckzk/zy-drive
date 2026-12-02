@@ -137,6 +137,10 @@ type SharedFile struct {
 	URL       string `json:"url"`
 	ExpiresAt string `json:"expiresAt,omitempty"` // RFC3339, "" = no expiry reported
 	IsDir     bool   `json:"isDir"`
+	// HasPassword (v0.53.0): the link needs a password to open.
+	// False means "not reported" — only Dropbox reports it;
+	// pCloud's list API has no password field at all.
+	HasPassword bool `json:"hasPassword,omitempty"`
 }
 
 // ListShares lists every shared link on one mount. Only mounts
@@ -163,7 +167,7 @@ func (a *App) ListShares(ctx context.Context, mountID string) ([]SharedFile, err
 	}
 	out := make([]SharedFile, 0, len(items))
 	for _, it := range items {
-		sf := SharedFile{Ref: it.Ref, Name: it.Name, URL: it.URL, IsDir: it.IsDir}
+		sf := SharedFile{Ref: it.Ref, Name: it.Name, URL: it.URL, IsDir: it.IsDir, HasPassword: it.HasPassword}
 		if !it.ExpiresAt.IsZero() {
 			sf.ExpiresAt = it.ExpiresAt.Format(time.RFC3339)
 		}

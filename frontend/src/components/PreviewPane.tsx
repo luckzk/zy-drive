@@ -23,6 +23,7 @@ import type { Node } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize } from '../lib/format'
 import { extOf, renderMarkdownSafe, tierOf, usePreviewSource } from './previewShared'
+import { Skeleton } from './motion'
 
 // revealLabel is the OS-appropriate wording for "show in the
 // system file manager": the desktop runs on the user's machine,
@@ -41,7 +42,6 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
   const source = usePreviewSource(mountID, node.ref, tier, retry)
   const [mediaFailed, setMediaFailed] = useState(false)
   const [opening, setOpening] = useState(false)
-  const [openedMsg, setOpenedMsg] = useState<string | null>(null)
   // System-open / reveal failures surface here (the preview
   // source itself is fine — the file just wouldn't open).
   const [openError, setOpenError] = useState<string | null>(null)
@@ -65,15 +65,15 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
   // not poison the next file's player.
   useEffect(() => {
     setMediaFailed(false)
-    setOpenedMsg(null)
   }, [node.ref])
 
   const openSystem = async () => {
     setOpening(true)
-    setOpenedMsg(null)
     try {
-      const path = await api.openWithSystemApp(mountID, node.ref)
-      setOpenedMsg(`已用系统应用打开（缓存副本：${path.split('/').pop() ?? ''}）。`)
+      await api.openWithSystemApp(mountID, node.ref)
+      // v0.52.0: 成功走右上角 Toast（与“在 Finder 中显示”、
+      // 全屏浮层同一路），不再留行内灰字、也不写缓存副本路径。
+      onToast?.(`已用系统应用打开 ${node.name}。`)
     } catch (e) {
       setOpenError(friendlyError(e))
     } finally {
@@ -83,7 +83,6 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
 
   const reveal = async () => {
     setOpening(true)
-    setOpenedMsg(null)
     try {
       await api.revealInFinder(mountID, node.ref)
       // v0.13.0: this confirmation is a top-right toast now, not
@@ -114,7 +113,11 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
   return (
     <div style={{ marginTop: 16 }}>
       <p style={{ margin: '0 0 8px', fontSize: 13 }}>预览</p>
-      {source.status === 'loading' && <p className="muted">正在加载预览…</p>}
+      {source.status === 'loading' && (
+        <div aria-label="正在加载预览">
+          <Skeleton height={240} />
+        </div>
+      )}
       {source.status === 'error' && (
         <>
           <div className="error-box">{source.error}</div>
@@ -161,8 +164,12 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
               {systemButtons}
             </>
           )}
+          {/* v0.53.0：音频也包一层 240px 高容器，与图片/视频/
+              PDF/文本同一高度，换文件类型时面板高度不再跳。 */}
           {tier === 'audio' && url && !mediaFailed && (
-            <audio src={url} controls preload="metadata" style={{ width: '100%' }} onError={() => setMediaFailed(true)} />
+            <div style={{ height: 240, display: 'flex', alignItems: 'center' }}>
+              <audio src={url} controls preload="metadata" style={{ width: '100%' }} onError={() => setMediaFailed(true)} />
+            </div>
           )}
           {tier === 'audio' && url && mediaFailed && (
             <>
@@ -209,12 +216,6 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
               {systemButtons}
             </>
           )}
-          {(tier === 'video' || tier === 'audio') && url && !mediaFailed && (
-            <p className="muted" style={{ marginTop: 8 }}>
-              流式播放中：边下边播，没有先下载完整文件。
-            </p>
-          )}
-          {openedMsg && <p className="muted">{openedMsg}</p>}
         </>
       )}
     </div>

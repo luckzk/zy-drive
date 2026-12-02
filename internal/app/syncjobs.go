@@ -37,16 +37,6 @@ func EffectiveDstRef(job *domain.SyncJob) string {
 }
 
 // dstTargetDefaulted reports whether the job's target is the
-// Copy-mode default (nothing picked, the current folder stands
-// in). Only then does PreviewJob scan the target shallowly — an
-// explicitly picked target still gets the full recursive scan.
-func dstTargetDefaulted(job *domain.SyncJob) bool {
-	if job == nil || job.Direction != domain.DirectionCopy {
-		return false
-	}
-	return strings.TrimSpace(job.DstRef) == "" && strings.TrimSpace(job.DstCurrentRef) != ""
-}
-
 // PreviewJob scans both sides of a sync job and returns the plan for
 // user confirmation. It never deletes or uploads anything.
 // Mirror and bidirectional plans may contain deletions; the UI must
@@ -59,15 +49,18 @@ func dstTargetDefaulted(job *domain.SyncJob) bool {
 // the target file that matters.
 //
 // A Copy job whose target was never picked scans its default
-// target differently again: the target is the right pane's
-// current folder (EffectiveDstRef), and only that folder's top
-// level is listed (ScanShallow) — no deep walk of a folder the
-// user is merely browsing. A source file nested under a
-// subfolder then has no target counterpart and plans as a fresh
-// upload even when an identical copy sits there already; the
-// preview says so, and the run uploads it (Copy never deletes,
-// so nothing is lost). An explicitly picked target is scanned
-// in full, exactly as before.
+// target in full, like every other direction (v0.53.0): the
+// target is the right pane's current folder (EffectiveDstRef),
+// and the whole tree is compared recursively — a source file
+// nested under a subfolder now finds its identical target
+// counterpart instead of planning as a fresh upload. The old
+// shallow scan (v0.33.0, ScanShallow, one level only) traded
+// that correctness for speed; the preview text itself was the
+// evidence it was wrong. Trade-off, stated plainly: previewing
+// a Copy job into a huge browsed folder is now slower, because
+// the target tree is walked in full. Correctness of the plan
+// wins — Copy never deletes, but a spurious re-upload of every
+// nested file is not a plan the user can trust.
 func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, error) {
 	src, err := a.ProviderFor(job.SrcMount)
 	if err != nil {
@@ -121,14 +114,6 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 		// not be listed, compared, or (Mirror) proposed for
 		// deletion.
 		dstSnap, err = sync.ScanTargetForFile(ctx, dst, dstRef, singleFileSnapName(srcSnap, job.SrcRef))
-		if err != nil {
-			return nil, fmt.Errorf("app: preview scan target: %w", err)
-		}
-	} else if dstTargetDefaulted(job) {
-		// Copy into the folder being browsed (nothing picked):
-		// one level only — no deep walk of a folder the user
-		// is merely standing in.
-		dstSnap, err = sync.ScanShallow(ctx, dst, dstRef)
 		if err != nil {
 			return nil, fmt.Errorf("app: preview scan target: %w", err)
 		}

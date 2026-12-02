@@ -1054,7 +1054,9 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 // pass it back to RevokeShare or Browse. ExpiresAt stays zero:
 // pCloud links carry no expiry unless a short link was made
 // with one (ZyDrive never does), and a top-level expires is
-// filled only when the API actually reports one.
+// filled only when the API actually reports one. HasPassword
+// stays false: listpublinks reports no password field at all
+// (v0.53.0) — the UI must not claim "no password" for pCloud.
 func (p *Provider) ListShares(ctx context.Context) ([]storage.SharedItem, error) {
 	var list struct {
 		pcloudError

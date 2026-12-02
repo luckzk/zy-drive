@@ -114,6 +114,14 @@ func (a *App) Copy(ctx context.Context, srcMount, srcRef, dstMount, dstRef strin
 		SrcMount: srcMount, SrcRef: srcRef,
 		DstMount: dstMount, DstRef: dstRef,
 	}
+	// DisplayName is best-effort (v0.53.0): the source node name
+	// for the dock title; a Stat failure leaves it empty and
+	// the UI falls back to the ref.
+	if src, err := a.ProviderFor(srcMount); err == nil {
+		if node, err := src.Stat(ctx, srcRef); err == nil {
+			t.DisplayName = node.Name
+		}
+	}
 	if err := a.Queue.Enqueue(t); err != nil {
 		return nil, err
 	}
@@ -131,12 +139,14 @@ type BatchResult struct {
 
 // batchEntry is one file resolved from the user's selection: the
 // provider ref to read, the path relative to the selection root
-// (so a folder keeps its structure at the destination), and the
-// size when the driver knows it (-1 becomes 0 at enqueue time).
+// (so a folder keeps its structure at the destination), the size
+// when the driver knows it (-1 becomes 0 at enqueue time), and
+// the file name for the transfer dock title (v0.53.0).
 type batchEntry struct {
 	srcRef string
 	rel    string
 	size   int64
+	name   string
 }
 
 // BatchDownload enqueues one download transfer per selected file
@@ -172,7 +182,8 @@ func (a *App) BatchDownload(ctx context.Context, mountID string, refs []string, 
 			Kind:     domain.TransferDownload,
 			SrcMount: mountID, SrcRef: e.srcRef,
 			DstMount: domain.LocalMountID, DstRef: dstPath,
-			Size: max(int64(0), e.size),
+			DisplayName: e.name,
+			Size:        max(int64(0), e.size),
 		}
 		if err := a.Queue.Enqueue(t); err != nil {
 			res.Skipped = append(res.Skipped, UploadSkipped{Path: e.srcRef, Reason: queueSkippedReason("transfer", e.srcRef, err)})
@@ -219,7 +230,8 @@ func (a *App) BatchCopy(ctx context.Context, srcMount string, refs []string, dst
 			Kind:     domain.TransferCopy,
 			SrcMount: srcMount, SrcRef: e.srcRef,
 			DstMount: dstMount, DstRef: dst,
-			Size: max(int64(0), e.size),
+			DisplayName: e.name,
+			Size:        max(int64(0), e.size),
 		}
 		if err := a.Queue.Enqueue(t); err != nil {
 			res.Skipped = append(res.Skipped, UploadSkipped{Path: e.srcRef, Reason: queueSkippedReason("transfer", e.srcRef, err)})
@@ -228,6 +240,52 @@ func (a *App) BatchCopy(ctx context.Context, srcMount string, refs []string, dst
 		res.Transfers = append(res.Transfers, t)
 	}
 	return res, nil
+}
+
+// CancelTransfer cancels one queued or running transfer (v0.53.0).
+// A running (or paused) transfer stops through the worker's
+// context — runOne marks it cancelled when the executor returns;
+// a queued one is marked cancelled directly so the worker never
+// picks it up. Finished transfers (completed / failed / cancelled /
+// interrupted) cannot be cancelled.
+func (a *App) CancelTransfer(ctx context.Context, id string) (*domain.Transfer, error) {
+	t, ok := a.Queue.Get(id)
+	if !ok {
+		return nil, fmt.Errorf("app: 找不到这个传输任务")
+	}
+	switch t.Status {
+	case domain.TransferRunning, domain.TransferPaused:
+		if a.Worker == nil {
+			return nil, fmt.Errorf("app: 传输服务未启动，无法取消")
+		}
+		a.Worker.Cancel(id)
+		// The cancellation is asynchronous: runOne marks the
+		// transfer cancelled once the executor notices the
+		// context. Wait (bounded, 2s) so the returned row
+		// reflects the outcome instead of still saying
+		// "running" — the dock re-polls anyway, this just
+		// makes the first refresh honest.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cur, ok := a.Queue.Get(id); ok && cur.Status != domain.TransferRunning && cur.Status != domain.TransferPaused {
+				return cur, nil
+			}
+			select {
+			case <-ctx.Done():
+				cur, _ := a.Queue.Get(id)
+				return cur, nil
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	case domain.TransferQueued:
+		if err := a.Queue.SetStatus(id, domain.TransferCancelled, "已取消"); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("app: 这个传输已经结束，不能取消")
+	}
+	t2, _ := a.Queue.Get(id)
+	return t2, nil
 }
 
 // RetryTransfer re-queues one failed/cancelled/interrupted transfer.
@@ -289,7 +347,7 @@ func (a *App) expandBatchRefs(ctx context.Context, src storage.Provider, refs []
 			continue
 		}
 		if !node.IsDir {
-			entries = append(entries, batchEntry{srcRef: node.Ref, rel: node.Name, size: node.Size})
+			entries = append(entries, batchEntry{srcRef: node.Ref, rel: node.Name, size: node.Size, name: node.Name})
 			continue
 		}
 		prefix := node.Name
@@ -316,7 +374,7 @@ func (a *App) expandBatchDir(ctx context.Context, src storage.Provider, dir doma
 			a.expandBatchDir(ctx, src, ch, rel, entries, skipped, kind, tag)
 			continue
 		}
-		*entries = append(*entries, batchEntry{srcRef: ch.Ref, rel: rel, size: ch.Size})
+		*entries = append(*entries, batchEntry{srcRef: ch.Ref, rel: rel, size: ch.Size, name: ch.Name})
 	}
 }
 
@@ -495,7 +553,8 @@ func (a *App) queueUpload(m *domain.Mount, dirRef, localPath, rel string, size i
 		Kind:     domain.TransferUpload,
 		SrcMount: domain.LocalMountID, SrcRef: localPath,
 		DstMount: m.ID, DstRef: joinRef(dirRef, rel),
-		Size: size,
+		DisplayName: filepath.Base(localPath),
+		Size:        size,
 	}
 	if err := a.Queue.Enqueue(t); err != nil {
 		res.Skipped = append(res.Skipped, UploadSkipped{Path: localPath, Reason: queueSkippedReason("transfer", localPath, err)})

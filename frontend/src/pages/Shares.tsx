@@ -17,7 +17,7 @@ import type { Mount, SharedFile } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatTime } from '../lib/format'
 import { Skeleton, useClosing } from '../components/motion'
-import { FileTypeIcon } from '../components/icons'
+import { FileTypeIcon, IconCopy, IconXLine } from '../components/icons'
 
 // SharedFile.isDir is a plain boolean in mygo.ts (no pointer),
 // so the icon call is direct.
@@ -29,10 +29,16 @@ function isExpired(s: SharedFile): boolean {
 
 export default function SharesPage({
   mounts,
+  mountsLoading,
   selectedMountId,
   onToast,
+  onAddMount,
+  onGoBrowse,
 }: {
   mounts: Mount[]
+  // v0.53.0：App 启动时 mounts 初始是 []，先渲染骨架而不是
+  // 错误的空态（见下面的渲染顺序）。
+  mountsLoading: boolean
   // Page-local selection, owned by App (the Sidebar lives
   // outside this page, so the state has to sit one level up;
   // it never touches the browse activeMountId). Null = take
@@ -40,6 +46,10 @@ export default function SharesPage({
   // App.handleSelectMount — this page only reads it.
   selectedMountId: string | null
   onToast: (message: string) => void
+  // v0.53.0：空态里的下一步——添加网盘（设置页同款入口）、
+  // 去文件浏览（跳到当前盘生成分享）。
+  onAddMount: () => void
+  onGoBrowse: (mountId: string) => void
 }) {
   // Only mounts whose driver implements storage.ShareLister
   // (Caps.supportsShareList — Dropbox and pCloud only) appear
@@ -135,13 +145,32 @@ export default function SharesPage({
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
         <h1 style={{ margin: 0 }}>分享</h1>
         <span style={{ flex: 1 }} />
-        {selected && <span className="muted" style={{ fontSize: 13 }}>{selected.displayName}</span>}
+        {/* v0.53.0：页眉统一成“盘名 · 共 N 条”。加载中还没数
+            字，只显示盘名。 */}
+        {selected && (
+          <span className="muted" style={{ fontSize: 13 }}>
+            {selected.displayName}
+            {shares !== null ? ` · 共 ${shares.length} 条` : ''}
+          </span>
+        )}
       </div>
 
-      {supported.length === 0 ? (
+      {/* v0.53.0：mounts 还在加载时先渲染骨架——App 启动时
+          mounts 初始是 []，旧顺序会先闪一下“还没有支持列出
+          分享的网盘”的错误空态。 */}
+      {mountsLoading ? (
+        <div style={{ display: 'grid', gap: 8 }}>
+          {[0, 1, 2, 3].map((i) => (
+            <Skeleton key={i} height={36} />
+          ))}
+        </div>
+      ) : supported.length === 0 ? (
         <div className="empty">
           <h2>还没有支持列出分享的网盘</h2>
-          <p>目前只有 Dropbox 和 pCloud 支持在这里列出全部分享链接。其他网盘的分享链接可以在文件详情里查看和撤销。</p>
+          <p>目前只有 Dropbox 和 pCloud 支持在这里列出全部分享链接。支持分享的网盘可以在文件详情里查看和撤销。</p>
+          <button className="btn-primary" onClick={onAddMount}>
+            添加网盘
+          </button>
         </div>
       ) : loading ? (
         <div style={{ display: 'grid', gap: 8 }}>
@@ -160,6 +189,12 @@ export default function SharesPage({
         <div className="empty">
           <h2>这个网盘还没有分享</h2>
           <p>在文件浏览里选中文件、点详情中的“生成分享链接”，分享就会出现在这里。</p>
+          {/* v0.53.0：空态的下一步——直接跳到当前盘。 */}
+          {selected && (
+            <button className="btn-primary" onClick={() => onGoBrowse(selected.id)}>
+              去文件浏览
+            </button>
+          )}
         </div>
       ) : (
         shares && (
@@ -198,16 +233,25 @@ export default function SharesPage({
                       </a>
                     </td>
                     <td>
+                      {/* v0.53.0：带密码标记——后端 hasPassword
+                          字段（Dropbox 的 link_permissions；
+                          没上报的盘不显示，绝不凭空断言“无密
+                          码”）。 */}
                       <span className={`badge ${expired ? 'badge-red' : 'badge-green'}`}>{expired ? '已过期' : '有效'}</span>
+                      {s.hasPassword && (
+                        <span className="badge" style={{ marginLeft: 4 }}>
+                          带密码
+                        </span>
+                      )}
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>{s.expiresAt ? formatTime(s.expiresAt) : '—'}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      <button className="btn btn-sm" onClick={() => void handleCopy(s)}>
-                        复制链接
+                      <button className="icon-btn" title="复制链接" aria-label="复制链接" onClick={() => void handleCopy(s)}>
+                        <IconCopy size={18} />
                       </button>{' '}
                       {selected?.caps.supportsRevokeShare && (
-                        <button className="btn btn-sm" onClick={() => openConfirm(s)}>
-                          撤销
+                        <button className="icon-btn" title="撤销" aria-label="撤销" onClick={() => openConfirm(s)}>
+                          <IconXLine size={18} />
                         </button>
                       )}
                     </td>

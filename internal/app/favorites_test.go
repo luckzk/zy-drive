@@ -129,3 +129,42 @@ func TestFavoritesAndRecentsLocal(t *testing.T) {
 		t.Fatalf("IsFavorite after Unfavorite of a gone file: want false")
 	}
 }
+
+// TestRemoveRecentSingle (v0.53.0): one row can be removed
+// without touching the others; removing a row that is not
+// there is a no-op, not an error.
+func TestRemoveRecentSingle(t *testing.T) {
+	dst := t.TempDir()
+	a := newTestApp(t)
+	ctx := context.Background()
+	m, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "本地目标", Provider: domain.ProviderLocal, LocalPath: dst,
+	})
+	if err != nil {
+		t.Fatalf("AddMountWithCredentials(local): %v", err)
+	}
+	writeTestFile(t, filepath.Join(dst, "a.txt"), "hello")
+	writeTestFile(t, filepath.Join(dst, "b.txt"), "world")
+	if err := a.RecordRecent(ctx, m.ID, "a.txt", "a.txt", "open", 5, false); err != nil {
+		t.Fatalf("RecordRecent a.txt: %v", err)
+	}
+	if err := a.RecordRecent(ctx, m.ID, "b.txt", "b.txt", "open", 5, false); err != nil {
+		t.Fatalf("RecordRecent b.txt: %v", err)
+	}
+	recents, err := a.ListRecents(ctx)
+	if err != nil || len(recents) != 2 {
+		t.Fatalf("ListRecents before remove: %d items err=%v, want 2", len(recents), err)
+	}
+	if err := a.RemoveRecent(ctx, m.ID, recents[0].Ref); err != nil {
+		t.Fatalf("RemoveRecent: %v", err)
+	}
+	recents, err = a.ListRecents(ctx)
+	if err != nil || len(recents) != 1 {
+		t.Fatalf("ListRecents after remove: %d items err=%v, want 1", len(recents), err)
+	}
+	// Removing the same row again, and a row that never
+	// existed, must not error.
+	if err := a.RemoveRecent(ctx, m.ID, "a.txt"); err != nil {
+		t.Fatalf("RemoveRecent of a missing row: %v", err)
+	}
+}

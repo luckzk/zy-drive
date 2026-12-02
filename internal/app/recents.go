@@ -127,6 +127,20 @@ func (a *App) ListRecents(ctx context.Context) ([]RecentItem, error) {
 	return out, nil
 }
 
+// RemoveRecent deletes one recent row (v0.53.0). ref is the
+// stored ref ListRecents returned — no derivation needed.
+// Removing a row that is not there is a no-op, not an error.
+func (a *App) RemoveRecent(ctx context.Context, mountID, ref string) error {
+	if a.DB == nil {
+		return fmt.Errorf("app: 本地数据库不可用")
+	}
+	if _, err := a.DB.DeleteRecents([]cache.Recent{{MountID: mountID, Ref: ref}}); err != nil {
+		log.Printf("recents: remove mount=%s ref=%s: %v", mountID, ref, err)
+		return fmt.Errorf("app: 移除最近文件失败，请重试")
+	}
+	return nil
+}
+
 // CleanupInvalidRecents deletes every recent row whose file is
 // provably gone (ListRecents marks them Valid=false) and
 // returns how many were removed.

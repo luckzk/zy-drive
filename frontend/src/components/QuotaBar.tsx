@@ -38,7 +38,7 @@ export default function QuotaBar({ quota, compact = false }: { quota: MountQuota
   if (quota.unlimited) {
     return (
       <div className="quota-text" title={compact ? 'S3 / R2 没有配额接口' : undefined}>
-        {compact ? '容量：不限量' : '容量：不限量（S3 / R2 没有配额接口）'}
+        {compact ? '不限量' : '容量：不限量（S3 / R2 没有配额接口）'}
       </div>
     )
   }

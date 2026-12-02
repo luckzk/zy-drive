@@ -16,25 +16,27 @@
 //     Caps says the provider supports it — present when
 //     supported, hidden otherwise, never greyed-out and dead.
 //     Only rows with real data are shown: nothing is invented
-//     and nothing gets a placeholder.
+//     and nothing gets a placeholder. The capabilities row only
+//     lists capabilities that have a block on this page
+//     (versions / share / presigned link, v0.53.0).
 // The overlay panel reuses these with dark CSS variables
 // (.preview-info in tokens.css), so the markup stays single-source.
 import { useEffect, useState } from 'react'
 import type { Caps, Mount, Node, ShareLink } from '../mygo'
 import { api, friendlyError } from '../api/client'
-import { formatSize, formatTime } from '../lib/format'
+import { formatSize, formatTime, mimeLabel } from '../lib/format'
 
-function capsList(caps: Caps): string[] {
+// "支持的能力"只列本页确实有对应区块/操作的能力
+// （v0.53.0）：历史版本、分享链接、预签名直链——且可见条件
+// 与各自区块完全一致（版本/直链只对文件，分享在 Box/pCloud/
+// MEGA 的文件夹上不显示）。服务端加密、存储类型、服务端搜
+// 索、增量同步、缩略图、断点续传这些没有对应区块的，不再列
+// 在这里——列出来点不了，还自相矛盾。
+function capsList(caps: Caps, node: Node, provider: string): string[] {
   const out: string[] = []
-  if (caps.supportsVersions) out.push('历史版本')
-  if (caps.supportsShare) out.push('分享链接')
-  if (caps.supportsEncryption) out.push('服务端加密')
-  if (caps.supportsStorageClass) out.push('存储类型')
-  if (caps.supportsPresignedUrl) out.push('预签名链接')
-  if (caps.supportsSearch) out.push('服务端搜索')
-  if (caps.supportsDelta) out.push('增量同步')
-  if (caps.supportsThumbnail) out.push('缩略图')
-  if (caps.supportsResumableUpload) out.push('断点续传')
+  if (caps.supportsVersions && !node.isDir) out.push('历史版本')
+  if (caps.supportsShare && !(node.isDir && shareForbiddenForDir(provider))) out.push('分享链接')
+  if (caps.supportsPresignedUrl && !node.isDir) out.push('预签名直链')
   return out
 }
 
@@ -53,6 +55,25 @@ function shareForbiddenForDir(provider: string): boolean {
 }
 
 export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount | null }) {
+  // 包含 N 项（v0.53.0）：选中文件夹时懒加载一次 browse 取
+  // 子项数，只显示数字；取不到（网络/权限）就静默不显示
+  // 这一行，不写假数字。
+  const [childCount, setChildCount] = useState<number | null>(null)
+  useEffect(() => {
+    setChildCount(null)
+    if (!node.isDir || !mount) return
+    let cancelled = false
+    api
+      .browse(mount.id, node.ref)
+      .then((rows) => {
+        if (!cancelled) setChildCount(rows.length)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [node.ref, mount?.id])
+
   return (
     <>
       {/* 基本信息：定义列表（标签左、值右），不是松散堆叠的行。 */}
@@ -60,8 +81,14 @@ export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount |
         <p className="insp-section-title">基本信息</p>
         <div className="insp-kv">
           <span className="k">类型</span>
-          <span className="v">{node.isDir ? '文件夹' : node.mime ?? '文件'}</span>
+          <span className="v">{node.isDir ? '文件夹' : mimeLabel(node.mime, node.name)}</span>
         </div>
+        {node.isDir && childCount !== null && (
+          <div className="insp-kv">
+            <span className="k">包含</span>
+            <span className="v">{childCount} 项</span>
+          </div>
+        )}
         {!node.isDir && (
           <div className="insp-kv">
             <span className="k">大小</span>
@@ -115,6 +142,9 @@ export function InspectorDetails({
   autoLoadVersions,
   onVersionsAutoLoaded,
   onChanged,
+  // v0.52.0: 成功消息走右上角 Toast（通知类消息一律 Toast），
+  // 不再留行内弱文本；Inspector 与全屏浮层都从这里透传。
+  onToast,
 }: {
   node: Node
   mount: Mount | null
@@ -125,8 +155,9 @@ export function InspectorDetails({
   autoLoadVersions?: boolean
   onVersionsAutoLoaded?: () => void
   onChanged?: () => void
+  onToast?: (message: string) => void
 }) {
-  const supported = mount ? capsList(mount.caps) : []
+  const supported = mount ? capsList(mount.caps, node, mount.provider) : []
 
   // 历史版本（v0.12.0）：只在支持的网盘（Caps.supportsVersions）
   // 且选中文件时出现。版本节点把版本 id 放在 extra.versionId
@@ -136,14 +167,12 @@ export function InspectorDetails({
   const [versions, setVersions] = useState<Node[] | null>(null)
   const [versionsLoading, setVersionsLoading] = useState(false)
   const [versionsError, setVersionsError] = useState<string | null>(null)
-  const [versionsMsg, setVersionsMsg] = useState<string | null>(null)
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null)
   const [restoringId, setRestoringId] = useState<string | null>(null)
   const loadVersions = async () => {
     if (!mount || node.isDir) return
     setVersionsLoading(true)
     setVersionsError(null)
-    setVersionsMsg(null)
     try {
       setVersions(await api.listVersions(mount.id, node.ref))
     } catch (e) {
@@ -172,7 +201,7 @@ export function InspectorDetails({
     setVersionsError(null)
     try {
       await api.restoreVersion(mount.id, node.ref, versionId)
-      setVersionsMsg('已恢复到该版本。')
+      onToast?.('已恢复到该版本。')
       await loadVersions()
       onChanged?.()
     } catch (e) {
@@ -193,7 +222,6 @@ export function InspectorDetails({
   const [share, setShare] = useState<ShareLink | null>(null)
   const [shareLoading, setShareLoading] = useState(false)
   const [shareError, setShareError] = useState<string | null>(null)
-  const [shareMsg, setShareMsg] = useState<string | null>(null)
   const [confirmRevoke, setConfirmRevoke] = useState(false)
   const [revoking, setRevoking] = useState(false)
   const handleShareLink = async () => {
@@ -201,7 +229,7 @@ export function InspectorDetails({
     if (share) {
       try {
         await navigator.clipboard.writeText(share.url)
-        setShareMsg('链接已复制到剪贴板。')
+        onToast?.('链接已复制到剪贴板。')
       } catch {
         setShareError('复制失败：浏览器不允许访问剪贴板。')
       }
@@ -209,7 +237,6 @@ export function InspectorDetails({
     }
     setShareLoading(true)
     setShareError(null)
-    setShareMsg(null)
     try {
       setShare(await api.shareLink(mount.id, node.ref))
     } catch (e) {
@@ -230,7 +257,7 @@ export function InspectorDetails({
     try {
       await api.revokeShare(mount.id, node.ref)
       setShare(null)
-      setShareMsg('分享链接已撤销。')
+      onToast?.('分享链接已撤销。')
     } catch (e) {
       setShareError(friendlyError(e))
     } finally {
@@ -245,7 +272,6 @@ export function InspectorDetails({
   // 1 小时内有效（Presigner 只有 S3/R2，后端这次返回的才是
   // 真实到期时间，取到之前不写任何到期数字）。
   const [presigned, setPresigned] = useState<{ url: string; expiresAt?: string } | null>(null)
-  const [presignedMsg, setPresignedMsg] = useState<string | null>(null)
   const [presignedError, setPresignedError] = useState<string | null>(null)
   const [presignedBusy, setPresignedBusy] = useState(false)
   // 换一个文件就清掉上一份详情状态，绝不把 A 文件的历史、
@@ -253,14 +279,11 @@ export function InspectorDetails({
   useEffect(() => {
     setVersions(null)
     setVersionsError(null)
-    setVersionsMsg(null)
     setConfirmRestoreId(null)
     setShare(null)
     setShareError(null)
-    setShareMsg(null)
     setConfirmRevoke(false)
     setPresigned(null)
-    setPresignedMsg(null)
     setPresignedError(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node.ref, mount?.id])
@@ -271,21 +294,20 @@ export function InspectorDetails({
     if (presigned) {
       try {
         await navigator.clipboard.writeText(presigned.url)
-        setPresignedMsg('直链已复制到剪贴板。')
+        onToast?.('直链已复制到剪贴板。')
       } catch {
         setPresignedError('复制失败：浏览器不允许访问剪贴板。链接已显示在下方，可以手动复制。')
       }
       return
     }
     setPresignedBusy(true)
-    setPresignedMsg(null)
     setPresignedError(null)
     try {
       const r = await api.presignedUrl(mount.id, node.ref)
       setPresigned({ url: r.url, expiresAt: r.expiresAt })
       try {
         await navigator.clipboard.writeText(r.url)
-        setPresignedMsg('直链已复制到剪贴板。')
+        onToast?.('直链已复制到剪贴板。')
       } catch {
         setPresignedError('直链已生成，但复制失败：浏览器不允许访问剪贴板。链接已显示在下方，可以手动复制。')
       }
@@ -310,11 +332,9 @@ export function InspectorDetails({
           <p className="insp-section-title">历史版本{versions ? `（${versions.length} 个）` : ''}</p>
           <div style={{ marginTop: 8 }}>
             <button className="btn btn-sm" onClick={() => void loadVersions()} disabled={versionsLoading}>
-              {versions ? '刷新历史版本' : '查看历史版本'}
+              {versionsLoading ? '读取中…' : versions ? '刷新历史版本' : '查看历史版本'}
             </button>
-            {versionsLoading && <p className="muted">正在读取历史版本…</p>}
             {versionsError && <p style={{ color: 'var(--danger)' }}>{versionsError}</p>}
-            {versionsMsg && <p className="muted">{versionsMsg}</p>}
             {versions && versions.length === 0 && <p className="muted">暂无历史版本（S3/R2 需先开启桶的版本控制）。</p>}
             {versions && versions.length > 0 && (
               <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
@@ -379,7 +399,6 @@ export function InspectorDetails({
             <p className="muted">MEGA 的分享链接无法在这里撤销，只能去 MEGA 官网的分享管理里删除。</p>
           )}
           {shareError && <p style={{ color: 'var(--danger)' }}>{shareError}</p>}
-          {shareMsg && <p className="muted">{shareMsg}</p>}
         </div>
       )}
 
@@ -404,7 +423,6 @@ export function InspectorDetails({
               {presignedBusy ? '生成中…' : presigned ? '复制直链' : '生成直链'}
             </button>
             {presignedError && <p style={{ color: 'var(--danger)' }}>{presignedError}</p>}
-            {presignedMsg && <p className="muted">{presignedMsg}</p>}
           </div>
         </div>
       )}

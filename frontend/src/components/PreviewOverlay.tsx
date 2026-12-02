@@ -56,12 +56,14 @@ function PreviewFail({
     <div className="preview-fail" onClick={(e) => e.stopPropagation()}>
       <p style={{ margin: 0, fontSize: 15 }}>{reason}</p>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+        {/* v0.53.0：失败面板里主按钮是重试（最可能的操作），
+            下载改普通按钮。 */}
         {onRetry && (
-          <button className="btn" disabled={busy} onClick={onRetry}>
+          <button className="btn-primary" disabled={busy} onClick={onRetry}>
             重试
           </button>
         )}
-        <button className="btn-primary" disabled={busy} onClick={onDownload}>
+        <button className="btn" disabled={busy} onClick={onDownload}>
           下载
         </button>
         <button className="btn" disabled={busy} onClick={onSystemOpen}>
@@ -87,7 +89,7 @@ export default function PreviewOverlay({
   index: number
   onNavigate: (i: number) => void
   onClose: () => void
-  onToast?: (message: string) => void
+  onToast?: (message: string, tone?: 'ok' | 'error') => void
 }) {
   const node = files[index]
   const tier = tierOf(node)
@@ -173,6 +175,19 @@ export default function PreviewOverlay({
     if (hasNext) onNavigate(index + 1)
   }
 
+  const handleReveal = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await api.revealInFinder(mount.id, node.ref)
+      onToast?.('已在文件管理器中打开所在位置。')
+    } catch (e) {
+      onToast?.(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleDownload = async () => {
     if (busy) return
     setBusy(true)
@@ -187,7 +202,7 @@ export default function PreviewOverlay({
       if (!res) throw new Error('批量下载没有返回结果。')
       onToast?.(`已把 ${node.name} 加入下载队列，进度见右下角传输胶囊。`)
     } catch (e) {
-      onToast?.(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setBusy(false)
     }
@@ -202,7 +217,7 @@ export default function PreviewOverlay({
       // v0.32.0 最近文件：亲手打开算一条（失败静默）。
       void api.recordRecent(mount.id, node.ref, node.name, 'open', node.size, node.isDir).catch(() => {})
     } catch (e) {
-      onToast?.(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setBusy(false)
     }
@@ -214,7 +229,7 @@ export default function PreviewOverlay({
       await navigator.clipboard.writeText(t)
       onToast?.('已复制全文。')
     } catch {
-      onToast?.('复制失败：浏览器不允许访问剪贴板。')
+      onToast?.('复制失败：浏览器不允许访问剪贴板。', 'error')
     }
   }
 
@@ -442,6 +457,7 @@ export default function PreviewOverlay({
               reason={failReason}
               onDownload={() => void handleDownload()}
               onSystemOpen={() => void handleSystemOpen()}
+              onReveal={() => void handleReveal()}
               busy={busy}
             />
           )}
@@ -490,9 +506,9 @@ export default function PreviewOverlay({
                   <button type="button" className="preview-icon-btn" aria-label="放大" title="放大 (+)" onClick={zoomIn}>
                     <IconZoomIn size={18} />
                   </button>
-                  <button type="button" className="preview-icon-btn" aria-label="适应窗口" title="适应窗口" onClick={() => setImgScale('fit')}>
-                    <IconExpand size={18} />
-                  </button>
+                  {/* v0.53.0：“适应窗口”只留文字切换按钮（上面
+                      的 适应/实际大小），图标版删掉——两个按钮
+                      做同一件事。 */}
                   <button
                     type="button"
                     className="preview-icon-btn"
@@ -612,7 +628,7 @@ export default function PreviewOverlay({
         {infoOpen && (
           <aside className="preview-info" aria-label="文件信息">
             <InspectorBasicInfo node={node} mount={mount} />
-            <InspectorDetails node={node} mount={mount} onChanged={() => setRetry((r) => r + 1)} />
+            <InspectorDetails node={node} mount={mount} onChanged={() => setRetry((r) => r + 1)} onToast={onToast} />
           </aside>
         )}
 

@@ -134,12 +134,14 @@ export function transferStatusLabel(s: string): string {
   }
 }
 
-export function mountStatusLabel(s: string): string {
+export function mountStatusLabel(s: string, provider?: string): string {
   switch (s) {
     case 'ok':
       return ''
     case 'auth_expired':
-      return '需要重新授权'
+      // v0.52.0: 密钥类盘没有 OAuth 授权流程，"需要重新授权"
+      // 会把人带偏——它们要的是重新填凭证。
+      return provider !== undefined && !isOAuthProvider(provider) ? '凭证失效' : '需要重新授权'
     case 'offline':
       return '离线'
     case 'error':
@@ -147,6 +149,86 @@ export function mountStatusLabel(s: string): string {
     default:
       return s
   }
+}
+
+// compareLabel — the one human name for a sync compare mode,
+// shared by the editor dropdown and anywhere else that shows it
+// ("大小 + 修改时间", never the raw "size+time" enum).
+// v0.52.0: the job card no longer prints the raw enum; the
+// editor options are the remaining display site.
+export function compareLabel(c: string): string {
+  switch (c) {
+    case 'size+time':
+      return '大小 + 修改时间'
+    case 'size':
+      return '仅大小'
+    case 'checksum':
+      return '校验值'
+    default:
+      return c
+  }
+}
+
+// mimeLabel — MIME → 人话（详情“类型”行）。Google 原生文档类
+// 单独映射（它们的 MIME 是 application/vnd.google-apps.*，
+// 不按扩展名走）；未知类型回落到扩展名大写（.psd → PSD）；
+// 既无 MIME 又无扩展名时诚实地写“文件”。
+export function mimeLabel(mime: string | undefined, name: string): string {
+  switch (mime) {
+    case 'application/vnd.google-apps.document':
+      return 'Google 文档'
+    case 'application/vnd.google-apps.spreadsheet':
+      return 'Google 表格'
+    case 'application/vnd.google-apps.presentation':
+      return 'Google 幻灯片'
+    case 'application/vnd.google-apps.drawing':
+      return 'Google 绘图'
+    case 'application/vnd.google-apps.form':
+      return 'Google 表单'
+    case 'application/vnd.google-apps.script':
+      return 'Google Apps Script'
+    case 'application/vnd.google-apps.folder':
+      return '文件夹'
+    case 'application/pdf':
+      return 'PDF 文档'
+    case 'application/msword':
+    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+      return 'Word 文档'
+    case 'application/vnd.ms-excel':
+    case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
+      return 'Excel 表格'
+    case 'application/vnd.ms-powerpoint':
+    case 'application/vnd.openxmlformats-officedocument.presentationml.presentation':
+      return 'PowerPoint 演示文稿'
+    case 'application/zip':
+    case 'application/x-rar-compressed':
+    case 'application/x-7z-compressed':
+    case 'application/gzip':
+    case 'application/x-tar':
+      return '压缩包'
+    case 'application/json':
+      return 'JSON 文件'
+    case 'text/plain':
+      return '纯文本文档'
+    case 'text/html':
+      return 'HTML 文档'
+    case 'text/markdown':
+      return 'Markdown 文档'
+    case 'text/csv':
+      return 'CSV 表格'
+    default:
+      break
+  }
+  if (mime?.startsWith('image/')) return '图片'
+  if (mime?.startsWith('video/')) return '视频'
+  if (mime?.startsWith('audio/')) return '音频'
+  if (mime?.startsWith('text/')) return '文本文档'
+  const dot = name.lastIndexOf('.')
+  if (dot > 0 && dot < name.length - 1) {
+    const ext = name.slice(dot + 1)
+    if (/^[a-z0-9]+$/i.test(ext)) return ext.toUpperCase()
+  }
+  return '文件'
 }
 
 // providerLabel — the one human name for a provider kind, shared
@@ -182,6 +264,25 @@ export function providerLabel(provider: string): string {
       return 'Instagram'
     default:
       return provider
+  }
+}
+
+// isOAuthProvider — the providers whose credential is an OAuth
+// authorization (re-authorize = run the OAuth flow again). The
+// rest take typed credentials (S3 keys, Drime PAT, MEGA password,
+// local path) and their button says "重新填写凭证" instead.
+// AddMountDialog.tsx has its own local copy of the same table —
+// keep the two in sync.
+export function isOAuthProvider(provider: string): boolean {
+  switch (provider) {
+    case 'drive':
+    case 'dropbox':
+    case 'onedrive':
+    case 'box':
+    case 'pcloud':
+      return true
+    default:
+      return false
   }
 }
 

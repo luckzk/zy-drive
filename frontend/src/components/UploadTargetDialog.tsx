@@ -116,8 +116,6 @@ export default function UploadTargetDialog({
     }
   }
 
-  const fullPath = `${mount.displayName}${ref ? ` / ${ref}` : ''}`
-
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
       {/* dialog-flex（v0.10.0）：标题固定、中间 .dialog-body 滚动、
@@ -149,10 +147,6 @@ export default function UploadTargetDialog({
             </select>
           </div>
         )}
-
-        <div className="notice-box" style={{ wordBreak: 'break-all' }}>
-          目标：{fullPath}
-        </div>
 
         <div className="crumbs">
           <button onClick={() => setCrumbs([])} style={{ fontWeight: 400 }}>

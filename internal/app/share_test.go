@@ -48,6 +48,9 @@ func (f *fakeMegaProvider) ListShares(ctx context.Context) ([]storage.SharedItem
 		it := storage.SharedItem{Ref: ref, Name: ref, URL: "https://fake.test/s/" + strings.Trim(ref, "/")}
 		if ref == "a.txt" {
 			it.ExpiresAt = time.Now().Add(24 * time.Hour).Truncate(time.Second)
+			// a.txt is the password-protected link (v0.53.0):
+			// the app must pass HasPassword through untouched.
+			it.HasPassword = true
 		}
 		out = append(out, it)
 	}
@@ -157,6 +160,12 @@ func TestListSharesFakeMega(t *testing.T) {
 	}
 	if byRef["a.txt"].ExpiresAt == "" {
 		t.Fatalf("a.txt ExpiresAt: got empty, want the expiry the provider reported")
+	}
+	if !byRef["a.txt"].HasPassword {
+		t.Fatalf("a.txt HasPassword: got false, want true (the provider reported a password link)")
+	}
+	if byRef["b.txt"].HasPassword {
+		t.Fatalf("b.txt HasPassword: got true, want false (no password reported)")
 	}
 	if exp, err := time.Parse(time.RFC3339, byRef["a.txt"].ExpiresAt); err != nil {
 		t.Fatalf("a.txt ExpiresAt not RFC3339: %q (%v)", byRef["a.txt"].ExpiresAt, err)

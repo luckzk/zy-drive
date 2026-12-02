@@ -6,18 +6,21 @@
 // a folder" step, and navigation never resets the choice. Local
 // folders use the 'local' pseudo-mount with 'local://<abs path>' refs.
 //
-// Selection（v0.50.0）：复选框已拿掉，选中态就是行本身的绿
-// 色高亮（.pane-row.selected：淡绿底 + 左侧品牌绿边，复用
-// 全站的 --selected）——
+// Selection（v0.50.0，v0.53.0 改）：复选框已拿掉，选中态就是
+// 行本身的高亮——
 //   - 单击一行：选中它作为同步根目录，并取消其他选中；
 //   - 按住 Ctrl（Mac 上 Cmd 也行）点：把这行加进/移出多选，
 //     其他选中不动；再点一次取消；
 //   - Shift 点：连选上次点到的行到这一行之间的全部行；
 //   - “全选本页”按钮：本页行全进/全出多选。
-// 单选根与多选共用同一套绿色选中态，不再用颜色区分两者：
-// 多选的每一项都会生成一个任务（见 SyncJobs 批量创建），
-// 而单选根就是多选为空时的那一个任务——“选中的行”这个概
-// 念本身就是一致的。
+// v0.53.0（方案 B）：单选根与多选不再共用同一套绿色——
+// 多选行仍是品牌绿（.pane-row.selected），单选根（当前
+// 文件夹，或单选的那一行）是淡蓝底 + 蓝左缘
+// （.pane-row.root-selected）。一行同时是根又在多选里时
+// 按多选算（创建时它在批量里），只给绿。回显行另写明：
+// 多选时差异预览仍对应单选根，批量创建只含多选的项，
+// 不含单选根——之前两行同绿 + 回显照常写“源：…/照片”，
+// 用户会按错误预期创建任务。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Mount, Node } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
@@ -90,7 +93,7 @@ export default function DualPane({
   // refs); cleared when the endpoint (mount) changes, since the
   // refs belong to the old mount. Editing an existing job starts
   // empty — a saved job has no multi-select.
-  const [multi, setMulti] = useState<{ ref: string; label: string }[]>([])
+  const [multi, setMulti] = useState<{ ref: string; label: string; isDir: boolean }[]>([])
   // Shift range anchor: the last row clicked (checkbox or row).
   const lastAnchorRef = useRef<string | null>(null)
   const [nodes, setNodes] = useState<Node[]>([])
@@ -241,7 +244,7 @@ export default function DualPane({
           const next = [...prev]
           for (let i = lo; i <= hi; i++) {
             const r = rowRefOf(nodes[i])
-            if (!next.some((m) => m.ref === r)) next.push({ ref: r, label: nodes[i].name })
+            if (!next.some((m) => m.ref === r)) next.push({ ref: r, label: nodes[i].name, isDir: nodes[i].isDir })
           }
           return next
         })
@@ -253,14 +256,14 @@ export default function DualPane({
     setMulti((prev) => {
       const idx = prev.findIndex((m) => m.ref === rowRef)
       if (idx >= 0) return prev.filter((m) => m.ref !== rowRef)
-      return [...prev, { ref: rowRef, label: n.name }]
+      return [...prev, { ref: rowRef, label: n.name, isDir: n.isDir }]
     })
   }
 
   // "全选本页": toggles the rows on the current page only (the
   // list is paged by the backend; selecting the whole tree is
   // what the sync root is for).
-  const pageEntries = nodes.map((n) => ({ ref: rowRefOf(n), label: n.name }))
+  const pageEntries = nodes.map((n) => ({ ref: rowRefOf(n), label: n.name, isDir: n.isDir }))
   const allPageSelected = nodes.length > 0 && nodes.every((n) => multi.some((m) => m.ref === rowRefOf(n)))
   const toggleAllPage = () => {
     if (allPageSelected) {
@@ -352,9 +355,17 @@ export default function DualPane({
 
       <p className="muted" style={{ fontSize: 12, margin: '8px 0 0', wordBreak: 'break-all' }}>
         已选同步根目录：{displayPath}
-        {selectedRef == null && '（当前文件夹）'}
+        {selectedRef == null && multi.length === 0 && '（当前文件夹）'}
         {endpoint === 'local' && '（本地端只能在本机执行）'}
       </p>
+      {/* v0.53.0（方案 B）：多选时回显行明确写清——差异预览
+          只对应单选根（当前文件夹或单选的那一行），批量创
+          建的任务只含下面已选的项，不含它。 */}
+      {multi.length > 0 && (
+        <p className="muted" style={{ fontSize: 12, margin: '4px 0 0', wordBreak: 'break-all' }}>
+          预览仅对应{displayPath}；批量创建的 {multi.length} 个任务只含下面已选的项，不含它。
+        </p>
+      )}
 
       {/* Multi-select bar: select-all-this-page + the batch list.
           "全选本页" is a plain button now (v0.50.0: no checkboxes
@@ -371,7 +382,7 @@ export default function DualPane({
       {multi.length > 0 && (
         <div style={{ marginTop: 4 }}>
           <p style={{ fontSize: 12, margin: 0 }}>
-            已选 {multi.length} 项（包含子文件夹）
+            已选 {multi.length} 项{multi.some((m) => m.isDir) ? '（文件夹包含其下全部内容）' : ''}
             <button className="btn btn-sm" style={{ marginLeft: 8 }} onClick={clearMulti}>
               清空选择
             </button>
@@ -425,22 +436,19 @@ export default function DualPane({
             const rowRef = endpoint === 'local' ? `local://${localAbs === '/' ? `/${n.name}` : `${localAbs}/${n.name}`}` : refOf(n)
             const selected = selectedRef === rowRef
             const isMulti = multi.some((m) => m.ref === rowRef)
-            // v0.50.0: one green selected state for both the sync
-            // root and multi-selected rows — a row is green when
-            // it is the root, in the multi-select, or both.
+            // v0.53.0（方案 B）：根行淡蓝（.root-selected），
+            // 多选行品牌绿（.selected）；一行同时是根又在多
+            // 选里时按多选算，只给绿。
             const isSelected = selected || isMulti
+            const rowClass = isMulti ? ' selected' : selected ? ' root-selected' : ''
             return (
               <div
                 key={refOf(n)}
-                className={`pane-row stagger-item${isSelected ? ' selected' : ''}`}
+                className={`pane-row stagger-item${rowClass}`}
                 style={staggerStyle(i)}
                 role="option"
                 aria-selected={isSelected}
-                title={
-                  n.isDir
-                    ? '单击选中这个文件夹作为同步根目录（取消其他选中）；按住 Ctrl 或 Cmd 点加入多选（包含子文件夹）；双击进入'
-                    : '单击选中这个文件作为同步根目录（取消其他选中）；按住 Ctrl 或 Cmd 点加入多选'
-                }
+                title={n.isDir ? '双击进入' : undefined}
                 onClick={(e) => handleRowClick(n, e)}
                 onDoubleClick={() => enterFolder(n)}
               >
@@ -455,6 +463,20 @@ export default function DualPane({
           })}
         </div>
       )}
+
+      {/* v0.53.0：每栏底部“用当前文件夹”（Demo v8 同款）——
+          清掉行选中与多选，同步根回到正在浏览的文件夹。 */}
+      <div style={{ marginTop: 'auto', paddingTop: 8 }}>
+        <button
+          className="btn btn-sm"
+          onClick={() => {
+            setSelectedRef(null)
+            setMulti([])
+          }}
+        >
+          用当前文件夹
+        </button>
+      </div>
     </div>
   )
 }

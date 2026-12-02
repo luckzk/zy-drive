@@ -1217,6 +1217,12 @@ export interface SharedFile {
   /** RFC3339, "" = no expiry reported */
   expiresAt?: string;
   isDir: boolean;
+  /**
+   * HasPassword (v0.53.0): the link needs a password to open.
+   * False means "not reported" — only Dropbox reports it;
+   * pCloud's list API has no password field at all.
+   */
+  hasPassword?: boolean;
 }
 
 /**
@@ -1311,6 +1317,15 @@ export interface Transfer {
   srcRef: string;
   dstMount: string;
   dstRef: string;
+  /**
+   * DisplayName is the human-readable row title shown in the
+   * transfer dock (v0.53.0): the file name, not an ID or a
+   * path. Set at creation time from the source node name
+   * (batch entries) or the local path basename (uploads);
+   * old rows have "" and the UI falls back to the ref.
+   * Persisted (transfers.display_name, migration v57).
+   */
+  displayName?: string;
   size: number;
   done: number;
   status: TransferStatus;
@@ -1510,6 +1525,13 @@ export const DesktopService = {
    */
   cancelOAuth: bind<[string], void>("DesktopService.CancelOAuth", (state: string) => [state]),
   /**
+   * CancelTransfer cancels one queued or running transfer
+   * (v0.53.0). A running transfer stops through the worker's
+   * context; the returned row reflects the outcome (cancelled),
+   * not the in-flight state.
+   */
+  cancelTransfer: bind<[string], Transfer | null>("DesktopService.CancelTransfer", (id: string) => [id]),
+  /**
    * CheckDownloadDir checks a path exists and is a directory, for
    * instant feedback in the Settings page before saving.
    */
@@ -1578,6 +1600,13 @@ export const DesktopService = {
    * first.
    */
   deleteTrashForever: bind<[string, string], void>("DesktopService.DeleteTrashForever", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * EmptyTrash permanently deletes every trashed item on one
+   * mount (v0.53.0) and returns how many were deleted.
+   * Irreversible; the UI asks the user to confirm first, with
+   * the count.
+   */
+  emptyTrash: bind<[string], number>("DesktopService.EmptyTrash", (mountID: string) => [mountID]),
   /**
    * ExchangeOAuthCode swaps a pasted authorization code for tokens.
    * proxyRef (v0.18.0) is the wizard's chosen per-mount proxy for the
@@ -1846,6 +1875,12 @@ export const DesktopService = {
   removeAgent: bind<[string], void>("DesktopService.RemoveAgent", (id: string) => [id]),
   /** RemoveMount unregisters a mount. */
   removeMount: bind<[string], void>("DesktopService.RemoveMount", (id: string) => [id]),
+  /**
+   * RemoveRecent deletes one recent row (v0.53.0). ref is the
+   * stored ref ListRecents returned. Removing a row that is not
+   * there is a no-op, not an error.
+   */
+  removeRecent: bind<[string, string], void>("DesktopService.RemoveRecent", (mountID: string, ref: string) => [mountID, ref]),
   /**
    * RenameNode renames one file/folder in place (v0.10.0,
    * right-click menu) and returns the new ref.

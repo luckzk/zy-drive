@@ -64,24 +64,34 @@ function toPaletteResult(n: SearchGroup['nodes'][number]): PaletteResult {
 // the file does not exist. Rate limiting is NOT "已关" (S12):
 // the switch is still on, the server throttled the mount this
 // session, and live search resumes after a restart.
+// v0.53.0: the rate-limit sentence lives in exactly one place —
+// the red paragraph under the group header (see below) — so
+// this label no longer repeats it.
 function sourceLabel(g: SearchGroup): string {
   if (!g.liveSupported) return '仅本地索引'
   if (g.source === 'live') return '实时搜索'
-  if (g.rateLimited) return '本地索引 · 实时搜索已限流，重启后恢复'
   return g.liveEnabled ? '本地索引 · 可能不全' : '本地索引 · 实时搜索已关'
 }
 
 export default function CommandPalette({
   mounts,
+  activeMount,
   onClose,
   onPick,
 }: {
   mounts: Mount[]
+  // v0.53.0：搜索范围切换的“当前网盘”——App 传正在浏览的
+  // 盘。没有当前盘时切换按钮禁用，只能搜全部。
+  activeMount?: Mount | null
   onClose: () => void
   onPick: (mount: Mount, result: PaletteResult) => void
 }) {
   const [closing, requestClose] = useClosing(onClose)
   const [query, setQuery] = useState('')
+  // 搜索范围（v0.53.0）：全部网盘走 api.searchAll，当前网盘
+  // 走已有的单盘 api.search。
+  const [scope, setScope] = useState<'all' | 'current'>('all')
+  const currentMount = scope === 'current' ? (activeMount ?? null) : null
   const [groups, setGroups] = useState<SearchGroup[]>([])
   const [masterLiveEnabled, setMasterLiveEnabled] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -128,10 +138,30 @@ export default function CommandPalette({
     setSearching(true)
     setError(null)
     try {
-      const res = await api.searchAll(query, controller.signal)
-      if (seq !== searchSeq.current) return
-      setGroups(res?.groups ?? [])
-      setMasterLiveEnabled(res?.masterLiveEnabled ?? true)
+      if (currentMount) {
+        // 当前网盘：单盘搜索，结果包成一个 SearchGroup 复用
+        // 下面的渲染；localOnly 时来源标本地索引。
+        const res = await api.search(currentMount.id, query, controller.signal)
+        if (seq !== searchSeq.current) return
+        setGroups([
+          {
+            mountId: currentMount.id,
+            displayName: currentMount.displayName,
+            provider: currentMount.provider,
+            liveSupported: !(res?.localOnly ?? false),
+            liveEnabled: true,
+            source: res?.localOnly ? 'local' : 'live',
+            rateLimited: false,
+            nodes: res?.nodes ?? [],
+          },
+        ])
+        setMasterLiveEnabled(true)
+      } else {
+        const res = await api.searchAll(query, controller.signal)
+        if (seq !== searchSeq.current) return
+        setGroups(res?.groups ?? [])
+        setMasterLiveEnabled(res?.masterLiveEnabled ?? true)
+      }
       setSearched(true)
       setActiveIdx(0)
     } catch (e) {
@@ -177,10 +207,10 @@ export default function CommandPalette({
       // behind the debounce.
       searchAbort.current?.abort()
     }
-    // run reads the query through its argument; only the query
-    // (and the mount list) restart the timer.
+    // run reads the query through its argument; only the query,
+    // the scope and the mount list restart the timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, mounts])
+  }, [query, mounts, scope])
 
   // Closing the palette cancels any in-flight search at once
   // (#15) — not only when the component unmounts after the
@@ -207,6 +237,28 @@ export default function CommandPalette({
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={closePalette}>
       <div className={`palette${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+        {/* 搜索范围（v0.53.0）：当前网盘 / 全部网盘。没有当前
+            盘时“当前网盘”禁用。 */}
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }} role="group" aria-label="搜索范围">
+          <button
+            type="button"
+            className={`plan-chip${scope === 'all' ? ' active' : ''}`}
+            aria-pressed={scope === 'all'}
+            onClick={() => setScope('all')}
+          >
+            全部网盘
+          </button>
+          <button
+            type="button"
+            className={`plan-chip${scope === 'current' ? ' active' : ''}`}
+            aria-pressed={scope === 'current'}
+            disabled={!activeMount}
+            title={activeMount ? undefined : '先在文件浏览里选一张网盘'}
+            onClick={() => setScope('current')}
+          >
+            当前网盘{activeMount ? `（${activeMount.displayName}）` : ''}
+          </button>
+        </div>
         <input
           className="input"
           autoFocus
@@ -224,12 +276,20 @@ export default function CommandPalette({
               else void run(query)
             } else if (e.key === 'Escape') closePalette()
           }}
-          placeholder={mounts.length === 0 ? '先添加一个网盘才能搜索' : '搜索全部网盘的文件名…'}
+          placeholder={
+            mounts.length === 0
+              ? '先添加一个网盘才能搜索'
+              : currentMount
+                ? `搜索 ${currentMount.displayName} 的文件名…`
+                : '搜索全部网盘的文件名…'
+          }
         />
         <div style={{ marginTop: 12 }}>
           {mounts.length === 0 && <p className="muted">还没有网盘。先添加网盘，再回来搜索。</p>}
           {mounts.length > 0 && !query.trim() && (
-            <p className="muted">只搜文件名，不搜文件内容；一次覆盖全部已挂载的网盘。</p>
+            <p className="muted">
+              只搜文件名，不搜文件内容；{currentMount ? `这次只搜 ${currentMount.displayName}。` : '一次覆盖全部已挂载的网盘。'}
+            </p>
           )}
           {searching && <p className="muted">搜索中…</p>}
           {error && <div className="error-box">{error}</div>}
@@ -280,6 +340,9 @@ export default function CommandPalette({
                 {nodes.map((n) => {
                   const r = toPaletteResult(n)
                   const idx = flat.findIndex((f) => f.group.mountId === g.mountId && f.result.ref === r.ref)
+                  // v0.53.0：Drive 的搜索结果没有父路径，path
+                  // 就是 '/'+name、与名字重复——不渲染路径栏。
+                  const showPath = !(g.provider === 'drive' && r.path === `/${r.name}`)
                   return (
                     <div
                       key={r.ref}
@@ -291,7 +354,7 @@ export default function CommandPalette({
                         <FileTypeIcon name={r.name} isDir={r.isDir} />
                       </span>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{highlight(r.name, query)}</span>
-                      <span className="muted">· {r.path}</span>
+                      {showPath && <span className="muted">· {r.path}</span>}
                       <span className="muted" style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 12 }}>
                         {!r.isDir && `${formatSize(r.size)} · `}
                         {formatTime(r.modTime)}
@@ -303,14 +366,9 @@ export default function CommandPalette({
             )
           })}
           {mounts.length > 0 && query.trim() && searched && !searching && !error && totalResults === 0 && (
-            <>
-              <p className="muted">
-                在 {mounts.length} 个网盘里都没有找到“{query.trim()}”。
-              </p>
-              <p className="muted" style={{ fontSize: 12 }}>
-                已搜：{mounts.map((m) => m.displayName).join('、')}。本地索引可能不全，没找到不代表文件不存在，换个关键词试试。
-              </p>
-            </>
+            <p className="muted">
+              在{currentMount ? ` ${currentMount.displayName} 里` : ` ${mounts.length} 个网盘里`}都没有找到“{query.trim()}”，换个关键词试试。
+            </p>
           )}
         </div>
         <div className="muted" style={{ marginTop: 12, fontSize: 12 }}>

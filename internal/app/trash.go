@@ -99,6 +99,28 @@ func (a *App) RestoreTrash(ctx context.Context, mountID, ref string) (RestoreRes
 	return RestoreResult{RestoredToRoot: toRoot}, nil
 }
 
+// EmptyTrash permanently deletes every trashed item on one mount
+// (v0.53.0). Items are deleted one at a time — no provider
+// offers a bulk empty — and the count of deleted items is
+// returned; a failure stops the loop and reports how many went
+// through, so a partial empty is visible instead of silent.
+// Irreversible; the UI asks the user to confirm first, with
+// the count.
+func (a *App) EmptyTrash(ctx context.Context, mountID string) (int, error) {
+	items, err := a.ListTrash(ctx, mountID)
+	if err != nil {
+		return 0, err
+	}
+	deleted := 0
+	for _, it := range items {
+		if err := a.DeleteTrashForever(ctx, mountID, it.Ref); err != nil {
+			return deleted, fmt.Errorf("app: 已清空 %d 条，还有 %d 条没清掉，请重试", deleted, len(items)-deleted)
+		}
+		deleted++
+	}
+	return deleted, nil
+}
+
 // DeleteTrashForever permanently deletes one trashed item.
 // Irreversible; the UI asks the user to confirm first.
 func (a *App) DeleteTrashForever(ctx context.Context, mountID, ref string) error {
