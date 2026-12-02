@@ -139,4 +139,17 @@ func TestStrUnmarshal(t *testing.T) {
 	if err := json.Unmarshal([]byte(`12345`), &s); err != nil || s != "12345" {
 		t.Fatalf("number id: got %q, err %v", s, err)
 	}
+	// 18-digit ids must survive exactly: past float64's integer
+	// range (2^53) the old "%.0f" rendering rounded them to the
+	// nearest multiple of 32 (2026-12-02 真账号：/我的备份
+	// parentId=223961239530788512 → FileNotFound).
+	if err := json.Unmarshal([]byte(`223961239530788513`), &s); err != nil || s != "223961239530788513" {
+		t.Fatalf("18-digit id: got %q, err %v", s, err)
+	}
+	if err := json.Unmarshal([]byte(`223961239530788512`), &s); err != nil || s != "223961239530788512" {
+		t.Fatalf("18-digit id (multiple of 32): got %q, err %v", s, err)
+	}
+	if err := json.Unmarshal([]byte(`null`), &s); err != nil || s != "" {
+		t.Fatalf("null id: got %q, err %v", s, err)
+	}
 }

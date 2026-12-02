@@ -32,8 +32,8 @@
 
 | 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 认证/授权 | ✅ 2026-11-27 Agent 同步跑通 | ✅ 自建应用 2026-12-01 换 token 成功（内置应用 ❌ 真账号失败：client_secret 缺失） | ✅ 2026-11-26 重授权 + 容量 scope 测试成功 | ✅ 2026-11-26 R2 真桶 e2e | ✅ PAT 有效，Agent 同步跑通 | ❌ 无真实账号；自建应用未完成 | ❌ 无真实账号；欧洲区端点未验 | ✅ 2026-11-26 真账号登录 | ⚠️ mock（TestQRLoginStates、TestPasswordLoginSMSBranch、TestRefreshTokenSuccess；真账号待 Phase 6） | — 无需认证 |
-| 浏览 List | ✅ 2026-11-27 同步扫描目标侧 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e | ✅ 2026-12-01 14:14 同步计划扫描出 39 项 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 e2e | ⚠️ mock（TestCloud189ListRoot、TestCloud189ListPagination） | ✅ 测试走真实临时目录 |
+| 认证/授权 | ✅ 2026-11-27 Agent 同步跑通 | ✅ 自建应用 2026-12-01 换 token 成功（内置应用 ❌ 真账号失败：client_secret 缺失） | ✅ 2026-11-26 重授权 + 容量 scope 测试成功 | ✅ 2026-11-26 R2 真桶 e2e | ✅ PAT 有效，Agent 同步跑通 | ❌ 无真实账号；自建应用未完成 | ❌ 无真实账号；欧洲区端点未验 | ✅ 2026-11-26 真账号登录 | ✅ 2026-12-02 真账号扫码登录成功（挂载 159 已保存，根目录 21 项 / 41.3 GB，容量 9.9 TB / 30.1 TB） | — 无需认证 |
+| 浏览 List | ✅ 2026-11-27 同步扫描目标侧 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e | ✅ 2026-12-01 14:14 同步计划扫描出 39 项 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 e2e | ❌ 真账号失败 2026-12-02：根目录 21 项能列，子文件夹（/我的备份）List 报 FileNotFound；根因 `Str` 经 float64 解码 18 位 id 精度丢失；v0.59.0 已修（原样保留数字字面量），待真账号重验 | ✅ 测试走真实临时目录 |
 | Stat | ⚠️ mock（TestListPaginationAndStat） | ⚠️ mock（TestDriveStatByID） | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e | ⚠️ mock | ❌ 驱动层 0 调用 | ⚠️ mock | ❌ 驱动层 0 调用；e2e 未单列 | ⚠️ mock（TestCloud189Stat） | ✅ 真实临时目录 |
 | 下载 OpenRead | ⚠️ mock | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e；2026-12-01 67MB iso 读出 | ❌ 真账号失败已复现 2026-12-01；修复在 v0.45.0 待推 + 待重跑验证 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 上传/下载往返 | ⚠️ mock（TestCloud189OpenRead、TestCloud189OpenReadRedirect；真账号待 Phase 6） | ✅ 真实临时目录 |
 | 上传小文件 | ⚠️ mock（TestUploadSmallAndSession） | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e | ❌ ZyDrive 驱动无真账号证据（aigo 是另一套客户端，不算） | ⚠️ mock | ⚠️ mock（TestPcloudUploadSmall） | ✅ 2026-11-26 上传往返 | ⚠️ mock（TestCloud189UploadSmall、TestCloud189UploadRapidHit；真账号待 Phase 6） | ✅ 真实临时目录直写 |

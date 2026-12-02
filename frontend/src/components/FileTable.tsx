@@ -104,6 +104,13 @@ export default function FileTable({
   )
   return (
     <table className="file-table">
+      <colgroup>
+        <col style={{ width: 32 }} />
+        <col />
+        <col style={{ width: 96 }} />
+        <col style={{ width: 160 }} />
+        {favoriteRefs && <col style={{ width: 32 }} />}
+      </colgroup>
       <thead>
         <tr>
           <th style={{ width: 32 }}>
@@ -157,7 +164,7 @@ export default function FileTable({
                   <span className="file-icon" aria-hidden>
                     <FileTypeIcon name={n.name} isDir={n.isDir} />
                   </span>
-                  <span>{n.name}</span>
+                  <span className="row-name-text">{n.name}</span>
                   {n.isDir && <span className="muted">›</span>}
                 </span>
               </td>
