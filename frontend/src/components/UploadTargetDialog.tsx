@@ -14,6 +14,7 @@ import type { Mount, Node } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { Skeleton, useClosing } from './motion'
 import { FileTypeIcon } from './icons'
+import SearchableSelect from './SearchableSelect'
 
 interface Crumb {
   name: string
@@ -131,20 +132,20 @@ export default function UploadTargetDialog({
         {mounts && mounts.length > 0 && (
           <div className="field">
             <label>目标网盘</label>
-            <select
-              className="select"
+            {/* Drime 样式可搜索选择框（v0.58.0）：原生 select 换掉，
+                与同步任务双栏的网盘选择框一致；只认列表里的 id，
+                框里随手打的字不会误切网盘。 */}
+            <SearchableSelect
               value={mount.id}
-              onChange={(e) => {
-                const next = mounts.find((m) => m.id === e.target.value)
+              onChange={(v) => {
+                const next = mounts.find((m) => m.id === v)
                 if (next) onMountChange?.(next)
               }}
-            >
-              {mounts.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.displayName}
-                </option>
-              ))}
-            </select>
+              options={mounts.map((m) => ({ value: m.id, label: m.displayName }))}
+              placeholder="选择目标网盘"
+              showLabel
+              ariaLabel="目标网盘"
+            />
           </div>
         )}
 

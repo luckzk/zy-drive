@@ -126,23 +126,62 @@ var (
 // both forms into the same string.
 type Str string
 
-// UnmarshalJSON accepts "123" and 123.
+// UnmarshalJSON accepts "123" and 123. A JSON number keeps its
+// exact digits: 189 ids are ~18 digits (past float64's exact
+// integer range 2^53), so decoding through float64 rounds them —
+// at 2.2e17 the spacing is 32 — and the rounded id comes back
+// from the server as FileNotFound (2026-12-02 真账号：/我的备份
+// parentId=223961239530788512 是 32 的倍数；“我的音乐”能列出
+// 13 项只是其 id 恰好能被精确表示）. OpenList's String does the
+// same: keep the raw literal, only trimming quotes.
 func (s *Str) UnmarshalJSON(b []byte) error {
-	var v any
-	if err := json.Unmarshal(b, &v); err != nil {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		*s = ""
+		return nil
+	}
+	if b[0] == '"' {
+		var v string
+		if err := json.Unmarshal(b, &v); err != nil {
+			return err
+		}
+		*s = Str(v)
+		return nil
+	}
+	if isJSONInteger(b) {
+		*s = Str(string(b))
+		return nil
+	}
+	// Non-integer numbers (fraction / exponent) never occur for
+	// ids; keep the old float64 rendering so the shape still
+	// decodes instead of failing the whole page.
+	var f float64
+	if err := json.Unmarshal(b, &f); err != nil {
 		return err
 	}
-	switch t := v.(type) {
-	case string:
-		*s = Str(t)
-	case float64:
-		*s = Str(fmt.Sprintf("%.0f", t))
-	case nil:
-		*s = ""
-	default:
-		return fmt.Errorf("cloud189: unexpected id type %T", v)
-	}
+	*s = Str(fmt.Sprintf("%.0f", f))
 	return nil
+}
+
+// isJSONInteger reports whether b is a plain JSON integer literal
+// (optional minus, digits only, no fraction or exponent).
+func isJSONInteger(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	i := 0
+	if b[0] == '-' {
+		i++
+	}
+	if i == len(b) {
+		return false
+	}
+	for ; i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Time is a 189 timestamp. The server returns several shapes:

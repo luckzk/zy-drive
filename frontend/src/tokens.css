@@ -632,7 +632,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .context-menu .context-menu-sep { height: 1px; background: var(--border); margin: 4px 8px; }
 
 /* ---- 文件表 ---- */
-.file-table { width: 100%; border-collapse: collapse; }
+.file-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .file-table th {
   text-align: left; padding: 8px;
   border-bottom: 1px solid var(--border);
@@ -657,7 +657,12 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   display: inline-flex; align-items: center; gap: 4px;
 }
 .file-table th .sort-btn:hover { color: var(--ink); }
-.file-table .row-name { display: flex; align-items: center; gap: 8px; }
+.file-table .row-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* 长文件名截断（v0.58.0）：表格是 fixed 布局，名称列拿剩余
+   宽度，超长的名字省略号收尾，不把表格顶宽、滑到 Inspector
+   下面去。图标与文件夹“›”不参与收缩。 */
+.file-table .row-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-table .row-name > .muted { flex-shrink: 0; }
 /* 收藏星星（v0.32.0，演示页 star-btn 原样搬过来）：未收藏的
    行平时不显示星星，悬停该行（或键盘焦点落进行内）时出现空
    心星星；已收藏的常显实心星星。触屏无悬停时靠右键菜单 /
@@ -1452,6 +1457,8 @@ button.preview-tb-label:hover { color: #ffffff; }
 .browser-layout.has-inspector {
   grid-template-columns: minmax(0, 1fr) 280px;
 }
+/* 主区列 min-width 归零（v0.58.0）：表格内容再宽也不把这一列顶开。 */
+.browser-layout > div { min-width: 0; }
 .browser-layout > .inspector {
   min-width: 0;
 }

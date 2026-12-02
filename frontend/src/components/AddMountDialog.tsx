@@ -573,7 +573,7 @@ export default function AddMountDialog({
   const [qrUuid, setQrUuid] = useState('')
   const [qrDataUrl, setQrDataUrl] = useState('')
   const [qrStatus, setQrStatus] = useState<Cloud189QRStatus>('idle')
-  const [qrMsg, setQrMsg] = useState<{ text: string; tone: 'info' | 'error' } | null>(null)
+  const [qrMsg, setQrMsg] = useState<{ text: string; tone: 'info' | 'success' | 'error' } | null>(null)
   const [qrBusy, setQrBusy] = useState(false)
   // 轮询控制: stop 信号 + 代次 (新一轮开始时旧循环直接退出,
   // 不再碰 state, 避免迟到的"已确认"覆盖新码的状态)。
@@ -583,14 +583,14 @@ export default function AddMountDialog({
   const qrRoundsRef = useRef(0)
   const qrFailStreakRef = useRef(0)
   // 密码备用页签: -133 时后端返回的 loginID 先留着, 等短信
-  // 码提交成功后才算"已登录" (pwNeedSms 未清之前不能进第 3 步)。
+  // 码提交成功后才算"已登录" (pwNeedSms 未清之前不能保存)。
   const [pwAccount, setPwAccount] = useState('')
   const [pwPassword, setPwPassword] = useState('')
   const [pwSmsCode, setPwSmsCode] = useState('')
   const [pwLoginId, setPwLoginId] = useState('')
   const [pwNeedSms, setPwNeedSms] = useState(false)
   const [pwBusy, setPwBusy] = useState(false)
-  const [pwMsg, setPwMsg] = useState<{ text: string; tone: 'info' | 'error' } | null>(null)
+  const [pwMsg, setPwMsg] = useState<{ text: string; tone: 'info' | 'success' | 'error' } | null>(null)
   // pCloud region for the OAuth flow: 'auto' probes US first,
   // 'us' / 'eu' pin the data centre. It only affects BeginOAuth
   // (which authorize/token host to use).
@@ -671,7 +671,9 @@ export default function AddMountDialog({
   const [formError, setFormError] = useState<string | null>(null)
 
   const chosen = PROVIDERS.find((p) => p.kind === provider) ?? null
-  const totalSteps = isKeyProvider(provider) ? 2 : 3
+  // 189 向导只有 2 步：第 2 步登录成功后直接保存（用户 2026-12-02：
+  // 第 3 步确认页重复，第 2 步就可以保存）。OAuth 仍是 3 步。
+  const totalSteps = isKeyProvider(provider) || isQRProvider(provider) ? 2 : 3
   const stepLabel = step === 1 ? '选厂商' : step === 2 ? (isKeyProvider(provider) ? '填表单（一页）' : isQRProvider(provider) ? '扫码登录' : '授权') : '测试并保存'
 
   // 189 登录是否已完成:扫码须是"已确认",密码须登录成功且
@@ -739,7 +741,7 @@ export default function AddMountDialog({
       if (qrGenRef.current !== gen) return
       if (res.status === 'confirmed') {
         setQrStatus('confirmed')
-        setQrMsg({ text: '扫码成功：已登录，可以去下一步保存了。', tone: 'info' })
+        setQrMsg({ text: '扫码成功：已登录，可以直接保存了。', tone: 'success' })
         return
       }
       if (res.status === 'expired') {
@@ -797,7 +799,7 @@ export default function AddMountDialog({
       } else {
         setPwNeedSms(false)
         setError(null)
-        setPwMsg({ text: '登录成功，可以去下一步保存了。', tone: 'info' })
+        setPwMsg({ text: '登录成功，可以直接保存了。', tone: 'success' })
       }
     } catch (e) {
       setPwMsg({ text: friendlyError(e), tone: 'error' })
@@ -817,7 +819,7 @@ export default function AddMountDialog({
       await api.submitCloud189SMSCode(pwLoginId, pwSmsCode.trim())
       setPwNeedSms(false)
       setError(null)
-      setPwMsg({ text: '验证成功，可以去下一步保存了。', tone: 'info' })
+      setPwMsg({ text: '验证成功，可以直接保存了。', tone: 'success' })
     } catch (e) {
       // 验证码错了不销毁待决登录: 后端留着同一套参数可重试。
       setPwMsg({ text: friendlyError(e), tone: 'error' })
@@ -1148,8 +1150,8 @@ export default function AddMountDialog({
   // TestMountConfig 也会经 mountConfig 把它取走, 所以向导绝
   // 不能先单独"测试连接"再保存; 保存这一步本身带探针
   // (skipProbe 不传, 即 false): 探针在同一个后端调用里完成,
-  // 探通才落盘。保存失败意味着会话已耗掉, 直接回第 2 步重
-  // 新登录, 不要留在第 3 步让用户对着一个死 loginID 点"重试"。
+  // 探通才落盘。保存失败意味着会话已耗掉, 留在第 2 步重新
+  // 登录（第 2 步就是保存页）, 不要让用户对着一个死 loginID 点"重试"。
   const saveCloud189Mount = async () => {
     const err = validateStep2()
     if (err) {
@@ -2237,16 +2239,22 @@ export default function AddMountDialog({
                         {qrBusy ? '正在获取二维码…' : '二维码还没取到，点“重新获取二维码”。'}
                       </div>
                     )}
-                    <div className="muted" style={{ textAlign: 'center' }}>
-                      {qrStatus === 'waiting' && '待扫码：打开天翼云盘 App 扫一扫。'}
-                      {qrStatus === 'scanned' && '已扫码：请在手机上确认登录。'}
-                      {qrStatus === 'confirmed' && '扫码成功：已登录，可以去下一步保存了。'}
-                      {qrStatus === 'expired' && '二维码已过期，请重新获取。'}
-                      {qrStatus === 'idle' && !qrBusy && '点“重新获取二维码”取一个新码。'}
-                    </div>
+                    {/* 已确认时状态行留空：成功消息由下面的 success-box
+                        承载（绿色），不与状态行重复。 */}
+                    {qrStatus !== 'confirmed' && (
+                      <div className="muted" style={{ textAlign: 'center' }}>
+                        {qrStatus === 'waiting' && '待扫码：打开天翼云盘 App 扫一扫。'}
+                        {qrStatus === 'scanned' && '已扫码：请在手机上确认登录。'}
+                        {qrStatus === 'expired' && '二维码已过期，请重新获取。'}
+                        {qrStatus === 'idle' && !qrBusy && '点“重新获取二维码”取一个新码。'}
+                      </div>
+                    )}
                   </div>
                   {qrMsg && (
-                    <div className={qrMsg.tone === 'error' ? 'error-box' : 'notice-box'} style={{ marginBottom: 12 }}>
+                    <div
+                      className={qrMsg.tone === 'error' ? 'error-box' : qrMsg.tone === 'success' ? 'success-box' : 'notice-box'}
+                      style={{ marginBottom: 12 }}
+                    >
                       {qrMsg.text}
                     </div>
                   )}
@@ -2293,7 +2301,10 @@ export default function AddMountDialog({
                     </div>
                   )}
                   {pwMsg && (
-                    <div className={pwMsg.tone === 'error' ? 'error-box' : 'notice-box'} style={{ marginBottom: 12 }}>
+                    <div
+                      className={pwMsg.tone === 'error' ? 'error-box' : pwMsg.tone === 'success' ? 'success-box' : 'notice-box'}
+                      style={{ marginBottom: 12 }}
+                    >
                       {pwMsg.text}
                     </div>
                   )}
@@ -2322,14 +2333,16 @@ export default function AddMountDialog({
               {nextHint && <p className="muted">{nextHint}</p>}
             </div>
             <div className="dialog-actions">
-              <button className="btn" onClick={() => setStep(1)}>
+              <button className="btn" disabled={testing} onClick={() => setStep(1)}>
                 上一步
               </button>
-              <button className="btn" onClick={requestClose}>
+              <button className="btn" disabled={testing} onClick={requestClose}>
                 取消
               </button>
-              <button className="btn-primary" disabled={!canGoStep3} onClick={goStep3}>
-                下一步
+              {/* 189 第 2 步就是保存页：登录成功后直接保存（探针在
+                  同一个后端调用里跑，见 saveCloud189Mount）。 */}
+              <button className="btn-primary" disabled={!canGoStep3 || testing} onClick={() => void saveCloud189Mount()}>
+                {testing ? '保存中…' : '保存'}
               </button>
             </div>
           </>
@@ -2536,31 +2549,6 @@ export default function AddMountDialog({
           </>
         )}
 
-        {step === 3 && chosen && isQRProvider(provider) && (
-          <>
-            <div className="dialog-body">
-              <p>
-                准备添加 <strong>{displayName.trim() || chosen.name}</strong>（{chosen.name}
-                {group.trim() ? ` · 分组“${group.trim()}”` : ''}）。
-              </p>
-              <p className="muted">点“保存”时会测试连接（列一下根目录）并保存：测试通过就存为已验证。如果登录已过期，保存会失败并回到上一步重新扫码登录。</p>
-              <p className="muted">免费账号每天上传上限 2 GB、单文件上限 2 GB（以天翼云盘官方说明为准）。</p>
-              {testing && <div className="notice-box">正在保存网盘，请稍候…</div>}
-              {error && <div className="error-box">{error}</div>}
-            </div>
-            <div className="dialog-actions">
-              <button className="btn" disabled={testing} onClick={() => setStep(2)}>
-                上一步
-              </button>
-              <button className="btn" disabled={testing} onClick={requestClose}>
-                取消
-              </button>
-              <button className="btn-primary" disabled={testing} onClick={() => void saveCloud189Mount()}>
-                {testing ? '保存中…' : '保存'}
-              </button>
-            </div>
-          </>
-        )}
       </div>
     </div>
   )
