@@ -370,6 +370,43 @@ func (s *DesktopService) ExchangeOAuthCode(ctx context.Context, provider domain.
 	return s.app.ExchangeOAuthCode(provider, clientID, clientSecret, code, state, tokenURL, proxyRef)
 }
 
+// BeginCloud189QRCode starts a 189 (天翼云盘) QR login and returns
+// the login id plus the uuid the wizard renders as the QR code.
+// The frontend polls PollCloud189QRCode for the result. No token
+// ever crosses to the frontend: on confirm the session is held
+// server-side and the save takes it by loginID (G5).
+func (s *DesktopService) BeginCloud189QRCode(ctx context.Context, proxyRef string) (*Cloud189QRCode, error) {
+	return s.app.BeginCloud189QRCode(ctx, proxyRef)
+}
+
+// PollCloud189QRCode runs one 20-second poll round for a pending
+// 189 QR login ("waiting" / "scanned" / "confirmed" / "expired").
+// On "confirmed" the wizard saves the mount with the loginID.
+func (s *DesktopService) PollCloud189QRCode(ctx context.Context, loginID string) (*Cloud189QRStatus, error) {
+	return s.app.PollCloud189QRCode(ctx, loginID)
+}
+
+// CancelCloud189QRCode drops a pending 189 QR login (dialog
+// closed, user gave up).
+func (s *DesktopService) CancelCloud189QRCode(loginID string) {
+	s.app.CancelCloud189QRCode(loginID)
+}
+
+// BeginCloud189PasswordLogin runs a 189 password login. When the
+// -133 SMS second verification is needed it returns NeedSMS=true
+// and the wizard asks for the code, then calls
+// SubmitCloud189SMSCode with the same loginID.
+func (s *DesktopService) BeginCloud189PasswordLogin(ctx context.Context, account, password, proxyRef string) (*Cloud189PasswordLoginResult, error) {
+	return s.app.BeginCloud189PasswordLogin(ctx, account, password, proxyRef)
+}
+
+// SubmitCloud189SMSCode completes a -133 189 password login with
+// the SMS code. On success the session is held under the loginID
+// for the save step.
+func (s *DesktopService) SubmitCloud189SMSCode(ctx context.Context, loginID, code string) error {
+	return s.app.SubmitCloud189SMSCode(ctx, loginID, code)
+}
+
 // MoveMount moves a mount to a position inside a group (v0.11.0,
 // sidebar drag-sort): index is clamped to the target group, the
 // displaced mounts shift down, moving to the same spot is a no-op.

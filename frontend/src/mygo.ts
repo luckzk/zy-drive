@@ -56,6 +56,21 @@ export interface AddMountInput {
   /** pCloud region: "auto" | "us" | "eu", default "auto" */
   pcloudRegion?: string;
   /**
+   * Cloud189LoginID hands a confirmed 189 login to the save
+   * (plan §4.1, G5): BeginCloud189QRCode / BeginCloud189Password
+   * Login hold the session server-side, and mountConfig takes it
+   * here, single-use. The account/password/SMS code are NOT in
+   * this input: the password login happens in its own calls
+   * first, so no password ever reaches the save path.
+   */
+  cloud189LoginId?: string;
+  /**
+   * Cloud189Account pre-fills the non-secret login name for a
+   * password login (the wizard knows it before the save); QR
+   * logins learn the name from the exported session instead.
+   */
+  cloud189Account?: string;
+  /**
    * ProxyRef selects this mount's proxy (v0.18.0, per-mount
    * proxy): "" = follow the global proxy setting, "direct" =
    * direct, anything else = a proxy-list entry id. The OAuth
@@ -236,6 +251,36 @@ export interface Caps {
   /** characters forbidden in names */
   illegalChars: string;
   reservedNames?: string[];
+}
+
+/**
+ * Cloud189PasswordLoginResult is what BeginCloud189PasswordLogin
+ * returns: the login id, and whether the -133 SMS second
+ * verification is needed before the session exists.
+ */
+export interface Cloud189PasswordLoginResult {
+  loginId: string;
+  needSms: boolean;
+}
+
+/**
+ * Cloud189QRCode is what BeginCloud189QRCode returns: the login id
+ * the wizard polls with, and the uuid the frontend renders as the
+ * QR code (Phase 5 draws it; Phase 1 returns the uuid, no PNG).
+ */
+export interface Cloud189QRCode {
+  loginId: string;
+  uuid: string;
+}
+
+/**
+ * Cloud189QRStatus is one PollCloud189QRCode answer. The session is
+ * never returned: on "confirmed" the wizard saves the mount with
+ * the loginID and the backend takes the held session.
+ */
+export interface Cloud189QRStatus {
+  /** "waiting" | "scanned" | "confirmed" | "expired" */
+  status: string;
 }
 
 /** CompareMode selects how two snapshots are compared. */
@@ -941,7 +986,7 @@ export interface PreviewURLResult {
  * in driver directories, account settings pages and capability tables;
  * sync, transfer and generic UI must never branch on these values.
  */
-export type ProviderKind = "s3" | "dropbox" | "drive" | "onedrive" | "drime" | "box" | "pcloud" | "mega" | "local" | "facebook" | "instagram";
+export type ProviderKind = "s3" | "dropbox" | "drive" | "onedrive" | "drime" | "box" | "pcloud" | "mega" | "cloud189" | "local" | "facebook" | "instagram";
 
 /** ProxyEntry is one saved proxy in the proxy list. */
 export interface ProxyEntry {
@@ -1485,6 +1530,21 @@ export const DesktopService = {
    */
   batchDownload: bind<[string, string[], string], BatchResult | null>("DesktopService.BatchDownload", (mountID: string, refs: string[], destDir: string) => [mountID, refs, destDir]),
   /**
+   * BeginCloud189PasswordLogin runs a 189 password login. When the
+   * -133 SMS second verification is needed it returns NeedSMS=true
+   * and the wizard asks for the code, then calls
+   * SubmitCloud189SMSCode with the same loginID.
+   */
+  beginCloud189PasswordLogin: bind<[string, string, string], Cloud189PasswordLoginResult | null>("DesktopService.BeginCloud189PasswordLogin", (account: string, password: string, proxyRef: string) => [account, password, proxyRef]),
+  /**
+   * BeginCloud189QRCode starts a 189 (天翼云盘) QR login and returns
+   * the login id plus the uuid the wizard renders as the QR code.
+   * The frontend polls PollCloud189QRCode for the result. No token
+   * ever crosses to the frontend: on confirm the session is held
+   * server-side and the save takes it by loginID (G5).
+   */
+  beginCloud189QRCode: bind<[string], Cloud189QRCode | null>("DesktopService.BeginCloud189QRCode", (proxyRef: string) => [proxyRef]),
+  /**
    * BeginOAuth builds the authorize URL for Dropbox / Drive / Drime /
    * OneDrive / Box / pCloud and starts the one-shot loopback listener
    * that catches the code (A). The frontend polls PollOAuthCallback
@@ -1508,6 +1568,11 @@ export const DesktopService = {
    * offers only the self-built app flow.
    */
   builtinOAuthClientID: bind<[ProviderKind], string>("DesktopService.BuiltinOAuthClientID", (provider: ProviderKind) => [provider]),
+  /**
+   * CancelCloud189QRCode drops a pending 189 QR login (dialog
+   * closed, user gave up).
+   */
+  cancelCloud189QRCode: bind<[string], void>("DesktopService.CancelCloud189QRCode", (loginID: string) => [loginID]),
   /**
    * CancelMount aborts an in-flight mount ("挂载中") and switches
    * every mount it was mounting off, so the volume lands in
@@ -1814,6 +1879,12 @@ export const DesktopService = {
    */
   pickFolders: bind<[], string[]>("DesktopService.PickFolders", () => []),
   /**
+   * PollCloud189QRCode runs one 20-second poll round for a pending
+   * 189 QR login ("waiting" / "scanned" / "confirmed" / "expired").
+   * On "confirmed" the wizard saves the mount with the loginID.
+   */
+  pollCloud189QRCode: bind<[string], Cloud189QRStatus | null>("DesktopService.PollCloud189QRCode", (loginID: string) => [loginID]),
+  /**
    * PollOAuthCallback reports whether the browser has jumped back
    * with a code for this state yet ("waiting" / "done" / "error" /
    * "expired"). It never blocks; the frontend polls it.
@@ -1994,6 +2065,12 @@ export const DesktopService = {
    * driver implements storage.Sharer offer this (Caps.SupportsShare).
    */
   shareLink: bind<[string, string], ShareLink>("DesktopService.ShareLink", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * SubmitCloud189SMSCode completes a -133 189 password login with
+   * the SMS code. On success the session is held under the loginID
+   * for the save step.
+   */
+  submitCloud189SMSCode: bind<[string, string], void>("DesktopService.SubmitCloud189SMSCode", (loginID: string, code: string) => [loginID, code]),
   /**
    * TestAgent calls the Agent's unauthenticated /api/health and reports
    * whether it answers and which versions it runs. It never sends any

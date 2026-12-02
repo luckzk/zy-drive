@@ -57,7 +57,7 @@ type AddMountInput struct {
 	ClientID      string              `json:"clientId,omitempty"`      // OAuth app client id (not secret)
 	ClientSecret  string              `json:"clientSecret,omitempty"`  // OAuth app client secret (secret)
 	TokenURL      string              `json:"tokenUrl,omitempty"`      // OAuth token endpoint override (tests)
-	APIBase       string              `json:"apiBase,omitempty"`       // API base override for Dropbox/Drive (tests / proxied deployments; normally empty)
+	APIBase       string              `json:"apiBase,omitempty"`       // API base override for Dropbox/Drive/cloud189 (tests / proxied deployments; normally empty)
 	RootID        string              `json:"rootId,omitempty"`        // Drive root folder id, default "root"
 	WorkspaceID   string              `json:"workspaceId,omitempty"`   // Drime workspace id, default "" = personal workspace (0)
 	LocalPath     string              `json:"localPath,omitempty"`     // local mount: absolute folder path
@@ -65,6 +65,17 @@ type AddMountInput struct {
 	MegaPassword  string              `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
 	MegaTwoFactor string              `json:"megaTwoFactor,omitempty"` // MEGA 2FA code (optional, one login only)
 	PCloudRegion  string              `json:"pcloudRegion,omitempty"`  // pCloud region: "auto" | "us" | "eu", default "auto"
+	// Cloud189LoginID hands a confirmed 189 login to the save
+	// (plan §4.1, G5): BeginCloud189QRCode / BeginCloud189Password
+	// Login hold the session server-side, and mountConfig takes it
+	// here, single-use. The account/password/SMS code are NOT in
+	// this input: the password login happens in its own calls
+	// first, so no password ever reaches the save path.
+	Cloud189LoginID string `json:"cloud189LoginId,omitempty"` // 189 held-session login id (QR or password flow)
+	// Cloud189Account pre-fills the non-secret login name for a
+	// password login (the wizard knows it before the save); QR
+	// logins learn the name from the exported session instead.
+	Cloud189Account string `json:"cloud189Account,omitempty"`
 	// ProxyRef selects this mount's proxy (v0.18.0, per-mount
 	// proxy): "" = follow the global proxy setting, "direct" =
 	// direct, anything else = a proxy-list entry id. The OAuth
@@ -95,6 +106,15 @@ type mountCredentials struct {
 	// the password itself is NEVER stored.
 	MegaSession   string `json:"megaSession,omitempty"`
 	MegaMasterKey string `json:"megaMasterKey,omitempty"`
+	// 189 session (Phase 1, plan §4.1): the signing keys, device
+	// id and user finger, exported after a QR/password login and
+	// stored encrypted at rest. AccessToken/RefreshToken above
+	// are reused for the 189 tokens. sessionKey/sessionSecret/
+	// DEVICEID NEVER go in the plaintext mounts-table Extra.
+	Cloud189SessionKey    string `json:"cloud189SessionKey,omitempty"`
+	Cloud189SessionSecret string `json:"cloud189SessionSecret,omitempty"`
+	Cloud189DeviceID      string `json:"cloud189DeviceId,omitempty"`
+	Cloud189UserFinger    string `json:"cloud189UserFinger,omitempty"`
 }
 
 func (c mountCredentials) empty() bool {
@@ -116,9 +136,18 @@ func secretIDFor(mountID string) string { return "mount:" + mountID }
 // unset — and so does the driver's resume, which is exactly
 // right: a probe never uploads. A nil DB (tests) also disables
 // resume, never a crash.
-func (a *App) mountRuntime(cfg *storage.Config, mountID string) {
+//
+// For 189 (plan §4.2, scheme B) it also installs the token
+// write-back hook: when the driver rotates tokens it reports the
+// new values through cfg.OnSessionUpdated, and the app persists
+// them (blob write-back when the row exists, in-memory stash
+// otherwise).
+func (a *App) mountRuntime(cfg *storage.Config, mountID string, provider domain.ProviderKind) {
 	cfg.MountID = mountID
 	cfg.ResumeStore = a.DB
+	if provider == domain.ProviderCloud189 {
+		a.attachCloud189SessionHook(cfg, mountID)
+	}
 }
 
 // AddMount registers a Mount and builds its provider from the registry.
@@ -162,7 +191,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		return nil, fmt.Errorf("app: 请给网盘起个名字")
 	}
 	switch in.Provider {
-	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderLocal:
+	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderCloud189, domain.ProviderLocal:
 	default:
 		return nil, fmt.Errorf("app: %s 还在 V0.2 接入，现在加不了", in.Provider)
 	}
@@ -171,7 +200,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	if in.Provider != domain.ProviderLocal && a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
 	}
-	cfg, creds, err := a.mountConfig(in)
+	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +214,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		return nil, fmt.Errorf("app: add mount: %w", err)
 	}
 	id := "mnt-" + hex.EncodeToString(idBytes[:])
-	a.mountRuntime(&cfg, id)
+	a.mountRuntime(&cfg, id, in.Provider)
 	// Probe first (unless the caller explicitly asked to save
 	// unverified): one cheap List of the root. S3 lists the bucket
 	// root, Dropbox/Drive list their root folder, local lists the
@@ -257,11 +286,36 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 			return nil, err
 		}
 	}
+	// 189: the probe just logged in with the held session — export
+	// it now so the stored blob holds the LIVE session (the probe
+	// may have rotated tokens; the export reads them from the
+	// driver, never from the pre-probe input). A failed export
+	// aborts the save. The login name (QR logins only learn it
+	// here) goes into the non-secret config for the re-auth
+	// dialog to prefill.
+	nonSecret := a.nonSecretConfig(in)
+	if in.Provider == domain.ProviderCloud189 {
+		sess, err := exportCloud189Session(ctx, p, &creds)
+		if err != nil {
+			return nil, err
+		}
+		if sess.LoginName != "" {
+			nonSecret["cloud189_login_name"] = sess.LoginName
+		}
+	}
+	// 189: merge any token rotation the driver reported during
+	// the probe (scheme B, plan §4.2) — the stash was filled by
+	// the hook while the row did not exist yet; without this the
+	// blob would keep the pre-rotation tokens.
+	if in.Provider == domain.ProviderCloud189 {
+		if u, ok := a.takeCloud189SessionUpdate(id); ok {
+			mergeCloud189SessionUpdate(&creds, u)
+		}
+	}
 	// Persist: mount row first, then the encrypted credential blob.
 	// A mount without its secret can never be rebuilt, so if the
 	// secret write fails the mount row is removed again.
 	if a.DB != nil {
-		nonSecret := a.nonSecretConfig(in)
 		if err := a.DB.SaveMount(m, nonSecret); err != nil {
 			return nil, err
 		}
@@ -289,7 +343,11 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 // mountConfig turns wizard input into a driver Config (in-memory
 // secrets) plus the credential blob to encrypt at rest. Validation
 // errors are plain-language: they are shown verbatim in the wizard.
-func (a *App) mountConfig(in AddMountInput) (storage.Config, mountCredentials, error) {
+// ctx is carried for the providers whose config build touches the
+// network (189 takes a held session here; the login itself already
+// happened in BeginCloud189QRCode / BeginCloud189PasswordLogin).
+func (a *App) mountConfig(ctx context.Context, in AddMountInput) (storage.Config, mountCredentials, error) {
+	_ = ctx
 	var creds mountCredentials
 	cfg := storage.Config{Extra: map[string]string{}}
 	switch in.Provider {
@@ -367,6 +425,41 @@ func (a *App) mountConfig(in AddMountInput) (storage.Config, mountCredentials, e
 		cfg.Extra["mega_password"] = in.MegaPassword
 		if strings.TrimSpace(in.MegaTwoFactor) != "" {
 			cfg.Extra["mega_twofactor"] = strings.TrimSpace(in.MegaTwoFactor)
+		}
+	case domain.ProviderCloud189:
+		// 189 (plan §4.1, G5): the login already happened
+		// (QR or password) and the session is held server-side
+		// under in.Cloud189LoginID. Take it here, single-use:
+		// the wizard must log in again for the next save.
+		// The password never reaches this input — only the
+		// loginID does — so nothing secret is ever logged or
+		// persisted from here except the session itself.
+		sess, ok := a.takeHeldCloud189Session(strings.TrimSpace(in.Cloud189LoginID))
+		if !ok {
+			return cfg, creds, fmt.Errorf("app: 天翼云盘登录已过期或不存在，请重新扫码/登录后再保存")
+		}
+		cfg.Token = sess.AccessToken
+		creds.AccessToken = sess.AccessToken
+		creds.RefreshToken = sess.RefreshToken
+		creds.Cloud189SessionKey = sess.SessionKey
+		creds.Cloud189SessionSecret = sess.SessionSecret
+		creds.Cloud189DeviceID = sess.DeviceID
+		creds.Cloud189UserFinger = sess.UserFinger
+		cfg.Extra["refresh_token"] = sess.RefreshToken
+		cfg.Extra["cloud189_session_key"] = sess.SessionKey
+		cfg.Extra["cloud189_session_secret"] = sess.SessionSecret
+		cfg.Extra["cloud189_device_id"] = sess.DeviceID
+		cfg.Extra["cloud189_user_finger"] = sess.UserFinger
+		if sess.LoginName != "" {
+			cfg.Extra["cloud189_login_name"] = sess.LoginName
+		}
+		if base := strings.TrimSpace(in.APIBase); base != "" {
+			// Test/proxy override, same purpose as APIBase
+			// for Dropbox/Drive: point all four 189 bases
+			// at one URL (the wizard never sets it).
+			for _, k := range []string{"cloud189_api_base", "cloud189_auth_base", "cloud189_web_base", "cloud189_upload_base"} {
+				cfg.Extra[k] = base
+			}
 		}
 	case domain.ProviderLocal:
 		abs, err := filepath.Abs(strings.TrimSpace(in.LocalPath))
@@ -471,6 +564,16 @@ func (a *App) nonSecretConfig(in AddMountInput) map[string]string {
 		// stored — only the exported session (in the secrets
 		// blob) survives a restart.
 		cfg["mega_email"] = strings.TrimSpace(in.MegaEmail)
+	case domain.ProviderCloud189:
+		// The login name is an identifier, not a secret: it is
+		// stored so the re-auth dialog can prefill it. A password
+		// login knows it from the input; a QR login learns it
+		// from the exported session, and Add/Update patch this
+		// key after the export (see exportCloud189Session).
+		// sessionKey/secret/DEVICEID NEVER land here.
+		if name := strings.TrimSpace(in.Cloud189Account); name != "" {
+			cfg["cloud189_login_name"] = name
+		}
 	case domain.ProviderLocal:
 		abs, _ := filepath.Abs(strings.TrimSpace(in.LocalPath))
 		cfg["root"] = abs
@@ -727,7 +830,7 @@ func (a *App) UpdateMountRoot(ctx context.Context, id, bucket, prefix string) (*
 	// The mount keeps its own proxy (v0.18.0): the rebuilt driver
 	// must travel through it, not the global setting.
 	cfg.Proxy = a.resolveMountProxyConfig(newCfg["proxy_ref"])
-	a.mountRuntime(&cfg, id)
+	a.mountRuntime(&cfg, id, domain.ProviderS3)
 	if a.secrets != nil {
 		creds, found, err := a.decryptMountCreds(h.Mount.AccountID)
 		if err != nil {
@@ -797,11 +900,11 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	if a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
 	}
-	cfg, creds, err := a.mountConfig(in)
+	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
 		return nil, err
 	}
-	a.mountRuntime(&cfg, id)
+	a.mountRuntime(&cfg, id, in.Provider)
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
@@ -824,6 +927,24 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	if in.Provider == domain.ProviderMega {
 		if err := exportMegaSession(ctx, p, &creds); err != nil {
 			return nil, err
+		}
+	}
+	// 189: same export rule as Add (live session, login name
+	// patch), plus the scheme-B merge: the hook may already have
+	// written the rotated blob during the probe, but the marshal
+	// below would overwrite it with the pre-rotation creds —
+	// merging the stash first keeps the fresh values.
+	nonSecret := a.nonSecretConfig(in)
+	if in.Provider == domain.ProviderCloud189 {
+		sess, err := exportCloud189Session(ctx, p, &creds)
+		if err != nil {
+			return nil, err
+		}
+		if sess.LoginName != "" {
+			nonSecret["cloud189_login_name"] = sess.LoginName
+		}
+		if u, ok := a.takeCloud189SessionUpdate(id); ok {
+			mergeCloud189SessionUpdate(&creds, u)
 		}
 	}
 	plain, err := json.Marshal(creds)
@@ -850,7 +971,7 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	m.Verified = verified
 	m.UpdatedAt = time.Now().UTC()
 	if a.DB != nil {
-		if err := a.DB.SaveMountAndSecret(&m, a.nonSecretConfig(in), secretIDFor(id), ct); err != nil {
+		if err := a.DB.SaveMountAndSecret(&m, nonSecret, secretIDFor(id), ct); err != nil {
 			return nil, err
 		}
 	}
@@ -1041,11 +1162,11 @@ func (a *App) TestMountConfig(ctx context.Context, in AddMountInput) error {
 	// connection failure. The name is still required at save
 	// (AddMountWithCredentials) and by the wizard's Next gating.
 	switch in.Provider {
-	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderLocal:
+	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderCloud189, domain.ProviderLocal:
 	default:
 		return fmt.Errorf("app: %s 还在 V0.2 接入，现在加不了", in.Provider)
 	}
-	cfg, creds, err := a.mountConfig(in)
+	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
 		return err
 	}
@@ -1191,7 +1312,7 @@ func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map
 		Extra:    cfgMap,
 	}
 	cfg.Proxy = a.resolveMountProxyConfig(cfgMap["proxy_ref"])
-	a.mountRuntime(&cfg, id)
+	a.mountRuntime(&cfg, id, h.Mount.Provider)
 	if a.secrets != nil {
 		creds, found, err := a.decryptMountCreds(h.Mount.AccountID)
 		if err != nil {
@@ -1209,6 +1330,21 @@ func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map
 			}
 			if creds.MegaMasterKey != "" {
 				cfg.Extra["mega_master_key"] = creds.MegaMasterKey
+			}
+			// 189: the stored session (never the password).
+			// sessionKey/secret/DEVICEID travel here, in the
+			// encrypted blob — never in the plaintext config map.
+			if creds.Cloud189SessionKey != "" {
+				cfg.Extra["cloud189_session_key"] = creds.Cloud189SessionKey
+			}
+			if creds.Cloud189SessionSecret != "" {
+				cfg.Extra["cloud189_session_secret"] = creds.Cloud189SessionSecret
+			}
+			if creds.Cloud189DeviceID != "" {
+				cfg.Extra["cloud189_device_id"] = creds.Cloud189DeviceID
+			}
+			if creds.Cloud189UserFinger != "" {
+				cfg.Extra["cloud189_user_finger"] = creds.Cloud189UserFinger
 			}
 		}
 	}

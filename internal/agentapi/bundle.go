@@ -69,6 +69,13 @@ type BundleCredentials struct {
 	// LoginWithKeys. The password is never in a bundle.
 	MegaSession   string `json:"megaSession,omitempty"`
 	MegaMasterKey string `json:"megaMasterKey,omitempty"`
+	// 189 session (Phase 1): the signing keys, device id and
+	// user finger, so an Agent import can rebuild the signed
+	// client. The password is never in a bundle.
+	Cloud189SessionKey    string `json:"cloud189SessionKey,omitempty"`
+	Cloud189SessionSecret string `json:"cloud189SessionSecret,omitempty"`
+	Cloud189DeviceID      string `json:"cloud189DeviceId,omitempty"`
+	Cloud189UserFinger    string `json:"cloud189UserFinger,omitempty"`
 }
 
 // bundleEnvelope is the on-disk format: versioned, salted,

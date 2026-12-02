@@ -2,7 +2,7 @@
 // AddMountDialog — the "add a drive" wizard.
 //   1. pick a provider (prototype Demo v8 .pickgrid: two-column
 //      grid of big-logo cards, whole card clickable).
-//   2. credentials — two shapes now:
+//   2. credentials — three shapes now:
 //      - OAuth (Dropbox / Drive / OneDrive): authorize. (A) the
 //        backend starts a one-shot loopback listener and the
 //        browser jumps back with the code automatically — the
@@ -31,6 +31,15 @@
 //        test saves verified; saving without a passed test stores
 //        the mount Verified=false ("未验证", marked in the sidebar
 //        and Settings, re-testable from Settings → 网盘).
+//      - QR (cloud189 天翼云盘, Phase 5): scan a QR code in the
+//        189 app (primary) or log in with account + password
+//        (fallback tab, -133 SMS branch). The loginID is a
+//        single-use handoff (G5): the backend holds the confirmed
+//        session in memory for 10 minutes and the wizard never
+//        sees a token. There is NO separate in-component test:
+//        TestMountConfig would consume the single-use session,
+//        so the probe runs inside the save call itself (step 3,
+//        skipProbe NOT set).
 //   3. OAuth only: test & save — the backend probes the root
 //      listing first and only persists when the probe succeeds,
 //      so a failed test never saves a broken mount.
@@ -63,11 +72,13 @@
 // (AES-256-GCM, master key in the config dir), and never uploaded.
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import QRCode from 'qrcode'
 import { isMyGo } from 'mygo-runtime'
 import type { AddMountInput, CustomOAuthApp, Mount, ProviderKind, ProxyEntry } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { useClosing } from './motion'
 import SearchableSelect, { type SearchableOption } from './SearchableSelect'
+import Segmented from './Segmented'
 import { BrandLogo, IconCheck } from './icons'
 
 type ProviderOption = {
@@ -92,6 +103,9 @@ const PROVIDERS: ProviderOption[] = [
   { kind: 'box', name: 'Box', desc: '用 OAuth 授权码换取 Token，或直接粘贴 Refresh Token。需要自己在 Box 开发者控制台建应用（换 Token 要 Client Secret，没有一键授权）。', sub: 'OAuth 授权码添加', available: true },
   { kind: 'pcloud', name: 'pCloud', desc: '用 OAuth 授权码换取 Token，或直接粘贴 Access Token。需要自己在 pCloud 控制台建应用（换 Token 要 Client Secret，没有一键授权）；账号分美区 / 欧区。', sub: 'OAuth 授权码添加', available: true },
   { kind: 'mega', name: 'MEGA', desc: '用邮箱 + 密码登录（可带两步验证）。文件在 MEGA 端自带加密。', sub: '邮箱 + 密码添加', available: true },
+  // 天翼云盘 (Phase 5): 扫码登录为主、账号密码为备用；没有
+  // 官方开放接口，走 PC 客户端登录方式（见计划 §4.6 披露）。
+  { kind: 'cloud189', name: '天翼云盘', desc: '中国电信云盘：用天翼云盘 App 扫码登录，也支持账号密码登录（可能要短信验证码）。', sub: '扫码登录添加', available: true },
 ]
 
 const isOAuthProvider = (p: ProviderKind | null): p is 'dropbox' | 'drive' | 'onedrive' | 'box' | 'pcloud' =>
@@ -99,6 +113,9 @@ const isOAuthProvider = (p: ProviderKind | null): p is 'dropbox' | 'drive' | 'on
 // Key-based providers (C): one-page form, no step 3.
 const isKeyProvider = (p: ProviderKind | null): p is 's3' | 'drime' | 'local' | 'mega' =>
   p === 's3' || p === 'drime' || p === 'local' || p === 'mega'
+// QR providers (Phase 5): scan-to-login wizard, no separate
+// in-component test — the probe runs inside the save call.
+const isQRProvider = (p: ProviderKind | null): p is 'cloud189' => p === 'cloud189'
 
 // S3 区域（v0.41.0，可搜索选择框的选项）：常用 AWS 区域 + R2
 // 的 auto。label 是中文名、value 是区域代码，模糊匹配按两者
@@ -545,6 +562,35 @@ export default function AddMountDialog({
   const [megaEmail, setMegaEmail] = useState('')
   const [megaPassword, setMegaPassword] = useState('')
   const [megaTwoFactor, setMegaTwoFactor] = useState('')
+  // 189 天翼云盘 (Phase 5, QR 第三流): 扫码为主、密码为备用页签。
+  // loginID 是单次交接 id (G5): 后端在内存里持有已确认的会
+  // 话, 10 分钟过期; 前端永远拿不到 token。扫码的 uuid 由前
+  // 端画成二维码 (qrcode 包) —— uuid 只进内存画图, 绝不写
+  // 日志。密码走专用调用, -133 时留短信码输入框。
+  type Cloud189QRStatus = 'idle' | 'waiting' | 'scanned' | 'confirmed' | 'expired'
+  const [qrTab, setQrTab] = useState<'qr' | 'password'>('qr')
+  const [qrLoginId, setQrLoginId] = useState('')
+  const [qrUuid, setQrUuid] = useState('')
+  const [qrDataUrl, setQrDataUrl] = useState('')
+  const [qrStatus, setQrStatus] = useState<Cloud189QRStatus>('idle')
+  const [qrMsg, setQrMsg] = useState<{ text: string; tone: 'info' | 'error' } | null>(null)
+  const [qrBusy, setQrBusy] = useState(false)
+  // 轮询控制: stop 信号 + 代次 (新一轮开始时旧循环直接退出,
+  // 不再碰 state, 避免迟到的"已确认"覆盖新码的状态)。
+  const qrStopRef = useRef(false)
+  const qrGenRef = useRef(0)
+  const qrLoginIdRef = useRef('')
+  const qrRoundsRef = useRef(0)
+  const qrFailStreakRef = useRef(0)
+  // 密码备用页签: -133 时后端返回的 loginID 先留着, 等短信
+  // 码提交成功后才算"已登录" (pwNeedSms 未清之前不能进第 3 步)。
+  const [pwAccount, setPwAccount] = useState('')
+  const [pwPassword, setPwPassword] = useState('')
+  const [pwSmsCode, setPwSmsCode] = useState('')
+  const [pwLoginId, setPwLoginId] = useState('')
+  const [pwNeedSms, setPwNeedSms] = useState(false)
+  const [pwBusy, setPwBusy] = useState(false)
+  const [pwMsg, setPwMsg] = useState<{ text: string; tone: 'info' | 'error' } | null>(null)
   // pCloud region for the OAuth flow: 'auto' probes US first,
   // 'us' / 'eu' pin the data centre. It only affects BeginOAuth
   // (which authorize/token host to use).
@@ -626,7 +672,14 @@ export default function AddMountDialog({
 
   const chosen = PROVIDERS.find((p) => p.kind === provider) ?? null
   const totalSteps = isKeyProvider(provider) ? 2 : 3
-  const stepLabel = step === 1 ? '选厂商' : step === 2 ? (isKeyProvider(provider) ? '填表单（一页）' : '授权') : '测试并保存'
+  const stepLabel = step === 1 ? '选厂商' : step === 2 ? (isKeyProvider(provider) ? '填表单（一页）' : isQRProvider(provider) ? '扫码登录' : '授权') : '测试并保存'
+
+  // 189 登录是否已完成:扫码须是"已确认",密码须登录成功且
+  // 短信(如有)已提交。loginID 取扫码的(已确认)或密码的
+  // (短信已清),供 buildInput 传给后端单次取用。
+  const cloud189Ready =
+    isQRProvider(provider) && (qrStatus === 'confirmed' || (pwLoginId !== '' && !pwNeedSms))
+  const cloud189LoginId = qrStatus === 'confirmed' ? qrLoginId : pwLoginId !== '' && !pwNeedSms ? pwLoginId : ''
 
   const stopWaiting = (cancelRemote: boolean) => {
     if (pollTimer.current !== null) {
@@ -641,12 +694,148 @@ export default function AddMountDialog({
     }
   }
 
+  // 189 扫码轮询 (Phase 5): 后端每轮只 poll 20 秒, 前端按
+  // 状态循环调下一轮, 直到成功 / 过期 / 用户取消。网络闪断
+  // 给一次重试 (§6), 连续失败才报错; 30 轮 (10 分钟) 封顶,
+  // 避免死循环。gen 校验保证迟到的旧轮次不再碰 state。
+  const stopCloud189QR = (cancelRemote: boolean) => {
+    qrStopRef.current = true
+    qrGenRef.current += 1
+    if (cancelRemote && qrLoginIdRef.current) {
+      const id = qrLoginIdRef.current
+      qrLoginIdRef.current = ''
+      void api.cancelCloud189QRCode(id).catch(() => undefined)
+    }
+  }
+
+  const pollCloud189QR = async (loginID: string, gen: number) => {
+    qrStopRef.current = false
+    qrRoundsRef.current = 0
+    qrFailStreakRef.current = 0
+    while (!qrStopRef.current && qrGenRef.current === gen) {
+      if (qrRoundsRef.current >= 30) {
+        setQrStatus('expired')
+        setQrMsg({ text: '扫码超时（10 分钟）：请点“重新获取二维码”。', tone: 'error' })
+        return
+      }
+      qrRoundsRef.current += 1
+      let res
+      try {
+        res = await api.pollCloud189QRCode(loginID)
+      } catch (e) {
+        // §6: 轮询失败 (网络闪断) 不直接判失败, 给一次重试。
+        qrFailStreakRef.current += 1
+        if (qrFailStreakRef.current <= 1) continue
+        setQrMsg({ text: friendlyError(e), tone: 'error' })
+        return
+      }
+      if (!res) {
+        qrFailStreakRef.current += 1
+        if (qrFailStreakRef.current <= 1) continue
+        setQrMsg({ text: '扫码状态没取到，请点“重新获取二维码”。', tone: 'error' })
+        return
+      }
+      qrFailStreakRef.current = 0
+      if (qrGenRef.current !== gen) return
+      if (res.status === 'confirmed') {
+        setQrStatus('confirmed')
+        setQrMsg({ text: '扫码成功：已登录，可以去下一步保存了。', tone: 'info' })
+        return
+      }
+      if (res.status === 'expired') {
+        setQrStatus('expired')
+        setQrMsg({ text: '二维码已过期，请重新获取。', tone: 'error' })
+        return
+      }
+      // waiting / scanned: 继续下一轮。"scanned" 是"已扫码,
+      // 等手机上确认", 不是"未扫码"——文案上区分开。
+      setQrStatus(res.status === 'scanned' ? 'scanned' : 'waiting')
+    }
+  }
+
+  const beginCloud189QR = async () => {
+    if (!isQRProvider(provider)) return
+    // 先停上一轮 (只停本地循环; 上一轮 loginID 的后端会话
+    // 10 分钟自过期, 见 CancelCloud189QRCode 注释)。
+    qrStopRef.current = true
+    qrGenRef.current += 1
+    setQrBusy(true)
+    setQrMsg(null)
+    setQrUuid('')
+    setQrDataUrl('')
+    try {
+      const r = await api.beginCloud189QRCode(proxyRef)
+      const gen = qrGenRef.current
+      setQrLoginId(r.loginId)
+      qrLoginIdRef.current = r.loginId
+      setQrUuid(r.uuid)
+      setQrStatus('waiting')
+      setError(null)
+      void pollCloud189QR(r.loginId, gen)
+    } catch (e) {
+      setQrMsg({ text: friendlyError(e), tone: 'error' })
+    } finally {
+      setQrBusy(false)
+    }
+  }
+
+  // 189 密码登录 (备用页签): 成功直接持有会话; -133 时后端
+  // 返回 needSms, 短信码提交成功后才算"已登录"。
+  const beginCloud189Password = async () => {
+    if (!pwAccount.trim() || !pwPassword) {
+      setPwMsg({ text: '请填账号和密码。', tone: 'error' })
+      return
+    }
+    setPwBusy(true)
+    setPwMsg(null)
+    try {
+      const r = await api.beginCloud189PasswordLogin(pwAccount.trim(), pwPassword, proxyRef)
+      setPwLoginId(r.loginId)
+      if (r.needSms) {
+        setPwNeedSms(true)
+        setPwMsg({ text: '这次登录要短信验证：验证码已发到手机，填好点“提交验证码”。', tone: 'info' })
+      } else {
+        setPwNeedSms(false)
+        setError(null)
+        setPwMsg({ text: '登录成功，可以去下一步保存了。', tone: 'info' })
+      }
+    } catch (e) {
+      setPwMsg({ text: friendlyError(e), tone: 'error' })
+    } finally {
+      setPwBusy(false)
+    }
+  }
+
+  const submitCloud189SMS = async () => {
+    if (!pwSmsCode.trim()) {
+      setPwMsg({ text: '请填短信验证码。', tone: 'error' })
+      return
+    }
+    setPwBusy(true)
+    setPwMsg(null)
+    try {
+      await api.submitCloud189SMSCode(pwLoginId, pwSmsCode.trim())
+      setPwNeedSms(false)
+      setError(null)
+      setPwMsg({ text: '验证成功，可以去下一步保存了。', tone: 'info' })
+    } catch (e) {
+      // 验证码错了不销毁待决登录: 后端留着同一套参数可重试。
+      setPwMsg({ text: friendlyError(e), tone: 'error' })
+    } finally {
+      setPwBusy(false)
+    }
+  }
+
   // Dialog closed (or unmounted) mid-authorization: stop polling
   // and free the loopback port instead of waiting out the expiry.
   useEffect(
     () => () => {
       if (pollTimer.current !== null) window.clearInterval(pollTimer.current)
       if (oauthStateRef.current) void api.cancelOAuth(oauthStateRef.current).catch(() => undefined)
+      // 189 扫码同理: 对话框关了就停轮询、调后端取消, 不得留
+      // 后台轮询空转 (§6)。
+      qrStopRef.current = true
+      if (qrLoginIdRef.current) void api.cancelCloud189QRCode(qrLoginIdRef.current).catch(() => undefined)
     },
     []
   )
@@ -664,7 +853,33 @@ export default function AddMountDialog({
   useEffect(() => {
     const fromStep = prevStepRef.current
     prevStepRef.current = step
-    if (step !== 2 || !isOAuthProvider(provider)) return
+    if (step !== 2) return
+    if (isQRProvider(provider)) {
+      // Coming back from step 3 keeps the confirmed login: the
+      // user only went back to fix the name/group. Fresh entry
+      // resets the QR/password state and fetches a code right
+      // away, so the code is already on screen.
+      if (fromStep === 3) return
+      stopCloud189QR(false)
+      setQrTab('qr')
+      setQrLoginId('')
+      qrLoginIdRef.current = ''
+      setQrUuid('')
+      setQrDataUrl('')
+      setQrStatus('idle')
+      setQrMsg(null)
+      setPwAccount('')
+      setPwPassword('')
+      setPwSmsCode('')
+      setPwLoginId('')
+      setPwNeedSms(false)
+      setPwMsg(null)
+      setFormError(null)
+      setError(null)
+      void beginCloud189QR()
+      return
+    }
+    if (!isOAuthProvider(provider)) return
     // Coming back from step 3 (confirm) keeps the authorization
     // and the passed test: the user only went back to fix the
     // name/group. The reset below runs only when entering step 2
@@ -712,6 +927,27 @@ export default function AddMountDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, provider])
 
+  // 189 二维码由前端画: 后端只给 uuid (Phase 1 偏差 2), 二维
+  // 码内容就是 uuid 本身 (OpenList 同款, 纠错 M)。uuid 只进
+  // 内存画图, 绝不写日志。白底容器保证深色模式下也能扫。
+  useEffect(() => {
+    if (!qrUuid) {
+      setQrDataUrl('')
+      return
+    }
+    let cancelled = false
+    QRCode.toDataURL(qrUuid, { width: 256, margin: 2, errorCorrectionLevel: 'M' })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url)
+      })
+      .catch(() => {
+        if (!cancelled) setQrMsg({ text: '二维码生成失败，请点“重新获取二维码”。', tone: 'error' })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [qrUuid])
+
   const buildInput = (): AddMountInput => ({
     displayName: displayName.trim(),
     provider: provider as ProviderKind,
@@ -740,6 +976,11 @@ export default function AddMountDialog({
     megaPassword: megaPassword || undefined,
     megaTwoFactor: megaTwoFactor.trim() || undefined,
     pcloudRegion: pcloudRegion || undefined,
+    // 189 单次交接 (G5): 扫码的 loginID 或密码的 loginID
+    // (短信已清), 后端在 mountConfig 里一次取走; 账号名
+    // 供挂载列表显示 (nonSecretConfig 只存这一个)。
+    cloud189LoginId: cloud189LoginId || undefined,
+    cloud189Account: (qrStatus === 'confirmed' ? undefined : pwAccount.trim()) || undefined,
     // "" is explicit here (follow the global setting), not
     // "unset": the wizard always records the choice, including
     // re-auth (which would otherwise silently keep the old one).
@@ -769,6 +1010,9 @@ export default function AddMountDialog({
         return null
       case 'mega':
         if (!megaEmail.trim() || !megaPassword) return '请填 MEGA 账号邮箱和密码。'
+        return null
+      case 'cloud189':
+        if (!cloud189Ready) return '请先完成扫码登录（或账号密码登录）。'
         return null
       case 'drime':
         // PAT-only: the wizard no longer shows any OAuth fields for
@@ -838,18 +1082,30 @@ export default function AddMountDialog({
   // When it is not, the hint names exactly what is missing.
   const nextHint: string | null = !displayName.trim()
     ? '还差一步：请填写名字。'
-    : !testFresh
-      ? authTest === 'failed'
-        ? '还差一步：连接测试未通过，请看上面的原因，修好后点“重新测试”。'
-        : authTest === 'testing'
-          ? '正在测试连接，请稍候…'
-          : authTest === 'idle'
-            ? accessToken.trim() || refreshToken.trim()
-              ? '还差一步：已有 Token，展开下面的“手动粘贴”点“测试连接”，通过后就能下一步。'
-              : '还差一步：请先完成授权，拿到 Token 后会自动测试连接。'
-            : '还差一步：凭证改了，请点“重新测试”。'
-      : null
-  const canGoStep3 = testFresh && displayName.trim() !== ''
+    : isQRProvider(provider)
+      ? !cloud189Ready
+        ? qrStatus === 'expired'
+          ? '还差一步：二维码已过期，点“重新获取二维码”。'
+          : pwNeedSms
+            ? '还差一步：短信验证码已发到手机，填好点“提交验证码”。'
+            : '还差一步：请先完成扫码登录，或切到“账号密码”页签登录。'
+        : null
+      : !testFresh
+        ? authTest === 'failed'
+          ? '还差一步：连接测试未通过，请看上面的原因，修好后点“重新测试”。'
+          : authTest === 'testing'
+            ? '正在测试连接，请稍候…'
+            : authTest === 'idle'
+              ? accessToken.trim() || refreshToken.trim()
+                ? '还差一步：已有 Token，展开下面的“手动粘贴”点“测试连接”，通过后就能下一步。'
+                : '还差一步：请先完成授权，拿到 Token 后会自动测试连接。'
+              : '还差一步：凭证改了，请点“重新测试”。'
+        : null
+  // 189 不走 in-component 测试 (单次会话会被 TestMountConfig
+  // 耗掉): "已登录"就算通过, 探针在保存那一步里跑。
+  const canGoStep3 = isQRProvider(provider)
+    ? cloud189Ready && displayName.trim() !== ''
+    : testFresh && displayName.trim() !== ''
 
   // In-component connection test: probe the root listing with the
   // current credentials and show the result inside the auth
@@ -886,6 +1142,49 @@ export default function AddMountDialog({
   const saveMount = async (input: AddMountInput): Promise<Mount | null> => {
     if (reauthMount) return api.updateMountCredentials(reauthMount.id, input)
     return api.addMount(input)
+  }
+
+  // 189 保存 (Phase 5): 扫码/密码登录的会话是单次取用的 ——
+  // TestMountConfig 也会经 mountConfig 把它取走, 所以向导绝
+  // 不能先单独"测试连接"再保存; 保存这一步本身带探针
+  // (skipProbe 不传, 即 false): 探针在同一个后端调用里完成,
+  // 探通才落盘。保存失败意味着会话已耗掉, 直接回第 2 步重
+  // 新登录, 不要留在第 3 步让用户对着一个死 loginID 点"重试"。
+  const saveCloud189Mount = async () => {
+    const err = validateStep2()
+    if (err) {
+      setFormError(err)
+      return
+    }
+    if (!cloud189LoginId) {
+      setFormError('请先完成扫码登录（或账号密码登录）。')
+      return
+    }
+    setFormError(null)
+    setError(null)
+    setTesting(true)
+    try {
+      const m = await saveMount(buildInput())
+      if (!m) throw new Error('添加失败：后端没有返回网盘信息。')
+      onAdded(m)
+    } catch (e) {
+      const msg = friendlyError(e)
+      setQrStatus('idle')
+      setQrLoginId('')
+      qrLoginIdRef.current = ''
+      setQrUuid('')
+      setQrDataUrl('')
+      setPwLoginId('')
+      setPwNeedSms(false)
+      setStep(2)
+      setFormError(
+        /过期|不存在|重新扫码|重新登录/.test(msg)
+          ? msg
+          : `${msg}（登录会话已失效，请重新扫码登录后再保存。）`
+      )
+    } finally {
+      setTesting(false)
+    }
   }
 
   const testAndSave = async () => {
@@ -1587,7 +1886,7 @@ export default function AddMountDialog({
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
       <div className={`dialog dialog-wide dialog-flex${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-        <h1>{reauthMount ? `${isOAuthProvider(reauthMount.provider) ? '重新授权' : '重新填写凭证'}：${reauthMount.displayName}` : '添加网盘'}</h1>
+        <h1>{reauthMount ? `${isOAuthProvider(reauthMount.provider) ? '重新授权' : isQRProvider(reauthMount.provider) ? '重新扫码' : '重新填写凭证'}：${reauthMount.displayName}` : '添加网盘'}</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
           {reauthMount
             ? `原地更新凭证：保存后还是这个网盘，同步任务、分组和缓存都在，不会新建一个盘。厂商是固定的（${chosen?.name ?? provider}）。`
@@ -1897,6 +2196,145 @@ export default function AddMountDialog({
           </>
         )}
 
+        {step === 2 && chosen && isQRProvider(provider) && (
+          <>
+            <div className="dialog-body">
+              <div className="field">
+                <label>名字</label>
+                <input className="input" placeholder="例如：天翼云盘" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+              </div>
+              <div className="field">
+                <label>分组（可选）</label>
+                <input className="input" placeholder="例如：工作、个人，留空为“未分组”" value={group} onChange={(e) => setGroup(e.target.value)} />
+              </div>
+              {proxyField}
+
+              {/* 扫码为主、密码为备用：与 OAuth 的两卡片选择同一思路，页签用仓库的 Segmented。 */}
+              <div className="field">
+                <Segmented
+                  ariaLabel="天翼云盘登录方式"
+                  value={qrTab}
+                  onChange={setQrTab}
+                  options={[
+                    { value: 'qr', label: '扫码登录' },
+                    { value: 'password', label: '账号密码登录' },
+                  ]}
+                />
+              </div>
+
+              {qrTab === 'qr' && (
+                <>
+                  <p className="muted" style={{ margin: '0 0 12px' }}>
+                    用天翼云盘 App 扫码登录，不用填密码，也不会触发短信验证。二维码 10 分钟内有效，过期后点“重新获取二维码”。
+                  </p>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+                    {qrDataUrl ? (
+                      <div style={{ background: '#fff', padding: 12, borderRadius: 8, border: '1px solid var(--border, #e5e5e5)' }}>
+                        <img src={qrDataUrl} alt="天翼云盘扫码登录二维码" width={220} height={220} style={{ display: 'block' }} />
+                      </div>
+                    ) : (
+                      <div className="notice-box" style={{ width: '100%' }}>
+                        {qrBusy ? '正在获取二维码…' : '二维码还没取到，点“重新获取二维码”。'}
+                      </div>
+                    )}
+                    <div className="muted" style={{ textAlign: 'center' }}>
+                      {qrStatus === 'waiting' && '待扫码：打开天翼云盘 App 扫一扫。'}
+                      {qrStatus === 'scanned' && '已扫码：请在手机上确认登录。'}
+                      {qrStatus === 'confirmed' && '扫码成功：已登录，可以去下一步保存了。'}
+                      {qrStatus === 'expired' && '二维码已过期，请重新获取。'}
+                      {qrStatus === 'idle' && !qrBusy && '点“重新获取二维码”取一个新码。'}
+                    </div>
+                  </div>
+                  {qrMsg && (
+                    <div className={qrMsg.tone === 'error' ? 'error-box' : 'notice-box'} style={{ marginBottom: 12 }}>
+                      {qrMsg.text}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+                    <button className="btn" disabled={qrBusy || qrStatus === 'confirmed'} onClick={() => void beginCloud189QR()}>
+                      {qrBusy ? '获取中…' : qrStatus === 'idle' ? '获取二维码' : '重新获取二维码'}
+                    </button>
+                    {(qrStatus === 'waiting' || qrStatus === 'scanned') && (
+                      <button
+                        className="btn"
+                        onClick={() => {
+                          stopCloud189QR(true)
+                          setQrLoginId('')
+                          setQrUuid('')
+                          setQrDataUrl('')
+                          setQrStatus('idle')
+                          setQrMsg({ text: '已取消扫码。', tone: 'info' })
+                        }}
+                      >
+                        取消扫码
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {qrTab === 'password' && (
+                <>
+                  <div className="notice-box" style={{ marginBottom: 12 }}>
+                    备用入口：扫码更省事。密码登录可能要收短信验证码；如果弹出图形验证码，请改用扫码登录。
+                  </div>
+                  <div className="field">
+                    <label>天翼云盘账号（手机号 / 邮箱）</label>
+                    <input className="input" autoComplete="off" value={pwAccount} onChange={(e) => setPwAccount(e.target.value)} />
+                  </div>
+                  <div className="field">
+                    <label>密码</label>
+                    <input className="input" type="password" autoComplete="off" value={pwPassword} onChange={(e) => setPwPassword(e.target.value)} />
+                  </div>
+                  {pwNeedSms && (
+                    <div className="field">
+                      <label>短信验证码（已发到手机）</label>
+                      <input className="input" inputMode="numeric" autoComplete="off" value={pwSmsCode} onChange={(e) => setPwSmsCode(e.target.value)} />
+                    </div>
+                  )}
+                  {pwMsg && (
+                    <div className={pwMsg.tone === 'error' ? 'error-box' : 'notice-box'} style={{ marginBottom: 12 }}>
+                      {pwMsg.text}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+                    {!pwNeedSms ? (
+                      <button className="btn-primary" disabled={pwBusy || !pwAccount.trim() || !pwPassword} onClick={() => void beginCloud189Password()}>
+                        {pwBusy ? '登录中…' : '登录'}
+                      </button>
+                    ) : (
+                      <button className="btn-primary" disabled={pwBusy || !pwSmsCode.trim()} onClick={() => void submitCloud189SMS()}>
+                        {pwBusy ? '验证中…' : '提交验证码'}
+                      </button>
+                    )}
+                  </div>
+                  <p className="muted">密码只在本次登录时传给后端换会话，保存后只留会话，密码不存本机。</p>
+                </>
+              )}
+
+              {/* D8 免费额度 + §4.6 披露：写在向导页，不藏进设置。 */}
+              <p className="muted">免费账号每天上传上限 2 GB、单文件上限 2 GB（以天翼云盘官方说明为准）。</p>
+              <div className="notice-box">
+                天翼云盘暂无官方开放接口，ZyDrive 使用天翼云盘 PC 客户端的登录方式接入；官方客户端更新可能导致登录暂时失效，届时会跟进修复。登录凭证只保存在本机。
+              </div>
+              {error && <div className="error-box">{error}</div>}
+              {formError && <div className="error-box">{formError}</div>}
+              {nextHint && <p className="muted">{nextHint}</p>}
+            </div>
+            <div className="dialog-actions">
+              <button className="btn" onClick={() => setStep(1)}>
+                上一步
+              </button>
+              <button className="btn" onClick={requestClose}>
+                取消
+              </button>
+              <button className="btn-primary" disabled={!canGoStep3} onClick={goStep3}>
+                下一步
+              </button>
+            </div>
+          </>
+        )}
+
         {step === 2 && chosen && isOAuthProvider(provider) && (
           <>
             <div className="dialog-body">
@@ -2094,6 +2532,32 @@ export default function AddMountDialog({
                   {testing ? '保存中…' : '保存'}
                 </button>
               )}
+            </div>
+          </>
+        )}
+
+        {step === 3 && chosen && isQRProvider(provider) && (
+          <>
+            <div className="dialog-body">
+              <p>
+                准备添加 <strong>{displayName.trim() || chosen.name}</strong>（{chosen.name}
+                {group.trim() ? ` · 分组“${group.trim()}”` : ''}）。
+              </p>
+              <p className="muted">点“保存”时会测试连接（列一下根目录）并保存：测试通过就存为已验证。如果登录已过期，保存会失败并回到上一步重新扫码登录。</p>
+              <p className="muted">免费账号每天上传上限 2 GB、单文件上限 2 GB（以天翼云盘官方说明为准）。</p>
+              {testing && <div className="notice-box">正在保存网盘，请稍候…</div>}
+              {error && <div className="error-box">{error}</div>}
+            </div>
+            <div className="dialog-actions">
+              <button className="btn" disabled={testing} onClick={() => setStep(2)}>
+                上一步
+              </button>
+              <button className="btn" disabled={testing} onClick={requestClose}>
+                取消
+              </button>
+              <button className="btn-primary" disabled={testing} onClick={() => void saveCloud189Mount()}>
+                {testing ? '保存中…' : '保存'}
+              </button>
             </div>
           </>
         )}

@@ -210,7 +210,7 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 		Extra:    pm.Config,
 	}
 	cfg.Proxy = a.resolveMountProxyConfig(m.ProxyRef)
-	a.mountRuntime(&cfg, m.ID)
+	a.mountRuntime(&cfg, m.ID, m.Provider)
 	if a.secrets != nil {
 		if ct, err := a.DB.LoadSecret(m.AccountID); err == nil {
 			plain, err := a.secrets.Decrypt(ct)
@@ -235,6 +235,21 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 			}
 			if creds.MegaMasterKey != "" {
 				cfg.Extra["mega_master_key"] = creds.MegaMasterKey
+			}
+			// 189: the stored session (never the password).
+			// sessionKey/secret/DEVICEID travel here, in the
+			// encrypted blob — never in the plaintext config map.
+			if creds.Cloud189SessionKey != "" {
+				cfg.Extra["cloud189_session_key"] = creds.Cloud189SessionKey
+			}
+			if creds.Cloud189SessionSecret != "" {
+				cfg.Extra["cloud189_session_secret"] = creds.Cloud189SessionSecret
+			}
+			if creds.Cloud189DeviceID != "" {
+				cfg.Extra["cloud189_device_id"] = creds.Cloud189DeviceID
+			}
+			if creds.Cloud189UserFinger != "" {
+				cfg.Extra["cloud189_user_finger"] = creds.Cloud189UserFinger
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return fail(domain.MountError, fmt.Sprintf("读保存的凭证失败：%v", err))

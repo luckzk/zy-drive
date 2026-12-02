@@ -28,6 +28,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/platform/scheduler"
+	"github.com/luckzk/zy-drive/internal/storage"
 	syncengine "github.com/luckzk/zy-drive/internal/sync"
 )
 
@@ -36,6 +37,16 @@ import (
 // own. Exactly one retry, then the failure stands in the run record
 // until a human looks at it.
 const retryDelay = 10 * time.Minute
+
+// shouldRetry decides whether a failed run earns the single
+// 10-minute retry (plan §3.5 G12, scheme (a)): never for a retry
+// itself, never for a non-retryable error — a quota-exhausted
+// upload, for example, can only fail again 10 minutes later
+// (the quota resets tomorrow), and retrying would burn the same
+// quota a second time. Everything else retries once.
+func shouldRetry(err error, retryable bool, isRetry bool) bool {
+	return retryable && !isRetry && !storage.IsNonRetryable(err)
+}
 
 // deleteWaitTimeout bounds how long DeleteJob waits for a running
 // instance to finish before giving up and deleting around it
@@ -393,7 +404,7 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		r.markJobRun(job, false)
 		r.emit(job.ID, agentapi.Event{Type: "error", RunID: runID, Message: err.Error()})
 		r.logf("agentrun: job %q failed: %v", job.Name, err)
-		if retryable && !isRetry {
+		if shouldRetry(err, retryable, isRetry) {
 			r.scheduleRetry(job)
 		}
 	}

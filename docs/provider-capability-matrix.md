@@ -7,7 +7,7 @@
 >
 > **核对方法：** 每一格以代码为准，不以 Caps 标志为准——
 > `internal/storage/provider.go`（核心 8 方法 + 14 个可选接口）、
-> `internal/domain/caps.go`（Caps 结构）、9 家驱动的 `Caps()` 与方法表
+> `internal/domain/caps.go`（Caps 结构）、10 家驱动的 `Caps()` 与方法表
 > （`internal/storage/providers/*/*.go`）、契约测试
 > `internal/storage/contracttest/contract.go`（`AssertCapsMatchInterfaces`，
 > 断言 Versioner / Copier / Sharer / ShareRevoker / ShareLister /
@@ -30,12 +30,14 @@
 > 已登记。
 >
 > 图例：✓ 支持 · ✗ 不支持 · △ 部分支持（看备注）· — 不适用。
+> 天翼云盘列新增于 2026-12-02（Phase 5）：格里写“mock 已验”的都只有 mock 测试，
+> 没有一项在真账号上跑过；“真账号待 Phase 6”的格子在 Phase 6 打勾后才改。
 > “支持”指代码里有对应方法且契约测试能对上 Caps；“不支持”指无方法
 > 且 Caps 为 false。
 
 ## 0. 接口总览：从真实接口派生的功能点
 
-核心接口（9 家 + 本地全实现）：`List / Stat / OpenRead / Upload /
+核心接口（10 家 + 本地全实现）：`List / Stat / OpenRead / Upload /
 Mkdir / Rename / Delete / Caps`（`internal/storage/provider.go:79`）。
 
 可选接口（类型断言探测，无方法即无能力）：
@@ -63,70 +65,70 @@ Mkdir / Rename / Delete / Caps`（`internal/storage/provider.go:79`）。
 
 ### 表 A：认证与接入
 
-| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| 认证方式 | OAuth | OAuth | OAuth | AK + SK | PAT | OAuth | OAuth | 邮箱 + 密码 | 无 |
-| 一键授权（内置应用） | ✓ Azure 应用 ZyDrive-app | ✓ Google 应用 ZyDrive-app | ✓ ZyDrive-app | — | — | ✗ 无内置，须自建应用 | ✗ 无内置，须自建应用 | — | — |
-| 内置 Client ID 存放 | `internal/app/builtin-oauth-clients.json`（公开标识、非密钥） | 同左 | 同左 | — | — | （无；自建应用存本机 `custom-oauth-clients.json`） | 同左 | — | — |
-| 凭证形态 | refresh token | refresh token | refresh token | AccessKey + SecretKey | Bearer PAT（永不过期） | refresh token | refresh token | 会话（`ExportSession` 导出 session + master key；**不存密码**） | — |
-| 凭证过期注意 | refresh token 约 90 天不用失效 | 测试模式 refresh token 7 天过期（发布后才长效） | — | — | PAT 不过期 | — | — | 会话可被服务器拒（曾锁号报 -16；重置密码后旧会话继续有效） | — |
-| 接入前置 | — | — | 容量接口需 `account_info.read` scope（2026-11-26 已勾选并重授权） | endpoint + region + 桶名 | 需选工作区（容量按工作区） | 自建应用注册指南见 `docs/oauth-apps/` | 自建应用；欧洲区自动探测（`eapi.pcloud.com`） | — | 本机路径 |
+| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 认证方式 | OAuth | OAuth | OAuth | AK + SK | PAT | OAuth | OAuth | 邮箱 + 密码 | 扫码登录（主）/ 账号密码（备用；-133 走短信验证码） | 无 |
+| 一键授权（内置应用） | ✓ Azure 应用 ZyDrive-app | ✓ Google 应用 ZyDrive-app | ✓ ZyDrive-app | — | — | ✗ 无内置，须自建应用 | ✗ 无内置，须自建应用 | — | —（无 OAuth，无内置应用概念） | — |
+| 内置 Client ID 存放 | `internal/app/builtin-oauth-clients.json`（公开标识、非密钥） | 同左 | 同左 | — | — | （无；自建应用存本机 `custom-oauth-clients.json`） | 同左 | — | — | — |
+| 凭证形态 | refresh token | refresh token | refresh token | AccessKey + SecretKey | Bearer PAT（永不过期） | refresh token | refresh token | 会话（`ExportSession` 导出 session + master key；**不存密码**） | 会话（sessionKey/sessionSecret/DEVICEID + refreshToken；**不存密码**；扫码/密码登录后由后端持有，10 分钟单次交接） | — |
+| 凭证过期注意 | refresh token 约 90 天不用失效 | 测试模式 refresh token 7 天过期（发布后才长效） | — | — | PAT 不过期 | — | — | 会话可被服务器拒（曾锁号报 -16；重置密码后旧会话继续有效） | refreshToken 每次刷新换新并写回（方案 B）；accessToken 有效期服务端未明示，按需刷新兜底 | — |
+| 接入前置 | — | — | 容量接口需 `account_info.read` scope（2026-11-26 已勾选并重授权） | endpoint + region + 桶名 | 需选工作区（容量按工作区） | 自建应用注册指南见 `docs/oauth-apps/` | 自建应用；欧洲区自动探测（`eapi.pcloud.com`） | — | —（无 scope、无工作区、无区域探测；Phase 0 可达性 spike：三域名均可达，Agent 可直接跑 189 任务，见计划 §4.5） | 本机路径 |
 
 ### 表 B：核心操作
 
-| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| 浏览 List | ✓ Graph children | ✓ files.list（`in parents`） | ✓ list_folder | ✓ ListObjectsV2 | ✓ file-entries | ✓ list folders/items | ✓ listfolder | ✓ 内存树遍历 | ✓ os.ReadDir |
-| 单个元数据 Stat | ✓ | ✓ | ✓ | ✓ HeadObject | ✓ | ✓ | ✓ | ✓ | ✓ os.Stat |
-| 下载 OpenRead | ✓ | ✓（流式；原生文档走 `files.export`，见 quirks） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ os.Open |
-| 上传 Upload | ✓ 单段 / 会话分片 | ✓ 单段 / 可续传上传 | ✓ 单段 / 会话 | ✓ 单段 / multipart | ✓ 单段 / multipart | ✓ 单段 / 会话分片 | ✓ 单段 | ✓ 分片（go-mega 内部分片） | ✓ 直写 |
-| 分片大小（MinPartSize） | 5 MiB | 8 MiB | 4 MiB | 5 MiB | 5 MiB | 会话定（实测 8 MiB） | 0（无分片） | 0（go-mega 内部分片） | 0 |
-| 新建文件夹 Mkdir | ✓ | ✓ | ✓ | ✓ 零字节占位对象 + `/` | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 重命名 / 同盘移动 Rename | ✓ PATCH | ✓ PATCH | ✓ move_v2 | △ CopyObject + DeleteObject（**非原子**） | ✓ POST 改名 | ✓ | ✓ | ✓ | ✓ 本地 rename |
-| 删除 Delete | ✓ 进回收站 | ✓ 移入回收站（`trashed=true`） | ✓ delete_v2，进回收站 | ✗ 永久删除（文件夹只删占位对象，**内容残留**，见 §5） | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✗ 永久删除（`os.RemoveAll` 递归） |
-| 跨盘移动 MoveNodes | ✓ 复制 + 成功后删源（失败绝不删源） | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 |
-| 服务端复制（同盘 Copier） | ✗ | ✗（`files.copy` 语义不同，Caps false 是对的） | ✓ copy_v2 | ✓ CopyObject | ✗ | ✗ | ✗ | ✗ | ✗ |
-| 跨盘复制 | 全部走 OpenRead → Upload 流式（Copier 只在同盘同 Mount 生效，`internal/app/transfers.go:750`） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
+| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 浏览 List | ✓ Graph children | ✓ files.list（`in parents`） | ✓ list_folder | ✓ ListObjectsV2 | ✓ file-entries | ✓ list folders/items | ✓ listfolder | ✓ 内存树遍历 | ✓ listFiles（pageSize=1000；文件夹在前、文件在后） | ✓ os.ReadDir |
+| 单个元数据 Stat | ✓ | ✓ | ✓ | ✓ HeadObject | ✓ | ✓ | ✓ | ✓ | ✓（resolve 逐步走 idMap；根 ""→-11） | ✓ os.Stat |
+| 下载 OpenRead | ✓ | ✓（流式；原生文档走 `files.export`，见 quirks） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓（直链现取，302 Location；不带会话头） | ✓ os.Open |
+| 上传 Upload | ✓ 单段 / 会话分片 | ✓ 单段 / 可续传上传 | ✓ 单段 / 会话 | ✓ 单段 / multipart | ✓ 单段 / multipart | ✓ 单段 / 会话分片 | ✓ 单段 | ✓ 分片（go-mega 内部分片） | ✓ CAS 秒传 + 分片（10/20/50+ MiB 按文件大小；并发 3，每片 3 次重试） | ✓ 直写 |
+| 分片大小（MinPartSize） | 5 MiB | 8 MiB | 4 MiB | 5 MiB | 5 MiB | 会话定（实测 8 MiB） | 0（无分片） | 0（go-mega 内部分片） | 10 MiB（CAS 切片下限；同步引擎只把大于一片的文件走续传） | 0 |
+| 新建文件夹 Mkdir | ✓ | ✓ | ✓ | ✓ 零字节占位对象 + `/` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| 重命名 / 同盘移动 Rename | ✓ PATCH | ✓ PATCH | ✓ move_v2 | △ CopyObject + DeleteObject（**非原子**） | ✓ POST 改名 | ✓ | ✓ | ✓ | ✓ 批量任务 MOVE（mock 已验：改名取响应 id 更新 idMap，移动保留原 id；真账号待 Phase 6） | ✓ 本地 rename |
+| 删除 Delete | ✓ 进回收站 | ✓ 移入回收站（`trashed=true`） | ✓ delete_v2，进回收站 | ✗ 永久删除（文件夹只删占位对象，**内容残留**，见 §5） | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站（批量任务 DELETE；文件夹服务端递归 mock 已验；真账号待 Phase 6） | ✗ 永久删除（`os.RemoveAll` 递归） |
+| 跨盘移动 MoveNodes | ✓ 复制 + 成功后删源（失败绝不删源） | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | 同左 | ✓ 同左 |
+| 服务端复制（同盘 Copier） | ✗ | ✗（`files.copy` 语义不同，Caps false 是对的） | ✓ copy_v2 | ✓ CopyObject | ✗ | ✗ | ✗ | ✗ | ✓ 批量任务 COPY（mock 已验：新 id 取自 successedFileIdList[0]；真账号待 Phase 6） | ✗ |
+| 跨盘复制 | 全部走 OpenRead → Upload 流式（Copier 只在同盘同 Mount 生效，`internal/app/transfers.go:750`） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
 
 ### 表 C：分享
 
-| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| 建分享链接 Share | ✓ Graph 创建 | ✓ | ✓ create_shared_link_with_settings | ✗ 无文件级分享（可分享的是预签名直链，见表 D） | ✓ | ✓（v0.22.0 修：分享端点是 `PUT /files/{id}`，`POST …/shared_links` 不存在） | ✓ getfilepublink | ✓ go-mega Link | ✗ |
-| 列出全部已分享 ListShares | ✗（API 无列出全部的调用） | ✗（只有 `shared` 标志 + 全树扫描，无 list 接口） | ✓ sharing/list_shared_links | ✗ | ✗ | ✗ | ✓ /listpublinks | ✗ | ✗ |
-| 撤销分享 RevokeShare | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗（go-mega 无 disable-export；UI 显示“请到官网删除”，不给死按钮） | ✗ |
-| 文件夹可分享 | ✓ | ✓ | ✓ | — | ✓ | ✗ 仅文件（`box: cannot share a folder`） | ✗ 仅文件（`pcloud: cannot share a folder`） | ✗ 仅文件（`mega: cannot share a folder`） | — |
-| 过期时间报告 | ✗ 不填（UI 显示“有效期未知”） | ✗ 同左 | ✗ 同左 | — | ✓ 唯一报告真实 `expires_at` 的一家 | ✗ 同左 | ✗ 同左 | ✗ 同左 | — |
-| 过期 / 密码设置 | 无入口：`Sharer` 接口无此参数；ZyDrive 从不主动设过期；想设去各家官网 | 同左 | 同左 | — | 同左 | 同左 | 同左 | 同左 | — |
-| 分享页（v0.26.0） | 不在侧栏（无 ListShares） | 不在侧栏 | ✓ 在侧栏 | 不在侧栏 | 不在侧栏 | 不在侧栏 | ✓ 在侧栏 | 不在侧栏 | 不在侧栏 |
+| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 建分享链接 Share | ✓ Graph 创建 | ✓ | ✓ create_shared_link_with_settings | ✗ 无文件级分享（可分享的是预签名直链，见表 D） | ✓ | ✓（v0.22.0 修：分享端点是 `PUT /files/{id}`，`POST …/shared_links` 不存在） | ✓ getfilepublink | ✓ go-mega Link | ✗ v1 不做（无分享接口，D5；Phase 7 研究网页版） | ✗ |
+| 列出全部已分享 ListShares | ✗（API 无列出全部的调用） | ✗（只有 `shared` 标志 + 全树扫描，无 list 接口） | ✓ sharing/list_shared_links | ✗ | ✗ | ✗ | ✓ /listpublinks | ✗ | ✗ v1 不做（同上） | ✗ |
+| 撤销分享 RevokeShare | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗（go-mega 无 disable-export；UI 显示“请到官网删除”，不给死按钮） | ✗ v1 不做（同上） | ✗ |
+| 文件夹可分享 | ✓ | ✓ | ✓ | — | ✓ | ✗ 仅文件（`box: cannot share a folder`） | ✗ 仅文件（`pcloud: cannot share a folder`） | ✗ 仅文件（`mega: cannot share a folder`） | —（v1 无分享） | — |
+| 过期时间报告 | ✗ 不填（UI 显示“有效期未知”） | ✗ 同左 | ✗ 同左 | — | ✓ 唯一报告真实 `expires_at` 的一家 | ✗ 同左 | ✗ 同左 | ✗ 同左 | —（v1 无分享） | — |
+| 过期 / 密码设置 | 无入口：`Sharer` 接口无此参数；ZyDrive 从不主动设过期；想设去各家官网 | 同左 | 同左 | — | 同左 | 同左 | 同左 | 同左 | 不适用：v1 无分享 | — |
+| 分享页（v0.26.0） | 不在侧栏（无 ListShares） | 不在侧栏 | ✓ 在侧栏 | 不在侧栏 | 不在侧栏 | 不在侧栏 | ✓ 在侧栏 | 不在侧栏 | 不在侧栏（无 ListShares） | 不在侧栏 |
 
 ### 表 D：版本 / 断点续传 / 变更通知 / 搜索 / 容量 / 直链 / 缩略图
 
-| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| 历史版本 Versions / 恢复 | ✓ | ✓（revisions.list；恢复是下载旧版后重传为新 head——Google Drive v3 无服务端恢复端点） | ✓ list_revisions + restore | ✓ ListObjectVersions + GetObject(versionId)（未开版本控制时返回空列表、不报错；**R2 不支持版本控制**，只能验到空列表） | ✗ API 无版本 | ✗ | ✗ | ✗ | ✗ |
-| 断点续传（跨重启，ResumableUploader） | ✓（v0.23.0：会话持久化 `upload_sessions`） | ✓（v0.23.0，同左） | ✓（v0.23.0，同左） | ✓（v0.23.0：手写 multipart + 持久化会话） | ✓（v0.9.1 起：uploadId + 已完成片持久化 SQLite） | ✓（v0.23.0：会话 id + part_size + 过期 + 已提交片持久化） | ✗（P3 未做；中断从头传） | ✗（**已验证不可行**：go-mega 上传持每调用随机 key + 内存 MAC 链、无重建路径，且 MEGA 无 part-list 查询） | — 不需要（本地复制） |
-| 变更通知 Delta | ✓ `/me/drive/root/delta` | ✓ `changes.list` | ✓ list_folder cursor + longpoll | ✗ 全量扫描 + ETag 比对 | ✗ 全量扫描 | ✗ 全量扫描（Box Events API 能否接成 DeltaSource **待核实**） | ✗ 全量扫描 | ✗ 全量扫描（全树遍历慢） | — |
-| Delta 的实际消费方 | 仅 FUSE watcher（`internal/mount/watcher.go:93`，delta 的盘 60 秒、无 delta 的盘 5 分钟轮询已访问目录）；**同步引擎不用 Delta**，同步是全量递归扫描（`internal/sync/scan.go` 的 `scanInto`）+ 基线比对 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
-| 服务端搜索 Search | ✓ Graph search（`$top=100`） | ✓ files.list `q=name contains …`（pageSize=100；结果无父路径，深文件导航回退到根） | ✓ search_v2（最多翻 10 页） | ✗ 走本地文件名索引 | ✓ file-entries?query=（perPage=50；结果靠 `rebuildPath` 爬 parent_id 重建路径；429 中途会整个搜索报限流） | ✓ /search（`type=file`，limit=100；只搜文件不搜文件夹） | ✓（返回带 path 的结果） | △ 仅客户端全树遍历（`Caps.SupportsSearch=false`，大库慢；仍进本地索引） | ✗ 走本地文件名索引 |
-| 容量 Quota | ✓ | ✓ | ✓ | ✗ 无桶级配额 API（UI 显示“不限量”） | ✓ 按工作区（`/user/space-usage?workspaceId=`，used + available） | ✓ | ✓ | ✓（50 GB，实测账号） | ✓ 磁盘总量（`statfs`，是整个文件系统的量、非文件夹配额） |
-| 预签名直链 PresignedURL（带真实过期，可复制出应用） | ✗（`@microsoft.graph.downloadUrl` 是预览内部链接，Graph 不报过期，诚实地不实现） | ✗ | ✗（Dropbox 用临时链接，无 Presigner） | ✓（唯一一家） | ✗（API v1 无签名 URL 端点；条目的 `url` 是 API 路径、不是免 Bearer 链接） | ✗（Box 用临时下载链接） | ✗（`getfilelink` 是 DirectURL，不是 Presigner） | ✗ | ✗ |
-| 预览直链 DirectURL（应用内预览用，无过期） | ✓ | ✗ 走回环预览代理（流式 OpenRead） | ✓ 临时链接 | ✓ 预签名 | ✗ 走回环预览代理 | ✗ 走回环预览代理 | ✓ getfilelink | ✗ 走回环预览代理 | ✗ 走回环预览代理 |
-| 缩略图 Thumbnail | ✓ Graph 缩略图 | ✓ thumbnailLink（List 时直接带） | ✓ Thumbnail 接口 | ✗ | ✓ thumbnail_url（List 时直接带） | ✗（API 有无缩略图接口待查） | ✗（待查） | ✗ | ✗ |
-| 加密 SupportsEncryption | ✗ | ✗ | ✗ | ✓ SSE / SSE-KMS / SSE-C（上传参数里） | ✗ | ✗ | ✗ | ✓ 全程客户端加密（设计使然，9 家唯一） | ✗ |
-| 存储类型 StorageClass | ✗ | ✗ | ✗ | ✓（Node.StorageClass 只读展示；ZyDrive 不改 tier） | ✗ | ✗ | ✗ | ✗ | ✗ |
+| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 历史版本 Versions / 恢复 | ✓ | ✓（revisions.list；恢复是下载旧版后重传为新 head——Google Drive v3 无服务端恢复端点） | ✓ list_revisions + restore | ✓ ListObjectVersions + GetObject(versionId)（未开版本控制时返回空列表、不报错；**R2 不支持版本控制**，只能验到空列表） | ✗ API 无版本 | ✗ | ✗ | ✗ | ✗（未发现版本接口） | ✗ |
+| 断点续传（跨重启，ResumableUploader） | ✓（v0.23.0：会话持久化 `upload_sessions`） | ✓（v0.23.0，同左） | ✓（v0.23.0，同左） | ✓（v0.23.0：手写 multipart + 持久化会话） | ✓（v0.9.1 起：uploadId + 已完成片持久化 SQLite） | ✓（v0.23.0：会话 id + part_size + 过期 + 已提交片持久化） | ✗（P3 未做；中断从头传） | ✗（**已验证不可行**：go-mega 上传持每调用随机 key + 内存 MAC 链、无重建路径，且 MEGA 无 part-list 查询） | ✓（mock 已验：getUploadFileStatus 查已传字节 + SQLite 会话表；真账号待 Phase 6） | — 不需要（本地复制） |
+| 变更通知 Delta | ✓ `/me/drive/root/delta` | ✓ `changes.list` | ✓ list_folder cursor + longpoll | ✗ 全量扫描 + ETag 比对 | ✗ 全量扫描 | ✗ 全量扫描（Box Events API 能否接成 DeltaSource **待核实**） | ✗ 全量扫描 | ✗ 全量扫描（全树遍历慢） | ✗ 全量扫描（v1 不做，Phase 7） | — |
+| Delta 的实际消费方 | 仅 FUSE watcher（`internal/mount/watcher.go:93`，delta 的盘 60 秒、无 delta 的盘 5 分钟轮询已访问目录）；**同步引擎不用 Delta**，同步是全量递归扫描（`internal/sync/scan.go` 的 `scanInto`）+ 基线比对 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
+| 服务端搜索 Search | ✓ Graph search（`$top=100`） | ✓ files.list `q=name contains …`（pageSize=100；结果无父路径，深文件导航回退到根） | ✓ search_v2（最多翻 10 页） | ✗ 走本地文件名索引 | ✓ file-entries?query=（perPage=50；结果靠 `rebuildPath` 爬 parent_id 重建路径；429 中途会整个搜索报限流） | ✓ /search（`type=file`，limit=100；只搜文件不搜文件夹） | ✓（返回带 path 的结果） | △ 仅客户端全树遍历（`Caps.SupportsSearch=false`，大库慢；仍进本地索引） | ✗ 走本地文件名索引（v1 不做，D5；Phase 7 网页版范围搜索） | ✗ 走本地文件名索引 |
+| 容量 Quota | ✓ | ✓ | ✓ | ✗ 无桶级配额 API（UI 显示“不限量”） | ✓ 按工作区（`/user/space-usage?workspaceId=`，used + available） | ✓ | ✓ | ✓（50 GB，实测账号） | ✓ getUserSizeInfo（total/used；免费账号 2 GB/天上传上限见表 G） | ✓ 磁盘总量（`statfs`，是整个文件系统的量、非文件夹配额） |
+| 预签名直链 PresignedURL（带真实过期，可复制出应用） | ✗（`@microsoft.graph.downloadUrl` 是预览内部链接，Graph 不报过期，诚实地不实现） | ✗ | ✗（Dropbox 用临时链接，无 Presigner） | ✓（唯一一家） | ✗（API v1 无签名 URL 端点；条目的 `url` 是 API 路径、不是免 Bearer 链接） | ✗（Box 用临时下载链接） | ✗（`getfilelink` 是 DirectURL，不是 Presigner） | ✗ | ✗（直链走 DirectURLer，不冒充 Presigner） | ✗ |
+| 预览直链 DirectURL（应用内预览用，无过期） | ✓ | ✗ 走回环预览代理（流式 OpenRead） | ✓ 临时链接 | ✓ 预签名 | ✗ 走回环预览代理 | ✗ 走回环预览代理 | ✓ getfilelink | ✗ 走回环预览代理 | ✓ 每次预览现取，不缓存（dt=3/flag=1，302 Location） | ✗ 走回环预览代理 |
+| 缩略图 Thumbnail | ✓ Graph 缩略图 | ✓ thumbnailLink（List 时直接带） | ✓ Thumbnail 接口 | ✗ | ✓ thumbnail_url（List 时直接带） | ✗（API 有无缩略图接口待查） | ✗（待查） | ✗ | ✓ icon 四档 URL（max600→largeUrl→smallUrl 逐级降级；mock 已验，真账号待 Phase 6） | ✗ |
+| 加密 SupportsEncryption | ✗ | ✗ | ✗ | ✓ SSE / SSE-KMS / SSE-C（上传参数里） | ✗ | ✗ | ✗ | ✓ 全程客户端加密（设计使然，9 家唯一） | ✗ | ✗ |
+| 存储类型 StorageClass | ✗ | ✗ | ✗ | ✓（Node.StorageClass 只读展示；ZyDrive 不改 tier） | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 
 ### 表 E：挂载 / 同步角色 / Ref 语义 / 校验值
 
-| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| FUSE 挂载 P0（SupportsMount） | ✓ | ✓ | ✓ | ✗ 开关隐藏（不是置灰） | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 不挂载 |
-| 同步角色（源 / 目标 / 双向） | 三个方向全开（copy / mirror / bidirectional；代码无按提供商的方向限制） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 三个方向全开，但**仅本机执行**（Agent 端选本地文件夹提示/置灰） |
-| 同步冲突规则 | 云 vs 云可由用户显式选“保留较新”；任一边是本地文件夹时一律保留双方、绝不按 mtime 自动判（`internal/sync/conflict.go`） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左（本地参与时无“保留较新”选项） |
-| 同步删除 | 默认关（全局 `sync.delete_default` + 每任务可单独开）；安全闸 >20 个或 >10% 触发三选一（恰好等于不触发）；Agent 定时任务只跑非删除部分并记“删除已暂挂” | 同左 | 同左 | 同左（另见表 B 删除行：S3 删除本身是永久的） | 同左 | 同左 | 同左 | 同左 | 同左（本地删除本身是永久的） |
-| Ref 语义 | 路径形（显示路径；ID 在 Extra[onedriveId] + StableID） | **ID 形**（Ref = 文件 ID；显示路径靠 parents 查询重建） | 路径形（path_display；ID 在 StableID） | 路径形（key，去桶前缀；路径即身份，无 StableID） | 路径形（内部 `resolve` 成数字 ID；StableID 为数字 ID） | 路径形（内部 `idMap` 维护 path→ID；StableID 为 Box ID） | **ID 形**（`f123` / `d456`） | 路径形（go-mega 树内路径；StableID 为节点 handle） | 路径形（相对路径；无 StableID） |
-| Caps.IDBased | true（但 Ref 是路径形——该标记意为“有服务端 ID”，不是“Ref 是 ID”） | true | false | false | true（同 OneDrive 的说明） | true（同上） | true | true（同上） | false |
-| 内容校验值 Hash / HashKind | sha1（有时有；quickXorHash 忽略，**不可跨云比**） | md5 | content_hash（4 MiB 分块 SHA-256 串联，Dropbox 内部专用，**不可跨云比**） | ETag（`etag`；单段 = MD5，多段不可跨云比） | file_hash（SHA-256 64 位 / MD5 32 位才认；`hash` 字段是 URL 安全 ID，**不是**内容哈希） | sha1 | （无；Node.Hash 不填） | （无；Node.Hash 不填，Extra[megaHash] 存 go-mega 节点哈希） | （无；Node.Hash 不填） |
+| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| FUSE 挂载 P0（SupportsMount） | ✓ | ✓ | ✓ | ✗ 开关隐藏（不是置灰） | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏（FUSE P0 仅 Google Drive/Dropbox/OneDrive 三家） | ✗ 不挂载 |
+| 同步角色（源 / 目标 / 双向） | 三个方向全开（copy / mirror / bidirectional；代码无按提供商的方向限制） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 三个方向全开（copy/mirror/bidirectional；无按提供商的方向限制；删除进回收站，与引擎通用规则一致） | 三个方向全开，但**仅本机执行**（Agent 端选本地文件夹提示/置灰） |
+| 同步冲突规则 | 云 vs 云可由用户显式选“保留较新”；任一边是本地文件夹时一律保留双方、绝不按 mtime 自动判（`internal/sync/conflict.go`） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左（本地参与时无“保留较新”选项） |
+| 同步删除 | 默认关（全局 `sync.delete_default` + 每任务可单独开）；安全闸 >20 个或 >10% 触发三选一（恰好等于不触发）；Agent 定时任务只跑非删除部分并记“删除已暂挂” | 同左 | 同左 | 同左（另见表 B 删除行：S3 删除本身是永久的） | 同左 | 同左 | 同左 | 同左 | 同左（删除本身进回收站） | 同左（本地删除本身是永久的） |
+| Ref 语义 | 路径形（显示路径；ID 在 Extra[onedriveId] + StableID） | **ID 形**（Ref = 文件 ID；显示路径靠 parents 查询重建） | 路径形（path_display；ID 在 StableID） | 路径形（key，去桶前缀；路径即身份，无 StableID） | 路径形（内部 `resolve` 成数字 ID；StableID 为数字 ID） | 路径形（内部 `idMap` 维护 path→ID；StableID 为 Box ID） | **ID 形**（`f123` / `d456`） | 路径形（go-mega 树内路径；StableID 为节点 handle） | 逻辑路径形（Ref/Path 是逻辑路径；StableID 为 189 文件 id；内部 idMap 维护 path→ID） | 路径形（相对路径；无 StableID） |
+| Caps.IDBased | true（但 Ref 是路径形——该标记意为“有服务端 ID”，不是“Ref 是 ID”） | true | false | false | true（同 OneDrive 的说明） | true（同上） | true | true（同上） | true（同 OneDrive 的说明：有服务端 ID，但 Ref 是路径形） | false |
+| 内容校验值 Hash / HashKind | sha1（有时有；quickXorHash 忽略，**不可跨云比**） | md5 | content_hash（4 MiB 分块 SHA-256 串联，Dropbox 内部专用，**不可跨云比**） | ETag（`etag`；单段 = MD5，多段不可跨云比） | file_hash（SHA-256 64 位 / MD5 32 位才认；`hash` 字段是 URL 安全 ID，**不是**内容哈希） | sha1 | （无；Node.Hash 不填） | （无；Node.Hash 不填，Extra[megaHash] 存 go-mega 节点哈希） | md5（列表 `md5` 字段；空 md5 时 Hash 留空，引擎回退大小+时间；**不可跨云比**；空 md5 比例待 Phase 6 实测 G11） | （无；Node.Hash 不填） |
 
 > **IDBased 说明（2026-11-30 核实）：** 真正用 ID 当 Ref 的只有
 > Google Drive 与 pCloud。OneDrive / Drime / Box / MEGA 的 Caps 都写
@@ -142,29 +144,29 @@ Mkdir / Rename / Delete / Caps`（`internal/storage/provider.go:79`）。
 Size（文件夹 -1）/ ModTime / Hash + HashKind / Mime / StorageClass /
 CreatedAt / Shared / ThumbURL / Extra（各家自定键，通用代码不许读）。
 
-| 字段 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| 名称 | ✓ | ✓ | ✓ | ✓（key 末段） | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 大小 | ✓ | ✓ | ✓ | ✓ | ✓ file_size | ✓ | ✓ | ✓ | ✓ |
-| 修改时间 | ✓ lastModifiedDateTime（解析失败才用 createdDateTime） | ✓ modifiedTime | ✓ server_modified | ✓ LastModified | ✓ updated_at | ✓ modified_at | ✓ | ✓ 节点时间戳（go-mega 不暴露文件自身 mtime） | ✓ os mtime |
-| 创建时间 CreatedAt | ✓ createdDateTime | ✓ createdTime | ✗ **故意不填**：client_modified 是客户端 mtime、不是创建时间，填了就是误标 | ✗ 对象只有 LastModified | ✓ created_at | ✓ created_at | ✓ created | ✓ 节点 ts 即创建时间 | ✗ 无可移植 birth time |
-| 类型 MIME | ✓ file.mimeType | ✓ mimeType | ✗ API 不返回，按扩展名猜 | List 按扩展名猜，Stat 用 ContentType | ✓ mime（空时按扩展名猜） | ✓ | ✓ | ✓ | 按扩展名猜 |
-| 共享状态 Shared | ✓ `shared` facet | ✓ `shared` | ✓ sharing_info | — | ✗ 列表无 share 标志（要填需逐文件查，不填） | ✓ shared_link 存在即 true | ✓ isshared | ✗ go-mega 无“是否已导出”查询（不填） | — |
-| 官方链接 | webUrl 已请求，未接入 Node | webViewLink 已请求，未接入 Node | — | —（预签名走 PresignedURL） | url 是 API 路径，未接入 Node | — | — | — | — |
-| 拥有者 / 创建者 | API 有，未接入 | owners 已请求，未接入 Node | — | — | — | — | — | — | — |
-| 缩略图 ThumbURL | ✓（Thumbnail 接口取） | ✓ thumbnailLink | ✓（Thumbnail 接口取） | ✗ | ✓ thumbnail_url | ✗ | ✗ | ✗ | ✗ |
-| 存储类型 StorageClass | — | — | — | ✓ | — | — | — | — | — |
-| Extra 键（通用代码不许读） | onedriveId / removed / versionId（版本恢复用） | versionId（版本恢复用） | （空） | versionId（版本恢复用） | （空） | boxId | （空） | megaHash | （空） |
-| StableID | OneDrive item ID | Google Drive file ID | Dropbox id | （空，路径即身份） | 数字 ID | Box file ID | 文件/文件夹数字 ID | 节点 handle | （空，路径即身份） |
+| 字段 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 名称 | ✓ | ✓ | ✓ | ✓（key 末段） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| 大小 | ✓ | ✓ | ✓ | ✓ | ✓ file_size | ✓ | ✓ | ✓ | ✓ | ✓ |
+| 修改时间 | ✓ lastModifiedDateTime（解析失败才用 createdDateTime） | ✓ modifiedTime | ✓ server_modified | ✓ LastModified | ✓ updated_at | ✓ modified_at | ✓ | ✓ 节点时间戳（go-mega 不暴露文件自身 mtime） | ✓ lastOpTime（三格式时间解析） | ✓ os mtime |
+| 创建时间 CreatedAt | ✓ createdDateTime | ✓ createdTime | ✗ **故意不填**：client_modified 是客户端 mtime、不是创建时间，填了就是误标 | ✗ 对象只有 LastModified | ✓ created_at | ✓ created_at | ✓ created | ✓ 节点 ts 即创建时间 | ✓ createDate | ✗ 无可移植 birth time |
+| 类型 MIME | ✓ file.mimeType | ✓ mimeType | ✗ API 不返回，按扩展名猜 | List 按扩展名猜，Stat 用 ContentType | ✓ mime（空时按扩展名猜） | ✓ | ✓ | ✓ | ✗ API 不返回，Node.Mime 留空（不发明） | 按扩展名猜 |
+| 共享状态 Shared | ✓ `shared` facet | ✓ `shared` | ✓ sharing_info | — | ✗ 列表无 share 标志（要填需逐文件查，不填） | ✓ shared_link 存在即 true | ✓ isshared | ✗ go-mega 无“是否已导出”查询（不填） | ✗ 列表无 share 标志（不填） | — |
+| 官方链接 | webUrl 已请求，未接入 Node | webViewLink 已请求，未接入 Node | — | —（预签名走 PresignedURL） | url 是 API 路径，未接入 Node | — | — | — | —（列表不返回） | — |
+| 拥有者 / 创建者 | API 有，未接入 | owners 已请求，未接入 Node | — | — | — | — | — | — | —（文件级无此字段） | — |
+| 缩略图 ThumbURL | ✓（Thumbnail 接口取） | ✓ thumbnailLink | ✓（Thumbnail 接口取） | ✗ | ✓ thumbnail_url | ✗ | ✗ | ✗ | ✓ icon smallUrl（List 时直接带；大档在 Extra） | ✗ |
+| 存储类型 StorageClass | — | — | — | ✓ | — | — | — | — | — | — |
+| Extra 键（通用代码不许读） | onedriveId / removed / versionId（版本恢复用） | versionId（版本恢复用） | （空） | versionId（版本恢复用） | （空） | boxId | （空） | megaHash | icon_large / icon_max600（缩略图高档 URL；驱动专用） | （空） |
+| StableID | OneDrive item ID | Google Drive file ID | Dropbox id | （空，路径即身份） | 数字 ID | Box file ID | 文件/文件夹数字 ID | 节点 handle | 189 文件 id | （空，路径即身份） |
 
 ### 表 G：上限与限制（Caps Limits）
 
-| 限制 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| 单文件上限 MaxFileSize | 250 GB | 5 TB | 2 TiB（上传会话；Dropbox 2025-12-22 员工公告从 350 GiB 提到 2 TiB，API 文档仍写 350 GB，以新公告为准） | 5 TiB（S3 单对象上限） | 0（无文档上限） | 50 GiB（上传会话上限） | 0（无文档上限） | 0（无文档上限） | 0（文件系统上限） |
-| 路径长度上限 MaxPathLen | 400 字符 | 0（无文档硬上限） | 0（无文档硬上限） | 0 | 255（文件名 255 字节 UTF-8） | 255（文件名 255 字符） | 255 | 255 | 0 |
-| 文件名非法字符 IllegalChars | `"/\:*?<>|` + 保留名 CON/PRN/AUX/NUL/COM1-9/LPT1-9（9 家唯一填了的） | —（Caps 未填） | — | — | — | — | — | — | — |
-| 文件夹删除 | 服务端递归 | 服务端递归 | 服务端递归 | **只删占位对象，内容残留**（见 §5） | 服务端递归 | 服务端递归（folders 端点） | 服务端递归 | 服务端递归 | `os.RemoveAll` 递归 |
+| 限制 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 单文件上限 MaxFileSize | 250 GB | 5 TB | 2 TiB（上传会话；Dropbox 2025-12-22 员工公告从 350 GiB 提到 2 TiB，API 文档仍写 350 GB，以新公告为准） | 5 TiB（S3 单对象上限） | 0（无文档上限） | 50 GiB（上传会话上限） | 0（无文档上限） | 0（无文档上限） | 2 GiB（Caps 写死免费档上限；会员更高上限待 Phase 6 实测后分档） | 0（文件系统上限） |
+| 路径长度上限 MaxPathLen | 400 字符 | 0（无文档硬上限） | 0（无文档硬上限） | 0 | 255（文件名 255 字节 UTF-8） | 255（文件名 255 字符） | 255 | 255 | 0（未确认，留 0；Phase 6 实测后填） | 0 |
+| 文件名非法字符 IllegalChars | `"/\:*?<>|` + 保留名 CON/PRN/AUX/NUL/COM1-9/LPT1-9（9 家唯一填了的） | —（Caps 未填） | — | — | — | — | — | — | —（Caps 未填） | — |
+| 文件夹删除 | 服务端递归 | 服务端递归 | 服务端递归 | **只删占位对象，内容残留**（见 §5） | 服务端递归 | 服务端递归（folders 端点） | 服务端递归 | 服务端递归 | 服务端递归（mock 已验；真账号待 Phase 6） | `os.RemoveAll` 递归 |
 
 ## 2. 每家 quirks（表里放不下的一句话）
 
@@ -329,7 +331,7 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | 同步上传与挂载写回不在断点续传体系内 | 全部 | 未修。同步上传（`run.go` 的 `copyFile`，io.Pipe）与挂载写回（`mount/uploader.go`）完全在 `ResumableUploader` 之外；S3 未完成 multipart 分片残留并计费（从不 abort、无清理）；MEGA/pCloud 大文件中断从头传。 |
 | Google Drive 深文件搜索导航回退到根 | Google Drive | 未修。`Search` 返回的 Node 无父路径（`drive.go:805`），导航只能回退到根。 |
 | 双向同步“保留右”是 no-op | 全部 | 已披露。双向执行只写目标端，下次同步会再次报冲突（UI 已写明）。 |
-| `IDBased` 标记与 Ref 形态不一致 | OneDrive / Drime / Box / MEGA | 未收敛。见表 E 说明；该标记无代码消费，属信息性，不拦功能。 |
+| `IDBased` 标记与 Ref 形态不一致 | OneDrive / Drime / Box / MEGA / 天翼云盘 | 未收敛。见表 E 说明；该标记无代码消费，属信息性，不拦功能。 |
 | Box Events / pCloud diff 能否接成 `DeltaSource` | Box / pCloud | 待核实（未查 API 文档，不写结论）。 |
 
 ### 5.2 待真账号验证（代码核实不了的，不猜）

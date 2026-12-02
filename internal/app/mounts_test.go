@@ -516,13 +516,13 @@ func TestMountConfigRejectsBadS3BucketPrefix(t *testing.T) {
 	for _, c := range cases {
 		in := base
 		in.Bucket, in.Prefix = c.bucket, c.prefix
-		if _, _, err := a.mountConfig(in); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, _, err := a.mountConfig(context.Background(), in); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Fatalf("%s: got %v, want error containing %q", c.name, err, c.want)
 		}
 	}
 	in := base
 	in.Prefix = "photos/2024"
-	if _, _, err := a.mountConfig(in); err != nil {
+	if _, _, err := a.mountConfig(context.Background(), in); err != nil {
 		t.Fatalf("valid bucket/prefix must pass: %v", err)
 	}
 }

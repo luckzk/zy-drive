@@ -256,6 +256,8 @@ export function providerLabel(provider: string): string {
       return 'pCloud'
     case 'mega':
       return 'MEGA'
+    case 'cloud189':
+      return '天翼云盘'
     case 'local':
       return '本地文件夹'
     case 'facebook':

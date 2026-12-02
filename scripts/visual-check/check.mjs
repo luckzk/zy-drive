@@ -624,7 +624,7 @@ try {
       }
     })
     console.log('provider grid:', JSON.stringify(providerGrid))
-    if (providerGrid.count !== 9) failures.push(`添加网盘第 1 步应有 9 张网盘卡片，实测 ${providerGrid.count} 张`)
+    if (providerGrid.count !== 10) failures.push(`添加网盘第 1 步应有 10 张网盘卡片，实测 ${providerGrid.count} 张`)
     if (providerGrid.columns !== 2) failures.push(`添加网盘第 1 步应是两列网格，实测 ${providerGrid.columns} 列`)
     if (!providerGrid.allHaveLogo) failures.push('添加网盘卡片里有卡片没有品牌 logo（SVG）')
     await page.screenshot({ path: path.join(SHOTS, '01a-wizard-providers.png') })

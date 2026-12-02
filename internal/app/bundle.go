@@ -120,6 +120,8 @@ func (a *App) ExportAgentBundle(ctx context.Context, agentID, passphrase string)
 				AccessToken: creds.AccessToken, RefreshToken: creds.RefreshToken,
 				ClientSecret: creds.ClientSecret,
 				MegaSession:  creds.MegaSession, MegaMasterKey: creds.MegaMasterKey,
+				Cloud189SessionKey: creds.Cloud189SessionKey, Cloud189SessionSecret: creds.Cloud189SessionSecret,
+				Cloud189DeviceID: creds.Cloud189DeviceID, Cloud189UserFinger: creds.Cloud189UserFinger,
 			},
 		})
 	}
@@ -272,6 +274,8 @@ func (a *App) buildAgentTaskBundle(agentID, jobID string) (*agentapi.Bundle, err
 				AccessToken: creds.AccessToken, RefreshToken: creds.RefreshToken,
 				ClientSecret: creds.ClientSecret,
 				MegaSession:  creds.MegaSession, MegaMasterKey: creds.MegaMasterKey,
+				Cloud189SessionKey: creds.Cloud189SessionKey, Cloud189SessionSecret: creds.Cloud189SessionSecret,
+				Cloud189DeviceID: creds.Cloud189DeviceID, Cloud189UserFinger: creds.Cloud189UserFinger,
 			},
 		})
 	}
@@ -448,7 +452,20 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 		if bm.Credentials.MegaMasterKey != "" {
 			cfg.Extra["mega_master_key"] = bm.Credentials.MegaMasterKey
 		}
-		a.mountRuntime(&cfg, bm.Mount.ID)
+		// 189: the stored session (never the password).
+		if bm.Credentials.Cloud189SessionKey != "" {
+			cfg.Extra["cloud189_session_key"] = bm.Credentials.Cloud189SessionKey
+		}
+		if bm.Credentials.Cloud189SessionSecret != "" {
+			cfg.Extra["cloud189_session_secret"] = bm.Credentials.Cloud189SessionSecret
+		}
+		if bm.Credentials.Cloud189DeviceID != "" {
+			cfg.Extra["cloud189_device_id"] = bm.Credentials.Cloud189DeviceID
+		}
+		if bm.Credentials.Cloud189UserFinger != "" {
+			cfg.Extra["cloud189_user_finger"] = bm.Credentials.Cloud189UserFinger
+		}
+		a.mountRuntime(&cfg, bm.Mount.ID, bm.Mount.Provider)
 		// The imported mount keeps its own proxy (v0.18.0):
 		// the bundle carries proxy_ref in its config map, and
 		// the driver must use it from the first build — not the
@@ -463,6 +480,16 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 			AccessToken: bm.Credentials.AccessToken, RefreshToken: bm.Credentials.RefreshToken,
 			ClientSecret: bm.Credentials.ClientSecret,
 			MegaSession:  bm.Credentials.MegaSession, MegaMasterKey: bm.Credentials.MegaMasterKey,
+			Cloud189SessionKey: bm.Credentials.Cloud189SessionKey, Cloud189SessionSecret: bm.Credentials.Cloud189SessionSecret,
+			Cloud189DeviceID: bm.Credentials.Cloud189DeviceID, Cloud189UserFinger: bm.Credentials.Cloud189UserFinger,
+		}
+		// 189: merge any token rotation the driver reported
+		// during the import probe (scheme B, plan §4.2) before
+		// the blob is persisted in phase 2 below.
+		if bm.Mount.Provider == domain.ProviderCloud189 {
+			if u, ok := a.takeCloud189SessionUpdate(bm.Mount.ID); ok {
+				mergeCloud189SessionUpdate(&creds, u)
+			}
 		}
 		preparedMounts = append(preparedMounts, prepared{mount: bm.Mount, config: bm.Config, creds: creds, prov: p})
 	}

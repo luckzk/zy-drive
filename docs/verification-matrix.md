@@ -24,44 +24,47 @@
 
 ## 1. 主表
 
-行 = 9 个盘，列 = 能力矩阵里的功能点（另加“同步端到端”与“FUSE 挂载”两列，
+行 = 10 个盘，列 = 能力矩阵里的功能点（另加“同步端到端”与“FUSE 挂载”两列，
 因为同步是用户天天走的主路径）。
 
-| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 本地 |
-|---|---|---|---|---|---|---|---|---|---|
-| 认证/授权 | ✅ 2026-11-27 Agent 同步跑通 | ✅ 自建应用 2026-12-01 换 token 成功（内置应用 ❌ 真账号失败：client_secret 缺失） | ✅ 2026-11-26 重授权 + 容量 scope 测试成功 | ✅ 2026-11-26 R2 真桶 e2e | ✅ PAT 有效，Agent 同步跑通 | ❌ 无真实账号；自建应用未完成 | ❌ 无真实账号；欧洲区端点未验 | ✅ 2026-11-26 真账号登录 | — 无需认证 |
-| 浏览 List | ✅ 2026-11-27 同步扫描目标侧 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e | ✅ 2026-12-01 14:14 同步计划扫描出 39 项 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 e2e | ✅ 测试走真实临时目录 |
-| Stat | ⚠️ mock（TestListPaginationAndStat） | ⚠️ mock（TestDriveStatByID） | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e | ⚠️ mock | ❌ 驱动层 0 调用 | ⚠️ mock | ❌ 驱动层 0 调用；e2e 未单列 | ✅ 真实临时目录 |
-| 下载 OpenRead | ⚠️ mock | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e；2026-12-01 67MB iso 读出 | ❌ 真账号失败已复现 2026-12-01；修复在 v0.45.0 待推 + 待重跑验证 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 上传/下载往返 | ✅ 真实临时目录 |
-| 上传小文件 | ⚠️ mock（TestUploadSmallAndSession） | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e | ❌ ZyDrive 驱动无真账号证据（aigo 是另一套客户端，不算） | ⚠️ mock | ⚠️ mock（TestPcloudUploadSmall） | ✅ 2026-11-26 上传往返 | ✅ 真实临时目录直写 |
-| 大文件 / 断点续传 | ⚠️ mock（resume 测试 15 个；409 恢复待真账号复测） | ⚠️ mock（resume 测试） | ⚠️ mock（resume 测试 9 个） | ⚠️ mock（resume 测试；transfermanager 迁移后真机待补） | ⚠️ mock（resume 测试 9 个） | ⚠️ mock（resume 测试 8 个） | ⚠️ 大文件 mock；断点续传 — 未实现（P3） | — 已验证不可行 | — 不需要 |
-| 新建文件夹 Mkdir | ✅ 2026-12-01 14:14 ensureParentDirs 建链成功 | ⚠️ mock | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e | ⚠️ mock | ❌ 驱动层 0 调用 | ⚠️ mock（TestPcloudMkdirExisting） | ✅ 2026-11-26 建文件夹 | ✅ 真实临时目录 |
-| 重命名 Rename | ⚠️ mock（TestMkdirRenameDelete） | ⚠️ mock | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e | ⚠️ mock | ❌ 驱动层 0 调用 | ❌ 驱动层 0 调用 | ✅ 2026-11-26 e2e | ✅ 真实临时目录 |
-| 删除 Delete | ⚠️ mock（TestMkdirRenameDelete） | ⚠️ mock | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e（单对象；文件夹删残留是已知未修缺口） | ❌ 驱动层 0 调用 | ❌ 驱动层 0 调用 | ❌ 驱动层 0 调用 | ✅ 2026-11-26 e2e | ✅ 真实临时目录（永久删除） |
-| 服务端搜索 Search | ⚠️ mock | ⚠️ mock | ⚠️ mock | — 走本地索引 | ⚠️ mock | ⚠️ mock（TestBoxSearch） | ⚠️ mock（TestPcloudSearch） | ✅ 2026-11-26 e2e | — 走本地索引 |
-| 分享 Share | ⚠️ mock | ⚠️ mock | ⚠️ mock（409 fallback 仅 mock 复测） | — 无文件级分享 | ⚠️ mock | ⚠️ mock（PUT 端点仅 mock） | ⚠️ mock | ⚠️ mock（e2e 未含分享） | — |
-| 历史版本 Versions / 恢复 | ⚠️ mock | ⚠️ mock | ⚠️ mock | ⚠️ R2 只验到空列表；真版本恢复待版本化桶（AWS/B2/MinIO） | — 无 API | — | — | — | — |
-| 回收站 Trash | ⚠️ mock；真账号 400 已发现 2026-11-30，drive-scoped 修复待 Mac 验 | ⚠️ mock（TestDriveTrash） | — 无列回收站接口 | — 无回收站 | — 无接口 | — 未实现 | — 未实现 | — 未实现 | — 无回收站 |
-| 容量 Quota | ✅ 2026-11-30 工作/学校账号 25TB（日志所见） | ⚠️ mock（TestDriveQuota） | ✅ 2026-11-26 重授权测试成功 | — 无桶级配额 API | ⚠️ mock（TestDrimeQuotaIsWorkspaceScoped） | ⚠️ mock（TestBoxQuota） | ⚠️ mock（TestPcloudQuota） | ✅ 2026-11-26（50 GB） | ✅ 真实 statfs |
-| 服务端复制 Copier | — | —（files.copy 语义不同） | ❌ 方法在，无测试 | ⚠️ mock（TestS3CopyRoundTrip；e2e 未明确覆盖） | — | — | — | — | — |
-| 预签名直链 PresignedURL | —（Graph 链接不报过期） | — | —（临时链接走 DirectURL） | ⚠️ mock（Mac 清单“直链能打开、1 小时后失效”未验） | — 无签名 URL 端点 | —（临时下载链接） | —（getfilelink 是 DirectURL） | — | — |
-| 缩略图 Thumbnail | ⚠️ mock | ⚠️ mock | ⚠️ mock | — | ⚠️ mock | —（API 有无接口待查） | —（待查） | — | — |
-| 同步端到端（源读 / 目标写） | 目标 ✅ 2026-11-27；源 ❌ 未跑过 | ❌ 未跑过 | ❌ 未跑过 | 源 ✅ 2026-11-27；目标 ❌ 未跑过 | ❌ 源读失败 2026-12-01；目标写未验 | ❌ 未跑过（连认证都没验过） | ❌ 未跑过（连认证都没验过） | ❌ 未跑过同步（核心读写 ✅ 但同步整轮未验） | ❌ 未留验证记录 |
-| FUSE 挂载 | ❌ Mac 清单未验 | ❌ Mac 清单未验 | ❌ Mac 清单未验 | — 开关隐藏 | — 开关隐藏 | — 开关隐藏 | — 开关隐藏 | — 开关隐藏 | — 不挂载 |
+> 天翼云盘列新增于 2026-12-02（Phase 5）：初始无 ✅——⚠️ 的格子只有 mock 测试，
+> ❌ 的格子（同步端到端）连 mock 都没有；全部 19 格等 Phase 6 真账号逐项打勾。
+
+| 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 认证/授权 | ✅ 2026-11-27 Agent 同步跑通 | ✅ 自建应用 2026-12-01 换 token 成功（内置应用 ❌ 真账号失败：client_secret 缺失） | ✅ 2026-11-26 重授权 + 容量 scope 测试成功 | ✅ 2026-11-26 R2 真桶 e2e | ✅ PAT 有效，Agent 同步跑通 | ❌ 无真实账号；自建应用未完成 | ❌ 无真实账号；欧洲区端点未验 | ✅ 2026-11-26 真账号登录 | ⚠️ mock（TestQRLoginStates、TestPasswordLoginSMSBranch、TestRefreshTokenSuccess；真账号待 Phase 6） | — 无需认证 |
+| 浏览 List | ✅ 2026-11-27 同步扫描目标侧 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e | ✅ 2026-12-01 14:14 同步计划扫描出 39 项 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 e2e | ⚠️ mock（TestCloud189ListRoot、TestCloud189ListPagination） | ✅ 测试走真实临时目录 |
+| Stat | ⚠️ mock（TestListPaginationAndStat） | ⚠️ mock（TestDriveStatByID） | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e | ⚠️ mock | ❌ 驱动层 0 调用 | ⚠️ mock | ❌ 驱动层 0 调用；e2e 未单列 | ⚠️ mock（TestCloud189Stat） | ✅ 真实临时目录 |
+| 下载 OpenRead | ⚠️ mock | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e；2026-12-01 67MB iso 读出 | ❌ 真账号失败已复现 2026-12-01；修复在 v0.45.0 待推 + 待重跑验证 | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 上传/下载往返 | ⚠️ mock（TestCloud189OpenRead、TestCloud189OpenReadRedirect；真账号待 Phase 6） | ✅ 真实临时目录 |
+| 上传小文件 | ⚠️ mock（TestUploadSmallAndSession） | ⚠️ mock | ⚠️ mock | ✅ 2026-11-26 R2 e2e | ❌ ZyDrive 驱动无真账号证据（aigo 是另一套客户端，不算） | ⚠️ mock | ⚠️ mock（TestPcloudUploadSmall） | ✅ 2026-11-26 上传往返 | ⚠️ mock（TestCloud189UploadSmall、TestCloud189UploadRapidHit；真账号待 Phase 6） | ✅ 真实临时目录直写 |
+| 大文件 / 断点续传 | ⚠️ mock（resume 测试 15 个；409 恢复待真账号复测） | ⚠️ mock（resume 测试） | ⚠️ mock（resume 测试 9 个） | ⚠️ mock（resume 测试；transfermanager 迁移后真机待补） | ⚠️ mock（resume 测试 9 个） | ⚠️ mock（resume 测试 8 个） | ⚠️ 大文件 mock；断点续传 — 未实现（P3） | — 已验证不可行 | ⚠️ mock（TestUploadResumableInterruptAndResume 等 10 个 resume 测试；真账号待 Phase 6） | — 不需要 |
+| 新建文件夹 Mkdir | ✅ 2026-12-01 14:14 ensureParentDirs 建链成功 | ⚠️ mock | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e | ⚠️ mock | ❌ 驱动层 0 调用 | ⚠️ mock（TestPcloudMkdirExisting） | ✅ 2026-11-26 建文件夹 | ⚠️ mock（TestCloud189Mkdir） | ✅ 真实临时目录 |
+| 重命名 Rename | ⚠️ mock（TestMkdirRenameDelete） | ⚠️ mock | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e | ⚠️ mock | ❌ 驱动层 0 调用 | ❌ 驱动层 0 调用 | ✅ 2026-11-26 e2e | ⚠️ mock（TestCloud189RenameReturnsNewID、TestCloud189RenameCrossDir；真账号待 Phase 6） | ✅ 真实临时目录 |
+| 删除 Delete | ⚠️ mock（TestMkdirRenameDelete） | ⚠️ mock | ❌ 驱动层 0 调用 | ✅ 2026-11-26 R2 e2e（单对象；文件夹删残留是已知未修缺口） | ❌ 驱动层 0 调用 | ❌ 驱动层 0 调用 | ❌ 驱动层 0 调用 | ✅ 2026-11-26 e2e | ⚠️ mock（TestCloud189DeleteFolderRecursive；真账号待 Phase 6） | ✅ 真实临时目录（永久删除） |
+| 服务端搜索 Search | ⚠️ mock | ⚠️ mock | ⚠️ mock | — 走本地索引 | ⚠️ mock | ⚠️ mock（TestBoxSearch） | ⚠️ mock（TestPcloudSearch） | ✅ 2026-11-26 e2e | — 走本地索引（v1 无服务端搜索） | — 走本地索引 |
+| 分享 Share | ⚠️ mock | ⚠️ mock | ⚠️ mock（409 fallback 仅 mock 复测） | — 无文件级分享 | ⚠️ mock | ⚠️ mock（PUT 端点仅 mock） | ⚠️ mock | ⚠️ mock（e2e 未含分享） | — 无分享（v1 不做） | — |
+| 历史版本 Versions / 恢复 | ⚠️ mock | ⚠️ mock | ⚠️ mock | ⚠️ R2 只验到空列表；真版本恢复待版本化桶（AWS/B2/MinIO） | — 无 API | — | — | — | — 无版本接口 | — |
+| 回收站 Trash | ⚠️ mock；真账号 400 已发现 2026-11-30，drive-scoped 修复待 Mac 验 | ⚠️ mock（TestDriveTrash） | — 无列回收站接口 | — 无回收站 | — 无接口 | — 未实现 | — 未实现 | — 未实现 | — 未实现（v1 无 TrashLister） | — 无回收站 |
+| 容量 Quota | ✅ 2026-11-30 工作/学校账号 25TB（日志所见） | ⚠️ mock（TestDriveQuota） | ✅ 2026-11-26 重授权测试成功 | — 无桶级配额 API | ⚠️ mock（TestDrimeQuotaIsWorkspaceScoped） | ⚠️ mock（TestBoxQuota） | ⚠️ mock（TestPcloudQuota） | ✅ 2026-11-26（50 GB） | ⚠️ mock（TestCloud189Quota；真账号待 Phase 6） | ✅ 真实 statfs |
+| 服务端复制 Copier | — | —（files.copy 语义不同） | ❌ 方法在，无测试 | ⚠️ mock（TestS3CopyRoundTrip；e2e 未明确覆盖） | — | — | — | — | ⚠️ mock（TestCloud189CopyFolder、TestCloud189CopySameName；真账号待 Phase 6） | — |
+| 预签名直链 PresignedURL | —（Graph 链接不报过期） | — | —（临时链接走 DirectURL） | ⚠️ mock（Mac 清单“直链能打开、1 小时后失效”未验） | — 无签名 URL 端点 | —（临时下载链接） | —（getfilelink 是 DirectURL） | — | —（直链走 DirectURL，不冒充 Presigner） | — |
+| 缩略图 Thumbnail | ⚠️ mock | ⚠️ mock | ⚠️ mock | — | ⚠️ mock | —（API 有无接口待查） | —（待查） | — | ⚠️ mock（TestCloud189Thumbnail；真账号待 Phase 6） | — |
+| 同步端到端（源读 / 目标写） | 目标 ✅ 2026-11-27；源 ❌ 未跑过 | ❌ 未跑过 | ❌ 未跑过 | 源 ✅ 2026-11-27；目标 ❌ 未跑过 | ❌ 源读失败 2026-12-01；目标写未验 | ❌ 未跑过（连认证都没验过） | ❌ 未跑过（连认证都没验过） | ❌ 未跑过同步（核心读写 ✅ 但同步整轮未验） | ❌ 未跑过（真账号待 Phase 6） | ❌ 未留验证记录 |
+| FUSE 挂载 | ❌ Mac 清单未验 | ❌ Mac 清单未验 | ❌ Mac 清单未验 | — 开关隐藏 | — 开关隐藏 | — 开关隐藏 | — 开关隐藏 | — 开关隐藏 | — 开关隐藏（P0 仅三家） | — 不挂载 |
 
 ## 2. 统计
 
-共 171 格（9 盘 × 19 项）：
+共 190 格（10 盘 × 19 项）：
 
 | 档位 | 数量 | 占比 |
 |---|---|---|
-| ✅ 真账号验证过 | 34 | 20% |
-| ⚠️ 仅 mock 测试 | 64 | 37% |
-| ❌ 未测试 / 未知 | 27 | 16% |
-| — 不适用 | 46 | 27% |
+| ✅ 真账号验证过 | 34 | 18% |
+| ⚠️ 仅 mock 测试 | 76 | 40% |
+| ❌ 未测试 / 未知 | 28 | 15% |
+| — 不适用 | 52 | 27% |
 
-按盘看（✅ 数）：MEGA 9、S3/R2 8、本地 8、OneDrive 4、Drime 2、Dropbox 2、Google Drive 1、Box 0、pCloud 0。
-也就是说：**三家云盘（Box、pCloud、Google Drive 除认证外）几乎全是 mock；**
+按盘看（✅ 数）：MEGA 9、S3/R2 8、本地 8、OneDrive 4、Drime 2、Dropbox 2、Google Drive 1、Box 0、pCloud 0、天翼云盘 0。
+也就是说：**四家云盘（Box、pCloud、Google Drive 除认证外，再加新接入的天翼云盘）几乎全是 mock；**
 真正端到端跑通过的云只有 R2、MEGA 两家，OneDrive 只跑通过目标侧，Drime 只跑通过 List。
 
 ## 3. “以为验过其实没验过”的项
