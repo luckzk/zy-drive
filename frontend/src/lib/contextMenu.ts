@@ -27,6 +27,8 @@ export interface FileMenuActions {
   preview: () => void
   /** v0.60.0: play one video file in the builtin (mpv) player. */
   playInPlayer: () => void
+  /** v0.62.0 (M1): play one audio file in the music session. Optional: callers without an audio path pass nothing and the item never appears. */
+  playAudio?: () => void
   download: () => void
   copyTo: () => void
   moveTo: () => void
@@ -48,11 +50,13 @@ export function buildFileContextMenuItems(opts: {
   supportsVersions: boolean
   /** v0.60.0: the single target is a video file (VIDEO_EXT or VIDEO_UNPLAYABLE_EXT) — the builtin player entry shows. */
   canPlayInPlayer: boolean
+  /** v0.62.0 (M1): the single target is an audio file — the plain "播放" entry shows. Optional, defaults to false. */
+  canPlayAudio?: boolean
   /** OS-appropriate "show in file manager" wording (PreviewPane.revealLabel()); passed in so the builder stays pure. */
   revealLabel: string
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, revealLabel, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, revealLabel, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -63,6 +67,12 @@ export function buildFileContextMenuItems(opts: {
     // transfer actions).
     if (!single.isDir && canPlayInPlayer) {
       items.push({ label: '用内置播放器播放', onClick: a.playInPlayer })
+    }
+    // v0.62.0 (M1): music session — single audio file only,
+    // same slot as the video entry (a file is exactly one
+    // tier, so the two never appear together).
+    if (!single.isDir && canPlayAudio && a.playAudio) {
+      items.push({ label: '播放', onClick: a.playAudio })
     }
   }
   items.push({ label: '下载', onClick: a.download })

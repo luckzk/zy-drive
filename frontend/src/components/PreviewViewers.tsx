@@ -170,9 +170,9 @@ export function ImageViewer({
 // ---------------------------------------------------------------- media
 // Native controls give progress + volume; speed and fullscreen
 // come from the shell toolbar (playbackRate + requestFullscreen
-// on the element, via mediaRef). Audio gets a cover placeholder
-// (large type icon + track name) above the player bar — a bare
-// <audio> element is a thin strip with no context.
+// on the element, via mediaRef). Audio no longer uses this
+// viewer since v0.62.0 (M1): it plays in the built-in music
+// session, never in a webview <audio> element.
 export function MediaViewer({
   url,
   name,
@@ -184,9 +184,9 @@ export function MediaViewer({
 }: {
   url: string
   name: string
-  kind: 'video' | 'audio'
+  kind: 'video'
   speed: number
-  mediaRef: MutableRefObject<HTMLVideoElement | HTMLAudioElement | null>
+  mediaRef: MutableRefObject<HTMLVideoElement | null>
   onError: () => void
   onMaskClick?: () => void
 }) {
@@ -201,24 +201,6 @@ export function MediaViewer({
     e.stopPropagation()
   }
 
-  if (kind === 'audio') {
-    return (
-      <div className="preview-media" onClick={onRootClick}>
-        <FileTypeIcon name={name} isDir={false} size={96} />
-        <p style={{ margin: 0, fontSize: 15, wordBreak: 'break-all', textAlign: 'center' }}>{name}</p>
-        <audio
-          ref={mediaRef as MutableRefObject<HTMLAudioElement | null>}
-          src={url}
-          controls
-          preload="metadata"
-          autoPlay
-          style={{ width: 'min(480px, 90%)' }}
-          onError={onError}
-        />
-        <p className="preview-media-note">流式播放中：边下边播，没有先下载完整文件。</p>
-      </div>
-    )
-  }
   return (
     <div className="preview-media" onClick={onRootClick}>
       <video

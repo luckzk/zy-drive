@@ -266,3 +266,259 @@ func TestRealMpvShutdownKillsProcess(t *testing.T) {
 		t.Fatalf("PlayerState after Shutdown: Active = true")
 	}
 }
+
+// TestRealMpvAudio is the music player (M1) against real mpv
+// 0.37: PlayAudio on a 70s tagged mp3, real metadata, lyrics
+// from the same-stem .lrc, Next/Prev, Seek, playlist-move and
+// the audio resume thresholds — then Stop with no orphan mpv.
+func TestRealMpvAudio(t *testing.T) {
+	dir := realMpvTestdata(t)
+	for _, f := range []string{"test-song01.mp3", "test-song02.mp3", "test-song03.flac", "test-song01.lrc"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Skipf("test audio %s missing in %s: %v", f, dir, err)
+		}
+	}
+	db := openPlayerDB(t)
+	deps, _ := realDeps(t, dir, db)
+	s := NewWithOptions(deps, Options{ExtraArgs: []string{"--vo=null", "--ao=null"}})
+	defer s.Shutdown()
+
+	ctx := context.Background()
+	if err := s.PlayAudio(ctx, "m1", "test-song01.mp3", dir, false); err != nil {
+		t.Fatalf("PlayAudio: %v", err)
+	}
+	// Real playback: position advances, and the real tags
+	// arrive (not the fake's fixed map).
+	st := waitState(t, s, 15*time.Second, "audio playing with real metadata", func(st PlayerState) bool {
+		return st.Active && st.Playing && st.Kind == "audio" &&
+			st.Metadata != nil && st.Metadata.Title == "测试歌曲一" &&
+			st.Position > 1 && st.Duration > 69 && st.Duration < 71
+	})
+	if st.Metadata.Artist != "测试歌手" || st.Metadata.Album != "测试专辑" ||
+		st.Metadata.Track != "1/3" || st.Metadata.Date != "2024" || st.Metadata.Genre != "Test" {
+		t.Fatalf("Metadata = %+v, want the file's real tags", st.Metadata)
+	}
+	if st.Accent != accentFor("测试专辑") {
+		t.Fatalf("Accent = %q, want accentFor(测试专辑) = %q", st.Accent, accentFor("测试专辑"))
+	}
+	if len(st.Playlist) != 3 {
+		t.Fatalf("playlist = %d items, want 3 audio files (mp4/srt/lrc excluded)", len(st.Playlist))
+	}
+	// Lyrics from the same-stem .lrc, read through the real
+	// OpenRead path (local files here).
+	lines, err := s.Lyrics(ctx, "m1", "test-song01.mp3")
+	if err != nil {
+		t.Fatalf("Lyrics: %v", err)
+	}
+	if len(lines) != 10 {
+		t.Fatalf("Lyrics = %d lines, want 10", len(lines))
+	}
+	if lines[0].TimeSec != 0 || lines[len(lines)-1].TimeSec != 65 {
+		t.Fatalf("Lyrics range = %v..%v, want 0..65", lines[0].TimeSec, lines[len(lines)-1].TimeSec)
+	}
+	// Seek to 30s and confirm.
+	if err := s.Seek(30); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	waitState(t, s, 10*time.Second, "position ~30s", func(st PlayerState) bool {
+		return st.Position >= 29.5 && st.Position <= 33
+	})
+	// Next song: the tags follow the file, not the session.
+	if err := s.Next(); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	waitState(t, s, 10*time.Second, "song02 playing with its tags", func(st PlayerState) bool {
+		return st.PlaylistPos == 1 && st.Name == "test-song02.mp3" &&
+			st.Metadata != nil && st.Metadata.Title == "测试歌曲二"
+	})
+	if err := s.Prev(); err != nil {
+		t.Fatalf("Prev: %v", err)
+	}
+	waitState(t, s, 10*time.Second, "song01 playing again", func(st PlayerState) bool {
+		return st.PlaylistPos == 0 && st.Name == "test-song01.mp3"
+	})
+	// playlist-move over real IPC: move the last song to the
+	// front; the playing song follows to pos 1.
+	if err := s.MoveInPlaylist(2, 0); err != nil {
+		t.Fatalf("MoveInPlaylist(2,0): %v", err)
+	}
+	st = s.State()
+	if got := playlistNames(st); got != "test-song03.flac,test-song01.mp3,test-song02.mp3" {
+		t.Fatalf("playlist after move = %q, want s3,s1,s2", got)
+	}
+	if st.PlaylistPos != 1 || st.Ref != "test-song01.mp3" {
+		t.Fatalf("after move: pos=%d ref=%q, want pos 1 ref test-song01.mp3", st.PlaylistPos, st.Ref)
+	}
+	assertURLsFollowPlaylist(t, s)
+	// Audio resume: 30s of 70s is past the 10s bar, so Stop
+	// must leave a resumable breakpoint.
+	if err := s.Seek(30); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	waitState(t, s, 5*time.Second, "inactive", func(st PlayerState) bool { return !st.Active })
+	info, err := s.ResumeInfo(ctx, "m1", "test-song01.mp3")
+	if err != nil {
+		t.Fatalf("ResumeInfo: %v", err)
+	}
+	if info == nil {
+		t.Fatalf("ResumeInfo = nil, want a breakpoint at ~30s (audio 10s bar)")
+	}
+	if info.Position < 29 || info.Position > 33 {
+		t.Fatalf("ResumeInfo.Position = %v, want ~30", info.Position)
+	}
+	row, err := loadPlaybackProgress(db.SQL, "m1", "test-song01.mp3")
+	if err != nil {
+		t.Fatalf("loadPlaybackProgress: %v", err)
+	}
+	if row == nil {
+		t.Fatalf("no progress row for song01 after Stop")
+	}
+	t.Logf("progress row: position=%dms duration=%dms", row.PositionMs, row.DurationMs)
+	if row.DurationMs < 69000 || row.DurationMs > 71000 {
+		t.Fatalf("progress duration = %dms, want ~70000", row.DurationMs)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if out, _ := exec.Command("pgrep", "-f", fmt.Sprintf("zydrive-mpv-%d.sock", os.Getpid())).Output(); len(out) > 0 {
+		t.Fatalf("mpv still running after Stop: %s", out)
+	}
+}
+
+// TestRealMpvVisualizer is the music visualizer (M2) against
+// real mpv 0.37 + real ffmpeg 8.1.2: the sidecars read the
+// same HTTP URL mpv plays from, levels/spectrum flow, Pause /
+// Seek / Next restart or freeze them through the Service
+// hooks, killing ffmpeg stops only the picture (mpv keeps
+// playing), and Stop leaves no ffmpeg behind.
+func TestRealMpvVisualizer(t *testing.T) {
+	dir := realMpvTestdata(t)
+	for _, f := range []string{"test-song01.mp3", "test-song02.mp3", "test-song03.flac"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Skipf("test audio %s missing in %s: %v", f, dir, err)
+		}
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skipf("ffmpeg not installed: %v", err)
+	}
+	db := openPlayerDB(t)
+	deps, _ := realDeps(t, dir, db)
+	s := NewWithOptions(deps, Options{ExtraArgs: []string{"--vo=null", "--ao=null"}})
+	defer s.Shutdown()
+
+	ctx := context.Background()
+	if err := s.PlayAudio(ctx, "m1", "test-song01.mp3", dir, false); err != nil {
+		t.Fatalf("PlayAudio: %v", err)
+	}
+	waitState(t, s, 15*time.Second, "audio playing", func(st PlayerState) bool {
+		return st.Active && st.Playing && st.Kind == "audio" && st.Position > 1
+	})
+	// Start the sidecars on the same URL mpv plays from.
+	if err := s.VisualizerStart(); err != nil {
+		t.Fatalf("VisualizerStart: %v", err)
+	}
+	viz := s.vizOrNil()
+	if viz == nil {
+		t.Fatalf("VisualizerStart succeeded but no visualizer exists")
+	}
+	st := waitViz(t, viz, 10*time.Second, "levels flowing", func(vs VisualizerState) bool {
+		return vs.Running && vs.UpdatedAt > 0 &&
+			vs.Levels.LeftRMS < 0 && vs.Levels.LeftRMS > -60 &&
+			vs.ReferenceDB <= 0 && vs.ReferenceDB > -60
+	})
+	t.Logf("levels: L=%.1f R=%.1f peak=%.1f ref=%.1f",
+		st.Levels.LeftRMS, st.Levels.RightRMS, st.Levels.Peak, st.ReferenceDB)
+	waitViz(t, viz, 10*time.Second, "spectrum flowing", func(vs VisualizerState) bool {
+		for _, b := range vs.Spectrum {
+			if b > 0 {
+				return true
+			}
+		}
+		return false
+	})
+	// Pause through the Service: the picture freezes, the
+	// pair stays up (SIGSTOP, not a kill). waitVizStable
+	// waits for the pipe to actually drain — a fixed sleep
+	// flakes under load.
+	if err := s.Pause(); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	frozen := waitVizStable(t, viz, 5*time.Second)
+	time.Sleep(700 * time.Millisecond)
+	if got := viz.State().UpdatedAt; got != frozen {
+		t.Fatalf("paused: UpdatedAt moved %d -> %d, want frozen", frozen, got)
+	}
+	if !viz.Running() {
+		t.Fatalf("paused: Running = false, want true")
+	}
+	if err := s.Resume(); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	waitViz(t, viz, 10*time.Second, "levels flowing after resume", func(vs VisualizerState) bool {
+		return vs.Running && vs.UpdatedAt > frozen
+	})
+	// Seek through the Service: the sidecar restarts at the
+	// new position and data flows again.
+	if err := s.Seek(30); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	waitViz(t, viz, 10*time.Second, "levels flowing after seek", func(vs VisualizerState) bool {
+		return vs.Running && vs.UpdatedAt > 0
+	})
+	// Next song: the track-change hook restarts the pair on
+	// song02 (file-loaded → afterFileLoaded).
+	if err := s.Next(); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	waitState(t, s, 10*time.Second, "song02 playing", func(st PlayerState) bool {
+		return st.PlaylistPos == 1 && st.Name == "test-song02.mp3" && st.Playing
+	})
+	waitViz(t, viz, 10*time.Second, "levels flowing on song02", func(vs VisualizerState) bool {
+		return vs.Running && vs.UpdatedAt > 0
+	})
+	// Kill ffmpeg out from under it: the picture must die
+	// and say so, while mpv keeps playing.
+	if err := exec.Command("pkill", "-f", "showspectrum=s=64x16").Run(); err != nil {
+		t.Fatalf("pkill spectrum sidecar: %v", err)
+	}
+	waitViz(t, viz, 10*time.Second, "sidecar reported dead", func(vs VisualizerState) bool {
+		return !vs.Running && vs.Error != ""
+	})
+	t.Logf("sidecar death reported: %s", viz.State().Error)
+	posBefore := s.State().Position
+	time.Sleep(1500 * time.Millisecond)
+	stNow := s.State()
+	if !stNow.Active || !stNow.Playing {
+		t.Fatalf("after ffmpeg kill: player state = %+v, want still playing", stNow)
+	}
+	if stNow.Position <= posBefore {
+		t.Fatalf("after ffmpeg kill: position stuck at %v (was %v)", stNow.Position, posBefore)
+	}
+	t.Logf("music continued after ffmpeg kill: %.1fs -> %.1fs", posBefore, stNow.Position)
+	// Stop: no ffmpeg from the pair may survive, and no mpv.
+	// Poll briefly — under load the reaping can lag the
+	// Stop return by a little.
+	s.VisualizerStop()
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	waitState(t, s, 5*time.Second, "inactive", func(st PlayerState) bool { return !st.Active })
+	for _, pat := range []string{"ametadata=print", "showspectrum=s=64x16"} {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			out, _ := exec.Command("pgrep", "-f", pat).Output()
+			if len(out) == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("ffmpeg sidecar still running after Stop (%s): %s", pat, out)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	if out, _ := exec.Command("pgrep", "-f", fmt.Sprintf("zydrive-mpv-%d.sock", os.Getpid())).Output(); len(out) > 0 {
+		t.Fatalf("mpv still running after Stop: %s", out)
+	}
+}

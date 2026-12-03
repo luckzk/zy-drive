@@ -7,10 +7,12 @@
 // fetching live in previewShared so glance and overlay never
 // disagree about which viewer a file gets.
 // Two tiers, per the 2026-11-25 decision:
-//   - In-app direct preview: images, video/audio (streamed from a
+//   - In-app direct preview: images, video (streamed from a
 //     direct URL or the loopback preview proxy — never downloaded
 //     whole to disk first), PDF, plain text/code/Markdown. Rendered
-//     right here in the webview.
+//     right here in the webview. Audio is NOT in this tier since
+//     v0.62.0 (M1): it plays in the built-in music session, never
+//     in a webview <audio> element.
 //   - System-app open: everything else (Office, PSD, formats the
 //     browser cannot render). Downloads to the preview cache first,
 //     then opens with the OS default app (macOS prefers Quick
@@ -20,9 +22,10 @@
 // honestly tier 2 with the reason stated — never a broken player.
 import { useEffect, useState } from 'react'
 import type { Node } from '../mygo'
-import { api, friendlyError } from '../api/client'
+import { api, friendlyError, isMpvMissingError } from '../api/client'
 import { formatSize } from '../lib/format'
 import { extOf, renderMarkdownSafe, tierOf, usePreviewSource } from './previewShared'
+import { DesignCoverMini, stripExt } from './musicShared'
 import { Skeleton } from './motion'
 
 // revealLabel is the OS-appropriate wording for "show in the
@@ -36,12 +39,16 @@ export function revealLabel(): string {
   return '在文件管理器中显示'
 }
 
-export default function PreviewPane({ mountID, node, onToast }: { mountID: string; node: Node; onToast?: (message: string) => void }) {
+export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountID: string; node: Node; dirRef?: string; onToast?: (message: string) => void }) {
   const tier = tierOf(node)
   const [retry, setRetry] = useState(0)
-  const source = usePreviewSource(mountID, node.ref, tier, retry)
+  // v0.62.0 (M1): the audio tier no longer fetches a preview URL
+  // for a webview <audio> element — it plays in the music
+  // session, so the source is 'system' (nothing to fetch).
+  const source = usePreviewSource(mountID, node.ref, tier === 'audio' ? 'system' : tier, retry)
   const [mediaFailed, setMediaFailed] = useState(false)
   const [opening, setOpening] = useState(false)
+  const [playing, setPlaying] = useState(false)
   // System-open / reveal failures surface here (the preview
   // source itself is fine — the file just wouldn't open).
   const [openError, setOpenError] = useState<string | null>(null)
@@ -92,6 +99,26 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
       setOpenError(friendlyError(e))
     } finally {
       setOpening(false)
+    }
+  }
+
+  // v0.62.0 (M1): the Inspector glance plays audio in the music
+  // session, same as the fullscreen overlay — no webview <audio>
+  // here, so a glance play can never double up with the session.
+  const handlePlayAudio = async () => {
+    if (playing) return
+    setPlaying(true)
+    try {
+      await api.playerPlayAudio(mountID, node.ref, dirRef ?? '', false)
+      onToast?.(`正在播放 ${node.name}。`)
+    } catch (e) {
+      if (isMpvMissingError(e)) {
+        setOpenError('没有找到 mpv，请先安装：brew install mpv（mpv.io）。')
+      } else {
+        setOpenError(friendlyError(e))
+      }
+    } finally {
+      setPlaying(false)
     }
   }
 
@@ -164,18 +191,21 @@ export default function PreviewPane({ mountID, node, onToast }: { mountID: strin
               {systemButtons}
             </>
           )}
-          {/* v0.53.0：音频也包一层 240px 高容器，与图片/视频/
-              PDF/文本同一高度，换文件类型时面板高度不再跳。 */}
-          {tier === 'audio' && url && !mediaFailed && (
-            <div style={{ height: 240, display: 'flex', alignItems: 'center' }}>
-              <audio src={url} controls preload="metadata" style={{ width: '100%' }} onError={() => setMediaFailed(true)} />
+          {/* v0.62.0 (M1): the audio tier is a music-session
+              panel, not a webview <audio> element — same rule as
+              the fullscreen overlay. The cover is the designed
+              one (no tags are known before playing, so the file
+              name stands in for the title; no artist or album
+              is invented). */}
+          {tier === 'audio' && (
+            <div style={{ height: 240, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8, textAlign: 'center' }}>
+              <DesignCoverMini title={stripExt(node.name)} accent="" />
+              <p style={{ margin: 0, fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>{node.name}</p>
+              <p className="muted" style={{ margin: 0, fontSize: 12 }}>用内置音乐播放器播放，可看歌词与待播清单。</p>
+              <button type="button" className="btn-primary" disabled={playing} onClick={() => void handlePlayAudio()}>
+                {playing ? '正在播放…' : '播放'}
+              </button>
             </div>
-          )}
-          {tier === 'audio' && url && mediaFailed && (
-            <>
-              <p className="muted">这个音频在浏览器里播不出来（可能是编码不支持）。</p>
-              {systemButtons}
-            </>
           )}
           {tier === 'pdf' && url && (
             <iframe title={node.name} src={url} style={{ width: '100%', height: 240, border: '1px solid var(--border)', borderRadius: 4 }} />

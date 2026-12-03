@@ -13,9 +13,10 @@ import type { Node } from '../mygo'
 import { formatSize, formatTime } from '../lib/format'
 import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
-import { FileTypeIcon, IconDownload, IconExpand } from './icons'
+import { FileTypeIcon, IconDownload, IconExpand, IconPlay } from './icons'
 import StarButton from './StarButton'
 import { tierOf, usePreviewSource } from './previewShared'
+import { EqualizerBars } from './musicShared'
 
 // ImageThumb (v0.53.0): an image file with no driver thumbnail
 // falls back to the preview URL as its thumbnail — the same
@@ -46,6 +47,10 @@ export default function FileGrid({
   favoriteRefs,
   onToggleFavorite,
   onUploadFiles,
+  // v0.62.0 (M1): same playing-row contract as FileTable.
+  playingRef,
+  playing,
+  onPlayAudio,
 }: {
   nodes: Node[]
   // v0.53.0: the thumbnail fallback needs the mount to ask
@@ -71,6 +76,9 @@ export default function FileGrid({
   // v0.53.0: empty-state upload button (the parent's
   // handlePickFiles). Absent = the plain empty state.
   onUploadFiles?: () => void
+  playingRef?: string | null
+  playing?: boolean
+  onPlayAudio?: (n: Node) => void
 }) {
   // Arrow-key navigation (v0.53.0, shared with the table):
   // ↑/↓ moves the selection, Enter / Space activates the card
@@ -105,10 +113,13 @@ export default function FileGrid({
         const key = n.ref || n.path
         const isSelected = selectedId === key
         const isChecked = checked.has(key)
+        // v0.62.0 (M1): same playing-row contract as FileTable.
+        const isPlayingRow = !n.isDir && playingRef != null && playingRef === key
+        const isAudio = !n.isDir && tierOf(n) === 'audio'
         return (
           <div
             key={key}
-            className={`file-grid-card stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}`}
+            className={`file-grid-card stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}`}
             style={staggerStyle(i)}
             {...getRowProps(i, n)}
             aria-label={n.name}
@@ -145,18 +156,38 @@ export default function FileGrid({
               )}
               <span className="file-grid-quick">
                 {!n.isDir && (
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    title="预览"
-                    aria-label={`预览 ${n.name}`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onPreview?.(n)
-                    }}
-                  >
-                    <IconExpand size={16} />
-                  </button>
+                  <>
+                    {isAudio && !isPlayingRow ? (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="播放"
+                        aria-label={`播放 ${n.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (onPlayAudio) onPlayAudio(n)
+                          else onPreview?.(n)
+                        }}
+                      >
+                        <IconPlay size={16} />
+                      </button>
+                    ) : (
+                      !isPlayingRow && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="预览"
+                          aria-label={`预览 ${n.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onPreview?.(n)
+                          }}
+                        >
+                          <IconExpand size={16} />
+                        </button>
+                      )
+                    )}
+                  </>
                 )}
                 <button
                   type="button"
@@ -177,6 +208,12 @@ export default function FileGrid({
             </span>
             <span className="file-grid-meta">
               {n.isDir ? '—' : formatSize(n.size)} · {formatTime(n.modTime)}
+              {isPlayingRow && (
+                <>
+                  {' · '}
+                  <span className="now">正在播放</span> {playing && <EqualizerBars color="#16a34a" />}
+                </>
+              )}
             </span>
           </div>
         )

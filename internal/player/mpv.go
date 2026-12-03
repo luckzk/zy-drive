@@ -122,32 +122,95 @@ func screenshotDir() (string, error) {
 // screenshot directory and the resume position for the script.
 // extraArgs (test hooks such as --vo=null --ao=null) go after
 // the built-in flags; the media URL is last.
-func spawnArgs(sockPath, oscPath, title string, resumeSec float64, useBuiltinOSC bool, extraArgs []string, mediaURL string) ([]string, error) {
-	shotDir, err := screenshotDir()
-	if err != nil {
-		return nil, err
-	}
+//
+// audio=true builds the music-player line (design §3.2, M1):
+// no video output, no OSC script, no video-only flags. Option
+// names and defaults below were verified 2026-12-03 against
+// mpv 0.37.0 on this VM with `mpv --list-options` (note:
+// `--show-options` does not exist in 0.37 — `--list-options`
+// is the way to check):
+//   - gapless-audio: choices no/yes/weak, default weak —
+//     yes is passed so albums play without gaps.
+//   - replaygain: choices no/track/album, default no —
+//     the setting (Settings → 播放器 → 音量归一，M2:
+//     "track" | "album" | "off") is read at spawn time
+//     and mapped here (off → no); it applies to the next
+//     playback, not the running session — the flag is baked
+//     into the per-session command line, mpv has no live
+//     replaygain switch.
+//   - input-media-keys: flag, default yes — passed
+//     explicitly so media keys reach mpv even when a user
+//     config turns them off. (M2 verified: the flag is in
+//     the audio branch's args, not just documented — see
+//     TestSpawnArgsAudio. Whether macOS actually delivers
+//     the keys to mpv can only be checked on a real Mac;
+//     that check is on the Mac verification list.)
+//   - audio-display: choices no/embedded-first/
+//     external-first, default embedded-first — no is passed:
+//     embedded cover art must not become a video track.
+//   - force-window: choices no/yes/immediate, default no —
+//     no is passed explicitly: audio has no window at all.
+//   - vo: default is auto — null is passed: no video output.
+func spawnArgs(sockPath, oscPath, title string, resumeSec float64, useBuiltinOSC bool, audio bool, replayGain string, extraArgs []string, mediaURL string) ([]string, error) {
 	args := []string{
 		"--input-ipc-server=" + sockPath,
 		"--idle=yes",
-		"--sub-auto=no",
-		"--hwdec=auto",
 		"--title=" + title,
 		"--cache=yes",
 		"--demuxer-max-bytes=200M",
 		"--demuxer-readahead-secs=60",
 		"--volume-max=130",
-		"--screenshot-directory=" + shotDir,
 	}
-	if useBuiltinOSC {
-		args = append(args, "--osc=yes")
+	if audio {
+		args = append(args,
+			"--vo=null",
+			"--audio-display=no",
+			"--force-window=no",
+			"--osc=no",
+			"--gapless-audio=yes",
+			"--replaygain="+normalizeReplayGain(replayGain),
+			"--input-media-keys=yes",
+		)
+		// No --script (zy-osc is video-only), no --hwdec /
+		// --sub-auto / --screenshot-directory (video-only),
+		// and no --script-opts resume (the script reads it;
+		// the resume seek still happens via pendingResume
+		// in playAt).
 	} else {
-		args = append(args, "--osc=no", "--script="+oscPath)
-	}
-	if resumeSec > 0 {
-		args = append(args, fmt.Sprintf("--script-opts=zydrive-resume=%g", resumeSec))
+		shotDir, err := screenshotDir()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args,
+			"--sub-auto=no",
+			"--hwdec=auto",
+			"--screenshot-directory="+shotDir,
+		)
+		if useBuiltinOSC {
+			args = append(args, "--osc=yes")
+		} else {
+			args = append(args, "--osc=no", "--script="+oscPath)
+		}
+		if resumeSec > 0 {
+			args = append(args, fmt.Sprintf("--script-opts=zydrive-resume=%g", resumeSec))
+		}
 	}
 	args = append(args, extraArgs...)
 	args = append(args, mediaURL)
 	return args, nil
+}
+
+// normalizeReplayGain maps the settings value to mpv's
+// --replaygain choice: "track" | "album" | "off" →
+// "track" | "album" | "no". Anything else (including "") is
+// the default "track".
+func normalizeReplayGain(v string) string {
+	switch strings.TrimSpace(v) {
+	case "album":
+		return "album"
+	case "off":
+		return "no"
+	default:
+		return "track"
+	}
 }

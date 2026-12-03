@@ -401,6 +401,14 @@ func (st *fakeMPVState) handle(cmd string, args []any) (data any, errStr string,
 			st.mu.Lock()
 			defer st.mu.Unlock()
 			return st.audioDevice, errStr, false
+		case "metadata":
+			// Music player M1: embedded tags, as real mpv
+			// reports them (lowercase keys, track "1/3").
+			return map[string]any{
+				"title": "测试歌曲一", "artist": "测试歌手",
+				"album": "测试专辑", "track": "1/3",
+				"date": "2024", "genre": "Test",
+			}, errStr, false
 		case "demuxer-cache-state":
 			return map[string]any{"cache-duration": float64(5)}, errStr, false
 		case "user-data/zydrive/timer":
@@ -609,6 +617,37 @@ func (st *fakeMPVState) handle(cmd string, args []any) (data any, errStr string,
 		}
 		st.mu.Unlock()
 		return nil, errStr, false
+	case "playlist-move":
+		// Same semantics as real mpv 0.37 (verified over
+		// IPC): remove at from, then insert at to — except
+		// when from < to the item lands at to-1. The playing
+		// item is tracked by URL, so posIdx follows it.
+		from, to := int(numArg(0)), int(numArg(1))
+		st.mu.Lock()
+		if from < 0 || from >= len(st.playlist) || to < 0 || to >= len(st.playlist) {
+			st.mu.Unlock()
+			return nil, "error running command", false
+		}
+		cur := ""
+		if st.posIdx >= 0 && st.posIdx < len(st.playlist) {
+			cur = st.playlist[st.posIdx]
+		}
+		it := st.playlist[from]
+		st.playlist = append(st.playlist[:from], st.playlist[from+1:]...)
+		ins := to
+		if from < to {
+			ins = to - 1
+		}
+		st.playlist = append(st.playlist, "")
+		copy(st.playlist[ins+1:], st.playlist[ins:])
+		st.playlist[ins] = it
+		for i, u := range st.playlist {
+			if u == cur {
+				st.posIdx = i
+			}
+		}
+		st.mu.Unlock()
+		return nil, errStr, false
 	case "seek":
 		sec := numArg(0)
 		how := strArg(1)
@@ -658,12 +697,13 @@ type memFile struct {
 }
 
 type memDeps struct {
-	mu      sync.Mutex
-	files   map[string]*memFile // ref -> file
-	dirs    map[string][]DirEntry
-	minted  []string // refs PlaybackURL was called for, in order
-	revoked []string
-	subDir  string
+	mu       sync.Mutex
+	files    map[string]*memFile // ref -> file
+	dirs     map[string][]DirEntry
+	contents map[string]string // ref -> file bytes (OpenRead)
+	minted   []string          // refs PlaybackURL was called for, in order
+	revoked  []string
+	subDir   string
 }
 
 func (m *memDeps) deps(t *testing.T, db *cache.DB) Deps {
@@ -706,7 +746,12 @@ func (m *memDeps) deps(t *testing.T, db *cache.DB) Deps {
 			return f.size, f.mtime, f.name, nil
 		},
 		OpenRead: func(ctx context.Context, mountID, ref string) (io.ReadCloser, error) {
-			return nil, fmt.Errorf("mem: OpenRead unused here")
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if c, ok := m.contents[ref]; ok {
+				return io.NopCloser(strings.NewReader(c)), nil
+			}
+			return nil, fmt.Errorf("mem: OpenRead unused for %q", ref)
 		},
 		DownloadSubtitle: func(ctx context.Context, mountID, ref string) (string, error) {
 			p := filepath.Join(subDir, filepath.Base(ref))
@@ -1060,9 +1105,32 @@ func TestServiceProgressResumeAndWatchList(t *testing.T) {
 		t.Fatalf("Play: %v", err)
 	}
 	waitState(t, s, 5*time.Second, "active playback", func(st PlayerState) bool { return st.Active })
+	// Wait for the duration too: Seek/Pause save progress, and
+	// a row saved with DurationMs=0 is not resumable (there
+	// is no end to measure from) — without this the test
+	// flakes when the fake mpv's duration event is slow.
+	waitState(t, s, 5*time.Second, "duration known", func(st PlayerState) bool { return st.Duration > 0 })
 	// Seek to 40s (of 120s) and pause: both write progress.
 	if err := s.Seek(40); err != nil {
 		t.Fatalf("Seek: %v", err)
+	}
+	// The fake mpv sends file-loaded twice (it auto-plays its
+	// argv URL, then the service's loadfile replace sends
+	// another); each spawns an afterFileLoaded goroutine that
+	// resets Position to 0. A late one can land after Seek and
+	// wipe the saved row — wait until the state has settled
+	// (Position >= 39: the 1s tick restores Position from the
+	// fake, whose clock is at 40 after the seek), then seek
+	// once more to re-anchor at exactly 40 and pause at once.
+	// (A two-sided 39–41 window does not work: the fake clock
+	// advances 0.1s per 100ms, so by the first tick Position
+	// is already 41.00000000000007.) Without this the test
+	// flakes under load.
+	waitState(t, s, 5*time.Second, "position settled after seek", func(st PlayerState) bool {
+		return st.Position >= 39
+	})
+	if err := s.Seek(40); err != nil {
+		t.Fatalf("Seek again: %v", err)
 	}
 	if err := s.Pause(); err != nil {
 		t.Fatalf("Pause: %v", err)

@@ -46,6 +46,12 @@ type Deps struct {
 	DownloadSubtitle func(ctx context.Context, mountID, ref string) (string, error)
 	// MpvPath is the configured mpv path ("" = auto-discover).
 	MpvPath func() string
+	// ReplayGain is the configured ReplayGain mode for audio
+	// sessions ("track" | "album" | "off", "" = "track").
+	// Read at spawn time: changing the setting applies to the
+	// next playback, not the running one — the flag is baked
+	// into the per-session mpv command line (M2).
+	ReplayGain func() string
 	// UseBuiltinOSC reports whether mpv's own OSC is used
 	// instead of the ZyDrive Lua script.
 	UseBuiltinOSC func() bool
@@ -99,6 +105,28 @@ type ABLoop struct {
 	B float64 `json:"b"`
 }
 
+// AudioMetadata is one audio file's embedded tags, from mpv's
+// metadata property (music player M1, design §6). Keys are
+// matched case-insensitively — tag writers disagree on case
+// ("artist" vs "ARTIST") — and a missing tag stays "" (the
+// frontend falls back to the file name, never a made-up value).
+// Track is kept verbatim ("3/12" stays "3/12").
+type AudioMetadata struct {
+	Title  string `json:"title"`
+	Artist string `json:"artist"`
+	Album  string `json:"album"`
+	Track  string `json:"track"`
+	Date   string `json:"date"`
+	Genre  string `json:"genre"`
+}
+
+// LyricLine is one synced lyric line (music player M1, design
+// §7.3): the text that starts at TimeSec.
+type LyricLine struct {
+	TimeSec float64 `json:"timeSec"`
+	Text    string  `json:"text"`
+}
+
 // PlayerState is the whole player state the frontend polls. Field
 // names are frozen (the frontend binds to them); State() only
 // reads in-memory state and never blocks on IPC.
@@ -119,6 +147,22 @@ type PlayerState struct {
 	Loop       string  `json:"loop"`
 
 	ABLoop *ABLoop `json:"abLoop,omitempty"`
+
+	// Kind is the session mode (music player M1): "video" or
+	// "audio". "" means no session is running — and the field
+	// is omitted then, so the frontend's idle PlayerState
+	// literal (client.ts) and its "missing kind as video"
+	// fallback keep working: absent means "no session".
+	Kind string `json:"kind,omitempty"`
+	// Metadata is the current audio file's tags (audio only,
+	// nil for video and when the file carries no tags).
+	Metadata *AudioMetadata `json:"metadata,omitempty"`
+	// Accent is the current song's theme colour, #rrggbb
+	// (audio only): the album name — or the file name when
+	// there is no album — hashed into a fixed palette, so the
+	// same song always gets the same colour (design §6).
+	// Omitted when empty (no session), like kind.
+	Accent string `json:"accent,omitempty"`
 
 	Subtitles           []PlayerTrack  `json:"subtitles"`
 	Audios              []PlayerTrack  `json:"audios"`
@@ -142,10 +186,11 @@ type PlayerState struct {
 	Error string `json:"error,omitempty"`
 	// ExitReason is why the last session ended without a Stop:
 	// "播放器窗口已关闭" when mpv exited on its own (exit code
-	// 0), "mpv 意外退出（退出码 N）…" when it crashed. Empty
-	// while a session is active, and after a Stop — the
-	// frontend shows it when a poll sees active flip to false
-	// without the user pressing Stop.
+	// 0), "mpv 意外退出（退出码 N）…" when it crashed. Audio
+	// sessions have no window, so theirs reads "音乐已停止"
+	// instead. Empty while a session is active, and after a
+	// Stop — the frontend shows it when a poll sees active
+	// flip to false without the user pressing Stop.
 	ExitReason   string `json:"exitReason,omitempty"`
 	MpvInstalled bool   `json:"mpvInstalled"`
 }

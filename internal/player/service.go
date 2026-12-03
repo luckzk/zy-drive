@@ -33,6 +33,7 @@ var observeProps = []struct {
 	{7, "chapter-list"}, {8, "sid"}, {9, "aid"},
 	{10, "secondary-sid"}, {11, "volume"}, {12, "mute"},
 	{13, "speed"}, {14, "fullscreen"}, {15, "ontop"},
+	{16, "metadata"},
 }
 
 // Service is one player session manager.
@@ -99,6 +100,11 @@ type Service struct {
 	timerLastSeen     string
 	progressLastWrite time.Time
 	tickerStop        chan struct{}
+
+	// viz is the music visualizer's ffmpeg sidecar pair (M2):
+	// created lazily, only ever runs while the visualizer or
+	// the VU player style is open on an audio session.
+	viz *Visualizer
 
 	mpvInstalled bool
 	mpvVersion   string
@@ -230,18 +236,58 @@ func (s *Service) Play(ctx context.Context, mountID, ref, dirRef string, resume 
 			resumePos = info.Position
 		}
 	}
-	return s.playAt(ctx, mountID, ref, dirRef, resumePos)
+	return s.playAt(ctx, mountID, ref, dirRef, resumePos, "video")
+}
+
+// PlayAudio starts (or switches to) one audio file (music
+// player M1): the same playAt as video, with kind=audio — an
+// audio-mode mpv (no window, no OSC script), an audio queue,
+// and the audio resume thresholds.
+func (s *Service) PlayAudio(ctx context.Context, mountID, ref, dirRef string, resume bool) error {
+	var resumePos float64 = -1
+	if resume {
+		info, err := s.ResumeInfo(ctx, mountID, ref)
+		if err != nil {
+			return err
+		}
+		if info != nil {
+			resumePos = info.Position
+		}
+	}
+	return s.playAt(ctx, mountID, ref, dirRef, resumePos, "audio")
 }
 
 // PlayAt starts one file at an absolute position in seconds.
+// It routes by file type (music player M1): the frontend's
+// resume paths (ResumePrompt, 继续听) all come through here,
+// so an audio breakpoint must land in an audio session, not a
+// video one. The kind is read off the live file name (Stat),
+// not the ref — ID-type mounts (Google Drive, …) carry
+// opaque refs with no extension to judge by. A Stat failure
+// leaves the kind at video; playAt then fails with the same
+// "找不到这个文件" error it would have anyway.
 func (s *Service) PlayAt(ctx context.Context, mountID, ref, dirRef string, positionSec float64) error {
 	if positionSec < 0 {
 		positionSec = 0
 	}
-	return s.playAt(ctx, mountID, ref, dirRef, positionSec)
+	kind := "video"
+	if s.deps.Stat != nil {
+		if _, _, name, err := s.deps.Stat(ctx, mountID, ref); err == nil && isAudioFile(name) {
+			kind = "audio"
+		}
+	}
+	return s.playAt(ctx, mountID, ref, dirRef, positionSec, kind)
 }
 
-func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, positionSec float64) error {
+// currentKind reads the running session's kind ("video" or
+// "audio"; "" when nothing is running).
+func (s *Service) currentKind() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.Kind
+}
+
+func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, positionSec float64, kind string) error {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 
@@ -257,10 +303,11 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	}
 
 	// Build the playlist from the directory (design §9): every
-	// video file in listing order; the requested file is the
-	// start index. A Browse failure degrades to a one-item
-	// queue instead of failing playback of the file itself.
-	items, idx := s.buildPlaylist(ctx, mountID, ref, dirRef, name)
+	// video file in listing order for video, every audio file
+	// for audio; the requested file is the start index. A
+	// Browse failure degrades to a one-item queue instead of
+	// failing playback of the file itself.
+	items, idx := s.buildPlaylist(ctx, mountID, ref, dirRef, name, kind == "audio")
 
 	// A dead session lingers (process exited, cleanup not yet
 	// run): clear it BEFORE minting, so its cleanup revokes
@@ -269,6 +316,16 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	// its own (or none, if Stop did it).
 	if !s.sessionAlive() {
 		s.cleanupSession(s.currentSessionID(), "")
+	}
+
+	// A live session of the other kind must die first: an
+	// audio session runs mpv without a window or the OSC
+	// script, a video session with them — reusing the process
+	// would keep the wrong flags. Same-kind switches reuse
+	// the running mpv (loadfile replace), as before. One
+	// Service, one session, one kind (design §3.4).
+	if s.sessionAlive() && s.currentKind() != kind {
+		s.stopSessionLocked()
 	}
 
 	// Mint one playback URL per item. A mint failure drops
@@ -297,6 +354,9 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	s.st.Playlist = append([]PlaylistItem(nil), items...)
 	s.st.PlaylistPos = idx
 	s.st.MountID, s.st.Ref, s.st.Name = mountID, ref, name
+	s.st.Kind = kind
+	s.st.Metadata = nil
+	s.refreshAccentLocked()
 	s.st.Position, s.st.Duration, s.st.Buffered = 0, 0, 0
 	s.st.Playing = true
 	s.st.Error = ""
@@ -330,7 +390,7 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	if positionSec > 0 {
 		resumeForScript = positionSec
 	}
-	if err := s.spawn(ctx, urls[idx], name, resumeForScript); err != nil {
+	if err := s.spawn(ctx, urls[idx], name, resumeForScript, kind); err != nil {
 		// The socket-timeout path already revoked them via
 		// cleanup; this covers the early failures (no mpv,
 		// bad flags) so a failed spawn never leaks tokens.
@@ -380,13 +440,15 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	return nil
 }
 
-// buildPlaylist lists dirRef and returns the video queue plus
-// the index of ref. Falls back to a single-item queue.
+// buildPlaylist lists dirRef and returns the queue plus the
+// index of ref: video files for video, audio files for audio
+// (music player M1, design §5). Falls back to a single-item
+// queue.
 // dirRef "" is the mount root (Browse("") lists it, the same
 // ref the file browser uses for the root) — not "unknown":
 // every real play path knows its directory, and the root is
 // the most common playlist (a whole season in one folder).
-func (s *Service) buildPlaylist(ctx context.Context, mountID, ref, dirRef, name string) ([]PlaylistItem, int) {
+func (s *Service) buildPlaylist(ctx context.Context, mountID, ref, dirRef, name string, audio bool) ([]PlaylistItem, int) {
 	only := []PlaylistItem{{Name: name, Ref: ref}}
 	if s.deps.Browse == nil {
 		return only, 0
@@ -398,7 +460,14 @@ func (s *Service) buildPlaylist(ctx context.Context, mountID, ref, dirRef, name 
 	}
 	var items []PlaylistItem
 	for _, e := range entries {
-		if e.IsDir || !isVideoFile(e.Name) {
+		if e.IsDir {
+			continue
+		}
+		if audio {
+			if !isAudioFile(e.Name) {
+				continue
+			}
+		} else if !isVideoFile(e.Name) {
 			continue
 		}
 		items = append(items, PlaylistItem{Name: e.Name, Ref: e.Ref})
@@ -479,18 +548,21 @@ func (s *Service) currentSessionID() uint64 {
 
 // spawn starts mpv on one URL, connects IPC and subscribes to
 // properties. runMu is held by the caller; the process monitor
-// is started here.
-func (s *Service) spawn(ctx context.Context, mediaURL, title string, resumeSec float64) (err error) {
+// is started here. kind is "video" or "audio": audio skips the
+// OSC script entirely (no window to draw on) and gets the
+// audio spawn flags instead.
+func (s *Service) spawn(ctx context.Context, mediaURL, title string, resumeSec float64, kind string) (err error) {
 	mpvPath, err := s.mpvBin()
 	if err != nil {
 		return err
 	}
+	audio := kind == "audio"
 	useBuiltinOSC := false
-	if s.deps.UseBuiltinOSC != nil {
+	if !audio && s.deps.UseBuiltinOSC != nil {
 		useBuiltinOSC = s.deps.UseBuiltinOSC()
 	}
 	oscPath := ""
-	if !useBuiltinOSC {
+	if !audio && !useBuiltinOSC {
 		oscPath, err = writeOSCFile()
 		if err != nil {
 			return err
@@ -506,7 +578,7 @@ func (s *Service) spawn(ctx context.Context, mediaURL, title string, resumeSec f
 	}
 	sockPath := filepath.Join(os.TempDir(), fmt.Sprintf("zydrive-mpv-%d.sock", os.Getpid()))
 	_ = os.Remove(sockPath)
-	args, err := spawnArgs(sockPath, oscPath, title, resumeSec, useBuiltinOSC, s.opts.ExtraArgs, mediaURL)
+	args, err := spawnArgs(sockPath, oscPath, title, resumeSec, useBuiltinOSC, audio, s.replayGainSetting(), s.opts.ExtraArgs, mediaURL)
 	if err != nil {
 		return err
 	}
@@ -606,22 +678,42 @@ func (s *Service) onProcessExit(id uint64, waitErr error) {
 	reason := ""
 	s.mu.Lock()
 	stopping := s.stopping
+	kind := s.st.Kind
 	s.mu.Unlock()
 	if !stopping {
-		switch waitErr {
-		case nil:
-			reason = "播放器窗口已关闭"
-		default:
-			var exitErr *exec.ExitError
-			if errors.As(waitErr, &exitErr) && exitErr.ExitCode() >= 0 {
-				reason = fmt.Sprintf("mpv 意外退出（退出码 %d），详见 /tmp/zydrive-mpv.log", exitErr.ExitCode())
-			} else {
-				reason = "mpv 意外退出（被信号终止），详见 /tmp/zydrive-mpv.log"
-			}
+		reason = exitReasonFor(kind, waitErr)
+		if waitErr != nil {
 			s.logf("player: mpv 意外退出：%v", waitErr)
 		}
 	}
 	s.cleanupSession(id, reason)
+}
+
+// exitReasonFor is the human exit reason for a session that
+// ended on its own (never called for a Stop/Shutdown exit).
+// Video names the window ("播放器窗口已关闭"); audio has no
+// window, so its normal exit is "音乐已停止" (design §3.4).
+// A crash names the exit code in both kinds.
+func exitReasonFor(kind string, waitErr error) string {
+	switch waitErr {
+	case nil:
+		if kind == "audio" {
+			return "音乐已停止"
+		}
+		return "播放器窗口已关闭"
+	default:
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() >= 0 {
+			if kind == "audio" {
+				return fmt.Sprintf("mpv 意外退出（退出码 %d）", exitErr.ExitCode())
+			}
+			return fmt.Sprintf("mpv 意外退出（退出码 %d），详见 /tmp/zydrive-mpv.log", exitErr.ExitCode())
+		}
+		if kind == "audio" {
+			return "mpv 意外退出（被信号终止）"
+		}
+		return "mpv 意外退出（被信号终止），详见 /tmp/zydrive-mpv.log"
+	}
 }
 
 // cleanupSession clears one session's state, tokens and temp
@@ -669,7 +761,14 @@ func (s *Service) cleanupSession(id uint64, reason string) {
 	s.pauseOnNext = false
 	s.abA, s.abB = nil, nil
 	s.timerLastSeen = ""
+	viz := s.viz
 	s.mu.Unlock()
+
+	// No session, no picture: the sidecar pair dies with the
+	// session (its own lock; never under s.mu).
+	if viz != nil {
+		viz.Stop()
+	}
 
 	if s.deps.RevokeToken != nil {
 		for _, tok := range tokens {
@@ -771,6 +870,11 @@ func (s *Service) Pause() error {
 	s.st.Playing = false
 	s.mu.Unlock()
 	s.saveProgress()
+	// The picture freezes with the music (SIGSTOP, no
+	// restart — visualizer.go).
+	if viz := s.vizOrNil(); viz != nil {
+		viz.Pause()
+	}
 	return nil
 }
 
@@ -786,6 +890,10 @@ func (s *Service) Resume() error {
 	s.mu.Lock()
 	s.st.Playing = true
 	s.mu.Unlock()
+	// Thaw the sidecars (SIGCONT).
+	if viz := s.vizOrNil(); viz != nil {
+		viz.Resume()
+	}
 	return nil
 }
 
@@ -805,6 +913,9 @@ func (s *Service) Seek(sec float64) error {
 	s.st.Position = sec
 	s.mu.Unlock()
 	s.saveProgress()
+	// The picture restarts at the new position (spike §5.3:
+	// seek restarts the sidecar; the music is unaffected).
+	s.restartVisualizer()
 	return nil
 }
 
@@ -1270,6 +1381,101 @@ func (s *Service) ClearPlaylist() error {
 	return nil
 }
 
+// refreshAccentLocked recomputes the theme colour from the
+// current album (or file name when there is no album). The
+// caller holds s.mu. Audio only: a video session has no theme
+// colour, so its accent stays empty even though the same
+// helper runs on every file change.
+func (s *Service) refreshAccentLocked() {
+	if s.st.Kind != "audio" {
+		s.st.Accent = ""
+		return
+	}
+	key := s.st.Name
+	if s.st.Metadata != nil && s.st.Metadata.Album != "" {
+		key = s.st.Metadata.Album
+	}
+	if key == "" {
+		s.st.Accent = ""
+		return
+	}
+	s.st.Accent = accentFor(key)
+}
+
+// MoveInPlaylist moves playlist item from to index to (music
+// player M1, design §5: the 待播 drag-to-reorder). It sends
+// mpv's playlist-move — verified 2026-12-03 against real mpv
+// 0.37 over IPC, with playlist-pos and the playlist property
+// read back after each move:
+//   - move 1→0 in [ep01, ep02] yields [ep02, ep01], and
+//     playlist-pos follows the playing file;
+//   - move 0→2 in [s1, s2, s3] yields [s2, s1, s3] (the item
+//     lands at to-1 when from < to: mpv removes first, then
+//     inserts — so a naive remove+insert-at-to in Go would
+//     disagree with mpv);
+//   - an out-of-range index fails with "error running command".
+//
+// (mpv's command-list takes an argument in 0.37 and reports
+// "invalid parameter" bare, so the move itself, not the
+// command list, is the verification.)
+// The Go mirror is therefore NOT computed from from/to: after
+// the command, refreshPlaylistMirror re-reads mpv's playlist
+// property as the authority on order, and the parallel URL /
+// token slices are reordered to match it (via the pre-move
+// snapshot, matched by ref) — the frontend never keeps its
+// own order.
+func (s *Service) MoveInPlaylist(from, to int) error {
+	s.mu.Lock()
+	n := len(s.st.Playlist)
+	if from < 0 || from >= n || to < 0 || to >= n {
+		s.mu.Unlock()
+		return fmt.Errorf("播放列表没有第 %d 项", from)
+	}
+	if from == to {
+		s.mu.Unlock()
+		return nil
+	}
+	// Snapshot the pre-move parallel slices: after the
+	// refresh below, st.Playlist is in mpv's order and the
+	// only way to pair a URL/token with its item is the ref.
+	oldItems := append([]PlaylistItem(nil), s.st.Playlist...)
+	oldURLs := append([]string(nil), s.itemURLs...)
+	oldToks := append([]string(nil), s.itemTokens...)
+	s.mu.Unlock()
+	ipc, err := s.requireIPC()
+	if err != nil {
+		return err
+	}
+	if _, err := ipc.Command([]any{"playlist-move", from, to}); err != nil {
+		return fmt.Errorf("移动失败：%v", err)
+	}
+	s.refreshPlaylistMirror()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byRef := map[string][2]string{}
+	for i, it := range oldItems {
+		if i < len(oldURLs) && i < len(oldToks) {
+			byRef[it.Ref] = [2]string{oldURLs[i], oldToks[i]}
+		}
+	}
+	urls := make([]string, 0, len(s.st.Playlist))
+	toks := make([]string, 0, len(s.st.Playlist))
+	for _, it := range s.st.Playlist {
+		pair, ok := byRef[it.Ref]
+		if !ok {
+			// mpv's playlist disagrees with Go's snapshot
+			// (should not happen after a move): keep the
+			// old slices untouched rather than pairing
+			// URLs to the wrong items.
+			return nil
+		}
+		urls = append(urls, pair[0])
+		toks = append(toks, pair[1])
+	}
+	s.itemURLs, s.itemTokens = urls, toks
+	return nil
+}
+
 // SetLoop sets the loop mode: "off", "all" or "one". mpv owns
 // the looping (loop-playlist / loop-file); Go mirrors the mode
 // in PlayerState and drives the end-of-list behaviour in the end-file
@@ -1601,10 +1807,135 @@ func (s *Service) State() PlayerState {
 		cp := *st.ABLoop
 		st.ABLoop = &cp
 	}
+	if st.Metadata != nil {
+		cp := *st.Metadata
+		st.Metadata = &cp
+	}
 	return st
 }
 
+// --- visualizer (M2) ---
+
+// replayGainSetting reads the configured ReplayGain mode for
+// the next audio spawn ("track" | "album" | "off"; "" reads
+// as "track" in normalizeReplayGain).
+func (s *Service) replayGainSetting() string {
+	if s.deps.ReplayGain == nil {
+		return "track"
+	}
+	return s.deps.ReplayGain()
+}
+
+// visualizer returns the lazy sidecar pair (created on first
+// use; creating it spawns nothing).
+func (s *Service) visualizer() *Visualizer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.viz == nil {
+		s.viz = newVisualizer(s.deps.MpvPath, s.logf)
+	}
+	return s.viz
+}
+
+// vizOrNil returns the sidecar pair when it was ever created,
+// nil otherwise — the pause/seek/track-change hooks must not
+// create it (and its ffmpeg probe) on every video pause.
+func (s *Service) vizOrNil() *Visualizer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.viz
+}
+
+// VisualizerStart starts the ffmpeg sidecars on the current
+// audio track at the current position. Only an audio session
+// has a picture to draw: video sessions and idle players get
+// an honest error, never a silent no-op. A running pair
+// restarts at the new position.
+func (s *Service) VisualizerStart() error {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	if !s.sessionAlive() {
+		return fmt.Errorf("没有正在播放的音乐")
+	}
+	s.mu.Lock()
+	if s.st.Kind != "audio" {
+		s.mu.Unlock()
+		return fmt.Errorf("可视化只在音乐播放时可用")
+	}
+	pos := s.st.PlaylistPos
+	var url string
+	if pos >= 0 && pos < len(s.itemURLs) {
+		url = s.itemURLs[pos]
+	}
+	cur := s.st.Position
+	paused := !s.st.Playing
+	s.mu.Unlock()
+	if url == "" {
+		return fmt.Errorf("可视化启动失败：没有可分析的播放链接")
+	}
+	return s.visualizer().Start(url, cur, paused)
+}
+
+// VisualizerStop kills both sidecars at once. Safe to call
+// when nothing is running.
+func (s *Service) VisualizerStop() {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	if viz := s.vizOrNil(); viz != nil {
+		viz.Stop()
+	}
+}
+
+// VisualizerState returns the latest levels + spectrum for
+// the frontend's 100ms poll. It never blocks on ffmpeg and
+// never invents data.
+func (s *Service) VisualizerState() VisualizerState {
+	return s.visualizer().State()
+}
+
+// restartVisualizer restarts the sidecar pair on the current
+// track at the current position. No-op when it is not
+// running (the visualizer is closed, or never opened). Used
+// by Seek and by the file-loaded path (track change).
+func (s *Service) restartVisualizer() {
+	viz := s.vizOrNil()
+	if viz == nil || !viz.Running() {
+		return
+	}
+	s.mu.Lock()
+	if !s.active || s.st.Kind != "audio" {
+		s.mu.Unlock()
+		viz.Stop()
+		return
+	}
+	pos := s.st.PlaylistPos
+	var url string
+	if pos >= 0 && pos < len(s.itemURLs) {
+		url = s.itemURLs[pos]
+	}
+	cur := s.st.Position
+	paused := !s.st.Playing
+	s.mu.Unlock()
+	if url == "" {
+		viz.Stop()
+		return
+	}
+	if err := viz.Start(url, cur, paused); err != nil {
+		s.logf("visualizer: restart failed: %v", err)
+	}
+}
+
 // --- resume / continue watching ---
+
+// resumeKind is the resume-threshold kind for a file name:
+// "audio" for audio files, "video" for everything else
+// (design §8 — the 10s vs 30s margins).
+func resumeKind(name string) string {
+	if isAudioFile(name) {
+		return "audio"
+	}
+	return "video"
+}
 
 // PlayerResumeInfo returns the resumable breakpoint for one file, or
 // (nil, nil) when there is none. A row whose size or mtime no
@@ -1631,7 +1962,11 @@ func (s *Service) ResumeInfo(ctx context.Context, mountID, ref string) (*PlayerR
 		_ = deletePlaybackProgress(s.deps.DB, mountID, ref)
 		return nil, nil
 	}
-	if !row.resumable() {
+	// The resume bar depends on the kind (design §8): audio
+	// files use the 10-second margins, video the 30-second
+	// ones. The kind is read off the file extension — audio
+	// and video never share one.
+	if !row.resumableKind(resumeKind(name)) {
 		return nil, nil
 	}
 	return &PlayerResumeInfo{
@@ -1655,15 +1990,15 @@ func (s *Service) WatchList() ([]PlayerWatchItem, error) {
 	}
 	var out []PlayerWatchItem
 	for _, row := range rows {
-		if !row.resumable() {
-			continue
-		}
 		size, mtime, name, err := s.deps.Stat(context.Background(), row.MountID, row.Ref)
 		if err != nil {
 			continue
 		}
 		if size != row.Size || !mtime.Equal(row.Mtime) {
 			_ = deletePlaybackProgress(s.deps.DB, row.MountID, row.Ref)
+			continue
+		}
+		if !row.resumableKind(resumeKind(name)) {
 			continue
 		}
 		out = append(out, PlayerWatchItem{
@@ -1788,6 +2123,25 @@ func (s *Service) afterFileLoaded(gen uint64, pending float64) {
 			s.mu.Unlock()
 		}
 	}
+	// Tags for the new file (music player M1): the metadata
+	// observe event may arrive before or after file-loaded,
+	// so fetch once here too — the previous file's tags are
+	// cleared first, and the fetch restores the new file's
+	// (a miss leaves Metadata nil, never stale tags). The
+	// accent follows the album once the tags are in.
+	s.mu.Lock()
+	s.st.Metadata = nil
+	s.mu.Unlock()
+	if v, err := ipc.GetProperty("metadata"); err == nil {
+		if md := parseAudioMetadata(v); md != nil {
+			s.mu.Lock()
+			s.st.Metadata = md
+			s.mu.Unlock()
+		}
+	}
+	s.mu.Lock()
+	s.refreshAccentLocked()
+	s.mu.Unlock()
 	if pending >= 0 {
 		if _, err := ipc.Command([]any{"seek", pending, "absolute"}); err == nil {
 			s.mu.Lock()
@@ -1815,6 +2169,11 @@ func (s *Service) afterFileLoaded(gen uint64, pending float64) {
 		s.loadSubtitles(context.Background(), mountID, dirRef, name, gen)
 	}
 	s.refreshTracks()
+	// The track changed under a running visualizer (next /
+	// prev / auto-advance / same-kind reuse): restart the
+	// sidecars on the new file at its start. No-op when the
+	// visualizer is closed.
+	s.restartVisualizer()
 }
 
 // handleEndFile reacts to a file ending. mpv auto-advances the
@@ -1871,6 +2230,10 @@ func (s *Service) handleEndFile(reason string) {
 					_, _ = ipc.Command([]any{"seek", 0, "absolute"})
 					_ = ipc.SetProperty("pause", false)
 				}
+				// The sidecar read the file once: after the
+				// loop-back to 0 it hits EOF and dies, so
+				// restart it at the top (no-op when closed).
+				s.restartVisualizer()
 			}()
 		default:
 			s.mu.Lock()
@@ -1974,8 +2337,18 @@ func (s *Service) handlePropertyChange(name string, data any) {
 				s.st.PlaylistPos = pos
 				s.st.Ref = s.st.Playlist[pos].Ref
 				s.st.Name = s.st.Playlist[pos].Name
+				// The name changed: the accent follows the
+				// new file until its tags arrive (the
+				// metadata event, or the afterFileLoaded
+				// fetch, recomputes it from the album).
+				s.refreshAccentLocked()
 			}
 		}
+	case "metadata":
+		// Audio tags for the current file (music player M1):
+		// a nil/empty map clears the previous file's tags.
+		s.st.Metadata = parseAudioMetadata(data)
+		s.refreshAccentLocked()
 	case "track-list":
 		subs, audios, subID, audioID := parseTrackList(data)
 		s.st.Subtitles = subs
@@ -2434,6 +2807,14 @@ func (s *Service) refreshState(ipc *ipcClient) {
 		if f, ok := asFloat(v); ok {
 			s.mu.Lock()
 			s.st.Speed = f
+			s.mu.Unlock()
+		}
+	}
+	if v, err := ipc.GetProperty("metadata"); err == nil {
+		if md := parseAudioMetadata(v); md != nil {
+			s.mu.Lock()
+			s.st.Metadata = md
+			s.refreshAccentLocked()
 			s.mu.Unlock()
 		}
 	}

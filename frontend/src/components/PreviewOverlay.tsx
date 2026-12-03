@@ -36,6 +36,7 @@ import {
 } from './icons'
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
+import { DesignCoverBig, stripExt } from './musicShared'
 import type { ToastAction } from './Toasts'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
 
@@ -108,7 +109,12 @@ export default function PreviewOverlay({
   const node = files[index]
   const tier = tierOf(node)
   const [retry, setRetry] = useState(0)
-  const source = usePreviewSource(mount.id, node.ref, tier, retry)
+  // v0.62.0 (M1): the audio tier no longer fetches a preview
+  // URL for a webview <audio> element — it plays in the music
+  // session instead (handlePlayAudio below). 'system' here only
+  // means "no fetch": the idle branch below is guarded so the
+  // system viewer never renders for audio.
+  const source = usePreviewSource(mount.id, node.ref, tier === 'audio' ? 'system' : tier, retry)
 
   // v0.32.0 最近文件：全屏预览里看到的每个文件记一条
   // preview（切到下一个文件也记，打开即记、不等看完）。
@@ -130,7 +136,7 @@ export default function PreviewOverlay({
   const [imgRotate, setImgRotate] = useState(0)
   const [textFontSize, setTextFontSize] = useState(14)
   const [mediaSpeed, setMediaSpeed] = useState(1)
-  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null)
+  const mediaRef = useRef<HTMLVideoElement | null>(null)
   // The image viewer's current fitted scale (reported by the
   // viewer as container / natural size change), used to anchor
   // +/− zoom when starting from "fit". Ref only: the shell never
@@ -263,6 +269,33 @@ export default function PreviewOverlay({
     }
   }
 
+  // v0.62.0 (M1): 内置音乐播放器 — play this audio file in
+  // the music session (from the start; the resume prompt lives
+  // on the right-click path, not here — same rule as video).
+  // On success the overlay closes — the music is in the mini
+  // bar / Now Playing page now, not here. mpv missing gets the
+  // install guidance, never the raw engine error.
+  const handlePlayAudio = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await api.playerPlayAudio(mount.id, node.ref, dirRef ?? '', false)
+      onPlayerStarted?.()
+      requestClose()
+    } catch (e) {
+      if (isMpvMissingError(e)) {
+        onToast?.('没有找到 mpv，请先安装：brew install mpv（mpv.io）', 'error', {
+          label: '查看安装指引',
+          onClick: () => onOpenMpvGuide?.(),
+        })
+      } else {
+        onToast?.(friendlyError(e), 'error')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleCopyText = async () => {
     const t = source.status === 'ready' ? source.text ?? '' : ''
     try {
@@ -349,7 +382,7 @@ export default function PreviewOverlay({
         ? '应用内预览不了这种格式：先下载到本地预览缓存，再用系统默认应用打开。'
         : tier === 'image'
           ? '这张图片在应用内打不开（文件可能已损坏）。'
-          : tier === 'video' || tier === 'audio'
+          : tier === 'video'
             ? '这个媒体在浏览器里播不出来（可能是编码不支持）。'
             : '预览加载失败。'
 
@@ -473,7 +506,7 @@ export default function PreviewOverlay({
                   onMaskClick={requestClose}
                 />
               )}
-              {(tier === 'video' || tier === 'audio') && url && (
+              {(tier === 'video') && url && (
                 <MediaViewer
                   key={node.ref}
                   url={url}
@@ -507,7 +540,25 @@ export default function PreviewOverlay({
               )}
             </>
           )}
-          {!viewerFailed && source.status === 'idle' && (
+          {/* v0.62.0 (M1): the audio tier is a music-session
+              panel, not a webview <audio> element — the cover is
+              the designed one (no tags are known before playing,
+              so the file name stands in for the title; no artist
+              or album is invented). "播放" starts the session
+              and closes the overlay. */}
+          {tier === 'audio' && (
+            <div className="preview-audio-panel" onClick={(e) => e.stopPropagation()}>
+              <DesignCoverBig title={stripExt(node.name)} artist="" album="" accent="" />
+              <p className="preview-audio-name">{node.name}</p>
+              <p className="muted" style={{ margin: '0 0 12px' }}>
+                用内置音乐播放器播放，可看歌词与待播清单。
+              </p>
+              <button type="button" className="btn-primary" disabled={busy} onClick={() => void handlePlayAudio()}>
+                播放
+              </button>
+            </div>
+          )}
+          {!viewerFailed && source.status === 'idle' && tier !== 'audio' && (
             <SystemViewer
               node={node}
               reason={failReason}
@@ -543,7 +594,7 @@ export default function PreviewOverlay({
 
           {/* Bottom adaptive toolbar: per-type controls, semi-
               transparent, fades out after 2s of mouse stillness. */}
-          {tier !== 'system' && tier !== 'video-unplayable' && source.status !== 'error' && (
+          {tier !== 'system' && tier !== 'video-unplayable' && tier !== 'audio' && source.status !== 'error' && (
             <div className={`preview-toolbar${chromeHidden ? ' hidden' : ''}`} role="toolbar" aria-label="预览工具">
               {tier === 'image' && (
                 <>
@@ -621,7 +672,7 @@ export default function PreviewOverlay({
                   </button>
                 </>
               )}
-              {(tier === 'video' || tier === 'audio') && (
+              {tier === 'video' && (
                 <>
                   <label className="preview-tb-label" htmlFor="preview-speed">
                     倍速

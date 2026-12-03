@@ -139,16 +139,29 @@ func listPlaybackProgress(db *sql.DB) ([]playbackRow, error) {
 }
 
 // resumable reports whether a row counts as "can resume": the
-// position is past the opening 30 seconds and at least 30
-// seconds from the end (design §8). A row without a known
-// duration is not resumable — there is no end to measure from.
+// position is past the opening and at least as far from the end
+// (design §8). A row without a known duration is not resumable
+// — there is no end to measure from. Video keeps the old
+// 30-second margins.
 func (r *playbackRow) resumable() bool {
+	return r.resumableKind("video")
+}
+
+// resumableKind is resumable with the margin for kind: video
+// uses 30 seconds at both ends; audio uses 10 (songs are
+// short — a 30-second bar would miss most of a song's middle).
+// Unknown kinds fall back to the video margin.
+func (r *playbackRow) resumableKind(kind string) bool {
 	if r == nil {
 		return false
 	}
+	margin := 30.0
+	if kind == "audio" {
+		margin = 10
+	}
 	pos := float64(r.PositionMs) / 1000
 	dur := float64(r.DurationMs) / 1000
-	return dur > 0 && pos > 30 && pos < dur-30
+	return dur > 0 && pos > margin && pos < dur-margin
 }
 
 // watchedThrough reports whether the row is at least 95% done —

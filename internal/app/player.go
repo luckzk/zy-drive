@@ -99,6 +99,13 @@ func (a *App) player() *player.Service {
 			}
 			return s.MpvPath
 		},
+		ReplayGain: func() string {
+			s, err := a.GetSettings()
+			if err != nil {
+				return "track"
+			}
+			return s.PlayerReplayGain
+		},
 		UseBuiltinOSC: func() bool {
 			s, err := a.GetSettings()
 			if err != nil {

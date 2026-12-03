@@ -133,6 +133,56 @@ func TestPlayerSettingsRoundTrip(t *testing.T) {
 	}
 }
 
+// TestPlayerAudioBinds covers the three music-player (M1)
+// bindings: PlayerPlayAudio, PlayerLyrics, MoveInPlaylist.
+// The substantive behaviour is covered in internal/player;
+// here the bind shape is proved: no session means empty
+// lyrics (never an error, never invented lines), a move with
+// nothing playing is an honest error, and PlayAudio for a
+// missing file fails before mpv is involved.
+func TestPlayerAudioBinds(t *testing.T) {
+	a := newTestApp(t)
+	svc := a.BindService()
+	ctx := context.Background()
+
+	if got := svc.PlayerState().Kind; got != "" {
+		t.Fatalf("PlayerState().Kind = %q with no session, want empty", got)
+	}
+	lines, err := svc.PlayerLyrics(ctx, "m1", "song01.mp3")
+	if err != nil {
+		t.Fatalf("PlayerLyrics with no session: %v", err)
+	}
+	if len(lines) != 0 {
+		t.Fatalf("PlayerLyrics with no session = %d lines, want 0", len(lines))
+	}
+	if err := svc.PlayerMoveInPlaylist(0, 1); err == nil {
+		t.Fatalf("PlayerMoveInPlaylist with no session should fail")
+	}
+	// The nine follow-up wrappers (M1联调): every one must
+	// exist on DesktopService and fail honestly with no
+	// session — never panic, never pretend.
+	for name, call := range map[string]func() error{
+		"PlayerNext":               svc.PlayerNext,
+		"PlayerPrev":               svc.PlayerPrev,
+		"PlayerPlayIndex":          func() error { return svc.PlayerPlayIndex(0) },
+		"PlayerShuffle":            func() error { return svc.PlayerShuffle(true) },
+		"PlayerRemoveFromPlaylist": func() error { return svc.PlayerRemoveFromPlaylist(0) },
+		"PlayerSetLoop":            func() error { return svc.PlayerSetLoop("all") },
+		"PlayerSetVolume":          func() error { return svc.PlayerSetVolume(50) },
+		"PlayerSetMuted":           func() error { return svc.PlayerSetMuted(true) },
+		"PlayerSetAudioDevice":     func() error { return svc.PlayerSetAudioDevice("auto") },
+	} {
+		if err := call(); err == nil {
+			t.Fatalf("%s with no session should fail", name)
+		}
+	}
+	if err := svc.PlayerPlayAudio(ctx, "m1", "no-such-song.mp3", "dir1", false); err == nil {
+		t.Fatalf("PlayerPlayAudio(missing file) should fail")
+	} else if !strings.Contains(err.Error(), "找不到") {
+		t.Fatalf("PlayerPlayAudio(missing file) error = %q, want it to say the file is missing", err)
+	}
+}
+
 // TestPlayerMpvStatusBindShape proves the bind method returns
 // the struct the frontend reads ({ installed, path?,
 // version? }) — not a multi-value return, which mygo.Bind

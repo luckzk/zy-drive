@@ -15,6 +15,7 @@ const actions = {
   open: noop,
   preview: noop,
   playInPlayer: noop,
+  playAudio: noop,
   download: noop,
   copyTo: noop,
   moveTo: noop,
@@ -130,5 +131,47 @@ test('no builtin player item for non-video files, folders or multi-select', () =
   for (const c of cases) {
     const got = labels(buildFileContextMenuItems({ ...base, ...c }))
     assert.ok(!got.includes('用内置播放器播放'), `menu has 用内置播放器播放 for ${JSON.stringify(c.targets)}: ${got.join(' / ')}`)
+  }
+})
+
+// v0.62.0 (M1): audio files get the plain "播放" entry in the
+// same slot as the video entry (directly after 预览), wired to
+// playAudio, never to the video action.
+test('single audio file: 播放 item sits directly after preview', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    canPlayAudio: true,
+    targets: [{ ref: '/a.flac', name: 'a.flac', isDir: false }],
+  })
+  const got = labels(items)
+  assert.ok(got.includes('播放'), `menu lacks 播放: ${got.join(' / ')}`)
+  assert.equal(got.indexOf('播放'), got.indexOf('预览') + 1)
+  assert.equal(got.indexOf('下载'), got.indexOf('播放') + 1)
+  assert.ok(!got.includes('用内置播放器播放'), `audio menu has the video entry: ${got.join(' / ')}`)
+})
+
+test('audio 播放 item invokes playAudio, not playInPlayer', () => {
+  let called = ''
+  const items = buildFileContextMenuItems({
+    ...base,
+    canPlayAudio: true,
+    targets: [{ ref: '/a.flac', name: 'a.flac', isDir: false }],
+    actions: { ...actions, playAudio: () => { called = 'audio' }, playInPlayer: () => { called = 'video' } },
+  })
+  const play = items.find((it) => it !== 'sep' && it.label === '播放')
+  assert.ok(play && play !== 'sep')
+  play.onClick()
+  assert.equal(called, 'audio')
+})
+
+test('no 播放 item without canPlayAudio or without a playAudio action', () => {
+  const cases = [
+    { canPlayAudio: false, targets: [{ ref: '/a.flac', name: 'a.flac', isDir: false }] },
+    { canPlayAudio: true, targets: [{ ref: '/dir', name: 'dir', isDir: true }] },
+    { canPlayAudio: true, targets: [{ ref: '/a.flac', name: 'a.flac', isDir: false }], actions: { ...actions, playAudio: undefined } },
+  ]
+  for (const c of cases) {
+    const got = labels(buildFileContextMenuItems({ ...base, ...c }))
+    assert.ok(!got.includes('播放'), `menu has 播放 for ${JSON.stringify(c.targets)}: ${got.join(' / ')}`)
   }
 })

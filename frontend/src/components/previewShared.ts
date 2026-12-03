@@ -21,7 +21,15 @@ export type PreviewTier = 'image' | 'video' | 'audio' | 'pdf' | 'text' | 'markdo
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'])
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'm4v'])
 const VIDEO_UNPLAYABLE_EXT = new Set(['mkv', 'avi', 'wmv', 'flv', 'rmvb', 'rm'])
-const AUDIO_EXT = new Set(['mp3', 'm4a', 'wav', 'ogg', 'flac', 'aac'])
+// v0.62.0 (M1 music player, design §5): the audio set is the
+// mpv-playable set, kept in sync with the backend's isAudioFile
+// (internal/player) — one place changes, both change, and the
+// comment here is the reminder. The six original extensions
+// (mp3/m4a/wav/ogg/flac/aac) gain opus/ape/alac/wma/dsf.
+// dff is NOT listed: ffmpeg 8.1.2 ships no DFF demuxer, so mpv
+// cannot open a .dff file — keep in sync with isAudioFile
+// (internal/player/audio.go).
+const AUDIO_EXT = new Set(['mp3', 'm4a', 'wav', 'ogg', 'flac', 'aac', 'opus', 'ape', 'alac', 'wma', 'dsf'])
 const TEXT_EXT = new Set([
   'txt', 'log', 'csv', 'json', 'xml', 'yaml', 'yml', 'ini', 'cfg', 'conf', 'toml',
   'go', 'js', 'ts', 'jsx', 'tsx', 'py', 'rb', 'rs', 'java', 'c', 'h', 'cpp', 'hpp',
@@ -33,6 +41,11 @@ const TEXT_NAMES = new Set(['dockerfile', 'makefile', 'gemfile', 'rakefile', '.g
 export function extOf(name: string): string {
   const i = name.lastIndexOf('.')
   return i < 0 ? '' : name.slice(i + 1).toLowerCase()
+}
+
+/** isAudioFile reports whether a file name is a playable audio file (the AUDIO_EXT set above). */
+export function isAudioFile(name: string): boolean {
+  return AUDIO_EXT.has(extOf(name))
 }
 
 export function tierOf(node: Node): PreviewTier {

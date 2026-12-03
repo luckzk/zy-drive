@@ -10,11 +10,16 @@ import { formatClockSecs } from '../lib/format'
 
 export default function ResumePrompt({
   info,
+  kind,
   onResume,
   onRestart,
   onDismiss,
 }: {
   info: PlayerResumeInfo
+  // v0.62.0 (M1): audio says "上次听到", video keeps
+  // "上次看到". Default video — the v0.60.0 call sites pass
+  // nothing and stay unchanged.
+  kind?: 'video' | 'audio'
   onResume: () => void
   onRestart: () => void
   onDismiss: () => void
@@ -22,7 +27,7 @@ export default function ResumePrompt({
   return (
     <div className="success-box resume-prompt" role="status">
       <span className="resume-prompt-text">
-        上次看到 <b>{formatClockSecs(info.position)}</b>，要继续吗？
+        上次{kind === 'audio' ? '听到' : '看到'} <b>{formatClockSecs(info.position)}</b>，要继续吗？
       </span>
       <button type="button" className="btn-primary" onClick={onResume}>
         继续播放
