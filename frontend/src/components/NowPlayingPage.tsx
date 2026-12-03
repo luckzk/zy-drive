@@ -52,7 +52,6 @@ import {
 import type { ToastTone } from './Toasts'
 
 const LOOP_ORDER = ['off', 'all', 'one'] as const
-const LOOP_LABEL: Record<string, string> = { off: '已关闭循环', all: '全部循环', one: '单曲循环' }
 
 export default function NowPlayingPage({
   state,
@@ -254,16 +253,10 @@ export default function NowPlayingPage({
   }
   const cycleLoop = () => {
     const next = LOOP_ORDER[(LOOP_ORDER.indexOf(state.loop as (typeof LOOP_ORDER)[number]) + 1) % LOOP_ORDER.length] ?? 'off'
-    void api
-      .playerSetLoop(next)
-      .then(() => onToast?.(LOOP_LABEL[next] ?? next))
-      .catch(fail)
+    void api.playerSetLoop(next).catch(fail)
   }
   const toggleShuffle = () => {
-    void api
-      .playerShuffle(!state.shuffle)
-      .then(() => onToast?.(state.shuffle ? '已恢复原顺序' : '已随机播放'))
-      .catch(fail)
+    void api.playerShuffle(!state.shuffle).catch(fail)
   }
   const setVolume = (v: number) => {
     void api
@@ -293,10 +286,7 @@ export default function NowPlayingPage({
   }
   const pickDevice = (id: string) => {
     setDeviceMenu(null)
-    void api
-      .playerSetAudioDevice(id)
-      .then(() => onToast?.('音频输出已切换'))
-      .catch(fail)
+    void api.playerSetAudioDevice(id).catch(fail)
   }
 
   const pos = scrub ?? state.position
@@ -381,7 +371,7 @@ export default function NowPlayingPage({
           </button>
         ))}
       </div>
-      <div className="music-vu-ref">参考电平：自动（跟随本首歌响度）</div>
+      <div className="music-vu-ref">参考电平：自动</div>
       <span className="music-vu-gloss" aria-hidden />
     </div>
   )
@@ -415,7 +405,7 @@ export default function NowPlayingPage({
       <div className="music-page-body">
         <div className="music-page-left">
           <div className="music-page-head">
-            <button type="button" className="music-page-close" onClick={onClose} aria-label="收起播放页" title="收起">
+            <button type="button" className="music-page-close" onClick={onClose} aria-label="收起播放页">
               <IconChevronDown size={18} />
               收起
             </button>
@@ -477,7 +467,7 @@ export default function NowPlayingPage({
           </div>
           <div className="music-times">
             <span>{formatClockSecs(pos)}</span>
-            <span onClick={() => setShowRemain((v) => !v)} title={showRemain ? '剩余时长 · 点一下看总时长' : '总时长 · 点一下看剩余'}>
+            <span onClick={() => setShowRemain((v) => !v)} title="点一下切换剩余 / 总时长">
               {showRemain ? `-${formatClockSecs(Math.max(0, state.duration - pos))}` : formatClockSecs(state.duration)}
             </span>
           </div>
@@ -546,7 +536,7 @@ export default function NowPlayingPage({
                 {deviceMenu === 'left' && deviceMenuEl}
               </div>
             )}
-            <button type="button" className="music-chip-btn music-viz-chip" onClick={() => setVizOpen(true)} title="音乐可视化">
+            <button type="button" className="music-chip-btn music-viz-chip" onClick={() => setVizOpen(true)}>
               ✦ 可视化
             </button>
           </div>

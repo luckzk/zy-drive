@@ -49,7 +49,7 @@ export default function LyricsView({
     return (
       <div className="music-lyrics-empty">
         <p>没有找到歌词文件</p>
-        <p className="muted">把同名 .lrc 文件放在同一目录即可。</p>
+        <p className="muted">同名 .lrc 文件放同一目录即可。</p>
       </div>
     )
   }

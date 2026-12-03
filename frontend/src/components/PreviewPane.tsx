@@ -110,7 +110,6 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
     setPlaying(true)
     try {
       await api.playerPlayAudio(mountID, node.ref, dirRef ?? '', false)
-      onToast?.(`正在播放 ${node.name}。`)
     } catch (e) {
       if (isMpvMissingError(e)) {
         setOpenError('没有找到 mpv，请先安装：brew install mpv（mpv.io）。')
@@ -201,7 +200,6 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
             <div style={{ height: 240, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8, textAlign: 'center' }}>
               <DesignCoverMini title={stripExt(node.name)} accent="" />
               <p style={{ margin: 0, fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>{node.name}</p>
-              <p className="muted" style={{ margin: 0, fontSize: 12 }}>用内置音乐播放器播放，可看歌词与待播清单。</p>
               <button type="button" className="btn-primary" disabled={playing} onClick={() => void handlePlayAudio()}>
                 {playing ? '正在播放…' : '播放'}
               </button>

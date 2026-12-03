@@ -549,10 +549,6 @@ export default function PreviewOverlay({
           {tier === 'audio' && (
             <div className="preview-audio-panel" onClick={(e) => e.stopPropagation()}>
               <DesignCoverBig title={stripExt(node.name)} artist="" album="" accent="" />
-              <p className="preview-audio-name">{node.name}</p>
-              <p className="muted" style={{ margin: '0 0 12px' }}>
-                用内置音乐播放器播放，可看歌词与待播清单。
-              </p>
               <button type="button" className="btn-primary" disabled={busy} onClick={() => void handlePlayAudio()}>
                 播放
               </button>

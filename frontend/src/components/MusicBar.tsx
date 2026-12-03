@@ -105,7 +105,7 @@ export default function MusicBar({
           <IconNextFill />
         </button>
         <DesignCoverMini title={title} accent={acc} playing={state.playing} onClick={() => onExpand('lyrics')} label="打开播放页" />
-        <span className="music-bar-info" onClick={() => onExpand('lyrics')} title="打开播放页">
+        <span className="music-bar-info" onClick={() => onExpand('lyrics')}>
           <b>{title}</b>
           {artistLine && <span>{artistLine}</span>}
         </span>

@@ -151,7 +151,7 @@ export default function VisualizerView({
     <div className="music-viz" role="dialog" aria-label={`可视化 · ${title}`} onMouseMove={resetIdle} onClick={resetIdle}>
       <canvas className="music-viz-main" ref={mainRef} aria-hidden />
       <div className="music-viz-hint" aria-live="polite">
-        {dead ? deadReason : '控制 4 秒后自动隐藏 · 点画面呼出'}
+        {dead ? null : '控制 4 秒后隐藏 · 点画面呼出'}
       </div>
       {dead && (
         <div className="music-viz-dead">
