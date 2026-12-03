@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -263,6 +264,99 @@ func TestCloud189OpenReadRedirect(t *testing.T) {
 	_ = rc.Close()
 	if string(data) != "hello 189\n" {
 		t.Fatalf("redirected content = %q", data)
+	}
+}
+
+// TestCloud189OpenReadRange (Phase 3): the Range header must go
+// on the final body GET only (never on the getFileDownloadUrl
+// API call), the upstream must answer 206 with exactly that
+// slice, and a 200 (Range ignored) must be rejected instead of
+// streaming byte 0 as the offset.
+func TestCloud189OpenReadRange(t *testing.T) {
+	mock := newMock189(t)
+	seed189FS(mock)
+	// A 100-byte file with a known pattern; size and content agree.
+	content := strings.Repeat("0123456789", 10)
+	mock.fs["-11"] = append(mock.fs["-11"], mock189Entry{
+		id: "2006", name: "range.bin", size: 100,
+		lastOpTime: "2026-12-02 14:15:16", createDate: "2026-12-02 14:15:16",
+		content: content,
+	})
+	p, _ := newReadProvider(t, mock)
+	ctx := context.Background()
+	readAll := func(rc io.ReadCloser) string {
+		defer rc.Close()
+		data, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		return string(data)
+	}
+	seenRange := func() string {
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		return mock.seenRange
+	}
+	// Middle segment: the header must name the exact byte range.
+	rc, err := p.OpenReadRange(ctx, "range.bin", 10, 20)
+	if err != nil {
+		t.Fatalf("OpenReadRange middle: %v", err)
+	}
+	if got := seenRange(); got != "bytes=10-29" {
+		t.Fatalf("Range header: got %q, want %q", got, "bytes=10-29")
+	}
+	if got := readAll(rc); got != content[10:30] {
+		t.Fatalf("middle: got %q, want %q", got, content[10:30])
+	}
+	// Tail truncation: a range running past EOF is cut to the
+	// end of the file, and the header is clamped to match.
+	rc, err = p.OpenReadRange(ctx, "range.bin", 95, 100)
+	if err != nil {
+		t.Fatalf("OpenReadRange tail: %v", err)
+	}
+	if got := seenRange(); got != "bytes=95-99" {
+		t.Fatalf("Range header (tail): got %q, want %q", got, "bytes=95-99")
+	}
+	if got := readAll(rc); got != content[95:] {
+		t.Fatalf("tail: got %q, want %q", got, content[95:])
+	}
+	// Out-of-range offsets are errors, not empty streams.
+	for _, off := range []int64{100, 200, -1} {
+		if _, err := p.OpenReadRange(ctx, "range.bin", off, 1); err == nil {
+			t.Fatalf("OpenReadRange offset %d must error", off)
+		}
+	}
+	// A folder has no bytes to range over.
+	if _, err := p.OpenReadRange(ctx, "photos", 0, 1); err == nil {
+		t.Fatal("OpenReadRange of a folder must error")
+	}
+	// Upstream ignores Range (200 with the whole file): the
+	// driver must error, not stream byte 0 as if it were
+	// offset 10.
+	mock.mu.Lock()
+	mock.ignoreRange = true
+	mock.mu.Unlock()
+	if _, err := p.OpenReadRange(ctx, "range.bin", 10, 20); err == nil {
+		t.Fatal("OpenReadRange with a 200 (Range ignored) must error")
+	}
+	if got := seenRange(); got != "bytes=10-29" {
+		t.Fatalf("Range header (ignored): got %q, want %q", got, "bytes=10-29")
+	}
+	// A 302 direct link still ranges: the probe resolves the hop
+	// and the Range lands on the final GET.
+	mock.mu.Lock()
+	mock.ignoreRange = false
+	mock.downloadRedirect = true
+	mock.mu.Unlock()
+	rc, err = p.OpenReadRange(ctx, "range.bin", 40, 10)
+	if err != nil {
+		t.Fatalf("OpenReadRange with 302 link: %v", err)
+	}
+	if got := seenRange(); got != "bytes=40-49" {
+		t.Fatalf("Range header (redirect): got %q, want %q", got, "bytes=40-49")
+	}
+	if got := readAll(rc); got != content[40:50] {
+		t.Fatalf("redirect range: got %q, want %q", got, content[40:50])
 	}
 }
 

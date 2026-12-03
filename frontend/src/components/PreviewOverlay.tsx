@@ -18,7 +18,7 @@
 // the overlay (the transfer capsule stays as-is).
 import { useEffect, useRef, useState } from 'react'
 import type { Mount, Node } from '../mygo'
-import { api, friendlyError } from '../api/client'
+import { api, friendlyError, isMpvMissingError } from '../api/client'
 import { Skeleton, useClosing } from './motion'
 import {
   IconChevronLeft,
@@ -28,6 +28,7 @@ import {
   IconExpand,
   IconInfoLine,
   IconOpenExternal,
+  IconPlay,
   IconRotate,
   IconXLine,
   IconZoomIn,
@@ -35,6 +36,7 @@ import {
 } from './icons'
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
+import type { ToastAction } from './Toasts'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
 
 // Failure panel: reason + Download + system-open (+ retry when
@@ -80,16 +82,28 @@ export default function PreviewOverlay({
   mount,
   files,
   index,
+  dirRef,
   onNavigate,
   onClose,
   onToast,
+  onOpenMpvGuide,
+  onPlayerStarted,
 }: {
   mount: Mount
   files: Node[]
   index: number
+  /** v0.60.0: the directory the file is browsed from (for the
+      player's playlist context); "" when unknown. */
+  dirRef?: string
   onNavigate: (i: number) => void
   onClose: () => void
-  onToast?: (message: string, tone?: 'ok' | 'error') => void
+  onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
+  // v0.61.0 (Phase 3): 同 FileBrowser——mpv 未安装的 Toast 带
+  // “查看安装指引”，跳到设置页播放器一节。
+  onOpenMpvGuide?: () => void
+  /** v0.60.0: called after a successful player start so App
+      pulls PlayerState at once (Now Playing strip). */
+  onPlayerStarted?: () => void
 }) {
   const node = files[index]
   const tier = tierOf(node)
@@ -223,6 +237,32 @@ export default function PreviewOverlay({
     }
   }
 
+  // v0.60.0: 内置播放器 — play this file in the mpv window
+  // (from the start; the resume prompt lives on the right-click
+  // path, not here). On success the overlay closes — the video
+  // is in the mpv window now, not here. mpv missing gets the
+  // install guidance, never the raw engine error.
+  const handlePlayInPlayer = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await api.playerPlay(mount.id, node.ref, dirRef ?? '', false)
+      onPlayerStarted?.()
+      requestClose()
+    } catch (e) {
+      if (isMpvMissingError(e)) {
+        onToast?.('没有找到 mpv，请先安装：brew install mpv（mpv.io）', 'error', {
+          label: '查看安装指引',
+          onClick: () => onOpenMpvGuide?.(),
+        })
+      } else {
+        onToast?.(friendlyError(e), 'error')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleCopyText = async () => {
     const t = source.status === 'ready' ? source.text ?? '' : ''
     try {
@@ -304,7 +344,7 @@ export default function PreviewOverlay({
 
   const failReason =
     tier === 'video-unplayable'
-      ? `浏览器打不开 .${node.name.split('.').pop() ?? ''} 这种格式，请用系统应用打开。`
+      ? `浏览器打不开 .${node.name.split('.').pop() ?? ''} 这种格式，可以用内置播放器播放，或用系统应用打开。`
       : tier === 'system'
         ? '应用内预览不了这种格式：先下载到本地预览缓存，再用系统默认应用打开。'
         : tier === 'image'
@@ -344,6 +384,22 @@ export default function PreviewOverlay({
         <button type="button" className="preview-icon-btn" aria-label="下载" title="下载 (d)" disabled={busy} onClick={() => void handleDownload()}>
           <IconDownloadLine size={18} />
         </button>
+        {/* v0.60.0: 内置播放器 — video + video-unplayable tiers
+            both (mkv et al. are exactly why the player exists).
+            Success closes the overlay; the video is in the mpv
+            window now. */}
+        {(tier === 'video' || tier === 'video-unplayable') && (
+          <button
+            type="button"
+            className="preview-icon-btn"
+            aria-label="用内置播放器播放"
+            title="用内置播放器播放"
+            disabled={busy}
+            onClick={() => void handlePlayInPlayer()}
+          >
+            <IconPlay size={18} />
+          </button>
+        )}
         <button
           type="button"
           className="preview-icon-btn"

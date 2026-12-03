@@ -513,6 +513,83 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	return resp.Body, nil
 }
 
+// OpenReadRange implements storage.RangedReader (Phase 3): the
+// content endpoint GET carries a Range header, which the client
+// also forwards across the endpoint's 302 to the temporary
+// download URL (Go only strips Authorization/Cookie on a
+// cross-host redirect, not Range). A 200 (Range ignored) is an
+// error, never a stream of byte 0 — the preview proxy falls back
+// to OpenRead + discard on error, so the read stays correct,
+// just slower.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	st, err := p.Stat(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("box: %q is a folder", ref))
+	}
+	size := st.Size
+	if offset < 0 || offset >= size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("box: offset %d out of range for size %d", offset, size))
+	}
+	if length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("box: length %d must be positive", length))
+	}
+	if offset+length > size {
+		length = size - offset
+	}
+	id, isDir, err := p.resolve(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if isDir {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("box: %q is a folder", ref))
+	}
+	req, err := p.newRequest(ctx, http.MethodGet, p.apiBase+"/files/"+url.PathEscape(id)+"/content", nil)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	resp, err := p.client.Do(ctx, req)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("box: ranged download http %d (server ignored Range?)", resp.StatusCode))
+	}
+	if err := checkPartialRange(resp, offset, length); err != nil {
+		_ = resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(resp.Body, length), resp.Body}, nil
+}
+
+// checkPartialRange verifies a 206 response really covers the
+// requested byte range: the Content-Range header, when present,
+// must start at offset and end at offset+length-1. A 206 without
+// the header is trusted on its status alone.
+func checkPartialRange(resp *http.Response, offset, length int64) error {
+	cr := resp.Header.Get("Content-Range")
+	if cr == "" {
+		return nil
+	}
+	var start, end, total int64
+	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return fmt.Errorf("box: bad Content-Range %q", cr)
+	}
+	if start != offset || end != offset+length-1 {
+		return fmt.Errorf("box: Content-Range %q does not cover bytes %d-%d", cr, offset, offset+length-1)
+	}
+	return nil
+}
+
+var _ storage.RangedReader = (*Provider)(nil)
+
 // Mkdir creates a folder. A folder that already exists is success:
 // the error path re-checks with resolve, so a real failure (no
 // permission, bad parent) still surfaces.

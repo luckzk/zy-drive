@@ -25,6 +25,8 @@ export interface FileMenuTarget {
 export interface FileMenuActions {
   open: () => void
   preview: () => void
+  /** v0.60.0: play one video file in the builtin (mpv) player. */
+  playInPlayer: () => void
   download: () => void
   copyTo: () => void
   moveTo: () => void
@@ -44,16 +46,24 @@ export function buildFileContextMenuItems(opts: {
   canRename: boolean
   canDelete: boolean
   supportsVersions: boolean
+  /** v0.60.0: the single target is a video file (VIDEO_EXT or VIDEO_UNPLAYABLE_EXT) — the builtin player entry shows. */
+  canPlayInPlayer: boolean
   /** OS-appropriate "show in file manager" wording (PreviewPane.revealLabel()); passed in so the builder stays pure. */
   revealLabel: string
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, revealLabel, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, revealLabel, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
     items.push({ label: '打开', onClick: a.open })
     if (!single.isDir) items.push({ label: '预览', onClick: a.preview })
+    // v0.60.0: builtin player — single video file only, directly
+    // after "预览" (the file's own playback entry, before the
+    // transfer actions).
+    if (!single.isDir && canPlayInPlayer) {
+      items.push({ label: '用内置播放器播放', onClick: a.playInPlayer })
+    }
   }
   items.push({ label: '下载', onClick: a.download })
   items.push({ label: '复制到…', onClick: a.copyTo })

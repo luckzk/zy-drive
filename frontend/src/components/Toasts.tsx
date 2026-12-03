@@ -19,10 +19,20 @@ import { IconAlert, IconClose } from './icons'
 // 不传默认 ok；旧的单参数调用全部仍是 ok，不用改。
 export type ToastTone = 'ok' | 'error'
 
+// v0.61.0 (Phase 3): Toast 里的一个可点动作，例如 mpv 未安装
+// 时的“查看安装指引”——点下跳到设置页播放器一节，同时关掉
+// 这条 Toast。action 不改变自动消失规则：ok 照样 5 秒走，
+// error 照样留到手动关。
+export interface ToastAction {
+  label: string
+  onClick: () => void
+}
+
 export interface ToastItem {
   id: number
   message: string
   tone?: ToastTone
+  action?: ToastAction
 }
 
 const TOAST_DURATION_MS = 5000
@@ -86,6 +96,18 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
         </span>
       )}
       <span className="toast-msg">{toast.message}</span>
+      {toast.action && (
+        <button
+          className="toast-action"
+          type="button"
+          onClick={() => {
+            toast.action?.onClick()
+            onDismiss(toast.id)
+          }}
+        >
+          {toast.action.label}
+        </button>
+      )}
       <button className="toast-close" type="button" aria-label="关闭通知" onClick={() => onDismiss(toast.id)}>
         <IconClose size={14} />
       </button>

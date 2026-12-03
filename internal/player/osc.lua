@@ -1,0 +1,1550 @@
+-- zy-osc.lua -- ZyDrive 自研 mpv OSC（控制条在播放器窗口内）
+--
+-- 原创脚本：为 ZyDrive 内置播放器（mpv 子进程方案）从零编写，未复制
+-- uosc 或任何现成 OSC 脚本的代码。实现思路参考了 uosc 这类脚本的通用
+-- 做法（ASS 绘制 + 自记命中矩形 + 鼠标移开自动隐藏），具体绘制、布局、
+-- 菜单与交互逻辑均为本文件原创。
+--
+-- 依赖的 mpv Lua API（mpv >= 0.36）：
+--   mp.get_property / get_property_native / get_property_number / bool
+--   mp.set_property(_number/_bool/_native), mp.command / commandv
+--   mp.observe_property, mp.register_event, mp.add_periodic_timer
+--   mp.add_key_binding, mp.create_osd_overlay("ass-events")
+--   mp.options.read_options, mp.osd_message, mp.get_time
+--   assdraw（require "mp.assdraw"）：ass_new / new_event / pos / an /
+--   append / draw_start / draw_stop / round_rect_cw / circle_cw
+--
+-- 启动方式（Go 侧，见 docs/mpv-player-design.md §3.2/§3.6）：
+--   mpv --osc=no --script=<本文件> \
+--       --script-opts=zydrive-resume=<秒数> \
+--       --volume-max=130 --screenshot-directory=$HOME/Pictures/ZyDrive
+-- 与 Go 的唯一通信通道是 user-data 属性：
+--   脚本写 user-data/zydrive/timer（"off" | "episode" | "<秒数>"）；
+--   Go 每秒轮询并执行定时，把倒计时写回 user-data/zydrive/timer-left，
+--   脚本读它显示在定时按钮上。脚本不连 socket、不调 Go、不读数据库。
+-- 其余数据全部来自 mpv 原生属性/命令（track-list、playlist、
+-- chapter-list、time-pos、duration、demuxer-cache-state、video-params、
+-- file-size、audio-device-list 等）。
+--
+-- UI 对照 docs/mpv-player-mockup.html 原型 v3：深色半透明底 + 白字 +
+-- 绿 #56E16C 强调；字体走系统 fontconfig，不假定任何字体已装。
+
+local assdraw = require "mp.assdraw"
+local options = require "mp.options"
+
+----------------------------------------------------------------------
+-- 启动参数
+----------------------------------------------------------------------
+-- read_options 会去掉 "zydrive-" 前缀并把 - 转 _，所以表里的键是 resume
+--（命令行 --script-opts=zydrive-resume=754 读进来就是 opts.resume）。
+local script_opts = { resume = 0 }
+options.read_options(script_opts, "zydrive")
+local RESUME_POS = tonumber(script_opts.resume) or 0
+
+----------------------------------------------------------------------
+-- 常量
+----------------------------------------------------------------------
+local GREEN      = "56E16C"  -- ZyDrive 品牌绿（原型）
+local GREEN_DK   = "48CC5D"
+local AMBER      = "F59E0B"  -- A-B 循环段
+local WHITE      = "FFFFFF"
+local BAR_BG     = "000000"  -- 控制条底
+local MENU_BG    = "1E1E20"  -- 深色菜单底（原型）
+local MENU_LINE  = "3A3A3E"
+local MENU_HOVER = "FFFFFF"
+local TEXT_DIM   = "AAAAAA"
+local HIDE_AFTER = 3         -- 鼠标移开 N 秒后隐藏控制条
+local SKIP_INTRO = 85        -- 跳过片头固定秒数（原型 v3）
+local SPEEDS     = { 0.5, 0.75, 1, 1.25, 1.5, 2 }
+local TIMER_OPTS = {         -- 定时菜单：{写给 Go 的值, 显示}
+    { "off",     "关闭定时" },
+    { "episode", "播完本集停止" },
+    { "1800",    "30 分钟后停止" },
+    { "3600",    "60 分钟后停止" },
+    { "5400",    "90 分钟后停止" },
+}
+local ASPECTS = { { "auto", "自动" }, { "16:9", "16:9" },
+                  { "4:3", "4:3" }, { "2.35:1", "2.35:1" } }
+local ROTATES = { 0, 90, 180, 270 }
+
+----------------------------------------------------------------------
+-- 小工具
+----------------------------------------------------------------------
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function round(v) return math.floor(v + 0.5) end
+
+-- 安全读属性：任何一次读取失败都不让脚本崩溃，返回缺省值。
+local function getp(name, def)
+    local ok, v = pcall(mp.get_property, name)
+    if ok and v ~= nil then return v end
+    return def
+end
+local function getn(name, def)
+    local ok, v = pcall(mp.get_property_native, name)
+    if ok and v ~= nil then return v end
+    return def
+end
+local function getnum(name, def)
+    local ok, v = pcall(mp.get_property_number, name)
+    if ok and v ~= nil then return v end
+    return def
+end
+local function getbool(name, def)
+    local ok, v = pcall(mp.get_property_bool, name)
+    if ok and v ~= nil then return v end
+    return def
+end
+local function setp(name, value)
+    pcall(mp.set_property, name, value)
+end
+local function setnum(name, value)
+    pcall(mp.set_property_number, name, value)
+end
+local function setbool(name, value)
+    pcall(mp.set_property_bool, name, value)
+end
+local function cmd(...)
+    local ok, err = pcall(mp.commandv, ...)
+    if not ok then mp.osd_message("操作失败：" .. tostring(err), 2) end
+    return ok
+end
+
+-- 123:45 / 1:23:45
+local function fmt_time(sec)
+    if sec == nil then return "--:--" end
+    sec = math.max(0, math.floor(sec + 0.5))
+    local h = math.floor(sec / 3600)
+    local m = math.floor(sec % 3600 / 60)
+    local s = sec % 60
+    if h > 0 then
+        return string.format("%d:%02d:%02d", h, m, s)
+    end
+    return string.format("%d:%02d", m, s)
+end
+
+local function fmt_delay(v)
+    v = tonumber(v) or 0
+    if v > 0 then return string.format("+%.1fs", v) end
+    return string.format("%.1fs", v)
+end
+
+local function fmt_size(bytes)
+    bytes = tonumber(bytes)
+    if not bytes then return "—" end
+    if bytes >= 1024 * 1024 * 1024 then
+        return string.format("%.1f GB", bytes / 1024 / 1024 / 1024)
+    elseif bytes >= 1024 * 1024 then
+        return string.format("%.1f MB", bytes / 1024 / 1024)
+    elseif bytes >= 1024 then
+        return string.format("%.0f KB", bytes / 1024)
+    end
+    return string.format("%d B", bytes)
+end
+
+-- "29:30" / "1800" / 1800 都解析成秒数；解析不出返回 nil。
+local function parse_seconds(v)
+    if v == nil then return nil end
+    if type(v) == "number" then return v end
+    local s = tostring(v)
+    local n = tonumber(s)
+    if n ~= nil then return n end
+    local m, ss = s:match("^(%d+):(%d+)$")
+    if m then return tonumber(m) * 60 + tonumber(ss) end
+    local h, mm, s2 = s:match("^(%d+):(%d+):(%d+)$")
+    if h then return tonumber(h) * 3600 + tonumber(mm) * 60 + tonumber(s2) end
+    return nil
+end
+
+-- ASS 文本转义：{ } \ 换行。
+local function ass_escape(s)
+    s = tostring(s or "")
+    s = s:gsub("\\", "\\\\")
+    s = s:gsub("{", "\\{"):gsub("}", "\\}")
+    s = s:gsub("\n", "\\N")
+    return s
+end
+
+-- 按 UTF-8 码点估算文本像素宽（ASS 没有量字宽 API，只能估算）。
+-- 3 字节字符（中文/全角）按 1.0 倍字号，1-2 字节按 0.55 倍字号。
+local function text_width(s, fs)
+    local w = 0
+    local i = 1
+    local n = #s
+    while i <= n do
+        local b = s:byte(i)
+        if b < 128 then
+            w = w + fs * 0.55
+            i = i + 1
+        elseif b >= 0xE0 then
+            w = w + fs * 1.0
+            i = i + 3
+        elseif b >= 0xC0 then
+            w = w + fs * 0.55
+            i = i + 2
+        else
+            i = i + 1
+        end
+    end
+    return w
+end
+
+-- 按像素宽截断文本，超长加 …（按字节截，不断在 UTF-8 字符中间）。
+local function truncate(s, max_w, fs)
+    s = tostring(s or "")
+    if text_width(s, fs) <= max_w then return s end
+    local out = ""
+    local w = 0
+    local i = 1
+    local ellipsis_w = fs * 1.0
+    while i <= #s do
+        local b = s:byte(i)
+        local len = 1
+        local cw = fs * 0.55
+        if b >= 0xF0 then len, cw = 4, fs * 1.0
+        elseif b >= 0xE0 then len, cw = 3, fs * 1.0
+        elseif b >= 0xC0 then len, cw = 2, fs * 0.55 end
+        if w + cw + ellipsis_w > max_w then break end
+        out = out .. s:sub(i, i + len - 1)
+        w = w + cw
+        i = i + len
+    end
+    return out .. "…"
+end
+
+----------------------------------------------------------------------
+-- ASS 颜色：输入 "RRGGBB" + 不透明度（0 透明 .. 1 不透明），
+-- 输出 {\1c&HBBGGRR&\1a&HAA&}（ASS 是 BGR 序，alpha 00 不透明）。
+----------------------------------------------------------------------
+local function ass_color(hex, opacity)
+    local r = hex:sub(1, 2)
+    local g = hex:sub(3, 4)
+    local b = hex:sub(5, 6)
+    local a = math.floor((1 - clamp(opacity or 1, 0, 1)) * 255 + 0.5)
+    return string.format("{\\1c&H%s%s%s&\\1a&H%02X&}", b, g, r, a)
+end
+
+-- 一个 ASS 事件：圆角矩形。
+local function draw_box(ass, x0, y0, x1, y1, r, hex, opacity)
+    ass:new_event()
+    ass:an(7)
+    ass:pos(0, 0)
+    ass:append("{\\bord0\\shad0}")
+    ass:append(ass_color(hex, opacity))
+    ass:draw_start()
+    if r and r > 0 then
+        ass:round_rect_cw(x0, y0, x1, y1, r)
+    else
+        ass:rect_cw(x0, y0, x1, y1)
+    end
+    ass:draw_stop()
+end
+
+-- 一个 ASS 事件：圆。
+-- 注意：mpv 0.37 的 assdraw 没有 circle_cw/circle_ccw（实测方法表里
+-- 只有 bezier_curve / hexagon_* / line_to / move_to / rect_* /
+-- round_rect_*），所以用 4 段三次贝塞尔曲线逼近圆（kappa = 0.551915）。
+local function draw_circle(ass, x, y, r, hex, opacity)
+    local k = 0.551915024494 * r
+    ass:new_event()
+    ass:an(7)
+    ass:pos(0, 0)
+    ass:append("{\\bord0\\shad0}")
+    ass:append(ass_color(hex, opacity))
+    ass:draw_start()
+    ass:move_to(x + r, y)
+    ass:bezier_curve(x + r, y + k, x + k, y + r, x, y + r)
+    ass:bezier_curve(x - k, y + r, x - r, y + k, x - r, y)
+    ass:bezier_curve(x - r, y - k, x - k, y - r, x, y - r)
+    ass:bezier_curve(x + k, y - r, x + r, y - k, x + r, y)
+    ass:draw_stop()
+end
+
+-- 一个 ASS 事件：文本（左上角锚点 \an7）。
+local function draw_text(ass, x, y, fs, hex, opacity, text, bold)
+    ass:new_event()
+    ass:an(7)
+    ass:pos(x, y)
+    ass:append("{\\bord0\\shad0\\fs" .. fs .. "}")
+    if bold then ass:append("{\\b1}") end
+    ass:append(ass_color(hex, opacity))
+    ass:append(ass_escape(text))
+end
+
+-- 一个 ASS 事件：右对齐文本（右上角锚点 \an9）。
+local function draw_text_r(ass, x, y, fs, hex, opacity, text, bold)
+    ass:new_event()
+    ass:an(9)
+    ass:pos(x, y)
+    ass:append("{\\bord0\\shad0\\fs" .. fs .. "}")
+    if bold then ass:append("{\\b1}") end
+    ass:append(ass_color(hex, opacity))
+    ass:append(ass_escape(text))
+end
+
+-- 一个 ASS 事件：居中文本（上中锚点 \an8）。
+local function draw_text_c(ass, x, y, fs, hex, opacity, text, bold)
+    ass:new_event()
+    ass:an(8)
+    ass:pos(x, y)
+    ass:append("{\\bord0\\shad0\\fs" .. fs .. "}")
+    if bold then ass:append("{\\b1}") end
+    ass:append(ass_color(hex, opacity))
+    ass:append(ass_escape(text))
+end
+
+----------------------------------------------------------------------
+-- 状态（全部来自 mpv 属性；本脚本不保存任何 ZyDrive 数据）
+----------------------------------------------------------------------
+local S = {
+    visible = true,          -- 控制条当前是否显示
+    last_activity = 0,       -- 上次鼠标活动时间（mp.get_time）
+    paused = false,
+    pos = 0,
+    duration = nil,
+    buffered_end = nil,      -- 已缓冲到的位置（demuxer-cache-state）
+    speed = 1,
+    volume = 100,
+    mute = false,
+    loop = "off",            -- off / all / one
+    ab_a = nil,              -- A-B 循环 A 点（秒），nil 表示未设
+    ab_b = nil,
+    fullscreen = false,
+    ontop = false,
+    sid = "no",              -- 主字幕 track id，"no" 为关闭
+    secondary_sid = "no",
+    aid = "no",
+    sub_delay = 0,
+    audio_delay = 0,
+    sub_size = nil,          -- nil 时读 mpv 当前值
+    sub_pos = nil,
+    pitch = true,
+    audio_device = nil,
+    brightness = 0, contrast = 0, saturation = 0, hue = 0,
+    rotate = 0,
+    aspect = "auto",
+    timer = "off",           -- off / episode / "<秒数>"（写给 Go）
+    timer_left = nil,        -- Go 写回的倒计时（秒）
+    menu = nil,              -- 当前打开的菜单名
+    drawer = false,          -- 播放列表抽屉
+    drawer_scroll = 0,
+    shuffle = false,
+    orig_order = nil,        -- 随机前的原始播放顺序（文件名数组）
+    hover = nil,             -- 悬停命中的 id
+    dragging = nil,          -- { kind="seek"|"vol"|"slider", ... }
+    last_drag_move = 0,      -- 上次拖动中鼠标移动的时间（防拖动态卡住）
+    tracks_sub = {},         -- { {id, label, lang} }
+    tracks_audio = {},
+    tracks_video = {},
+    chapters = {},           -- { {time, title} }
+    playlist = {},           -- { {filename, title} }
+    playlist_pos = 0,
+    audio_devices = {},      -- { {name, label} }
+    has_file = false,
+}
+
+-- 命中矩形表：每次 render 重建。hit = { id, x0,y0,x1,y1, kind, data }
+local hits = {}
+local function add_hit(id, x0, y0, x1, y1, kind, data)
+    hits[#hits + 1] = { id = id, x0 = x0, y0 = y0, x1 = x1, y1 = y1,
+                        kind = kind or "btn", data = data }
+end
+local function hit_at(x, y)
+    for i = #hits, 1, -1 do
+        local h = hits[i]
+        if x >= h.x0 and x <= h.x1 and y >= h.y0 and y <= h.y1 then
+            return h
+        end
+    end
+    return nil
+end
+
+----------------------------------------------------------------------
+-- 从 mpv 属性刷新状态（pcall 保护：任一属性缺失只影响对应项）
+----------------------------------------------------------------------
+local function track_label(t)
+    -- 字幕/音轨菜单里的行：标题 > 语言 > 类型+序号
+    local parts = {}
+    if t.title and t.title ~= "" then parts[#parts + 1] = t.title end
+    if t.lang and t.lang ~= "" then parts[#parts + 1] = t.lang end
+    if t.codec and t.codec ~= "" then parts[#parts + 1] = t.codec end
+    if #parts == 0 then
+        return (t.type == "sub" and "字幕 " or t.type == "audio" and "音轨 " or "视频 ")
+            .. tostring(t.id)
+    end
+    return table.concat(parts, " · ")
+end
+
+local function poll_props()
+    S.paused = getbool("pause", S.paused)
+    S.pos = getnum("time-pos", S.pos) or 0
+    local dur = getnum("duration", nil)
+    S.duration = dur
+    S.speed = getnum("speed", S.speed) or 1
+    S.volume = getnum("volume", S.volume) or 100
+    S.mute = getbool("mute", S.mute)
+    S.fullscreen = getbool("fullscreen", S.fullscreen)
+    S.ontop = getbool("ontop", S.ontop)
+    S.has_file = getp("filename", nil) ~= nil
+
+    -- 循环三态：loop-file=inf 优先于 loop-playlist=inf。
+    local loop_file = tostring(getp("loop-file", "no"))
+    local loop_pl = tostring(getp("loop-playlist", "no"))
+    if loop_file == "inf" then S.loop = "one"
+    elseif loop_pl == "inf" then S.loop = "all"
+    else S.loop = "off" end
+
+    -- A-B 循环点（属性值是数字或 "no"）。
+    local a = getp("ab-loop-a", "no")
+    local b = getp("ab-loop-b", "no")
+    S.ab_a = (a == "no" or a == nil) and nil or tonumber(a)
+    S.ab_b = (b == "no" or b == nil) and nil or tonumber(b)
+
+    S.sid = tostring(getp("sid", "no"))
+    S.secondary_sid = tostring(getp("secondary-sid", "no"))
+    S.aid = tostring(getp("aid", "no"))
+    S.sub_delay = getnum("sub-delay", S.sub_delay) or 0
+    S.audio_delay = getnum("audio-delay", S.audio_delay) or 0
+    S.sub_size = getnum("sub-font-size", S.sub_size)
+    S.sub_pos = getnum("sub-pos", S.sub_pos)
+    S.pitch = getbool("audio-pitch-correction", S.pitch)
+    S.audio_device = getp("audio-device", S.audio_device)
+    S.brightness = getnum("brightness", S.brightness) or 0
+    S.contrast = getnum("contrast", S.contrast) or 0
+    S.saturation = getnum("saturation", S.saturation) or 0
+    S.hue = getnum("hue", S.hue) or 0
+    S.rotate = getnum("video-rotate", S.rotate) or 0
+    local asp = getp("video-aspect-override", -1)
+    if asp == -1 or asp == "-1" or asp == "no" then S.aspect = "auto"
+    else S.aspect = tostring(asp) end
+
+    -- 已缓冲位置：demuxer-cache-state 的 seekable-ranges 取最远一段的末端。
+    S.buffered_end = nil
+    local cache = getn("demuxer-cache-state", nil)
+    if type(cache) == "table" and type(cache["seekable-ranges"]) == "table" then
+        for _, r in ipairs(cache["seekable-ranges"]) do
+            if type(r) == "table" and r["end"] then
+                local e = tonumber(r["end"])
+                if e and (S.buffered_end == nil or e > S.buffered_end) then
+                    S.buffered_end = e
+                end
+            end
+        end
+    end
+    if S.buffered_end == nil and type(cache) == "table" and cache["cache-end"] then
+        S.buffered_end = tonumber(cache["cache-end"])
+    end
+
+    -- track-list：分出字幕 / 音轨 / 视频。
+    local tl = getn("track-list", nil)
+    if type(tl) == "table" then
+        local subs, audios, videos = {}, {}, {}
+        for _, t in ipairs(tl) do
+            if type(t) == "table" and t.id ~= nil then
+                local item = { id = t.id, label = track_label(t),
+                               lang = t.lang or "", title = t.title or "",
+                               codec = t.codec or "", type = t.type,
+                               external = t.external == true }
+                if t.type == "sub" then subs[#subs + 1] = item
+                elseif t.type == "audio" then audios[#audios + 1] = item
+                elseif t.type == "video" then videos[#videos + 1] = item end
+            end
+        end
+        S.tracks_sub, S.tracks_audio, S.tracks_video = subs, audios, videos
+    end
+
+    -- chapter-list：无章节时为空表，章节按钮随之不显示。
+    local cl = getn("chapter-list", nil)
+    if type(cl) == "table" then
+        local chs = {}
+        for _, c in ipairs(cl) do
+            if type(c) == "table" and c.time ~= nil then
+                chs[#chs + 1] = { time = tonumber(c.time) or 0,
+                                  title = c.title or ("章节 " .. (#chs + 1)) }
+            end
+        end
+        S.chapters = chs
+    end
+
+    -- playlist：只取文件名与标题；当前项位置单独读 playlist-pos。
+    local pl = getn("playlist", nil)
+    if type(pl) == "table" then
+        local items = {}
+        for _, e in ipairs(pl) do
+            if type(e) == "table" then
+                local fn = e.filename or ""
+                local title = e.title or fn
+                -- 文件名只留最后一段（代理 URL 很长时取标题/尾段）。
+                local base = fn:match("([^/\\]+)$") or fn
+                if title == fn then title = base end
+                items[#items + 1] = { filename = fn, title = title }
+            end
+        end
+        local was_shuffled = S.shuffle
+        S.playlist = items
+        S.playlist_pos = getnum("playlist-pos", S.playlist_pos) or 0
+        -- 未随机时，原始顺序 = 当前顺序；随机后只做过滤（移除项剔除）。
+        if not was_shuffled then
+            local order = {}
+            for _, it in ipairs(items) do order[#order + 1] = it.filename end
+            S.orig_order = order
+        elseif S.orig_order then
+            local keep, have = {}, {}
+            for _, it in ipairs(items) do have[it.filename] = true end
+            for _, fn in ipairs(S.orig_order) do
+                if have[fn] then keep[#keep + 1] = fn end
+            end
+            S.orig_order = keep
+        end
+    end
+
+    -- audio-device-list：为空时音轨菜单里不显示输出设备一节。
+    local devs = getn("audio-device-list", nil)
+    if type(devs) == "table" then
+        local list = {}
+        for _, d in ipairs(devs) do
+            if type(d) == "table" and d.name then
+                list[#list + 1] = { name = d.name,
+                                    label = d.description or d.name }
+            end
+        end
+        S.audio_devices = list
+    end
+
+    -- 定时：Go 写回的倒计时（user-data/zydrive/timer-left）。
+    local tl_left = getp("user-data/zydrive/timer-left", nil)
+    S.timer_left = parse_seconds(tl_left)
+    -- Go 也可能改写 timer 本身（如执行完清除），以它为准同步一次。
+    local tmode = getp("user-data/zydrive/timer", nil)
+    if tmode ~= nil and tmode ~= "" then S.timer = tostring(tmode) end
+end
+
+----------------------------------------------------------------------
+-- 尺寸：OSD 分辨率优先，取不到回落 dwidth/dheight，再回落 1280x720。
+----------------------------------------------------------------------
+local function screen_size()
+    local w = getnum("osd-width", nil) or getnum("dwidth", nil) or 1280
+    local h = getnum("osd-height", nil) or getnum("dheight", nil) or 720
+    if w < 320 then w = 1280 end
+    if h < 240 then h = 720 end
+    return w, h
+end
+
+local overlay = mp.create_osd_overlay("ass-events")
+
+local function wake()
+    S.visible = true
+    S.last_activity = mp.get_time()
+end
+
+----------------------------------------------------------------------
+-- 布局与绘制
+----------------------------------------------------------------------
+local btn_rects = {}  -- id -> {x0,y0,x1,y1}，菜单锚点用
+
+local function speed_label(v)
+    if v == math.floor(v) then return string.format("%.1fx", v) end
+    return string.format("%gx", v)
+end
+
+local function short_track_label(list, id)
+    for _, t in ipairs(list) do
+        if tostring(t.id) == tostring(id) then
+            local first = t.label:match("^([^·]+)") or t.label
+            first = first:gsub("^%s+", ""):gsub("%s+$", "")
+            return first
+        end
+    end
+    return ""
+end
+
+-- 控制条按钮表（顺序与原型 v3 一致）。pill 宽按文本估算。
+local function build_buttons()
+    local btns = {}
+    local function pill(id, label, on)
+        btns[#btns + 1] = { id = id, label = label, on = on or false,
+                            w = round(text_width(label, 13)) + 20, kind = "btn" }
+    end
+    local function icon(id, label, on)
+        btns[#btns + 1] = { id = id, label = label, on = on or false,
+                            w = 32, kind = "btn" }
+    end
+    btns[#btns + 1] = { id = "play", label = S.paused and "▶" or "❚❚",
+                        on = false, w = 40, kind = "btn" }
+    icon("prev", "|◀")
+    icon("next", "▶|")
+    pill("skip", "跳过片头")
+    local loop_label = S.loop == "all" and "循环 · 全部"
+        or S.loop == "one" and "循环 · 单个" or "循环 · 关"
+    pill("loop", loop_label, S.loop ~= "off")
+    local ab_label = "A-B 循环"
+    if S.ab_a ~= nil and S.ab_b == nil then
+        ab_label = "A 点 " .. fmt_time(S.ab_a) .. " · 设 B"
+    elseif S.ab_a ~= nil and S.ab_b ~= nil then
+        ab_label = "A-B " .. fmt_time(S.ab_a) .. "–" .. fmt_time(S.ab_b)
+    end
+    pill("ab", ab_label, S.ab_a ~= nil and S.ab_b ~= nil)
+    pill("frame", "逐帧")
+    pill("speed", speed_label(S.speed))
+    icon("mute", (S.mute or S.volume == 0) and "♪✕" or "♪")
+    btns[#btns + 1] = { id = "vol", label = "", w = 60, kind = "vol" }
+    btns[#btns + 1] = { id = "voltxt", label = math.floor(S.volume + 0.5) .. "%",
+                        w = 38, kind = "text" }
+    local sub_name = S.sid == "no" and "关闭"
+        or short_track_label(S.tracks_sub, S.sid)
+    if sub_name == "" then sub_name = "字幕 " .. S.sid end
+    local sub_label = "字幕 · " .. sub_name
+    if S.secondary_sid ~= "no" then
+        local s2 = short_track_label(S.tracks_sub, S.secondary_sid)
+        if s2 ~= "" then sub_label = sub_label .. " + " .. s2 end
+    end
+    pill("sub", truncate(sub_label, 150, 13))
+    local au_name = S.aid == "no" and "关闭"
+        or short_track_label(S.tracks_audio, S.aid)
+    if au_name == "" and S.aid ~= "no" then au_name = "音轨 " .. S.aid end
+    pill("audio", truncate("音轨 · " .. au_name, 130, 13))
+    pill("video", "画面 ▾")
+    if #S.chapters > 0 then pill("chapter", "章节 ▾") end
+    icon("list", "☰", S.drawer)
+    icon("shot", "◎")
+    pill("top", "置顶", S.ontop)
+    local timer_label = "定时 ▾"
+    if S.timer == "episode" then timer_label = "定时 · 本集 ▾"
+    elseif S.timer ~= "off" then
+        local left = S.timer_left or parse_seconds(S.timer)
+        if left then timer_label = "定时 · " .. math.ceil(left / 60) .. "分 ▾"
+        else timer_label = "定时 · 开 ▾" end
+    end
+    pill("timer", timer_label, S.timer ~= "off")
+    icon("info", "i")
+    icon("fs", "▣", S.fullscreen)
+    icon("close", "✕")
+    return btns
+end
+
+-- 把按钮按可用宽度折成若干行；返回 { rows, row_h, total_h }。
+local function wrap_buttons(btns, avail_w)
+    local rows, cur, cur_w = {}, {}, 0
+    for _, b in ipairs(btns) do
+        if cur_w > 0 and cur_w + 4 + b.w > avail_w then
+            rows[#rows + 1] = cur
+            cur, cur_w = {}, 0
+        end
+        cur[#cur + 1] = b
+        cur_w = cur_w + (cur_w > 0 and 4 or 0) + b.w
+    end
+    if #cur > 0 then rows[#rows + 1] = cur end
+    return rows
+end
+
+local function render_bar(ass, w, h)
+    local margin = 16
+    local btns = build_buttons()
+    local rows = wrap_buttons(btns, w - margin * 2)
+    local row_h = 34
+    local seek_h = 26
+    local bar_h = 10 + seek_h + #rows * (row_h + 4) + 8
+    local bar_top = h - bar_h
+    if bar_top < 0 then bar_top = 0 end
+
+    -- 条底：深色半透明（原型是底部渐变黑，ASS 用整块半透明近似）。
+    draw_box(ass, 0, bar_top, w, h, 0, BAR_BG, 0.82)
+
+    -- seek 行：时间 | 滑条 | 已缓冲。
+    local seek_y = bar_top + 10
+    local time_fs = 13
+    local cur_txt = fmt_time(S.pos)
+    local tot_txt = fmt_time(S.duration)
+    draw_text(ass, margin, seek_y, time_fs, WHITE, 1, cur_txt, true)
+    local cur_w = text_width(cur_txt, time_fs)
+    draw_text(ass, margin + cur_w, seek_y, time_fs, TEXT_DIM, 0.85,
+              " / " .. tot_txt)
+    local buf_txt = ""
+    if S.buffered_end ~= nil and S.duration ~= nil then
+        buf_txt = "已缓冲 " .. fmt_time(S.buffered_end)
+    end
+    local buf_w = text_width(buf_txt, 12)
+    local seek_x0 = margin + cur_w + text_width(" / " .. tot_txt, time_fs) + 12
+    local seek_x1 = w - margin - buf_w - (buf_w > 0 and 10 or 0)
+    if seek_x1 - seek_x0 < 60 then seek_x1 = seek_x0 + 60 end
+    local track_y = seek_y + 9
+    if buf_txt ~= "" then
+        draw_text_r(ass, w - margin, seek_y + 1, 12, TEXT_DIM, 0.85, buf_txt)
+    end
+    -- 滑条：底 / 已缓冲（浅绿） / 已播（绿）/ A-B 段（琥珀）/ 圆钮。
+    draw_box(ass, seek_x0, track_y - 2, seek_x1, track_y + 3, 3, WHITE, 0.35)
+    if S.duration ~= nil and S.duration > 0 then
+        local frac = function(t)
+            return seek_x0 + clamp(t / S.duration, 0, 1) * (seek_x1 - seek_x0)
+        end
+        if S.buffered_end ~= nil and S.buffered_end > S.pos then
+            draw_box(ass, frac(S.pos), track_y - 2, frac(S.buffered_end),
+                     track_y + 3, 2, GREEN, 0.35)
+        end
+        if S.ab_a ~= nil and S.ab_b ~= nil then
+            draw_box(ass, frac(S.ab_a), track_y - 2, frac(S.ab_b),
+                     track_y + 3, 2, AMBER, 0.6)
+        end
+        draw_box(ass, seek_x0, track_y - 2, frac(S.pos), track_y + 3, 3,
+                 GREEN, 1)
+        draw_circle(ass, frac(S.pos), track_y, 6.5, WHITE, 1)
+        draw_circle(ass, frac(S.pos), track_y, 4, GREEN, 1)
+    end
+    add_hit("seek", seek_x0, track_y - 9, seek_x1, track_y + 9, "seek")
+
+    -- 控制按钮行（可折行）。
+    local y = bar_top + 10 + seek_h
+    btn_rects = {}
+    for _, row in ipairs(rows) do
+        local x = margin
+        for _, b in ipairs(row) do
+            local x0, y0, x1, y1 = x, y, x + b.w, y + row_h
+            btn_rects[b.id] = { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+            if b.kind == "vol" then
+                -- 音量滑条：底 / 填充 / 圆钮。
+                local cy = y0 + row_h / 2
+                draw_box(ass, x0, cy - 2, x1, cy + 2, 2, WHITE, 0.35)
+                local fx = x0 + clamp(S.volume, 0, 130) / 130 * (x1 - x0)
+                draw_box(ass, x0, cy - 2, fx, cy + 2, 2, GREEN, 1)
+                draw_circle(ass, fx, cy, 5.5, WHITE, 1)
+                add_hit("vol", x0 - 2, y0, x1 + 2, y1, "vol")
+            elseif b.kind == "text" then
+                draw_text(ass, x0, y0 + 10, 12, TEXT_DIM, 0.9, b.label)
+            else
+                local hovered = S.hover == b.id
+                local active = b.on
+                if b.id == "play" then
+                    draw_circle(ass, x0 + b.w / 2, y0 + row_h / 2, 18,
+                                hovered and GREEN_DK or GREEN, 1)
+                    draw_text_c(ass, x0 + b.w / 2, y0 + 8, 15, WHITE, 1,
+                                b.label, true)
+                else
+                    if hovered then
+                        draw_box(ass, x0, y0, x1, y1, 6, WHITE, 0.14)
+                    elseif active then
+                        draw_box(ass, x0, y0, x1, y1, 6, GREEN, 0.16)
+                    end
+                    local col = active and GREEN or WHITE
+                    draw_text_c(ass, x0 + b.w / 2, y0 + 9, 13, col, 1,
+                                b.label, active)
+                end
+                add_hit(b.id, x0, y0, x1, y1, "btn", b.id)
+            end
+            x = x1 + 4
+        end
+        y = y + row_h + 4
+    end
+
+    -- 暂停态：画面中央大暂停标记（原型里的 pause overlay）。
+    if S.paused and S.has_file then
+        draw_circle(ass, w / 2, h * 0.42, 36, BAR_BG, 0.45)
+        draw_text_c(ass, w / 2, h * 0.42 - 14, 26, WHITE, 1, "❚❚", true)
+    end
+
+    return bar_top
+end
+
+----------------------------------------------------------------------
+-- 动作（按钮 / 菜单项 / 抽屉的执行体；全部是 mpv 原生命令与属性）
+----------------------------------------------------------------------
+local function toast(msg, dur) mp.osd_message(msg, dur or 2) end
+
+local function set_loop(mode)
+    if mode == "one" then
+        setp("loop-file", "inf")
+        setp("loop-playlist", "no")
+    elseif mode == "all" then
+        setp("loop-file", "no")
+        setp("loop-playlist", "inf")
+    else
+        setp("loop-file", "no")
+        setp("loop-playlist", "no")
+    end
+    S.loop = mode
+    poll_props()
+end
+
+local function cycle_loop()
+    local next = S.loop == "off" and "all" or S.loop == "all" and "one" or "off"
+    set_loop(next)
+    toast(next == "off" and "已关闭循环"
+        or next == "all" and "全部循环" or "单片循环")
+end
+
+local function cycle_ab()
+    local pos = S.pos or 0
+    if S.ab_a == nil then
+        setnum("ab-loop-a", pos)
+        toast("A 点已设 " .. fmt_time(pos) .. "，再点设 B 点")
+    elseif S.ab_b == nil then
+        if pos <= S.ab_a + 1 then
+            toast("B 点要在 A 点之后")
+            return
+        end
+        setnum("ab-loop-b", pos)
+        toast("A-B 循环 " .. fmt_time(S.ab_a) .. "–" .. fmt_time(pos))
+    else
+        setp("ab-loop-a", "no")
+        setp("ab-loop-b", "no")
+        toast("已清除 A-B 循环")
+    end
+    poll_props()
+end
+
+local function skip_intro()
+    if S.duration ~= nil and S.duration > 0 then
+        local target = math.min(S.duration - 1, S.pos + SKIP_INTRO)
+        cmd("seek", target, "absolute")
+    else
+        cmd("seek", SKIP_INTRO, "relative")
+    end
+    toast("已跳过片头 85 秒")
+end
+
+local function set_timer_mode(value)
+    S.timer = value
+    setp("user-data/zydrive/timer", value)
+    if value == "off" then
+        S.timer_left = nil
+        toast("已关闭定时停止")
+    elseif value == "episode" then
+        toast("播完本集后停止")
+    else
+        local mins = math.floor(tonumber(value) / 60 + 0.5)
+        S.timer_left = tonumber(value)
+        toast("定时 " .. mins .. " 分钟后停止")
+    end
+end
+
+local function reset_picture()
+    setnum("brightness", 0)
+    setnum("contrast", 0)
+    setnum("saturation", 0)
+    setnum("hue", 0)
+    setnum("video-rotate", 0)
+    setnum("video-aspect-override", -1)
+    toast("画面已恢复默认")
+    poll_props()
+end
+
+-- 随机播放恢复原顺序：按记住的原始顺序逐项 playlist-move 归位。
+-- 只移动顺序，不重建播放列表，正在播的项不会重载。
+local function restore_order()
+    local orig = S.orig_order
+    if not orig or #orig == 0 then return end
+    local cur = {}
+    for _, it in ipairs(S.playlist) do cur[#cur + 1] = it.filename end
+    for i, fn in ipairs(orig) do
+        local j = nil
+        for k, v in ipairs(cur) do
+            if v == fn then j = k break end
+        end
+        if j ~= nil and j ~= i then
+            if cmd("playlist-move", j - 1, i - 1) then
+                table.remove(cur, j)
+                table.insert(cur, i, fn)
+            end
+        end
+    end
+    poll_props()
+end
+
+local function toggle_shuffle()
+    if not S.shuffle then
+        -- 原始顺序在 poll_props 里已随未随机状态持续记录。
+        cmd("playlist-shuffle")
+        S.shuffle = true
+        toast("已随机播放")
+    else
+        restore_order()
+        S.shuffle = false
+        toast("已恢复原顺序")
+    end
+end
+
+local function clear_except_current()
+    local cur = S.playlist_pos or 0
+    for i = #S.playlist, 1, -1 do
+        if i - 1 ~= cur then
+            cmd("playlist-remove", i - 1)
+        end
+    end
+    toast("已清空播放列表（正在播的保留）")
+    poll_props()
+end
+
+local function toggle_menu(name)
+    if S.menu == name then S.menu = nil else S.menu = name end
+end
+
+-- 底部按钮分发。
+local function do_button(id)
+    if id == "play" then cmd("cycle", "pause")
+    elseif id == "prev" then cmd("playlist-prev")
+    elseif id == "next" then cmd("playlist-next")
+    elseif id == "skip" then skip_intro()
+    elseif id == "loop" then cycle_loop()
+    elseif id == "ab" then cycle_ab()
+    elseif id == "frame" then cmd("frame-step")
+    elseif id == "speed" then toggle_menu("speed")
+    elseif id == "mute" then cmd("cycle", "mute")
+    elseif id == "sub" then toggle_menu("sub")
+    elseif id == "audio" then toggle_menu("audio")
+    elseif id == "video" then toggle_menu("video")
+    elseif id == "chapter" then toggle_menu("chapter")
+    elseif id == "list" then
+        S.drawer = not S.drawer
+        S.menu = nil
+        S.drawer_scroll = 0
+    elseif id == "shot" then
+        cmd("screenshot")
+        toast("已截图")
+    elseif id == "top" then setbool("ontop", not S.ontop)
+    elseif id == "timer" then toggle_menu("timer")
+    elseif id == "info" then toggle_menu("info")
+    elseif id == "fs" then cmd("cycle", "fullscreen")
+    elseif id == "close" then cmd("quit") end
+    poll_props()
+end
+
+----------------------------------------------------------------------
+-- 菜单内容
+-- 每项：head / sep / item{label,sub,checked,fn,keep} /
+--       step{label,value,fmt,minus,plus} / slider{label,value,min,max,set} /
+--       toggle{label,on,fn} / seg{options={{label,value,selected}},fn} /
+--       info{label,value}
+----------------------------------------------------------------------
+local function menu_item(label, sub, checked, fn, keep)
+    return { t = "item", label = label, sub = sub or "", checked = checked,
+             fn = fn, keep = keep or false }
+end
+
+local function build_menu(name)
+    local items = {}
+    if name == "speed" then
+        for _, v in ipairs(SPEEDS) do
+            items[#items + 1] = menu_item(speed_label(v), "",
+                S.speed == v, function() setnum("speed", v) end)
+        end
+    elseif name == "sub" then
+        items[#items + 1] = { t = "head", label = "主字幕" }
+        items[#items + 1] = menu_item("关闭字幕", "", S.sid == "no",
+            function() setp("sid", "no") end)
+        for _, t in ipairs(S.tracks_sub) do
+            local id = t.id
+            local tag = t.external and "外挂" or "内嵌"
+            items[#items + 1] = menu_item(t.label, tag,
+                tostring(S.sid) == tostring(id),
+                function() setnum("sid", tonumber(id)) end)
+        end
+        items[#items + 1] = { t = "sep" }
+        items[#items + 1] = { t = "head", label = "第二字幕" }
+        items[#items + 1] = menu_item("关闭第二字幕", "",
+            S.secondary_sid == "no",
+            function() setp("secondary-sid", "no") end)
+        for _, t in ipairs(S.tracks_sub) do
+            local id = t.id
+            local tag = t.external and "外挂" or "内嵌"
+            items[#items + 1] = menu_item(t.label, tag,
+                tostring(S.secondary_sid) == tostring(id),
+                function() setnum("secondary-sid", tonumber(id)) end)
+        end
+        items[#items + 1] = { t = "sep" }
+        items[#items + 1] = { t = "head", label = "字幕样式" }
+        items[#items + 1] = { t = "slider", label = "大小",
+            value = S.sub_size or 55, min = 24, max = 120,
+            set = function(v) setnum("sub-font-size", v) end }
+        items[#items + 1] = { t = "slider", label = "位置",
+            value = S.sub_pos or 100, min = 0, max = 100,
+            set = function(v) setnum("sub-pos", v) end }
+        items[#items + 1] = { t = "seg", label = "上下句跳转",
+            options = { { label = "上一句", value = -1 },
+                        { label = "下一句", value = 1 } },
+            fn = function(v) cmd("sub-seek", v) end }
+        items[#items + 1] = { t = "sep" }
+        items[#items + 1] = { t = "step", label = "字幕延迟",
+            value = fmt_delay(S.sub_delay),
+            minus = function()
+                setnum("sub-delay",
+                    round(clamp(S.sub_delay - 0.1, -5, 5) * 10) / 10)
+            end,
+            plus = function()
+                setnum("sub-delay",
+                    round(clamp(S.sub_delay + 0.1, -5, 5) * 10) / 10)
+            end }
+    elseif name == "audio" then
+        items[#items + 1] = { t = "head", label = "音轨" }
+        if #S.tracks_audio == 0 then
+            items[#items + 1] = menu_item("无可用音轨", "", false, function() end)
+        end
+        for _, t in ipairs(S.tracks_audio) do
+            local id = t.id
+            items[#items + 1] = menu_item(t.label, "",
+                tostring(S.aid) == tostring(id),
+                function() setnum("aid", tonumber(id)) end)
+        end
+        if #S.audio_devices > 0 then
+            items[#items + 1] = { t = "sep" }
+            items[#items + 1] = { t = "head", label = "音频输出" }
+            for _, d in ipairs(S.audio_devices) do
+                local nm = d.name
+                items[#items + 1] = menu_item(d.label, "",
+                    S.audio_device == nm,
+                    function() setp("audio-device", nm) end)
+            end
+        end
+        items[#items + 1] = { t = "sep" }
+        items[#items + 1] = { t = "toggle", label = "变速不变调",
+            on = S.pitch,
+            fn = function() setbool("audio-pitch-correction", not S.pitch) end }
+        items[#items + 1] = { t = "step", label = "音轨延迟",
+            value = fmt_delay(S.audio_delay),
+            minus = function()
+                setnum("audio-delay",
+                    round(clamp(S.audio_delay - 0.1, -5, 5) * 10) / 10)
+            end,
+            plus = function()
+                setnum("audio-delay",
+                    round(clamp(S.audio_delay + 0.1, -5, 5) * 10) / 10)
+            end }
+    elseif name == "video" then
+        items[#items + 1] = { t = "head", label = "画面设置" }
+        local function eq_slider(label, value, set)
+            return { t = "slider", label = label, value = value,
+                     min = -100, max = 100, set = set }
+        end
+        items[#items + 1] = eq_slider("亮度", S.brightness,
+            function(v) setnum("brightness", v) end)
+        items[#items + 1] = eq_slider("对比度", S.contrast,
+            function(v) setnum("contrast", v) end)
+        items[#items + 1] = eq_slider("饱和度", S.saturation,
+            function(v) setnum("saturation", v) end)
+        items[#items + 1] = eq_slider("色调", S.hue,
+            function(v) setnum("hue", v) end)
+        items[#items + 1] = { t = "head", label = "旋转" }
+        local rots = {}
+        for _, r in ipairs(ROTATES) do
+            rots[#rots + 1] = { label = r .. "°", value = r,
+                               selected = S.rotate == r }
+        end
+        items[#items + 1] = { t = "seg", options = rots,
+            fn = function(v) setnum("video-rotate", v) end }
+        items[#items + 1] = { t = "head", label = "画面比例" }
+        local asps = {}
+        for _, a in ipairs(ASPECTS) do
+            asps[#asps + 1] = { label = a[2], value = a[1],
+                               selected = S.aspect == a[1] }
+        end
+        items[#items + 1] = { t = "seg", options = asps,
+            fn = function(v)
+                if v == "auto" then setnum("video-aspect-override", -1)
+                else setp("video-aspect-override", v) end
+            end }
+        items[#items + 1] = { t = "sep" }
+        items[#items + 1] = menu_item("恢复画面默认", "", false,
+            function() reset_picture() end, true)
+    elseif name == "chapter" then
+        items[#items + 1] = { t = "head", label = "章节" }
+        for i, c in ipairs(S.chapters) do
+            local cur = S.pos >= c.time
+                and (i == #S.chapters or S.pos < S.chapters[i + 1].time)
+            local t0 = c.time
+            items[#items + 1] = menu_item(c.title, fmt_time(t0), cur,
+                function() cmd("seek", t0, "absolute") end)
+        end
+    elseif name == "timer" then
+        items[#items + 1] = { t = "head", label = "定时停止" }
+        for _, o in ipairs(TIMER_OPTS) do
+            local v = o[1]
+            items[#items + 1] = menu_item(o[2], "", S.timer == v,
+                function() set_timer_mode(v) end)
+        end
+    elseif name == "info" then
+        local vp = getn("video-params", nil) or {}
+        local vcodec, acodec = "—", "—"
+        for _, t in ipairs(S.tracks_video) do
+            if t.codec and t.codec ~= "" then vcodec = t.codec break end
+        end
+        for _, t in ipairs(S.tracks_audio) do
+            if t.codec and t.codec ~= "" then acodec = t.codec break end
+        end
+        local fps = vp.fps or getnum("container-fps", nil)
+        local vbr = getnum("video-bitrate", nil)
+        local title = getp("media-title", nil) or getp("filename", nil) or "—"
+        local res = "—"
+        if vp.w and vp.h then
+            res = string.format("%d × %d", vp.w, vp.h)
+        end
+        local function info_row(label, value)
+            items[#items + 1] = { t = "info", label = label, value = value }
+        end
+        items[#items + 1] = { t = "head", label = "视频信息" }
+        info_row("文件名", title)
+        info_row("分辨率", res)
+        info_row("视频编码", vcodec)
+        info_row("帧率", fps and string.format("%.3f fps", fps) or "—")
+        info_row("视频码率",
+            vbr and string.format("%.1f Mbps", vbr / 1000) or "—")
+        info_row("音频编码", acodec)
+        info_row("容器", getp("file-format", nil) or "—")
+        info_row("文件大小", fmt_size(getp("file-size", nil)))
+        info_row("时长", fmt_time(S.duration))
+    end
+    return items
+end
+
+local function item_height(it)
+    if it.t == "head" then return 22
+    elseif it.t == "sep" then return 9
+    elseif it.t == "item" then return 30
+    elseif it.t == "step" then return 32
+    elseif it.t == "slider" then return 32
+    elseif it.t == "toggle" then return 30
+    elseif it.t == "seg" then return 32
+    elseif it.t == "info" then return 26 end
+    return 30
+end
+
+local MENU_ANCHOR = { speed = "speed", sub = "sub", audio = "audio",
+    video = "video", chapter = "chapter", timer = "timer", info = "info" }
+
+local function render_menu(ass, w, h, bar_top)
+    local name = S.menu
+    if not name then return end
+    local items = build_menu(name)
+    if #items == 0 then return end
+    local mw = name == "info" and 300 or 260
+    local mh = 8
+    for _, it in ipairs(items) do mh = mh + item_height(it) end
+    local anchor = btn_rects[MENU_ANCHOR[name]]
+    local mx = 8
+    if anchor then mx = clamp(anchor.x0, 8, w - mw - 8) end
+    local bottom = bar_top - 8
+    local my = bottom - mh
+    if my < 8 then my = 8 end
+
+    draw_box(ass, mx - 1, my - 1, mx + mw + 1, my + mh + 1, 10, MENU_LINE, 1)
+    draw_box(ass, mx, my, mx + mw, my + mh, 10, MENU_BG, 0.97)
+
+    local y = my + 4
+    for idx, it in ipairs(items) do
+        local ih = item_height(it)
+        local hid = "menu-" .. idx
+        if it.t == "head" then
+            draw_text(ass, mx + 12, y + 3, 11, TEXT_DIM, 1, it.label)
+        elseif it.t == "sep" then
+            draw_box(ass, mx + 8, y + 4, mx + mw - 8, y + 5, 0, MENU_LINE, 1)
+        elseif it.t == "item" then
+            if S.hover == hid then
+                draw_box(ass, mx + 4, y, mx + mw - 4, y + ih, 6, MENU_HOVER, 0.08)
+            end
+            local label = it.label
+            if it.checked then
+                draw_text(ass, mx + 12, y + 7, 13, GREEN, 1, "✓", true)
+            end
+            local lw = mw - 30 - (it.sub ~= "" and text_width(it.sub, 11) + 10 or 0)
+            draw_text(ass, mx + 30, y + 7, 13, WHITE, 1,
+                      truncate(label, lw, 13))
+            if it.sub ~= "" then
+                draw_text_r(ass, mx + mw - 10, y + 8, 11, TEXT_DIM, 1, it.sub)
+            end
+            add_hit(hid, mx + 4, y, mx + mw - 4, y + ih, "menu-item", it)
+        elseif it.t == "step" then
+            draw_text(ass, mx + 12, y + 8, 13, WHITE, 1, it.label)
+            local plus_x = mx + mw - 12 - 24
+            local val_x = plus_x - 48
+            local minus_x = val_x - 28
+            draw_box(ass, minus_x, y + 4, minus_x + 24, y + 28, 5, "2A2A2E", 1)
+            draw_text_c(ass, minus_x + 12, y + 8, 13, WHITE, 1, "−")
+            draw_text_c(ass, val_x + 24, y + 8, 13, TEXT_DIM, 1, tostring(it.value))
+            draw_box(ass, plus_x, y + 4, plus_x + 24, y + 28, 5, "2A2A2E", 1)
+            draw_text_c(ass, plus_x + 12, y + 8, 13, WHITE, 1, "＋")
+            add_hit(hid .. "-minus", minus_x, y + 4, minus_x + 24, y + 28,
+                    "menu-step", it.minus)
+            add_hit(hid .. "-plus", plus_x, y + 4, plus_x + 24, y + 28,
+                    "menu-step", it.plus)
+        elseif it.t == "slider" then
+            draw_text(ass, mx + 12, y + 8, 13, WHITE, 1, it.label)
+            local tx0, tx1 = mx + 72, mx + mw - 46
+            local cy = y + ih / 2
+            draw_box(ass, tx0, cy - 2, tx1, cy + 2, 2, MENU_LINE, 1)
+            local fx = tx0 + clamp((it.value - it.min) / (it.max - it.min), 0, 1)
+                * (tx1 - tx0)
+            draw_box(ass, tx0, cy - 2, fx, cy + 2, 2, GREEN, 1)
+            draw_circle(ass, fx, cy, 5.5, WHITE, 1)
+            draw_text_r(ass, mx + mw - 10, y + 8, 12, TEXT_DIM, 1,
+                        tostring(math.floor(it.value + 0.5)))
+            add_hit(hid, tx0 - 4, y, tx1 + 4, y + ih, "menu-slider", it)
+        elseif it.t == "toggle" then
+            if S.hover == hid then
+                draw_box(ass, mx + 4, y, mx + mw - 4, y + ih, 6, MENU_HOVER, 0.08)
+            end
+            if it.on then
+                draw_text(ass, mx + 12, y + 7, 13, GREEN, 1, "✓", true)
+            end
+            draw_text(ass, mx + 30, y + 7, 13, WHITE, 1, it.label)
+            local sx = mx + mw - 12 - 30
+            local sy = y + 6
+            draw_box(ass, sx, sy, sx + 30, sy + 17, 8,
+                     it.on and GREEN or "555555", 1)
+            draw_circle(ass, it.on and sx + 21 or sx + 9, sy + 8.5, 6.5,
+                        WHITE, 1)
+            add_hit(hid, mx + 4, y, mx + mw - 4, y + ih, "menu-toggle", it)
+        elseif it.t == "seg" then
+            if it.label then
+                draw_text(ass, mx + 12, y + 8, 13, WHITE, 1, it.label)
+            end
+            local sx = mx + 12 + (it.label and text_width(it.label, 13) + 10 or 0)
+            for oi, opt in ipairs(it.options) do
+                local ow = round(text_width(opt.label, 12)) + 18
+                if sx + ow > mx + mw - 8 then break end
+                local oy = y + 4
+                if opt.selected then
+                    draw_box(ass, sx, oy, sx + ow, oy + 24, 5, GREEN, 0.16)
+                    draw_text_c(ass, sx + ow / 2, oy + 5, 12, GREEN, 1,
+                                opt.label, true)
+                else
+                    draw_box(ass, sx, oy, sx + ow, oy + 24, 5, "2A2A2E", 1)
+                    draw_text_c(ass, sx + ow / 2, oy + 5, 12, WHITE, 1,
+                                opt.label)
+                end
+                add_hit(hid .. "-seg" .. oi, sx, oy, sx + ow, oy + 24,
+                        "menu-seg", { fn = it.fn, value = opt.value })
+                sx = sx + ow + 4
+            end
+        elseif it.t == "info" then
+            draw_text(ass, mx + 12, y + 5, 13, TEXT_DIM, 1, it.label)
+            draw_text(ass, mx + 96, y + 5, 13, WHITE, 1,
+                      truncate(tostring(it.value), mw - 110, 13))
+        end
+        y = y + ih
+    end
+end
+
+----------------------------------------------------------------------
+-- 播放列表抽屉（右侧滑出）
+----------------------------------------------------------------------
+local function render_drawer(ass, w, h, bar_top)
+    if not S.drawer then return end
+    local dw = math.min(300, math.floor(w * 0.38))
+    local x0, y0, y1 = w - dw, 0, bar_top
+    if y1 < 60 then y1 = h end
+    draw_box(ass, x0, y0, w, y1, 0, "121214", 0.96)
+    draw_box(ass, x0, y0, x0 + 1, y1, 0, WHITE, 0.14)
+
+    draw_text(ass, x0 + 14, 14, 14, WHITE, 1, "播放列表", true)
+    -- 头部工具：随机 / 清空 / 关闭。
+    local hx = w - 14
+    local function head_btn(id, label, on, bw)
+        hx = hx - bw
+        local bx = hx
+        if S.hover == id then
+            draw_box(ass, bx, 10, bx + bw, 34, 5, WHITE, 0.14)
+        elseif on then
+            draw_box(ass, bx, 10, bx + bw, 34, 5, GREEN, 0.16)
+        else
+            draw_box(ass, bx, 10, bx + bw, 34, 5, WHITE, 0.08)
+        end
+        draw_text_c(ass, bx + bw / 2, 15, 12, on and GREEN or WHITE, 1, label)
+        add_hit(id, bx, 10, bx + bw, 34, "drawer-btn", id)
+        hx = hx - 6
+    end
+    head_btn("drawer-close", "✕", false, 28)
+    head_btn("drawer-clear", "清空", false, 44)
+    head_btn("drawer-shuffle", "随机", S.shuffle, 44)
+
+    local list_y = 48
+    local row_h = 34
+    local n = #S.playlist
+    if n == 0 then
+        draw_text_c(ass, x0 + dw / 2, list_y + 20, 13, TEXT_DIM, 1, "列表为空")
+        return
+    end
+    local visible = math.max(1, math.floor((y1 - list_y - 8) / row_h))
+    local max_scroll = math.max(0, n - visible)
+    S.drawer_scroll = clamp(S.drawer_scroll, 0, max_scroll)
+    -- 溢出时底部放 ▲▼ 翻页。
+    local list_bottom = y1 - 8
+    if max_scroll > 0 then
+        list_bottom = y1 - 34
+        local up_x, dn_x = x0 + dw / 2 - 34, x0 + dw / 2 + 6
+        draw_box(ass, up_x, y1 - 30, up_x + 28, y1 - 6, 5, "2A2A2E", 1)
+        draw_text_c(ass, up_x + 14, y1 - 26, 12, WHITE, 1, "▲")
+        draw_box(ass, dn_x, y1 - 30, dn_x + 28, y1 - 6, 5, "2A2A2E", 1)
+        draw_text_c(ass, dn_x + 14, y1 - 26, 12, WHITE, 1, "▼")
+        add_hit("drawer-up", up_x, y1 - 30, up_x + 28, y1 - 6,
+                "drawer-scroll", -1)
+        add_hit("drawer-down", dn_x, y1 - 30, dn_x + 28, y1 - 6,
+                "drawer-scroll", 1)
+    end
+    for vi = 1, visible do
+        local i = S.drawer_scroll + vi
+        if i > n then break end
+        local it = S.playlist[i]
+        local ry = list_y + (vi - 1) * row_h
+        if ry + row_h > list_bottom then break end
+        local is_cur = (i - 1) == S.playlist_pos
+        local hid = "drawer-row-" .. i
+        if is_cur then
+            draw_box(ass, x0 + 6, ry, w - 6, ry + row_h - 2, 6, GREEN, 0.16)
+        elseif S.hover == hid then
+            draw_box(ass, x0 + 6, ry, w - 6, ry + row_h - 2, 6, WHITE, 0.08)
+        end
+        local num = is_cur and "▶" or tostring(i)
+        draw_text(ass, x0 + 16, ry + 9, 12, is_cur and GREEN or TEXT_DIM, 1,
+                  num, is_cur)
+        local name_w = dw - 62 - (is_cur and 0 or 26)
+        draw_text(ass, x0 + 40, ry + 9, 13, WHITE, 1,
+                  truncate(it.title, name_w, 13))
+        if not is_cur and S.hover == hid then
+            draw_text(ass, w - 28, ry + 9, 13, TEXT_DIM, 1, "✕")
+            add_hit("drawer-rm-" .. i, w - 32, ry + 4, w - 8, ry + row_h - 4,
+                    "drawer-rm", i - 1)
+        end
+        add_hit(hid, x0 + 6, ry, w - 6, ry + row_h - 2, "drawer-row", i - 1)
+    end
+end
+
+----------------------------------------------------------------------
+-- 总渲染
+----------------------------------------------------------------------
+local function render()
+    local w, h = screen_size()
+    overlay.res_x = w
+    overlay.res_y = h
+    hits = {}
+    if not S.visible then
+        overlay.data = ""
+        overlay:update()
+        return
+    end
+    local ass = assdraw.ass_new()
+    local bar_top = render_bar(ass, w, h)
+    render_menu(ass, w, h, bar_top)
+    render_drawer(ass, w, h, bar_top)
+    overlay.data = ass.text
+    overlay:update()
+end
+
+----------------------------------------------------------------------
+-- 鼠标输入：点击命中判定 + 拖动 + 悬停唤醒
+----------------------------------------------------------------------
+local function seek_to_frac(x, hit)
+    if S.duration == nil or S.duration <= 0 then return end
+    local frac = clamp((x - hit.x0) / (hit.x1 - hit.x0), 0, 1)
+    cmd("seek", frac * S.duration, "absolute")
+end
+
+local function vol_to_frac(x, hit)
+    local frac = clamp((x - hit.x0) / (hit.x1 - hit.x0), 0, 1)
+    local v = round(frac * 130)
+    setnum("volume", v)
+    if v > 0 and S.mute then setbool("mute", false) end
+end
+
+local function slider_to_frac(x, hit, it)
+    local frac = clamp((x - hit.x0) / (hit.x1 - hit.x0), 0, 1)
+    local v = it.min + frac * (it.max - it.min)
+    it.set(round(v))
+end
+
+local function on_click()
+    local mpos = getn("mouse-pos", nil)
+    if type(mpos) ~= "table" then return end
+    local x, y = mpos.x, mpos.y
+    if x == nil or y == nil then return end
+    wake()
+    -- 控制条隐藏时，第一次点击只唤醒，不触发任何按钮。
+    if not S.visible then
+        S.visible = true
+        render()
+        return
+    end
+    local hit = hit_at(x, y)
+    -- mpv 不向脚本暴露鼠标左键的松开事件：一次新的按下意味着上一次
+    -- 拖动已经结束（用户已松开）。不是滑条的点击先清掉旧拖动态，
+    -- 否则松开后控制条永远不自动隐藏、移动鼠标还会继续改滑条。
+    if S.dragging ~= nil and (hit == nil or (hit.kind ~= "seek"
+            and hit.kind ~= "vol" and hit.kind ~= "menu-slider")) then
+        S.dragging = nil
+    end
+    if hit ~= nil then
+        if hit.kind == "btn" then
+            do_button(hit.data or hit.id)
+        elseif hit.kind == "seek" then
+            S.dragging = { kind = "seek", y0 = hit.y0, y1 = hit.y1,
+                           x0 = hit.x0, x1 = hit.x1 }
+            S.last_drag_move = mp.get_time()
+            seek_to_frac(x, hit)
+        elseif hit.kind == "vol" then
+            S.dragging = { kind = "vol", y0 = hit.y0, y1 = hit.y1,
+                           x0 = hit.x0, x1 = hit.x1 }
+            S.last_drag_move = mp.get_time()
+            vol_to_frac(x, hit)
+        elseif hit.kind == "menu-item" then
+            local it = hit.data
+            local ok, err = pcall(it.fn)
+            if not ok then toast("操作失败") end
+            if not it.keep then S.menu = nil end
+            poll_props()
+        elseif hit.kind == "menu-step" then
+            pcall(hit.data)
+            poll_props()
+        elseif hit.kind == "menu-slider" then
+            S.dragging = { kind = "menu-slider", it = hit.data,
+                           x0 = hit.x0, x1 = hit.x1,
+                           y0 = hit.y0, y1 = hit.y1 }
+            S.last_drag_move = mp.get_time()
+            slider_to_frac(x, hit, hit.data)
+            poll_props()
+        elseif hit.kind == "menu-seg" then
+            pcall(hit.data.fn, hit.data.value)
+            poll_props()
+        elseif hit.kind == "menu-toggle" then
+            pcall(hit.data.fn)
+            poll_props()
+        elseif hit.kind == "drawer-row" then
+            cmd("playlist-play-index", hit.data)
+            poll_props()
+        elseif hit.kind == "drawer-rm" then
+            cmd("playlist-remove", hit.data)
+            poll_props()
+        elseif hit.kind == "drawer-btn" then
+            if hit.data == "drawer-shuffle" then toggle_shuffle()
+            elseif hit.data == "drawer-clear" then clear_except_current()
+            elseif hit.data == "drawer-close" then S.drawer = false end
+            poll_props()
+        elseif hit.kind == "drawer-scroll" then
+            S.drawer_scroll = S.drawer_scroll + hit.data
+        end
+        render()
+        return
+    end
+    -- 点在所有控件之外：先关菜单 / 再关抽屉 / 最后当作画面点击（暂停切换，
+    -- 与 mpv 默认的鼠标左键行为一致；默认按键本身未被改动）。
+    if S.menu ~= nil then
+        S.menu = nil
+        render()
+        return
+    end
+    if S.drawer then
+        S.drawer = false
+        render()
+        return
+    end
+    cmd("cycle", "pause")
+    poll_props()
+    render()
+end
+
+local function on_move()
+    local mpos = getn("mouse-pos", nil)
+    if type(mpos) ~= "table" then return end
+    local x, y = mpos.x, mpos.y
+    if x == nil or y == nil then return end
+    wake()
+    local hit = hit_at(x, y)
+    local new_hover = hit and hit.id or nil
+    if new_hover ~= S.hover then S.hover = new_hover end
+    -- 拖动中：鼠标离开滑条纵带即结束拖动，避免松开后移动仍误触发。
+    if S.dragging ~= nil then
+        local d = S.dragging
+        S.last_drag_move = mp.get_time()
+        if y < d.y0 - 14 or y > d.y1 + 14 then
+            S.dragging = nil
+        elseif d.kind == "seek" then
+            -- 用按下时记下的滑条范围换算，鼠标横向移出滑条也不丢拖动。
+            seek_to_frac(x, { x0 = d.x0, x1 = d.x1 })
+        elseif d.kind == "vol" then
+            vol_to_frac(x, { x0 = d.x0, x1 = d.x1 })
+        elseif d.kind == "menu-slider" then
+            slider_to_frac(x, { x0 = d.x0, x1 = d.x1 }, d.it)
+            poll_props()
+        end
+    end
+    render()
+end
+
+----------------------------------------------------------------------
+-- 定时刷新（0.25 秒）：轮询进度/缓冲/定时倒计时 + 自动隐藏。
+----------------------------------------------------------------------
+mp.add_periodic_timer(0.25, function()
+    local ok, err = pcall(poll_props)
+    if not ok then return end
+    local now = mp.get_time()
+    -- 拖动态兜底：1 秒内没有拖动中的鼠标移动就清掉（用户早已松开，
+    -- 只是没再点按）。否则控制条会被 dragging 永久挡住不隐藏。
+    if S.dragging ~= nil and now - (S.last_drag_move or 0) > 1 then
+        S.dragging = nil
+    end
+    if S.visible and not S.paused and S.menu == nil and not S.drawer
+            and S.dragging == nil
+            and now - S.last_activity > HIDE_AFTER then
+        S.visible = false
+    end
+    local ok2 = pcall(render)
+    if not ok2 then
+        -- 渲染异常时清掉 overlay，不让半截画面残留，也不崩脚本。
+        overlay.data = ""
+        pcall(function() overlay:update() end)
+    end
+end)
+
+----------------------------------------------------------------------
+-- 事件与属性观察（即时刷新；time-pos 靠定时轮询，不单独观察）
+----------------------------------------------------------------------
+mp.register_event("file-loaded", function()
+    poll_props()
+    wake()
+    S.menu = nil
+    -- 恢复 OSD：实际 seek 由 Go 做，脚本只提示一句。
+    if RESUME_POS > 0 then
+        toast("已从 " .. fmt_time(RESUME_POS) .. " 继续播放", 3)
+    end
+    render()
+end)
+
+mp.register_event("playback-restart", function()
+    poll_props()
+    render()
+end)
+
+mp.register_event("end-file", function()
+    poll_props()
+    render()
+end)
+
+local OBSERVED = {
+    "pause", "duration", "volume", "mute", "speed",
+    "sid", "aid", "secondary-sid", "fullscreen", "ontop",
+    "ab-loop-a", "ab-loop-b", "sub-delay", "audio-delay",
+    "sub-font-size", "sub-pos", "audio-pitch-correction",
+    "audio-device", "brightness", "contrast", "saturation", "hue",
+    "video-rotate", "video-aspect-override",
+    "playlist-pos", "track-list", "playlist", "chapter-list",
+    "audio-device-list", "demuxer-cache-state",
+    "user-data/zydrive/timer", "user-data/zydrive/timer-left",
+}
+for _, prop in ipairs(OBSERVED) do
+    mp.observe_property(prop, "native", function()
+        pcall(poll_props)
+        pcall(render)
+    end)
+end
+
+----------------------------------------------------------------------
+-- 鼠标绑定（不改 mpv 默认按键：空格/方向键/f/m 照常可用）
+----------------------------------------------------------------------
+mp.add_key_binding("mouse_btn0", "zydrive-click", on_click)
+mp.add_key_binding("mouse_move", "zydrive-move", on_move)
+
+----------------------------------------------------------------------
+-- 启动
+----------------------------------------------------------------------
+S.last_activity = mp.get_time()
+poll_props()
+render()

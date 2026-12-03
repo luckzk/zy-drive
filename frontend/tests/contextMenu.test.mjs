@@ -14,6 +14,7 @@ const noop = () => {}
 const actions = {
   open: noop,
   preview: noop,
+  playInPlayer: noop,
   download: noop,
   copyTo: noop,
   moveTo: noop,
@@ -33,6 +34,7 @@ const base = {
   canRename: true,
   canDelete: true,
   supportsVersions: true,
+  canPlayInPlayer: false,
   revealLabel: '在 Finder 中显示',
   actions,
 }
@@ -85,4 +87,48 @@ test('favorite item invokes toggleFavorite, not another action', () => {
   assert.ok(fav && fav !== 'sep')
   fav.onClick()
   assert.equal(called, 'favorite')
+})
+
+test('single video file: builtin player item sits directly after preview', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    canPlayInPlayer: true,
+    targets: [{ ref: '/a.mkv', name: 'a.mkv', isDir: false }],
+  })
+  const got = labels(items)
+  assert.ok(got.includes('用内置播放器播放'), `menu lacks 用内置播放器播放: ${got.join(' / ')}`)
+  assert.equal(got.indexOf('用内置播放器播放'), got.indexOf('预览') + 1)
+  assert.equal(got.indexOf('下载'), got.indexOf('用内置播放器播放') + 1)
+})
+
+test('builtin player item invokes playInPlayer, not another action', () => {
+  let called = ''
+  const items = buildFileContextMenuItems({
+    ...base,
+    canPlayInPlayer: true,
+    targets: [{ ref: '/a.mkv', name: 'a.mkv', isDir: false }],
+    actions: { ...actions, playInPlayer: () => { called = 'play' }, preview: () => { called = 'preview' } },
+  })
+  const play = items.find((it) => it !== 'sep' && it.label === '用内置播放器播放')
+  assert.ok(play && play !== 'sep')
+  play.onClick()
+  assert.equal(called, 'play')
+})
+
+test('no builtin player item for non-video files, folders or multi-select', () => {
+  const cases = [
+    { canPlayInPlayer: false, targets: [{ ref: '/a.mkv', name: 'a.mkv', isDir: false }] },
+    { canPlayInPlayer: true, targets: [{ ref: '/dir', name: 'dir', isDir: true }] },
+    {
+      canPlayInPlayer: true,
+      targets: [
+        { ref: '/a.mkv', name: 'a.mkv', isDir: false },
+        { ref: '/b.mkv', name: 'b.mkv', isDir: false },
+      ],
+    },
+  ]
+  for (const c of cases) {
+    const got = labels(buildFileContextMenuItems({ ...base, ...c }))
+    assert.ok(!got.includes('用内置播放器播放'), `menu has 用内置播放器播放 for ${JSON.stringify(c.targets)}: ${got.join(' / ')}`)
+  }
 })

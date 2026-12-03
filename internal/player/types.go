@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MPL-2.0
+// Package player is the built-in video player (v0.60.0, design
+// docs/mpv-player-design.md): one mpv subprocess per playback
+// session, driven over its JSON IPC Unix socket. Desktop-only —
+// the Agent never imports this package.
+//
+// The service never talks to a provider directly. All cloud
+// access arrives through Deps callbacks wired by internal/app
+// (player.go), so this package stays free of the app layer and
+// cannot create an import cycle.
+package player
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"time"
+)
+
+// DirEntry is one directory listing row, as the player needs it.
+type DirEntry struct {
+	Name    string
+	Ref     string
+	IsDir   bool
+	Size    int64
+	ModTime time.Time
+}
+
+// Deps is everything the player needs from the outside world.
+// Every callback is wired by internal/app; tests substitute
+// in-memory fakes.
+type Deps struct {
+	DB *sql.DB
+	// PlaybackURL mints a playable URL for one file and returns
+	// the URL plus its playback token (for revocation). The URL
+	// must be fetchable by the mpv subprocess — internal/app
+	// translates its preview-scheme token URL to the loopback
+	// HTTP form before handing it here.
+	PlaybackURL func(ctx context.Context, mountID, ref string) (url, token string, err error)
+	RevokeToken func(token string)
+	Browse      func(ctx context.Context, mountID, ref string) ([]DirEntry, error)
+	Stat        func(ctx context.Context, mountID, ref string) (size int64, mtime time.Time, name string, err error)
+	OpenRead    func(ctx context.Context, mountID, ref string) (io.ReadCloser, error)
+	// DownloadSubtitle downloads one subtitle file through the
+	// preview cache and returns its local path.
+	DownloadSubtitle func(ctx context.Context, mountID, ref string) (string, error)
+	// MpvPath is the configured mpv path ("" = auto-discover).
+	MpvPath func() string
+	// UseBuiltinOSC reports whether mpv's own OSC is used
+	// instead of the ZyDrive Lua script.
+	UseBuiltinOSC func() bool
+	Logf          func(format string, args ...any)
+}
+
+// Options tunes a Service. Only NewWithOptions takes it; New
+// uses the zero value.
+type Options struct {
+	// ExtraArgs are appended to the mpv command line (after the
+	// built-in flags, before the media URL). Tests pass
+	// --vo=null --ao=null here so a headless Linux VM can spawn
+	// a real mpv without a display.
+	ExtraArgs []string
+}
+
+// PlayerTrack is one subtitle or audio track. Source is "embedded"
+// (from the file itself) or "external" (a sidecar file ZyDrive
+// downloaded and sub-add'ed).
+type PlayerTrack struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Lang   string `json:"lang"`
+	Source string `json:"source"`
+}
+
+// AudioDevice is one mpv audio output device.
+type AudioDevice struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// Chapter is one entry of the file's chapter list.
+type Chapter struct {
+	Time  float64 `json:"time"`
+	Title string  `json:"title"`
+}
+
+// PlaylistItem is one queue entry. Duration is 0 until the item
+// has played (mpv's playlist property carries no durations).
+type PlaylistItem struct {
+	Name     string  `json:"name"`
+	Ref      string  `json:"ref"`
+	Duration float64 `json:"duration"`
+	Done     bool    `json:"done"`
+}
+
+// ABLoop is the active A-B loop segment, in seconds.
+type ABLoop struct {
+	A float64 `json:"a"`
+	B float64 `json:"b"`
+}
+
+// PlayerState is the whole player state the frontend polls. Field
+// names are frozen (the frontend binds to them); State() only
+// reads in-memory state and never blocks on IPC.
+type PlayerState struct {
+	Active     bool    `json:"active"`
+	Playing    bool    `json:"playing"`
+	MountID    string  `json:"mountId"`
+	Ref        string  `json:"ref"`
+	Name       string  `json:"name"`
+	Position   float64 `json:"position"`
+	Duration   float64 `json:"duration"`
+	Buffered   float64 `json:"buffered"`
+	Speed      float64 `json:"speed"`
+	Volume     float64 `json:"volume"`
+	Muted      bool    `json:"muted"`
+	Fullscreen bool    `json:"fullscreen"`
+	OnTop      bool    `json:"onTop"`
+	Loop       string  `json:"loop"`
+
+	ABLoop *ABLoop `json:"abLoop,omitempty"`
+
+	Subtitles           []PlayerTrack  `json:"subtitles"`
+	Audios              []PlayerTrack  `json:"audios"`
+	AudioDevices        []AudioDevice  `json:"audioDevices"`
+	SubtitleID          string         `json:"subtitleId"`
+	SecondarySubtitleID string         `json:"secondarySubtitleId"`
+	AudioID             string         `json:"audioId"`
+	AudioDeviceID       string         `json:"audioDeviceId"`
+	PitchCorrection     bool           `json:"pitchCorrection"`
+	SubtitleDelay       float64        `json:"subtitleDelay"`
+	AudioDelay          float64        `json:"audioDelay"`
+	SubtitleSize        int            `json:"subtitleSize"`
+	SubtitlePos         int            `json:"subtitlePos"`
+	Chapters            []Chapter      `json:"chapters"`
+	Playlist            []PlaylistItem `json:"playlist"`
+	PlaylistPos         int            `json:"playlistPos"`
+	Shuffle             bool           `json:"shuffle"`
+	Timer               string         `json:"timer"`
+	TimerLeft           int            `json:"timerLeft"`
+
+	Error string `json:"error,omitempty"`
+	// ExitReason is why the last session ended without a Stop:
+	// "播放器窗口已关闭" when mpv exited on its own (exit code
+	// 0), "mpv 意外退出（退出码 N）…" when it crashed. Empty
+	// while a session is active, and after a Stop — the
+	// frontend shows it when a poll sees active flip to false
+	// without the user pressing Stop.
+	ExitReason   string `json:"exitReason,omitempty"`
+	MpvInstalled bool   `json:"mpvInstalled"`
+}
+
+// PlayerResumeInfo is the resume-playback answer for one file: where
+// playback stopped, and the folder to rebuild the playlist from.
+type PlayerResumeInfo struct {
+	MountID  string  `json:"mountId"`
+	Ref      string  `json:"ref"`
+	Name     string  `json:"name"`
+	Position float64 `json:"position"`
+	Duration float64 `json:"duration"`
+	DirRef   string  `json:"dirRef"`
+}
+
+// PlayerWatchItem is one "继续观看" row.
+type PlayerWatchItem struct {
+	MountID  string  `json:"mountId"`
+	Ref      string  `json:"ref"`
+	Name     string  `json:"name"`
+	Position float64 `json:"position"`
+	Duration float64 `json:"duration"`
+	DirRef   string  `json:"dirRef"`
+}
+
+// PlayerMpvStatus is the single return value of
+// Service.MpvStatus / DesktopService.PlayerMpvStatus: mygo.Bind
+// allows one value plus an error, so the three fields travel as
+// one struct. Path is the resolved mpv binary ("" when not
+// found); Version is "0.37.0" style ("" when it cannot run).
+type PlayerMpvStatus struct {
+	Installed bool   `json:"installed"`
+	Path      string `json:"path,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// VideoInfo is the video-information panel: mpv properties plus
+// the file's own size/duration.
+type VideoInfo struct {
+	Name         string  `json:"name"`
+	Resolution   string  `json:"resolution"`
+	VideoCodec   string  `json:"videoCodec"`
+	FPS          float64 `json:"fps"`
+	VideoBitrate string  `json:"videoBitrate"`
+	AudioCodec   string  `json:"audioCodec"`
+	Container    string  `json:"container"`
+	Size         int64   `json:"size"`
+	Duration     float64 `json:"duration"`
+}

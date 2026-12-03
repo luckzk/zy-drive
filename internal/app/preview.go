@@ -107,6 +107,50 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 	return &PreviewURLResult{URL: previewSchemeBase + tok, Kind: "proxy", Mime: mime, Size: st.Size}, nil
 }
 
+// PlaybackURL mints a playback URL for the built-in player
+// (internal/player). Unlike PreviewURL it ALWAYS goes through the
+// loopback proxy — never a provider direct URL — because the
+// player needs one place that owns auth and token renewal
+// (design §4): direct URLs expire per-provider (Dropbox 4 hours,
+// OneDrive short, 189 unknown) and Google Drive's download link
+// needs an Authorization header mpv cannot send. The returned
+// token is a playback token (24-hour TTL, sliding renewal, see
+// preview_proxy.go); the caller revokes it with
+// RevokePlaybackToken when the session ends. The URL is the
+// preview-scheme token URL the proxy serves; the token is
+// returned separately so the player can revoke it.
+func (a *App) PlaybackURL(ctx context.Context, mountID, ref string) (url, token string, err error) {
+	h, ok := a.Mount(mountID)
+	if !ok {
+		return "", "", fmt.Errorf("app: 未知的网盘 %q", mountID)
+	}
+	st, err := h.Provider.Stat(ctx, ref)
+	if err != nil {
+		log.Printf("playback: mount=%s ref=%s: %v", mountID, ref, err)
+		return "", "", fmt.Errorf("app: %s", humanCloudError("播放", providerKindOf(a, mountID), err))
+	}
+	if st.IsDir {
+		return "", "", fmt.Errorf("app: 文件夹不能播放，请先打开它")
+	}
+	mime := previewMime(st.Name)
+	if st.Mime != "" {
+		mime = st.Mime
+	}
+	tok, err := a.previewProxy().mintPlayback(h.Provider, a.transferLimiter, ref, st.Size, mime)
+	if err != nil {
+		log.Printf("playback: mount=%s ref=%s: mint failed: %v", mountID, ref, err)
+		return "", "", fmt.Errorf("app: %s", humanCloudError("播放", providerKindOf(a, mountID), err))
+	}
+	return previewSchemeBase + tok, tok, nil
+}
+
+// RevokePlaybackToken drops one playback token immediately.
+// Called when a playback session ends (Stop / mpv exit); a
+// revoked token answers 410 on its next request.
+func (a *App) RevokePlaybackToken(tok string) {
+	a.previewProxy().revoke(tok)
+}
+
 // PreviewText reads the head of a text file for in-app rendering.
 // Binary content (a NUL byte in the head) or non-UTF-8 bytes are a
 // plain error, not garbage rendered as text — the frontend only

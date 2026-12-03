@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"path"
 	"strconv"
@@ -43,16 +44,21 @@ import (
 // acceptable for a 10-minute unguessable token.
 //
 // Range: only "bytes=<start>-" and "bytes=<start>-<end>" are
-// honoured. Providers without ranged reads are served by
-// re-opening and discarding to the offset — a slow seek, and the
-// reason direct URLs are preferred where the driver has one.
-// Discarded bytes do NOT count against the speed limiter: the
+// honoured. A provider implementing storage.RangedReader serves
+// a range straight from the offset — no prefix re-read. Providers
+// without it are served by re-opening and discarding to the offset
+// (a slow seek, and the reason direct URLs are preferred where the
+// driver has one); that fallback logs one line per ranged request.
+// A failed ranged read also falls back to discard, with one log
+// line. Discarded bytes do NOT count against the speed limiter: the
 // discard is provider-side re-read overhead, not user-visible
 // transfer, and throttling it would make every seek wait for the
 // whole prefix to trickle through the cap. Bytes actually served
 // to the webview do count (the same shared limiter transfers use).
 
-// previewToken is one minted preview URL.
+// previewToken is one minted preview URL. kind is "preview" (the
+// 10-minute in-app preview) or "playback" (the 24-hour player
+// token with sliding renewal, see mintPlayback).
 type previewToken struct {
 	provider storage.Provider
 	limiter  *transfer.Limiter // nil = unlimited
@@ -60,6 +66,7 @@ type previewToken struct {
 	size     int64
 	mime     string
 	expires  time.Time
+	kind     string
 }
 
 // previewProxy is the token table + HTTP handler. One instance per
@@ -76,8 +83,31 @@ func newPreviewProxy() *previewProxy {
 // previewTokenTTL is how long a minted preview URL works.
 const previewTokenTTL = 10 * time.Minute
 
+// playbackTokenTTL is how long a minted playback URL works when
+// idle. Every successful lookup pushes the expiry forward by
+// playbackSlidingExtension (see lookup), so an actively playing
+// file never expires mid-movie, while an abandoned token dies 10
+// minutes after its last use. Stop / session end revokes
+// explicitly (see revoke).
+const playbackTokenTTL = 24 * time.Hour
+
+// playbackSlidingExtension is how far a successful playback-token
+// lookup pushes the expiry forward.
+const playbackSlidingExtension = 10 * time.Minute
+
 // mint records a token for one file and returns its random hex.
 func (p *previewProxy) mint(provider storage.Provider, limiter *transfer.Limiter, ref string, size int64, mime string) (string, error) {
+	return p.mintKind(provider, limiter, ref, size, mime, "preview", previewTokenTTL)
+}
+
+// mintPlayback records a playback token: same shape as a preview
+// token, but kind "playback" and a 24-hour TTL with sliding
+// renewal, so a movie outlives the 10-minute preview window.
+func (p *previewProxy) mintPlayback(provider storage.Provider, limiter *transfer.Limiter, ref string, size int64, mime string) (string, error) {
+	return p.mintKind(provider, limiter, ref, size, mime, "playback", playbackTokenTTL)
+}
+
+func (p *previewProxy) mintKind(provider storage.Provider, limiter *transfer.Limiter, ref string, size int64, mime string, kind string, ttl time.Duration) (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
@@ -93,9 +123,18 @@ func (p *previewProxy) mint(provider storage.Provider, limiter *transfer.Limiter
 	}
 	p.tokens[tok] = &previewToken{
 		provider: provider, limiter: limiter, ref: ref,
-		size: size, mime: mime, expires: now.Add(previewTokenTTL),
+		size: size, mime: mime, expires: now.Add(ttl), kind: kind,
 	}
 	return tok, nil
+}
+
+// revoke drops one token immediately. Only the token itself is
+// revoked: a preview token and a playback token for the same file
+// never interfere (see preview_proxy_test.go).
+func (p *previewProxy) revoke(tok string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.tokens, tok)
 }
 
 func (p *previewProxy) lookup(tok string) (*previewToken, bool) {
@@ -105,9 +144,16 @@ func (p *previewProxy) lookup(tok string) (*previewToken, bool) {
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(t.expires) {
+	now := time.Now()
+	if now.After(t.expires) {
 		delete(p.tokens, tok)
 		return nil, false
+	}
+	// Sliding renewal, playback tokens only: an actively used
+	// token stays alive 10 minutes past its last request.
+	// Preview tokens never slide — their 10-minute TTL is fixed.
+	if t.kind == "playback" {
+		t.expires = now.Add(playbackSlidingExtension)
 	}
 	return t, true
 }
@@ -134,27 +180,44 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "preview: link expired or unknown — open the preview again", http.StatusGone)
 		return
 	}
-	rc, err := t.provider.OpenRead(r.Context(), t.ref)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("preview: cannot open file: %v", err), http.StatusBadGateway)
-		return
-	}
-	defer rc.Close()
-
 	start, end, ranged := parseRange(r.Header.Get("Range"), t.size)
 	if ranged && (start < 0 || start >= t.size) {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", t.size))
 		http.Error(w, "preview: range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	// Discard to the offset (slow seek — see the file header).
-	// Not limiter-counted: see the header note.
-	if start > 0 {
-		if _, err := io.CopyN(io.Discard, rc, start); err != nil {
-			http.Error(w, fmt.Sprintf("preview: seek failed: %v", err), http.StatusBadGateway)
-			return
+	var rc io.ReadCloser
+	if ranged {
+		if rr, ok := t.provider.(storage.RangedReader); ok {
+			var err error
+			rc, err = rr.OpenReadRange(r.Context(), t.ref, start, end-start+1)
+			if err != nil {
+				log.Printf("preview: ref=%s: ranged read failed (%v), falling back to discard", t.ref, err)
+				rc = nil
+			}
+		} else {
+			log.Printf("preview: ref=%s: provider has no ranged reads, discarding %d bytes", t.ref, start)
 		}
 	}
+	if rc == nil {
+		var err error
+		rc, err = t.provider.OpenRead(r.Context(), t.ref)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("preview: cannot open file: %v", err), http.StatusBadGateway)
+			return
+		}
+		// Discard to the offset (slow seek — see the file header).
+		// Not limiter-counted: see the header note.
+		if start > 0 {
+			if _, err := io.CopyN(io.Discard, rc, start); err != nil {
+				_ = rc.Close()
+				http.Error(w, fmt.Sprintf("preview: seek failed: %v", err), http.StatusBadGateway)
+				return
+			}
+		}
+	}
+	defer rc.Close()
+
 	body := io.Reader(rc)
 	if t.limiter != nil {
 		body = transfer.NewLimitedReader(rc, t.limiter)

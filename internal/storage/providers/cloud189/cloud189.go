@@ -678,6 +678,101 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	return rc, nil
 }
 
+// OpenReadRange implements storage.RangedReader (Phase 3): the
+// fresh direct link is fetched the same way as OpenRead, and the
+// Range header goes on the final body GET only — never on the
+// getFileDownloadUrl API call that mints the link. A 200 (Range
+// ignored) is an error, never a stream of byte 0 — the preview
+// proxy falls back to OpenRead + discard on error, so the read
+// stays correct, just slower.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	st, err := p.Stat(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("cloud189: %q 是文件夹", ref))
+	}
+	size := st.Size
+	if offset < 0 || offset >= size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("cloud189: offset %d 超出文件大小 %d", offset, size))
+	}
+	if length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("cloud189: length %d 必须大于 0", length))
+	}
+	if offset+length > size {
+		length = size - offset
+	}
+	id, err := p.resolve(ctx, "OpenReadRange", ref)
+	if err != nil {
+		return nil, err
+	}
+	rc, err := p.openReadRangeByID(ctx, id, offset, length)
+	if err != nil && isBusinessError(err) {
+		p.invalidate(cleanRef(ref))
+		if id2, rerr := p.resolve(ctx, "OpenReadRange", ref); rerr == nil {
+			rc, err = p.openReadRangeByID(ctx, id2, offset, length)
+		}
+	}
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return rc, nil
+}
+
+// openReadRangeByID is openReadByID with a Range header on the
+// final body GET: exactly [offset, offset+length), 206 or error.
+func (p *Provider) openReadRangeByID(ctx context.Context, id string, offset, length int64) (io.ReadCloser, error) {
+	u, err := p.getDownloadURL(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("cloud189: 建请求失败：%w", err)
+	}
+	req.Header.Set("User-Agent", downloadUserAgent)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	resp, err := p.dl.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cloud189: 下载失败：%w", err)
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return nil, fmt.Errorf("cloud189: 分段下载失败，对方返回 HTTP %d：%s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := checkPartialRange(resp, offset, length); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(resp.Body, length), resp.Body}, nil
+}
+
+// checkPartialRange verifies a 206 response really covers the
+// requested byte range: the Content-Range header, when present,
+// must start at offset and end at offset+length-1. A 206 without
+// the header is trusted on its status alone.
+func checkPartialRange(resp *http.Response, offset, length int64) error {
+	cr := resp.Header.Get("Content-Range")
+	if cr == "" {
+		return nil
+	}
+	var start, end, total int64
+	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return fmt.Errorf("cloud189: Content-Range 无法解析：%q", cr)
+	}
+	if start != offset || end != offset+length-1 {
+		return fmt.Errorf("cloud189: Content-Range %q 与请求 %d-%d 不符", cr, offset, offset+length-1)
+	}
+	return nil
+}
+
+var _ storage.RangedReader = (*Provider)(nil)
+
 // openReadByID GETs the body behind a fresh direct link.
 func (p *Provider) openReadByID(ctx context.Context, id string) (io.ReadCloser, error) {
 	u, err := p.getDownloadURL(ctx, id)

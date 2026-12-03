@@ -65,8 +65,14 @@ type mock189 struct {
 	listErrIDs       map[string]string // folder id -> res_message for a business error
 	downloadRedirect bool              // the direct link 302s to the content URL
 	downloadURLFor   map[string]string // file id -> explicit download URL (ampersand test)
-	quotaUsed        int64
-	quotaTotal       int64
+	// seenRange records the last Range header /file/ received
+	// (Phase 3); ignoreRange makes /file/ answer 200 with the
+	// whole file even when a Range was sent, so the driver must
+	// reject the response instead of streaming byte 0.
+	seenRange   string
+	ignoreRange bool
+	quotaUsed   int64
+	quotaTotal  int64
 
 	refreshCalls   int
 	sessionCalls   int
@@ -1014,6 +1020,25 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/file/") {
 			id := strings.TrimPrefix(r.URL.Path, "/file/")
 			if content, ok := m.findContent(id); ok {
+				if rg := r.Header.Get("Range"); rg != "" {
+					m.mu.Lock()
+					m.seenRange = rg
+					ignore := m.ignoreRange
+					m.mu.Unlock()
+					if !ignore {
+						var start, end int
+						if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start || end >= len(content) {
+							w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+							return
+						}
+						w.Header().Set("Content-Type", "application/octet-stream")
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(content)))
+						w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = w.Write([]byte(content[start : end+1]))
+						return
+					}
+				}
 				_, _ = w.Write([]byte(content))
 				return
 			}

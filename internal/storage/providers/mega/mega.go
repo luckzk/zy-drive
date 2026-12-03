@@ -330,6 +330,61 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	return r, nil
 }
 
+// OpenReadRange implements storage.RangedReader (Phase 3).
+// go-mega fetches each chunk by its own byte range
+// (DownloadChunk fetches <start>-<end> off the download URL),
+// and the driver's downloadReader seeks at chunk granularity —
+// so a ranged read seeks straight to offset and serves at most
+// length bytes without downloading the prefix. The server
+// traffic is chunk-granular (whole ≤ 1 MiB chunks are fetched
+// and decrypted), but no byte before offset is ever returned to
+// the caller. Close calls Finish, which returns nil for a
+// partial download, so a ranged read does not surface a
+// spurious MAC error.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	n, err := p.resolve(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if n.Type() != nodeFile {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("mega: %q is not a file", ref))
+	}
+	size := n.Size()
+	if offset < 0 || offset >= size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("mega: offset %d out of range for size %d", offset, size))
+	}
+	if length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("mega: length %d must be positive", length))
+	}
+	if offset+length > size {
+		length = size - offset
+	}
+	dl, err := p.client.Download(n)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	r, err := newDownloadReader(ctx, dl, size)
+	if err != nil {
+		_ = dl.Finish()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	pos, err := r.Seek(offset, io.SeekStart)
+	if err != nil {
+		_ = r.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	if pos != offset {
+		_ = r.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("mega: seek to %d landed at %d", offset, pos))
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(r, length), r}, nil
+}
+
+var _ storage.RangedReader = (*Provider)(nil)
+
 // Upload writes a file in chunks (≤ 1 MiB each, AES-CTR
 // encrypted by the library). The reader is consumed in order;
 // a seekable source is not required. A failed upload restarts
