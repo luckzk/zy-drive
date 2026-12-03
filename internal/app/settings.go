@@ -85,6 +85,13 @@ type Settings struct {
 	// "player.builtin_osc".
 	MpvPath          string `json:"mpvPath"`
 	PlayerBuiltinOSC bool   `json:"playerBuiltinOsc"`
+	// Music player ReplayGain (v0.62.0 M2): per-track volume
+	// normalisation for audio sessions — "track" (default),
+	// "album" or "off". Stored as "player.replaygain". Read
+	// at mpv spawn time: changing it applies to the next
+	// playback, not the running one (the flag is baked into
+	// the per-session command line; see player.spawnArgs).
+	PlayerReplayGain string `json:"playerReplayGain"`
 }
 
 // DefaultSettings is what a fresh install (or a missing key) gets.
@@ -109,6 +116,7 @@ func DefaultSettings() Settings {
 		SearchCrossMountLive:     true,
 		MpvPath:                  "",
 		PlayerBuiltinOSC:         false,
+		PlayerReplayGain:         "track",
 	}
 }
 
@@ -212,6 +220,12 @@ func (a *App) GetSettings() (Settings, error) {
 	if v, ok := a.getSetting("player.builtin_osc"); ok {
 		s.PlayerBuiltinOSC = v == "1"
 	}
+	if v, ok := a.getSetting("player.replaygain"); ok {
+		switch v {
+		case "track", "album", "off":
+			s.PlayerReplayGain = v
+		}
+	}
 	return s, nil
 }
 
@@ -238,6 +252,19 @@ func (a *App) SaveSettings(s Settings) error {
 	}
 	if s.SyncConflict != "keep-both" {
 		return fmt.Errorf("app: 冲突处理只有“保留双方”已实现，其他策略在后续版本提供")
+	}
+	// An empty ReplayGain (old clients, hand-built structs)
+	// is the default, not an error — same rule as the other
+	// zero-value fields above. An unknown value is refused:
+	// the player would silently fall back to "track" and the
+	// UI would show a mode that is not in effect.
+	if s.PlayerReplayGain == "" {
+		s.PlayerReplayGain = "track"
+	}
+	switch s.PlayerReplayGain {
+	case "track", "album", "off":
+	default:
+		return fmt.Errorf("app: 音量归一只能是“单曲”、“专辑”或“关”")
 	}
 	// A zero gate value (old clients, hand-built structs) is the
 	// default, not an error — same rule as the cache limits above.
@@ -336,7 +363,8 @@ func (a *App) SaveSettings(s Settings) error {
 			}
 			return "0"
 		}(),
-		"player.mpv_path": s.MpvPath,
+		"player.mpv_path":   s.MpvPath,
+		"player.replaygain": s.PlayerReplayGain,
 		"player.builtin_osc": func() string {
 			if s.PlayerBuiltinOSC {
 				return "1"

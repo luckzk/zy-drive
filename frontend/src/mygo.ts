@@ -148,6 +148,23 @@ export interface AudioDevice {
 }
 
 /**
+ * AudioMetadata is one audio file's embedded tags, from mpv's
+ * metadata property (music player M1, design §6). Keys are
+ * matched case-insensitively — tag writers disagree on case
+ * ("artist" vs "ARTIST") — and a missing tag stays "" (the
+ * frontend falls back to the file name, never a made-up value).
+ * Track is kept verbatim ("3/12" stays "3/12").
+ */
+export interface AudioMetadata {
+  title: string;
+  artist: string;
+  album: string;
+  track: string;
+  date: string;
+  genre: string;
+}
+
+/**
  * BatchResult is the single return value of BatchDownload/BatchCopy:
  * the queued transfers plus the selections that never entered the
  * queue, with a human reason each. mygo.Bind allows at most one
@@ -511,6 +528,15 @@ export interface JobProgress {
   bytesDone?: number;
   totalBytes?: number;
   speedBps?: number;
+}
+
+/**
+ * LyricLine is one synced lyric line (music player M1, design
+ * §7.3): the text that starts at TimeSec.
+ */
+export interface LyricLine {
+  timeSec: number;
+  text: string;
 }
 
 /**
@@ -992,6 +1018,27 @@ export interface PlayerState {
   onTop: boolean;
   loop: string;
   abLoop?: ABLoop;
+  /**
+   * Kind is the session mode (music player M1): "video" or
+   * "audio". "" means no session is running — and the field
+   * is omitted then, so the frontend's idle PlayerState
+   * literal (client.ts) and its "missing kind as video"
+   * fallback keep working: absent means "no session".
+   */
+  kind?: string;
+  /**
+   * Metadata is the current audio file's tags (audio only,
+   * nil for video and when the file carries no tags).
+   */
+  metadata?: AudioMetadata;
+  /**
+   * Accent is the current song's theme colour, #rrggbb
+   * (audio only): the album name — or the file name when
+   * there is no album — hashed into a fixed palette, so the
+   * same song always gets the same colour (design §6).
+   * Omitted when empty (no session), like kind.
+   */
+  accent?: string;
   subtitles: PlayerTrack[];
   audios: PlayerTrack[];
   audioDevices: AudioDevice[];
@@ -1014,10 +1061,11 @@ export interface PlayerState {
   /**
    * ExitReason is why the last session ended without a Stop:
    * "播放器窗口已关闭" when mpv exited on its own (exit code
-   * 0), "mpv 意外退出（退出码 N）…" when it crashed. Empty
-   * while a session is active, and after a Stop — the
-   * frontend shows it when a poll sees active flip to false
-   * without the user pressing Stop.
+   * 0), "mpv 意外退出（退出码 N）…" when it crashed. Audio
+   * sessions have no window, so theirs reads "音乐已停止"
+   * instead. Empty while a session is active, and after a
+   * Stop — the frontend shows it when a poll sees active
+   * flip to false without the user pressing Stop.
    */
   exitReason?: string;
   mpvInstalled: boolean;
@@ -1360,6 +1408,15 @@ export interface Settings {
    */
   mpvPath: string;
   playerBuiltinOsc: boolean;
+  /**
+   * Music player ReplayGain (v0.62.0 M2): per-track volume
+   * normalisation for audio sessions — "track" (default),
+   * "album" or "off". Stored as "player.replaygain". Read
+   * at mpv spawn time: changing it applies to the next
+   * playback, not the running one (the flag is baked into
+   * the per-session command line; see player.spawnArgs).
+   */
+  playerReplayGain: string;
 }
 
 /**
@@ -1621,6 +1678,41 @@ export interface VersionInfo {
   backend: string;
   protocol: string;
   engine: string;
+}
+
+/**
+ * VisualizerLevels is the latest level sample, in dB: per-
+ * channel RMS plus the overall peak. A mono file has no
+ * channel 2: RightRMS then falls back to the overall RMS
+ * (spike §2.4). Zero values mean "no sample yet" — the
+ * frontend must not draw them as silence; VisualizerState's
+ * UpdatedAt tells whether the data is fresh.
+ */
+export interface VisualizerLevels {
+  leftRms: number;
+  rightRms: number;
+  peak: number;
+}
+
+/**
+ * VisualizerState is what the frontend's 100ms poll reads:
+ * only visualizer data, never the whole PlayerState. Running
+ * is false when no sidecar is up (never started, stopped, or
+ * died — Error then says why, in human words). ReferenceDB
+ * is the auto reference for the VU meter: the loudest Overall
+ * RMS seen since this track started, so 0 VU tracks the
+ * song's own loudness (design §7.2). UpdatedAt is the Unix
+ * millisecond of the last level or spectrum sample: the
+ * frontend freezes the picture (never invents bars) when it
+ * goes stale.
+ */
+export interface VisualizerState {
+  running: boolean;
+  error?: string;
+  levels: VisualizerLevels;
+  spectrum: number[];
+  referenceDb: number;
+  updatedAt: number;
 }
 
 /**
@@ -2022,12 +2114,28 @@ export const DesktopService = {
    */
   playerBringToFront: bind<[], void>("DesktopService.PlayerBringToFront", () => []),
   /**
+   * PlayerLyrics returns the synced lyrics for the song
+   * currently playing (music player M1): the same-stem .lrc in
+   * the song's directory, parsed into time-ordered lines. No
+   * .lrc, or a file that is not LRC, means an empty list —
+   * never an error, and never invented lyrics.
+   */
+  playerLyrics: bind<[string, string], LyricLine[]>("DesktopService.PlayerLyrics", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * PlayerMoveInPlaylist moves playlist item from to index to (music
+   * player M1, 待播 drag-to-reorder): mpv's playlist-move, with
+   * the order re-read from mpv afterwards.
+   */
+  playerMoveInPlaylist: bind<[number, number], void>("DesktopService.PlayerMoveInPlaylist", (from: number, to: number) => [from, to]),
+  /**
    * PlayerMpvStatus reports whether mpv is installed, where it
    * was found, and its version. One struct value (mygo.Bind
    * allows a single return value plus an error): the frontend
    * reads it as { installed, path?, version? }.
    */
   playerMpvStatus: bind<[], PlayerMpvStatus>("DesktopService.PlayerMpvStatus", () => []),
+  /** PlayerNext plays the next queue item. */
+  playerNext: bind<[], void>("DesktopService.PlayerNext", () => []),
   /** PlayerPause pauses playback. */
   playerPause: bind<[], void>("DesktopService.PlayerPause", () => []),
   /**
@@ -2038,6 +2146,20 @@ export const DesktopService = {
   playerPlay: bind<[string, string, string, boolean], void>("DesktopService.PlayerPlay", (mountID: string, ref: string, dirRef: string, resume: boolean) => [mountID, ref, dirRef, resume]),
   /** PlayerPlayAt starts one file at an absolute position (seconds). */
   playerPlayAt: bind<[string, string, string, number], void>("DesktopService.PlayerPlayAt", (mountID: string, ref: string, dirRef: string, positionSec: number) => [mountID, ref, dirRef, positionSec]),
+  /**
+   * PlayerPlayAudio starts (or switches to) one audio file (music
+   * player M1): the audio session — no window, no OSC script —
+   * with the playlist built from the directory's audio files.
+   * resume=true resumes from the stored breakpoint when one
+   * counts as resumable (audio: 10-second margins).
+   */
+  playerPlayAudio: bind<[string, string, string, boolean], void>("DesktopService.PlayerPlayAudio", (mountID: string, ref: string, dirRef: string, resume: boolean) => [mountID, ref, dirRef, resume]),
+  /** PlayerPlayIndex jumps to queue index n. */
+  playerPlayIndex: bind<[number], void>("DesktopService.PlayerPlayIndex", (n: number) => [n]),
+  /** PlayerPrev plays the previous queue item. */
+  playerPrev: bind<[], void>("DesktopService.PlayerPrev", () => []),
+  /** PlayerRemoveFromPlaylist removes queue item n. */
+  playerRemoveFromPlaylist: bind<[number], void>("DesktopService.PlayerRemoveFromPlaylist", (n: number) => [n]),
   /** PlayerResume resumes playback. */
   playerResume: bind<[], void>("DesktopService.PlayerResume", () => []),
   /**
@@ -2048,12 +2170,55 @@ export const DesktopService = {
   /** PlayerSeek seeks to an absolute position (seconds). */
   playerSeek: bind<[number], void>("DesktopService.PlayerSeek", (seconds: number) => [seconds]),
   /**
+   * PlayerSetAudioDevice switches the audio output device by mpv
+   * device name.
+   */
+  playerSetAudioDevice: bind<[string], void>("DesktopService.PlayerSetAudioDevice", (id: string) => [id]),
+  /** PlayerSetLoop sets the loop mode: "off", "all" or "one". */
+  playerSetLoop: bind<[string], void>("DesktopService.PlayerSetLoop", (mode: string) => [mode]),
+  /** PlayerSetMuted mutes or unmutes. */
+  playerSetMuted: bind<[boolean], void>("DesktopService.PlayerSetMuted", (b: boolean) => [b]),
+  /**
+   * PlayerSetVolume sets the volume, 0..130 (clamped, never
+   * errors on range).
+   */
+  playerSetVolume: bind<[number], void>("DesktopService.PlayerSetVolume", (v: number) => [v]),
+  /**
+   * PlayerShuffle shuffles the queue (on=true) or restores the
+   * original order (on=false).
+   */
+  playerShuffle: bind<[boolean], void>("DesktopService.PlayerShuffle", (on: boolean) => [on]),
+  /**
    * PlayerState returns the polled player state (in-memory
    * snapshot; never blocks on mpv).
    */
   playerState: bind<[], PlayerState>("DesktopService.PlayerState", () => []),
   /** PlayerStop ends the playback session. */
   playerStop: bind<[], void>("DesktopService.PlayerStop", () => []),
+  /**
+   * PlayerVisualizerStart starts the ffmpeg sidecars for the
+   * music visualizer (M2): the pair reads the current audio
+   * track from the same loopback URL as mpv and analyses it
+   * (levels + 64-band spectrum). It runs only while the
+   * visualizer or the VU player style is open — starting it
+   * doubles the download for the track. An error (no ffmpeg,
+   * no audio session) is plain Chinese; the frontend then
+   * shows the reason instead of a frozen picture.
+   */
+  playerVisualizerStart: bind<[], void>("DesktopService.PlayerVisualizerStart", () => []),
+  /**
+   * PlayerVisualizerState returns the latest visualizer data
+   * (levels + 64-band spectrum + auto VU reference) for the
+   * frontend's 100ms poll while the visualizer or the VU style
+   * is active. Only visualizer data — never the whole
+   * PlayerState. No sample yet means zeros, never invented bars.
+   */
+  playerVisualizerState: bind<[], VisualizerState>("DesktopService.PlayerVisualizerState", () => []),
+  /**
+   * PlayerVisualizerStop kills both ffmpeg sidecars at once.
+   * Safe to call when nothing is running.
+   */
+  playerVisualizerStop: bind<[], void>("DesktopService.PlayerVisualizerStop", () => []),
   /** PlayerWatchList returns the "继续观看" rows, newest first. */
   playerWatchList: bind<[], PlayerWatchItem[]>("DesktopService.PlayerWatchList", () => []),
   /**

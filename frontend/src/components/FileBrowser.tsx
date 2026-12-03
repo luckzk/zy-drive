@@ -15,7 +15,7 @@
 // transfers() every 5s.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMyGo, onFileDrop } from 'mygo-runtime'
-import type { Mount, Node, PlayerResumeInfo, PlayerWatchItem, Transfer } from '../mygo'
+import type { Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, isMpvMissingError, type UploadSkipped } from '../api/client'
 import { formatSize } from '../lib/format'
@@ -29,7 +29,7 @@ import ContinueWatching from './ContinueWatching'
 import ResumePrompt from './ResumePrompt'
 import type { ToastAction } from './Toasts'
 import { revealLabel } from './PreviewPane'
-import { tierOf } from './previewShared'
+import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
 import UploadTargetDialog from './UploadTargetDialog'
 import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from './icons'
@@ -157,6 +157,7 @@ export default function FileBrowser({
   onNavigateTargetConsumed,
   onPlayerStarted,
   watchRefreshNonce,
+  playerState,
 }: {
   mount: Mount
   mounts: Mount[]
@@ -173,6 +174,12 @@ export default function FileBrowser({
   // Watching list refreshes.
   onPlayerStarted?: () => void
   watchRefreshNonce?: number
+  // v0.62.0 (M1 music player): App's polled PlayerState. The
+  // file list uses it for two things only — marking the playing
+  // audio row ("正在播放" + EQ bars) and deciding the resume
+  // threshold (audio 10s, video 30s, design §8). Null/absent
+  // means nothing is playing.
+  playerState?: PlayerState | null
 }) {
   const nodeKey = (n: Node) => n.ref || n.path
   // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
@@ -361,7 +368,15 @@ export default function FileBrowser({
   }
   const startPlayback = async (n: Node, resume: boolean) => {
     try {
-      await api.playerPlay(mount.id, nodeKey(n), ref, resume)
+      // v0.62.0 (M1): audio files start the music session
+      // (PlayerPlayAudio), video the mpv window (PlayerPlay).
+      // One function, so the resume prompt and the context menu
+      // never disagree about which session a file belongs to.
+      if (tierOf(n) === 'audio') {
+        await api.playerPlayAudio(mount.id, nodeKey(n), ref, resume)
+      } else {
+        await api.playerPlay(mount.id, nodeKey(n), ref, resume)
+      }
       onPlayerStarted?.()
     } catch (e) {
       handlePlayerError(e)
@@ -369,12 +384,21 @@ export default function FileBrowser({
   }
   const playInPlayer = async (n: Node) => {
     // Ask the backend whether there is a resumable position
-    // first: a position > 30s and > 30s from the end shows the
-    // inline resume prompt; anything else (never watched,
-    // finished, or the lookup failed) plays from the start.
+    // first: video shows the prompt past 30s and 30s from the
+    // end; audio past 10s and 10s from the end (design §8 —
+    // songs are short, a 30s bar would miss most of them).
+    // Anything else (never played, finished, or the lookup
+    // failed) plays from the start. Note the backend's
+    // ResumeInfo applies the same threshold (progress.go
+    // resumable()): until the backend M1 switches audio to 10s,
+    // a 10–30s audio position still returns nil here and plays
+    // from the start — the frontend check can only narrow, not
+    // widen, the backend's answer.
+    const audio = tierOf(n) === 'audio'
+    const bar = audio ? 10 : 30
     try {
       const info = await api.playerResumeInfo(mount.id, nodeKey(n))
-      if (info && info.position > 30 && info.duration > 0 && info.position < info.duration - 30) {
+      if (info && info.position > bar && info.duration > 0 && info.position < info.duration - bar) {
         setResumePrompt(info)
         return
       }
@@ -389,6 +413,9 @@ export default function FileBrowser({
     const info = resumePrompt
     setResumePrompt(null)
     try {
+      // Continue Watching / Continue Listening resumes through
+      // PlayerPlayAt for both kinds (M1 contract): the backend
+      // routes an audio ref to the music session.
       await api.playerPlayAt(info.mountId, info.ref, info.dirRef, info.position)
       onPlayerStarted?.()
     } catch (e) {
@@ -400,12 +427,23 @@ export default function FileBrowser({
     const info = resumePrompt
     setResumePrompt(null)
     try {
-      await api.playerPlay(info.mountId, info.ref, info.dirRef, false)
+      if (isAudioFile(info.name)) {
+        await api.playerPlayAudio(info.mountId, info.ref, info.dirRef, false)
+      } else {
+        await api.playerPlay(info.mountId, info.ref, info.dirRef, false)
+      }
       onPlayerStarted?.()
     } catch (e) {
       handlePlayerError(e)
     }
   }
+  // v0.62.0 (M1): the audio row currently playing in THIS
+  // mount (mount check first: path-based refs can collide
+  // across mounts). The table/grid mark it "正在播放" + EQ
+  // bars; null means no audio session here.
+  const playingAudioRef =
+    playerState && playerState.active && playerState.kind === 'audio' && playerState.mountId === mount.id ? playerState.ref : null
+  const playingAudio = playerState?.active === true && playerState.kind === 'audio' && playerState.playing === true
   const handleWatchPlay = async (item: PlayerWatchItem) => {
     try {
       await api.playerPlayAt(item.mountId, item.ref, item.dirRef, item.position)
@@ -660,6 +698,10 @@ export default function FileBrowser({
     // 'video' (browser-playable) or 'video-unplayable' (mkv et
     // al.): both play in mpv, which is the point of the player.
     const canPlayInPlayer = single ? tierOf(single) === 'video' || tierOf(single) === 'video-unplayable' : false
+    // v0.62.0 (M1): audio files get the plain "播放" entry
+    // (music session), video keeps "用内置播放器播放". A file
+    // is exactly one tier, so the two never appear together.
+    const canPlayAudio = single ? tierOf(single) === 'audio' : false
     return buildFileContextMenuItems({
       targets: targets.map((n) => ({ ref: nodeKey(n), name: n.name, isDir: n.isDir })),
       favorite: single ? favoriteRefs.has(nodeKey(single)) : false,
@@ -667,6 +709,7 @@ export default function FileBrowser({
       canDelete: mount.caps.canDelete,
       supportsVersions: mount.caps.supportsVersions,
       canPlayInPlayer,
+      canPlayAudio,
       revealLabel: revealLabel(),
       actions: {
         open: () => {
@@ -680,6 +723,9 @@ export default function FileBrowser({
           if (single) openOverlay(single)
         },
         playInPlayer: () => {
+          if (single) void playInPlayer(single)
+        },
+        playAudio: () => {
           if (single) void playInPlayer(single)
         },
         download: () => void handleBatchDownload(refs),
@@ -1465,7 +1511,19 @@ export default function FileBrowser({
     },
     onOpen: openDir,
     onContextMenu: handleContextMenu,
-    onPreview: openOverlay,
+    // v0.62.0 (M1): double-click / Enter / Space on a file —
+    // audio plays in the music session (resume prompt when
+    // applicable), everything else opens the fullscreen preview
+    // as before. The explicit "预览" menu item and the
+    // Inspector still call openOverlay directly.
+    onPreview: (n: Node) => {
+      if (tierOf(n) === 'audio') void playInPlayer(n)
+      else openOverlay(n)
+    },
+    // v0.62.0 (M1): the playing audio row + its ▶ button.
+    playingRef: playingAudioRef,
+    playing: playingAudio,
+    onPlayAudio: (n: Node) => void playInPlayer(n),
   }
 
   // 本文件夹文件总大小（文件夹不计）：crumbs 行“共 X”用。
@@ -1764,6 +1822,7 @@ export default function FileBrowser({
         {resumePrompt && (
           <ResumePrompt
             info={resumePrompt}
+            kind={isAudioFile(resumePrompt.name) ? 'audio' : 'video'}
             onResume={() => void handleResumePlay()}
             onRestart={() => void handleResumeRestart()}
             onDismiss={() => setResumePrompt(null)}
@@ -1774,6 +1833,7 @@ export default function FileBrowser({
         <Inspector
           node={selected}
           mount={mount}
+          dirRef={ref}
           closing={inspectorClosing}
           onClose={closeInspector}
           autoLoadVersions={versionsAutoLoad}

@@ -48,6 +48,9 @@ func TestSettingsRoundTripAcrossRestart(t *testing.T) {
 		SyncDeleteDefault:        true,
 		SyncDeleteGateMaxCount:   50,
 		SyncDeleteGateMaxPercent: 25,
+		// ReplayGain (v0.62.0 M2): non-default, so the
+		// round-trip covers the new key too.
+		PlayerReplayGain: "album",
 	}
 	if err := a.SaveSettings(want); err != nil {
 		t.Fatalf("SaveSettings: %v", err)
@@ -133,6 +136,22 @@ func TestSettingsValidation(t *testing.T) {
 	got2, _ := a.GetSettings()
 	if got2.SyncDeleteGateMaxCount != 20 || got2.SyncDeleteGateMaxPercent != 10 {
 		t.Fatalf("gate 0/0 must normalize to 20/10, got %+v", got2)
+	}
+	// ReplayGain (v0.62.0 M2): unknown values are rejected;
+	// "" normalizes to the "track" default.
+	s = base
+	s.PlayerReplayGain = "loud"
+	if err := a.SaveSettings(s); err == nil {
+		t.Fatalf("replay gain 'loud' must fail")
+	}
+	s = base
+	s.PlayerReplayGain = ""
+	if err := a.SaveSettings(s); err != nil {
+		t.Fatalf("replay gain '' must normalize to track, got %v", err)
+	}
+	got2, _ = a.GetSettings()
+	if got2.PlayerReplayGain != "track" {
+		t.Fatalf("replay gain '' must normalize to track, got %+v", got2)
 	}
 	// Download folder must exist and be a directory.
 	s = base

@@ -14,8 +14,10 @@ import type { Node } from '../mygo'
 import { formatSize, formatTime } from '../lib/format'
 import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
-import { FileTypeIcon } from './icons'
+import { FileTypeIcon, IconPlay } from './icons'
 import StarButton from './StarButton'
+import { tierOf } from './previewShared'
+import { EqualizerBars } from './musicShared'
 
 export type SortKey = 'name' | 'size' | 'modTime'
 export type SortDir = 'asc' | 'desc'
@@ -43,6 +45,14 @@ export default function FileTable({
   // v0.53.0: empty-state upload button (the parent's
   // handlePickFiles). Absent = the plain empty state.
   onUploadFiles,
+  // v0.62.0 (M1): the playing audio row — ref of the track in
+  // this directory (null when no audio session here), whether
+  // it is currently playing (the EQ bars animate), and the ▶
+  // button handler for audio rows. Absent = no audio
+  // affordances (dialogs that reuse this table).
+  playingRef,
+  playing,
+  onPlayAudio,
 }: {
   nodes: Node[]
   selectedId: string | null
@@ -67,7 +77,17 @@ export default function FileTable({
   onToggleCheckAll?: () => void
   favoriteRefs?: Set<string>
   onToggleFavorite?: (n: Node) => void
+  // v0.53.0: empty-state upload button (the parent's
+  // handlePickFiles). Absent = the plain empty state.
   onUploadFiles?: () => void
+  // v0.62.0 (M1): the playing audio row — ref of the track in
+  // this directory (null when no audio session here), whether
+  // it is currently playing (the EQ bars animate), and the ▶
+  // button handler for audio rows. Absent = no audio
+  // affordances (dialogs that reuse this table).
+  playingRef?: string | null
+  playing?: boolean
+  onPlayAudio?: (n: Node) => void
 }) {
   // Arrow-key navigation (v0.53.0, shared with the grid):
   // ↑/↓ moves the selection, Enter / Space activates the row
@@ -135,10 +155,16 @@ export default function FileTable({
           const key = n.ref || n.path
           const isSelected = selectedId === key
           const isChecked = checked.has(key)
+          // v0.62.0 (M1): the row of the track the music session
+          // is playing (this mount, this directory). It gets the
+          // "正在播放" badge + EQ bars while playing; every other
+          // audio row gets a ▶ button instead.
+          const isPlayingRow = !n.isDir && playingRef != null && playingRef === key
+          const isAudio = !n.isDir && tierOf(n) === 'audio'
           return (
             <tr
               key={key}
-              className={`stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}`}
+              className={`stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}`}
               style={staggerStyle(i)}
               {...getRowProps(i, n)}
               onClick={() => onSelect(isSelected ? null : n)}
@@ -166,6 +192,22 @@ export default function FileTable({
                   </span>
                   <span className="row-name-text">{n.name}</span>
                   {n.isDir && <span className="muted">›</span>}
+                  {isPlayingRow && playing && <EqualizerBars color="#16a34a" />}
+                  {isPlayingRow && <span className="now">正在播放</span>}
+                  {isAudio && !isPlayingRow && onPlayAudio && (
+                    <button
+                      type="button"
+                      className="row-play"
+                      aria-label={`播放 ${n.name}`}
+                      title="播放"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onPlayAudio(n)
+                      }}
+                    >
+                      <IconPlay size={11} />
+                    </button>
+                  )}
                 </span>
               </td>
               <td className="num">{n.isDir ? '—' : formatSize(n.size)}</td>

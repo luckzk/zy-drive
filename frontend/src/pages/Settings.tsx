@@ -628,6 +628,9 @@ export default function SettingsPage({
         // ZyDrive OSC", which is the shipped default.
         mpvPath: s.mpvPath ?? '',
         playerBuiltinOsc: s.playerBuiltinOsc ?? false,
+        // v0.62.0 (M2): ReplayGain — an old backend that omits
+        // it reads as "track", the shipped default.
+        playerReplayGain: s.playerReplayGain ?? 'track',
       }
       savedRef.current = loaded
       setSaved(loaded)
@@ -701,6 +704,11 @@ export default function SettingsPage({
     }
     if (!Number.isInteger(next.syncSpeedLimitKBps) || next.syncSpeedLimitKBps < 0) {
       return '限速请填大于等于 0 的整数（0 = 不限速）。'
+    }
+    // v0.62.0 (M2): ReplayGain — only the three implemented
+    // modes; the backend rejects anything else too.
+    if (next.playerReplayGain !== 'track' && next.playerReplayGain !== 'album' && next.playerReplayGain !== 'off') {
+      return '音量归一只能是“单曲”、“专辑”或“关”。'
     }
     return null
   }
@@ -2179,6 +2187,25 @@ export default function SettingsPage({
                   checked={saved.playerBuiltinOsc ?? false}
                   onChange={(next) => changePlayerBuiltinOsc(next)}
                   label="使用 mpv 自带控制条"
+                />
+              }
+            />
+            {/* v0.62.0 (M2): 音乐播放的音量归一（ReplayGain）——
+                点下即存；改了下次播放音乐时生效（启动参数是按
+                会话拼的，正在播的这首不受影响）。 */}
+            <Row
+              title="音乐音量归一（ReplayGain）"
+              desc="按专辑标签把不同歌曲的音量拉到同一水平。单曲按每首歌算，专辑按整张专辑算，关则不处理。改动下次播放音乐时生效。"
+              control={
+                <Segmented
+                  ariaLabel="音乐音量归一"
+                  value={saved.playerReplayGain ?? 'track'}
+                  onChange={(v) => void saveFields({ playerReplayGain: v as Settings['playerReplayGain'] })}
+                  options={[
+                    { value: 'track', label: '单曲' },
+                    { value: 'album', label: '专辑' },
+                    { value: 'off', label: '关' },
+                  ]}
                 />
               }
             />

@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -158,6 +158,8 @@ function inactivePlayerState(): PlayerState {
     audioId: '',
     audioDeviceId: '',
     pitchCorrection: true,
+    kind: '',
+    accent: '',
     subtitleDelay: 0,
     audioDelay: 0,
     subtitleSize: 100,
@@ -442,6 +444,30 @@ export const api = {
   playerWatchList: async (): Promise<PlayerWatchItem[]> => (await DesktopService.playerWatchList()) ?? [],
   playerBringToFront: () => DesktopService.playerBringToFront(),
   playerMpvStatus: async (): Promise<PlayerMpvStatus | null> => await DesktopService.playerMpvStatus(),
+  // v0.62.0 (M1 music player): the audio session + queue
+  // controls. The binds are hand-added in mygo.ts until the
+  // backend M1 lands and `mygo generate` rewrites them — the
+  // call shapes are identical either way, so these wrappers do
+  // not change on regeneration.
+  playerPlayAudio: (mountID: string, ref: string, dirRef: string, resume: boolean) =>
+    DesktopService.playerPlayAudio(mountID, ref, dirRef, resume),
+  playerLyrics: async (mountID: string, ref: string): Promise<LyricLine[]> => (await DesktopService.playerLyrics(mountID, ref)) ?? [],
+  playerMoveInPlaylist: (from: number, to: number) => DesktopService.playerMoveInPlaylist(from, to),
+  playerNext: () => DesktopService.playerNext(),
+  playerPrev: () => DesktopService.playerPrev(),
+  playerPlayIndex: (n: number) => DesktopService.playerPlayIndex(n),
+  playerShuffle: (on: boolean) => DesktopService.playerShuffle(on),
+  playerRemoveFromPlaylist: (n: number) => DesktopService.playerRemoveFromPlaylist(n),
+  playerSetLoop: (mode: string) => DesktopService.playerSetLoop(mode),
+  playerSetVolume: (v: number) => DesktopService.playerSetVolume(v),
+  playerSetMuted: (muted: boolean) => DesktopService.playerSetMuted(muted),
+  playerSetAudioDevice: (id: string) => DesktopService.playerSetAudioDevice(id),
+  // v0.62.0 (M2 music visualizer): the ffmpeg sidecars — start
+  // (only while the visualizer or the VU style is open),
+  // stop, and the 100ms poll for levels + spectrum.
+  playerVisualizerStart: () => DesktopService.playerVisualizerStart(),
+  playerVisualizerStop: () => DesktopService.playerVisualizerStop(),
+  playerVisualizerState: async (): Promise<VisualizerState> => await DesktopService.playerVisualizerState(),
   // v0.19.0: FUSE 挂载 ~/ZyDrive — 开关、卷状态、缓存、退出。
   // GetMountStatus / GetMountExitState 返回非指针（后端直接给
   // 值，null 只表示没接上后端）；其余返回指针 + error，null

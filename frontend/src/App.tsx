@@ -27,6 +27,8 @@ import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
 import FileBrowser, { type SearchTarget } from './components/FileBrowser'
 import NowPlayingBar from './components/NowPlayingBar'
+import MusicBar, { type PlayerPageTab } from './components/MusicBar'
+import NowPlayingPage from './components/NowPlayingPage'
 import TransferDock from './components/TransferDock'
 import ToastHost, { type ToastAction, type ToastItem, type ToastTone } from './components/Toasts'
 import CommandPalette, { type PaletteResult } from './components/CommandPalette'
@@ -181,6 +183,24 @@ export default function App() {
     }
   }, [pushToast])
   const playerActive = playerState?.active ?? false
+  // v0.62.0 (M1 music player): the audio session is "audio"
+  // kind; a backend that predates M1 sends no kind, and that
+  // reads as video (the only mode that existed) — MusicBar and
+  // the Now Playing page only render on an explicit "audio".
+  const isAudioSession = playerActive && playerState?.kind === 'audio'
+  // The expanded Now Playing page (two-page spread): open from
+  // the mini bar, 收起 returns to the file list. It closes
+  // itself when the audio session ends or flips to video, and
+  // navigating away closes it too (it is a browse-page view).
+  const [playerPageOpen, setPlayerPageOpen] = useState(false)
+  const [playerPageTab, setPlayerPageTab] = useState<PlayerPageTab>('lyrics')
+  useEffect(() => {
+    if (!isAudioSession) setPlayerPageOpen(false)
+  }, [isAudioSession])
+  const openPlayerPage = useCallback((tab: PlayerPageTab) => {
+    setPlayerPageTab(tab)
+    setPlayerPageOpen(true)
+  }, [])
   useEffect(() => {
     void pollPlayerState()
     const t = setInterval(() => void pollPlayerState(), playerActive ? 1000 : 5000)
@@ -569,6 +589,9 @@ export default function App() {
   const navigate = useCallback((p: Page) => {
     if (p === 'shares') setSharesMountId(activeMountIdRef.current)
     if (p === 'trash') setTrashMountId(activeMountIdRef.current)
+    // Leaving browse closes the expanded player page (it is a
+    // browse-page view, not a global overlay).
+    setPlayerPageOpen(false)
     setPage(p)
   }, [])
 
@@ -810,6 +833,9 @@ export default function App() {
         />
 
         <main style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          {playerPageOpen && isAudioSession && playerState ? (
+            <NowPlayingPage state={playerState} initialTab={playerPageTab} onClose={() => setPlayerPageOpen(false)} onToast={pushToast} />
+          ) : (
           <div key={page} className="page-enter" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {page === 'browse' && (
               <>
@@ -850,6 +876,10 @@ export default function App() {
                     onNavigateTargetConsumed={() => setSearchTarget(null)}
                     onPlayerStarted={handlePlayerStarted}
                     watchRefreshNonce={playerStopNonce}
+                    // v0.62.0 (M1): the file list marks the
+                    // playing audio row ("正在播放" + EQ bars)
+                    // and routes audio rows to the music session.
+                    playerState={playerState}
                   />
                 ) : null}
               </>
@@ -919,13 +949,21 @@ export default function App() {
               </div>
             )}
           </div>
+          )}
           {/* v0.60.0: Now Playing strip — bottom of the browse
               page only, only while something is playing. It sits
               under the page content (outside FileBrowser, so the
-              ResumePrompt inside the file list stays above it). */}
-          {page === 'browse' && playerState?.active && (
-            <NowPlayingBar state={playerState} onBringToFront={() => void handleBringToFront()} onStop={() => void handlePlayerStop()} />
-          )}
+              ResumePrompt inside the file list stays above it).
+              v0.62.0 (M1): exactly one strip renders — MusicBar
+              for an audio session, NowPlayingBar for video — and
+              neither shows while the expanded player page is
+              open (the page has its own controls). */}
+          {page === 'browse' && !playerPageOpen && playerState?.active &&
+            (isAudioSession ? (
+              <MusicBar state={playerState} onExpand={openPlayerPage} onToast={pushToast} />
+            ) : (
+              <NowPlayingBar state={playerState} onBringToFront={() => void handleBringToFront()} onStop={() => void handlePlayerStop()} />
+            ))}
         </main>
       </div>
 

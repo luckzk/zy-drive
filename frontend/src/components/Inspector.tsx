@@ -25,6 +25,7 @@ import PreviewPane from './PreviewPane'
 export default function Inspector({
   node,
   mount,
+  dirRef,
   closing,
   onClose,
   autoLoadVersions,
@@ -44,6 +45,10 @@ export default function Inspector({
 }: {
   node: Node
   mount: Mount | null
+  // v0.62.0 (M1): the current directory ref, so the PreviewPane
+  // can start the music session for an audio file (PlayAudio
+  // needs dirRef to build the queue).
+  dirRef?: string
   closing?: boolean
   onClose: () => void
   // v0.22.0: “历史版本…”右键菜单项的一次性请求，直通
@@ -118,7 +123,7 @@ export default function Inspector({
       {/* File preview (v0.9.1): files only, never folders. The
           pane fetches its own URL/text for the selected file and
           re-fetches when the selection changes. */}
-      {mount && !node.isDir && <PreviewPane mountID={mount.id} node={node} onToast={onToast} />}
+      {mount && !node.isDir && <PreviewPane mountID={mount.id} node={node} dirRef={dirRef} onToast={onToast} />}
 
       {/* v0.14.0: the glance's fullscreen entry — the overlay is
           the serious viewer, this pane stays a 240px glance. */}

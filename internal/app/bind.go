@@ -934,6 +934,15 @@ func (s *DesktopService) PlayerPlayAt(ctx context.Context, mountID, ref, dirRef 
 	return s.app.player().PlayAt(ctx, mountID, ref, dirRef, positionSec)
 }
 
+// PlayerPlayAudio starts (or switches to) one audio file (music
+// player M1): the audio session — no window, no OSC script —
+// with the playlist built from the directory's audio files.
+// resume=true resumes from the stored breakpoint when one
+// counts as resumable (audio: 10-second margins).
+func (s *DesktopService) PlayerPlayAudio(ctx context.Context, mountID, ref, dirRef string, resume bool) error {
+	return s.app.player().PlayAudio(ctx, mountID, ref, dirRef, resume)
+}
+
 // PlayerPause pauses playback.
 func (s *DesktopService) PlayerPause() error {
 	return s.app.player().Pause()
@@ -969,6 +978,97 @@ func (s *DesktopService) PlayerResumeInfo(ctx context.Context, mountID, ref stri
 // PlayerWatchList returns the "继续观看" rows, newest first.
 func (s *DesktopService) PlayerWatchList() ([]player.PlayerWatchItem, error) {
 	return s.app.player().WatchList()
+}
+
+// PlayerLyrics returns the synced lyrics for the song
+// currently playing (music player M1): the same-stem .lrc in
+// the song's directory, parsed into time-ordered lines. No
+// .lrc, or a file that is not LRC, means an empty list —
+// never an error, and never invented lyrics.
+func (s *DesktopService) PlayerLyrics(ctx context.Context, mountID, ref string) ([]player.LyricLine, error) {
+	return s.app.player().Lyrics(ctx, mountID, ref)
+}
+
+// PlayerVisualizerStart starts the ffmpeg sidecars for the
+// music visualizer (M2): the pair reads the current audio
+// track from the same loopback URL as mpv and analyses it
+// (levels + 64-band spectrum). It runs only while the
+// visualizer or the VU player style is open — starting it
+// doubles the download for the track. An error (no ffmpeg,
+// no audio session) is plain Chinese; the frontend then
+// shows the reason instead of a frozen picture.
+func (s *DesktopService) PlayerVisualizerStart() error {
+	return s.app.player().VisualizerStart()
+}
+
+// PlayerVisualizerStop kills both ffmpeg sidecars at once.
+// Safe to call when nothing is running.
+func (s *DesktopService) PlayerVisualizerStop() {
+	s.app.player().VisualizerStop()
+}
+
+// PlayerVisualizerState returns the latest visualizer data
+// (levels + 64-band spectrum + auto VU reference) for the
+// frontend's 100ms poll while the visualizer or the VU style
+// is active. Only visualizer data — never the whole
+// PlayerState. No sample yet means zeros, never invented bars.
+func (s *DesktopService) PlayerVisualizerState() player.VisualizerState {
+	return s.app.player().VisualizerState()
+}
+
+// PlayerMoveInPlaylist moves playlist item from to index to (music
+// player M1, 待播 drag-to-reorder): mpv's playlist-move, with
+// the order re-read from mpv afterwards.
+func (s *DesktopService) PlayerMoveInPlaylist(from, to int) error {
+	return s.app.player().MoveInPlaylist(from, to)
+}
+
+// PlayerNext plays the next queue item.
+func (s *DesktopService) PlayerNext() error {
+	return s.app.player().Next()
+}
+
+// PlayerPrev plays the previous queue item.
+func (s *DesktopService) PlayerPrev() error {
+	return s.app.player().Prev()
+}
+
+// PlayerPlayIndex jumps to queue index n.
+func (s *DesktopService) PlayerPlayIndex(n int) error {
+	return s.app.player().PlayIndex(n)
+}
+
+// PlayerShuffle shuffles the queue (on=true) or restores the
+// original order (on=false).
+func (s *DesktopService) PlayerShuffle(on bool) error {
+	return s.app.player().Shuffle(on)
+}
+
+// PlayerRemoveFromPlaylist removes queue item n.
+func (s *DesktopService) PlayerRemoveFromPlaylist(n int) error {
+	return s.app.player().RemoveFromPlaylist(n)
+}
+
+// PlayerSetLoop sets the loop mode: "off", "all" or "one".
+func (s *DesktopService) PlayerSetLoop(mode string) error {
+	return s.app.player().SetLoop(mode)
+}
+
+// PlayerSetVolume sets the volume, 0..130 (clamped, never
+// errors on range).
+func (s *DesktopService) PlayerSetVolume(v float64) error {
+	return s.app.player().SetVolume(v)
+}
+
+// PlayerSetMuted mutes or unmutes.
+func (s *DesktopService) PlayerSetMuted(b bool) error {
+	return s.app.player().SetMuted(b)
+}
+
+// PlayerSetAudioDevice switches the audio output device by mpv
+// device name.
+func (s *DesktopService) PlayerSetAudioDevice(id string) error {
+	return s.app.player().SetAudioDevice(id)
 }
 
 // PlayerBringToFront brings the mpv window to the front
