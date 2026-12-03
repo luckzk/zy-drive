@@ -2195,7 +2195,7 @@ export default function SettingsPage({
                 会话拼的，正在播的这首不受影响）。 */}
             <Row
               title="音乐音量归一（ReplayGain）"
-              desc="按专辑标签把不同歌曲的音量拉到同一水平。单曲按每首歌算，专辑按整张专辑算，关则不处理。改动下次播放音乐时生效。"
+              desc="把不同歌曲的音量拉到同一水平。改动下次播放时生效。"
               control={
                 <Segmented
                   ariaLabel="音乐音量归一"
