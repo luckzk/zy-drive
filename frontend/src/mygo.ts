@@ -4,6 +4,12 @@ import { bind, event } from "mygo-runtime";
 
 // ---- Types ----
 
+/** ABLoop is the active A-B loop segment, in seconds. */
+export interface ABLoop {
+  a: number;
+  b: number;
+}
+
 /**
  * AddMountInput is the wizard's payload for registering one mount
  * with credentials. It is flat on purpose: mygo.Bind generates the
@@ -39,7 +45,7 @@ export interface AddMountInput {
   clientSecret?: string;
   /** OAuth token endpoint override (tests) */
   tokenUrl?: string;
-  /** API base override for Dropbox/Drive (tests / proxied deployments; normally empty) */
+  /** API base override for Dropbox/Drive/cloud189 (tests / proxied deployments; normally empty) */
   apiBase?: string;
   /** Drive root folder id, default "root" */
   rootId?: string;
@@ -133,6 +139,12 @@ export interface AgentTestResult {
   version?: string;
   protocolVersion?: string;
   message: string;
+}
+
+/** AudioDevice is one mpv audio output device. */
+export interface AudioDevice {
+  id: string;
+  label: string;
 }
 
 /**
@@ -251,6 +263,12 @@ export interface Caps {
   /** characters forbidden in names */
   illegalChars: string;
   reservedNames?: string[];
+}
+
+/** Chapter is one entry of the file's chapter list. */
+export interface Chapter {
+  time: number;
+  title: string;
 }
 
 /**
@@ -928,6 +946,117 @@ export interface PlanSummary {
 }
 
 /**
+ * PlayerMpvStatus is the single return value of
+ * Service.MpvStatus / DesktopService.PlayerMpvStatus: mygo.Bind
+ * allows one value plus an error, so the three fields travel as
+ * one struct. Path is the resolved mpv binary ("" when not
+ * found); Version is "0.37.0" style ("" when it cannot run).
+ */
+export interface PlayerMpvStatus {
+  installed: boolean;
+  path?: string;
+  version?: string;
+}
+
+/**
+ * PlayerResumeInfo is the resume-playback answer for one file: where
+ * playback stopped, and the folder to rebuild the playlist from.
+ */
+export interface PlayerResumeInfo {
+  mountId: string;
+  ref: string;
+  name: string;
+  position: number;
+  duration: number;
+  dirRef: string;
+}
+
+/**
+ * PlayerState is the whole player state the frontend polls. Field
+ * names are frozen (the frontend binds to them); State() only
+ * reads in-memory state and never blocks on IPC.
+ */
+export interface PlayerState {
+  active: boolean;
+  playing: boolean;
+  mountId: string;
+  ref: string;
+  name: string;
+  position: number;
+  duration: number;
+  buffered: number;
+  speed: number;
+  volume: number;
+  muted: boolean;
+  fullscreen: boolean;
+  onTop: boolean;
+  loop: string;
+  abLoop?: ABLoop;
+  subtitles: PlayerTrack[];
+  audios: PlayerTrack[];
+  audioDevices: AudioDevice[];
+  subtitleId: string;
+  secondarySubtitleId: string;
+  audioId: string;
+  audioDeviceId: string;
+  pitchCorrection: boolean;
+  subtitleDelay: number;
+  audioDelay: number;
+  subtitleSize: number;
+  subtitlePos: number;
+  chapters: Chapter[];
+  playlist: PlaylistItem[];
+  playlistPos: number;
+  shuffle: boolean;
+  timer: string;
+  timerLeft: number;
+  error?: string;
+  /**
+   * ExitReason is why the last session ended without a Stop:
+   * "播放器窗口已关闭" when mpv exited on its own (exit code
+   * 0), "mpv 意外退出（退出码 N）…" when it crashed. Empty
+   * while a session is active, and after a Stop — the
+   * frontend shows it when a poll sees active flip to false
+   * without the user pressing Stop.
+   */
+  exitReason?: string;
+  mpvInstalled: boolean;
+}
+
+/**
+ * PlayerTrack is one subtitle or audio track. Source is "embedded"
+ * (from the file itself) or "external" (a sidecar file ZyDrive
+ * downloaded and sub-add'ed).
+ */
+export interface PlayerTrack {
+  id: string;
+  title: string;
+  lang: string;
+  source: string;
+}
+
+/** PlayerWatchItem is one "继续观看" row. */
+export interface PlayerWatchItem {
+  mountId: string;
+  ref: string;
+  name: string;
+  position: number;
+  duration: number;
+  dirRef: string;
+}
+
+/**
+ * PlaylistItem is one queue entry. Duration is 0 until the item
+ * has played (mpv's playlist property carries no durations).
+ */
+export interface PlaylistItem {
+  name: string;
+  ref: string;
+  duration: number;
+  done: boolean;
+}
+
+/**
  * PresignedLink is a short-lived direct download URL the user can
  * copy out of the app. ExpiresAt is always set: a Presigner must
  * report a real expiry, so the UI never invents one.
@@ -1222,6 +1351,15 @@ export interface Settings {
    * ("search_live"), not here.
    */
   searchCrossMountLive: boolean;
+  /**
+   * Built-in player (v0.60.0): the mpv binary path ("" =
+   * auto-discover: PATH, then the Homebrew locations) and
+   * whether to use mpv's own OSC instead of the ZyDrive
+   * Lua script. Stored as "player.mpv_path" /
+   * "player.builtin_osc".
+   */
+  mpvPath: string;
+  playerBuiltinOsc: boolean;
 }
 
 /**
@@ -1878,6 +2016,46 @@ export const DesktopService = {
    * the same UploadTargetDialog → UploadFiles flow as PickFiles.
    */
   pickFolders: bind<[], string[]>("DesktopService.PickFolders", () => []),
+  /**
+   * PlayerBringToFront brings the mpv window to the front
+   * (macOS only; other platforms report honestly).
+   */
+  playerBringToFront: bind<[], void>("DesktopService.PlayerBringToFront", () => []),
+  /**
+   * PlayerMpvStatus reports whether mpv is installed, where it
+   * was found, and its version. One struct value (mygo.Bind
+   * allows a single return value plus an error): the frontend
+   * reads it as { installed, path?, version? }.
+   */
+  playerMpvStatus: bind<[], PlayerMpvStatus>("DesktopService.PlayerMpvStatus", () => []),
+  /** PlayerPause pauses playback. */
+  playerPause: bind<[], void>("DesktopService.PlayerPause", () => []),
+  /**
+   * PlayerPlay starts (or switches to) one file, building the
+   * playlist from its directory. resume=true resumes from the
+   * stored breakpoint when one counts as resumable.
+   */
+  playerPlay: bind<[string, string, string, boolean], void>("DesktopService.PlayerPlay", (mountID: string, ref: string, dirRef: string, resume: boolean) => [mountID, ref, dirRef, resume]),
+  /** PlayerPlayAt starts one file at an absolute position (seconds). */
+  playerPlayAt: bind<[string, string, string, number], void>("DesktopService.PlayerPlayAt", (mountID: string, ref: string, dirRef: string, positionSec: number) => [mountID, ref, dirRef, positionSec]),
+  /** PlayerResume resumes playback. */
+  playerResume: bind<[], void>("DesktopService.PlayerResume", () => []),
+  /**
+   * PlayerResumeInfo returns the resumable breakpoint for one
+   * file, or nil when there is none.
+   */
+  playerResumeInfo: bind<[string, string], PlayerResumeInfo | null>("DesktopService.PlayerResumeInfo", (mountID: string, ref: string) => [mountID, ref]),
+  /** PlayerSeek seeks to an absolute position (seconds). */
+  playerSeek: bind<[number], void>("DesktopService.PlayerSeek", (seconds: number) => [seconds]),
+  /**
+   * PlayerState returns the polled player state (in-memory
+   * snapshot; never blocks on mpv).
+   */
+  playerState: bind<[], PlayerState>("DesktopService.PlayerState", () => []),
+  /** PlayerStop ends the playback session. */
+  playerStop: bind<[], void>("DesktopService.PlayerStop", () => []),
+  /** PlayerWatchList returns the "继续观看" rows, newest first. */
+  playerWatchList: bind<[], PlayerWatchItem[]>("DesktopService.PlayerWatchList", () => []),
   /**
    * PollCloud189QRCode runs one 20-second poll round for a pending
    * 189 QR login ("waiting" / "scanned" / "confirmed" / "expired").

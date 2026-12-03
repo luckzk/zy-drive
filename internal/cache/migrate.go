@@ -450,6 +450,21 @@ var migrations = []string{
 	// instead of IDs / paths (see domain.Transfer.DisplayName).
 	// Old rows keep "" and the UI falls back to the ref.
 	`ALTER TABLE transfers ADD COLUMN display_name TEXT NOT NULL DEFAULT ''`,
+	// v58 (2026-12-02, v0.60.0 built-in player): playback
+	// progress for resume (see internal/player/progress.go).
+	// One row per (mount, ref): position/duration in
+	// milliseconds, size + mtime the resume-validity check
+	// (a changed file discards the row), dir_ref the folder
+	// the file was played from so "继续观看" can rebuild its
+	// playlist. A row whose position reaches >=95% of the
+	// duration is deleted as watched-through.
+	`CREATE TABLE IF NOT EXISTS playback_progress (
+		mount_id TEXT NOT NULL, ref TEXT NOT NULL,
+		position_ms INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0,
+		size INTEGER NOT NULL DEFAULT -1, mtime TEXT NOT NULL DEFAULT '',
+		dir_ref TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+		PRIMARY KEY (mount_id, ref)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

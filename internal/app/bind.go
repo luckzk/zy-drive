@@ -7,6 +7,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/agentapi"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/mount"
+	"github.com/luckzk/zy-drive/internal/player"
 	"github.com/luckzk/zy-drive/internal/sync"
 )
 
@@ -904,4 +905,74 @@ func (s *DesktopService) FlushMountDirty(ctx context.Context) (*mount.FlushResul
 // OnBeforeQuit again.
 func (s *DesktopService) ConfirmExit(quit bool) {
 	s.app.ConfirmExit(quit)
+}
+
+// --- Built-in player (v0.60.0, internal/player) ---
+//
+// The player runs mpv as a subprocess; these methods are the
+// frontend's only handle on it. PlayerState is polled (PlayerState);
+// every other call is one user action. Errors are plain Chinese
+// sentences when mpv is not installed or nothing is playing.
+
+// PlayerMpvStatus reports whether mpv is installed, where it
+// was found, and its version. One struct value (mygo.Bind
+// allows a single return value plus an error): the frontend
+// reads it as { installed, path?, version? }.
+func (s *DesktopService) PlayerMpvStatus() player.PlayerMpvStatus {
+	return s.app.player().MpvStatus()
+}
+
+// PlayerPlay starts (or switches to) one file, building the
+// playlist from its directory. resume=true resumes from the
+// stored breakpoint when one counts as resumable.
+func (s *DesktopService) PlayerPlay(ctx context.Context, mountID, ref, dirRef string, resume bool) error {
+	return s.app.player().Play(ctx, mountID, ref, dirRef, resume)
+}
+
+// PlayerPlayAt starts one file at an absolute position (seconds).
+func (s *DesktopService) PlayerPlayAt(ctx context.Context, mountID, ref, dirRef string, positionSec float64) error {
+	return s.app.player().PlayAt(ctx, mountID, ref, dirRef, positionSec)
+}
+
+// PlayerPause pauses playback.
+func (s *DesktopService) PlayerPause() error {
+	return s.app.player().Pause()
+}
+
+// PlayerResume resumes playback.
+func (s *DesktopService) PlayerResume() error {
+	return s.app.player().Resume()
+}
+
+// PlayerStop ends the playback session.
+func (s *DesktopService) PlayerStop() error {
+	return s.app.player().Stop()
+}
+
+// PlayerSeek seeks to an absolute position (seconds).
+func (s *DesktopService) PlayerSeek(seconds float64) error {
+	return s.app.player().Seek(seconds)
+}
+
+// PlayerState returns the polled player state (in-memory
+// snapshot; never blocks on mpv).
+func (s *DesktopService) PlayerState() player.PlayerState {
+	return s.app.player().State()
+}
+
+// PlayerResumeInfo returns the resumable breakpoint for one
+// file, or nil when there is none.
+func (s *DesktopService) PlayerResumeInfo(ctx context.Context, mountID, ref string) (*player.PlayerResumeInfo, error) {
+	return s.app.player().ResumeInfo(ctx, mountID, ref)
+}
+
+// PlayerWatchList returns the "继续观看" rows, newest first.
+func (s *DesktopService) PlayerWatchList() ([]player.PlayerWatchItem, error) {
+	return s.app.player().WatchList()
+}
+
+// PlayerBringToFront brings the mpv window to the front
+// (macOS only; other platforms report honestly).
+func (s *DesktopService) PlayerBringToFront() error {
+	return s.app.player().BringToFront()
 }

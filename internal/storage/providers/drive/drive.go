@@ -100,6 +100,9 @@ type Provider struct {
 // storage.TrashLister (v0.32.0, trash page).
 var _ storage.TrashLister = (*Provider)(nil)
 
+// OpenReadRange implements storage.RangedReader (Phase 3).
+var _ storage.RangedReader = (*Provider)(nil)
+
 // StatByID implements storage.IDStatter (v0.32.0): fetch one file
 // by its Drive file ID, with no path walk. The display path is
 // rebuilt from the parent chain, so a rename on another computer
@@ -543,6 +546,78 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// OpenReadRange implements storage.RangedReader: exactly
+// [offset, offset+length) bytes of the file, via one alt=media
+// GET with a Range header. The size comes from the getFile call
+// OpenRead already makes, so the bounds check and the
+// end-of-file clamp cost no extra round-trip. Google-native
+// files are refused: they are served by /export, which has no
+// stable byte range — the proxy falls back to the
+// OpenRead+discard path for them. A 200 (server ignored Range)
+// or a Content-Range that does not start at offset is an error,
+// never a misaligned stream.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drive: invalid range offset=%d length=%d", offset, length))
+	}
+	id, err := p.resolve(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	f, err := p.getFile(ctx, "OpenReadRange", id)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := exportMimes[f.MimeType]; ok {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drive: ranged read not supported for Google-native file %q", ref))
+	}
+	if offset >= f.Size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drive: range offset %d beyond file size %d", offset, f.Size))
+	}
+	if length > f.Size-offset {
+		length = f.Size - offset
+	}
+	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(id) + "?alt=media"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	resp, err := p.doDownload(ctx, "OpenReadRange", req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drive: ranged download returned %s, want 206 Partial Content", resp.Status))
+	}
+	if err := checkContentRange(resp.Header.Get("Content-Range"), offset, length); err != nil {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return resp.Body, nil
+}
+
+// checkContentRange validates a "bytes <start>-<end>/<total>"
+// Content-Range against the range that was asked for: the server
+// must start exactly at offset and must not return more than
+// length bytes (fewer is the end-of-file truncation). A missing
+// or unparsable header is an error — a 206 without it cannot be
+// trusted to be the requested slice.
+func checkContentRange(v string, offset, length int64) error {
+	var start, end, total int64
+	if _, err := fmt.Sscanf(v, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return fmt.Errorf("invalid Content-Range %q", v)
+	}
+	if start != offset {
+		return fmt.Errorf("Content-Range starts at %d, want %d", start, offset)
+	}
+	if end < start || end-start+1 > length {
+		return fmt.Errorf("Content-Range %q returns %d bytes, want at most %d", v, end-start+1, length)
+	}
+	return nil
 }
 
 // Upload writes a file (create or overwrite by name in the parent).

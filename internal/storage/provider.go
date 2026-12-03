@@ -121,6 +121,23 @@ type Searcher interface {
 	Search(ctx context.Context, query string) ([]domain.Node, error)
 }
 
+// RangedReader is the optional ranged-read interface (Phase 3).
+// The preview proxy prefers it for Range requests: it asks for
+// exactly [offset, offset+length) and serves those bytes without
+// re-reading and discarding the prefix. Drivers that do not
+// implement it keep working — the proxy falls back to OpenRead
+// plus discard, exactly as before.
+//
+// Semantics: return exactly the bytes [offset, offset+length),
+// or an error. offset < 0 or offset >= size must return an error.
+// A range running past EOF is truncated to the end of the file,
+// not an error. Never return misaligned bytes: if the upstream
+// ignores the Range and answers 200 with the whole file, return
+// an error instead of streaming byte 0 as if it were offset.
+type RangedReader interface {
+	OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error)
+}
+
 // DeltaSource is the optional incremental-change interface. Drivers
 // without it fall back to timed full refresh of a directory.
 type DeltaSource interface {

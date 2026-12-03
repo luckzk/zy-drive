@@ -35,6 +35,20 @@ export function formatDurationSecs(secs: number): string {
   return `${h} 小时 ${m % 60} 分`
 }
 
+// formatClockSecs renders a playback position the way the player
+// shows it (v0.60.0, mpv-player-design §8/§10): "12:34" under
+// an hour, "2:35:10" above it — the clock form, not the "12 分
+// 34 秒" form formatDurationSecs uses for sync runs.
+export function formatClockSecs(secs: number): string {
+  const s = Math.max(0, Math.floor(secs))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const ss = s % 60
+  const mm = m < 10 ? `0${m}` : `${m}`
+  const s2 = ss < 10 ? `0${ss}` : `${ss}`
+  return h > 0 ? `${h}:${mm}:${s2}` : `${m}:${s2}`
+}
+
 // formatQuotaSize renders a quota number in GB/TB with exactly one
 // decimal ("291.0 GB", "1.0 TB"). Smaller values fall back to
 // formatSize; negative means unknown.

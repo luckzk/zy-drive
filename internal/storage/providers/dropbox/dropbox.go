@@ -52,6 +52,9 @@ const (
 // ListShares implements storage.ShareLister (v0.26.0, share page).
 var _ storage.ShareLister = (*Provider)(nil)
 
+// OpenReadRange implements storage.RangedReader (Phase 3).
+var _ storage.RangedReader = (*Provider)(nil)
+
 type Provider struct {
 	apiBase     string
 	contentBase string
@@ -429,6 +432,82 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 		return nil, p.wrap("OpenRead", p.readError(resp))
 	}
 	return resp.Body, nil
+}
+
+// OpenReadRange implements storage.RangedReader: exactly
+// [offset, offset+length) bytes of the file, via one POST
+// /2/files/download with a Range header (content-download
+// endpoints support single-range requests: 206 + Content-Range,
+// 416 for an unsatisfiable range). The size comes from a
+// get_metadata call first, so the bounds check and the
+// end-of-file clamp are exact. A 200 (server ignored Range) or
+// a Content-Range that does not start at offset is an error,
+// never a misaligned stream.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("dropbox: invalid range offset=%d length=%d", offset, length))
+	}
+	var e dbxEntry
+	if err := p.rpc(ctx, "OpenReadRange", "/2/files/get_metadata",
+		map[string]any{"path": normRef(ref)}, &e); err != nil {
+		return nil, err
+	}
+	if e.Tag != "file" {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("dropbox: %s is not a file", ref))
+	}
+	if offset >= e.Size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("dropbox: range offset %d beyond file size %d", offset, e.Size))
+	}
+	if length > e.Size-offset {
+		length = e.Size - offset
+	}
+	req, err := p.contentReq(ctx, http.MethodPost, "/2/files/download",
+		map[string]any{"path": normRef(ref)}, nil)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	resp, err := p.downloadClient.Do(ctx, req)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	if resp.StatusCode == http.StatusOK {
+		// The server ignored Range and answered with the whole
+		// file: do NOT read it as the requested slice. The body
+		// is file bytes, not a JSON error, so readError must not
+		// parse it either.
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("dropbox: ranged download returned 200 OK, want 206 Partial Content (server ignored Range)"))
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", p.readError(resp))
+	}
+	if err := checkContentRange(resp.Header.Get("Content-Range"), offset, length); err != nil {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return resp.Body, nil
+}
+
+// checkContentRange validates a "bytes <start>-<end>/<total>"
+// Content-Range against the range that was asked for: the server
+// must start exactly at offset and must not return more than
+// length bytes (fewer is the end-of-file truncation). A missing
+// or unparsable header is an error — a 206 without it cannot be
+// trusted to be the requested slice.
+func checkContentRange(v string, offset, length int64) error {
+	var start, end, total int64
+	if _, err := fmt.Sscanf(v, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return fmt.Errorf("invalid Content-Range %q", v)
+	}
+	if start != offset {
+		return fmt.Errorf("Content-Range starts at %d, want %d", start, offset)
+	}
+	if end < start || end-start+1 > length {
+		return fmt.Errorf("Content-Range %q returns %d bytes, want at most %d", v, end-start+1, length)
+	}
+	return nil
 }
 
 // Upload writes a file. Small files use one call; large or unknown-size

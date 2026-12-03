@@ -214,6 +214,9 @@ type Provider struct {
 // storage.TrashLister (v0.32.0, trash page).
 var _ storage.TrashLister = (*Provider)(nil)
 
+// OpenReadRange implements storage.RangedReader (Phase 3).
+var _ storage.RangedReader = (*Provider)(nil)
+
 // StatByID implements storage.IDStatter (v0.32.0): fetch one item
 // by its OneDrive item ID, with no path walk. The display path
 // comes from parentReference.path, so a rename on another
@@ -743,27 +746,41 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	return it.node(ref), nil
 }
 
+// downloadItem fetches one item's metadata including
+// @microsoft.graph.downloadUrl — a pre-authenticated short-lived
+// URL. Shared by OpenRead / DirectURL (which use the URL) and
+// OpenReadRange (which also needs the size). An empty URL is not
+// an error here: the caller falls back to GET .../content
+// (OpenRead) or to the loopback proxy (DirectURL).
+func (p *Provider) downloadItem(ctx context.Context, op, ref string) (driveItem, error) {
+	if err := checkPath(ref); err != nil {
+		return driveItem{}, p.wrap(op, err)
+	}
+	id, err := p.resolve(ctx, ref)
+	if err != nil {
+		return driveItem{}, err
+	}
+	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) +
+		"?$select=" + url.QueryEscape(itemFields+",@microsoft.graph.downloadUrl")
+	var it driveItem
+	if err := p.doJSON(ctx, op, http.MethodGet, u, nil, &it); err != nil {
+		return driveItem{}, err
+	}
+	if it.Folder != nil {
+		return driveItem{}, p.wrap(op, fmt.Errorf("onedrive: %s is a folder, not a file", ref))
+	}
+	return it, nil
+}
+
 // downloadURL fetches one item's @microsoft.graph.downloadUrl —
 // a pre-authenticated short-lived URL. Shared by OpenRead (which
 // GETs it) and DirectURL (which hands it to the webview). An empty
 // URL is not an error here: the caller falls back to GET
 // .../content (OpenRead) or to the loopback proxy (DirectURL).
 func (p *Provider) downloadURL(ctx context.Context, op, ref string) (string, error) {
-	if err := checkPath(ref); err != nil {
-		return "", p.wrap(op, err)
-	}
-	id, err := p.resolve(ctx, ref)
+	it, err := p.downloadItem(ctx, op, ref)
 	if err != nil {
 		return "", err
-	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) +
-		"?$select=" + url.QueryEscape(itemFields+",@microsoft.graph.downloadUrl")
-	var it driveItem
-	if err := p.doJSON(ctx, op, http.MethodGet, u, nil, &it); err != nil {
-		return "", err
-	}
-	if it.Folder != nil {
-		return "", p.wrap(op, fmt.Errorf("onedrive: %s is a folder, not a file", ref))
 	}
 	return it.DownloadURL, nil
 }
@@ -832,6 +849,98 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 		return nil, p.wrap("OpenRead", p.readError(resp))
 	}
 	return resp.Body, nil
+}
+
+// OpenReadRange implements storage.RangedReader: exactly
+// [offset, offset+length) bytes, via one GET with a Range header.
+// The item's downloadUrl is fetched fresh on every call and used
+// immediately — it is a short-lived pre-authenticated URL that
+// must never be cached or reused across calls. When the item
+// carries no download URL, the range goes to the Graph
+// .../content endpoint instead. A 200 (server ignored Range) or
+// a Content-Range that does not start at offset is an error,
+// never a misaligned stream.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("onedrive: invalid range offset=%d length=%d", offset, length))
+	}
+	it, err := p.downloadItem(ctx, "OpenReadRange", ref)
+	if err != nil {
+		return nil, err
+	}
+	if offset >= it.Size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("onedrive: range offset %d beyond file size %d", offset, it.Size))
+	}
+	if length > it.Size-offset {
+		length = it.Size - offset
+	}
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	if it.DownloadURL != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, it.DownloadURL, nil)
+		if err != nil {
+			return nil, p.wrap("OpenReadRange", err)
+		}
+		req.Header.Set("Range", rangeHeader)
+		resp, err := p.download.Do(req)
+		if err != nil {
+			return nil, p.wrap("OpenReadRange", err)
+		}
+		return p.rangedBody(resp, offset, length)
+	}
+	// No download URL: fall back to the Graph .../content
+	// endpoint, reusing the item ID downloadItem already fetched.
+	req, err := p.newRequest(ctx, http.MethodGet, p.apiBase+"/me/drive/items/"+url.PathEscape(it.ID)+"/content", nil)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	req.Header.Set("Range", rangeHeader)
+	resp, err := p.downloadAPI.Do(ctx, req)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return p.rangedBody(resp, offset, length)
+}
+
+// rangedBody validates a ranged download response and returns its
+// body: exactly 206, with a Content-Range starting at offset.
+// A 200 means the server ignored Range and answered with the
+// whole file — the body is file bytes, not a Graph error, so
+// readError must not parse it; any other non-206 goes through
+// readError like OpenRead does.
+func (p *Provider) rangedBody(resp *http.Response, offset, length int64) (io.ReadCloser, error) {
+	if resp.StatusCode == http.StatusOK {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("onedrive: ranged download returned 200 OK, want 206 Partial Content (server ignored Range)"))
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", p.readError(resp))
+	}
+	if err := checkContentRange(resp.Header.Get("Content-Range"), offset, length); err != nil {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return resp.Body, nil
+}
+
+// checkContentRange validates a "bytes <start>-<end>/<total>"
+// Content-Range against the range that was asked for: the server
+// must start exactly at offset and must not return more than
+// length bytes (fewer is the end-of-file truncation). A missing
+// or unparsable header is an error — a 206 without it cannot be
+// trusted to be the requested slice.
+func checkContentRange(v string, offset, length int64) error {
+	var start, end, total int64
+	if _, err := fmt.Sscanf(v, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return fmt.Errorf("invalid Content-Range %q", v)
+	}
+	if start != offset {
+		return fmt.Errorf("Content-Range starts at %d, want %d", start, offset)
+	}
+	if end < start || end-start+1 > length {
+		return fmt.Errorf("Content-Range %q returns %d bytes, want at most %d", v, end-start+1, length)
+	}
+	return nil
 }
 
 // Upload writes a file. Up to 4 MiB it is one PUT /content; larger

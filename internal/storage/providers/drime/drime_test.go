@@ -925,6 +925,128 @@ func TestUnknownSizeUpload(t *testing.T) {
 	}
 }
 
+// TestDrimeOpenReadRange (Phase 3): the fake R2 behind the
+// API's 302 must receive exactly `Range:
+// bytes=<offset>-<end>`, answer 206 with that slice, and the
+// driver must reject a 200 (Range ignored) — on either hop —
+// instead of streaming byte 0 as the offset. No request ever
+// leaves httptest servers: the ~15h Drime 429 penalty makes
+// live calls off-limits for tests.
+func TestDrimeOpenReadRange(t *testing.T) {
+	content := make([]byte, 64)
+	for i := range content {
+		content[i] = byte(i % 251)
+	}
+	// fake R2 serving the same bytes the mock API holds, honouring
+	// Range; ignoreRange flips it to answer 200 with the whole
+	// file even when a Range was sent.
+	var seenRange string
+	ignoreRange := false
+	r2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if rg := r.Header.Get("Range"); rg != "" {
+			seenRange = rg
+			if !ignoreRange {
+				var start, end int
+				if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start || end >= len(content) {
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(content)))
+				w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(content[start : end+1])
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content)
+	}))
+	defer r2.Close()
+
+	mock := newMockDrime()
+	mock.redirectDownloadTo = r2.URL + "/content"
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	if _, err := p.Upload(ctx, "range.bin", bytes.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	readAll := func(rc io.ReadCloser) []byte {
+		defer rc.Close()
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		return got
+	}
+	// Middle segment: the header must name the exact byte range,
+	// and no Authorization may leak onto the R2 hop (the handler
+	// 400s on it, like the real R2).
+	rc, err := p.OpenReadRange(ctx, "range.bin", 10, 20)
+	if err != nil {
+		t.Fatalf("OpenReadRange middle: %v", err)
+	}
+	if seenRange != "bytes=10-29" {
+		t.Fatalf("Range header: got %q, want %q", seenRange, "bytes=10-29")
+	}
+	if got := readAll(rc); !bytes.Equal(got, content[10:30]) {
+		t.Fatalf("middle: got %v, want content[10:30]", got)
+	}
+	// Tail truncation: a range running past EOF is cut to the
+	// end of the file, and the header is clamped to match.
+	rc, err = p.OpenReadRange(ctx, "range.bin", 60, 100)
+	if err != nil {
+		t.Fatalf("OpenReadRange tail: %v", err)
+	}
+	if seenRange != "bytes=60-63" {
+		t.Fatalf("Range header (tail): got %q, want %q", seenRange, "bytes=60-63")
+	}
+	if got := readAll(rc); !bytes.Equal(got, content[60:]) {
+		t.Fatalf("tail: got %v, want content[60:]", got)
+	}
+	// Out-of-range offsets are errors, not empty streams.
+	for _, off := range []int64{64, 100, -1} {
+		if _, err := p.OpenReadRange(ctx, "range.bin", off, 1); err == nil {
+			t.Fatalf("OpenReadRange offset %d must error", off)
+		}
+	}
+	// A folder has no bytes to range over.
+	mock.addEntry("dir", "folder", nil, nil)
+	if _, err := p.OpenReadRange(ctx, "dir", 0, 1); err == nil {
+		t.Fatal("OpenReadRange of a folder must error")
+	}
+	// R2 ignores Range (200 with the whole file): the driver
+	// must error, not stream byte 0 as if it were offset 10.
+	ignoreRange = true
+	if _, err := p.OpenReadRange(ctx, "range.bin", 10, 20); err == nil {
+		t.Fatal("OpenReadRange with a 200 from R2 (Range ignored) must error")
+	}
+	if seenRange != "bytes=10-29" {
+		t.Fatalf("Range header (ignored): got %q, want %q", seenRange, "bytes=10-29")
+	}
+}
+
+// TestDrimeOpenReadRangeDirect200: without the redirect the API
+// hop itself answers 200 with the whole file (Range ignored) —
+// the driver must error there too, not stream the body.
+func TestDrimeOpenReadRangeDirect200(t *testing.T) {
+	content := []byte("hello drime")
+	mock := newMockDrime()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	if _, err := p.Upload(t.Context(), "hello.txt", bytes.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if _, err := p.OpenReadRange(t.Context(), "hello.txt", 2, 4); err == nil {
+		t.Fatal("OpenReadRange with a direct 200 (Range ignored) must error")
+	}
+}
+
 func TestAuthErrors(t *testing.T) {
 	mock := newMockDrime()
 	srv := httptest.NewServer(mock)

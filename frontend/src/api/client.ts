@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -107,6 +107,68 @@ function extractAgentError(m: string): string | null {
     return typeof s === 'string' && s.length > 0 ? s : null
   } catch {
     return null
+  }
+}
+
+// isMpvMissingError recognises a PlayerPlay failure that means
+// "mpv is not installed / not found" (v0.60.0): the caller then
+// shows the one-line install guidance instead of the raw engine
+// error. Matches on the raw message (before friendlyError
+// translation), in either language the backend may use.
+export function isMpvMissingError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e)
+  return /mpv/i.test(msg) && /not found|找不到|未找到|没有找到|未安装|no such|lookpath/i.test(msg)
+}
+
+// isPlayerCrashExit recognises a PlayerState.exitReason that
+// means mpv died on its own (v0.61.0, Phase 3): the backend
+// words a normal window close as "播放器窗口已关闭" and a crash
+// as "mpv 意外退出（退出码 N）…" — only the latter is shown as
+// an error Toast.
+export function isPlayerCrashExit(exitReason: string): boolean {
+  return /意外退出/.test(exitReason)
+}
+
+// inactivePlayerState is the PlayerState the frontend uses when
+// nothing is playing (and what api.playerState returns when the
+// backend answers null): active=false, everything else at its
+// idle value. The Now Playing strip never renders from it —
+// App only renders the strip while state.active is true.
+function inactivePlayerState(): PlayerState {
+  return {
+    active: false,
+    playing: false,
+    mountId: '',
+    ref: '',
+    name: '',
+    position: 0,
+    duration: 0,
+    buffered: 0,
+    speed: 1,
+    volume: 80,
+    muted: false,
+    fullscreen: false,
+    onTop: false,
+    loop: 'off',
+    subtitles: [],
+    audios: [],
+    audioDevices: [],
+    subtitleId: '',
+    secondarySubtitleId: '',
+    audioId: '',
+    audioDeviceId: '',
+    pitchCorrection: true,
+    subtitleDelay: 0,
+    audioDelay: 0,
+    subtitleSize: 100,
+    subtitlePos: 100,
+    chapters: [],
+    playlist: [],
+    playlistPos: 0,
+    shuffle: false,
+    timer: '',
+    timerLeft: 0,
+    mpvInstalled: false,
   }
 }
 
@@ -357,6 +419,29 @@ export const api = {
   getOpenAtLogin: () => DesktopService.getOpenAtLogin(),
   setOpenAtLogin: (on: boolean) => DesktopService.setOpenAtLogin(on),
   getVersions: () => DesktopService.getVersions(),
+  // v0.60.0: builtin player (mpv sub-process, see
+  // docs/mpv-player-design.md §12). The ZyDrive window only
+  // starts/stops playback and polls state — all in-player
+  // controls live in the mpv window's zy-osc script. playerState
+  // returns an inactive default when the backend answers null
+  // (nothing playing yet / backend predates the player): the
+  // caller never has to null-check the snapshot.
+  playerPlay: (mountID: string, ref: string, dirRef: string, resume: boolean) =>
+    DesktopService.playerPlay(mountID, ref, dirRef, resume),
+  playerPlayAt: (mountID: string, ref: string, dirRef: string, positionSec: number) =>
+    DesktopService.playerPlayAt(mountID, ref, dirRef, positionSec),
+  playerPause: () => DesktopService.playerPause(),
+  playerResume: () => DesktopService.playerResume(),
+  playerStop: () => DesktopService.playerStop(),
+  playerSeek: (seconds: number) => DesktopService.playerSeek(seconds),
+  playerState: async (): Promise<PlayerState> => {
+    const s = await DesktopService.playerState()
+    return s ?? inactivePlayerState()
+  },
+  playerResumeInfo: (mountID: string, ref: string) => DesktopService.playerResumeInfo(mountID, ref),
+  playerWatchList: async (): Promise<PlayerWatchItem[]> => (await DesktopService.playerWatchList()) ?? [],
+  playerBringToFront: () => DesktopService.playerBringToFront(),
+  playerMpvStatus: async (): Promise<PlayerMpvStatus | null> => await DesktopService.playerMpvStatus(),
   // v0.19.0: FUSE 挂载 ~/ZyDrive — 开关、卷状态、缓存、退出。
   // GetMountStatus / GetMountExitState 返回非指针（后端直接给
   // 值，null 只表示没接上后端）；其余返回指针 + error，null

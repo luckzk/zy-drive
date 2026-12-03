@@ -211,6 +211,11 @@ func main() {
 	// or signal (dev shell).
 	runDesktop(application, *addr, *devShell, *frontendDir, ctx)
 
+	// Built-in player shutdown (v0.60.0): kill the mpv
+	// subprocess if it is still playing, so no orphan keeps
+	// playing sound after ZyDrive quits.
+	application.ShutdownPlayer()
+
 	// FUSE volume shutdown (v0.19.0): flush dirty mount-cache
 	// files (30s best-effort — leftovers stay cached for next
 	// start) and unmount ~/ZyDrive. When files are still open

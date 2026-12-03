@@ -31,5 +31,5 @@
     "prebuild": "node scripts/decode-fonts.mjs"
   },
   "type": "module",
-  "version": "0.59.0"
+  "version": "0.61.0"
 }

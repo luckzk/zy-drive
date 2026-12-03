@@ -8,6 +8,7 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/mount"
+	"github.com/luckzk/zy-drive/internal/player"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/transfer"
 )
@@ -125,6 +127,21 @@ type App struct {
 	// for "open with system app". Created lazily by
 	// previewCacheManager(); never nil after first use.
 	pcache *previewCache
+	// playerSvc is the built-in player service (v0.60.0):
+	// one mpv subprocess per playback session. Built lazily
+	// by player(); guarded by playerMu. Desktop-only; the
+	// Agent never creates one.
+	playerSvc *player.Service
+	playerMu  sync.Mutex
+	// ploopAddr is the loopback HTTP server for mpv (v0.60.0):
+	// the preview proxy served on 127.0.0.1:<ephemeral> so the
+	// external mpv process can fetch token URLs (the
+	// zydrive-preview:// scheme only exists inside the webview).
+	// Started lazily by playbackLoopbackBase(); guarded by
+	// ploopMu; lives as long as the App.
+	ploopAddr   string
+	ploopServer *http.Server
+	ploopMu     sync.Mutex
 	// mountSvc is the FUSE volume service (v0.19.0): the
 	// ~/ZyDrive volume, per-mount switches, write-back cache
 	// and upload worker. Built lazily by mountService() so

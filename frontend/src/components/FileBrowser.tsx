@@ -15,9 +15,9 @@
 // transfers() every 5s.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMyGo, onFileDrop } from 'mygo-runtime'
-import type { Mount, Node, Transfer } from '../mygo'
+import type { Mount, Node, PlayerResumeInfo, PlayerWatchItem, Transfer } from '../mygo'
 import { events } from '../mygo'
-import { api, friendlyError, type UploadSkipped } from '../api/client'
+import { api, friendlyError, isMpvMissingError, type UploadSkipped } from '../api/client'
 import { formatSize } from '../lib/format'
 import { Skeleton, useClosing } from './motion'
 import ContextMenu, { type ContextMenuEntry } from './ContextMenu'
@@ -25,6 +25,9 @@ import FileTable, { type SortDir, type SortKey } from './FileTable'
 import FileGrid from './FileGrid'
 import Inspector from './Inspector'
 import PreviewOverlay from './PreviewOverlay'
+import ContinueWatching from './ContinueWatching'
+import ResumePrompt from './ResumePrompt'
+import type { ToastAction } from './Toasts'
 import { revealLabel } from './PreviewPane'
 import { tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
@@ -149,14 +152,27 @@ export default function FileBrowser({
   mount,
   mounts,
   onToast,
+  onOpenMpvGuide,
   navigateTarget,
   onNavigateTargetConsumed,
+  onPlayerStarted,
+  watchRefreshNonce,
 }: {
   mount: Mount
   mounts: Mount[]
-  onToast?: (message: string, tone?: 'ok' | 'error') => void
+  onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
+  // v0.61.0 (Phase 3): mpv 未安装时，播放入口的 Toast 带“查看
+  // 安装指引”——App 把它接到设置页播放器一节。
+  onOpenMpvGuide?: () => void
   navigateTarget?: SearchTarget | null
   onNavigateTargetConsumed?: () => void
+  // v0.60.0: builtin player — App pulls PlayerState at once
+  // after a successful start (the Now Playing strip should
+  // appear immediately, not at the next 1s tick); it ticks
+  // watchRefreshNonce when playback stops so the Continue
+  // Watching list refreshes.
+  onPlayerStarted?: () => void
+  watchRefreshNonce?: number
 }) {
   const nodeKey = (n: Node) => n.ref || n.path
   // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
@@ -294,6 +310,110 @@ export default function FileBrowser({
       cancelled = true
     }
   }, [mount.id])
+  // v0.60.0: 继续观看 (builtin player) — files with saved
+  // progress. Loaded once per mount, again when App reports a
+  // playback stop (watchRefreshNonce), and again whenever the
+  // user returns to the browse page (this component remounts
+  // then, so the mount effect covers it). A failure is silent:
+  // no list, no error box — the section simply does not render.
+  const [watchItems, setWatchItems] = useState<PlayerWatchItem[]>([])
+  const loadWatchList = useCallback(async () => {
+    try {
+      setWatchItems(await api.playerWatchList())
+    } catch {
+      // Silent: ContinueWatching hides on an empty list.
+    }
+  }, [])
+  useEffect(() => {
+    void loadWatchList()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mount.id, watchRefreshNonce])
+
+  // v0.60.0: 断点续播提示 — the file the prompt was opened
+  // for (PlayerResumeInfo carries mount/ref/dirRef/position, so
+  // the prompt's own actions need nothing else). Leaving the
+  // directory dismisses it: the prompt belongs to a file in
+  // this folder, not to the next one the user opens.
+  const [resumePrompt, setResumePrompt] = useState<PlayerResumeInfo | null>(null)
+  useEffect(() => {
+    setResumePrompt(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mount.id, crumbs.length])
+
+  // v0.60.0: builtin player entry points. mpv missing is the
+  // one failure with its own wording (install guidance, not the
+  // raw engine error); every other failure toasts the backend's
+  // own human reason. A successful start tells App to poll
+  // PlayerState at once so the Now Playing strip appears
+  // immediately instead of at the next 1s tick.
+  const handlePlayerError = (e: unknown) => {
+    if (isMpvMissingError(e)) {
+      // mpv missing: the Toast carries the fix, not just the
+      // complaint — "查看安装指引" jumps to the Settings player
+      // section (the guide card there has the install command).
+      onToast?.('没有找到 mpv，请先安装：brew install mpv（mpv.io）', 'error', {
+        label: '查看安装指引',
+        onClick: () => onOpenMpvGuide?.(),
+      })
+    } else {
+      onToast?.(friendlyError(e), 'error')
+    }
+  }
+  const startPlayback = async (n: Node, resume: boolean) => {
+    try {
+      await api.playerPlay(mount.id, nodeKey(n), ref, resume)
+      onPlayerStarted?.()
+    } catch (e) {
+      handlePlayerError(e)
+    }
+  }
+  const playInPlayer = async (n: Node) => {
+    // Ask the backend whether there is a resumable position
+    // first: a position > 30s and > 30s from the end shows the
+    // inline resume prompt; anything else (never watched,
+    // finished, or the lookup failed) plays from the start.
+    try {
+      const info = await api.playerResumeInfo(mount.id, nodeKey(n))
+      if (info && info.position > 30 && info.duration > 0 && info.position < info.duration - 30) {
+        setResumePrompt(info)
+        return
+      }
+    } catch {
+      // No resume info (lookup failed / backend predates the
+      // player): play from the start, never block on it.
+    }
+    await startPlayback(n, false)
+  }
+  const handleResumePlay = async () => {
+    if (!resumePrompt) return
+    const info = resumePrompt
+    setResumePrompt(null)
+    try {
+      await api.playerPlayAt(info.mountId, info.ref, info.dirRef, info.position)
+      onPlayerStarted?.()
+    } catch (e) {
+      handlePlayerError(e)
+    }
+  }
+  const handleResumeRestart = async () => {
+    if (!resumePrompt) return
+    const info = resumePrompt
+    setResumePrompt(null)
+    try {
+      await api.playerPlay(info.mountId, info.ref, info.dirRef, false)
+      onPlayerStarted?.()
+    } catch (e) {
+      handlePlayerError(e)
+    }
+  }
+  const handleWatchPlay = async (item: PlayerWatchItem) => {
+    try {
+      await api.playerPlayAt(item.mountId, item.ref, item.dirRef, item.position)
+      onPlayerStarted?.()
+    } catch (e) {
+      handlePlayerError(e)
+    }
+  }
   // v0.53.0：星星切换的 in-flight 锁（见 toggleFavorite）。
   const favoriteInFlight = useRef<Set<string>>(new Set())
   const toggleFavorite = async (n: Node) => {
@@ -536,12 +656,17 @@ export default function FileBrowser({
   const menuItems = (targets: Node[]): ContextMenuEntry[] => {
     const refs = targets.map(nodeKey)
     const single = targets.length === 1 ? targets[0] : null
+    // v0.60.0: builtin player — a video file is either tier
+    // 'video' (browser-playable) or 'video-unplayable' (mkv et
+    // al.): both play in mpv, which is the point of the player.
+    const canPlayInPlayer = single ? tierOf(single) === 'video' || tierOf(single) === 'video-unplayable' : false
     return buildFileContextMenuItems({
       targets: targets.map((n) => ({ ref: nodeKey(n), name: n.name, isDir: n.isDir })),
       favorite: single ? favoriteRefs.has(nodeKey(single)) : false,
       canRename: mount.caps.canRename,
       canDelete: mount.caps.canDelete,
       supportsVersions: mount.caps.supportsVersions,
+      canPlayInPlayer,
       revealLabel: revealLabel(),
       actions: {
         open: () => {
@@ -553,6 +678,9 @@ export default function FileBrowser({
         },
         preview: () => {
           if (single) openOverlay(single)
+        },
+        playInPlayer: () => {
+          if (single) void playInPlayer(single)
         },
         download: () => void handleBatchDownload(refs),
         copyTo: () => {
@@ -1569,6 +1697,10 @@ export default function FileBrowser({
           </div>
         )}
 
+        {/* v0.60.0: 继续观看 — above the file list, hidden
+            entirely when there is nothing in progress. */}
+        <ContinueWatching items={watchItems} onPlay={(item) => void handleWatchPlay(item)} />
+
         {error ? (
           <div className="error-box">
             {error}
@@ -1626,6 +1758,17 @@ export default function FileBrowser({
           />
         )}
         {batchError && <div className="error-box" style={{ marginTop: 8, fontSize: 13 }}>{batchError}</div>}
+        {/* v0.60.0: 断点续播提示 — bottom of the file list, above
+            the App-level Now Playing strip (which lives outside
+            FileBrowser). */}
+        {resumePrompt && (
+          <ResumePrompt
+            info={resumePrompt}
+            onResume={() => void handleResumePlay()}
+            onRestart={() => void handleResumeRestart()}
+            onDismiss={() => setResumePrompt(null)}
+          />
+        )}
       </div>
       {selected && (
         <Inspector
@@ -1800,12 +1943,15 @@ export default function FileBrowser({
           mount={mount}
           files={overlayFiles}
           index={overlayIdx}
+          dirRef={ref}
           onNavigate={(i) => {
             setOverlayIdx(i)
             setSelected(overlayFiles[i])
           }}
           onClose={() => setOverlayIdx(null)}
           onToast={onToast}
+          onOpenMpvGuide={onOpenMpvGuide}
+          onPlayerStarted={onPlayerStarted}
         />
       )}
     </div>

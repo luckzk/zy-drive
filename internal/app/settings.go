@@ -78,6 +78,13 @@ type Settings struct {
 	// per-mount switches live in each mount's config map
 	// ("search_live"), not here.
 	SearchCrossMountLive bool `json:"searchCrossMountLive"`
+	// Built-in player (v0.60.0): the mpv binary path ("" =
+	// auto-discover: PATH, then the Homebrew locations) and
+	// whether to use mpv's own OSC instead of the ZyDrive
+	// Lua script. Stored as "player.mpv_path" /
+	// "player.builtin_osc".
+	MpvPath          string `json:"mpvPath"`
+	PlayerBuiltinOSC bool   `json:"playerBuiltinOsc"`
 }
 
 // DefaultSettings is what a fresh install (or a missing key) gets.
@@ -100,6 +107,8 @@ func DefaultSettings() Settings {
 		PreviewCacheClearOnExit:  false,
 		MountCacheLimitGB:        5,
 		SearchCrossMountLive:     true,
+		MpvPath:                  "",
+		PlayerBuiltinOSC:         false,
 	}
 }
 
@@ -196,6 +205,12 @@ func (a *App) GetSettings() (Settings, error) {
 	}
 	if v, ok := a.getSetting("search.cross_mount_live"); ok {
 		s.SearchCrossMountLive = v == "1"
+	}
+	if v, ok := a.getSetting("player.mpv_path"); ok {
+		s.MpvPath = v
+	}
+	if v, ok := a.getSetting("player.builtin_osc"); ok {
+		s.PlayerBuiltinOSC = v == "1"
 	}
 	return s, nil
 }
@@ -317,6 +332,13 @@ func (a *App) SaveSettings(s Settings) error {
 		}(),
 		"search.cross_mount_live": func() string {
 			if s.SearchCrossMountLive {
+				return "1"
+			}
+			return "0"
+		}(),
+		"player.mpv_path": s.MpvPath,
+		"player.builtin_osc": func() string {
+			if s.PlayerBuiltinOSC {
 				return "1"
 			}
 			return "0"

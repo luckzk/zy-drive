@@ -417,6 +417,66 @@ func TestMegaDownloadSeek(t *testing.T) {
 	}
 }
 
+// TestMegaOpenReadRange (Phase 3): go-mega fetches each chunk by
+// its own byte range and the download reader seeks at chunk
+// granularity, so a ranged read seeks straight to the offset —
+// including across a 1 MiB chunk boundary — without downloading
+// the prefix. The fake client serves 1 MiB chunks like the
+// library; no HTTP is involved.
+func TestMegaOpenReadRange(t *testing.T) {
+	p := newProvider(newFakeClient())
+	ctx := context.Background()
+	// 2.5 MiB: 3 chunks at the 1 MiB chunk size.
+	size := int64(2<<20 + 512<<10)
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i % 251)
+	}
+	if _, err := p.Upload(ctx, "big.bin", bytes.NewReader(content), size); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	readAll := func(rc io.ReadCloser) []byte {
+		defer rc.Close()
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		return got
+	}
+	// Across the first chunk boundary: offset sits 100 bytes
+	// into the second chunk, the read spans into the third.
+	off := int64(1<<20 + 100)
+	rc, err := p.OpenReadRange(ctx, "big.bin", off, 1<<20)
+	if err != nil {
+		t.Fatalf("OpenReadRange across chunks: %v", err)
+	}
+	if got := readAll(rc); !bytes.Equal(got, content[off:off+1<<20]) {
+		t.Fatalf("across-chunk content mismatch (%d bytes)", len(got))
+	}
+	// Tail truncation: a range running past EOF is cut to the
+	// end of the file, not an error.
+	rc, err = p.OpenReadRange(ctx, "big.bin", size-10, 100)
+	if err != nil {
+		t.Fatalf("OpenReadRange tail: %v", err)
+	}
+	if got := readAll(rc); !bytes.Equal(got, content[size-10:]) {
+		t.Fatalf("tail: got %d bytes, want 10", len(got))
+	}
+	// Out-of-range offsets are errors, not empty streams.
+	for _, o := range []int64{size, size + 100, -1} {
+		if _, err := p.OpenReadRange(ctx, "big.bin", o, 1); err == nil {
+			t.Fatalf("OpenReadRange offset %d must error", o)
+		}
+	}
+	// A folder has no bytes to range over.
+	if err := p.Mkdir(ctx, "dir"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := p.OpenReadRange(ctx, "dir", 0, 1); err == nil {
+		t.Fatal("OpenReadRange of a folder must error")
+	}
+}
+
 func TestMegaSessionExport(t *testing.T) {
 	c := newFakeClient()
 	if err := c.Login("user@mega.test", "password"); err != nil {

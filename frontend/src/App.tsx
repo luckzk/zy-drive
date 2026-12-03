@@ -18,16 +18,17 @@
 // (base curve) via .page-enter, keyed by page; loading states are
 // skeleton blocks shaped like the real content, never "加载中…" text.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, AgentStatus, ExitState, FlushResult, Mount, MountQuota, MountSummary, Settings, Transfer, VolumeStatus } from './mygo'
+import type { Agent, AgentStatus, ExitState, FlushResult, Mount, MountQuota, MountSummary, PlayerState, Settings, Transfer, VolumeStatus } from './mygo'
 import { event as mygoEvent } from 'mygo-runtime'
-import { api, friendlyError } from './api/client'
+import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
 import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
 import FileBrowser, { type SearchTarget } from './components/FileBrowser'
+import NowPlayingBar from './components/NowPlayingBar'
 import TransferDock from './components/TransferDock'
-import ToastHost, { type ToastItem, type ToastTone } from './components/Toasts'
+import ToastHost, { type ToastAction, type ToastItem, type ToastTone } from './components/Toasts'
 import CommandPalette, { type PaletteResult } from './components/CommandPalette'
 import AddMountDialog from './components/AddMountDialog'
 import ExitDialog from './components/ExitDialog'
@@ -97,9 +98,12 @@ export default function App() {
   // (red left edge + icon, never auto-dismisses). Every onToast
   // prop in the tree takes the same (message, tone?) signature, so
   // failure call sites pass 'error' and success sites stay as-is.
-  const pushToast = useCallback((message: string, tone?: ToastTone) => {
+  // v0.61.0: optional third arg is one action button on the toast
+  // ("查看安装指引" jumps to the Settings player section); call
+  // sites that don't need it pass nothing, as before.
+  const pushToast = useCallback((message: string, tone?: ToastTone, action?: ToastAction) => {
     const id = ++toastId.current
-    setToasts((prev) => [...prev.slice(-2), { id, message, tone: tone ?? 'ok' }])
+    setToasts((prev) => [...prev.slice(-2), { id, message, tone: tone ?? 'ok', action }])
   }, [])
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -133,6 +137,78 @@ export default function App() {
     const t = setInterval(() => void loadVolumeStatus(), 2000)
     return () => clearInterval(t)
   }, [loadVolumeStatus])
+
+  // v0.60.0: builtin player state (mpv-player-design §10).
+  // Active: poll every 1s (position/duration for the Now Playing
+  // strip). Inactive: poll every 5s, so a mpv window closed from
+  // the outside is noticed and the strip disappears. A failed
+  // poll is silent (same style as loadVolumeStatus above: no
+  // backend in the dev shell must never toast). When active flips
+  // true → false and the user did NOT press Stop, the player
+  // exited on its own (window closed / mpv quit) — one plain
+  // Toast, never a red error. playerStopNonce ticks on every
+  // such stop so FileBrowser refreshes Continue Watching.
+  const [playerState, setPlayerState] = useState<PlayerState | null>(null)
+  const [playerStopNonce, setPlayerStopNonce] = useState(0)
+  const playerActiveRef = useRef(false)
+  const playerStopExpectedRef = useRef(false)
+  const pollPlayerState = useCallback(async () => {
+    try {
+      const st = await api.playerState()
+      const wasActive = playerActiveRef.current
+      playerActiveRef.current = st.active
+      if (wasActive && !st.active) {
+        setPlayerStopNonce((n) => n + 1)
+        if (!playerStopExpectedRef.current) {
+          // The player exited on its own: say why, not just
+          // "exited". A crash (backend words it "mpv 意外退出…")
+          // is an error Toast that stays; a window the user
+          // closed is the plain line it always was.
+          const reason = st.exitReason ?? ''
+          if (reason && isPlayerCrashExit(reason)) {
+            pushToast(reason, 'error')
+          } else if (reason) {
+            pushToast(reason)
+          } else {
+            pushToast('播放器已退出')
+          }
+        }
+        playerStopExpectedRef.current = false
+      }
+      setPlayerState(st)
+    } catch {
+      // 没接上后端时不报错、不清旧状态。
+    }
+  }, [pushToast])
+  const playerActive = playerState?.active ?? false
+  useEffect(() => {
+    void pollPlayerState()
+    const t = setInterval(() => void pollPlayerState(), playerActive ? 1000 : 5000)
+    return () => clearInterval(t)
+  }, [playerActive, pollPlayerState])
+  // A successful playerPlay / playerPlayAt pulls state at once
+  // (the strip should appear immediately, not at the next tick).
+  const handlePlayerStarted = useCallback(() => {
+    void pollPlayerState()
+  }, [pollPlayerState])
+  const handleBringToFront = useCallback(async () => {
+    try {
+      await api.playerBringToFront()
+    } catch {
+      pushToast('没能把视频窗口带到前面，请在 Dock 里点一下 mpv 窗口。', 'error')
+    }
+  }, [pushToast])
+  const handlePlayerStop = useCallback(async () => {
+    playerStopExpectedRef.current = true
+    try {
+      await api.playerStop()
+    } catch (e) {
+      playerStopExpectedRef.current = false
+      pushToast(friendlyError(e), 'error')
+      return
+    }
+    void pollPlayerState()
+  }, [pushToast, pollPlayerState])
 
   // v0.19.0：退出 dirty 对话框。触发源是 Go 侧的退出拦截
   // （mygo 事件 "zydrive:exit-request"，见 ExitDialog.tsx 头注；
@@ -769,8 +845,11 @@ export default function App() {
                     mount={activeMount}
                     mounts={mounts}
                     onToast={pushToast}
+                    onOpenMpvGuide={() => openSettingsTab('player')}
                     navigateTarget={searchTarget}
                     onNavigateTargetConsumed={() => setSearchTarget(null)}
+                    onPlayerStarted={handlePlayerStarted}
+                    watchRefreshNonce={playerStopNonce}
                   />
                 ) : null}
               </>
@@ -840,6 +919,13 @@ export default function App() {
               </div>
             )}
           </div>
+          {/* v0.60.0: Now Playing strip — bottom of the browse
+              page only, only while something is playing. It sits
+              under the page content (outside FileBrowser, so the
+              ResumePrompt inside the file list stays above it). */}
+          {page === 'browse' && playerState?.active && (
+            <NowPlayingBar state={playerState} onBringToFront={() => void handleBringToFront()} onStop={() => void handlePlayerStop()} />
+          )}
         </main>
       </div>
 

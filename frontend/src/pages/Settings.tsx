@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Settings — sections: 通用 / 网络 / 网盘 / 同步默认 / 缓存 / Agent / 关于.
+// Settings — sections: 通用 / 网络 / 网盘 / 同步默认 / 播放器 / 缓存 / Agent / 关于.
 // The Agent section: add / edit / delete / test connection /
 // set-default, plus the API token field and the encrypted bundle
 // export (V0.9.0); the other sections are new in V0.3.
@@ -23,7 +23,7 @@
 // （tokens.css），否则每次回切都会重播。加载态是 skeleton 块
 // （no "加载中…" text, no spinner）。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, CacheInfo, Mount, MountEntryStatus, MountQuota, ProxyEntry, Settings, SystemProxyInfo, VersionInfo, VolumeStatus } from '../mygo'
+import type { Agent, CacheInfo, Mount, MountEntryStatus, MountQuota, PlayerMpvStatus, ProxyEntry, Settings, SystemProxyInfo, VersionInfo, VolumeStatus } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatTime, isOAuthProvider, mountStatusLabel, newId, providerLabel } from '../lib/format'
 import { t, type Lang } from '../lib/i18n'
@@ -33,7 +33,7 @@ import Segmented from '../components/Segmented'
 import SearchableSelect from '../components/SearchableSelect'
 import { IconCheck, IconPencil, IconRefresh, IconRotate, IconTrash, SectionIcon } from '../components/icons'
 
-export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy'
+export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy' | 'player'
 
 // SectionHead — one Settings section's title row: flat-color-icons
 // glyph + 18px title (weight stays 400) + one-line description,
@@ -294,6 +294,41 @@ export default function SettingsPage({
   const downloadDirRef = useRef<HTMLInputElement | null>(null)
   const proxyHttpRef = useRef<HTMLInputElement | null>(null)
   const proxySocks5Ref = useRef<HTMLInputElement | null>(null)
+  // v0.60.0: mpv 路径输入框（播放器节），与下载文件夹同款
+  // 非受控 + 离开时提交。
+  const mpvPathRef = useRef<HTMLInputElement | null>(null)
+
+  // v0.61.0 (Phase 3): mpv 安装状态（播放器节指引卡）——切进
+  // 播放器一节就检测一次；“重新检测”调既有的
+  // PlayerMpvStatus，后端每次都重新找 mpv，所以装好后再点
+  // 就能认出来。mpvCopied 是安装命令的复制反馈，检测时清掉。
+  const [mpvStatus, setMpvStatus] = useState<PlayerMpvStatus | null>(null)
+  const [mpvStatusError, setMpvStatusError] = useState<string | null>(null)
+  const [mpvChecking, setMpvChecking] = useState(false)
+  const [mpvCopied, setMpvCopied] = useState(false)
+  const loadMpvStatus = useCallback(async () => {
+    setMpvChecking(true)
+    setMpvCopied(false)
+    try {
+      const st = await api.playerMpvStatus()
+      if (!st) throw new Error('后端没有返回 mpv 状态。')
+      setMpvStatus(st)
+      setMpvStatusError(null)
+    } catch (e) {
+      setMpvStatus(null)
+      setMpvStatusError(friendlyError(e))
+    } finally {
+      setMpvChecking(false)
+    }
+  }, [])
+  const copyMpvInstallCommand = async () => {
+    try {
+      await navigator.clipboard.writeText('brew install mpv')
+      setMpvCopied(true)
+    } catch {
+      onToast?.('复制失败：浏览器不允许访问剪贴板。', 'error')
+    }
+  }
 
   // v0.54.0: 数字输入框的 blur 提交——只解析，不在这里另写
   // 一套范围校验：Number('') = 0、非法字符 = NaN，都会被
@@ -318,6 +353,27 @@ export default function SettingsPage({
     const v = downloadDirRef.current?.value ?? cur.downloadDir
     if (v === cur.downloadDir) return
     void saveFields({ downloadDir: v })
+  }
+
+  // v0.60.0: mpv 路径的 blur 提交（播放器节）——没改过不存；
+  // 失败时 saveFields 已把 saved 弹回，key 变化让输入框自动
+  // 回到旧内容（与 commitDownloadDir 同款）。保存成功后重新
+  // 检测 mpv：填了正确的路径，指引卡立刻变成“已找到”。
+  const commitMpvPath = () => {
+    const cur = savedRef.current
+    if (!cur) return
+    const v = mpvPathRef.current?.value ?? cur.mpvPath ?? ''
+    if (v === (cur.mpvPath ?? '')) return
+    void saveFields({ mpvPath: v }).then((ok) => {
+      if (ok) void loadMpvStatus()
+    })
+  }
+
+  // v0.60.0: "使用 mpv 自带控制条"开关——点下即存；保存失败
+  // 时 saveFields 把 saved 弹回旧值，开关读 saved 所以自动
+  // 复位（与 changeSearchLive 同款，只是复位由 saved 驱动）。
+  const changePlayerBuiltinOsc = (next: boolean) => {
+    void saveFields({ playerBuiltinOsc: next })
   }
 
   const commitProxyAddresses = () => {
@@ -567,6 +623,11 @@ export default function SettingsPage({
         syncDeleteDefault: s.syncDeleteDefault ?? false,
         syncDeleteGateMaxCount: s.syncDeleteGateMaxCount ?? 20,
         syncDeleteGateMaxPercent: s.syncDeleteGateMaxPercent ?? 10,
+        // v0.60.0 player fields: same stale-backend fallback —
+        // an old backend that omits them reads as "auto mpv +
+        // ZyDrive OSC", which is the shipped default.
+        mpvPath: s.mpvPath ?? '',
+        playerBuiltinOsc: s.playerBuiltinOsc ?? false,
       }
       savedRef.current = loaded
       setSaved(loaded)
@@ -1238,7 +1299,7 @@ export default function SettingsPage({
   }
 
   // ---- 顶栏 tabs（Drime 式，v0.17.0） ----
-  // 十节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
+  // 十一节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
   // 新内容按移动方向滑入（向右切：从右侧进；向左切：从左侧进），
   // 旧内容向反方向滑出；transform + opacity，350ms，40px，基础曲线
   // （220ms 太快看不到过渡，v0.17.1 放慢加长）。
@@ -1252,6 +1313,7 @@ export default function SettingsPage({
     { id: 'proxy', label: '代理' },
     { id: 'drives', label: t(lang, 'drives') },
     { id: 'sync', label: t(lang, 'syncDefaults') },
+    { id: 'player', label: '播放器' },
     { id: 'cache', label: '缓存' },
     { id: 'mount', label: '挂载' },
     { id: 'agent', label: t(lang, 'agent') },
@@ -1269,6 +1331,12 @@ export default function SettingsPage({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTab])
+  // v0.61.0 (Phase 3): 切进播放器一节就检测一次 mpv 是否装好，
+  // 指引卡按检测结果出；切走不检测（检测只是给这张卡看的）。
+  useEffect(() => {
+    if (activeTab !== 'player') return
+    void loadMpvStatus()
+  }, [activeTab, loadMpvStatus])
   const [leavingTab, setLeavingTab] = useState<SettingsSection | null>(null)
   const [slideDir, setSlideDir] = useState<'left' | 'right'>('right')
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1297,14 +1365,14 @@ export default function SettingsPage({
   return (
     <div className="settings-page">
       <h1 style={{ marginTop: 0 }}>{t(lang, 'settings')}</h1>
-      {/* v0.54.0：全页即时保存的规则写在页顶（十节共用，改了就
+      {/* v0.54.0：全页即时保存的规则写在页顶（十一节共用，改了就
           自动保存，各节互不影响；点选类点下即存，输入框离开时存）。 */}
       <p className="muted" style={{ margin: '0 0 12px' }}>
         本页没有保存按钮：所有设置改了就自动保存，各节互不影响。点选类（开关、分段选择）点下即存；输入框在离开输入框时保存；保存失败时控件会弹回原来的值，原因在右上角提示。
       </p>
       {settingsError && <div className="error-box">{settingsError}</div>}
 
-      {/* 顶栏 tabs（Drime 式 pill 组）：十节按原顺序排；切 tab 只换
+      {/* 顶栏 tabs（Drime 式 pill 组）：十一节按原顺序排；切 tab 只换
           下面一节的内容，节内行为（保存/测试/清理/Agent 操作）原样不动。 */}
       <div className="settings-tabs" role="tablist" aria-label="设置分类">
         {TABS.map((tb) => (
@@ -2021,6 +2089,96 @@ export default function SettingsPage({
                   key={`sync-gate-percent-${saved.syncDeleteGateMaxPercent}`}
                   defaultValue={saved.syncDeleteGateMaxPercent}
                   onBlur={(e) => commitNumber('syncDeleteGateMaxPercent', e.target.value, e.target)}
+                />
+              }
+            />
+          </>
+        )}
+        </section>
+      </div>
+
+      {/* ---- 播放器（v0.60.0：内置播放器，mpv 子进程） ---- */}
+      <div
+        className={panelClass('player')}
+        role="tabpanel"
+        id="settings-panel-player"
+        aria-labelledby="settings-tab-player"
+        aria-hidden={activeTab !== 'player'}
+      >
+        <section className="settings-card">
+        <SectionHead section="player" title="播放器" desc="内置播放器用 mpv 播视频：mkv 这类浏览器打不开的格式也能播。画面在 mpv 自己的窗口里，控制条画在画面上；ZyDrive 窗口只留一条正在播放条。" />
+        {settingsLoading || !saved ? (
+          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载播放器设置">
+            <Skeleton height={36} width="60%" />
+            <Skeleton height={36} width="40%" />
+          </div>
+        ) : (
+          <>
+            {/* v0.61.0 (Phase 3): mpv 未安装指引卡 —— 检测中（首次
+                还没结果）先不画，等结果来了再按装没装出卡；装好
+                的是 success-box 一行确认，没装的是 notice-box
+                指引卡：mpv 是什么、安装命令（一键复制）、装好后
+                怎么认（路径留空自动找 + 点重新检测），以及自带
+                控制条开关只是装好后的兜底。 */}
+            {mpvChecking && !mpvStatus && !mpvStatusError ? null : mpvStatus?.installed ? (
+              <div className="success-box" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  已找到 mpv{mpvStatus.version ? ` ${mpvStatus.version}` : ''}{mpvStatus.path ? `（${mpvStatus.path}）` : ''}，内置播放器可用。
+                </span>
+                <button className="btn" type="button" disabled={mpvChecking} onClick={() => void loadMpvStatus()}>
+                  {mpvChecking ? '检测中…' : '重新检测'}
+                </button>
+              </div>
+            ) : (
+              <div className="notice-box">
+                <div style={{ fontWeight: 600, color: 'var(--ink)', marginBottom: 6 }}>
+                  {mpvStatusError ? '没能检测到 mpv' : '还没有装 mpv'}
+                </div>
+                {mpvStatusError ? (
+                  <p style={{ margin: '0 0 8px' }}>{mpvStatusError}</p>
+                ) : (
+                  <>
+                    <p style={{ margin: '0 0 8px' }}>
+                      内置播放器用 mpv 播视频：mpv 是一个免费开源的播放器，ZyDrive 调它来播 mkv 这类浏览器打不开的格式。画面在 mpv 自己的窗口里，控制条画在画面上。
+                    </p>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 8px', flexWrap: 'wrap' }}>
+                      <span>macOS：</span>
+                      <code style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', background: 'rgba(0,0,0,0.06)', padding: '2px 6px', borderRadius: 4 }}>brew install mpv</code>
+                      <button className="btn" type="button" onClick={() => void copyMpvInstallCommand()}>
+                        {mpvCopied ? '已复制 ✓' : '复制'}
+                      </button>
+                    </div>
+                    <p style={{ margin: '0 0 8px' }}>Linux：sudo apt install mpv（官网 mpv.io）。</p>
+                    <p style={{ margin: '0 0 8px' }}>
+                      装好后：上面“mpv 路径”留空就能自动找到；装在非标准位置就把完整路径填进去，再点“重新检测”，看到“已找到 mpv”就能播了。暂时不想装也可以先用文件预览看能播的格式；下面“使用 mpv 自带控制条”这个开关只在装好 mpv 后才生效，是 ZyDrive 自研控制条出问题时的兜底。
+                    </p>
+                  </>
+                )}
+                <button className="btn" type="button" disabled={mpvChecking} onClick={() => void loadMpvStatus()}>
+                  {mpvChecking ? '检测中…' : '重新检测'}
+                </button>
+              </div>
+            )}
+            <Row title="mpv 路径" desc="留空自动查找：mpv、/opt/homebrew/bin/mpv、/usr/local/bin/mpv。没装 mpv 时播放会提示安装（brew install mpv）。离开输入框后自动保存。">
+              <input
+                className="input"
+                ref={mpvPathRef}
+                key={`mpv-path-${saved.mpvPath ?? ''}`}
+                defaultValue={saved.mpvPath ?? ''}
+                onBlur={() => commitMpvPath()}
+                placeholder="留空自动查找"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </Row>
+            <Row
+              title="使用 mpv 自带控制条"
+              desc="开则不用 ZyDrive 自研控制条，只有基础播放控制；脚本出问题时的兜底。"
+              control={
+                <Switch
+                  checked={saved.playerBuiltinOsc ?? false}
+                  onChange={(next) => changePlayerBuiltinOsc(next)}
+                  label="使用 mpv 自带控制条"
                 />
               }
             />

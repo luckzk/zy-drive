@@ -57,6 +57,12 @@ type mockPcloud struct {
 	// directHost is the host getfilelink advertises (the test
 	// server's own host, so the link is fetchable).
 	directHost string
+	// seenRange records the last Range header the direct link
+	// received (Phase 3); ignoreRange makes /d/ answer 200 with
+	// the whole file even when a Range was sent, so the driver
+	// must reject the response instead of streaming byte 0.
+	seenRange   string
+	ignoreRange bool
 }
 
 func newMockPcloud() *mockPcloud {
@@ -276,9 +282,26 @@ func (m *mockPcloud) handleDirect(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/d/"), 10, 64)
 	m.mu.Lock()
 	e, ok := m.entries[id]
+	if rg := r.Header.Get("Range"); rg != "" {
+		m.seenRange = rg
+	}
+	ignore := m.ignoreRange
 	m.mu.Unlock()
 	if !ok || e.isFolder {
 		m.writeErr(w, 2005, "File not found.")
+		return
+	}
+	if rg := r.Header.Get("Range"); rg != "" && !ignore {
+		var start, end int64
+		if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start || end >= int64(len(e.content)) {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(e.content)))
+		w.Header().Set("Content-Length", strconv.Itoa(int(end-start+1)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(e.content[start : end+1])
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -598,6 +621,74 @@ func TestPcloudQuota(t *testing.T) {
 	}
 	if used != 5_000_000_000 || total != 20_000_000_000 {
 		t.Fatalf("Quota: got (%d, %d), want (5000000000, 20000000000)", used, total)
+	}
+}
+
+// TestPcloudOpenReadRange (Phase 3): the getfilelink direct
+// URL must receive exactly `Range: bytes=<offset>-<end>`,
+// answer 206 with that slice, and the driver must reject a 200
+// (Range ignored) instead of streaming byte 0 as offset.
+func TestPcloudOpenReadRange(t *testing.T) {
+	mock := newMockPcloud()
+	content := make([]byte, 64)
+	for i := range content {
+		content[i] = byte(i)
+	}
+	mock.addEntry("range.bin", false, 0, content)
+	mock.addEntry("dir", true, 0, nil)
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	readAll := func(rc io.ReadCloser) []byte {
+		defer rc.Close()
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		return got
+	}
+	// Middle segment: the header must name the exact byte range.
+	rc, err := p.OpenReadRange(ctx, "range.bin", 10, 20)
+	if err != nil {
+		t.Fatalf("OpenReadRange middle: %v", err)
+	}
+	if mock.seenRange != "bytes=10-29" {
+		t.Fatalf("Range header: got %q, want %q", mock.seenRange, "bytes=10-29")
+	}
+	if got := readAll(rc); !bytes.Equal(got, content[10:30]) {
+		t.Fatalf("middle: got %d bytes %v, want content[10:30]", len(got), got[:min(8, len(got))])
+	}
+	// Tail truncation: a range running past EOF is cut to the
+	// end of the file, and the header is clamped to match.
+	rc, err = p.OpenReadRange(ctx, "range.bin", 60, 100)
+	if err != nil {
+		t.Fatalf("OpenReadRange tail: %v", err)
+	}
+	if mock.seenRange != "bytes=60-63" {
+		t.Fatalf("Range header (tail): got %q, want %q", mock.seenRange, "bytes=60-63")
+	}
+	if got := readAll(rc); !bytes.Equal(got, content[60:]) {
+		t.Fatalf("tail: got %v, want content[60:]", got)
+	}
+	// Out-of-range offsets are errors, not empty streams.
+	for _, off := range []int64{64, 100, -1} {
+		if _, err := p.OpenReadRange(ctx, "range.bin", off, 1); err == nil {
+			t.Fatalf("OpenReadRange offset %d must error", off)
+		}
+	}
+	// A folder has no bytes to range over.
+	if _, err := p.OpenReadRange(ctx, "dir", 0, 1); err == nil {
+		t.Fatal("OpenReadRange of a folder must error")
+	}
+	// Upstream ignores Range (200 with the whole file): the
+	// driver must error, not stream byte 0 as if it were
+	// offset 10.
+	mock.ignoreRange = true
+	if _, err := p.OpenReadRange(ctx, "range.bin", 10, 20); err == nil {
+		t.Fatal("OpenReadRange with a 200 (Range ignored) must error")
+	}
+	if mock.seenRange != "bytes=10-29" {
+		t.Fatalf("Range header (ignored): got %q, want %q", mock.seenRange, "bytes=10-29")
 	}
 }
 

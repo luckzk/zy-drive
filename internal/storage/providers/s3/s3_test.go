@@ -118,6 +118,12 @@ type fakeS3 struct {
 	// defaults.
 	lastPutContentType  string
 	lastPutStorageClass string
+	// Range fixtures (OpenReadRange tests): lastRange records the
+	// Range header of the most recent GetObject; ignoreRange
+	// makes it answer 200 with the whole body, like a server
+	// that does not honour Range.
+	lastRange   string
+	ignoreRange bool
 }
 
 func newFakeS3() *fakeS3 {
@@ -425,17 +431,52 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Lock()
 		data, ok := f.objects[key]
+		ignoreRange := f.ignoreRange
 		f.mu.Unlock()
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		f.mu.Lock()
+		f.lastRange = serveRange(w, r, data, ignoreRange)
+		f.mu.Unlock()
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// serveRange answers a GetObject with HTTP Range support and
+// returns the Range header the client sent ("" when it sent
+// none). With ignoreRange the whole body is answered with 200,
+// like a server that does not honour Range. A start past the end
+// is 416 with "bytes */<total>"; an end past the end is clamped
+// to the last byte.
+func serveRange(w http.ResponseWriter, r *http.Request, content []byte, ignoreRange bool) string {
+	rangeHeader := r.Header.Get("Range")
+	if ignoreRange || rangeHeader == "" {
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content)
+		return rangeHeader
+	}
+	var start, end int64
+	if _, err := fmt.Sscanf(rangeHeader, "bytes=%d-%d", &start, &end); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return rangeHeader
+	}
+	if start >= int64(len(content)) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(content)))
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return rangeHeader
+	}
+	if end >= int64(len(content)) {
+		end = int64(len(content)) - 1
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(content)))
+	w.Header().Set("Content-Length", strconv.Itoa(int(end-start+1)))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(content[start : end+1])
+	return rangeHeader
 }
 
 func (f *fakeS3) partPUTCount() int {

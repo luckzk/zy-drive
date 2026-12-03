@@ -739,6 +739,116 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	return resp.Body, nil
 }
 
+// OpenReadRange implements storage.RangedReader (Phase 3): the
+// API hop carries the Range header, and the manual 302 follow to
+// the presigned R2 URL carries it again on the final GET — the
+// presigned URL signs only the method, so adding Range is the
+// standard approach and R2 honours it. A 200 (Range ignored) is
+// an error, never a stream of byte 0 — the preview proxy falls
+// back to OpenRead + discard on error, so the read stays
+// correct, just slower. No Bearer token ever reaches the R2 hop:
+// downloadClient shares the host-gated auth transport, like
+// OpenRead.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	id, err := p.resolve(ctx, ref)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	e, err := p.getModel(ctx, "OpenReadRange", id)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	if e.Type == "folder" {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drime: %s is a folder, not a file", ref))
+	}
+	size := e.FileSize
+	if offset < 0 || offset >= size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drime: offset %d out of range for size %d", offset, size))
+	}
+	if length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drime: length %d must be positive", length))
+	}
+	if offset+length > size {
+		length = size - offset
+	}
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	u := fmt.Sprintf("%s/file-entries/%d", p.apiBase, id)
+	req, err := p.newRequest(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	req.Header.Set("Range", rangeHeader)
+	resp, err := p.openReadAPI.Do(ctx, req)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	if isRedirect(resp.StatusCode) {
+		loc := resp.Header.Get("Location")
+		resp.Body.Close()
+		if loc == "" {
+			return nil, p.wrap("OpenReadRange", fmt.Errorf("drime: download redirect without Location"))
+		}
+		locURL, err := resp.Request.URL.Parse(loc)
+		if err != nil {
+			return nil, p.wrap("OpenReadRange", err)
+		}
+		req2, err := http.NewRequestWithContext(ctx, http.MethodGet, locURL.String(), nil)
+		if err != nil {
+			return nil, p.wrap("OpenReadRange", err)
+		}
+		req2.Header.Set("Range", rangeHeader)
+		resp2, err := p.downloadClient.Do(req2)
+		if err != nil {
+			return nil, p.wrap("OpenReadRange", err)
+		}
+		if resp2.StatusCode != http.StatusPartialContent {
+			defer resp2.Body.Close()
+			return nil, p.wrap("OpenReadRange", fmt.Errorf("drime: ranged download http %d (server ignored Range?)", resp2.StatusCode))
+		}
+		if err := checkPartialRange(resp2, offset, length); err != nil {
+			_ = resp2.Body.Close()
+			return nil, p.wrap("OpenReadRange", err)
+		}
+		return struct {
+			io.Reader
+			io.Closer
+		}{io.LimitReader(resp2.Body, length), resp2.Body}, nil
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		defer resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("drime: ranged download http %d (server ignored Range?)", resp.StatusCode))
+	}
+	if err := checkPartialRange(resp, offset, length); err != nil {
+		_ = resp.Body.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(resp.Body, length), resp.Body}, nil
+}
+
+// checkPartialRange verifies a 206 response really covers the
+// requested byte range: the Content-Range header, when present,
+// must start at offset and end at offset+length-1. A 206 without
+// the header is trusted on its status alone.
+func checkPartialRange(resp *http.Response, offset, length int64) error {
+	cr := resp.Header.Get("Content-Range")
+	if cr == "" {
+		return nil
+	}
+	var start, end, total int64
+	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return fmt.Errorf("drime: bad Content-Range %q", cr)
+	}
+	if start != offset || end != offset+length-1 {
+		return fmt.Errorf("drime: Content-Range %q does not cover bytes %d-%d", cr, offset, offset+length-1)
+	}
+	return nil
+}
+
+var _ storage.RangedReader = (*Provider)(nil)
+
 // isRedirect reports whether status is a redirect carrying a
 // Location to follow.
 func isRedirect(status int) bool {

@@ -92,6 +92,12 @@ type mockFS struct {
 	// page 1 the call carrying the cursor, and so on. It takes
 	// precedence over listLinksOverride.
 	listLinksPages [][]map[string]any
+	// Range fixtures (OpenReadRange tests): lastRange records the
+	// Range header of the most recent /2/files/download;
+	// ignoreRange makes it answer 200 with the whole body, like
+	// a server that does not honour Range.
+	lastRange   string
+	ignoreRange bool
 }
 
 func newMockFS() *mockFS {
@@ -193,6 +199,39 @@ func writeErr(w http.ResponseWriter, status int, summary string) {
 	writeJSON(w, map[string]any{"error_summary": summary})
 }
 
+// serveRange answers a file download with HTTP Range support and
+// returns the Range header the client sent ("" when it sent
+// none). With ignoreRange the whole body is answered with 200,
+// like a server that does not honour Range. A start past the end
+// is 416 with "bytes */<total>"; an end past the end is clamped
+// to the last byte.
+func serveRange(w http.ResponseWriter, r *http.Request, content []byte, ignoreRange bool) string {
+	rangeHeader := r.Header.Get("Range")
+	if ignoreRange || rangeHeader == "" {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content)
+		return rangeHeader
+	}
+	var start, end int64
+	if _, err := fmt.Sscanf(rangeHeader, "bytes=%d-%d", &start, &end); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return rangeHeader
+	}
+	if start >= int64(len(content)) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(content)))
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return rangeHeader
+	}
+	if end >= int64(len(content)) {
+		end = int64(len(content)) - 1
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(content)))
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(content[start : end+1])
+	return rangeHeader
+}
+
 // writeLookupErr answers a session lookup failure the way
 // Dropbox does: a 409 whose error object is the flat
 // UploadSessionLookupError union ({".tag": tag}).
@@ -276,7 +315,7 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Dropbox-API-Result", `{"name":"x"}`)
-		_, _ = w.Write(data)
+		m.lastRange = serveRange(w, r, data, m.ignoreRange)
 	case "/2/files/list_revisions":
 		// The real API answers newest first and pages by
 		// revision: limit per page, has_more, and before_rev

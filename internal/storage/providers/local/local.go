@@ -30,6 +30,9 @@ type Provider struct {
 	root string
 }
 
+var _ storage.Provider = (*Provider)(nil)
+var _ storage.RangedReader = (*Provider)(nil)
+
 // New builds a local provider rooted at cfg.Extra["root"] (default ".").
 func New(cfg storage.Config) (storage.Provider, error) {
 	root := cfg.Extra["root"]
@@ -167,6 +170,38 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 		return nil, p.wrap("OpenRead", err)
 	}
 	return f, nil
+}
+
+// OpenReadRange implements storage.RangedReader: it seeks to
+// offset and serves at most length bytes. offset < 0 or
+// offset >= size is an error; a range running past EOF is
+// truncated to the end of the file, not an error.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	full, err := p.resolve(ref)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	if offset < 0 || offset >= info.Size() {
+		_ = f.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("offset %d out of range for size %d", offset, info.Size()))
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(f, length), f}, nil
 }
 
 // Upload writes a file, creating parent directories as needed.

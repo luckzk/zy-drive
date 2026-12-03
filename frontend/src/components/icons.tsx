@@ -85,6 +85,19 @@ export function IconCheck({ size = 16 }: { size?: number }) {
   return <Icon icon={checkmarkIcon} width={size} height={size} aria-hidden="true" />
 }
 
+// v0.60.0: builtin player — the play triangle for the
+// PreviewOverlay top bar (neutral line chrome, same family as
+// IconDownloadLine: white on the dark bar, currentColor) and
+// the player Settings section glyph. The flat-color-icons set
+// has no play glyph, so it is drawn here.
+export function IconPlay({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M7 4.5v15l13-7.5z" />
+    </svg>
+  )
+}
+
 // v0.54.0: error Toast 的红色感叹号（线条图标，与 IconDatabase
 // 等同款 stroke 画法；flat-color-icons 里没有合适的错误图标）。
 export function IconAlert({ size = 16 }: { size?: number }) {
@@ -106,11 +119,12 @@ export function IconAlert({ size = 16 }: { size?: number }) {
 // likewise uses a neutral line database cylinder (IconDatabase),
 // mount a neutral line hard drive (IconHardDrive), proxy a
 // neutral line pass-through glyph (IconProxy, v0.29.0).
-export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'search' | 'proxy'; size?: number }) {
+export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'search' | 'proxy' | 'player'; size?: number }) {
   if (section === 'network') return <IconGlobe size={size} />
   if (section === 'cache') return <IconDatabase size={size} />
   if (section === 'mount') return <IconHardDrive size={size} />
   if (section === 'proxy') return <IconProxy size={size} />
+  if (section === 'player') return <IconPlay size={size} />
   const data =
     section === 'general'
       ? settingsIcon

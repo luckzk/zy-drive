@@ -57,6 +57,9 @@ type Provider struct {
 	resumeLocks map[string]*sync.Mutex
 }
 
+// OpenReadRange implements storage.RangedReader (Phase 3).
+var _ storage.RangedReader = (*Provider)(nil)
+
 // NewClient builds an *s3.Client from cfg without requiring a
 // bucket: ListBuckets is a service-level call (no bucket in the
 // request), so the add-mount wizard's bucket refresh uses this
@@ -241,6 +244,79 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 		return nil, p.wrap("OpenRead", err)
 	}
 	return out.Body, nil
+}
+
+// OpenReadRange implements storage.RangedReader: exactly
+// [offset, offset+length) bytes of the object, via the SDK
+// GetObject with a Range input. Range is not one of the SigV4
+// signed headers, so it rides on the normal signed request
+// unchanged — the presign path (PresignedURL/DirectURL) signs
+// only method, host and query, and a ranged presigned GET would
+// work the same way, but OpenReadRange reuses the SDK client
+// (auth, retry, proxy) instead of minting a URL. The size comes
+// from a HeadObject first, so the bounds check and the
+// end-of-file clamp are exact. A missing Content-Range on the
+// response (server ignored Range and answered 200) or a
+// Content-Range that does not start at offset is an error, never
+// a misaligned stream.
+func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length <= 0 {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("s3: invalid range offset=%d length=%d", offset, length))
+	}
+	key := p.key(ref)
+	head, err := p.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(p.bucket), Key: aws.String(key),
+	})
+	if err != nil {
+		if isNotFound(err) {
+			return nil, &storage.ProviderError{Op: "OpenReadRange", Provider: "s3",
+				Err: fmt.Errorf("object not found: %s: %w", ref, storage.ErrNotFound)}
+		}
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	size := aws.ToInt64(head.ContentLength)
+	if offset >= size {
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("s3: range offset %d beyond object size %d", offset, size))
+	}
+	if length > size-offset {
+		length = size - offset
+	}
+	out, err := p.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(p.bucket), Key: aws.String(key),
+		Range: aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)),
+	})
+	if err != nil {
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	if out.ContentRange == nil {
+		defer out.Body.Close()
+		return nil, p.wrap("OpenReadRange", fmt.Errorf("s3: ranged download returned no Content-Range (server ignored Range)"))
+	}
+	if err := checkContentRange(aws.ToString(out.ContentRange), offset, length); err != nil {
+		defer out.Body.Close()
+		return nil, p.wrap("OpenReadRange", err)
+	}
+	return out.Body, nil
+}
+
+// checkContentRange validates a "bytes <start>-<end>/<total>"
+// Content-Range against the range that was asked for: the server
+// must start exactly at offset and must not return more than
+// length bytes (fewer is the end-of-file truncation). A missing
+// or unparsable header is an error — a 206 without it cannot be
+// trusted to be the requested slice.
+func checkContentRange(v string, offset, length int64) error {
+	var start, end, total int64
+	if _, err := fmt.Sscanf(v, "bytes %d-%d/%d", &start, &end, &total); err != nil {
+		return fmt.Errorf("invalid Content-Range %q", v)
+	}
+	if start != offset {
+		return fmt.Errorf("Content-Range starts at %d, want %d", start, offset)
+	}
+	if end < start || end-start+1 > length {
+		return fmt.Errorf("Content-Range %q returns %d bytes, want at most %d", v, end-start+1, length)
+	}
+	return nil
 }
 
 // DirectURL implements storage.DirectURLer: a short-lived (15

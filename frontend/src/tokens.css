@@ -127,6 +127,10 @@ button {
 }
 .btn:hover { background: var(--card); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+/* v0.60.0: 无边框幽灵按钮（原型 v3 的 .btn.ghost）——续播提示
+   里的 ✕，与它在同一行的实心按钮区分开。 */
+.btn-ghost { border: none; background: transparent; color: inherit; padding: 8px 6px; }
+.btn-ghost:hover { background: transparent; opacity: 0.6; }
 .btn-danger {
   background: var(--paper);
   color: var(--danger);
@@ -763,6 +767,14 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   animation: rise-sm 300ms var(--ease) backwards;
 }
 .toast .toast-msg { flex: 1; min-width: 0; word-break: break-word; }
+/* v0.61.0: Toast 里的动作按钮（“查看安装指引”）——下划线 +
+   加粗，像链接一样可点；颜色跟文字走，两套主题都可读。 */
+.toast .toast-action {
+  border: none; background: none; cursor: pointer; padding: 2px 0;
+  color: inherit; font: inherit; font-weight: 600; white-space: nowrap;
+  text-decoration: underline; text-underline-offset: 2px; flex-shrink: 0;
+}
+.toast .toast-action:hover { opacity: 0.8; background: none; transform: none; }
 .toast .toast-close {
   border: none; background: none; cursor: pointer; padding: 2px;
   color: var(--paper); opacity: 0.7; flex-shrink: 0;
@@ -794,6 +806,36 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   border: 1px solid #86efac; background: #f0fdf4; color: #166534;
   border-radius: 12px; padding: 12px 16px; margin-bottom: 12px; font-size: 14px;
 }
+/* v0.60.0: 断点续播提示（原型 v3 ②号窗口里的绿色提示行）——
+   success-box 的 flex 横排：文案占满，按钮并排，✕ 贴右。 */
+.resume-prompt { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; }
+.resume-prompt-text { flex: 1; min-width: 0; }
+.resume-prompt-text b { font-weight: 600; }
+
+/* v0.60.0: 正在播放条（原型 v3 ②号窗口底部）——浏览页底部的
+   细条：顶部 3px 品牌绿进度线 + 绿点 + 片名与时间 + 两个按钮。
+   不含任何播放控制按钮（控制在 mpv 窗口里）。 */
+.now-playing-bar { border-top: 1px solid var(--border); background: var(--paper); flex: none; }
+.now-playing-progress { height: 3px; background: var(--border); }
+.now-playing-progress i { display: block; height: 100%; background: var(--brand); }
+.now-playing-row { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 13px; }
+.now-playing-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--brand); flex: none; }
+.now-playing-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.now-playing-text b { font-weight: 600; }
+
+/* v0.60.0: 继续观看（原型 v3 ②号窗口文件列表上方）——标题 +
+   行：扩展名角标 + 文件名与“看到哪” + 右侧绿色进度条。行可点，
+   点即从断点续播。 */
+.continue-watching { flex: none; padding: 0 0 4px; }
+.continue-watching-title { font-size: 11px; font-weight: 500; color: var(--ink-secondary); padding: 4px 6px 2px; margin: 0; }
+.continue-watching-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+.continue-watching-item:hover { background: var(--card); }
+.continue-watching-badge { width: 26px; height: 26px; flex: none; border-radius: 6px; background: #2b2b2e; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 600; }
+.continue-watching-name { flex: 1; min-width: 0; }
+.continue-watching-name b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.continue-watching-name span { font-size: 12px; color: var(--ink-secondary); }
+.continue-watching-progress { width: 64px; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; flex: none; }
+.continue-watching-progress i { display: block; height: 100%; background: var(--brand); }
 /* v0.54.0: 行内测试结果（设置页第 9 条规则）——附着在操作行
    上的即时测试结果一律用行内小字呈现，不用彩色盒子；成功是
    默认文字色带 ✓，失败是红色带 ✕。 */
@@ -1036,6 +1078,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 [data-theme='dark'] .plan-action-delete { color: #fca5a5; }
 [data-theme='dark'] .plan-action-conflict { color: #fcd34d; }
 [data-theme='dark'] .error-box { background: #2a1a1a; border-color: #5b2323; color: #fca5a5; }
+[data-theme='dark'] .success-box { background: rgba(34, 197, 94, .12); border-color: rgba(134, 239, 172, .4); color: #86efac; }
 [data-theme='dark'] .dialog-backdrop { background: rgba(0, 0, 0, 0.55); }
 [data-theme='dark'] .dock-capsule { background: var(--card); color: var(--ink); border: 1px solid var(--border); }
 [data-theme='dark'] .select {
