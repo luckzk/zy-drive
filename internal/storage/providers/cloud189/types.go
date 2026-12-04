@@ -399,6 +399,25 @@ type CommitMultiUploadFileResp struct {
 	} `json:"file"`
 }
 
+// FamilyInfoResp is one family in getFamilyList.action
+// (plan §2.9): the family id + the display name. FamilyID is
+// numeric on the wire (int64); the driver renders it as a
+// decimal string, the same shape listFiles uses for folder ids.
+type FamilyInfoResp struct {
+	Count      int    `json:"count"`
+	CreateTime string `json:"createTime"`
+	FamilyID   int64  `json:"familyId"`
+	RemarkName string `json:"remarkName"`
+	Type       int    `json:"type"`
+	UseFlag    int    `json:"useFlag"`
+	UserRole   int    `json:"userRole"`
+}
+
+// FamilyInfoListResp is getFamilyList.action.
+type FamilyInfoListResp struct {
+	FamilyInfoResp []FamilyInfoResp `json:"familyInfoResp"`
+}
+
 // CapacityResp is getUserSizeInfo.action (Phase 2 quota).
 type CapacityResp struct {
 	ResCode           int    `json:"res_code"`

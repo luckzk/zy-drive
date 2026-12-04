@@ -323,6 +323,12 @@ export const api = {
   beginCloud189PasswordLogin: async (account: string, password: string, proxyRef = '') =>
     nonNullOne(await DesktopService.beginCloud189PasswordLogin(account, password, proxyRef)),
   submitCloud189SMSCode: (loginID: string, code: string) => DesktopService.submitCloud189SMSCode(loginID, code),
+  // 189 家庭云（Phase 7，免费功能）：从已有个人云挂载创建
+  // 家庭云挂载（不重新登录），以及家庭云→个人云服务端转存
+  // （同名文件保留双方、不覆盖）。null 返回按 bug 处理。
+  addCloud189FamilyMount: async (sourceMountID: string) => nonNullOne(await DesktopService.addCloud189FamilyMount(sourceMountID)),
+  transferCloud189FamilyToPersonal: (familyMountID: string, srcRef: string, dstRef: string) =>
+    DesktopService.transferCloud189FamilyToPersonal(familyMountID, srcRef, dstRef),
   builtinOAuthClientID: (provider: ProviderKind) => DesktopService.builtinOAuthClientID(provider),
   // The user's OWN OAuth app for a provider (separate store,
   // custom-oauth-clients.json) — never the builtin. The secret,

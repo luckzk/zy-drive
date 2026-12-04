@@ -114,6 +114,19 @@ type Mount struct {
 	// workspace is how a team-workspace mount ends up looking like
 	// an account total (fixed 2026-11-25). "" for non-Drime mounts.
 	WorkspaceLabel string `json:"workspaceLabel,omitempty"`
+	// FamilyCloud marks a 189 mount that serves the family cloud
+	// (Phase 7): a second mount of the same account, signed with
+	// the family session keys. Display only — the driver reads
+	// the cloud type from the stored non-secret config
+	// (cloud189_cloud_type=family); the flag is filled from that
+	// same config on load so the UI can gate family-only
+	// actions (sidebar "添加家庭云" hides on family mounts,
+	// the file menu shows "转存到个人云…" only on them).
+	// FamilySourceMountID is the personal 189 mount this family
+	// mount was created from (same account): the "转存到个人云"
+	// destination. "" on personal mounts.
+	FamilyCloud         bool   `json:"familyCloud,omitempty"`
+	FamilySourceMountID string `json:"familySourceMountId,omitempty"`
 	// EndpointHost is the host of the S3-compatible endpoint
 	// (e.g. "<account>.r2.cloudflarestorage.com"), derived from the
 	// stored non-secret config. Display only: the sidebar uses it

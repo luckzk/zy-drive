@@ -77,6 +77,21 @@ type AddMountInput struct {
 	// password login (the wizard knows it before the save); QR
 	// logins learn the name from the exported session instead.
 	Cloud189Account string `json:"cloud189Account,omitempty"`
+	// Cloud189CloudType selects the 189 cloud for the mount:
+	// "" (default) = personal cloud, "family" = family cloud
+	// (Phase 7). The wizard never sets it — a family mount is
+	// created from an existing personal mount
+	// (AddCloud189FamilyMount), which fills it in. It is honored
+	// by mountConfig + nonSecretConfig so a re-authorization
+	// keeps the mount on its own cloud instead of silently
+	// falling back to personal. Cloud189FamilyID is the resolved
+	// family id ("" = let the driver resolve it via
+	// getFamilyList); Cloud189PersonalMountID links a family
+	// mount to its source personal mount (same account, the
+	// "转存到个人云" destination).
+	Cloud189CloudType       string `json:"cloud189CloudType,omitempty"`
+	Cloud189FamilyID        string `json:"cloud189FamilyId,omitempty"`
+	Cloud189PersonalMountID string `json:"cloud189PersonalMountId,omitempty"`
 	// ProxyRef selects this mount's proxy (v0.18.0, per-mount
 	// proxy): "" = follow the global proxy setting, "direct" =
 	// direct, anything else = a proxy-list entry id. The OAuth
@@ -114,8 +129,14 @@ type mountCredentials struct {
 	// DEVICEID NEVER go in the plaintext mounts-table Extra.
 	Cloud189SessionKey    string `json:"cloud189SessionKey,omitempty"`
 	Cloud189SessionSecret string `json:"cloud189SessionSecret,omitempty"`
-	Cloud189DeviceID      string `json:"cloud189DeviceId,omitempty"`
-	Cloud189UserFinger    string `json:"cloud189UserFinger,omitempty"`
+	// 189 family session (Phase 7): the family signing pair from
+	// the same login response. A family mount signs with these;
+	// a personal mount ignores them (but still persists them, so
+	// a family mount created later needs no fresh login).
+	Cloud189FamilySessionKey    string `json:"cloud189FamilySessionKey,omitempty"`
+	Cloud189FamilySessionSecret string `json:"cloud189FamilySessionSecret,omitempty"`
+	Cloud189DeviceID            string `json:"cloud189DeviceId,omitempty"`
+	Cloud189UserFinger          string `json:"cloud189UserFinger,omitempty"`
 }
 
 func (c mountCredentials) empty() bool {
@@ -317,6 +338,11 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	// A mount without its secret can never be rebuilt, so if the
 	// secret write fails the mount row is removed again.
 	if a.DB != nil {
+		// Family identity (Phase 7): the wizard never creates a
+		// family mount, but the flag is filled from the config
+		// anyway so a future path that does cannot forget it.
+		m.FamilyCloud = familyCloudFromConfig(nonSecret)
+		m.FamilySourceMountID = familySourceMountIDFromConfig(nonSecret)
 		if err := a.DB.SaveMount(m, nonSecret); err != nil {
 			return nil, err
 		}
@@ -444,15 +470,34 @@ func (a *App) mountConfig(ctx context.Context, in AddMountInput) (storage.Config
 		creds.RefreshToken = sess.RefreshToken
 		creds.Cloud189SessionKey = sess.SessionKey
 		creds.Cloud189SessionSecret = sess.SessionSecret
+		creds.Cloud189FamilySessionKey = sess.FamilySessionKey
+		creds.Cloud189FamilySessionSecret = sess.FamilySessionSecret
 		creds.Cloud189DeviceID = sess.DeviceID
 		creds.Cloud189UserFinger = sess.UserFinger
 		cfg.Extra["refresh_token"] = sess.RefreshToken
 		cfg.Extra["cloud189_session_key"] = sess.SessionKey
 		cfg.Extra["cloud189_session_secret"] = sess.SessionSecret
+		cfg.Extra["cloud189_family_session_key"] = sess.FamilySessionKey
+		cfg.Extra["cloud189_family_session_secret"] = sess.FamilySessionSecret
 		cfg.Extra["cloud189_device_id"] = sess.DeviceID
 		cfg.Extra["cloud189_user_finger"] = sess.UserFinger
 		if sess.LoginName != "" {
 			cfg.Extra["cloud189_login_name"] = sess.LoginName
+		}
+		// Family identity (Phase 7): a re-authorization of a
+		// family mount carries the cloud type + resolved family
+		// id + source-mount link through the input, so the
+		// probe builds a family provider and the save keeps
+		// the mount on its own cloud. The wizard never sets
+		// these (it only creates personal mounts).
+		if strings.TrimSpace(in.Cloud189CloudType) == "family" {
+			cfg.Extra["cloud189_cloud_type"] = "family"
+		}
+		if fid := strings.TrimSpace(in.Cloud189FamilyID); fid != "" {
+			cfg.Extra["cloud189_family_id"] = fid
+		}
+		if src := strings.TrimSpace(in.Cloud189PersonalMountID); src != "" {
+			cfg.Extra["cloud189_personal_mount_id"] = src
 		}
 		if base := strings.TrimSpace(in.APIBase); base != "" {
 			// Test/proxy override, same purpose as APIBase
@@ -575,6 +620,18 @@ func (a *App) nonSecretConfig(in AddMountInput) map[string]string {
 		if name := strings.TrimSpace(in.Cloud189Account); name != "" {
 			cfg["cloud189_login_name"] = name
 		}
+		// Family identity (Phase 7): the cloud type + family
+		// id + source-mount link are non-secret config, so a
+		// re-authorization keeps the mount on its own cloud.
+		if strings.TrimSpace(in.Cloud189CloudType) == "family" {
+			cfg["cloud189_cloud_type"] = "family"
+		}
+		if fid := strings.TrimSpace(in.Cloud189FamilyID); fid != "" {
+			cfg["cloud189_family_id"] = fid
+		}
+		if src := strings.TrimSpace(in.Cloud189PersonalMountID); src != "" {
+			cfg["cloud189_personal_mount_id"] = src
+		}
 	case domain.ProviderLocal:
 		abs, _ := filepath.Abs(strings.TrimSpace(in.LocalPath))
 		cfg["root"] = abs
@@ -657,6 +714,25 @@ func workspaceLabelFromConfig(provider domain.ProviderKind, cfg map[string]strin
 		return "工作区 " + id
 	}
 	return "个人空间"
+}
+
+// familyCloudFromConfig reports whether a persisted 189 mount
+// serves the family cloud (Phase 7): the stored non-secret
+// config carries cloud189_cloud_type=family. Any other value
+// (including a typo) is personal — the driver applies the same
+// rule, so the flag and the driver can never disagree.
+func familyCloudFromConfig(cfg map[string]string) bool {
+	return strings.TrimSpace(cfg["cloud189_cloud_type"]) == "family"
+}
+
+// familySourceMountIDFromConfig returns the personal 189 mount
+// a family mount was created from (Phase 7): the stored
+// non-secret config's cloud189_personal_mount_id. "" on personal
+// mounts (and on family mounts created before the link existed —
+// those cannot transfer until re-created, the transfer method
+// reports it instead of guessing a sibling).
+func familySourceMountIDFromConfig(cfg map[string]string) string {
+	return strings.TrimSpace(cfg["cloud189_personal_mount_id"])
 }
 
 // endpointHost returns the host part of an endpoint URL ("" when
@@ -1037,6 +1113,24 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	// No new credentials in the input: keep the stored ones.
 	if credentialsEmpty(in) {
 		return a.updateMountCredentialsKeepCreds(ctx, id, in)
+	}
+	// 189 family mount (Phase 7): a re-authorization keeps the
+	// mount on its own cloud — the wizard input never carries
+	// the cloud type, so it is restored from the stored mount
+	// before mountConfig builds the probe config. Without this
+	// the probe would build a personal provider and the save
+	// would drop cloud189_cloud_type from the config, silently
+	// turning the family mount into a personal one.
+	if in.Provider == domain.ProviderCloud189 && h.Mount.FamilyCloud {
+		in.Cloud189CloudType = "family"
+		if cfgMap, err := a.persistedConfig(id); err == nil {
+			if fid := strings.TrimSpace(cfgMap["cloud189_family_id"]); fid != "" {
+				in.Cloud189FamilyID = fid
+			}
+			if src := strings.TrimSpace(cfgMap["cloud189_personal_mount_id"]); src != "" {
+				in.Cloud189PersonalMountID = src
+			}
+		}
 	}
 	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
@@ -1531,6 +1625,12 @@ func (a *App) storedConfig(id string, cfgMap map[string]string) (storage.Config,
 			}
 			if creds.Cloud189SessionSecret != "" {
 				cfg.Extra["cloud189_session_secret"] = creds.Cloud189SessionSecret
+			}
+			if creds.Cloud189FamilySessionKey != "" {
+				cfg.Extra["cloud189_family_session_key"] = creds.Cloud189FamilySessionKey
+			}
+			if creds.Cloud189FamilySessionSecret != "" {
+				cfg.Extra["cloud189_family_session_secret"] = creds.Cloud189FamilySessionSecret
 			}
 			if creds.Cloud189DeviceID != "" {
 				cfg.Extra["cloud189_device_id"] = creds.Cloud189DeviceID

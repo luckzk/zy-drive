@@ -435,6 +435,25 @@ func (s *DesktopService) UpdateMountRoot(ctx context.Context, id, bucket, prefix
 	return s.app.UpdateMountRoot(ctx, id, bucket, prefix)
 }
 
+// AddCloud189FamilyMount creates the family mount for an
+// existing personal 189 mount (Phase 7, free feature): same
+// account, same credentials, no fresh login. It fails with a
+// plain-language error when the account has no family space.
+// The sidebar offers it as "添加家庭云" on personal 189 mounts.
+func (s *DesktopService) AddCloud189FamilyMount(ctx context.Context, sourceMountID string) (*domain.Mount, error) {
+	return s.app.AddCloud189FamilyMount(ctx, sourceMountID)
+}
+
+// TransferCloud189FamilyToPersonal copies one file or folder
+// from a family mount into a folder of its linked personal
+// mount, server-side (Phase 7): dstRef is a personal-cloud
+// logical path ("" = personal root). Same-named files are kept
+// alongside, never overwritten. Returns the new personal file
+// id ("" when the server did not report one).
+func (s *DesktopService) TransferCloud189FamilyToPersonal(ctx context.Context, familyMountID, srcRef, dstRef string) (string, error) {
+	return s.app.TransferCloud189FamilyToPersonal(ctx, familyMountID, srcRef, dstRef)
+}
+
 // Mkdir creates one folder on a mount (upload target picker).
 func (s *DesktopService) Mkdir(ctx context.Context, mountID, ref string) error {
 	return s.app.Mkdir(ctx, mountID, ref)

@@ -556,6 +556,10 @@ export default function FileBrowser({
   const [batchError, setBatchError] = useState<string | null>(null)
   const [copyMount, setCopyMount] = useState<Mount | null>(null)
   const [copyRefs, setCopyRefs] = useState<string[]>([])
+  // v0.67.0 (Phase 7): 家庭云→个人云转存的目标框（UploadTargetDialog
+  // 固定在对应的个人云挂载上，不能换盘）+ 正在转存的源。
+  const [transferMount, setTransferMount] = useState<Mount | null>(null)
+  const [transferRefs, setTransferRefs] = useState<string[]>([])
   // 右键菜单（v0.10.0）：菜单坐标 + 作用的目标（已选集合或单行）。
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; nodes: Node[] } | null>(null)
   const [moveMount, setMoveMount] = useState<Mount | null>(null)
@@ -667,6 +671,29 @@ export default function FileBrowser({
     }
   }
 
+  // v0.67.0 (Phase 7): 家庭云→个人云服务端转存——一次一个文件/
+  // 文件夹，不走本地下载；同名文件保留双方、永不覆盖（后端
+  // dealWay 2）。成功走右上角 Toast，失败进 batchError
+  // （行内 error-box）。目标文件夹在个人云里选。
+  const handleTransferConfirm = async (targetRef: string) => {
+    if (!transferMount || transferRefs.length === 0 || batchBusy) return
+    const dst = transferMount
+    const srcRef = transferRefs[0]
+    const srcName = nodes.find((n) => nodeKey(n) === srcRef)?.name ?? srcRef
+    setTransferMount(null)
+    setTransferRefs([])
+    setBatchBusy(true)
+    setBatchError(null)
+    try {
+      await api.transferCloud189FamilyToPersonal(mount.id, srcRef, targetRef)
+      onToast?.(`已把「${srcName}」转存到个人云「${dst.displayName}」。`)
+    } catch (e) {
+      setBatchError(friendlyError(e))
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
   // ---- 右键菜单（v0.10.0） ----
   // 右键某行：已在已选集合里 → 菜单作用于整个集合；否则只
   // 作用于该行（并选中它，Inspector 同步显示）。
@@ -702,6 +729,14 @@ export default function FileBrowser({
     // (music session), video keeps "用内置播放器播放". A file
     // is exactly one tier, so the two never appear together.
     const canPlayAudio = single ? tierOf(single) === 'audio' : false
+    // v0.67.0 (Phase 7): 家庭云→个人云转存——当前挂载是 189
+    // 家庭云挂载，且能找到它对应的个人云挂载（familySourceMountId
+    // 链）；找不到就不出现这一项（不支持的能力不出现）。
+    const siblingPersonalMount =
+      mount.provider === 'cloud189' && mount.familyCloud
+        ? mounts.find((m) => m.id === mount.familySourceMountId)
+        : undefined
+    const canTransferToPersonal = !!siblingPersonalMount
     return buildFileContextMenuItems({
       targets: targets.map((n) => ({ ref: nodeKey(n), name: n.name, isDir: n.isDir })),
       favorite: single ? favoriteRefs.has(nodeKey(single)) : false,
@@ -710,6 +745,7 @@ export default function FileBrowser({
       supportsVersions: mount.caps.supportsVersions,
       canPlayInPlayer,
       canPlayAudio,
+      canTransferToPersonal,
       revealLabel: revealLabel(),
       actions: {
         open: () => {
@@ -738,6 +774,14 @@ export default function FileBrowser({
           setMoveRefs(refs)
           // 默认本盘内移动（目标框里仍可换到别的盘）。
           setMoveMount(mount)
+        },
+        // v0.67.0 (Phase 7): 转存只针对单选目标；目标框固定
+        // 在对应的个人云挂载上（不能换盘），在个人云里选
+        // 目标文件夹。
+        transferToPersonal: () => {
+          if (!single || !siblingPersonalMount) return
+          setTransferRefs(refs)
+          setTransferMount(siblingPersonalMount)
         },
         rename: () => {
           if (!single) return
@@ -1877,6 +1921,26 @@ export default function FileBrowser({
           onCancel={() => {
             setCopyMount(null)
             setCopyRefs([])
+          }}
+        />
+      )}
+      {/* v0.67.0 (Phase 7): 家庭云→个人云转存——目标框固定在
+          对应的个人云挂载上（mounts 只传它一个，不能换盘），
+          在个人云里选目标文件夹；同名文件保留双方、不覆盖。 */}
+      {transferMount && (
+        <UploadTargetDialog
+          mount={transferMount}
+          mounts={[transferMount]}
+          onMountChange={setTransferMount}
+          initialRef={transferMount.rootRef}
+          fileCount={transferRefs.length}
+          title="转存到个人云哪里？"
+          confirmLabel="转存到这里"
+          verb="转存"
+          onConfirm={(targetRef) => void handleTransferConfirm(targetRef)}
+          onCancel={() => {
+            setTransferMount(null)
+            setTransferRefs([])
           }}
         />
       )}

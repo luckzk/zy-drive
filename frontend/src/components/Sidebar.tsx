@@ -136,6 +136,12 @@ export default function Sidebar({
   const [renameGroup, setRenameGroup] = useState('')
   const [renameError, setRenameError] = useState<string | null>(null)
   const [renameBusy, setRenameBusy] = useState(false)
+  // v0.67.0：添加家庭云确认弹窗（AddFamilyMountDialog）。
+  // 不重新登录——用已保存的会话直接建家庭云挂载；账号没
+  // 有家庭云空间时后端报错，错误留在弹窗里的 error-box。
+  const [addingFamilyMount, setAddingFamilyMount] = useState<Mount | null>(null)
+  const [familyError, setFamilyError] = useState<string | null>(null)
+  const [familyBusy, setFamilyBusy] = useState(false)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [removingMount, setRemovingMount] = useState<string | null>(null)
   const [removingBusy, setRemovingBusy] = useState(false)
@@ -1275,6 +1281,22 @@ export default function Sidebar({
           >
             改名
           </button>
+          {/* v0.67.0：家庭云——只在天翼云盘个人挂载上出现；
+              家庭云挂载本身、其他厂商的盘都不显示（不支持的
+              能力不出现，而不是灰掉点不动）。 */}
+          {menuMount.mount.provider === 'cloud189' && !menuMount.mount.familyCloud && (
+            <button
+              role="menuitem"
+              onClick={() => {
+                const m = menuMount.mount
+                setMenuMount(null)
+                setAddingFamilyMount(m)
+                setFamilyError(null)
+              }}
+            >
+              添加家庭云
+            </button>
+          )}
           <button
             role="menuitem"
             onClick={() => {
@@ -1344,7 +1366,75 @@ export default function Sidebar({
           }}
         />
       )}
+      {/* v0.67.0：添加家庭云确认弹窗——不重新登录，用已保存
+          的会话直接建家庭云挂载；成功走右上角 Toast，失败留
+          在行内 error-box（账号没有家庭云空间时后端直接报
+          人话，见 docs/189-family-cloud.md）。 */}
+      {addingFamilyMount && (
+        <AddFamilyMountDialog
+          mount={addingFamilyMount}
+          error={familyError}
+          busy={familyBusy}
+          onClose={() => {
+            if (!familyBusy) setAddingFamilyMount(null)
+          }}
+          onConfirm={async () => {
+            setFamilyBusy(true)
+            setFamilyError(null)
+            try {
+              const created = await api.addCloud189FamilyMount(addingFamilyMount.id)
+              setAddingFamilyMount(null)
+              onGroupsChanged()
+              onToast?.(`已添加家庭云挂载“${created.displayName}”。`)
+            } catch (e) {
+              setFamilyError(friendlyError(e))
+            } finally {
+              setFamilyBusy(false)
+            }
+          }}
+        />
+      )}
     </aside>
+  )
+}
+
+// AddFamilyMountDialog — 添加家庭云确认弹窗（v0.67.0）。只
+// 做确认，不填任何凭证：家庭云挂载复用个人挂载已保存的会话
+// （同一账号登录时个人云与家庭云的会话密钥一起下发），所以
+// 不用重新扫码。账号没有家庭云空间时，后端在建挂载时直接
+// 报错，错误留在行内 error-box，不弹 Toast。
+function AddFamilyMountDialog({
+  mount,
+  error,
+  busy,
+  onClose,
+  onConfirm,
+}: {
+  mount: Mount
+  error: string | null
+  busy: boolean
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  const [closing, requestClose] = useClosing(onClose)
+  return (
+    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+      <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <h1>添加家庭云</h1>
+        <p className="muted" style={{ margin: '0 0 12px' }}>
+          为「{mount.displayName}」添加家庭云挂载，不用重新登录；新挂载叫「{mount.displayName}（家庭云）」，之后可以在家庭云和个人云之间同步或转存文件。
+        </p>
+        {error && <div className="error-box">{error}</div>}
+        <div className="dialog-actions">
+          <button className="btn" disabled={busy} onClick={requestClose}>
+            取消
+          </button>
+          <button className="btn-primary" disabled={busy} onClick={onConfirm}>
+            {busy ? '添加中…' : '添加'}
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 

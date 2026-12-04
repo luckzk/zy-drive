@@ -221,7 +221,31 @@ func hashParts(ctx context.Context, ra io.ReaderAt, size, sliceSize int64) (stri
 	return strings.ToUpper(hex.EncodeToString(fileH.Sum(nil))), partMD5s, nil
 }
 
-// initMultiUpload is GET {UPLOAD}/person/initMultiUpload with the
+// uploadPrefix is the multipart-upload path prefix (plan
+// §2.7): /person for the personal cloud, /family for the family
+// cloud (initMultiUpload / getMultiUploadUrls /
+// commitMultiUploadFile / checkTransSecond all live under it).
+func (p *Provider) uploadPrefix() string {
+	if p.family {
+		return "/family"
+	}
+	return "/person"
+}
+
+// uploadParams adds the family id to an upload call's encrypted
+// params when this mount serves the family cloud (initMultiUpload
+// carries it; getMultiUploadUrls / commitMultiUploadFile /
+// checkTransSecond do not — the reference only sets familyId on
+// init). The caller passes its own params map; it is modified
+// in place and returned for chaining.
+func (p *Provider) uploadParams(params Params) Params {
+	if p.family {
+		params["familyId"] = p.familyID
+	}
+	return params
+}
+
+// initMultiUpload is GET {UPLOAD}/person|family/initMultiUpload with the
 // encrypted params (plan §2.7): parentFolderId, fileName
 // (URL-escaped), fileSize, sliceSize, lazyCheck=1. fileMD5 /
 // sliceMD5 are sent only when non-empty: the StreamUpload init
@@ -240,13 +264,13 @@ func (p *Provider) initMultiUpload(ctx context.Context, parentID, name string, s
 		params["sliceMd5"] = sliceMD5
 	}
 	var resp InitMultiUploadResp
-	if _, err := p.api.uploadGet(ctx, "/person/initMultiUpload", params, &resp); err != nil {
+	if _, err := p.api.uploadGet(ctx, p.uploadPrefix()+"/initMultiUpload", p.uploadParams(params), &resp); err != nil {
 		return nil, p.wrap("Upload", err)
 	}
 	return &resp, nil
 }
 
-// getPartUploadURL is GET {UPLOAD}/person/getMultiUploadUrls for
+// getPartUploadURL is GET {UPLOAD}/person|family/getMultiUploadUrls for
 // one part (plan §2.7): partInfo is "N-base64(raw part MD5)".
 // The answer's uploadUrls map is keyed "partNumber_N".
 func (p *Provider) getPartUploadURL(ctx context.Context, uploadFileID string, partNo int, partMD5Raw []byte) (UploadUrlsData, error) {
@@ -255,7 +279,7 @@ func (p *Provider) getPartUploadURL(ctx context.Context, uploadFileID string, pa
 		"partInfo":     fmt.Sprintf("%d-%s", partNo, base64.StdEncoding.EncodeToString(partMD5Raw)),
 	}
 	var resp UploadUrlsResp
-	if _, err := p.api.uploadGet(ctx, "/person/getMultiUploadUrls", params, &resp); err != nil {
+	if _, err := p.api.uploadGet(ctx, p.uploadPrefix()+"/getMultiUploadUrls", params, &resp); err != nil {
 		return UploadUrlsData{}, p.wrap("Upload", err)
 	}
 	if !strings.EqualFold(resp.Code, "SUCCESS") {
@@ -341,7 +365,7 @@ func (p *Provider) uploadPartWithRetry(ctx context.Context, uploadFileID string,
 	return err
 }
 
-// commitMultiUpload is GET {UPLOAD}/person/commitMultiUploadFile
+// commitMultiUpload is GET {UPLOAD}/person|family/commitMultiUploadFile
 // (plan §2.7). The normal commit carries fileMd5 + sliceMd5 +
 // lazyCheck=1 + isLog=0 + opertype=3 (overwrite); the rapid-hit
 // commit (fileDataExists==1) carries no md5s — the reference's
@@ -358,7 +382,7 @@ func (p *Provider) commitMultiUpload(ctx context.Context, uploadFileID, fileMD5,
 		params["lazyCheck"] = "1"
 	}
 	var resp CommitMultiUploadFileResp
-	if _, err := p.api.uploadGet(ctx, "/person/commitMultiUploadFile", params, &resp); err != nil {
+	if _, err := p.api.uploadGet(ctx, p.uploadPrefix()+"/commitMultiUploadFile", params, &resp); err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
 	}
 	return domain.Node{
@@ -383,6 +407,14 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 	if name == "" || name == "/" || name == "." {
 		return domain.Node{}, p.wrap("Upload", fmt.Errorf("cloud189: 文件名无效：%q", ref))
 	}
+	// Pre-flight refusal (Phase 6 small fix 1): a file over the
+	// 2 GiB cap fails HERE, before any network call — never
+	// halfway through an upload at the server. A declared size
+	// is checked first; an unknown size (-1) is checked again
+	// after spooling, against the real byte count.
+	if size > maxFileSize {
+		return domain.Node{}, p.wrap("Upload", errFileTooLarge)
+	}
 	parentID, err := p.resolve(ctx, "Upload", parentRef)
 	if err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
@@ -395,6 +427,9 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 		return domain.Node{}, p.wrap("Upload", err)
 	}
 	defer cleanup()
+	if realSize > maxFileSize {
+		return domain.Node{}, p.wrap("Upload", errFileTooLarge)
+	}
 	sliceSize := casSliceSize(realSize)
 	fileMD5, partMD5s, err := hashParts(ctx, ra, realSize, sliceSize)
 	if err != nil {

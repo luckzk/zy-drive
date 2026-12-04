@@ -77,6 +77,23 @@ export interface AddMountInput {
    */
   cloud189Account?: string;
   /**
+   * Cloud189CloudType selects the 189 cloud for the mount:
+   * "" (default) = personal cloud, "family" = family cloud
+   * (Phase 7). The wizard never sets it — a family mount is
+   * created from an existing personal mount
+   * (AddCloud189FamilyMount), which fills it in. It is honored
+   * by mountConfig + nonSecretConfig so a re-authorization
+   * keeps the mount on its own cloud instead of silently
+   * falling back to personal. Cloud189FamilyID is the resolved
+   * family id ("" = let the driver resolve it via
+   * getFamilyList); Cloud189PersonalMountID links a family
+   * mount to its source personal mount (same account, the
+   * "转存到个人云" destination).
+   */
+  cloud189CloudType?: string;
+  cloud189FamilyId?: string;
+  cloud189PersonalMountId?: string;
+  /**
    * ProxyRef selects this mount's proxy (v0.18.0, per-mount
    * proxy): "" = follow the global proxy setting, "direct" =
    * direct, anything else = a proxy-list entry id. The OAuth
@@ -578,6 +595,21 @@ export interface Mount {
    * an account total (fixed 2026-11-25). "" for non-Drime mounts.
    */
   workspaceLabel?: string;
+  /**
+   * FamilyCloud marks a 189 mount that serves the family cloud
+   * (Phase 7): a second mount of the same account, signed with
+   * the family session keys. Display only — the driver reads
+   * the cloud type from the stored non-secret config
+   * (cloud189_cloud_type=family); the flag is filled from that
+   * same config on load so the UI can gate family-only
+   * actions (sidebar "添加家庭云" hides on family mounts,
+   * the file menu shows "转存到个人云…" only on them).
+   * FamilySourceMountID is the personal 189 mount this family
+   * mount was created from (same account): the "转存到个人云"
+   * destination. "" on personal mounts.
+   */
+  familyCloud?: boolean;
+  familySourceMountId?: string;
   /**
    * EndpointHost is the host of the S3-compatible endpoint
    * (e.g. "<account>.r2.cloudflarestorage.com"), derived from the
@@ -1744,6 +1776,14 @@ export interface VolumeStatus {
 /** DesktopService is the mygo.Bind service for the desktop frontend. */
 export const DesktopService = {
   /**
+   * AddCloud189FamilyMount creates the family mount for an
+   * existing personal 189 mount (Phase 7, free feature): same
+   * account, same credentials, no fresh login. It fails with a
+   * plain-language error when the account has no family space.
+   * The sidebar offers it as "添加家庭云" on personal 189 mounts.
+   */
+  addCloud189FamilyMount: bind<[string], Mount | null>("DesktopService.AddCloud189FamilyMount", (sourceMountID: string) => [sourceMountID]),
+  /**
    * AddMount registers a mount with credentials: it probes the root
    * listing first and only persists when the probe succeeds — unless
    * the input sets SkipProbe (C, one-page form), in which case the
@@ -2456,6 +2496,15 @@ export const DesktopService = {
    * human-word result as TestProxy.
    */
   testProxyAddress: bind<[string, string, string], ProxyTestResult>("DesktopService.TestProxyAddress", (url: string, proxyType: string, addr: string) => [url, proxyType, addr]),
+  /**
+   * TransferCloud189FamilyToPersonal copies one file or folder
+   * from a family mount into a folder of its linked personal
+   * mount, server-side (Phase 7): dstRef is a personal-cloud
+   * logical path ("" = personal root). Same-named files are kept
+   * alongside, never overwritten. Returns the new personal file
+   * id ("" when the server did not report one).
+   */
+  transferCloud189FamilyToPersonal: bind<[string, string, string], string>("DesktopService.TransferCloud189FamilyToPersonal", (familyMountID: string, srcRef: string, dstRef: string) => [familyMountID, srcRef, dstRef]),
   /** Transfers lists transfers for the bottom queue panel. */
   transfers: bind<[], (Transfer | null)[]>("DesktopService.Transfers", () => []),
   /**
