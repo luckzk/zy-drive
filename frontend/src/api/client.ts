@@ -458,6 +458,7 @@ export const api = {
   playerPlayIndex: (n: number) => DesktopService.playerPlayIndex(n),
   playerShuffle: (on: boolean) => DesktopService.playerShuffle(on),
   playerRemoveFromPlaylist: (n: number) => DesktopService.playerRemoveFromPlaylist(n),
+  playerClearPlaylist: () => DesktopService.playerClearPlaylist(),
   playerSetLoop: (mode: string) => DesktopService.playerSetLoop(mode),
   playerSetVolume: (v: number) => DesktopService.playerSetVolume(v),
   playerSetMuted: (muted: boolean) => DesktopService.playerSetMuted(muted),

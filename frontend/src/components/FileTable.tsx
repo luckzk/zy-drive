@@ -192,7 +192,11 @@ export default function FileTable({
                   </span>
                   <span className="row-name-text">{n.name}</span>
                   {n.isDir && <span className="muted">›</span>}
-                  {isPlayingRow && playing && <EqualizerBars color="#16a34a" />}
+                  {isPlayingRow && (
+                    <span className="row-eq-slot" aria-hidden>
+                      {playing && <EqualizerBars color="#16a34a" />}
+                    </span>
+                  )}
                   {isPlayingRow && <span className="now">正在播放</span>}
                   {isAudio && !isPlayingRow && onPlayAudio && (
                     <button

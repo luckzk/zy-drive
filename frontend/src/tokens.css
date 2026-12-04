@@ -1734,6 +1734,8 @@ button.preview-tb-label:hover { color: #ffffff; }
 .file-table .now, .file-grid .now { font-size: 11px; font-weight: 600; color: #15803d; background: #dcfce7; border-radius: 4px; padding: 1px 6px; white-space: nowrap; flex: none; }
 [data-theme='dark'] .file-table .now, [data-theme='dark'] .file-grid .now { color: #86efac; background: rgba(34, 197, 94, .18); }
 .file-table .row-play { width: 24px; height: 24px; flex: none; border-radius: 50%; border: 1px solid var(--border); background: var(--paper); color: var(--ink); display: inline-flex; align-items: center; justify-content: center; transition: transform .12s, background .15s; }
+/* Fixed 13px slot for the playing-row EQ bars (their natural width): paused rows keep the empty slot, so the "正在播放" badge never shifts 13px on play/pause. */
+.file-table .row-eq-slot { display: inline-flex; width: 13px; flex: none; justify-content: center; }
 .file-table .row-play:hover { background: var(--card); }
 .file-table .row-play:active { transform: scale(.9); }
 .file-grid-card.playing { background: rgba(86, 225, 108, .12); }
@@ -1752,7 +1754,8 @@ button.preview-tb-label:hover { color: #ffffff; }
 .music-bar-info { flex: 1; min-width: 0; cursor: pointer; }
 .music-bar-info b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .music-bar-info span { font-size: 12px; color: var(--ink-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
-.music-bar-time { font-size: 12px; color: var(--ink-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.music-bar-time { font-size: 12px; color: var(--ink-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 118px; text-align: right; }
+/* Fixed slot for the longest form "0:00:00 / 0:00:00": the time growing 9:59 → 10:00 no longer pushes the buttons to its right. */
 .music-bar-vol { display: flex; align-items: center; gap: 4px; flex: none; }
 .music-bar-vol input[type='range'] { -webkit-appearance: none; appearance: none; width: 64px; height: 4px; border-radius: 2px; background: var(--border); outline: none; cursor: pointer; }
 .music-bar-vol input[type='range']::-webkit-slider-thumb { -webkit-appearance: none; width: 11px; height: 11px; border-radius: 50%; background: var(--ink); }
@@ -1790,16 +1793,17 @@ button.music-cover-mini { cursor: pointer; }
 .music-like:hover { background: rgba(255, 255, 255, .1); }
 .music-like:active { transform: scale(.88); }
 .music-like.on { color: var(--acc, #56e16c); }
+.music-like:disabled { color: rgba(255, 255, 255, .85); cursor: default; }
 .music-scrub { margin-bottom: 2px; }
-.music-scrub input[type='range'] { -webkit-appearance: none; appearance: none; width: 100%; height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .28); outline: none; cursor: pointer; transition: height .12s; }
-.music-scrub input[type='range']:hover { height: 8px; }
+.music-scrub input[type='range'] { -webkit-appearance: none; appearance: none; width: 100%; height: 8px; border-radius: 3px; background: rgba(255, 255, 255, .28); outline: none; cursor: pointer; transition: background .12s; }
+.music-scrub input[type='range']:hover { background: rgba(255, 255, 255, .38); }
 .music-scrub input[type='range']::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 5px rgba(0, 0, 0, .5); opacity: 0; transition: opacity .15s; }
 .music-scrub input[type='range']:hover::-webkit-slider-thumb, .music-scrub input[type='range']:active::-webkit-slider-thumb { opacity: 1; }
 .music-scrub input[type='range']::-moz-range-thumb { width: 14px; height: 14px; border-radius: 50%; background: #fff; border: none; opacity: 0; }
 .music-scrub input[type='range']:hover::-moz-range-thumb, .music-scrub input[type='range']:active::-moz-range-thumb { opacity: 1; }
 .music-times { display: flex; justify-content: space-between; font-size: 12px; color: rgba(255, 255, 255, .55); font-variant-numeric: tabular-nums; margin-bottom: 10px; }
-.music-times span { cursor: pointer; }
-.music-times span:hover { color: rgba(255, 255, 255, .85); }
+.music-times span:last-child { cursor: pointer; }
+.music-times span:last-child:hover { color: rgba(255, 255, 255, .85); }
 .music-controls { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .music-ctl-btn { width: 46px; height: 46px; border: none; background: transparent; color: #fff; border-radius: 50%; display: flex; align-items: center; justify-content: center; transition: background .15s, transform .12s, color .15s; position: relative; }
 .music-ctl-btn:hover { background: rgba(255, 255, 255, .1); }
@@ -1820,9 +1824,14 @@ button.music-cover-mini { cursor: pointer; }
 .music-tabs { display: flex; gap: 4px; margin-bottom: 10px; }
 .music-tabs button { flex: 1; border: none; background: transparent; color: #999; border-bottom: 2px solid transparent; padding: 6px 0; font-size: 13px; font-weight: 600; transition: color .15s, border-color .15s; }
 .music-tabs button.on { color: #fff; border-bottom-color: var(--acc, #56e16c); }
+/* Queue "清空" (mockup v4 queue tab; the prototype has no clear button, so this reuses the tab row's own muted text style): sits at the right end of the tabs row, clears everything except the track currently playing. */
+.music-tabs button.music-queue-clear { flex: none; align-self: center; margin-left: auto; border: none; background: transparent; color: rgba(255, 255, 255, .55); font-size: 12px; font-weight: 600; padding: 4px 8px; border-radius: 6px; }
+.music-tabs button.music-queue-clear:hover:not(:disabled) { color: #fff; background: rgba(255, 255, 255, .08); }
+.music-tabs button.music-queue-clear:disabled { opacity: .4; cursor: default; }
 .music-lyrics { flex: 1; overflow-y: auto; font-size: 15px; line-height: 30px; color: rgba(255, 255, 255, .45); min-height: 0; padding: 14px 4px; -webkit-mask-image: linear-gradient(180deg, transparent, #000 12%, #000 88%, transparent); mask-image: linear-gradient(180deg, transparent, #000 12%, #000 88%, transparent); }
-.music-lyric-line { transition: color .3s, font-size .25s; border-radius: 4px; padding: 0 6px; cursor: pointer; }
-.music-lyric-line.on { color: #fff; font-weight: 600; font-size: 17px; }
+.music-lyric-line { transition: color .3s; border-radius: 4px; padding: 0 6px; cursor: pointer; }
+.music-lyric-line.on { color: #fff; font-weight: 600; }
+/* The current line changes colour/weight only, never font-size: growing 15px → 17px at a fixed 30px line-height re-wraps near-threshold long lines (30px → 60px) and the list jumps. */
 .music-lyrics-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: rgba(255, 255, 255, .65); text-align: center; }
 .music-lyrics-empty p { margin: 0; }
 .music-lyrics-empty .muted { color: rgba(255, 255, 255, .45); font-size: 12px; }
@@ -1834,7 +1843,8 @@ button.music-cover-mini { cursor: pointer; }
 .music-queue-item.drop-before { box-shadow: inset 0 2px 0 var(--acc, #56e16c); }
 .music-queue-grip { color: rgba(255, 255, 255, .35); font-size: 12px; letter-spacing: 1px; flex: none; cursor: grab; }
 .music-queue-idx { width: 16px; text-align: center; color: rgba(255, 255, 255, .4); font-size: 12px; flex: none; font-variant-numeric: tabular-nums; }
-.music-queue-item .eq { color: var(--acc, #56e16c); flex: none; }
+.music-queue-item .eq { color: var(--acc, #56e16c); flex: none; width: 16px; justify-content: center; }
+/* 16px, the same width as .music-queue-idx: the playing row (EQ bars, 13px wide, centred) and the paused row (index) occupy the same slot, so play/pause never shifts the row. */
 .music-queue-item .music-cover-mini { width: 34px; height: 34px; }
 .music-queue-name { flex: 1; min-width: 0; }
 .music-queue-name b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1889,7 +1899,8 @@ button.music-cover-mini { cursor: pointer; }
 .music-viz-dead p { margin: 0; }
 .music-viz-dead .muted { color: rgba(255, 255, 255, .55); font-size: 12px; }
 .music-viz-dead .btn { pointer-events: auto; }
-.music-viz-ctl { position: absolute; left: 0; right: 0; bottom: 88px; z-index: 3; padding: 24px 16px 8px; background: linear-gradient(transparent, rgba(0, 0, 0, .6)); transition: opacity .3s; }
+.music-viz-ctl { position: absolute; left: 0; right: 0; bottom: 128px; z-index: 3; padding: 24px 16px 8px; background: linear-gradient(transparent, rgba(0, 0, 0, .6)); transition: opacity .3s; }
+/* bottom: 128px clears the preview strip (~113px tall: 52px canvas + labels + 22px padding) so the times row and the progress bar sit fully above it and clicks on the progress bar are never intercepted by the strip. */
 .music-viz-ctl.faded { opacity: 0; pointer-events: none; }
 .music-viz-top { display: flex; align-items: center; gap: 8px; }
 .music-viz-track { flex: 1; min-width: 0; color: #fff; }

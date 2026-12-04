@@ -1096,12 +1096,18 @@ export interface PlayerWatchItem {
 /**
  * PlaylistItem is one queue entry. Duration is 0 until the item
  * has played (mpv's playlist property carries no durations).
+ * Artist/Album are the played file's tags (music player, 待播
+ * rows): backfilled from mpv's metadata when the item plays.
+ * Unplayed items keep "" — the frontend treats empty as "no
+ * tags", never invented data.
  */
 export interface PlaylistItem {
   name: string;
   ref: string;
   duration: number;
   done: boolean;
+  artist?: string;
+  album?: string;
 }
 
 /**
@@ -2113,6 +2119,11 @@ export const DesktopService = {
    * (macOS only; other platforms report honestly).
    */
   playerBringToFront: bind<[], void>("DesktopService.PlayerBringToFront", () => []),
+  /**
+   * PlayerClearPlaylist clears the queue, keeping the item
+   * currently playing (music player, 待播 "清空").
+   */
+  playerClearPlaylist: bind<[], void>("DesktopService.PlayerClearPlaylist", () => []),
   /**
    * PlayerLyrics returns the synced lyrics for the song
    * currently playing (music player M1): the same-stem .lrc in

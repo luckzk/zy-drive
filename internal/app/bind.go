@@ -1049,6 +1049,12 @@ func (s *DesktopService) PlayerRemoveFromPlaylist(n int) error {
 	return s.app.player().RemoveFromPlaylist(n)
 }
 
+// PlayerClearPlaylist clears the queue, keeping the item
+// currently playing (music player, 待播 "清空").
+func (s *DesktopService) PlayerClearPlaylist() error {
+	return s.app.player().ClearPlaylist()
+}
+
 // PlayerSetLoop sets the loop mode: "off", "all" or "one".
 func (s *DesktopService) PlayerSetLoop(mode string) error {
 	return s.app.player().SetLoop(mode)
