@@ -121,6 +121,7 @@ func (a *App) ExportAgentBundle(ctx context.Context, agentID, passphrase string)
 				ClientSecret: creds.ClientSecret,
 				MegaSession:  creds.MegaSession, MegaMasterKey: creds.MegaMasterKey,
 				Cloud189SessionKey: creds.Cloud189SessionKey, Cloud189SessionSecret: creds.Cloud189SessionSecret,
+				Cloud189FamilySessionKey: creds.Cloud189FamilySessionKey, Cloud189FamilySessionSecret: creds.Cloud189FamilySessionSecret,
 				Cloud189DeviceID: creds.Cloud189DeviceID, Cloud189UserFinger: creds.Cloud189UserFinger,
 			},
 		})
@@ -275,6 +276,7 @@ func (a *App) buildAgentTaskBundle(agentID, jobID string) (*agentapi.Bundle, err
 				ClientSecret: creds.ClientSecret,
 				MegaSession:  creds.MegaSession, MegaMasterKey: creds.MegaMasterKey,
 				Cloud189SessionKey: creds.Cloud189SessionKey, Cloud189SessionSecret: creds.Cloud189SessionSecret,
+				Cloud189FamilySessionKey: creds.Cloud189FamilySessionKey, Cloud189FamilySessionSecret: creds.Cloud189FamilySessionSecret,
 				Cloud189DeviceID: creds.Cloud189DeviceID, Cloud189UserFinger: creds.Cloud189UserFinger,
 			},
 		})
@@ -459,6 +461,12 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 		if bm.Credentials.Cloud189SessionSecret != "" {
 			cfg.Extra["cloud189_session_secret"] = bm.Credentials.Cloud189SessionSecret
 		}
+		if bm.Credentials.Cloud189FamilySessionKey != "" {
+			cfg.Extra["cloud189_family_session_key"] = bm.Credentials.Cloud189FamilySessionKey
+		}
+		if bm.Credentials.Cloud189FamilySessionSecret != "" {
+			cfg.Extra["cloud189_family_session_secret"] = bm.Credentials.Cloud189FamilySessionSecret
+		}
 		if bm.Credentials.Cloud189DeviceID != "" {
 			cfg.Extra["cloud189_device_id"] = bm.Credentials.Cloud189DeviceID
 		}
@@ -481,6 +489,7 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 			ClientSecret: bm.Credentials.ClientSecret,
 			MegaSession:  bm.Credentials.MegaSession, MegaMasterKey: bm.Credentials.MegaMasterKey,
 			Cloud189SessionKey: bm.Credentials.Cloud189SessionKey, Cloud189SessionSecret: bm.Credentials.Cloud189SessionSecret,
+			Cloud189FamilySessionKey: bm.Credentials.Cloud189FamilySessionKey, Cloud189FamilySessionSecret: bm.Credentials.Cloud189FamilySessionSecret,
 			Cloud189DeviceID: bm.Credentials.Cloud189DeviceID, Cloud189UserFinger: bm.Credentials.Cloud189UserFinger,
 		}
 		// 189: merge any token rotation the driver reported

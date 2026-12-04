@@ -93,6 +93,7 @@ func (p *Provider) resumeLock(ref string) func() {
 }
 
 // getUploadFileStatus is GET {API}/getUploadFileStatus.action
+// (family: /family/file/getFamilyFileStatus.action + familyId)
 // (plan §2.7): the server's byte cursor for an upload session —
 // dataSize + size (the reference's GetSize). A business error
 // means the server no longer knows the session:
@@ -110,8 +111,15 @@ func (p *Provider) getUploadFileStatus(ctx context.Context, uploadFileID string)
 		"uploadFileId": {uploadFileID},
 		"resumePolicy": {"1"},
 	}
+	statusPath := "/getUploadFileStatus.action"
+	if p.family {
+		// Family: /family/file/getFamilyFileStatus.action
+		// with familyId (plan §2.7).
+		statusPath = "/family/file/getFamilyFileStatus.action"
+		q.Set("familyId", p.familyID)
+	}
 	var resp GetUploadFileStatusResp
-	if _, err := p.api.get(ctx, "/getUploadFileStatus.action", q, &resp); err != nil {
+	if _, err := p.api.get(ctx, statusPath, q, &resp); err != nil {
 		if isBusinessError(err) {
 			return 0, errUploadSessionGone
 		}
@@ -281,6 +289,12 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 // on failure) — resume is only meaningful for multi-part files
 // from a seekable source with a store to remember them in.
 func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
+	// Pre-flight refusal (Phase 6 small fix 1): same cap as
+	// Upload — the multi-part path below bypasses Upload, so
+	// it needs its own gate, before any session is created.
+	if size > maxFileSize {
+		return domain.Node{}, p.wrap("Upload", errFileTooLarge)
+	}
 	if size < 0 || size <= singlePartMax || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)
 	}

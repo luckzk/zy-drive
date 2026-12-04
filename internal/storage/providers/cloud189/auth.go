@@ -38,15 +38,24 @@ import (
 // Session is the full login session the app persists encrypted at
 // rest: the tokens, the signing keys and the device identity. It
 // is also what the refresh write-back callback reports (plan
-// §4.2, scheme B).
+// §4.2, scheme B). The family cloud rides on the same login:
+// getSessionForPC returns a second signing pair
+// (familySessionKey/familySessionSecret) alongside the personal
+// one — a family mount reuses the account's tokens and only
+// swaps the signing keys (family.go).
 type Session struct {
 	AccessToken   string
 	RefreshToken  string
 	SessionKey    string
 	SessionSecret string
-	DeviceID      string
-	UserFinger    string
-	LoginName     string
+	// Family cloud signing keys (empty when the account has no
+	// family space — the family mount then fails at New with a
+	// plain-language error, never with a bare signing failure).
+	FamilySessionKey    string
+	FamilySessionSecret string
+	DeviceID            string
+	UserFinger          string
+	LoginName           string
 }
 
 // sessionFromExtra restores a session from a driver Config: the
@@ -58,13 +67,15 @@ func sessionFromExtra(cfg storage.Config) Session {
 		extra = map[string]string{}
 	}
 	return Session{
-		AccessToken:   cfg.Token,
-		RefreshToken:  extra["refresh_token"],
-		SessionKey:    extra["cloud189_session_key"],
-		SessionSecret: extra["cloud189_session_secret"],
-		DeviceID:      extra["cloud189_device_id"],
-		UserFinger:    extra["cloud189_user_finger"],
-		LoginName:     extra["cloud189_login_name"],
+		AccessToken:         cfg.Token,
+		RefreshToken:        extra["refresh_token"],
+		SessionKey:          extra["cloud189_session_key"],
+		SessionSecret:       extra["cloud189_session_secret"],
+		FamilySessionKey:    extra["cloud189_family_session_key"],
+		FamilySessionSecret: extra["cloud189_family_session_secret"],
+		DeviceID:            extra["cloud189_device_id"],
+		UserFinger:          extra["cloud189_user_finger"],
+		LoginName:           extra["cloud189_login_name"],
 	}
 }
 
@@ -368,13 +379,15 @@ func (c *LoginClient) ExchangeSession(ctx context.Context, redirectURL string) (
 		return Session{}, fmt.Errorf("cloud189: 换取会话失败：%s", tokenInfo.ResMessage)
 	}
 	return Session{
-		AccessToken:   tokenInfo.AccessToken,
-		RefreshToken:  tokenInfo.RefreshToken,
-		SessionKey:    tokenInfo.SessionKey,
-		SessionSecret: tokenInfo.SessionSecret,
-		DeviceID:      c.deviceID,
-		UserFinger:    c.userFinger,
-		LoginName:     tokenInfo.LoginName,
+		AccessToken:         tokenInfo.AccessToken,
+		RefreshToken:        tokenInfo.RefreshToken,
+		SessionKey:          tokenInfo.SessionKey,
+		SessionSecret:       tokenInfo.SessionSecret,
+		FamilySessionKey:    tokenInfo.FamilySessionKey,
+		FamilySessionSecret: tokenInfo.FamilySessionSecret,
+		DeviceID:            c.deviceID,
+		UserFinger:          c.userFinger,
+		LoginName:           tokenInfo.LoginName,
 	}, nil
 }
 
@@ -439,6 +452,18 @@ func (c *LoginClient) refreshSessionWithRetry(ctx context.Context, sess Session,
 	}
 	sess.SessionKey = userSession.SessionKey
 	sess.SessionSecret = userSession.SessionSecret
+	// The refresh answers the family keys too (same login, same
+	// response shape as the exchange): keep them in step, or a
+	// family mount would keep signing with a rotated-away pair.
+	// An empty family pair on refresh means the account has no
+	// family space — leave the stored pair alone instead of
+	// blanking it on a personal-only refresh answer.
+	if userSession.FamilySessionKey != "" {
+		sess.FamilySessionKey = userSession.FamilySessionKey
+	}
+	if userSession.FamilySessionSecret != "" {
+		sess.FamilySessionSecret = userSession.FamilySessionSecret
+	}
 	sess.DeviceID = c.deviceID
 	sess.UserFinger = c.userFinger
 	if userSession.LoginName != "" {

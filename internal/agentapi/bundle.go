@@ -74,8 +74,12 @@ type BundleCredentials struct {
 	// client. The password is never in a bundle.
 	Cloud189SessionKey    string `json:"cloud189SessionKey,omitempty"`
 	Cloud189SessionSecret string `json:"cloud189SessionSecret,omitempty"`
-	Cloud189DeviceID      string `json:"cloud189DeviceId,omitempty"`
-	Cloud189UserFinger    string `json:"cloud189UserFinger,omitempty"`
+	// 189 family session (Phase 7): the family signing pair, so
+	// an Agent import can serve a family mount too.
+	Cloud189FamilySessionKey    string `json:"cloud189FamilySessionKey,omitempty"`
+	Cloud189FamilySessionSecret string `json:"cloud189FamilySessionSecret,omitempty"`
+	Cloud189DeviceID            string `json:"cloud189DeviceId,omitempty"`
+	Cloud189UserFinger          string `json:"cloud189UserFinger,omitempty"`
 }
 
 // bundleEnvelope is the on-disk format: versioned, salted,

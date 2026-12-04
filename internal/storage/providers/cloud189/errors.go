@@ -47,6 +47,16 @@ var errDailyQuota = fmt.Errorf("cloud189: 今日上传额度已用完，明天�
 // Real-server accept/reject is still a Phase 6 probe.
 var errEmptyFileUnsupported = errors.New("cloud189: 天翼云盘不支持上传空文件")
 
+// errFileTooLarge is the pre-flight refusal for a single file
+// over the free account's 2 GiB cap (plan §2.10, Phase 6 small
+// fix 1): the check runs in Upload/UploadResumable BEFORE any
+// network call, so an oversized file fails at once with human
+// words instead of dying mid-upload at the server. The cap is
+// the free-account value (Caps.MaxFileSize); a paid account can
+// hold larger files, but the driver cannot see the membership
+// tier, so it refuses conservatively and says so.
+var errFileTooLarge = errors.New("cloud189: 单个文件超过 2 GB，天翼云盘免费账号单文件上限为 2 GB，请升级会员或把文件拆小再传")
+
 // errBatchConflict is the batch-task conflict answer (taskStatus 2):
 // the target already holds a same-named file and the driver never
 // overwrites on its own (plan §2.8) — the caller decides.

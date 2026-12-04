@@ -51,18 +51,27 @@ type signingTransport struct {
 }
 
 func (t *signingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	sess := t.p.currentSession()
 	if t.is189Host(req.URL.Host) {
+		sess := t.p.currentSession()
 		if sess.DeviceID != "" && req.Header.Get("Cookie") == "" {
 			req.Header.Set("Cookie", "DEVICEID="+sess.DeviceID)
 		}
-		if sess.SessionKey != "" && sess.SessionSecret != "" {
+		// The signing pair is the cloud's own: a family mount
+		// signs with familySessionKey/Secret, a personal mount
+		// with sessionKey/Secret (family.go). An empty family
+		// pair fails the request with a plain-language error
+		// instead of signing with an empty key. An empty
+		// personal pair passes through unsigned, as before
+		// (login flows carry no session yet).
+		if key, secret, err := t.p.signingKeys(); err != nil {
+			return nil, err
+		} else if key != "" {
 			params := req.URL.Query().Get("params")
 			date := httpDateStr()
 			req.Header.Set("Date", date)
-			req.Header.Set("SessionKey", sess.SessionKey)
+			req.Header.Set("SessionKey", key)
 			req.Header.Set("X-Request-ID", newRequestID())
-			req.Header.Set("Signature", signatureOfHmac(sess.SessionSecret, sess.SessionKey, req.Method, req.URL.String(), date, params))
+			req.Header.Set("Signature", signatureOfHmac(secret, key, req.Method, req.URL.String(), date, params))
 		}
 	}
 	return t.base.RoundTrip(req)
@@ -180,12 +189,16 @@ func (c *signedClient) doBase(ctx context.Context, base, method, path string, pa
 func (c *signedClient) doOnce(ctx context.Context, base, method, path string, params Params, query url.Values, bodyBytes []byte, out any, alreadyRefreshed bool) ([]byte, error) {
 	_ = alreadyRefreshed
 	// Business params are AES-ECB encrypted with the current
-	// session secret; the transport signs over the same value.
+	// session secret — the cloud's own (family mounts encrypt
+	// with the family secret); the transport signs over the
+	// same value.
 	enc := ""
 	if params != nil {
-		sess := c.p.currentSession()
-		var err error
-		enc, err = EncryptParams(params, sess.SessionSecret)
+		secret, err := c.p.signingSecret()
+		if err != nil {
+			return nil, &storage.ProviderError{Op: "cloud189.request", Provider: "cloud189", Err: err}
+		}
+		enc, err = EncryptParams(params, secret)
 		if err != nil {
 			return nil, &storage.ProviderError{Op: "cloud189.request", Provider: "cloud189", Err: err}
 		}

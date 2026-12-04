@@ -175,3 +175,51 @@ test('no 播放 item without canPlayAudio or without a playAudio action', () => 
     assert.ok(!got.includes('播放'), `menu has 播放 for ${JSON.stringify(c.targets)}: ${got.join(' / ')}`)
   }
 })
+
+// v0.67.0 (Phase 7): family→personal transfer — single target
+// only, directly after "移动到…", only when the caller found a
+// sibling personal mount (canTransferToPersonal + action).
+test('single target with sibling personal mount: 转存到个人云… sits directly after 移动到…', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: '/a.pdf', name: 'a.pdf', isDir: false }],
+    canTransferToPersonal: true,
+    actions: { ...actions, transferToPersonal: noop },
+  })
+  const got = labels(items)
+  assert.ok(got.includes('转存到个人云…'), `menu lacks 转存到个人云…: ${got.join(' / ')}`)
+  assert.equal(got.indexOf('转存到个人云…'), got.indexOf('移动到…') + 1)
+})
+
+test('no 转存到个人云… without the flag, without the action, or on multi-select', () => {
+  const cases = [
+    { canTransferToPersonal: false, targets: [{ ref: '/a.pdf', name: 'a.pdf', isDir: false }], actions: { ...actions, transferToPersonal: noop } },
+    { canTransferToPersonal: true, targets: [{ ref: '/a.pdf', name: 'a.pdf', isDir: false }] },
+    {
+      canTransferToPersonal: true,
+      targets: [
+        { ref: '/a.pdf', name: 'a.pdf', isDir: false },
+        { ref: '/b.pdf', name: 'b.pdf', isDir: false },
+      ],
+      actions: { ...actions, transferToPersonal: noop },
+    },
+  ]
+  for (const c of cases) {
+    const got = labels(buildFileContextMenuItems({ ...base, ...c }))
+    assert.ok(!got.includes('转存到个人云…'), `menu has 转存到个人云… for ${JSON.stringify(c.targets)}: ${got.join(' / ')}`)
+  }
+})
+
+test('转存到个人云… invokes transferToPersonal, not another action', () => {
+  let called = 0
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: '/a.pdf', name: 'a.pdf', isDir: false }],
+    canTransferToPersonal: true,
+    actions: { ...actions, transferToPersonal: () => { called++ } },
+  })
+  const item = items.filter((it) => it !== 'sep').find((it) => it.label === '转存到个人云…')
+  assert.ok(item, 'menu lacks 转存到个人云…')
+  item.onClick()
+  assert.equal(called, 1)
+})

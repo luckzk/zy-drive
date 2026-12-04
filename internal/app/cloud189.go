@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/providers/cloud189"
 )
@@ -282,6 +283,8 @@ func exportCloud189Session(ctx context.Context, p storage.Provider, creds *mount
 	creds.RefreshToken = sess.RefreshToken
 	creds.Cloud189SessionKey = sess.SessionKey
 	creds.Cloud189SessionSecret = sess.SessionSecret
+	creds.Cloud189FamilySessionKey = sess.FamilySessionKey
+	creds.Cloud189FamilySessionSecret = sess.FamilySessionSecret
 	creds.Cloud189DeviceID = sess.DeviceID
 	creds.Cloud189UserFinger = sess.UserFinger
 	return sess, nil
@@ -382,10 +385,212 @@ func mergeCloud189SessionUpdate(creds *mountCredentials, u storage.SessionUpdate
 			creds.Cloud189SessionKey = v
 		case "cloud189_session_secret":
 			creds.Cloud189SessionSecret = v
+		case "cloud189_family_session_key":
+			creds.Cloud189FamilySessionKey = v
+		case "cloud189_family_session_secret":
+			creds.Cloud189FamilySessionSecret = v
 		case "cloud189_device_id":
 			creds.Cloud189DeviceID = v
 		case "cloud189_user_finger":
 			creds.Cloud189UserFinger = v
 		}
 	}
+}
+
+// --- Family cloud (Phase 7, docs/189-family-cloud.md) ---
+//
+// A family mount is a SECOND mount of the same 189 account, not a
+// mode switch: mounts are the unit of browse state, quota polling,
+// sync tasks and Agent bundles. It is created from an existing
+// personal mount (sidebar → "添加家庭云") and needs NO fresh
+// login — the family signing pair arrived in the same login
+// response as the personal pair, and the personal mount's stored
+// session already persists it. Free feature (user decision
+// 2026-12-04): no Pro gate anywhere on this path.
+
+// AddCloud189FamilyMount creates the family mount for an existing
+// personal 189 mount: same account, same credentials, family
+// cloud. The driver resolves the family id at build (New fails
+// with a plain-language error when the account has no family
+// space, so the mount is never saved in that case). The new
+// mount is named "<个人挂载名>（家庭云）", in the same group and
+// with the same proxy. One family mount per personal mount: a
+// second add for the same source is refused — the family id is
+// per-account, a duplicate would just be the same cloud twice.
+func (a *App) AddCloud189FamilyMount(ctx context.Context, sourceMountID string) (*domain.Mount, error) {
+	src, ok := a.Mount(sourceMountID)
+	if !ok {
+		return nil, fmt.Errorf("app: unknown mount %q", sourceMountID)
+	}
+	if src.Mount.Provider != domain.ProviderCloud189 {
+		return nil, fmt.Errorf("app: 家庭云只能从天翼云盘挂载添加")
+	}
+	if src.Mount.FamilyCloud {
+		return nil, fmt.Errorf("app: 这已经是家庭云挂载，不能再添加一次")
+	}
+	for _, h := range a.mounts {
+		if h.Mount.FamilySourceMountID == sourceMountID {
+			return nil, fmt.Errorf("app: 该账号的家庭云已经添加过了（%s）", h.Mount.DisplayName)
+		}
+	}
+	if a.secrets == nil {
+		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
+	}
+	srcCfg, err := a.persistedConfig(sourceMountID)
+	if err != nil {
+		return nil, err
+	}
+	cfg, creds, _, err := a.storedConfig(sourceMountID, srcCfg)
+	if err != nil {
+		return nil, err
+	}
+	// The family cloud: same credentials, family signing keys.
+	cfg.Extra["cloud189_cloud_type"] = "family"
+	// Mint the id BEFORE building the provider (same rule as
+	// AddMountWithCredentials: the driver needs MountID for its
+	// resume store, and the probe builds the provider that
+	// becomes the live one after save).
+	now := time.Now().UTC()
+	var idBytes [8]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return nil, fmt.Errorf("app: add mount: %w", err)
+	}
+	id := "mnt-" + hex.EncodeToString(idBytes[:])
+	a.mountRuntime(&cfg, id, domain.ProviderCloud189)
+	p, err := a.Registry.New(domain.ProviderCloud189, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := probeRoot(probeCtx, p); err != nil {
+		log.Printf("accounts: add family mount probe source=%s: %v", sourceMountID, err)
+		return nil, humanProbeError(domain.ProviderCloud189, err)
+	}
+	// Export the live session (the probe may have rotated
+	// tokens) so the stored blob holds the live values,
+	// including the family pair; then merge any rotation the
+	// driver reported during the probe (scheme B).
+	if _, err := exportCloud189Session(ctx, p, &creds); err != nil {
+		return nil, err
+	}
+	if u, ok := a.takeCloud189SessionUpdate(id); ok {
+		mergeCloud189SessionUpdate(&creds, u)
+	}
+	// Non-secret config: the source's config (proxy, login
+	// name) plus the family identity. The resolved family id
+	// is read off the built provider, so later loads skip the
+	// getFamilyList call.
+	nonSecret := map[string]string{}
+	for k, v := range srcCfg {
+		nonSecret[k] = v
+	}
+	nonSecret["cloud189_cloud_type"] = "family"
+	nonSecret["cloud189_personal_mount_id"] = sourceMountID
+	if f, ok := p.(interface{ FamilyID() string }); ok {
+		if fid := f.FamilyID(); fid != "" {
+			nonSecret["cloud189_family_id"] = fid
+		}
+	}
+	m := &domain.Mount{
+		ID:                  id,
+		DisplayName:         src.Mount.DisplayName + "（家庭云）",
+		Provider:            domain.ProviderCloud189,
+		AccountID:           secretIDFor(id),
+		RootRef:             "",
+		WorkspaceLabel:      "",
+		FamilyCloud:         true,
+		FamilySourceMountID: sourceMountID,
+		Group:               src.Mount.Group,
+		ProxyRef:            src.Mount.ProxyRef,
+		Caps:                p.Caps(),
+		Status:              domain.MountOK,
+		Verified:            true,
+		SearchLive:          true,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}
+	a.mountsMu.Lock()
+	sortOrder := -1
+	for _, h := range a.mounts {
+		if h.Mount.Group == m.Group && h.Mount.SortOrder > sortOrder {
+			sortOrder = h.Mount.SortOrder
+		}
+	}
+	m.SortOrder = sortOrder + 1
+	a.mountsMu.Unlock()
+	if a.DB != nil {
+		if err := a.DB.SaveMount(m, nonSecret); err != nil {
+			return nil, err
+		}
+		if !creds.empty() {
+			plain, err := json.Marshal(creds)
+			if err != nil {
+				_ = a.DB.DeleteMount(id)
+				return nil, fmt.Errorf("app: add mount: %w", err)
+			}
+			ct, err := a.secrets.Encrypt(plain)
+			if err != nil {
+				_ = a.DB.DeleteMount(id)
+				return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
+			}
+			if err := a.DB.SaveSecret(secretIDFor(id), ct); err != nil {
+				_ = a.DB.DeleteMount(id)
+				return nil, err
+			}
+		}
+	}
+	a.setHandle(id, MountHandle{Mount: m, Provider: p})
+	return m, nil
+}
+
+// cloud189FamilyTransferer is the driver method a family
+// provider exposes for the server-side transfer (see
+// internal/storage/providers/cloud189/family.go): copy one
+// family item into a personal-cloud folder by its id.
+type cloud189FamilyTransferer interface {
+	TransferToPersonal(ctx context.Context, srcRef, dstPersonalFolderID string, overwrite bool) (string, error)
+}
+
+// TransferCloud189FamilyToPersonal copies one file or folder
+// from a family mount into a folder of its linked personal
+// mount, server-side (no download, no local disk). dstRef is a
+// personal-cloud logical path ("" = personal root). Conflicts
+// never overwrite: a same-named file in the destination is kept
+// alongside (dealWay 2), matching the driver's never-overwrite
+// policy. Returns the new personal file id ("" when the server
+// did not report one). The reverse direction
+// (personal→family) has no server-side endpoint in the frozen
+// reference — use a sync task or "复制到…" between the two
+// mounts, which downloads and re-uploads.
+func (a *App) TransferCloud189FamilyToPersonal(ctx context.Context, familyMountID, srcRef, dstRef string) (string, error) {
+	fh, ok := a.Mount(familyMountID)
+	if !ok {
+		return "", fmt.Errorf("app: unknown mount %q", familyMountID)
+	}
+	if fh.Mount.Provider != domain.ProviderCloud189 || !fh.Mount.FamilyCloud {
+		return "", fmt.Errorf("app: 转存只能从家庭云挂载发起")
+	}
+	srcID := strings.TrimSpace(fh.Mount.FamilySourceMountID)
+	if srcID == "" {
+		return "", fmt.Errorf("app: 找不到这个家庭云挂载对应的个人云挂载，请删掉重加")
+	}
+	ph, ok := a.Mount(srcID)
+	if !ok {
+		return "", fmt.Errorf("app: 对应的个人云挂载找不到了，请先检查它还在不在")
+	}
+	fp, ok := fh.Provider.(cloud189FamilyTransferer)
+	if !ok {
+		return "", fmt.Errorf("app: 天翼云盘驱动不支持家庭云转存")
+	}
+	// The destination folder id is a PERSONAL-cloud id: resolve
+	// it on the personal mount (Stat returns it as StableID).
+	dstNode, err := ph.Provider.Stat(ctx, dstRef)
+	if err != nil {
+		return "", fmt.Errorf("app: 个人云里找不到目标文件夹 %q：%w", dstRef, err)
+	}
+	if !dstNode.IsDir {
+		return "", fmt.Errorf("app: %q 不是文件夹", dstRef)
+	}
+	return fp.TransferToPersonal(ctx, srcRef, dstNode.StableID, false)
 }

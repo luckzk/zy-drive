@@ -32,6 +32,10 @@ export interface FileMenuActions {
   download: () => void
   copyTo: () => void
   moveTo: () => void
+  /** v0.67.0 (Phase 7): family→personal server-side transfer.
+      Optional: callers without a sibling personal mount pass
+      nothing and the item never appears. */
+  transferToPersonal?: () => void
   rename: () => void
   toggleFavorite: () => void
   remove: () => void
@@ -52,11 +56,15 @@ export function buildFileContextMenuItems(opts: {
   canPlayInPlayer: boolean
   /** v0.62.0 (M1): the single target is an audio file — the plain "播放" entry shows. Optional, defaults to false. */
   canPlayAudio?: boolean
+  /** v0.67.0 (Phase 7): the current mount is a 189 family mount
+      with a sibling personal mount — "转存到个人云…" shows.
+      Optional, defaults to false. */
+  canTransferToPersonal?: boolean
   /** OS-appropriate "show in file manager" wording (PreviewPane.revealLabel()); passed in so the builder stays pure. */
   revealLabel: string
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, revealLabel, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, revealLabel, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -78,6 +86,13 @@ export function buildFileContextMenuItems(opts: {
   items.push({ label: '下载', onClick: a.download })
   items.push({ label: '复制到…', onClick: a.copyTo })
   items.push({ label: '移动到…', onClick: a.moveTo })
+  // v0.67.0 (Phase 7): family→personal server-side transfer —
+  // single file/folder only, directly after "移动到…" (the
+  // transfer group). Only when the caller found a sibling
+  // personal mount; otherwise the item never appears.
+  if (single && canTransferToPersonal && a.transferToPersonal) {
+    items.push({ label: '转存到个人云…', onClick: a.transferToPersonal })
+  }
   if (single && canRename) {
     items.push({ label: '重命名', onClick: a.rename })
   }

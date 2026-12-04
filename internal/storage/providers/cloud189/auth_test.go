@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,6 +117,40 @@ type mock189 struct {
 	putPartCalls     int  // part PUTs received
 	seenPartHeader   bool // a part PUT carried the server-issued X-Mock-Part header
 	seenPartSuffix   bool // a part PUT carried the clientSuffix query params
+
+	// Phase 6 knobs: list sort + getFileInfo spike.
+	seenListOrder      []string // orderBy seen on each listFiles call
+	seenListDescending []string // descending seen on each listFiles call
+	listSorts          bool     // when true the mock applies the requested sort (folders/files groups separately); default false keeps fixture order for the older tests
+	getFileInfoCalls   int      // calls to the old web getFileInfo.action (must stay 0: Stat never uses it)
+
+	// Family-cloud knobs (Phase 7): the mock serves the
+	// /family/* endpoints with the same fixture map (family root
+	// is ""), signed with the family keys (SK-FAM).
+	familyList       []FamilyInfoResp // getFamilyList answer; nil = default one family
+	familyQuotaUsed  int64
+	familyQuotaTotal int64
+	seenListFamily   []string      // familyId seen on each family listFiles call
+	manageCalls      []managedCall // manageBatchTask calls, in order
+	// Family request traces (Phase 7 tests assert the driver
+	// really took the family endpoints, not the personal ones).
+	seenSessionKeys      []string // SessionKey header on every signed call, in order
+	familyListCalls      int
+	seenMkdirPaths       []string
+	mkdirSawParentIDKey  []bool   // createFolder call carried a "parentId" key (family form)
+	seenRename           []string // "METHOD path" of each rename call
+	seenDownloadURLPaths []string
+	seenUploadInitPaths  []string
+	seenInitFamilyID     []string // familyId param decrypted from each initMultiUpload
+}
+
+// managedCall is one manageBatchTask call, with the dealWays the
+// driver asked for (transfer tests assert keep-both vs
+// overwrite here).
+type managedCall struct {
+	taskID         string
+	targetFolderID string
+	dealWays       []int
 }
 
 // mockBatchTask is one in-flight batch task. The effect (move /
@@ -274,8 +309,9 @@ func (m *mock189) cloneEntry(e mock189Entry, targetFolderID string) string {
 // header (SK-1 -> SS-1-..., SK-2 -> SS-2-...).
 func secretForSessionKey(sk string) (string, bool) {
 	secret, ok := map[string]string{
-		"SK-1": "SS-1-0123456789abcdef",
-		"SK-2": "SS-2-0123456789abcdef",
+		"SK-1":   "SS-1-0123456789abcdef",
+		"SK-2":   "SS-2-0123456789abcdef",
+		"SK-FAM": "SS-FAM-0123456789abcdef",
 	}[sk]
 	return secret, ok
 }
@@ -435,6 +471,9 @@ func (m *mock189) verifySignature(r *http.Request, _ string) {
 	date := r.Header.Get("Date")
 	sk := r.Header.Get("SessionKey")
 	got := r.Header.Get("Signature")
+	m.mu.Lock()
+	m.seenSessionKeys = append(m.seenSessionKeys, sk)
+	m.mu.Unlock()
 	if date == "" || sk == "" || got == "" || r.Header.Get("X-Request-ID") == "" {
 		m.mu.Lock()
 		m.signatureError = "missing signature headers"
@@ -539,6 +578,7 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.writeJSON(w, map[string]any{
 				"res_code": 0, "accessToken": "AT-1", "refreshToken": "RT-1",
 				"sessionKey": "SK-1", "sessionSecret": "SS-1-0123456789abcdef",
+				"familySessionKey": "SK-FAM", "familySessionSecret": "SS-FAM-0123456789abcdef",
 				"loginName": "test@189.cn",
 			})
 			return
@@ -562,6 +602,7 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		m.writeJSON(w, map[string]any{
 			"res_code": 0, "sessionKey": "SK-2", "sessionSecret": "SS-2-0123456789abcdef",
+			"familySessionKey": "SK-FAM", "familySessionSecret": "SS-FAM-0123456789abcdef",
 			"loginName": "test@189.cn",
 		})
 	case "/api/oauth2/refreshToken.do":
@@ -594,10 +635,13 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The probe is signed with the current session keys.
 		m.verifySignature(r, "")
 		_, _ = w.Write([]byte(`{"res_code": 0}`))
-	case "/listFiles.action":
+	case "/listFiles.action", "/family/file/listFiles.action":
 		m.verifySignature(r, "")
 		m.mu.Lock()
 		m.listCalls++
+		m.seenListOrder = append(m.seenListOrder, r.URL.Query().Get("orderBy"))
+		m.seenListDescending = append(m.seenListDescending, r.URL.Query().Get("descending"))
+		m.seenListFamily = append(m.seenListFamily, r.URL.Query().Get("familyId"))
 		firstInvalid := m.listFirstInvalid && m.listCalls == 1
 		listErr := m.listErr
 		listErrIDs := m.listErrIDs
@@ -634,18 +678,46 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// fixture between calls (stale-cache tests).
 		m.mu.Lock()
 		entries := append([]mock189Entry(nil), m.fs[folderID]...)
+		listSorts := m.listSorts
 		m.mu.Unlock()
-		var ordered []mock189Entry
+		var folders, files []mock189Entry
 		for _, e := range entries {
 			if e.isDir {
-				ordered = append(ordered, e)
+				folders = append(folders, e)
+			} else {
+				files = append(files, e)
 			}
 		}
-		for _, e := range entries {
-			if !e.isDir {
-				ordered = append(ordered, e)
+		if listSorts {
+			// The mock models a server that honors orderBy:
+			// each group is sorted by the requested key. The
+			// folders-first grouping itself is NOT part of the
+			// sort — the real server's grouping under a
+			// non-default order is unprobed, so the mock does
+			// not claim it.
+			sortGroup := func(es []mock189Entry) {
+				orderBy := q.Get("orderBy")
+				desc := q.Get("descending") == "true"
+				sort.SliceStable(es, func(i, j int) bool {
+					var less bool
+					switch orderBy {
+					case "filesize":
+						less = es[i].size < es[j].size
+					case "lastOpTime":
+						less = es[i].lastOpTime < es[j].lastOpTime
+					default: // filename (and any unknown value)
+						less = es[i].name < es[j].name
+					}
+					if desc {
+						return !less
+					}
+					return less
+				})
 			}
+			sortGroup(folders)
+			sortGroup(files)
 		}
+		ordered := append(append([]mock189Entry(nil), folders...), files...)
 		start := (pageNum - 1) * pageSize
 		if start >= len(ordered) {
 			m.writeJSON(w, map[string]any{"fileListAO": map[string]any{
@@ -670,8 +742,22 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.writeJSON(w, map[string]any{"fileListAO": map[string]any{
 			"count": len(page), "fileList": pageFiles, "folderList": pageFolders,
 		}})
-	case "/getFileDownloadUrl.action":
+	case "/api/portal/getFileInfo.action":
+		// The old web-protocol endpoint (plan §2.6 spike): the
+		// driver must NEVER call it — Stat stays on List-match.
+		// Count calls so TestCloud189StatDoesNotUseGetFileInfo
+		// can prove zero; the 404 models "not served on the PC
+		// session" (it lives on cloud.189.cn under web cookies,
+		// a different session from the PC client's signed API).
+		m.mu.Lock()
+		m.getFileInfoCalls++
+		m.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+	case "/getFileDownloadUrl.action", "/family/file/getFileDownloadUrl.action":
 		m.verifySignature(r, "")
+		m.mu.Lock()
+		m.seenDownloadURLPaths = append(m.seenDownloadURLPaths, r.URL.Path)
+		m.mu.Unlock()
 		fileID := r.URL.Query().Get("fileId")
 		m.mu.Lock()
 		override := m.downloadURLFor[fileID]
@@ -690,6 +776,7 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.verifySignature(r, "")
 		m.mu.Lock()
 		used, total := m.quotaUsed, m.quotaTotal
+		famUsed, famTotal := m.familyQuotaUsed, m.familyQuotaTotal
 		m.mu.Unlock()
 		m.writeJSON(w, map[string]any{
 			"res_code": 0, "account": "test@189.cn",
@@ -697,12 +784,47 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"freeSize": total - used, "mail189UsedSize": 0,
 				"totalSize": total, "usedSize": used,
 			},
+			"familyCapacityInfo": map[string]any{
+				"freeSize":  famTotal - famUsed,
+				"totalSize": famTotal, "usedSize": famUsed,
+			},
 		})
-	case "/createFolder.action":
+	case "/family/manage/getFamilyList.action":
+		// Family id discovery (Phase 7): the default fixture is
+		// one family whose remarkName is contained in the mock
+		// loginName ("test@189.cn"), so the pick rule resolves
+		// to it. Tests override m.familyList (empty = no family
+		// space; non-matching remarkNames = first-one fallback).
+		m.verifySignature(r, "")
+		m.mu.Lock()
+		list := m.familyList
+		m.familyListCalls++
+		if list == nil {
+			list = []FamilyInfoResp{{FamilyID: 777001, RemarkName: "test", Type: 1, UseFlag: 1, UserRole: 1}}
+		}
+		m.mu.Unlock()
+		infos := make([]map[string]any, 0, len(list))
+		for _, f := range list {
+			infos = append(infos, map[string]any{
+				"familyId": f.FamilyID, "remarkName": f.RemarkName,
+				"type": f.Type, "useFlag": f.UseFlag, "userRole": f.UserRole,
+			})
+		}
+		m.writeJSON(w, map[string]any{"familyInfoResp": infos})
+	case "/createFolder.action", "/family/file/createFolder.action":
 		m.verifySignature(r, "")
 		q := r.URL.Query()
 		name := q.Get("folderName")
+		m.mu.Lock()
+		m.seenMkdirPaths = append(m.seenMkdirPaths, r.URL.Path)
+		_, hasParentID := q["parentId"]
+		m.mkdirSawParentIDKey = append(m.mkdirSawParentIDKey, hasParentID)
+		m.mu.Unlock()
 		parentID := q.Get("parentFolderId")
+		if parentID == "" {
+			// Family mkdir sends parentId, not parentFolderId.
+			parentID = q.Get("parentId")
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if _, ok := m.fs[parentID]; !ok {
@@ -722,10 +844,13 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.fs[newID] = nil
 		parentNum, _ := strconv.Atoi(parentID)
 		m.writeJSON(w, map[string]any{"id": newID, "parentId": parentNum, "name": name, "lastOpTime": "2026-12-02 14:15:16", "createDate": "2026-12-02 14:15:16"})
-	case "/renameFile.action", "/renameFolder.action":
+	case "/renameFile.action", "/renameFolder.action", "/family/file/renameFile.action", "/family/file/renameFolder.action":
 		m.verifySignature(r, "")
+		m.mu.Lock()
+		m.seenRename = append(m.seenRename, r.Method+" "+r.URL.Path)
+		m.mu.Unlock()
 		q := r.URL.Query()
-		isDir := r.URL.Path == "/renameFolder.action"
+		isDir := r.URL.Path == "/renameFolder.action" || r.URL.Path == "/family/file/renameFolder.action"
 		id := q.Get("fileId")
 		newName := q.Get("destFileName")
 		if isDir {
@@ -782,6 +907,9 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			other: map[string]string{
 				"targetFileName": r.Form.Get("targetFileName"),
 				"familyId":       r.Form.Get("familyId"),
+				"groupId":        r.Form.Get("groupId"),
+				"copyType":       r.Form.Get("copyType"),
+				"shareId":        r.Form.Get("shareId"),
 			},
 		}
 		m.writeJSON(w, map[string]any{"taskId": taskID})
@@ -825,10 +953,28 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case "/batch/manageBatchTask.action":
 		m.verifySignature(r, "")
+		_ = r.ParseForm()
+		m.mu.Lock()
+		var infos []BatchTaskInfo
+		_ = json.Unmarshal([]byte(r.Form.Get("taskInfos")), &infos)
+		var dealWays []int
+		for _, info := range infos {
+			dealWays = append(dealWays, info.DealWay)
+		}
+		m.manageCalls = append(m.manageCalls, managedCall{
+			taskID:         r.Form.Get("taskId"),
+			targetFolderID: r.Form.Get("targetFolderId"),
+			dealWays:       dealWays,
+		})
+		m.mu.Unlock()
 		m.writeJSON(w, map[string]any{"res_code": 0})
-	case "/person/initMultiUpload":
+	case "/person/initMultiUpload", "/family/initMultiUpload":
 		m.verifySignature(r, "")
 		params := m.decryptParams(r)
+		m.mu.Lock()
+		m.seenUploadInitPaths = append(m.seenUploadInitPaths, r.URL.Path)
+		m.seenInitFamilyID = append(m.seenInitFamilyID, params["familyId"])
+		m.mu.Unlock()
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.quotaOnUpload {
@@ -859,7 +1005,7 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"uploadType": 1, "uploadHost": "http://" + r.Host,
 			"uploadFileId": uploadFileID, "fileDataExists": fileDataExists,
 		}})
-	case "/person/getMultiUploadUrls":
+	case "/person/getMultiUploadUrls", "/family/getMultiUploadUrls":
 		m.verifySignature(r, "")
 		params := m.decryptParams(r)
 		m.mu.Lock()
@@ -883,7 +1029,7 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 		})
-	case "/person/commitMultiUploadFile":
+	case "/person/commitMultiUploadFile", "/family/commitMultiUploadFile":
 		m.verifySignature(r, "")
 		params := m.decryptParams(r)
 		m.mu.Lock()
@@ -949,7 +1095,7 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"userFileId": newID, "fileName": sess.name, "fileSize": len(content),
 			"fileMd5": fileMD5, "createDate": "2026-12-02 14:15:16",
 		}})
-	case "/person/checkTransSecond":
+	case "/person/checkTransSecond", "/family/checkTransSecond":
 		m.verifySignature(r, "")
 		params := m.decryptParams(r)
 		m.mu.Lock()
@@ -971,7 +1117,7 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sess.rapidHitID = hitID
 		}
 		m.writeJSON(w, map[string]any{"data": map[string]any{"fileDataExists": hit}})
-	case "/getUploadFileStatus.action":
+	case "/getUploadFileStatus.action", "/family/file/getFamilyFileStatus.action":
 		m.verifySignature(r, "")
 		m.mu.Lock()
 		defer m.mu.Unlock()

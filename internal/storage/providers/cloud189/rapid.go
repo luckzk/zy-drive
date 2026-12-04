@@ -411,7 +411,7 @@ func ExtractCASFromTorrent(data []byte) (*CASInfo, string, int64, error) {
 	return cas, name, size, nil
 }
 
-// checkTransSecond is GET {UPLOAD}/person/checkTransSecond
+// checkTransSecond is GET {UPLOAD}/person|family/checkTransSecond
 // (plan §2.7): fileMd5 + sliceMd5 (both uppercase) +
 // uploadFileId. It answers data.fileDataExists: 1 means the
 // bytes are already on the server.
@@ -422,7 +422,7 @@ func (p *Provider) checkTransSecond(ctx context.Context, uploadFileID, fileMD5, 
 		"uploadFileId": uploadFileID,
 	}
 	var resp CheckTransSecondResp
-	if _, err := p.api.uploadGet(ctx, "/person/checkTransSecond", params, &resp); err != nil {
+	if _, err := p.api.uploadGet(ctx, p.uploadPrefix()+"/checkTransSecond", params, &resp); err != nil {
 		return 0, p.wrap("Upload", err)
 	}
 	return resp.Data.FileDataExists, nil

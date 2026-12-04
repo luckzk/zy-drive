@@ -112,6 +112,7 @@ Mkdir / Rename / Delete / Caps`（`internal/storage/provider.go:79`）。
 | Delta 的实际消费方 | 仅 FUSE watcher（`internal/mount/watcher.go:93`，delta 的盘 60 秒、无 delta 的盘 5 分钟轮询已访问目录）；**同步引擎不用 Delta**，同步是全量递归扫描（`internal/sync/scan.go` 的 `scanInto`）+ 基线比对 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
 | 服务端搜索 Search | ✓ Graph search（`$top=100`） | ✓ files.list `q=name contains …`（pageSize=100；结果无父路径，深文件导航回退到根） | ✓ search_v2（最多翻 10 页） | ✗ 走本地文件名索引 | ✓ file-entries?query=（perPage=50；结果靠 `rebuildPath` 爬 parent_id 重建路径；429 中途会整个搜索报限流） | ✓ /search（`type=file`，limit=100；只搜文件不搜文件夹） | ✓（返回带 path 的结果） | △ 仅客户端全树遍历（`Caps.SupportsSearch=false`，大库慢；仍进本地索引） | ✗ 走本地文件名索引（v1 不做，D5；Phase 7 网页版范围搜索） | ✗ 走本地文件名索引 |
 | 容量 Quota | ✓ | ✓ | ✓ | ✗ 无桶级配额 API（UI 显示“不限量”） | ✓ 按工作区（`/user/space-usage?workspaceId=`，used + available） | ✓ | ✓ | ✓（50 GB，实测账号） | ✓ getUserSizeInfo（total/used；免费账号 2 GB/天上传上限见表 G） | ✓ 磁盘总量（`statfs`，是整个文件系统的量、非文件夹配额） |
+| 家庭云 Family Cloud（v0.67.0，**免费功能**） | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ 第二 Mount（`cloud189_cloud_type=family`）：家庭会话密钥与个人云同批下发、不重新登录；容量取 `familyCapacityInfo`；家庭云→个人云服务端转存（COPY 批量任务 + `copyType:"2"`，同名保留双方、不覆盖）；个人云→家庭云无服务端端点，走同步引擎下载再上传。mock 已验（驱动 15 测 + App 2 测），真账号待验（见 §5.2 与 `docs/189-family-cloud.md`） | — |
 | 预签名直链 PresignedURL（带真实过期，可复制出应用） | ✗（`@microsoft.graph.downloadUrl` 是预览内部链接，Graph 不报过期，诚实地不实现） | ✗ | ✗（Dropbox 用临时链接，无 Presigner） | ✓（唯一一家） | ✗（API v1 无签名 URL 端点；条目的 `url` 是 API 路径、不是免 Bearer 链接） | ✗（Box 用临时下载链接） | ✗（`getfilelink` 是 DirectURL，不是 Presigner） | ✗ | ✗（直链走 DirectURLer，不冒充 Presigner） | ✗ |
 | 预览直链 DirectURL（应用内预览用，无过期） | ✓ | ✗ 走回环预览代理（流式 OpenRead） | ✓ 临时链接 | ✓ 预签名 | ✗ 走回环预览代理 | ✗ 走回环预览代理 | ✓ getfilelink | ✗ 走回环预览代理 | ✓ 每次预览现取，不缓存（dt=3/flag=1，302 Location） | ✗ 走回环预览代理 |
 | 缩略图 Thumbnail | ✓ Graph 缩略图 | ✓ thumbnailLink（List 时直接带） | ✓ Thumbnail 接口 | ✗ | ✓ thumbnail_url（List 时直接带） | ✗（API 有无缩略图接口待查） | ✗（待查） | ✗ | ✓ icon 四档 URL（max600→largeUrl→smallUrl 逐级降级；mock 已验，真账号待 Phase 6） | ✗ |
@@ -328,7 +329,8 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | 缺口 | 涉及 | 状态 |
 |---|---|---|
 | S3 文件夹删除只删占位对象、内容残留 | S3 | 未修。`DeleteNodes`（`internal/app/fileops.go:44`）按 ref 逐个调 `Delete`，不展开文件夹；S3 `Delete` 是单个 `DeleteObject`（`s3.go:435`）。同步删除是按文件逐项删，不受影响；界面删文件夹才中招。修法（二选一）：`DeleteNodes` 遇文件夹先 List 展开再删，或 S3 驱动内按前缀批量删；修完补测试。 |
-| 同步上传与挂载写回不在断点续传体系内 | 全部 | 未修。同步上传（`run.go` 的 `copyFile`，io.Pipe）与挂载写回（`mount/uploader.go`）完全在 `ResumableUploader` 之外；S3 未完成 multipart 分片残留并计费（从不 abort、无清理）；MEGA/pCloud 大文件中断从头传。 |
+| 同步上传不在断点续传体系内 | 全部 | **已修（v0.49.0）。**`copyFile`（`internal/sync/run.go:322`）经 `useResumable`（`run.go:337`）按 Caps 路由：目标 `SupportsResumableUpload` 且文件大于 `MinPartSize` 且 spool 目录已配时，走 `copyFileResumable`（源端先落盘再 `UploadResumable`，会话存 SQLite 跨重启续传）；否则仍走 io.Pipe。189 符合该门（`SupportsResumableUpload=true`、`MinPartSize=10 MiB`，`cloud189.go:326,341`；`ResumeState`/`UploadResumable` 见 `resume.go:235,283`），故 **>10 MiB 的文件同步到 189 也走断点续传**；≤10 MiB 的单片文件无续传意义，仍走 pipe。 |
+| 挂载写回不在断点续传体系内 | 全部 | 未修。挂载写回（`mount/uploader.go:316`）直接调 `Upload`，不走 `ResumableUploader`；S3 未完成 multipart 分片残留并计费（从不 abort、无清理）；MEGA/pCloud 大文件中断从头传。 |
 | Google Drive 深文件搜索导航回退到根 | Google Drive | 未修。`Search` 返回的 Node 无父路径（`drive.go:805`），导航只能回退到根。 |
 | 双向同步“保留右”是 no-op | 全部 | 已披露。双向执行只写目标端，下次同步会再次报冲突（UI 已写明）。 |
 | `IDBased` 标记与 Ref 形态不一致 | OneDrive / Drime / Box / MEGA / 天翼云盘 | 未收敛。见表 E 说明；该标记无代码消费，属信息性，不拦功能。 |
@@ -347,6 +349,7 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | MEGA 大文件上传 + 会话过期分类 | MEGA | 2026-11-26 实测全过（登录、容量、建文件夹、上传/下载往返、重命名/删除、会话导出+恢复、搜索），但大文件上传与 `ErrSessionExpired` 只在服务器拒会话时触发这两项待复测。 |
 | Drime 容量按工作区 | Drime | 真账号跑通过（aigo 流水线实测上传/下载）。 |
 | 本地文件夹 Agent 端置灰 | 本地 | 设计已定，待真机验。 |
+| 189 家庭云全流程（建家庭云挂载、浏览/容量、转存、同步） | 天翼云盘 | v0.67.0 mock 已验（驱动 + App 测试），真账号待验：先确认账号有家庭云空间（见 `docs/189-family-cloud.md` 第 0 步），再按该文档的 Mac 验证步骤逐项验。 |
 
 ### 5.3 真账号已跑通的（写下来，免得重复验）
 

@@ -71,6 +71,13 @@ func (p *Provider) createBatchTask(ctx context.Context, taskType batchTaskType, 
 	if targetFolderID != "" {
 		form.Set("targetFolderId", targetFolderID)
 	}
+	// A family mount's batch tasks run in the family cloud:
+	// the server keys the task off familyId (and the call is
+	// signed with the family keys — the reference passes
+	// familyID != "" as its isFamily flag for the same reason).
+	if p.family {
+		form.Set("familyId", p.familyID)
+	}
 	for k, v := range other {
 		form.Set(k, v)
 	}
@@ -96,6 +103,30 @@ func (p *Provider) checkBatchTask(ctx context.Context, taskType batchTaskType, t
 		return nil, p.wrap("cloud189.batch", err)
 	}
 	return &resp, nil
+}
+
+// manageBatchTask is POST {API}/batch/manageBatchTask.action:
+// `targetFolderId` + `type` + `taskId` + `taskInfos` (a JSON
+// array of BatchTaskInfo, each carrying its dealWay). It is the
+// conflict-resolution step of a batch task: dealWay 1 = skip,
+// 2 = keep both (rename), 3 = overwrite. Only the family→
+// personal transfer uses it (family.go): the v1 conflict policy
+// everywhere else is still "report the conflict, never
+// auto-resolve" (plan §2.8).
+func (p *Provider) manageBatchTask(ctx context.Context, taskType batchTaskType, taskID, targetFolderID string, infos []BatchTaskInfo) error {
+	taskInfos, err := json.Marshal(infos)
+	if err != nil {
+		return p.wrap("cloud189.batch", fmt.Errorf("cloud189: 序列化批量任务失败：%w", err))
+	}
+	form := url.Values{}
+	form.Set("targetFolderId", targetFolderID)
+	form.Set("type", string(taskType))
+	form.Set("taskId", taskID)
+	form.Set("taskInfos", string(taskInfos))
+	if _, err := p.api.postForm(ctx, "/batch/manageBatchTask.action", form, nil); err != nil {
+		return p.wrap("cloud189.batch", err)
+	}
+	return nil
 }
 
 // waitBatchTask polls checkBatchTask until the task is done

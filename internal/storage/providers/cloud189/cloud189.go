@@ -76,10 +76,21 @@ const rootFolderID = "-11"
 // 1000, matching the reference's getFiles).
 const listPageSize = 1000
 
+// maxFileSize is the single-file upload cap (plan §2.10): 2 GiB,
+// the free-account value. Caps reports it and Upload /
+// UploadResumable refuse above it before any network call (see
+// errFileTooLarge). A paid account can hold larger files, but
+// the driver cannot see the membership tier, so the conservative
+// free-account value is the one enforced.
+const maxFileSize = 2 << 30
+
 // Provider is a 189-backed storage.Provider. One instance per
 // Mount (never a per-type singleton): each account has its own
 // session, its own DEVICEID and its own http client, so two 189
-// accounts can never share state.
+// accounts can never share state. A personal mount and its
+// family mount are two instances sharing one account's tokens:
+// the family instance signs with the family session keys and
+// talks to the /family/file/ endpoints (family.go).
 type Provider struct {
 	cfg   storage.Config
 	login *LoginClient
@@ -89,6 +100,13 @@ type Provider struct {
 
 	mu   sync.RWMutex // guards sess
 	sess Session
+
+	// family is the cloud this instance serves (Extra
+	// cloud189_cloud_type=family, default personal); familyID
+	// is the family id (Extra cloud189_family_id, or resolved
+	// from getFamilyList at New when empty).
+	family   bool
+	familyID string
 
 	// refreshMu serialises refreshOnce: concurrent callers share
 	// one in-flight refresh (like oauth.TokenSource), so a burst
@@ -143,6 +161,8 @@ func New(cfg storage.Config) (storage.Provider, error) {
 		mountID:     cfg.MountID,
 		store:       cfg.ResumeStore,
 		resumeLocks: map[string]*sync.Mutex{},
+		family:      cloudTypeFromExtra(cfg) == cloudTypeFamily,
+		familyID:    strings.TrimSpace(cfg.Extra["cloud189_family_id"]),
 	}
 	// The signed client must exist before the session is
 	// established: ensureSession/probeSession already use it.
@@ -155,10 +175,81 @@ func New(cfg storage.Config) (storage.Provider, error) {
 	if err := p.ensureSession(ctx); err != nil {
 		return nil, err
 	}
+	if p.family {
+		// The family id is resolved here (not lazily): a
+		// family mount for an account with no family space
+		// must fail at creation with a plain-language
+		// error, not on the first browse.
+		if err := p.ensureFamilyID(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if err := p.probeSession(ctx); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// cloudType is which 189 cloud a mount serves (Extra
+// cloud189_cloud_type; missing = personal).
+type cloudType string
+
+const (
+	cloudTypePersonal cloudType = "personal"
+	cloudTypeFamily   cloudType = "family"
+)
+
+// cloudTypeFromExtra reads the mount's cloud type: only the
+// exact value "family" selects the family cloud; anything else
+// (including a typo) is personal, so a bad value can never
+// silently point a personal mount at the family endpoints.
+func cloudTypeFromExtra(cfg storage.Config) cloudType {
+	if strings.TrimSpace(cfg.Extra["cloud189_cloud_type"]) == string(cloudTypeFamily) {
+		return cloudTypeFamily
+	}
+	return cloudTypePersonal
+}
+
+// IsFamily reports whether this provider serves the family
+// cloud (the app layer gates the "转存到个人云" menu on it).
+func (p *Provider) IsFamily() bool { return p.family }
+
+// FamilyID returns the resolved family id ("" on a personal
+// mount). The app persists it into the mount's non-secret
+// config after New, so later loads skip the getFamilyList call.
+func (p *Provider) FamilyID() string { return p.familyID }
+
+// rootID is the cloud's root folder id (plan §2.6): "-11" for
+// the personal cloud, "" for the family cloud.
+func (p *Provider) rootID() string {
+	if p.family {
+		return ""
+	}
+	return rootFolderID
+}
+
+// signingKeys returns the session keys this instance signs
+// with: the family pair on a family mount, the personal pair
+// otherwise. A family mount with no family keys (an account
+// with no family space that somehow got past New) fails here
+// with a plain-language error instead of signing with an empty
+// key and getting a cryptic server rejection.
+func (p *Provider) signingKeys() (key, secret string, err error) {
+	sess := p.currentSession()
+	if p.family {
+		if sess.FamilySessionKey == "" || sess.FamilySessionSecret == "" {
+			return "", "", fmt.Errorf("cloud189: 该账号没有家庭云空间（未返回家庭云会话），请确认账号已开通家庭云")
+		}
+		return sess.FamilySessionKey, sess.FamilySessionSecret, nil
+	}
+	return sess.SessionKey, sess.SessionSecret, nil
+}
+
+// signingSecret is signingKeys without the key (EncryptParams
+// only needs the secret).
+func (p *Provider) signingSecret() (string, error) {
+	_, secret, err := p.signingKeys()
+	return secret, err
 }
 
 // ensureSession re-establishes the signing session when the stored
@@ -233,12 +324,14 @@ func (p *Provider) notifySessionUpdated(sess Session) {
 		return
 	}
 	p.cfg.OnSessionUpdated(storage.SessionUpdate{
-		"access_token":            sess.AccessToken,
-		"refresh_token":           sess.RefreshToken,
-		"cloud189_session_key":    sess.SessionKey,
-		"cloud189_session_secret": sess.SessionSecret,
-		"cloud189_device_id":      sess.DeviceID,
-		"cloud189_user_finger":    sess.UserFinger,
+		"access_token":                   sess.AccessToken,
+		"refresh_token":                  sess.RefreshToken,
+		"cloud189_session_key":           sess.SessionKey,
+		"cloud189_session_secret":        sess.SessionSecret,
+		"cloud189_family_session_key":    sess.FamilySessionKey,
+		"cloud189_family_session_secret": sess.FamilySessionSecret,
+		"cloud189_device_id":             sess.DeviceID,
+		"cloud189_user_finger":           sess.UserFinger,
 	})
 }
 
@@ -337,7 +430,7 @@ func (p *Provider) Caps() domain.Caps {
 		// invent a number. MinPartSize is the CAS slice floor
 		// (10 MiB, plan §2.7): the sync engine only routes files
 		// bigger than one part through UploadResumable.
-		MaxFileSize:  2 << 30,
+		MaxFileSize:  maxFileSize,
 		MinPartSize:  10 << 20,
 		MaxPathLen:   0,
 		IllegalChars: "",
@@ -437,13 +530,13 @@ func (p *Provider) resolve(ctx context.Context, op, ref string) (string, error) 
 func (p *Provider) resolveNode(ctx context.Context, op, ref string) (string, *domain.Node, error) {
 	ref = cleanRef(ref)
 	if ref == "/" {
-		return rootFolderID, nil, nil
+		return p.rootID(), nil, nil
 	}
 	if id, ok := p.cachedID(ref); ok {
 		return id, nil, nil
 	}
 	segments := strings.Split(strings.Trim(ref, "/"), "/")
-	parentID := rootFolderID
+	parentID := p.rootID()
 	cur := ""
 	var found *domain.Node
 	for i, seg := range segments {
@@ -453,7 +546,7 @@ func (p *Provider) resolveNode(ctx context.Context, op, ref string) (string, *do
 			continue
 		}
 		parentRef := path.Dir(cur)
-		nodes, err := p.listFolder(ctx, parentID, parentRef)
+		nodes, err := p.listFolder(ctx, parentID, parentRef, ListOrder{By: OrderByName})
 		if err != nil && isBusinessError(err) {
 			// The parent id may be stale: drop it, re-resolve
 			// the parent from its own parent, and list once
@@ -463,7 +556,7 @@ func (p *Provider) resolveNode(ctx context.Context, op, ref string) (string, *do
 			if parentID, _, err = p.resolveNode(ctx, op, parentRef); err != nil {
 				return "", nil, err
 			}
-			nodes, err = p.listFolder(ctx, parentID, parentRef)
+			nodes, err = p.listFolder(ctx, parentID, parentRef, ListOrder{By: OrderByName})
 		}
 		if err != nil {
 			return "", nil, err
@@ -548,29 +641,80 @@ func (p *Provider) folderNode(f Cloud189Folder, parentLogicalRef string) domain.
 	return n
 }
 
+// ListOrder is the server-side list sort (plan §2.6, Phase 6
+// small fix 2): listFiles.action takes orderBy
+// filename/filesize/lastOpTime plus descending true/false — the
+// same three values the reference exposes as its order_by /
+// order_direction settings. Unknown By values fall back to
+// filename ascending, matching the reference's defaults. The
+// driver keeps filename ascending as its own default (List);
+// callers that want another order use ListSorted.
+type ListOrder struct {
+	By         string // OrderByName | OrderBySize | OrderByModTime
+	Descending bool
+}
+
+// Server-side sort keys (plan §2.6).
+const (
+	OrderByName    = "filename"
+	OrderBySize    = "filesize"
+	OrderByModTime = "lastOpTime"
+)
+
+// normalize returns the order with an unknown By replaced by
+// the filename default; a known By passes through unchanged.
+func (o ListOrder) normalize() ListOrder {
+	switch o.By {
+	case OrderByName, OrderBySize, OrderByModTime:
+		return o
+	default:
+		return ListOrder{By: OrderByName, Descending: o.Descending}
+	}
+}
+
+// descendingParam renders the wire value for the order.
+func (o ListOrder) descendingParam() string {
+	if o.Descending {
+		return "true"
+	}
+	return "false"
+}
+
 // listFolder lists one 189 folder by id, consuming pagination
 // inside the driver (plan §2.6: pageSize 1000, stop when a page
 // returns count==0 or fewer than pageSize items — both
 // conditions, matching the reference's getFiles). Folders come
 // first, then files. Every child is written into idMap under its
 // logical path, and each file's parentId is filled in by the
-// driver (the server does not return it).
-func (p *Provider) listFolder(ctx context.Context, folderID, logicalRef string) ([]domain.Node, error) {
+// driver (the server does not return it). On a family mount the
+// endpoint is /family/file/listFiles.action with familyId, and
+// the sort keys are 1/2/3 instead of filename/filesize/
+// lastOpTime (plan §2.6; family.go familyOrderBy).
+func (p *Provider) listFolder(ctx context.Context, folderID, logicalRef string, order ListOrder) ([]domain.Node, error) {
+	order = order.normalize()
+	listPath := "/listFiles.action"
+	q := url.Values{
+		"folderId":   {folderID},
+		"fileType":   {"0"},
+		"mediaAttr":  {"0"},
+		"iconOption": {"5"},
+		"pageNum":    {"1"},
+		"pageSize":   {strconv.Itoa(listPageSize)},
+		"orderBy":    {order.By},
+		"descending": {order.descendingParam()},
+	}
+	if p.family {
+		listPath = "/family/file/listFiles.action"
+		q.Set("familyId", p.familyID)
+		q.Set("orderBy", familyOrderBy(order.By))
+	} else {
+		q.Set("recursive", "0")
+	}
 	var out []domain.Node
 	for pageNum := 1; ; pageNum++ {
-		q := url.Values{
-			"folderId":   {folderID},
-			"fileType":   {"0"},
-			"mediaAttr":  {"0"},
-			"iconOption": {"5"},
-			"pageNum":    {strconv.Itoa(pageNum)},
-			"pageSize":   {strconv.Itoa(listPageSize)},
-			"recursive":  {"0"},
-			"orderBy":    {"filename"},
-			"descending": {"false"},
-		}
+		q.Set("pageNum", strconv.Itoa(pageNum))
 		var resp Cloud189FilesResp
-		if _, err := p.api.get(ctx, "/listFiles.action", q, &resp); err != nil {
+		if _, err := p.api.get(ctx, listPath, q, &resp); err != nil {
 			return nil, err
 		}
 		for _, f := range resp.FileListAO.FolderList {
@@ -593,20 +737,33 @@ func (p *Provider) listFolder(ctx context.Context, folderID, logicalRef string) 
 }
 
 // List returns the direct children of a logical path (""/"/" is
-// the root). A business error on a cached folder id drops the
-// entry and re-walks once, so a folder renamed or deleted
-// outside ZyDrive does not stay broken on its stale id.
+// the root) in the default order (filename ascending); see
+// ListSorted for a caller-chosen order. A business error on a
+// cached folder id drops the entry and re-walks once, so a folder
+// renamed or deleted outside ZyDrive does not stay broken on its
+// stale id.
 func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) {
+	return p.ListSorted(ctx, ref, ListOrder{By: OrderByName})
+}
+
+// ListSorted is List with a caller-chosen server-side sort
+// (plan §2.6, Phase 6 small fix 2): filename, filesize or
+// lastOpTime, ascending or descending. The order applies to the
+// folder's own listing only — the resolve walk that finds the
+// folder id still lists parents in the default order, because
+// its results are matched by name, never shown. The re-walk
+// after a business error re-uses the same order.
+func (p *Provider) ListSorted(ctx context.Context, ref string, order ListOrder) ([]domain.Node, error) {
 	logicalRef := cleanRef(ref)
 	id, err := p.resolve(ctx, "List", ref)
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := p.listFolder(ctx, id, logicalRef)
+	nodes, err := p.listFolder(ctx, id, logicalRef, order)
 	if err != nil && isBusinessError(err) {
 		p.invalidate(logicalRef)
 		if id2, rerr := p.resolve(ctx, "List", ref); rerr == nil {
-			nodes, err = p.listFolder(ctx, id2, logicalRef)
+			nodes, err = p.listFolder(ctx, id2, logicalRef, order)
 		} else {
 			err = rerr
 		}
@@ -625,7 +782,7 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 // entry and re-walks once before reporting not-found.
 func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	if cleanRef(ref) == "/" {
-		return domain.Node{Ref: "", Path: "/", IsDir: true, Size: -1, StableID: rootFolderID}, nil
+		return domain.Node{Ref: "", Path: "/", IsDir: true, Size: -1, StableID: p.rootID()}, nil
 	}
 	id, node, err := p.resolveNode(ctx, "Stat", ref)
 	if err != nil {
@@ -799,7 +956,9 @@ func (p *Provider) openReadByID(ctx context.Context, id string) (io.ReadCloser, 
 // Mkdir creates one folder (plan §2.6): POST
 // /createFolder.action with folderName + relativePath="" +
 // parentFolderId (query params, empty body — the reference POSTs
-// with query params only). The answer's folder id is cached.
+// with query params only). On a family mount the endpoint is
+// /family/file/createFolder.action with familyId + parentId
+// (not parentFolderId). The answer's folder id is cached.
 // When the call fails, a re-check decides: if the folder now
 // exists (same-named folder created by another client, or the
 // first call actually succeeded and the answer was lost), Mkdir
@@ -819,10 +978,17 @@ func (p *Provider) Mkdir(ctx context.Context, ref string) error {
 	}
 	query := url.Values{}
 	query.Set("folderName", name)
-	query.Set("relativePath", "")
-	query.Set("parentFolderId", parentID)
+	mkdirPath := "/createFolder.action"
+	if p.family {
+		mkdirPath = "/family/file/createFolder.action"
+		query.Set("familyId", p.familyID)
+		query.Set("parentId", parentID)
+	} else {
+		query.Set("relativePath", "")
+		query.Set("parentFolderId", parentID)
+	}
 	var folder Cloud189Folder
-	if _, err := p.api.postQuery(ctx, "/createFolder.action", query, &folder); err != nil {
+	if _, err := p.api.postQuery(ctx, mkdirPath, query, &folder); err != nil {
 		if id, _, serr := p.resolveNode(ctx, "Mkdir", ref); serr == nil && id != "" {
 			return nil
 		}
@@ -916,6 +1082,9 @@ func (p *Provider) renameSameDir(ctx context.Context, src, dst, id string, isDir
 // renameByID is POST /renameFile.action (fileId + destFileName)
 // or /renameFolder.action (folderId + destFolderName), and
 // returns the id the answer carries (possibly a new one — G10).
+// On a family mount both calls are GET on
+// /family/file/renameFile.action (or renameFolder) with familyId
+// (plan §2.6 — the reference switches method for family).
 // A same-name collision answers res_code "FileAlreadyExists"
 // and maps to "同名文件已存在" (mapAPIError).
 func (p *Provider) renameByID(ctx context.Context, id, newName string, isDir bool) (string, error) {
@@ -930,6 +1099,14 @@ func (p *Provider) renameByID(ctx context.Context, id, newName string, isDir boo
 		query.Set("destFileName", newName)
 	}
 	var resp RenameResp
+	if p.family {
+		endpoint = "/family/file" + endpoint
+		query.Set("familyId", p.familyID)
+		if _, err := p.api.get(ctx, endpoint, query, &resp); err != nil {
+			return "", p.wrap("Rename", err)
+		}
+		return string(resp.ID), nil
+	}
 	if _, err := p.api.postQuery(ctx, endpoint, query, &resp); err != nil {
 		return "", p.wrap("Rename", err)
 	}

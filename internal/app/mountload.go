@@ -185,6 +185,14 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 	// non-secret config on every load, so mounts saved before
 	// this field existed still show their workspace.
 	m.WorkspaceLabel = workspaceLabelFromConfig(m.Provider, pm.Config)
+	// Family identity (189 only, Phase 7): recomputed from the
+	// stored non-secret config on every load, so the sidebar
+	// menu gating and the transfer destination never depend on
+	// a flag that an older save path could have missed.
+	if m.Provider == domain.ProviderCloud189 {
+		m.FamilyCloud = familyCloudFromConfig(pm.Config)
+		m.FamilySourceMountID = familySourceMountIDFromConfig(pm.Config)
+	}
 	// Self-heal (2026-11-25, S3 root fix): mounts saved before
 	// the fix carry RootRef "bucket" or "bucket/prefix", which
 	// the browse/sync/upload code treats as a key prefix — the
@@ -244,6 +252,12 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 			}
 			if creds.Cloud189SessionSecret != "" {
 				cfg.Extra["cloud189_session_secret"] = creds.Cloud189SessionSecret
+			}
+			if creds.Cloud189FamilySessionKey != "" {
+				cfg.Extra["cloud189_family_session_key"] = creds.Cloud189FamilySessionKey
+			}
+			if creds.Cloud189FamilySessionSecret != "" {
+				cfg.Extra["cloud189_family_session_secret"] = creds.Cloud189FamilySessionSecret
 			}
 			if creds.Cloud189DeviceID != "" {
 				cfg.Extra["cloud189_device_id"] = creds.Cloud189DeviceID

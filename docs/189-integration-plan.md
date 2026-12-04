@@ -309,6 +309,17 @@ redirectUrl>`；请求头 `X-Request-ID=<uuid>`。返回 `AppSessionResp`：
 先调刷新会话，成功后**原请求重发一次**（只重发一次）。这个重试是 189pc 驱动的
 内置行为，ZyDrive 驱动照搬，不要让每个调用方自己处理。
 
+> **2026-12-04 真账号更正（v0.65.0，信封形态不刷新）：**服务端对死 sessionKey 回的是 HTTP 200 + 错误信封
+> （`errorCode`/`res_code` 形态），旧实现里 `doOnce` 先把信封映射成 `ProviderError` 返回，
+> `bodySessionInvalid` 检查排在它后面成死代码——刷新一次没跑，挂载落在通用 error 而不是会话过期
+> （12-02 扫码登录的挂载 159，12-04 启动时首次 probe 直接报 `InvalidSessionKey`）。
+> 修法：`doBase`（`internal/storage/providers/cloud189/http.go`）先查 body marker 再返回错误，
+> 命中则刷新一次、重放一次；刷新失败以 `ErrSessionExpired` 冒泡标 `MountAuthExpired`，
+> 设置页按钮文案改“重新扫码”。旧 mock 只覆盖 marker 在成功体里的形态
+> （`res_code` 0 + `res_message`），信封形态已补测
+> （`TestSessionInvalidEnvelopeRefreshAndReplay`、`TestSessionInvalidEnvelopeDeadRefreshToken`、
+> `TestCloud189ListSessionInvalidEnvelopeRefresh`）；真账号待重验（挂载 159 闲置后首次操作应自动恢复）。
+
 #### 保活
 
 `GET {API}/keepUserSession.action`，每 5 分钟一次；失败时调刷新会话。
@@ -1951,6 +1962,18 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
 - 发版：走正常版本号纪律与推送流程（推前推后双重核对 head；发布说明写明
   “天翼云盘为逆向协议实现，官方客户端更新可能导致登录失效，将跟进修复”）；
   发版门是 §7.4 的完成标准，不是“代码写完了”。
+- **2026-12-04（v0.66.0，Phase 6 探针工具 + 三件小事，已交付、真账号待跑）**：
+  探针工具 `internal/storage/providers/cloud189/probe_test.go`（环境门控
+  `CLOUD189_PROBE=1`，凭证读 Mac 桌面自己的 `~/.config/zy-drive/master.key` +
+  `app.db` 加密 secret，先拷贝 DB 到临时目录再打开、不写 live DB；用户不用在
+  聊天里贴密钥；输出不打印密钥与完整直链）；跑手册
+  `docs/189-phase6-probe-manual.md`（13 条自动探针 P01–P11 + 4 条手动探针
+  M01–M04，Day 1–4 排期）。三件小事：① Upload/UploadResumable 入口加
+  >2 GB 事前拒绝（人话报错，mock 4 测试）；② 列表排序三档接出
+  （`ListSorted`，filename/filesize/lastOpTime × 升/降，mock 3 测试）；
+  ③ `getFileInfo.action` spike 结论是**不接**（见 §7.2 该项）。探针全程约
+  11 MB 额度；大文件类探针（100 MB+ 上传/续传/秒传真命中、G12 大流量）待
+  充值确认后跑，充值状态仍未确认（用户 12-02 说待会充，至今无确认）。
 
 ### Phase 7 — 能力补齐（v1 之后，另排期；每项先写范围再估算，G14）
 
@@ -1963,6 +1986,18 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   如实实现（跨盘搜索里该盘标“仅当前文件夹内搜索”，不得谎称全局搜索），
   不能用则该项关闭、搜索保持本地索引 + 全树遍历的现状。工作量须待验证
   结论出来再估，不得先报数字。
+  - **2026-12-04 结论（已探，定走本地索引）**：PC 协议无全局服务端搜索端点
+    （`listFiles.action` 参数无 keyword；全驱动唯一相关方法是单文件夹精确名
+    查找 `findFileByName`）；网页版 `FileSearch` 是“某文件夹下按关键词过滤”
+    （须带父目录 `FileId`，走网页版 `WebLoginToken` 会话，与 PC 会话不互通），
+    且 2023 年被公开报过 404（`https://cloud.189.cn/portal/v2/listFiles.action`），
+    之后是否恢复公开资料无答案。用户 2026-12-04 拍板：先查再定，现定走本地索引——
+    189 已接通用本地索引引擎（`Browse` 后 `UpsertNodes`、`SearchAll` 对非
+    `Searcher` 挂载走 `cache.DB.SearchLocal` 并标 `Source: "local"`），零代码改动；
+    局限：只含浏览/扫描过的目录，只搜文件名。重开条件（三条须同时满足，见
+    `docs/189-search-trash-probe.md` §1.4）：端点当前可用 + 证实全局 + 会话问题解决；
+    满足则新建 `search.go` + `Caps().SupportsSearch` 改 true（工作量 S，另建网页版
+    登录再加 M）。探针手册 §3（S1–S3，Mac 抓包确认）留待真账号确认。
 - **分享**：范围是研究网页版分享链接创建/管理接口 → 接 `Sharer` /
   `ShareRevoker` / `ShareLister`。前置验证两项：① 分享接口是否需要网页版
   会话（与 PC 会话并存问题：两个会话体系能否同持一个 Mount，还是要为分享
@@ -1975,6 +2010,15 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   接 `TrashLister` 时 `Delete` 的语义不变，只多出列表/还原/彻底删除三个
   入口；还原时原父目录已不存在的处理照 `TrashLister` 接口约定
   （恢复到根并报告 `restoredToRoot`）。
+  - **2026-12-04 结论（已探，停做）**：PC 协议无列表/还原端点（189pc 全驱动
+    grep `recycle|trash` 仅两处 `CLEAR_RECYCLE` 批量任务，`Restore` 零命中）；
+    网页版有完整 API 表面（`RecycleList` / `RecycleRestore` /
+    `RecycleDelete` / `RecycleClear`），但 HTTP 方法/路径/参数在公开资料里
+    查不到（pkg.go.dev 只给签名），且走网页版会话，端点路径不可猜，所以不接。
+    用户 2026-12-04 拍板：先查 API，没有就不做——现按“没有”停做。重开条件：
+    Mac 抓包拿到列表/还原/清空端点形状（探针手册 `docs/189-search-trash-probe.md`
+    §3 的 T1–T5）；满足则新建 `trash.go` + `Caps().SupportsTrashList` 改 true +
+    `batch.go` 加 `batchTaskRestore = "RESTORE"`（工作量 S–M，另建网页版会话再加 M）。
 - **版本历史**：范围先是“确认有没有”——两版 OpenList 驱动与本次调研均未发现
   版本接口，Phase 7 第一件事是翻网页版接口找版本端点；找不到则该项关闭，
   `SupportsVersions` 保持 false，不为它造假数据。
@@ -1985,6 +2029,25 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   家庭云上传不支持覆盖的差异要进测试（快照 `driver.go:60-65` 的
   `NoOverwriteUpload`）；家庭云与个人云是两个 Mount、两个会话、两套容量，
   不得共用一个 Mount 的 token。
+  - **2026-12-04 用户拍板：做，免费功能**（不是 Pro 卖点）。实施向 v0.67.0；
+    类型层已解析 `familySessionKey`/`familySecret`/`familyCapacityInfo`。
+    前置检查：测试账号到底有没有家庭云空间——VM 上无法确认，Mac 验证清单
+    第 0 步就是先确认空间存在，若没有则真机验证无法进行（实现本身按 mock
+    测试全覆盖）。
+  - **2026-12-04（v0.67.0，已落地，mock 已验、真账号待验）**：形态为独立的
+    第二 Mount（kind 仍是 `cloud189`，非 secret 配置
+    `cloud189_cloud_type=family` + `cloud189_family_id` +
+    `cloud189_personal_mount_id`；决策理由见 `docs/189-family-cloud.md` §1）。
+    三条路完成：家庭会话（登录响应里一起下发，不用重新登录；刷新时只在非空时
+    覆盖家庭密钥）、家庭容量（`familyCapacityInfo`）、转存（家庭云→个人云
+    COPY 批量任务 + `copyType:"2"`，冲突默认保留双方）。**个人云→家庭云无
+    服务端直转端点，走同步引擎/“复制到…”下载再上传**（诚实写明，不假装有直转）。
+    免费功能。入口：侧栏 189 个人挂载右键“添加家庭云”（确认弹窗，不填凭证、
+    不重新登录）；文件右键“转存到个人云…”（复用 `UploadTargetDialog`）。
+    驱动 15 测 + App 2 测 + 前端菜单 3 测全过；验证矩阵加家庭云一行（⚠️ mock）；
+    Mac 验证步骤见 `docs/189-family-cloud.md` §5（第 0 步确认家庭空间存在 +
+    11 项）。已知缺口：真账号证据为 0；一个账号只建一个家庭云挂载（多家庭
+    暂不支持）；家庭云无回收站/分享/服务端搜索端点（搜索走本地索引）。
 - **增量（`DeltaSource`）**：范围是调查 `getFileDiffSpan` 背后的差异接口。
   两条候选线索：① 会话响应里的 `getFileDiffSpan` 字段（快照 `types.go` 的
   `UserSessionResp`，v1 不用）；② 旧版 `getFileInfo.action` 一类端点是否
@@ -2047,11 +2110,11 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
 - [x] 扫码登录成功（2026-12-02 真账号：挂载 159 已保存，根目录 21 项 / 41.3 GB，容量 9.9 TB / 30.1 TB；二维码过期重取、取消无残留仍待验）
 - [ ] 密码登录成功；新设备触发 -133 短信验证全流程；DEVICEID 持久化后二次登录免验证
 - [ ] 重启桌面后挂载仍可用（refreshToken 换新已写回，旧 token 失效不影响）
-- [ ] 会话过期后操作触发重登录提示（不得静默失败、不得当成普通网络错）
+- [ ] 会话过期后操作触发重登录提示（不得静默失败、不得当成普通网络错）；**2026-12-04 真账号先暴露（v0.65.0 已修，待重验）：12-02 扫码登录的挂载 159 在 12-04 启动时首次 probe 直接报 `InvalidSessionKey`，旧驱动因信封形态不刷新、挂载落在通用 error；修后应先刷新+重放一次自动恢复，刷新失败才标会话过期、设置页按钮“重新扫码”**
 
 **读**
 
-- [ ] 根目录 `-11` 列表与网页版一致（2026-12-02 真账号：根目录 21 项 / 41.3 GB 已列出）；分页目录完整无遗漏；排序 filename/filesize/lastOpTime 三档；**子文件夹列表失败 2026-12-02：`/我的备份` List 报 `res_code: FileNotFound`（`parentId=223961239530788512`），根因 `Str` 经 float64 解码 18 位 id 精度丢失（v0.59.0 修：原样保留数字字面量）——“我的音乐”能列出 13 项是运气（其 id 恰好能被 float64 精确表示），不是子文件夹都通**
+- [ ] 根目录 `-11` 列表与网页版一致（2026-12-02 真账号：根目录 21 项 / 41.3 GB 已列出）；分页目录完整无遗漏；排序 filename/filesize/lastOpTime 三档（v0.66.0 已接出 `ListSorted`，mock 三档 × 升/降全过，真机待 P10 探针）；**子文件夹列表失败 2026-12-02：`/我的备份` List 报 `res_code: FileNotFound`（`parentId=223961239530788512`），根因 `Str` 经 float64 解码 18 位 id 精度丢失（v0.59.0 修：原样保留数字字面量）——“我的音乐”能列出 13 项是运气（其 id 恰好能被 float64 精确表示），不是子文件夹都通**
 - [ ] 详情/下载：小文件（<5 MB）与大文件（100 MB+）下载正确；视频预览直链可用
 - [ ] 容量数字与网页版一致；缩略图四档 URL 能出图
 
@@ -2060,7 +2123,7 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
 - [ ] **G9 直链寿命**：取一条直链，立即 GET 一次确认可用，之后每隔 1 小时再 GET（只取头不下载正文），记录第几次开始 403/失效，定寿命量级（小时级还是天级）；另测一个大文件（100 MB+）从取直链到下完全程耗时是否在寿命内——若寿命短于大文件下载时长，`OpenRead` 须在中途失效时重新取直链续读（不是从头重下）
 - [ ] **G11 md5 为空比例**：列一批新老文件（新传的、老文件、秒传入库的、大文件），记录 `md5` 为空的比例；为空时 `Node.Hash` 留空（驱动已如此实现），校验值比较按引擎规则静默回落大小+时间
 - [ ] **G11 缩略图档位**：列一批图片文件，看 `iconOption=5` 下四档 URL（small/large/max600/medium）哪些非空；若 `max600` 为空，预览改用 `largeUrl`（驱动已按此降级，不得为此多发一次 iconOption=10 的列表请求）
-- [ ] **`getFileInfo.action` spike**：`GET https://cloud.189.cn/api/portal/getFileInfo.action?fileId=` 能否用 PC 会话调用；能用则 `Stat` 直调它（省一次列表往返），不能用就维持 List 匹配
+- [ ] **`getFileInfo.action` spike（2026-12-04 已探，结论：不接）**：端点真实存在，但它是旧版网页协议的 `GET https://cloud.189.cn/api/portal/getFileInfo.action?fileId=`，只返回 `{res_code, res_message, downloadUrl}`——没有 name/size/md5/modtime，填不满 Stat 的 Node；且它走 `cloud.189.cn` 的网页 Cookie 会话，与 PC 客户端的 `api.cloud.189.cn` 签名会话是两套体系，PC 会话调它没有登录态；驱动已有同等下载地址来源（`getFileDownloadUrl.action`）。因此 `Stat` 维持父目录 List 匹配，不接此端点（mock 钉住：`TestCloud189StatDoesNotUseGetFileInfo`，全程 `getFileInfoCalls == 0`）
 - [ ] **`MaxPathLen`/`IllegalChars`**：用非法名（Windows 保留字符）与超长名实测后填实测值，未确认前保持 0/空
 
 **写**
@@ -2069,7 +2132,7 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
 - [ ] 上传小文件；上传 100 MB 分片上传；**秒传已存在文件 0 字节完成**
 - [ ] 中途断网/杀进程后续传只补缺片（不断点续传的验收：字节数从断点附近继续，不归零）
 - [ ] 0 字节文件：按 Phase 3 定下的行为验证
-- [ ] >2 GB 文件：友好拒绝（不得传一半才失败）
+- [ ] >2 GB 文件：友好拒绝（不得传一半才失败；v0.66.0 已在 Upload/UploadResumable 入口加事前拒绝，mock 4 测试全过，真机待 P11 探针）
 
 **Phase 3 遗留探针（须真账号，D6 账号到位后做；结论回填 §2.6/§2.8/§3.5 与能力矩阵表 E）：**
 
@@ -2388,3 +2451,38 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   0.57.0；189 驱动 21 个文件、向导 cloud189 接入、qrcode 依赖、能力矩阵/
   验证矩阵 189 列、Mac 清单 v0.57.0 一节均已核实；GitHub head 推前为
   `6fc0dcdb`（v0.56.0）。未生成推送清单、未推送，待用户确认后推。
+- 2026-12-04（v0.59.0，真账号驱动修复①：子文件夹 FileNotFound 精度 bug）：真账号先暴露——
+  2026-12-02 挂载 159 根目录 21 项能列，`/我的备份` List 报 `res_code: FileNotFound`
+  （`parentId=223961239530788512`）；根因是 189 的 `Str.UnmarshalJSON` 把 18 位数字 id
+  走 float64 + `%.0f`，超出 2^53 精确整数范围被四舍五入到 32 的倍数（送出的 parentId
+  恰好是 32 的倍数就是指纹），服务端查无此文件夹；“我的音乐”能列出 13 项只是其 id
+  恰好能被 float64 精确表示，不是子文件夹都通。修法：`Str` 原样保留数字字面量
+  （字符串/数字/null 三态，数字不走 float64；`internal/storage/providers/cloud189/errors.go:137`），
+  只影响 `Str` 这一处；mock 补测（`TestStrUnmarshal`，18 位真 id 的解码测试）。
+  真账号待重验（挂载 159 里点进“我的备份”应能列出）。§7.2 读清单已记该失败与修法。
+- 2026-12-04（v0.65.0，真账号驱动修复②：信封形态 InvalidSessionKey 不刷新）：真账号先暴露——
+  12-02 扫码登录的挂载 159 在 12-04 启动时首次 probe 直接报 `InvalidSessionKey`，旧驱动
+  没跑刷新，挂载落在通用 error 而不是会话过期；根因是服务端对死 sessionKey 回 HTTP 200 +
+  错误信封，`doOnce` 见错直接返回，`bodySessionInvalid` 检查在它后面成死代码（OpenList
+  参照是先查 body marker 再判错；旧 mock 只覆盖 `res_code` 0 + `res_message` 形态）。
+  修法：信封形态也刷新+重放一次（`http.go` 的 `doBase` 先查 marker 再返回错误），刷新失败
+  以 `ErrSessionExpired` 冒泡标 `MountAuthExpired`，设置页按钮文案改“重新扫码”
+  （`frontend/src/pages/Settings.tsx:1932`）；没加 keepalive 定时器（G3 决议不变）。
+  mock 补测（信封形态三测试：`TestSessionInvalidEnvelopeRefreshAndReplay`、
+  `TestSessionInvalidEnvelopeDeadRefreshToken`、`TestCloud189ListSessionInvalidEnvelopeRefresh`；
+  回退对照：临时改回旧代码，新测试全挂）。真账号待重验（挂载 159 闲置后首次操作应自动恢复；
+  验证前不要先重扫码）。§2.3 自动重试段与 §7.2 会话过期检查项已同步更正。
+- 2026-12-04（v0.66.0，Phase 6 探针工具 + 三件小事 + 搜索/回收站定案）：用户 2026-12-04 16:38
+  拍板五件事的一批交付。探针工具与手册见 Phase 6 段新增（`probe_test.go` +
+  `docs/189-phase6-probe-manual.md`，P01–P11 + M01–M04；真账号待 Mac 跑，VM 无凭证；
+  大文件类探针待充值确认，充值状态仍未确认）。三件小事：>2 GB 事前拒绝、列表排序三档
+  接出、getFileInfo.action spike 结论不接（旧版网页协议，只回下载地址，填不满 Stat，
+  且会话体系不通）。搜索定走本地索引（PC 协议无全局服务端搜索端点；189 已接通用本地
+  索引，零代码；重开条件见 Phase 7 搜索项）。回收站停做（PC 协议无列表/还原端点，
+  网页版端点路径查不到不可猜；重开条件见 Phase 7 回收站项）。家庭云用户定做、免费功能，
+  实施向 v0.67.0（账号有无家庭云空间 VM 上无法确认，Mac 清单第 0 步先确认）。
+  另三处文档顺手修了：验证矩阵 §2 按正表重数（✅ 35/⚠️ 72/❌ 31/— 52）+ 容量格按
+  2026-12-02 真账号证据升档 ✅（36/71/31/52，天翼云盘 ✅ 2）；能力矩阵 §5.1 拆行
+  （同步上传已修 v0.49.0、挂载写回仍未修）；本计划稿补记 v0.59.0/v0.65.0 两次真账号修复。
+  版本六处一致升 0.66.0；`make lint` 0 issues、`tsc -b` 0 错误、构建通过、
+  `go test ./...` 全过。未推送，待用户确认后推。

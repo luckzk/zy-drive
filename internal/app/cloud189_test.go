@@ -25,6 +25,7 @@ type mock189AppServer struct {
 	userInfoFirstInvalid bool // first probe returns the session-invalid body, then 200
 	userInfoCalls        int
 	listFail             bool // listFiles.action answers res_code 1
+	familyListEmpty      bool // getFamilyList.action answers an empty list (no family space)
 }
 
 func (m *mock189AppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +54,20 @@ func (m *mock189AppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"fileListAO":{"count":0,"fileList":[],"folderList":[]}}`))
+	case "/family/file/listFiles.action":
+		// Phase 7: the family mount's save probe lists the
+		// family root; an empty root is the healthy answer.
+		_, _ = w.Write([]byte(`{"fileListAO":{"count":0,"fileList":[],"folderList":[]}}`))
+	case "/family/manage/getFamilyList.action":
+		// Phase 7: one family whose remarkName ("test") is
+		// contained in the test login name ("test@189.cn"),
+		// so the driver's pick rule resolves it. Empty when
+		// the account has no family space.
+		if m.familyListEmpty {
+			_, _ = w.Write([]byte(`{"res_code":0,"familyInfoResp":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"res_code":0,"familyInfoResp":[{"familyId":777001,"remarkName":"test"}]}`))
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -383,5 +398,136 @@ func TestCloud189SessionUpdateStash(t *testing.T) {
 	u, ok = a.takeCloud189SessionUpdate("mnt-stash")
 	if !ok || u["access_token"] != "AT-2" || u["refresh_token"] != "RT-1" {
 		t.Fatalf("merged stash wrong: %v", u)
+	}
+}
+
+// --- Family cloud (Phase 7) ---
+
+// hold189FamilySession stages a held 189 login whose session
+// already carries the family signing pair (the real login
+// response carries both pairs together), then saves the personal
+// mount. bases patches the persisted config with the mock bases:
+// nonSecretConfig does not persist the test APIBase override
+// (the wizard never sets it), so without this the family add
+// would build its provider against the real 189 endpoints.
+func hold189FamilySession(t *testing.T, a *App, srv *httptest.Server) *domain.Mount {
+	t.Helper()
+	ctx := context.Background()
+	loginID := "c189-test-family"
+	store := a.cloud189Logins()
+	store.mu.Lock()
+	store.held[loginID] = heldCloud189Session{
+		sess: cloud189.Session{
+			AccessToken: "AT-1", RefreshToken: "RT-1",
+			SessionKey: "SK-1", SessionSecret: "SS-1-0123456789abcdef",
+			FamilySessionKey: "SK-FAM", FamilySessionSecret: "SS-FAM-0123456789abcdef",
+			DeviceID: "DEV-1", UserFinger: "1234567890", LoginName: "test@189.cn",
+		},
+		expires: time.Now().Add(10 * time.Minute),
+	}
+	store.mu.Unlock()
+	src, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		Provider: domain.ProviderCloud189, DisplayName: "天翼云盘",
+		Cloud189LoginID: loginID, Cloud189Account: "test@189.cn",
+		APIBase: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("AddMountWithCredentials (personal): %v", err)
+	}
+	if src.FamilyCloud {
+		t.Fatalf("personal mount must not be flagged family: %+v", src)
+	}
+	cfg, err := a.persistedConfig(src.ID)
+	if err != nil {
+		t.Fatalf("persistedConfig: %v", err)
+	}
+	for k, v := range mock189Bases(srv) {
+		cfg[k] = v
+	}
+	if err := a.DB.SaveMount(src, cfg); err != nil {
+		t.Fatalf("SaveMount (patch bases): %v", err)
+	}
+	return src
+}
+
+// TestAddCloud189FamilyMount is the Phase 7 app test: a family
+// mount is created from a saved personal mount (no fresh login),
+// keeps the link + resolved family id in its non-secret config,
+// lists the family root through the family provider, and a
+// second add for the same source (or from the family mount
+// itself) is refused.
+func TestAddCloud189FamilyMount(t *testing.T) {
+	a := newTestApp(t)
+	registerCloud189ForTest(t, a)
+	srv := httptest.NewServer(&mock189AppServer{})
+	defer srv.Close()
+	ctx := context.Background()
+
+	src := hold189FamilySession(t, a, srv)
+
+	fam, err := a.AddCloud189FamilyMount(ctx, src.ID)
+	if err != nil {
+		t.Fatalf("AddCloud189FamilyMount: %v", err)
+	}
+	if !fam.FamilyCloud || fam.FamilySourceMountID != src.ID {
+		t.Fatalf("family link wrong: familyCloud=%v source=%q", fam.FamilyCloud, fam.FamilySourceMountID)
+	}
+	if fam.DisplayName != src.DisplayName+"（家庭云）" {
+		t.Fatalf("family display name = %q", fam.DisplayName)
+	}
+	if fam.Provider != domain.ProviderCloud189 || fam.Group != src.Group {
+		t.Fatalf("family mount wrong provider/group: %+v", fam)
+	}
+	cfg, err := a.persistedConfig(fam.ID)
+	if err != nil {
+		t.Fatalf("persistedConfig (family): %v", err)
+	}
+	if cfg["cloud189_cloud_type"] != "family" || cfg["cloud189_family_id"] != "777001" || cfg["cloud189_personal_mount_id"] != src.ID {
+		t.Fatalf("family non-secret config wrong: %v", cfg)
+	}
+	// The family mount's live provider lists the FAMILY root
+	// (the mock's /family/file/listFiles.action), not personal.
+	fh, ok := a.Mount(fam.ID)
+	if !ok {
+		t.Fatalf("family mount not loaded")
+	}
+	if _, err := fh.Provider.List(ctx, ""); err != nil {
+		t.Fatalf("family provider List root: %v", err)
+	}
+	// One family mount per personal mount.
+	if _, err := a.AddCloud189FamilyMount(ctx, src.ID); err == nil || !strings.Contains(err.Error(), "已经添加过了") {
+		t.Fatalf("second add for same source must fail with 已经添加过了, got %v", err)
+	}
+	// A family mount cannot spawn another family mount.
+	if _, err := a.AddCloud189FamilyMount(ctx, fam.ID); err == nil || !strings.Contains(err.Error(), "已经是家庭云挂载") {
+		t.Fatalf("add from a family mount must fail, got %v", err)
+	}
+	// Non-189 mounts cannot spawn a family mount either.
+	if _, err := a.AddCloud189FamilyMount(ctx, "mnt-nope"); err == nil || !strings.Contains(err.Error(), "unknown mount") {
+		t.Fatalf("add from unknown mount must fail with unknown mount, got %v", err)
+	}
+}
+
+// TestAddCloud189FamilyMountNoSpace: the account has no family
+// cloud — the driver fails at New with the plain-language
+// sentence, the mount is never saved, and nothing is left
+// behind.
+func TestAddCloud189FamilyMountNoSpace(t *testing.T) {
+	a := newTestApp(t)
+	registerCloud189ForTest(t, a)
+	srv := httptest.NewServer(&mock189AppServer{familyListEmpty: true})
+	defer srv.Close()
+	ctx := context.Background()
+
+	src := hold189FamilySession(t, a, srv)
+	if _, err := a.AddCloud189FamilyMount(ctx, src.ID); err == nil || !strings.Contains(err.Error(), "没有家庭云空间") {
+		t.Fatalf("no-space add must fail with 没有家庭云空间, got %v", err)
+	}
+	rows, err := a.DB.ListMounts()
+	if err != nil {
+		t.Fatalf("ListMounts: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("no-space add must not save a mount, got %d rows", len(rows))
 	}
 }

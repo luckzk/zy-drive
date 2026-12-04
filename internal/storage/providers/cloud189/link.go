@@ -25,11 +25,21 @@ import (
 // real-account probe measures it). Callers must fetch it per
 // download/preview and never cache or reuse it.
 func (p *Provider) getDownloadURL(ctx context.Context, fileID string) (string, error) {
-	q := url.Values{"fileId": {fileID}, "dt": {"3"}, "flag": {"1"}}
+	q := url.Values{"fileId": {fileID}}
+	downloadPath := "/getFileDownloadUrl.action"
+	if p.family {
+		// Family: /family/file/getFileDownloadUrl.action with
+		// familyId, and no dt/flag (plan §2.6).
+		downloadPath = "/family/file/getFileDownloadUrl.action"
+		q.Set("familyId", p.familyID)
+	} else {
+		q.Set("dt", "3")
+		q.Set("flag", "1")
+	}
 	var resp struct {
 		FileDownloadUrl string `json:"fileDownloadUrl"`
 	}
-	if _, err := p.api.get(ctx, "/getFileDownloadUrl.action", q, &resp); err != nil {
+	if _, err := p.api.get(ctx, downloadPath, q, &resp); err != nil {
 		return "", err
 	}
 	u := normalizeDownloadURL(resp.FileDownloadUrl)
