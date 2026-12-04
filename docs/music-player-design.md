@@ -213,8 +213,8 @@ PlayAudio(ctx, mountID, ref, dirRef string, resume bool) error // = playAt(kind=
 isAudioFile(name string) bool                                   // 与前端 AUDIO_EXT 对齐
 MoveInPlaylist(from, to int) error                              // playlist-move，§5
 // 其余复用：Play/PlayAt/Stop/Pause/Resume/Seek/Next/Prev/PlayIndex/
-// Shuffle/RemoveFromPlaylist/ClearPlaylist/SetLoop/SetSpeed/
-// SetVolume/SetMuted/SetAudioDevice/SetPitchCorrection/State/WatchList/ResumeInfo
+// Shuffle/RemoveFromPlaylist/ClearPlaylist/SetLoop/
+// SetVolume/SetMuted/SetAudioDevice/State/WatchList/ResumeInfo
 ```
 
 ```go

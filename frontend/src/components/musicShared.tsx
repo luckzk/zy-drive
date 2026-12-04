@@ -12,7 +12,7 @@
 // (extension stripped), a missing artist/album to nothing —
 // never an invented name.
 import type { CSSProperties } from 'react'
-import type { PlayerState } from '../mygo'
+import type { PlayerState, PlaylistItem } from '../mygo'
 
 /** DEFAULT_ACCENT is the fallback when PlayerState.accent is empty: the app's real brand green, not an invented per-track colour. */
 export const DEFAULT_ACCENT = '#56e16c'
@@ -70,6 +70,19 @@ export function trackTitle(state: PlayerState): string {
 export function trackArtistLine(state: PlayerState): string {
   const artist = state.metadata?.artist?.trim() ?? ''
   const album = state.metadata?.album?.trim() ?? ''
+  if (artist && album) return `${artist} · ${album}`
+  return artist || album
+}
+
+/**
+ * playlistItemArtistLine is the same "歌手 · 专辑" line for one
+ * queue row, from that item's own backfilled tags (PlaylistItem
+ * artist/album, filled when the item has played). Unplayed items
+ * keep "" — the row subtitle stays empty, never invented data.
+ */
+export function playlistItemArtistLine(item: PlaylistItem): string {
+  const artist = item.artist?.trim() ?? ''
+  const album = item.album?.trim() ?? ''
   if (artist && album) return `${artist} · ${album}`
   return artist || album
 }

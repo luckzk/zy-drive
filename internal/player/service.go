@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -381,6 +380,9 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 			return fmt.Errorf("播放失败：%v", err)
 		}
 		s.appendRest(ipc, urls, idx)
+		// New queue, new finished set: the reused mpv may
+		// still carry the previous session's done indices.
+		s.pushDoneIndicesNow()
 		return nil
 	}
 	// Spawn a fresh mpv on the requested item (design §3.2).
@@ -437,6 +439,9 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 		}
 	}
 	s.startTicker()
+	// Fresh queue: push the (empty) finished set so a reused
+	// mpv does not keep the previous session's indices.
+	s.pushDoneIndicesNow()
 	return nil
 }
 
@@ -919,53 +924,6 @@ func (s *Service) Seek(sec float64) error {
 	return nil
 }
 
-// SeekRelative seeks by a relative offset in seconds.
-func (s *Service) SeekRelative(sec float64) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if _, err := ipc.Command([]any{"seek", sec, "relative"}); err != nil {
-		return fmt.Errorf("跳转失败：%v", err)
-	}
-	s.saveProgress()
-	return nil
-}
-
-// FrameStep steps one frame forward (paused state).
-func (s *Service) FrameStep() error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if _, err := ipc.Command([]any{"frame-step"}); err != nil {
-		return fmt.Errorf("逐帧失败：%v", err)
-	}
-	return nil
-}
-
-// SkipIntro jumps 85 seconds forward (design §9: fixed value v1).
-func (s *Service) SkipIntro() error { return s.SeekRelative(85) }
-
-// SetSpeed sets the playback rate.
-func (s *Service) SetSpeed(f float64) error {
-	if f <= 0 || f > 8 {
-		return fmt.Errorf("倍速要在 0–8 之间")
-	}
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("speed", f); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.Speed = f
-	s.mu.Unlock()
-	return nil
-}
-
-// SetVolume sets the volume, 0..130 (clamped, never errors on range).
 func (s *Service) SetVolume(v float64) error {
 	if v < 0 {
 		v = 0
@@ -1001,162 +959,7 @@ func (s *Service) SetMuted(b bool) error {
 	return nil
 }
 
-// SetFullscreen toggles fullscreen.
-func (s *Service) SetFullscreen(b bool) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("fullscreen", b); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.Fullscreen = b
-	s.mu.Unlock()
-	return nil
-}
-
-// SetOnTop toggles always-on-top.
-func (s *Service) SetOnTop(b bool) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("ontop", b); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.OnTop = b
-	s.mu.Unlock()
-	return nil
-}
-
 // --- subtitles / audio ---
-
-// SelectSubtitle selects a subtitle track by id; "" or "no"
-// turns subtitles off.
-func (s *Service) SelectSubtitle(id string) error {
-	return s.selectTrack("sid", id)
-}
-
-// SelectSecondarySubtitle selects the second subtitle track.
-func (s *Service) SelectSecondarySubtitle(id string) error {
-	return s.selectTrack("secondary-sid", id)
-}
-
-// SelectAudio selects an audio track by id.
-func (s *Service) SelectAudio(id string) error {
-	return s.selectTrack("aid", id)
-}
-
-func (s *Service) selectTrack(prop, id string) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	id = strings.TrimSpace(id)
-	if id == "" || id == "no" {
-		return ipc.SetProperty(prop, "no")
-	}
-	n, err := strconv.Atoi(id)
-	if err != nil {
-		return fmt.Errorf("无效的轨道编号 %q", id)
-	}
-	return ipc.SetProperty(prop, n)
-}
-
-// SetSubtitleDelay sets the subtitle delay in seconds.
-func (s *Service) SetSubtitleDelay(sec float64) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("sub-delay", sec); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.SubtitleDelay = sec
-	s.mu.Unlock()
-	return nil
-}
-
-// SetAudioDelay sets the audio delay in seconds.
-func (s *Service) SetAudioDelay(sec float64) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("audio-delay", sec); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.AudioDelay = sec
-	s.mu.Unlock()
-	return nil
-}
-
-// SubSeek jumps to the previous (dir<0) or next (dir>0)
-// subtitle line.
-func (s *Service) SubSeek(dir int) error {
-	if dir == 0 {
-		return fmt.Errorf("字幕跳转方向不能是 0")
-	}
-	if dir > 0 {
-		dir = 1
-	} else {
-		dir = -1
-	}
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if _, err := ipc.Command([]any{"sub-seek", dir}); err != nil {
-		return fmt.Errorf("字幕跳转失败：%v", err)
-	}
-	return nil
-}
-
-// SetSubtitleSize sets the subtitle font size (mpv sub-font-size).
-func (s *Service) SetSubtitleSize(pct int) error {
-	if pct < 10 {
-		pct = 10
-	}
-	if pct > 200 {
-		pct = 200
-	}
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("sub-font-size", pct); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.SubtitleSize = pct
-	s.mu.Unlock()
-	return nil
-}
-
-// SetSubtitlePos sets the subtitle vertical position, 0..100.
-func (s *Service) SetSubtitlePos(pct int) error {
-	if pct < 0 {
-		pct = 0
-	}
-	if pct > 100 {
-		pct = 100
-	}
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("sub-pos", pct); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.SubtitlePos = pct
-	s.mu.Unlock()
-	return nil
-}
 
 // SetAudioDevice switches the audio output device by mpv device name.
 func (s *Service) SetAudioDevice(id string) error {
@@ -1171,21 +974,6 @@ func (s *Service) SetAudioDevice(id string) error {
 	s.st.AudioDeviceID = id
 	s.mu.Unlock()
 	s.refreshTracks()
-	return nil
-}
-
-// SetPitchCorrection toggles pitch correction at non-1x speed.
-func (s *Service) SetPitchCorrection(on bool) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	if err := ipc.SetProperty("audio-pitch-correction", on); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.st.PitchCorrection = on
-	s.mu.Unlock()
 	return nil
 }
 
@@ -1257,6 +1045,8 @@ func (s *Service) Shuffle(on bool) error {
 		s.st.Shuffle = true
 		s.mu.Unlock()
 		s.refreshPlaylistMirror()
+		// The shuffle reordered the queue behind Go.
+		s.pushDoneIndicesNow()
 		return nil
 	}
 	// Restore original order.
@@ -1304,6 +1094,9 @@ func (s *Service) Shuffle(on bool) error {
 	if _, err := ipc.Command([]any{"playlist-play-index", curIdx}); err != nil {
 		return fmt.Errorf("恢复播放顺序失败：%v", err)
 	}
+	// The restore reordered the queue (done flags survive in
+	// origItems, see markItemDoneLocked).
+	s.pushDoneIndicesNow()
 	return nil
 }
 
@@ -1343,6 +1136,8 @@ func (s *Service) RemoveFromPlaylist(n int) error {
 		s.st.Name = s.st.Playlist[s.st.PlaylistPos].Name
 	}
 	s.mu.Unlock()
+	// Removing an item shifts the indices after it.
+	s.pushDoneIndicesNow()
 	return nil
 }
 
@@ -1378,6 +1173,9 @@ func (s *Service) ClearPlaylist() error {
 		s.st.PlaylistPos = 0
 	}
 	s.mu.Unlock()
+	// Only the playing item is left: the finished set is
+	// [0] when it already played through, [] otherwise.
+	s.pushDoneIndicesNow()
 	return nil
 }
 
@@ -1400,6 +1198,103 @@ func (s *Service) refreshAccentLocked() {
 		return
 	}
 	s.st.Accent = accentFor(key)
+}
+
+// backfillCurrentItemMetadataLocked copies the current file's
+// tags onto its playlist entry (artist/album only), so the 待播
+// list can show 歌手·专辑 for every item that has played.
+// Caller holds s.mu. Matched by ref, not index: a shuffle or
+// move may have reordered the list since the item started.
+// Only empty fields are filled, never overwritten: the
+// metadata event can arrive before playlist-pos catches up
+// with the new file, and a replay must not clobber tags
+// already collected. The same entry in origItems (the
+// Shuffle-restore source) is updated too, so an unshuffle
+// does not drop tags already collected. Unplayed items are
+// never touched — no metadata exists for them, and none is
+// invented.
+func (s *Service) backfillCurrentItemMetadataLocked(md *AudioMetadata) {
+	if md == nil || s.st.Ref == "" {
+		return
+	}
+	fill := func(it *PlaylistItem) {
+		if md.Artist != "" && it.Artist == "" {
+			it.Artist = md.Artist
+		}
+		if md.Album != "" && it.Album == "" {
+			it.Album = md.Album
+		}
+	}
+	for i := range s.st.Playlist {
+		if s.st.Playlist[i].Ref == s.st.Ref {
+			fill(&s.st.Playlist[i])
+			break
+		}
+	}
+	for i := range s.origItems {
+		if s.origItems[i].Ref == s.st.Ref {
+			fill(&s.origItems[i])
+			break
+		}
+	}
+}
+
+// markItemDoneLocked marks the item at pos done in the live
+// playlist and in origItems (same ref match as the metadata
+// backfill), so an unshuffle keeps the badge. Caller holds
+// s.mu.
+func (s *Service) markItemDoneLocked(pos int) {
+	if pos < 0 || pos >= len(s.st.Playlist) {
+		return
+	}
+	s.st.Playlist[pos].Done = true
+	ref := s.st.Playlist[pos].Ref
+	for i := range s.origItems {
+		if s.origItems[i].Ref == ref {
+			s.origItems[i].Done = true
+			break
+		}
+	}
+}
+
+// doneIndicesLocked returns the indices of finished playlist
+// items, in order. Caller holds s.mu.
+func (s *Service) doneIndicesLocked() []int {
+	done := make([]int, 0, len(s.st.Playlist))
+	for i, it := range s.st.Playlist {
+		if it.Done {
+			done = append(done, i)
+		}
+	}
+	return done
+}
+
+// pushDoneIndices sends one snapshot of finished indices to
+// mpv as user-data/zydrive/done — a JSON array, e.g. [0, 2, 5]
+// ([] when nothing is done) — so the Lua OSC can badge those
+// rows "已看完". Best-effort: no IPC (nothing playing) or a
+// failed set is swallowed; the next playlist change or file
+// end pushes again. Never call with s.mu held — requireIPC
+// takes it.
+func (s *Service) pushDoneIndices(done []int) {
+	if done == nil {
+		done = []int{}
+	}
+	ipc, err := s.requireIPC()
+	if err != nil {
+		return
+	}
+	_ = ipc.SetProperty("user-data/zydrive/done", done)
+}
+
+// pushDoneIndicesNow snapshots the finished indices and
+// pushes them (see pushDoneIndices). Call after any playlist
+// change or after an item turns done.
+func (s *Service) pushDoneIndicesNow() {
+	s.mu.Lock()
+	done := s.doneIndicesLocked()
+	s.mu.Unlock()
+	s.pushDoneIndices(done)
 }
 
 // MoveInPlaylist moves playlist item from to index to (music
@@ -1450,8 +1345,11 @@ func (s *Service) MoveInPlaylist(from, to int) error {
 		return fmt.Errorf("移动失败：%v", err)
 	}
 	s.refreshPlaylistMirror()
+	// The move reordered the queue: re-pair URLs/tokens by
+	// ref, then push the finished set in the new order. No
+	// deferred unlock here — the push must run after the
+	// mutex is released (requireIPC takes it).
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	byRef := map[string][2]string{}
 	for i, it := range oldItems {
 		if i < len(oldURLs) && i < len(oldToks) {
@@ -1460,6 +1358,7 @@ func (s *Service) MoveInPlaylist(from, to int) error {
 	}
 	urls := make([]string, 0, len(s.st.Playlist))
 	toks := make([]string, 0, len(s.st.Playlist))
+	paired := true
 	for _, it := range s.st.Playlist {
 		pair, ok := byRef[it.Ref]
 		if !ok {
@@ -1467,12 +1366,18 @@ func (s *Service) MoveInPlaylist(from, to int) error {
 			// (should not happen after a move): keep the
 			// old slices untouched rather than pairing
 			// URLs to the wrong items.
-			return nil
+			paired = false
+			break
 		}
 		urls = append(urls, pair[0])
 		toks = append(toks, pair[1])
 	}
-	s.itemURLs, s.itemTokens = urls, toks
+	if paired {
+		s.itemURLs, s.itemTokens = urls, toks
+	}
+	done := s.doneIndicesLocked()
+	s.mu.Unlock()
+	s.pushDoneIndices(done)
 	return nil
 }
 
@@ -1506,253 +1411,6 @@ func (s *Service) SetLoop(mode string) error {
 	s.st.Loop = mode
 	s.mu.Unlock()
 	return nil
-}
-
-// SetABLoop cycles the A-B loop: none → set A → set B → clear.
-// The points are the current position each time.
-func (s *Service) SetABLoop() error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	pos := s.st.Position
-	a, b := s.abA, s.abB
-	s.mu.Unlock()
-	switch {
-	case a == nil:
-		if err := ipc.SetProperty("ab-loop-a", pos); err != nil {
-			return fmt.Errorf("设置 A 点失败：%v", err)
-		}
-		v := pos
-		s.mu.Lock()
-		s.abA = &v
-		s.mu.Unlock()
-	case b == nil:
-		if pos <= *a {
-			return fmt.Errorf("结束点要在开始点之后（当前 %.1f 秒，A 点 %.1f 秒）", pos, *a)
-		}
-		if err := ipc.SetProperty("ab-loop-b", pos); err != nil {
-			return fmt.Errorf("设置 B 点失败：%v", err)
-		}
-		v := pos
-		s.mu.Lock()
-		s.abB = &v
-		s.st.ABLoop = &ABLoop{A: *a, B: v}
-		s.mu.Unlock()
-	default:
-		if err := ipc.SetProperty("ab-loop-a", "no"); err != nil {
-			return fmt.Errorf("清除 A-B 循环失败：%v", err)
-		}
-		if err := ipc.SetProperty("ab-loop-b", "no"); err != nil {
-			return fmt.Errorf("清除 A-B 循环失败：%v", err)
-		}
-		s.mu.Lock()
-		s.abA, s.abB = nil, nil
-		s.st.ABLoop = nil
-		s.mu.Unlock()
-	}
-	return nil
-}
-
-// --- picture / timer / video ---
-
-// SetVideoEQ sets brightness/contrast/saturation/hue, -100..100.
-func (s *Service) SetVideoEQ(b, c, sat, hue int) error {
-	for name, v := range map[string]int{"亮度": b, "对比度": c, "饱和度": sat, "色调": hue} {
-		if v < -100 || v > 100 {
-			return fmt.Errorf("%s要在 -100–100 之间", name)
-		}
-	}
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	for prop, v := range map[string]int{"brightness": b, "contrast": c, "saturation": sat, "hue": hue} {
-		if err := ipc.SetProperty(prop, v); err != nil {
-			return fmt.Errorf("画面设置失败：%v", err)
-		}
-	}
-	return nil
-}
-
-// SetRotate rotates the video: 0, 90, 180 or 270 degrees.
-func (s *Service) SetRotate(deg int) error {
-	switch deg {
-	case 0, 90, 180, 270:
-	default:
-		return fmt.Errorf("旋转角度只能是 0、90、180 或 270")
-	}
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	return ipc.SetProperty("video-rotate", deg)
-}
-
-// SetAspect overrides the aspect ratio ("16:9", "4:3", ...).
-// "" or "auto" clears the override.
-func (s *Service) SetAspect(aspect string) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	aspect = strings.TrimSpace(aspect)
-	if aspect == "" || aspect == "auto" {
-		return ipc.SetProperty("video-aspect-override", -1)
-	}
-	return ipc.SetProperty("video-aspect-override", aspect)
-}
-
-// Screenshot takes a screenshot into ~/Pictures/ZyDrive and
-// returns its path.
-func (s *Service) Screenshot() (string, error) {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return "", err
-	}
-	dir, err := screenshotDir()
-	if err != nil {
-		return "", err
-	}
-	name := fmt.Sprintf("zydrive-%s.png", time.Now().Format("20060102-150405"))
-	path := filepath.Join(dir, name)
-	// screenshot-to-file writes exactly this path. If mpv
-	// rejects it (old build, headless VO), fall back to the
-	// plain screenshot command and take the newest file in
-	// the directory.
-	if _, err := ipc.Command([]any{"screenshot-to-file", path, "video"}); err == nil {
-		if _, err := os.Stat(path); err == nil {
-			return path, nil
-		}
-	}
-	if _, err := ipc.Command([]any{"screenshot"}); err != nil {
-		return "", fmt.Errorf("截图失败：%v", err)
-	}
-	// Newest screenshot in the directory (mpv names its own
-	// files mpv-shotNNNN.jpg there).
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", fmt.Errorf("截图失败：找不到截图文件：%v", err)
-	}
-	var newest string
-	var newestTime time.Time
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		fi, err := e.Info()
-		if err != nil {
-			continue
-		}
-		if fi.ModTime().After(newestTime) {
-			newestTime = fi.ModTime()
-			newest = filepath.Join(dir, e.Name())
-		}
-	}
-	if newest == "" {
-		return "", fmt.Errorf("截图失败：截图目录里没有文件")
-	}
-	return newest, nil
-}
-
-// SetTimer sets the stop timer: mode "off", "episode" (stop
-// after this episode) or "seconds" (pause after N seconds).
-// The countdown itself runs in the ticker (see tickTimer): the
-// OSC script only displays it, via user-data/zydrive/timer.
-func (s *Service) SetTimer(mode string, seconds int) error {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return err
-	}
-	var val string
-	switch mode {
-	case "off":
-		val = "off"
-	case "episode":
-		val = "episode"
-	case "seconds":
-		if seconds <= 0 {
-			return fmt.Errorf("定时秒数要大于 0")
-		}
-		val = strconv.Itoa(seconds)
-	default:
-		return fmt.Errorf("未知的定时模式 %q（应为 off/episode/seconds）", mode)
-	}
-	if err := ipc.SetProperty("user-data/zydrive/timer", val); err != nil {
-		return fmt.Errorf("设置定时失败：%v", err)
-	}
-	s.mu.Lock()
-	s.timerLastSeen = val
-	if mode == "seconds" {
-		s.st.Timer = "seconds"
-		s.st.TimerLeft = seconds
-	} else {
-		s.st.Timer = mode
-		s.st.TimerLeft = 0
-	}
-	s.mu.Unlock()
-	if mode == "off" {
-		_ = ipc.SetProperty("user-data/zydrive/timer-left", 0)
-	}
-	return nil
-}
-
-// VideoInfo reports the current file's video information.
-func (s *Service) VideoInfo() (*VideoInfo, error) {
-	ipc, err := s.requireIPC()
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	name, size, dur := s.st.Name, s.curSize, s.st.Duration
-	s.mu.Unlock()
-	get := func(prop string) any {
-		v, err := ipc.GetProperty(prop)
-		if err != nil {
-			return nil
-		}
-		return v
-	}
-	getStr := func(prop string) string {
-		if v := get(prop); v != nil {
-			if str, ok := v.(string); ok {
-				return str
-			}
-		}
-		return ""
-	}
-	getFloat := func(prop string) float64 {
-		if v := get(prop); v != nil {
-			if f, ok := asFloat(v); ok {
-				return f
-			}
-		}
-		return 0
-	}
-	res := ""
-	if w, h := getFloat("width"), getFloat("height"); w > 0 && h > 0 {
-		res = fmt.Sprintf("%dx%d", int(w), int(h))
-	}
-	fps := getFloat("container-fps")
-	if fps == 0 {
-		fps = getFloat("estimated-vf-fps")
-	}
-	bitrate := ""
-	if v := get("video-bitrate"); v != nil {
-		if f, ok := asFloat(v); ok && f > 0 {
-			bitrate = fmt.Sprintf("%.0f kbps", f/1000)
-		}
-	}
-	if d := getFloat("duration"); d > 0 {
-		dur = d
-	}
-	return &VideoInfo{
-		Name: name, Resolution: res,
-		VideoCodec: getStr("video-codec"), FPS: fps,
-		VideoBitrate: bitrate, AudioCodec: getStr("audio-codec"),
-		Container: getStr("file-format"), Size: size, Duration: dur,
-	}, nil
 }
 
 // BringToFront brings the mpv window to the front. macOS only:
@@ -2136,6 +1794,7 @@ func (s *Service) afterFileLoaded(gen uint64, pending float64) {
 		if md := parseAudioMetadata(v); md != nil {
 			s.mu.Lock()
 			s.st.Metadata = md
+			s.backfillCurrentItemMetadataLocked(md)
 			s.mu.Unlock()
 		}
 	}
@@ -2198,10 +1857,15 @@ func (s *Service) handleEndFile(reason string) {
 		if s.st.Duration > 0 {
 			s.st.Position = s.st.Duration
 		}
-		if pos >= 0 && pos < len(s.st.Playlist) {
-			s.st.Playlist[pos].Done = true
-		}
+		s.markItemDoneLocked(pos)
 		s.mu.Unlock()
+		// The finished index changed: push it to mpv so the
+		// Lua OSC can badge the row "已看完". Async: onEvent
+		// runs on the IPC read loop, and a synchronous
+		// Command here would wait for a response nobody
+		// reads until the 5s timeout (same reason the loop
+		// branches below and afterFileLoaded use goroutines).
+		go s.pushDoneIndicesNow()
 		s.saveProgress()
 		if episode {
 			s.mu.Lock()
@@ -2210,9 +1874,15 @@ func (s *Service) handleEndFile(reason string) {
 			s.st.TimerLeft = 0
 			s.timerLastSeen = "off"
 			s.mu.Unlock()
-			if ipc, err := s.requireIPC(); err == nil {
-				_ = ipc.SetProperty("user-data/zydrive/timer", "off")
-			}
+			// Async, like the done push above: this runs on
+			// the IPC read loop, and a synchronous set here
+			// used to stall the loop for the 5s command
+			// timeout on every episode-timer fire.
+			go func() {
+				if ipc, err := s.requireIPC(); err == nil {
+					_ = ipc.SetProperty("user-data/zydrive/timer", "off")
+				}
+			}()
 		}
 		if !last {
 			return // mpv advances to the next item itself
@@ -2349,6 +2019,7 @@ func (s *Service) handlePropertyChange(name string, data any) {
 		// a nil/empty map clears the previous file's tags.
 		s.st.Metadata = parseAudioMetadata(data)
 		s.refreshAccentLocked()
+		s.backfillCurrentItemMetadataLocked(s.st.Metadata)
 	case "track-list":
 		subs, audios, subID, audioID := parseTrackList(data)
 		s.st.Subtitles = subs
@@ -2729,7 +2400,7 @@ func (s *Service) syncABLoop(which string, v any) {
 
 // tickTimer implements the stop timer (Go-side only, design
 // §9): it reads user-data/zydrive/timer — written by the OSC
-// script or SetTimer — counts a seconds timer down once a
+// script — counts a seconds timer down once a
 // second, writes the remainder back to
 // user-data/zydrive/timer-left for the script to display, and
 // pauses at zero.
@@ -2815,6 +2486,7 @@ func (s *Service) refreshState(ipc *ipcClient) {
 			s.mu.Lock()
 			s.st.Metadata = md
 			s.refreshAccentLocked()
+			s.backfillCurrentItemMetadataLocked(md)
 			s.mu.Unlock()
 		}
 	}

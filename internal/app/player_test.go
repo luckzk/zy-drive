@@ -158,8 +158,8 @@ func TestPlayerAudioBinds(t *testing.T) {
 	if err := svc.PlayerMoveInPlaylist(0, 1); err == nil {
 		t.Fatalf("PlayerMoveInPlaylist with no session should fail")
 	}
-	// The nine follow-up wrappers (M1联调): every one must
-	// exist on DesktopService and fail honestly with no
+	// The ten follow-up wrappers (M1联调 + 待播清空): every one
+	// must exist on DesktopService and fail honestly with no
 	// session — never panic, never pretend.
 	for name, call := range map[string]func() error{
 		"PlayerNext":               svc.PlayerNext,
@@ -167,6 +167,7 @@ func TestPlayerAudioBinds(t *testing.T) {
 		"PlayerPlayIndex":          func() error { return svc.PlayerPlayIndex(0) },
 		"PlayerShuffle":            func() error { return svc.PlayerShuffle(true) },
 		"PlayerRemoveFromPlaylist": func() error { return svc.PlayerRemoveFromPlaylist(0) },
+		"PlayerClearPlaylist":      svc.PlayerClearPlaylist,
 		"PlayerSetLoop":            func() error { return svc.PlayerSetLoop("all") },
 		"PlayerSetVolume":          func() error { return svc.PlayerSetVolume(50) },
 		"PlayerSetMuted":           func() error { return svc.PlayerSetMuted(true) },

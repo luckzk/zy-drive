@@ -3,7 +3,9 @@ package player
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -385,6 +387,180 @@ func TestServicePlayAudioFake(t *testing.T) {
 	if len(lines) != 0 {
 		t.Fatalf("Lyrics(no session) = %d lines, want 0", len(lines))
 	}
+}
+
+// TestPlaylistItemMetadataBackfill covers the PlaylistItem
+// artist/album contract (item 10): a played row carries its
+// tags; unplayed rows stay empty — never invented data.
+func TestPlaylistItemMetadataBackfill(t *testing.T) {
+	fakeMpvEnv(t, "")
+	db := openPlayerDB(t)
+	s, _ := audioMemDeps(t, db)
+	defer s.Shutdown()
+	ctx := context.Background()
+	if err := s.PlayAudio(ctx, "m1", "song01.mp3", "dir1", false); err != nil {
+		t.Fatalf("PlayAudio: %v", err)
+	}
+	st := waitState(t, s, 5*time.Second, "song01 row backfilled", func(st PlayerState) bool {
+		return st.Active && st.Metadata != nil && len(st.Playlist) > 0 &&
+			st.Playlist[0].Artist == "测试歌手" && st.Playlist[0].Album == "测试专辑"
+	})
+	for i := 1; i < len(st.Playlist); i++ {
+		if st.Playlist[i].Artist != "" || st.Playlist[i].Album != "" {
+			t.Fatalf("Playlist[%d] = %+v, want empty artist/album (not played yet)", i, st.Playlist[i])
+		}
+	}
+	// Next song: its row backfills too (the fake reports the
+	// same tags for every file, so this proves the row, not
+	// the tags, follows the playing file — distinct tags are
+	// covered against real mpv).
+	if err := s.Next(); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	st = waitState(t, s, 5*time.Second, "song02 row backfilled", func(st PlayerState) bool {
+		return st.PlaylistPos == 1 && len(st.Playlist) > 1 &&
+			st.Playlist[1].Artist == "测试歌手" && st.Playlist[1].Album == "测试专辑"
+	})
+	if got := st.Playlist[0]; got.Artist != "测试歌手" || got.Album != "测试专辑" {
+		t.Fatalf("Playlist[0] = %+v, want its tags kept after advancing", got)
+	}
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// TestBackfillCurrentItemMetadataLocked is the unit half of
+// the backfill: only empty fields are filled (never
+// overwritten), the match is by ref, and origItems (the
+// Shuffle-restore source) is synced too.
+func TestBackfillCurrentItemMetadataLocked(t *testing.T) {
+	s := New(Deps{})
+	s.st.Ref = "song02.mp3"
+	s.st.Playlist = []PlaylistItem{
+		{Name: "test-song01.mp3", Ref: "song01.mp3"},
+		{Name: "test-song02.mp3", Ref: "song02.mp3", Artist: "旧歌手"},
+		{Name: "test-song03.flac", Ref: "song03.flac"},
+	}
+	s.origItems = append([]PlaylistItem(nil), s.st.Playlist...)
+	s.backfillCurrentItemMetadataLocked(&AudioMetadata{Artist: "新歌手", Album: "新专辑"})
+	if got := s.st.Playlist[1]; got.Artist != "旧歌手" || got.Album != "新专辑" {
+		t.Fatalf("Playlist[1] = %+v, want artist kept, album filled", got)
+	}
+	if got := s.origItems[1]; got.Artist != "旧歌手" || got.Album != "新专辑" {
+		t.Fatalf("origItems[1] = %+v, want the same fill as the live row", got)
+	}
+	if got := s.st.Playlist[0]; got.Artist != "" || got.Album != "" {
+		t.Fatalf("Playlist[0] = %+v, want untouched (not the current file)", got)
+	}
+	// Nil metadata and an unknown ref are no-ops.
+	s.backfillCurrentItemMetadataLocked(nil)
+	s.st.Ref = "no-such.mp3"
+	s.backfillCurrentItemMetadataLocked(&AudioMetadata{Artist: "X", Album: "Y"})
+	for i, it := range s.st.Playlist {
+		if it.Artist == "X" || it.Album == "Y" {
+			t.Fatalf("Playlist[%d] = %+v, want no fill for an unknown ref", i, it)
+		}
+	}
+}
+
+// TestDoneIndicesLocked is the unit half of the done push:
+// indices in order, and markItemDoneLocked syncs origItems
+// so an unshuffle keeps the badge.
+func TestDoneIndicesLocked(t *testing.T) {
+	s := New(Deps{})
+	s.st.Playlist = []PlaylistItem{
+		{Ref: "a"}, {Ref: "b"}, {Ref: "c"},
+	}
+	s.origItems = append([]PlaylistItem(nil), s.st.Playlist...)
+	s.markItemDoneLocked(0)
+	s.markItemDoneLocked(2)
+	if got := s.doneIndicesLocked(); len(got) != 2 || got[0] != 0 || got[1] != 2 {
+		t.Fatalf("doneIndicesLocked = %v, want [0 2]", got)
+	}
+	if !s.origItems[0].Done || !s.origItems[2].Done || s.origItems[1].Done {
+		t.Fatalf("origItems done = %v %v %v, want true false true",
+			s.origItems[0].Done, s.origItems[1].Done, s.origItems[2].Done)
+	}
+	// Out of range is a no-op, never a panic.
+	s.markItemDoneLocked(-1)
+	s.markItemDoneLocked(3)
+	if got := s.doneIndicesLocked(); len(got) != 2 {
+		t.Fatalf("doneIndicesLocked after bad marks = %v, want [0 2]", got)
+	}
+}
+
+// TestDoneIndicesPushedToMpv covers the user-data/zydrive/done
+// contract (item 22-Go): Play pushes [] for a fresh queue,
+// end-of-file pushes [0], a move re-pushes in the new order,
+// Clear pushes [] again. The fake mpv records every set into
+// ZYDRIVE_FAKE_MPV_DONE_FILE (the fake runs in a child
+// process, so a file is the only channel back).
+func TestDoneIndicesPushedToMpv(t *testing.T) {
+	fakeMpvEnv(t, "2") // 2-second episodes: eof comes fast
+	doneFile := filepath.Join(t.TempDir(), "done.json")
+	t.Setenv("ZYDRIVE_FAKE_MPV_DONE_FILE", doneFile)
+	db := openPlayerDB(t)
+	s, _ := audioMemDeps(t, db)
+	defer s.Shutdown()
+	ctx := context.Background()
+	if err := s.PlayAudio(ctx, "m1", "song01.mp3", "dir1", false); err != nil {
+		t.Fatalf("PlayAudio: %v", err)
+	}
+	// Fresh queue: nothing done yet — the Play push clears
+	// any stale indices a reused mpv may carry.
+	if got := readDoneFile(t, doneFile); got != "[]" {
+		t.Fatalf("done after Play = %s, want []", got)
+	}
+	// First song plays through: [0].
+	waitState(t, s, 10*time.Second, "song01 done and song02 playing", func(st PlayerState) bool {
+		return len(st.Playlist) > 0 && st.Playlist[0].Done && st.PlaylistPos == 1
+	})
+	if got := waitDoneFile(t, doneFile, 5*time.Second, "[0]"); got != "[0]" {
+		t.Fatalf("done after eof = %s, want [0]", got)
+	}
+	// Move the done item 0→2: mpv lands it at 1, so [1].
+	if err := s.MoveInPlaylist(0, 2); err != nil {
+		t.Fatalf("MoveInPlaylist: %v", err)
+	}
+	if got := readDoneFile(t, doneFile); got != "[1]" {
+		t.Fatalf("done after move = %s, want [1]", got)
+	}
+	// Clear keeps only the playing item: nothing done.
+	if err := s.ClearPlaylist(); err != nil {
+		t.Fatalf("ClearPlaylist: %v", err)
+	}
+	if got := readDoneFile(t, doneFile); got != "[]" {
+		t.Fatalf("done after Clear = %s, want []", got)
+	}
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// readDoneFile reads the fake mpv's last recorded done push
+// ("" when nothing was pushed yet).
+func readDoneFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// waitDoneFile polls the recorded done push until it equals
+// want or the timeout passes (the eof push races the
+// waitState poll that observes Done).
+func waitDoneFile(t *testing.T, path string, timeout time.Duration, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if got := readDoneFile(t, path); got == want {
+			return got
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return readDoneFile(t, path)
 }
 
 // TestServiceKindSwitchStopsSession covers design §3.4: one

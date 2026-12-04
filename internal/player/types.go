@@ -92,11 +92,17 @@ type Chapter struct {
 
 // PlaylistItem is one queue entry. Duration is 0 until the item
 // has played (mpv's playlist property carries no durations).
+// Artist/Album are the played file's tags (music player, 待播
+// rows): backfilled from mpv's metadata when the item plays.
+// Unplayed items keep "" — the frontend treats empty as "no
+// tags", never invented data.
 type PlaylistItem struct {
 	Name     string  `json:"name"`
 	Ref      string  `json:"ref"`
 	Duration float64 `json:"duration"`
 	Done     bool    `json:"done"`
+	Artist   string  `json:"artist,omitempty"`
+	Album    string  `json:"album,omitempty"`
 }
 
 // ABLoop is the active A-B loop segment, in seconds.
@@ -225,18 +231,4 @@ type PlayerMpvStatus struct {
 	Installed bool   `json:"installed"`
 	Path      string `json:"path,omitempty"`
 	Version   string `json:"version,omitempty"`
-}
-
-// VideoInfo is the video-information panel: mpv properties plus
-// the file's own size/duration.
-type VideoInfo struct {
-	Name         string  `json:"name"`
-	Resolution   string  `json:"resolution"`
-	VideoCodec   string  `json:"videoCodec"`
-	FPS          float64 `json:"fps"`
-	VideoBitrate string  `json:"videoBitrate"`
-	AudioCodec   string  `json:"audioCodec"`
-	Container    string  `json:"container"`
-	Size         int64   `json:"size"`
-	Duration     float64 `json:"duration"`
 }

@@ -70,6 +70,7 @@ type fakeMPVState struct {
 	audioDevice  string
 	timer        string
 	timerLeft    int
+	done         any
 	addedSubs    []string
 	quit         chan struct{}
 }
@@ -422,6 +423,13 @@ func (st *fakeMPVState) handle(cmd string, args []any) (data any, errStr string,
 			st.mu.Lock()
 			defer st.mu.Unlock()
 			return float64(st.timerLeft), errStr, false
+		case "user-data/zydrive/done":
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if st.done == nil {
+				return nil, "property unavailable", false
+			}
+			return st.done, errStr, false
 		case "width":
 			return float64(1280), errStr, false
 		case "height":
@@ -513,6 +521,17 @@ func (st *fakeMPVState) handle(cmd string, args []any) (data any, errStr string,
 		case "user-data/zydrive/timer-left":
 			if f, ok := asFloat(val); ok {
 				st.timerLeft = int(f)
+			}
+		case "user-data/zydrive/done":
+			st.done = val
+			// Tests read the push back through a file (the
+			// fake runs in a child process): record every
+			// set, so the test can assert the exact JSON
+			// array mpv received.
+			if path := os.Getenv("ZYDRIVE_FAKE_MPV_DONE_FILE"); path != "" {
+				if b, err := json.Marshal(val); err == nil {
+					_ = os.WriteFile(path, b, 0o644)
+				}
 			}
 		}
 		st.mu.Unlock()
@@ -884,12 +903,6 @@ func TestServicePlayPauseSeek(t *testing.T) {
 		t.Fatalf("Resume: %v", err)
 	}
 	waitState(t, s, 5*time.Second, "playing again", func(st PlayerState) bool { return st.Playing })
-	if err := s.SetSpeed(2); err != nil {
-		t.Fatalf("SetSpeed: %v", err)
-	}
-	if got := s.State().Speed; got != 2 {
-		t.Fatalf("Speed = %v, want 2", got)
-	}
 	if err := s.SetVolume(42); err != nil {
 		t.Fatalf("SetVolume: %v", err)
 	}
@@ -1263,7 +1276,7 @@ func TestProgressTableRoundTrip(t *testing.T) {
 	}
 }
 
-func TestServiceSubtitlesAndVideoInfo(t *testing.T) {
+func TestServiceSubtitles(t *testing.T) {
 	fakeMpvEnv(t, "")
 	db := openPlayerDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1294,51 +1307,22 @@ func TestServiceSubtitlesAndVideoInfo(t *testing.T) {
 		}
 		return false
 	})
-	vi, err := s.VideoInfo()
-	if err != nil {
-		t.Fatalf("VideoInfo: %v", err)
-	}
-	if vi.Resolution != "1280x720" {
-		t.Fatalf("VideoInfo.Resolution = %q, want 1280x720", vi.Resolution)
-	}
-	if vi.VideoCodec != "h264" || vi.Container != "mp4" {
-		t.Fatalf("VideoInfo = %+v, want h264/mp4", vi)
-	}
-	if vi.FPS != 25 {
-		t.Fatalf("VideoInfo.FPS = %v, want 25", vi.FPS)
-	}
 	if err := s.SetLoop("all"); err != nil {
 		t.Fatalf("SetLoop: %v", err)
 	}
 	if got := s.State().Loop; got != "all" {
 		t.Fatalf("Loop = %q, want all", got)
 	}
-	// A-B loop: A, then B, then clear.
-	if err := s.Seek(10); err != nil {
-		t.Fatalf("Seek: %v", err)
-	}
-	if err := s.SetABLoop(); err != nil {
-		t.Fatalf("SetABLoop A: %v", err)
-	}
-	if err := s.Seek(20); err != nil {
-		t.Fatalf("Seek: %v", err)
-	}
-	if err := s.SetABLoop(); err != nil {
-		t.Fatalf("SetABLoop B: %v", err)
-	}
-	waitState(t, s, 5*time.Second, "AB loop set", func(st PlayerState) bool {
-		return st.ABLoop != nil && st.ABLoop.A == 10 && st.ABLoop.B == 20
-	})
-	if err := s.SetABLoop(); err != nil {
-		t.Fatalf("SetABLoop clear: %v", err)
-	}
-	waitState(t, s, 5*time.Second, "AB loop cleared", func(st PlayerState) bool { return st.ABLoop == nil })
 	if err := s.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 }
 
-func TestServiceScreenshotAndTimer(t *testing.T) {
+// TestServiceTimerCountdown covers the stop-timer execution
+// path (tickTimer): the timer is set the way the OSC script
+// sets it — by writing user-data/zydrive/timer directly — and
+// the ticker must count it down and pause at zero.
+func TestServiceTimerCountdown(t *testing.T) {
 	fakeMpvEnv(t, "")
 	db := openPlayerDB(t)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1356,17 +1340,15 @@ func TestServiceScreenshotAndTimer(t *testing.T) {
 		t.Fatalf("Play: %v", err)
 	}
 	waitState(t, s, 5*time.Second, "active playback", func(st PlayerState) bool { return st.Active })
-	shot, err := s.Screenshot()
-	if err != nil {
-		t.Fatalf("Screenshot: %v", err)
-	}
-	if _, err := os.Stat(shot); err != nil {
-		t.Fatalf("screenshot file %s missing: %v", shot, err)
-	}
-	_ = os.Remove(shot)
 	// 2-second timer: the ticker counts down and pauses.
-	if err := s.SetTimer("seconds", 2); err != nil {
-		t.Fatalf("SetTimer: %v", err)
+	s.mu.Lock()
+	ipc := s.ipc
+	s.mu.Unlock()
+	if ipc == nil {
+		t.Fatal("no IPC client while playing")
+	}
+	if err := ipc.SetProperty("user-data/zydrive/timer", "2"); err != nil {
+		t.Fatalf("set timer property: %v", err)
 	}
 	waitState(t, s, 8*time.Second, "timer fired and paused", func(st PlayerState) bool {
 		return st.Timer == "off" && !st.Playing

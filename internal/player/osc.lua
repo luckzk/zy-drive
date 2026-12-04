@@ -22,6 +22,8 @@
 --   脚本写 user-data/zydrive/timer（"off" | "episode" | "<秒数>"）；
 --   Go 每秒轮询并执行定时，把倒计时写回 user-data/zydrive/timer-left，
 --   脚本读它显示在定时按钮上。脚本不连 socket、不调 Go、不读数据库。
+--   Go 还可能写 user-data/zydrive/done（已看完的 playlist 下标 JSON 数组），
+--   脚本只读它，在抽屉行里画“已看完”徽标；属性不存在时当作空。
 -- 其余数据全部来自 mpv 原生属性/命令（track-list、playlist、
 -- chapter-list、time-pos、duration、demuxer-cache-state、video-params、
 -- file-size、audio-device-list 等）。
@@ -31,6 +33,7 @@
 
 local assdraw = require "mp.assdraw"
 local options = require "mp.options"
+local utils = require "mp.utils"
 
 ----------------------------------------------------------------------
 -- 启动参数
@@ -330,6 +333,8 @@ local S = {
     timer = "off",           -- off / episode / "<秒数>"（写给 Go）
     timer_left = nil,        -- Go 写回的倒计时（秒）
     menu = nil,              -- 当前打开的菜单名
+    menu_scroll = 0,         -- 菜单滚动到的首行下标（矮窗口限高后翻页用）
+    done_idx = {},           -- 已看完的 playlist 下标集合（读 user-data/zydrive/done）
     drawer = false,          -- 播放列表抽屉
     drawer_scroll = 0,
     shuffle = false,
@@ -516,11 +521,32 @@ local function poll_props()
     end
 
     -- 定时：Go 写回的倒计时（user-data/zydrive/timer-left）。
-    local tl_left = getp("user-data/zydrive/timer-left", nil)
+    -- 注意：user-data 必须用 get_property_native 读——mp.get_property
+    -- 会把字符串值按 JSON 加引号（"episode" 读成 "\"episode\""），
+    -- 比较与 parse_json 都会错；native 读回的是原值（timer-left 是数字，
+    -- native 直接给数字，parse_seconds 照常处理）。
+    local tl_left = getn("user-data/zydrive/timer-left", nil)
     S.timer_left = parse_seconds(tl_left)
     -- Go 也可能改写 timer 本身（如执行完清除），以它为准同步一次。
-    local tmode = getp("user-data/zydrive/timer", nil)
+    local tmode = getn("user-data/zydrive/timer", nil)
     if tmode ~= nil and tmode ~= "" then S.timer = tostring(tmode) end
+
+    -- 已看完下标：Go 推 user-data/zydrive/done（JSON 数组，如 "[0,2]"）；
+    -- 属性不存在就当作空；解析失败保留上一次的值，不报错。
+    local done_raw = getn("user-data/zydrive/done", nil)
+    if type(done_raw) == "string" and done_raw ~= "" then
+        local ok, parsed = pcall(utils.parse_json, done_raw)
+        if ok and type(parsed) == "table" then
+            local set = {}
+            for _, v in ipairs(parsed) do
+                local n = tonumber(v)
+                if n ~= nil then set[n] = true end
+            end
+            S.done_idx = set
+        end
+    elseif done_raw == nil then
+        S.done_idx = {}
+    end
 end
 
 ----------------------------------------------------------------------
@@ -529,8 +555,8 @@ end
 local function screen_size()
     local w = getnum("osd-width", nil) or getnum("dwidth", nil) or 1280
     local h = getnum("osd-height", nil) or getnum("dheight", nil) or 720
-    if w < 320 then w = 1280 end
-    if h < 240 then h = 720 end
+    -- 注意：这里不做任何 <320 / <240 回落——旧的回落会让 OSD 分辨率与
+    -- 真实窗口脱节、等比缩到约 3px 字（见 #16）；窄/矮窗口交给折行逻辑。
     return w, h
 end
 
@@ -562,12 +588,21 @@ local function short_track_label(list, id)
     return ""
 end
 
--- 控制条按钮表（顺序与原型 v3 一致）。pill 宽按文本估算。
+-- 控制条按钮表（顺序与原型 v3 一致）。pill 宽固定（见 build_buttons 内注释）。
 local function build_buttons()
     local btns = {}
-    local function pill(id, label, on)
+    -- pill 固定宽：按最长文案预留，状态变化不改宽，整条不回流（见 #12）。
+    -- 循环/倍速/A-B/定时按最长文案量；字幕/音轨按截断上限量。
+    local LOOP_W = round(text_width("循环 · 全部", 13)) + 20
+    local AB_W = round(text_width("A-B 12:34:56–12:34:56", 13)) + 20
+    local SPEED_W = round(text_width("1.25x", 13)) + 20
+    local TIMER_W = round(math.max(text_width("定时 · 本集 ▾", 13),
+                                   text_width("定时 · 180分 ▾", 13))) + 20
+    local SUB_W, AUDIO_W = 170, 150  -- = 截断上限 150/130 + 两侧各 10px
+    local function pill(id, label, on, fixed_w)
         btns[#btns + 1] = { id = id, label = label, on = on or false,
-                            w = round(text_width(label, 13)) + 20, kind = "btn" }
+                            w = fixed_w or round(text_width(label, 13)) + 20,
+                            kind = "btn", pill = true }
     end
     local function icon(id, label, on)
         btns[#btns + 1] = { id = id, label = label, on = on or false,
@@ -580,16 +615,16 @@ local function build_buttons()
     pill("skip", "跳过片头")
     local loop_label = S.loop == "all" and "循环 · 全部"
         or S.loop == "one" and "循环 · 单个" or "循环 · 关"
-    pill("loop", loop_label, S.loop ~= "off")
+    pill("loop", loop_label, S.loop ~= "off", LOOP_W)
     local ab_label = "A-B 循环"
     if S.ab_a ~= nil and S.ab_b == nil then
         ab_label = "A 点 " .. fmt_time(S.ab_a) .. " · 设 B"
     elseif S.ab_a ~= nil and S.ab_b ~= nil then
         ab_label = "A-B " .. fmt_time(S.ab_a) .. "–" .. fmt_time(S.ab_b)
     end
-    pill("ab", ab_label, S.ab_a ~= nil and S.ab_b ~= nil)
+    pill("ab", ab_label, S.ab_a ~= nil and S.ab_b ~= nil, AB_W)
     pill("frame", "逐帧")
-    pill("speed", speed_label(S.speed))
+    pill("speed", speed_label(S.speed), false, SPEED_W)
     icon("mute", (S.mute or S.volume == 0) and "♪✕" or "♪")
     btns[#btns + 1] = { id = "vol", label = "", w = 60, kind = "vol" }
     btns[#btns + 1] = { id = "voltxt", label = math.floor(S.volume + 0.5) .. "%",
@@ -602,11 +637,11 @@ local function build_buttons()
         local s2 = short_track_label(S.tracks_sub, S.secondary_sid)
         if s2 ~= "" then sub_label = sub_label .. " + " .. s2 end
     end
-    pill("sub", truncate(sub_label, 150, 13))
+    pill("sub", truncate(sub_label, 150, 13), false, SUB_W)
     local au_name = S.aid == "no" and "关闭"
         or short_track_label(S.tracks_audio, S.aid)
     if au_name == "" and S.aid ~= "no" then au_name = "音轨 " .. S.aid end
-    pill("audio", truncate("音轨 · " .. au_name, 130, 13))
+    pill("audio", truncate("音轨 · " .. au_name, 130, 13), false, AUDIO_W)
     pill("video", "画面 ▾")
     if #S.chapters > 0 then pill("chapter", "章节 ▾") end
     icon("list", "☰", S.drawer)
@@ -619,7 +654,7 @@ local function build_buttons()
         if left then timer_label = "定时 · " .. math.ceil(left / 60) .. "分 ▾"
         else timer_label = "定时 · 开 ▾" end
     end
-    pill("timer", timer_label, S.timer ~= "off")
+    pill("timer", timer_label, S.timer ~= "off", TIMER_W)
     icon("info", "i")
     icon("fs", "▣", S.fullscreen)
     icon("close", "✕")
@@ -723,7 +758,18 @@ local function render_bar(ass, w, h)
                     draw_text_c(ass, x0 + b.w / 2, y0 + 8, 15, WHITE, 1,
                                 b.label, true)
                 else
-                    if hovered then
+                    if b.pill then
+                        -- 原型 v3：pill 一圈浅色描边 + 淡底；激活态走绿边绿底。
+                        local border, bop, bg, bgop = WHITE, 0.28, WHITE, 0.12
+                        if active then
+                            border, bop, bg, bgop = GREEN, 0.6, GREEN, 0.16
+                        elseif hovered then
+                            bg, bgop = WHITE, 0.2
+                        end
+                        draw_box(ass, x0, y0, x1, y1, 6, border, bop)
+                        draw_box(ass, x0 + 1, y0 + 1, x1 - 1, y1 - 1, 5,
+                                 bg, bgop)
+                    elseif hovered then
                         draw_box(ass, x0, y0, x1, y1, 6, WHITE, 0.14)
                     elseif active then
                         draw_box(ass, x0, y0, x1, y1, 6, GREEN, 0.16)
@@ -878,7 +924,50 @@ local function clear_except_current()
 end
 
 local function toggle_menu(name)
-    if S.menu == name then S.menu = nil else S.menu = name end
+    if S.menu == name then
+        S.menu = nil
+    else
+        S.menu = name
+        S.drawer = false  -- 菜单与抽屉互斥（见 #13）：开菜单就关抽屉
+        S.menu_scroll = 0
+    end
+end
+
+-- 截图后找新文件拼路径进 Toast（设计 §9）：
+-- 截图前记下截图目录里的文件，截图后轮询找多出来的那个；
+-- 模板/命名由 mpv 决定，这里不猜文件名，找不到就退回一句“已截图”。
+local function screenshot_files(dir)
+    local list = utils.readdir(dir, "files")
+    local set = {}
+    if type(list) == "table" then
+        for _, f in ipairs(list) do set[f] = true end
+    end
+    return set
+end
+
+local function take_screenshot()
+    local dir = getp("screenshot-directory", "") or ""
+    local scan_dir = dir ~= "" and dir or "."
+    local before = screenshot_files(scan_dir)
+    cmd("screenshot")
+    local tries = 0
+    local function check()
+        tries = tries + 1
+        local after = screenshot_files(scan_dir)
+        local found = nil
+        for f in pairs(after) do
+            if not before[f] then found = f break end
+        end
+        if found then
+            local path = dir ~= "" and (dir .. "/" .. found) or found
+            toast("已截图：" .. path, 3)
+        elseif tries < 10 then
+            mp.add_timeout(0.3, check)
+        else
+            toast("已截图")
+        end
+    end
+    mp.add_timeout(0.3, check)
 end
 
 -- 底部按钮分发。
@@ -901,8 +990,7 @@ local function do_button(id)
         S.menu = nil
         S.drawer_scroll = 0
     elseif id == "shot" then
-        cmd("screenshot")
-        toast("已截图")
+        take_screenshot()
     elseif id == "top" then setbool("ontop", not S.ontop)
     elseif id == "timer" then toggle_menu("timer")
     elseif id == "info" then toggle_menu("info")
@@ -957,6 +1045,10 @@ local function build_menu(name)
         items[#items + 1] = { t = "head", label = "字幕样式" }
         items[#items + 1] = { t = "slider", label = "大小",
             value = S.sub_size or 55, min = 24, max = 120,
+            -- 显示换算成百分比（55 点 = 100%）；内部仍是 mpv 点数，不改功能。
+            fmt = function(v)
+                return math.floor(v / 55 * 100 + 0.5) .. "%"
+            end,
             set = function(v) setnum("sub-font-size", v) end }
         items[#items + 1] = { t = "slider", label = "位置",
             value = S.sub_pos or 100, min = 0, max = 100,
@@ -1088,7 +1180,7 @@ local function build_menu(name)
         info_row("视频编码", vcodec)
         info_row("帧率", fps and string.format("%.3f fps", fps) or "—")
         info_row("视频码率",
-            vbr and string.format("%.1f Mbps", vbr / 1000) or "—")
+            vbr and string.format("%.1f Mbps", vbr / 1e6) or "—")
         info_row("音频编码", acodec)
         info_row("容器", getp("file-format", nil) or "—")
         info_row("文件大小", fmt_size(getp("file-size", nil)))
@@ -1115,25 +1207,48 @@ local MENU_ANCHOR = { speed = "speed", sub = "sub", audio = "audio",
 local function render_menu(ass, w, h, bar_top)
     local name = S.menu
     if not name then return end
+    if S.drawer then return end  -- 菜单与抽屉互斥（见 #13）
     local items = build_menu(name)
     if #items == 0 then return end
     local mw = name == "info" and 300 or 260
-    local mh = 8
-    for _, it in ipairs(items) do mh = mh + item_height(it) end
+    local sum_h = 0
+    for _, it in ipairs(items) do sum_h = sum_h + item_height(it) end
     local anchor = btn_rects[MENU_ANCHOR[name]]
     local mx = 8
     if anchor then mx = clamp(anchor.x0, 8, w - mw - 8) end
     local bottom = bar_top - 8
+    -- 限高 + 内部滚动（见 #15）：菜单再高也不盖控制条，超出的行翻页看。
+    local mh_full = 8 + sum_h
+    local mh = math.min(mh_full, bottom - 16)
+    if mh < 40 then mh = 40 end
     local my = bottom - mh
     if my < 8 then my = 8 end
+    local scrollable = mh_full > mh
+    local foot_h = scrollable and 30 or 0
+    local area_h = mh - 8 - foot_h
+    S.menu_scroll = clamp(S.menu_scroll or 0, 0, #items - 1)
+    -- 往下滚到底也要让最后一行露出来：尾巴不够一页时往回挪。
+    local function tail_h(from)
+        local t = 0
+        for i = from, #items do t = t + item_height(items[i]) end
+        return t
+    end
+    while S.menu_scroll > 0 and tail_h(S.menu_scroll + 1) < area_h do
+        S.menu_scroll = S.menu_scroll - 1
+    end
 
     draw_box(ass, mx - 1, my - 1, mx + mw + 1, my + mh + 1, 10, MENU_LINE, 1)
     draw_box(ass, mx, my, mx + mw, my + mh, 10, MENU_BG, 0.97)
 
     local y = my + 4
-    for idx, it in ipairs(items) do
+    local first_visible, last_visible = nil, nil
+    for idx = S.menu_scroll + 1, #items do
+        local it = items[idx]
         local ih = item_height(it)
+        if y + ih > my + 4 + area_h then break end
         local hid = "menu-" .. idx
+        if first_visible == nil then first_visible = idx end
+        last_visible = idx
         if it.t == "head" then
             draw_text(ass, mx + 12, y + 3, 11, TEXT_DIM, 1, it.label)
         elseif it.t == "sep" then
@@ -1176,8 +1291,9 @@ local function render_menu(ass, w, h, bar_top)
                 * (tx1 - tx0)
             draw_box(ass, tx0, cy - 2, fx, cy + 2, 2, GREEN, 1)
             draw_circle(ass, fx, cy, 5.5, WHITE, 1)
-            draw_text_r(ass, mx + mw - 10, y + 8, 12, TEXT_DIM, 1,
-                        tostring(math.floor(it.value + 0.5)))
+            local disp = it.fmt and it.fmt(it.value)
+                or tostring(math.floor(it.value + 0.5))
+            draw_text_r(ass, mx + mw - 10, y + 8, 12, TEXT_DIM, 1, disp)
             add_hit(hid, tx0 - 4, y, tx1 + 4, y + ih, "menu-slider", it)
         elseif it.t == "toggle" then
             if S.hover == hid then
@@ -1223,6 +1339,20 @@ local function render_menu(ass, w, h, bar_top)
         end
         y = y + ih
     end
+    -- 底部 ▲▼ 翻页（抽屉同款做法，一页 = 本次可见的行数）。
+    if scrollable then
+        local page = (last_visible or 0) - (first_visible or 1) + 1
+        if page < 1 then page = 1 end
+        local fy = my + mh - 28
+        local up_x, dn_x = mx + mw / 2 - 34, mx + mw / 2 + 6
+        draw_box(ass, up_x, fy, up_x + 28, fy + 24, 5, "2A2A2E", 1)
+        draw_text_c(ass, up_x + 14, fy + 4, 12, WHITE, 1, "▲")
+        draw_box(ass, dn_x, fy, dn_x + 28, fy + 24, 5, "2A2A2E", 1)
+        draw_text_c(ass, dn_x + 14, fy + 4, 12, WHITE, 1, "▼")
+        add_hit("menu-up", up_x, fy, up_x + 28, fy + 24, "menu-scroll", -page)
+        add_hit("menu-down", dn_x, fy, dn_x + 28, fy + 24, "menu-scroll",
+                page)
+    end
 end
 
 ----------------------------------------------------------------------
@@ -1236,7 +1366,10 @@ local function render_drawer(ass, w, h, bar_top)
     draw_box(ass, x0, y0, w, y1, 0, "121214", 0.96)
     draw_box(ass, x0, y0, x0 + 1, y1, 0, WHITE, 0.14)
 
-    draw_text(ass, x0 + 14, 14, 14, WHITE, 1, "播放列表", true)
+    -- 窄抽屉收起标题（见 #14）：dw < 212 时“随机”会盖住标题“列表”两字。
+    if dw >= 212 then
+        draw_text(ass, x0 + 14, 14, 14, WHITE, 1, "播放列表", true)
+    end
     -- 头部工具：随机 / 清空 / 关闭。
     local hx = w - 14
     local function head_btn(id, label, on, bw)
@@ -1253,9 +1386,15 @@ local function render_drawer(ass, w, h, bar_top)
         add_hit(id, bx, 10, bx + bw, 34, "drawer-btn", id)
         hx = hx - 6
     end
-    head_btn("drawer-close", "✕", false, 28)
-    head_btn("drawer-clear", "清空", false, 44)
-    head_btn("drawer-shuffle", "随机", S.shuffle, 44)
+    -- 按钮组共 128px：dw < 150 时只留关闭，否则溢出抽屉左边缘（见 #14）。
+    local close_w = math.min(28, dw - 8)
+    if close_w >= 16 then
+        head_btn("drawer-close", "✕", false, close_w)
+    end
+    if dw >= 150 then
+        head_btn("drawer-clear", "清空", false, 44)
+        head_btn("drawer-shuffle", "随机", S.shuffle, 44)
+    end
 
     local list_y = 48
     local row_h = 34
@@ -1297,13 +1436,22 @@ local function render_drawer(ass, w, h, bar_top)
         local num = is_cur and "▶" or tostring(i)
         draw_text(ass, x0 + 16, ry + 9, 12, is_cur and GREEN or TEXT_DIM, 1,
                   num, is_cur)
+        -- 已看完徽标（见 #22）：下标在 user-data/zydrive/done 数组里且不是
+        -- 当前行时，行尾画绿色“已看完”（原型 v3 同款，当前行不画）。
+        local show_done = not is_cur and S.done_idx
+            and S.done_idx[i - 1] == true
         local name_w = dw - 62 - (is_cur and 0 or 26)
+            - (show_done and 44 or 0)
         draw_text(ass, x0 + 40, ry + 9, 13, WHITE, 1,
                   truncate(it.title, name_w, 13))
+        if show_done then
+            draw_text_r(ass, w - 12, ry + 9, 11, GREEN, 1, "已看完")
+        end
         if not is_cur and S.hover == hid then
-            draw_text(ass, w - 28, ry + 9, 13, TEXT_DIM, 1, "✕")
-            add_hit("drawer-rm-" .. i, w - 32, ry + 4, w - 8, ry + row_h - 4,
-                    "drawer-rm", i - 1)
+            local rm_x = show_done and (w - 72) or (w - 28)
+            draw_text(ass, rm_x, ry + 9, 13, TEXT_DIM, 1, "✕")
+            add_hit("drawer-rm-" .. i, rm_x - 4, ry + 4, rm_x + 20,
+                    ry + row_h - 4, "drawer-rm", i - 1)
         end
         add_hit(hid, x0 + 6, ry, w - 6, ry + row_h - 2, "drawer-row", i - 1)
     end
@@ -1357,10 +1505,10 @@ local function on_click()
     if type(mpos) ~= "table" then return end
     local x, y = mpos.x, mpos.y
     if x == nil or y == nil then return end
+    local was_visible = S.visible
     wake()
     -- 控制条隐藏时，第一次点击只唤醒，不触发任何按钮。
-    if not S.visible then
-        S.visible = true
+    if not was_visible then
         render()
         return
     end
@@ -1420,6 +1568,8 @@ local function on_click()
             poll_props()
         elseif hit.kind == "drawer-scroll" then
             S.drawer_scroll = S.drawer_scroll + hit.data
+        elseif hit.kind == "menu-scroll" then
+            S.menu_scroll = math.max(0, (S.menu_scroll or 0) + hit.data)
         end
         render()
         return
@@ -1505,6 +1655,8 @@ mp.register_event("file-loaded", function()
     if RESUME_POS > 0 then
         toast("已从 " .. fmt_time(RESUME_POS) .. " 继续播放", 3)
     end
+    -- 只提示一次：同一会话内切集不再误报（见 #19）。
+    RESUME_POS = 0
     render()
 end)
 
@@ -1528,6 +1680,7 @@ local OBSERVED = {
     "playlist-pos", "track-list", "playlist", "chapter-list",
     "audio-device-list", "demuxer-cache-state",
     "user-data/zydrive/timer", "user-data/zydrive/timer-left",
+    "user-data/zydrive/done",
 }
 for _, prop in ipairs(OBSERVED) do
     mp.observe_property(prop, "native", function()

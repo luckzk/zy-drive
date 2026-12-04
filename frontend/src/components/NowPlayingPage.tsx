@@ -46,6 +46,7 @@ import {
   IconVolume,
   accentOf,
   hexA,
+  playlistItemArtistLine,
   trackArtistLine,
   trackTitle,
 } from './musicShared'
@@ -443,6 +444,7 @@ export default function NowPlayingPage({
               aria-label={liked ? '取消喜欢' : '喜欢'}
               aria-pressed={liked ?? false}
               title={liked ? '取消喜欢' : '喜欢'}
+              disabled={liked === null}
               onClick={toggleLike}
             >
               {liked ? '♥' : '♡'}
@@ -492,7 +494,7 @@ export default function NowPlayingPage({
               style={{ background: acc, boxShadow: `0 8px 22px ${hexA(acc, 0.5)}` }}
               onClick={togglePlay}
             >
-              {state.playing ? <IconPauseFill size={28} /> : <IconPlayFill size={30} />}
+              {state.playing ? <IconPauseFill size={28} /> : <IconPlayFill size={28} />}
             </button>
             <button type="button" className="music-ctl-btn" aria-label="下一首" onClick={() => void api.playerNext().catch(fail)}>
               <IconNextFill size={20} />
@@ -550,6 +552,17 @@ export default function NowPlayingPage({
             <button type="button" role="tab" aria-selected={tab === 'queue'} className={tab === 'queue' ? 'on' : ''} onClick={() => setTab('queue')}>
               待播 ({total})
             </button>
+            {tab === 'queue' && (
+              <button
+                type="button"
+                className="music-queue-clear"
+                disabled={total <= 1}
+                title="清空待播（保留正在播的）"
+                onClick={() => void api.playerClearPlaylist().catch(fail)}
+              >
+                清空
+              </button>
+            )}
           </div>
           {tab === 'lyrics' ? (
             <LyricsView lines={lyrics} position={state.position} onSeek={seekTo} />
@@ -606,7 +619,7 @@ export default function NowPlayingPage({
                     <DesignCoverMini title={item.name} accent={acc} />
                     <span className="music-queue-name">
                       <b>{item.name}</b>
-                      <span>{isCurrent ? artistLine : ''}</span>
+                      <span>{playlistItemArtistLine(item)}</span>
                     </span>
                     <span className="music-queue-dur">{item.duration > 0 ? formatClockSecs(item.duration) : '—'}</span>
                     {!isCurrent && (

@@ -219,11 +219,8 @@ func New(db *sql.DB, proxy *previewProxy, ...) *Service
 func (s *Service) Play(ctx, mountID, ref string, resume bool) error
 func (s *Service) Pause() / Resume() / Stop() error
 func (s *Service) Seek(seconds float64) error
-func (s *Service) SetSpeed(f float64) / SetVolume(v float64) / SetMuted(b bool) error
-func (s *Service) SelectSubtitle(id string) / SelectAudio(id string) error
-func (s *Service) SetSubtitleDelay(sec float64) / SetAudioDelay(sec float64) error
+func (s *Service) SetVolume(v float64) / SetMuted(b bool) error
 func (s *Service) Next() / Prev() / PlayIndex(n int) error
-func (s *Service) SetFullscreen(b bool) error
 func (s *Service) State() State // 位置、时长、暂停态、速度、音量、音轨/字幕表、播放列表、当前项
 // ipc.go — socket 读写、request_id 关联、事件分发、超时
 // subtitles.go — 列同目录字幕、下载到预览缓存、sub-add
@@ -232,7 +229,7 @@ func (s *Service) State() State // 位置、时长、暂停态、速度、音量
 // osc.lua — 自研 OSC 脚本（go:embed 内嵌；启动时写 $TMPDIR 交 --script；只画控制条与菜单，不抄 uosc 代码）
 ```
 
-DesktopService（internal/app/bind.go，参照 PreviewURL 的绑定方式）：`PlayerPlay(mountID, ref, resume)`、`PlayerPause/Resume/Stop`、`PlayerSeek`、`PlayerSetSpeed/Volume/Muted`、`PlayerSelectSubtitle/Audio`、`PlayerSetSubtitleDelay/AudioDelay`、`PlayerNext/Prev/PlayIndex`、`PlayerSetFullscreen`、`PlayerState`。
+DesktopService（internal/app/bind.go，参照 PreviewURL 的绑定方式）：`PlayerPlay(mountID, ref, resume)`、`PlayerPause/Resume/Stop`、`PlayerSeek`、`PlayerSetVolume/Muted`、`PlayerNext/Prev/PlayIndex`、`PlayerState`。
 
 前端（frontend/src/components/，新增）：`PlayerBar.tsx`、`PlayerPlaylist.tsx`；`previewShared.ts` 的视频扩展名集合复用；文件右键菜单与 PreviewOverlay/PreviewPane 加播放入口。
 

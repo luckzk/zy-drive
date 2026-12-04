@@ -175,18 +175,6 @@ func TestRealMpvPlaySeekPauseNext(t *testing.T) {
 		t.Fatalf("Resume: %v", err)
 	}
 	waitState(t, s, 5*time.Second, "playing again", func(st PlayerState) bool { return st.Playing })
-	// Video info from real mpv properties.
-	vi, err := s.VideoInfo()
-	if err != nil {
-		t.Fatalf("VideoInfo: %v", err)
-	}
-	t.Logf("video info: %+v", vi)
-	if vi.Resolution != "1280x720" {
-		t.Fatalf("VideoInfo.Resolution = %q, want 1280x720", vi.Resolution)
-	}
-	if vi.VideoCodec == "" || vi.FPS <= 0 {
-		t.Fatalf("VideoInfo = %+v, want a codec and fps", vi)
-	}
 	// Subtitle sidecar: test-ep01.srt must have been sub-add'ed.
 	waitState(t, s, 10*time.Second, "external subtitle listed", func(st PlayerState) bool {
 		for _, tr := range st.Subtitles {
@@ -203,19 +191,17 @@ func TestRealMpvPlaySeekPauseNext(t *testing.T) {
 	waitState(t, s, 10*time.Second, "ep02 playing", func(st PlayerState) bool {
 		return st.PlaylistPos == 1 && st.Name == "test-ep02.mp4" && st.Playing
 	})
-	// Screenshot: best effort under --vo=null (headless VO may
-	// refuse); record the outcome, do not fail on it.
-	if shot, err := s.Screenshot(); err != nil {
-		t.Logf("screenshot under --vo=null failed (headless VO?): %v", err)
-	} else {
-		t.Logf("screenshot: %s", shot)
-		_ = os.Remove(shot)
-	}
 	// Progress: seek to 10s of the 20s file and stop; the row
 	// must be written with a real duration (10s is under the
 	// 30s resume bar, so PlayerResumeInfo stays nil — the bar
 	// itself is covered by the fake-mpv test with a 120s
 	// duration).
+	// Wait until ep02 is actually playing (time-pos advancing)
+	// before seeking: a seek issued the instant the playlist
+	// flips can land before mpv is ready for it.
+	waitState(t, s, 10*time.Second, "ep02 position advancing", func(st PlayerState) bool {
+		return st.PlaylistPos == 1 && st.Position > 0.5
+	})
 	if err := s.Seek(10); err != nil {
 		t.Fatalf("Seek: %v", err)
 	}
@@ -385,6 +371,119 @@ func TestRealMpvAudio(t *testing.T) {
 	if out, _ := exec.Command("pgrep", "-f", fmt.Sprintf("zydrive-mpv-%d.sock", os.Getpid())).Output(); len(out) > 0 {
 		t.Fatalf("mpv still running after Stop: %s", out)
 	}
+}
+
+// TestRealMpvDoneUserDataAndBackfill is the user-data/done
+// contract (item 22-Go) plus the per-row backfill (item 10)
+// against real mpv 0.37: Play pushes [] for a fresh queue
+// (read back over a second IPC connection to the same
+// socket), a played-through song pushes [0], and each played
+// row carries its own tags — song02's tags differ from
+// song01's, so a mis-attribution would show.
+func TestRealMpvDoneUserDataAndBackfill(t *testing.T) {
+	dir := realMpvTestdata(t)
+	for _, f := range []string{"test-song01.mp3", "test-song02.mp3"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Skipf("test audio %s missing in %s: %v", f, dir, err)
+		}
+	}
+	db := openPlayerDB(t)
+	deps, _ := realDeps(t, dir, db)
+	s := NewWithOptions(deps, Options{ExtraArgs: []string{"--vo=null", "--ao=null"}})
+	defer s.Shutdown()
+
+	ctx := context.Background()
+	if err := s.PlayAudio(ctx, "m1", "test-song01.mp3", dir, false); err != nil {
+		t.Fatalf("PlayAudio: %v", err)
+	}
+	// Fresh queue: done is [] on mpv.
+	if got, err := getDoneProp(s); err != nil {
+		t.Fatalf("getDoneProp after Play: %v", err)
+	} else if len(got) != 0 {
+		t.Fatalf("user-data/zydrive/done after Play = %v, want []", got)
+	}
+	// Song01's row backfills with its own tags.
+	waitState(t, s, 15*time.Second, "song01 row backfilled", func(st PlayerState) bool {
+		return st.Active && st.Metadata != nil && len(st.Playlist) > 0 &&
+			st.Playlist[0].Artist == "测试歌手" && st.Playlist[0].Album == "测试专辑"
+	})
+	// Seek to 2s before the end: eof comes fast, then [0].
+	if err := s.Seek(68); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	waitState(t, s, 15*time.Second, "song01 done", func(st PlayerState) bool {
+		return len(st.Playlist) > 0 && st.Playlist[0].Done
+	})
+	if got := waitDoneProp(t, s, 10*time.Second, []int{0}); !equalInts(got, []int{0}) {
+		t.Fatalf("user-data/zydrive/done after eof = %v, want [0]", got)
+	}
+	// Song02 auto-plays with its own tags on its own row.
+	waitState(t, s, 15*time.Second, "song02 row backfilled", func(st PlayerState) bool {
+		return st.PlaylistPos == 1 && st.Metadata != nil && st.Metadata.Title == "测试歌曲二" &&
+			len(st.Playlist) > 1 && st.Playlist[1].Artist == "测试歌手二" && st.Playlist[1].Album == "测试专辑二"
+	})
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// getDoneProp reads user-data/zydrive/done back from the
+// running mpv over a second IPC connection to the same socket
+// (the service's own client never reads it — only Lua does).
+func getDoneProp(s *Service) ([]int, error) {
+	s.mu.Lock()
+	sock := s.sockPath
+	s.mu.Unlock()
+	c, err := dialIPC(sock, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	v, err := c.GetProperty("user-data/zydrive/done")
+	if err != nil {
+		return nil, err
+	}
+	arr, _ := v.([]any)
+	out := []int{}
+	for _, e := range arr {
+		if f, ok := asFloat(e); ok {
+			out = append(out, int(f))
+		}
+	}
+	return out, nil
+}
+
+// waitDoneProp polls the done property until it equals want
+// (the eof push is async — it leaves the event loop on a
+// goroutine — so the read-back races the waitState poll that
+// observes Done).
+func waitDoneProp(t *testing.T, s *Service, timeout time.Duration, want []int) []int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last []int
+	for time.Now().Before(deadline) {
+		got, err := getDoneProp(s)
+		if err == nil {
+			last = got
+			if equalInts(got, want) {
+				return got
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return last
+}
+
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // TestRealMpvVisualizer is the music visualizer (M2) against
