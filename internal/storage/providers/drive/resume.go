@@ -41,9 +41,12 @@ import (
 // again. The session is never aborted by this path.
 //
 // The session URI carries its own authorization (upload_id), so
-// requests to it carry NO Bearer header: there is no token to go
-// stale and no refresh-replay hazard (see sessionPUT). The URI is
-// a secret-equivalent capability URL: it lives only in
+// the session survives a token refresh: chunk PUTs run on
+// p.client, whose authTransport attaches the CURRENT Bearer on
+// every attempt (Google's resumable-upload docs send
+// Authorization on chunk PUTs), and a 401 refresh replays with
+// the fresh token instead of the stale one. The URI is a
+// secret-equivalent capability URL: it lives only in
 // Session.RemoteID, is never logged and never copied into
 // Session.Meta.
 //
@@ -107,9 +110,9 @@ func (p *Provider) resumeLock(ref string) func() {
 // error, because callers switch on the status code themselves
 // (200/201 = complete, 308 = accepted, 404/410 = session gone,
 // anything else = transient failure that keeps the session).
-// No Authorization header is attached — the session URI is
-// self-authorized (upload_id) — so a token refresh can never
-// misfire on a replayed request. Transport errors (network,
+// The request runs on p.client, so it carries the current Bearer
+// (authTransport attaches it per attempt) and a 401 refresh
+// replays with the fresh token. Transport errors (network,
 // 5xx after the client's retries, 429 give-up) come back as an
 // error: those are transient and the persisted session stays.
 func (p *Provider) sessionPUT(ctx context.Context, req *http.Request) (*http.Response, error) {

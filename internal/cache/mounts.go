@@ -124,6 +124,26 @@ func (db *DB) UpdateMountGroup(id, group string) error {
 	return err
 }
 
+// UpdateMountMeta changes only a mount row's display name and group:
+// the rename path (v0.65.0). Credentials, root and cached listings
+// are untouched — renaming never re-probes and never re-saves a
+// secret. When the group changes the mount is appended at the end
+// of the new group (same placement as UpdateMountGroup); otherwise
+// the position is untouched.
+func (db *DB) UpdateMountMeta(id, displayName, group string, groupChanged bool) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if groupChanged {
+		_, err := db.SQL.Exec(`UPDATE mounts SET display_name = ?, group_name = ?, sort_order = (
+			SELECT COALESCE(MAX(sort_order), -1) + 1 FROM mounts WHERE group_name = ?
+		), updated_at = ? WHERE id = ?`,
+			displayName, group, group, now, id)
+		return err
+	}
+	_, err := db.SQL.Exec(`UPDATE mounts SET display_name = ?, updated_at = ? WHERE id = ?`,
+		displayName, now, id)
+	return err
+}
+
 // MountOrder is one mount's (group, sort_order) assignment, as
 // written by the MoveMount renumbering.
 type MountOrder struct {

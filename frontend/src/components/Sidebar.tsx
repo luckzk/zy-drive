@@ -50,7 +50,7 @@ export default function Sidebar({
   onRefreshQuota,
   onMountsReordered,
   syncJobCount,
-  onRenameMount,
+  onToast,
   // v0.19.0：FUSE 挂载卷状态（App 每 2 秒轮询 GetMountStatus）。
   // 为 null 时（开发壳里没后端）卡片 meta 行只显示授权状态，
   // 不写挂载态。v0.26.0：挂载开关搬去设置页后，Sidebar 不再
@@ -92,9 +92,12 @@ export default function Sidebar({
   // v0.15.0：已保存同步任务数（Demo v8 .navitem .cnt）。0 时
   // 不渲染——绝不编一个数字。
   syncJobCount?: number
-  // v0.53.0：右键菜单里的“改名”——打开已有网盘的重新填写
-  // 凭证弹窗（名字就在里面改）。App 传 openReauth。
-  onRenameMount?: (m: Mount) => void
+  // v0.65.0：右键菜单里的“改名”——只改名字/分组的轻量弹窗
+  // （RenameMountDialog），不碰凭证。以前这里打开的是重新
+  // 填写凭证弹窗（名字就在里面改），改个名字也要重填账号
+  // 密码；现在改名直接调 UpdateMountMeta，换凭证走设置 →
+  // “重新授权”，两者分开。
+  onToast?: (message: string, tone?: 'ok' | 'error') => void
   volumeStatus?: VolumeStatus | null
   // v0.54.0: 进行中的传输数（running + queued），Agent 卡片
   // 有在跑任务时显示“在跑 N 个任务”。
@@ -127,6 +130,12 @@ export default function Sidebar({
   }, [menuOpen])
   const [renaming, setRenaming] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
+  // v0.65.0：网盘改名弹窗（名字 + 分组，不碰凭证）。
+  const [renamingMount, setRenamingMount] = useState<Mount | null>(null)
+  const [renameName, setRenameName] = useState('')
+  const [renameGroup, setRenameGroup] = useState('')
+  const [renameError, setRenameError] = useState<string | null>(null)
+  const [renameBusy, setRenameBusy] = useState(false)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [removingMount, setRemovingMount] = useState<string | null>(null)
   const [removingBusy, setRemovingBusy] = useState(false)
@@ -1251,18 +1260,21 @@ export default function Sidebar({
           >
             刷新容量
           </button>
-          {onRenameMount && (
-            <button
-              role="menuitem"
-              onClick={() => {
-                const m = menuMount.mount
-                setMenuMount(null)
-                onRenameMount(m)
-              }}
-            >
-              改名
-            </button>
-          )}
+          <button
+            role="menuitem"
+            onClick={() => {
+              const m = menuMount.mount
+              setMenuMount(null)
+              // v0.65.0：改名只改名字/分组，不碰凭证——开轻量
+              // 改名弹窗，不再打开重新填写凭证那套向导。
+              setRenamingMount(m)
+              setRenameName(m.displayName)
+              setRenameGroup(m.group ?? '')
+              setRenameError(null)
+            }}
+          >
+            改名
+          </button>
           <button
             role="menuitem"
             onClick={() => {
@@ -1290,7 +1302,132 @@ export default function Sidebar({
           </button>
         </div>
       )}
+      {/* v0.65.0：网盘改名弹窗——只改名字/分组，不碰凭证；
+          凭证不动，所以会话失效的盘也能改名。 */}
+      {renamingMount && (
+        <RenameMountDialog
+          mount={renamingMount}
+          groups={Array.from(new Set(mounts.map((m) => m.group ?? '').filter((g) => g !== '')))}
+          initialName={renameName}
+          initialGroup={renameGroup}
+          error={renameError}
+          busy={renameBusy}
+          onNameChange={(v) => {
+            setRenameName(v)
+            setRenameError(null)
+          }}
+          onGroupChange={(v) => {
+            setRenameGroup(v)
+            setRenameError(null)
+          }}
+          onClose={() => {
+            if (!renameBusy) setRenamingMount(null)
+          }}
+          onConfirm={async () => {
+            const name = renameName.trim()
+            if (!name) {
+              setRenameError('请给网盘起个名字。')
+              return
+            }
+            setRenameBusy(true)
+            setRenameError(null)
+            try {
+              await api.updateMountMeta(renamingMount.id, name, renameGroup.trim())
+              setRenamingMount(null)
+              onGroupsChanged()
+              onToast?.(`已把网盘改名为“${name}”。`)
+            } catch (e) {
+              setRenameError(friendlyError(e))
+            } finally {
+              setRenameBusy(false)
+            }
+          }}
+        />
+      )}
     </aside>
+  )
+}
+
+// RenameMountDialog — 网盘改名弹窗（v0.65.0）。只改名字和
+// 分组，不碰凭证：保存直接调 UpdateMountMeta，不校验、不要求
+// 填账号密码；已保存的凭证原样保留。分组用文本输入 + 已有分组
+// 的 datalist 提示，留空就是“未分组”。错误留在行内 error-box，
+// 成功走右上角 Toast（调用方负责）。
+function RenameMountDialog({
+  mount,
+  groups,
+  initialName,
+  initialGroup,
+  error,
+  busy,
+  onNameChange,
+  onGroupChange,
+  onClose,
+  onConfirm,
+}: {
+  mount: Mount
+  groups: string[]
+  initialName: string
+  initialGroup: string
+  error: string | null
+  busy: boolean
+  onNameChange: (v: string) => void
+  onGroupChange: (v: string) => void
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  const [closing, requestClose] = useClosing(onClose)
+  const unchanged = initialName.trim() === mount.displayName && initialGroup.trim() === (mount.group ?? '')
+  return (
+    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+      <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <h1>改名：{mount.displayName}</h1>
+        <p className="muted" style={{ margin: '0 0 12px' }}>
+          只改名字和分组，账号密码不动，不用重新填写凭证。
+        </p>
+        <div className="field">
+          <label>名字</label>
+          <input
+            className="input"
+            value={initialName}
+            autoFocus
+            onChange={(e) => onNameChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') onConfirm()
+              if (e.key === 'Escape') requestClose()
+            }}
+          />
+        </div>
+        <div className="field">
+          <label>分组</label>
+          <input
+            className="input"
+            list="zydrive-rename-groups"
+            placeholder="未分组"
+            value={initialGroup}
+            onChange={(e) => onGroupChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') onConfirm()
+              if (e.key === 'Escape') requestClose()
+            }}
+          />
+          <datalist id="zydrive-rename-groups">
+            {groups.map((g) => (
+              <option key={g} value={g} />
+            ))}
+          </datalist>
+        </div>
+        {error && <div className="error-box">{error}</div>}
+        <div className="dialog-actions">
+          <button className="btn" disabled={busy} onClick={requestClose}>
+            取消
+          </button>
+          <button className="btn-primary" disabled={busy || !initialName.trim() || unchanged} onClick={onConfirm}>
+            保存
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/netproxy"
 	"github.com/luckzk/zy-drive/internal/storage"
 	shttp "github.com/luckzk/zy-drive/internal/storage/http"
 	"github.com/luckzk/zy-drive/internal/storage/oauth"
@@ -117,17 +118,62 @@ func newWithBases(cfg storage.Config, apiBase, contentBase string) (*Provider, e
 	}, refresher)
 	p := &Provider{apiBase: strings.TrimSuffix(apiBase, "/"), contentBase: strings.TrimSuffix(contentBase, "/"), tokens: ts,
 		mountID: cfg.MountID, store: cfg.ResumeStore, resumeLocks: map[string]*sync.Mutex{}}
+	// The Authorization header is attached by the transport on
+	// EVERY attempt, not when the request is built: after a 401
+	// the shared client refreshes the token once and replays the
+	// request, and the replay must carry the NEW token — a header
+	// baked in at build time would replay the stale one and 401
+	// again (2026-12-04: Quota 401d on every poll even though
+	// the refresh itself succeeded). Same pattern as the
+	// OneDrive / Drime / Box drivers.
 	p.client = shttp.NewWithProxy(nil, cfg.Proxy)
-	p.client.OnAuthExpired = func(ctx context.Context) error {
-		_, err := ts.Refresh(ctx)
-		return err
+	p.client.HTTP = &http.Client{
+		Timeout:   120 * time.Second,
+		Transport: authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts},
+	}
+	// Refresh only when a refresher exists: without a stored
+	// refresh token there is nothing to refresh with, and the
+	// live 401 must reach the caller (so the app layer can map
+	// it to "re-authorise") instead of a bogus "token refresh
+	// failed: no refresher configured" masking it.
+	if refresher != nil {
+		p.client.OnAuthExpired = func(ctx context.Context) error {
+			_, err := ts.Refresh(ctx)
+			if err != nil && oauth.RefreshRejected(err) {
+				// The stored grant is dead (invalid_grant and
+				// friends): only a fresh login revives this
+				// mount. The typed marker lets the app layer
+				// flip it to "needs re-authorisation".
+				return fmt.Errorf("%w: %w", storage.ErrSessionExpired, err)
+			}
+			return err
+		}
 	}
 	// v0.47.0: the OpenRead body stream runs on downloadClient
-	// (no total timeout); see the field comment.
+	// (no total timeout); see the field comment. Same
+	// per-attempt auth transport as the API client.
 	p.downloadClient = shttp.NewWithProxy(nil, cfg.Proxy)
 	p.downloadClient.HTTP.Timeout = 0
+	p.downloadClient.HTTP.Transport = authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts}
 	p.downloadClient.OnAuthExpired = p.client.OnAuthExpired
 	return p, nil
+}
+
+// authTransport attaches the Bearer token on every attempt, so a
+// retried request (after a 401 refresh) carries the fresh token.
+type authTransport struct {
+	base   http.RoundTripper
+	tokens *oauth.TokenSource
+}
+
+func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	token, err := t.tokens.Token(req.Context())
+	if err != nil {
+		return nil, err
+	}
+	req2 := req.Clone(req.Context())
+	req2.Header.Set("Authorization", "Bearer "+token)
+	return t.base.RoundTrip(req2)
 }
 
 // Caps declares Dropbox capabilities.
@@ -241,15 +287,14 @@ func (p *Provider) rpc(ctx context.Context, op, endpoint string, arg any, out an
 		// for get_space_usage / get_current_account.
 		buf.WriteString("null")
 	}
-	token, err := p.tokens.Token(ctx)
-	if err != nil {
-		return p.wrap(op, err)
-	}
+	// The Authorization header is attached by authTransport on
+	// every attempt (see newWithBases), not here: a header baked
+	// in at build time would replay the stale token after a 401
+	// refresh.
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.apiBase+endpoint, &buf)
 	if err != nil {
 		return p.wrap(op, err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(ctx, req)
 	if err != nil {
@@ -268,12 +313,10 @@ func (p *Provider) rpc(ctx context.Context, op, endpoint string, arg any, out an
 }
 
 // contentArg builds a content-endpoint request with a Dropbox-API-Arg header.
+// The Authorization header is attached by authTransport on every
+// attempt (see newWithBases), not here.
 func (p *Provider) contentReq(ctx context.Context, method, endpoint string, arg any, body io.Reader) (*http.Request, error) {
 	argJSON, err := json.Marshal(arg)
-	if err != nil {
-		return nil, err
-	}
-	token, err := p.tokens.Token(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +324,6 @@ func (p *Provider) contentReq(ctx context.Context, method, endpoint string, arg 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Dropbox-API-Arg", string(argJSON))
 	return req, nil
 }

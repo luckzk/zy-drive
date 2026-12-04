@@ -155,6 +155,9 @@ export function mountStatusLabel(s: string, provider?: string): string {
     case 'auth_expired':
       // v0.52.0: 密钥类盘没有 OAuth 授权流程，"需要重新授权"
       // 会把人带偏——它们要的是重新填凭证。
+      // 天翼云盘走扫码登录：会话过期要的是重新扫码，不是
+      // 重新填凭证也不是 OAuth 授权（2026-12-04 会话失效）。
+      if (provider === 'cloud189') return '需要重新扫码'
       return provider !== undefined && !isOAuthProvider(provider) ? '凭证失效' : '需要重新授权'
     case 'offline':
       return '离线'

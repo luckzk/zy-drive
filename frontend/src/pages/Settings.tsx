@@ -1929,8 +1929,8 @@ export default function SettingsPage({
               )}
               <button
                 className="icon-btn"
-                title={isOAuthProvider(m.provider) ? '重新授权' : '重新填写凭证'}
-                aria-label={isOAuthProvider(m.provider) ? '重新授权' : '重新填写凭证'}
+                title={isOAuthProvider(m.provider) ? '重新授权' : m.provider === 'cloud189' ? '重新扫码' : '重新填写凭证'}
+                aria-label={isOAuthProvider(m.provider) ? '重新授权' : m.provider === 'cloud189' ? '重新扫码' : '重新填写凭证'}
                 onClick={() => {
                   setReauthTarget(m)
                   onReauth(m)

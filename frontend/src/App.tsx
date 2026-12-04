@@ -820,9 +820,7 @@ export default function App() {
           onAddMount={() => setShowAddMount(true)}
           onRemoveMount={() => void loadMounts()}
           onRefreshQuota={() => void loadQuotas()}
-          // v0.53.0：网盘卡片右键菜单里的“改名”——复用重新授权
-          // 对话框（它本来就能改名字/分组）。
-          onRenameMount={openReauth}
+          onToast={pushToast}
           // v0.11.0：拖拽排序松手时先乐观更新本地顺序（Sidebar
           // 内部算好新数组直接 setMounts），再调后端确认。
           onMountsReordered={(next) => setMounts(next)}

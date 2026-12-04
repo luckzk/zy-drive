@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -870,6 +871,133 @@ func (a *App) UpdateMountRoot(ctx context.Context, id, bucket, prefix string) (*
 	return &m, nil
 }
 
+// credentialsEmpty reports whether the input carries no NEW
+// credentials for its provider. Empty means "keep the stored
+// ones", never "clear them": only a fully supplied replacement
+// counts as a credential change. A half-filled form (new MEGA
+// email, no password) is NOT empty — it takes the normal path
+// and fails validation, so a half replacement can never silently
+// keep the old account while the user thinks they switched.
+func credentialsEmpty(in AddMountInput) bool {
+	switch in.Provider {
+	case domain.ProviderS3:
+		return strings.TrimSpace(in.AccessKey) == "" && strings.TrimSpace(in.SecretKey) == ""
+	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderDrime:
+		return strings.TrimSpace(in.AccessToken) == "" && strings.TrimSpace(in.RefreshToken) == ""
+	case domain.ProviderMega:
+		return strings.TrimSpace(in.MegaEmail) == "" && strings.TrimSpace(in.MegaPassword) == ""
+	case domain.ProviderCloud189:
+		// 189 hands a fresh login in with the loginID; no
+		// loginID means no new session was produced.
+		return strings.TrimSpace(in.Cloud189LoginID) == ""
+	default:
+		return true
+	}
+}
+
+// updateMountCredentialsKeepCreds is the UpdateMountCredentials
+// path for an edit that carries no new credentials (v0.65.0:
+// rename-only saves used to fail here because mountConfig
+// demanded fresh credentials). The stored credentials are
+// re-used to build the provider and probe the root; the stored
+// secret blob is left exactly as it was — only the name/group/
+// proxy and the health fields change. A failed probe (dead or
+// expired stored session) changes nothing and the error tells
+// the user to re-enter credentials; the mount keeps working with
+// the old ones until they do. The 189 rotation stash is merged
+// the same way the normal path does, so a session rotated during
+// the probe is not lost.
+func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in AddMountInput) (*domain.Mount, error) {
+	h, ok := a.Mount(id)
+	if !ok {
+		return nil, fmt.Errorf("app: unknown mount %q", id)
+	}
+	cfgMap, err := a.persistedConfig(id)
+	if err != nil {
+		return nil, err
+	}
+	// The wizard prefills the proxy from the mount, so the input
+	// value is the user's choice even when it is "" (follow the
+	// global setting) — apply it to the stored config copy
+	// before rebuilding, so a proxy change in the same edit
+	// takes effect. Every other driver field comes from the
+	// stored row: the input's bucket/prefix/workspace are empty
+	// in re-auth mode (never prefilled), and an empty value
+	// must never clobber the stored root.
+	if proxyRef := strings.TrimSpace(in.ProxyRef); proxyRef != cfgMap["proxy_ref"] {
+		cfgMap = maps.Clone(cfgMap)
+		cfgMap["proxy_ref"] = proxyRef
+	}
+	cfg, creds, found, err := a.storedConfig(id, cfgMap)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("app: 这个网盘没有保存的凭证，请重新填写凭证后再保存")
+	}
+	p, err := a.Registry.New(in.Provider, cfg)
+	if err != nil {
+		if errors.Is(err, storage.ErrSessionExpired) {
+			return nil, fmt.Errorf("app: 保存的会话已过期，请重新填写凭证后再保存")
+		}
+		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
+	}
+	verified := false
+	if in.SkipProbe {
+		verified = a.testedRecently(in.Provider, cfg, creds)
+	} else {
+		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := probeRoot(probeCtx, p); err != nil {
+			log.Printf("accounts: keep-creds probe provider=%s: %v", in.Provider, err)
+			return nil, humanProbeError(in.Provider, err)
+		}
+		verified = true
+	}
+	// Copy-on-write: the shared *domain.Mount is never mutated
+	// in place. Root/labels stay exactly as stored — the input
+	// carries no root for this path.
+	m := *h.Mount
+	if name := strings.TrimSpace(in.DisplayName); name != "" {
+		m.DisplayName = name
+	}
+	m.Group = strings.TrimSpace(in.Group)
+	m.ProxyRef = strings.TrimSpace(in.ProxyRef)
+	m.Caps = p.Caps()
+	m.Status = domain.MountOK
+	m.LoadError = ""
+	m.Verified = verified
+	m.UpdatedAt = time.Now().UTC()
+	if a.DB != nil {
+		// 189: a session rotated during the probe must be
+		// persisted, like the normal path does; every other
+		// provider keeps the old blob untouched.
+		if in.Provider == domain.ProviderCloud189 {
+			if u, ok := a.takeCloud189SessionUpdate(id); ok {
+				mergeCloud189SessionUpdate(&creds, u)
+				plain, err := json.Marshal(creds)
+				if err != nil {
+					return nil, fmt.Errorf("app: 重新授权：%w", err)
+				}
+				ct, err := a.secrets.Encrypt(plain)
+				if err != nil {
+					return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
+				}
+				if err := a.DB.SaveMountAndSecret(&m, cfgMap, secretIDFor(id), ct); err != nil {
+					return nil, err
+				}
+				a.setHandle(id, MountHandle{Mount: &m, Provider: p})
+				return &m, nil
+			}
+		}
+		if err := a.DB.SaveMount(&m, cfgMap); err != nil {
+			return nil, err
+		}
+	}
+	a.setHandle(id, MountHandle{Mount: &m, Provider: p})
+	return &m, nil
+}
+
 // UpdateMountCredentials re-authorizes an existing mount IN PLACE
 // (V0.9.0, item 3): when a token expires or the user switches
 // accounts, the new credentials are validated and probed first; only
@@ -886,6 +1014,12 @@ func (a *App) UpdateMountRoot(ctx context.Context, id, bucket, prefix string) (*
 // name/group in the input is applied. For S3 the bucket/prefix in
 // the input also take effect (re-auth doubles as a root change);
 // for Drime the workspace id in the input takes effect.
+//
+// v0.65.0: an input with NO new credentials no longer fails
+// validation — it takes the keep-credentials path above
+// (updateMountCredentialsKeepCreds), which re-probes with the
+// stored credentials and only updates name/group/proxy. Renaming
+// a mount never demands re-typing a password again.
 func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMountInput) (*domain.Mount, error) {
 	h, ok := a.Mount(id)
 	if !ok {
@@ -899,6 +1033,10 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	}
 	if a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
+	}
+	// No new credentials in the input: keep the stored ones.
+	if credentialsEmpty(in) {
+		return a.updateMountCredentialsKeepCreds(ctx, id, in)
 	}
 	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
@@ -1051,6 +1189,58 @@ func (a *App) UpdateMountGroup(id, group string) error {
 		return a.DB.UpdateMountGroup(id, group)
 	}
 	return nil
+}
+
+// UpdateMountMeta renames a mount and/or moves it to another group
+// (v0.65.0, the rename-only path): name + group only, no
+// credential is read, written or validated, no probe runs, and the
+// cached listings/cursors survive — renaming is a metadata edit,
+// not a re-authorization. A mount whose session expired can still
+// be renamed; re-entering credentials stays a separate, explicit
+// step (Settings → 重新授权). Changing the group appends the mount
+// at the end of the new group, like UpdateMountGroup; changing
+// nothing is a no-op. The returned mount is the updated row.
+func (a *App) UpdateMountMeta(id, displayName, group string) (*domain.Mount, error) {
+	name := strings.TrimSpace(displayName)
+	if name == "" {
+		return nil, fmt.Errorf("app: 请给网盘起个名字")
+	}
+	h, ok := a.Mount(id)
+	if !ok {
+		return nil, fmt.Errorf("app: unknown mount %q", id)
+	}
+	group = strings.TrimSpace(group)
+	if name == h.Mount.DisplayName && group == h.Mount.Group {
+		return h.Mount, nil
+	}
+	// Copy-on-write under the write lock (see UpdateMountGroup):
+	// the group/slot computation and the swap are one critical
+	// section, so two concurrent moves cannot take the same slot.
+	groupChanged := group != h.Mount.Group
+	a.mountsMu.Lock()
+	sortOrder := h.Mount.SortOrder
+	if groupChanged {
+		sortOrder = -1
+		for _, h2 := range a.mounts {
+			if h2.Mount.Group == group && h2.Mount.SortOrder > sortOrder {
+				sortOrder = h2.Mount.SortOrder
+			}
+		}
+		sortOrder++
+	}
+	m := *h.Mount
+	m.DisplayName = name
+	m.Group = group
+	m.SortOrder = sortOrder
+	m.UpdatedAt = time.Now().UTC()
+	a.mounts[id] = MountHandle{Mount: &m, Provider: h.Provider}
+	a.mountsMu.Unlock()
+	if a.DB != nil {
+		if err := a.DB.UpdateMountMeta(id, name, group, groupChanged); err != nil {
+			return nil, err
+		}
+	}
+	return &m, nil
 }
 
 // MoveMount moves a mount to the index-th position of group
@@ -1292,19 +1482,18 @@ func (a *App) testedRecently(provider domain.ProviderKind, cfg storage.Config, c
 	return ok && time.Since(at) <= 5*time.Minute
 }
 
-// buildSavedMountProvider rebuilds a saved mount's provider from a
-// config map (persisted non-secret config, optionally with keys
-// overridden by the caller) plus the decrypted credentials, and
-// probes the root. It is the rebuild path TestMount and
-// UpdateMountProxy share: the caller swaps the live handle only on
-// success, so a failed rebuild leaves the old provider untouched.
-// The mount's own proxy (cfgMap["proxy_ref"], v0.18.0) is resolved
-// into cfg.Proxy here, so the rebuilt driver — and its token
-// refresher — travel through the mount's proxy.
-func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map[string]string) (storage.Provider, error) {
+// storedConfig rebuilds the driver config for a SAVED mount from
+// its persisted non-secret config map plus the decrypted credential
+// blob — the same assembly LoadMounts uses at startup (see
+// buildPersistedMount). found is false when the mount has no secret
+// row (local mounts, or a row saved before secrets existed). The
+// caller decides whether to probe: TestMount and UpdateMountProxy
+// probe through buildSavedMountProvider, the UpdateMountCredentials
+// keep-credentials path probes with the stored session itself.
+func (a *App) storedConfig(id string, cfgMap map[string]string) (storage.Config, mountCredentials, bool, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return storage.Config{}, mountCredentials{}, false, fmt.Errorf("app: unknown mount %q", id)
 	}
 	cfg := storage.Config{
 		Endpoint: cfgMap["endpoint"],
@@ -1313,10 +1502,13 @@ func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map
 	}
 	cfg.Proxy = a.resolveMountProxyConfig(cfgMap["proxy_ref"])
 	a.mountRuntime(&cfg, id, h.Mount.Provider)
+	var creds mountCredentials
+	found := false
 	if a.secrets != nil {
-		creds, found, err := a.decryptMountCreds(h.Mount.AccountID)
+		var err error
+		creds, found, err = a.decryptMountCreds(h.Mount.AccountID)
 		if err != nil {
-			return nil, fmt.Errorf("app: 读保存的凭证失败：%w", err)
+			return cfg, creds, false, fmt.Errorf("app: 读保存的凭证失败：%w", err)
 		}
 		if found {
 			cfg.AccessKey = creds.AccessKey
@@ -1347,6 +1539,27 @@ func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map
 				cfg.Extra["cloud189_user_finger"] = creds.Cloud189UserFinger
 			}
 		}
+	}
+	return cfg, creds, found, nil
+}
+
+// buildSavedMountProvider rebuilds a saved mount's provider from a
+// config map (persisted non-secret config, optionally with keys
+// overridden by the caller) plus the decrypted credentials, and
+// probes the root. It is the rebuild path TestMount and
+// UpdateMountProxy share: the caller swaps the live handle only on
+// success, so a failed rebuild leaves the old provider untouched.
+// The mount's own proxy (cfgMap["proxy_ref"], v0.18.0) is resolved
+// into cfg.Proxy here, so the rebuilt driver — and its token
+// refresher — travel through the mount's proxy.
+func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map[string]string) (storage.Provider, error) {
+	h, ok := a.Mount(id)
+	if !ok {
+		return nil, fmt.Errorf("app: unknown mount %q", id)
+	}
+	cfg, _, _, err := a.storedConfig(id, cfgMap)
+	if err != nil {
+		return nil, err
 	}
 	p, err := a.Registry.New(h.Mount.Provider, cfg)
 	if err != nil {

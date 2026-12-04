@@ -1482,3 +1482,125 @@ func TestOpenReadDownloadFlowsThroughDownloadClient(t *testing.T) {
 		t.Fatalf("slow body read with a 50ms download timeout: got err %v, want a Client.Timeout error", err)
 	}
 }
+
+// --- 2026-12-04 401 / replay regression tests ---
+//
+// The user's log showed Drive Quota and List both failing with
+// "http: request body is not replayable, cannot retry". Both are
+// GETs built with a nil body: the shared client tried to replay
+// the request after the 401 refresh and replay() errored whenever
+// GetBody was nil — even when there was no body at all. The
+// dedicated handler below only accepts the refreshed token, so a
+// retry that replays the stale Bearer fails exactly like live.
+
+// authEnforcingDrive is a minimal Drive-shaped server for the
+// 401 tests: /drive/v3/about (Quota) and /drive/v3/files (List)
+// answer 401 unless the call carries the refreshed token;
+// /oauth2/token mints it (or rejects the refresh when tokenErr
+// is set). auth records every Authorization header seen, in
+// order, per endpoint.
+type authEnforcingDrive struct {
+	tokenErr  string
+	aboutAuth []string
+	filesAuth []string
+}
+
+func (m *authEnforcingDrive) handler(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/oauth2/token":
+		if m.tokenErr != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]any{"error": m.tokenErr, "error_description": "refresh token is dead"})
+			return
+		}
+		writeJSON(w, map[string]any{"access_token": "new-access-token", "token_type": "bearer", "expires_in": 3600})
+	case "/drive/v3/about":
+		m.aboutAuth = append(m.aboutAuth, r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer new-access-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid credentials","code":401}}`))
+			return
+		}
+		writeJSON(w, map[string]any{"storageQuota": map[string]any{"limit": "1099511627776", "usage": "123456789"}})
+	case "/drive/v3/files":
+		m.filesAuth = append(m.filesAuth, r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer new-access-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid credentials","code":401}}`))
+			return
+		}
+		writeJSON(w, map[string]any{"files": []any{}})
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func newAuthEnforcingDriveProvider(t *testing.T, mock *authEnforcingDrive) (*Provider, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(mock.handler))
+	p, err := newWithBases(storage.Config{Token: "stale-token", Extra: map[string]string{
+		"refresh_token": "test-refresh", "token_url": srv.URL + "/oauth2/token", "client_id": "x",
+	}}, srv.URL, srv.URL)
+	if err != nil {
+		srv.Close()
+		t.Fatalf("newWithBases: %v", err)
+	}
+	return p, srv
+}
+
+// TestDriveQuotaRetriesBodylessGetAfter401: Quota is a GET with a
+// nil body — the exact call the user saw fail. It must refresh
+// once and retry with the new token, not die in replay().
+func TestDriveQuotaRetriesBodylessGetAfter401(t *testing.T) {
+	mock := &authEnforcingDrive{}
+	p, srv := newAuthEnforcingDriveProvider(t, mock)
+	defer srv.Close()
+	qs := any(p).(storage.QuotaSource)
+	used, total, err := qs.Quota(t.Context())
+	if err != nil {
+		t.Fatalf("Quota after refresh: %v (want the bodyless GET retried with the new token)", err)
+	}
+	if used != 123456789 || total != 1099511627776 {
+		t.Fatalf("Quota: got used=%d total=%d, want 123456789 / 1099511627776", used, total)
+	}
+	if len(mock.aboutAuth) != 2 || mock.aboutAuth[0] != "Bearer stale-token" || mock.aboutAuth[1] != "Bearer new-access-token" {
+		t.Fatalf("Quota attempts: got %v, want [stale-token, new-access-token]", mock.aboutAuth)
+	}
+}
+
+// TestDriveListRetriesBodylessGetAfter401: List is the other
+// bodyless GET the user saw fail ("drive.List: http: request
+// body is not replayable"). Same chain as Quota, through
+// resolve (root, no API call) + listChildren.
+func TestDriveListRetriesBodylessGetAfter401(t *testing.T) {
+	mock := &authEnforcingDrive{}
+	p, srv := newAuthEnforcingDriveProvider(t, mock)
+	defer srv.Close()
+	nodes, err := p.List(t.Context(), "")
+	if err != nil {
+		t.Fatalf("List after refresh: %v (want the bodyless GET retried with the new token)", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("List: got %d nodes, want 0 (empty root)", len(nodes))
+	}
+	if len(mock.filesAuth) != 2 || mock.filesAuth[0] != "Bearer stale-token" || mock.filesAuth[1] != "Bearer new-access-token" {
+		t.Fatalf("List attempts: got %v, want [stale-token, new-access-token]", mock.filesAuth)
+	}
+}
+
+// TestDriveRefreshFailureIsSessionExpired: a dead refresh token
+// (invalid_grant) must surface as storage.ErrSessionExpired so
+// the app layer can flip the mount to "needs re-authorisation".
+func TestDriveRefreshFailureIsSessionExpired(t *testing.T) {
+	mock := &authEnforcingDrive{tokenErr: "invalid_grant"}
+	p, srv := newAuthEnforcingDriveProvider(t, mock)
+	defer srv.Close()
+	qs := any(p).(storage.QuotaSource)
+	_, _, err := qs.Quota(t.Context())
+	if err == nil {
+		t.Fatal("Quota with a dead refresh token must fail")
+	}
+	if !errors.Is(err, storage.ErrSessionExpired) {
+		t.Fatalf("Quota error: %v — want it to wrap storage.ErrSessionExpired (dead refresh token = re-authorise)", err)
+	}
+}

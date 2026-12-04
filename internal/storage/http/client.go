@@ -104,7 +104,8 @@ func NewWithProxy(policy *RetryPolicy, proxy netproxy.Config) *Client {
 }
 
 // Do executes req with retry discipline. The request body must be
-// replayable (GetBody set, or a bytes.Reader) for retries to work.
+// replayable (GetBody set, or a bytes.Reader) for retries to work;
+// a request with no body needs no replay and retries as-is.
 func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, error) {
 	var lastErr error
 	retries429 := 0
@@ -197,8 +198,17 @@ func (c *Client) backoff(attempt int) time.Duration {
 	return time.Duration(d)
 }
 
-// replay resets the request body for the next attempt.
+// replay resets the request body for the next attempt. A request
+// with no body (a bodyless GET, like Drive Quota/List) has
+// nothing to replay — GetBody is nil for it, and that must not
+// fail the retry (2026-12-04: Drive Quota/List died here with
+// "request body is not replayable, cannot retry" on every 401
+// refresh). A request WITH a body but no GetBody (a one-shot
+// stream) still cannot be retried, and still errors.
 func (c *Client) replay(req *http.Request) error {
+	if req.Body == nil || req.Body == http.NoBody {
+		return nil
+	}
 	if req.GetBody == nil {
 		return errors.New("http: request body is not replayable, cannot retry")
 	}

@@ -2479,6 +2479,13 @@ export const DesktopService = {
   /** UpdateMountGroup changes a mount's sidebar group. */
   updateMountGroup: bind<[string, string], void>("DesktopService.UpdateMountGroup", (id: string, group: string) => [id, group]),
   /**
+   * UpdateMountMeta renames a mount and/or moves it to another group
+   * (v0.65.0): name + group only — no credential is read, written or
+   * validated, no probe runs. The rename-only path, so renaming a
+   * mount never asks for its password again.
+   */
+  updateMountMeta: bind<[string, string, string], Mount | null>("DesktopService.UpdateMountMeta", (id: string, displayName: string, group: string) => [id, displayName, group]),
+  /**
    * UpdateMountProxy changes one mount's proxy choice and rebuilds
    * its provider through the new proxy (v0.18.0). proxyRef is "",
    * "direct", or an existing proxy-list id.

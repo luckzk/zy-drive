@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,6 +54,19 @@ type mockFS struct {
 	quotaStatus int
 	quotaErr    string
 	quotaBody   string
+	// 401-refresh controls (2026-12-04): quotaRequireFresh makes
+	// get_space_usage answer 401 expired_access_token unless the
+	// call carries the refreshed token — the live server only
+	// accepts the new token, so a retry that replays the stale
+	// Bearer must fail exactly like the user's log. quotaAuth
+	// records the Authorization header of every Quota call, in
+	// order, so the test can pin which token each attempt sent.
+	// tokenErr makes the mock token endpoint reject the refresh
+	// with that OAuth error (e.g. invalid_grant: a dead refresh
+	// token that only a fresh login can revive).
+	quotaRequireFresh bool
+	quotaAuth         []string
+	tokenErr          string
 	// shared records the link create_shared_link_with_settings
 	// minted per path, so a second Share of the same file
 	// answers 409 shared_link_already_exists like Dropbox.
@@ -556,6 +570,11 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"link": "https://dl.dropboxusercontent.com/s/tmp"})
 	case "/2/users/get_space_usage":
 		m.quotaBody = rawBody
+		m.quotaAuth = append(m.quotaAuth, r.Header.Get("Authorization"))
+		if m.quotaRequireFresh && r.Header.Get("Authorization") != "Bearer new-access-token" {
+			writeErr(w, http.StatusUnauthorized, "expired_access_token/")
+			return
+		}
 		if m.quotaStatus != 0 {
 			writeErr(w, m.quotaStatus, m.quotaErr)
 			return
@@ -566,6 +585,11 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"used": 123456789, "allocation": map[string]any{"allocated": 2147483648, ".tag": "individual"}})
 	case "/oauth2/token":
+		if m.tokenErr != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]any{"error": m.tokenErr, "error_description": "refresh token is dead"})
+			return
+		}
 		writeJSON(w, map[string]any{"access_token": "new-access-token", "token_type": "bearer", "expires_in": 14400})
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -1137,5 +1161,97 @@ func TestOpenReadDownloadFlowsThroughDownloadClient(t *testing.T) {
 	_, err = p.OpenRead(ctx, "slow.txt")
 	if err == nil || !strings.Contains(err.Error(), "Client.Timeout") {
 		t.Fatalf("slow body read with a 50ms download timeout: got err %v, want a Client.Timeout error", err)
+	}
+}
+
+// TestDropboxQuotaExpiredAccessTokenRefreshesAndRetries (2026-12-04,
+// user log: "dropbox api 401: expired_access_token/"): the stored
+// access token is dead, the refresh token is alive. Quota must
+// refresh once and retry the call with the NEW token — not replay
+// the stale Bearer it was built with (the old code baked the
+// Authorization header into the request at build time, so the
+// refreshed token never reached the retry and every call 401d
+// again). The mock only accepts the refreshed token.
+func TestDropboxQuotaExpiredAccessTokenRefreshesAndRetries(t *testing.T) {
+	fs := newMockFS()
+	fs.quotaRequireFresh = true
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "stale-token", Extra: map[string]string{
+		"refresh_token": "test-refresh", "token_url": srv.URL + "/oauth2/token", "client_id": "x",
+	}}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	qs := any(p).(storage.QuotaSource)
+	used, total, err := qs.Quota(t.Context())
+	if err != nil {
+		t.Fatalf("Quota after refresh: %v (want the retry to carry the new token)", err)
+	}
+	if used != 123456789 || total != 2147483648 {
+		t.Fatalf("Quota: got used=%d total=%d, want 123456789 / 2147483648", used, total)
+	}
+	if len(fs.quotaAuth) != 2 {
+		t.Fatalf("Quota attempts: got %d, want 2 (stale, then refreshed)", len(fs.quotaAuth))
+	}
+	if fs.quotaAuth[0] != "Bearer stale-token" {
+		t.Fatalf("first Quota attempt: got %q, want the stored stale token", fs.quotaAuth[0])
+	}
+	if fs.quotaAuth[1] != "Bearer new-access-token" {
+		t.Fatalf("retry Quota attempt: got %q, want the refreshed token (a stale replay 401s again)", fs.quotaAuth[1])
+	}
+}
+
+// TestDropboxQuotaRefreshFailureIsSessionExpired: the refresh token
+// itself is dead (invalid_grant) — no retry can revive this mount,
+// only a fresh login. The error must carry the typed
+// storage.ErrSessionExpired marker so the app layer can flip the
+// mount to "needs re-authorisation" instead of logging a 401 on
+// every quota poll.
+func TestDropboxQuotaRefreshFailureIsSessionExpired(t *testing.T) {
+	fs := newMockFS()
+	fs.quotaRequireFresh = true
+	fs.tokenErr = "invalid_grant"
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "stale-token", Extra: map[string]string{
+		"refresh_token": "dead-refresh", "token_url": srv.URL + "/oauth2/token", "client_id": "x",
+	}}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	qs := any(p).(storage.QuotaSource)
+	_, _, err = qs.Quota(t.Context())
+	if err == nil {
+		t.Fatal("Quota with a dead refresh token must fail")
+	}
+	if !errors.Is(err, storage.ErrSessionExpired) {
+		t.Fatalf("Quota error: %v — want it to wrap storage.ErrSessionExpired (dead refresh token = re-authorise)", err)
+	}
+}
+
+// TestDropboxQuotaNoRefreshTokenStill401s: a mount saved with only
+// an access token (no refresh token) has nothing to refresh with —
+// the 401 must reach the caller as a 401 (not a bogus refresh
+// error), and the app layer maps it to "needs re-authorisation".
+func TestDropboxQuotaNoRefreshTokenStill401s(t *testing.T) {
+	fs := newMockFS()
+	fs.quotaRequireFresh = true
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "stale-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	qs := any(p).(storage.QuotaSource)
+	_, _, err = qs.Quota(t.Context())
+	if err == nil {
+		t.Fatal("Quota with a dead token and no refresher must fail")
+	}
+	if !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "expired_access_token") {
+		t.Fatalf("Quota error: %v — want the live 401 expired_access_token, not a refresh error", err)
+	}
+	if errors.Is(err, storage.ErrSessionExpired) {
+		t.Fatalf("Quota error: %v — a bare 401 without a refresh attempt must not claim the session is expired", err)
 	}
 }

@@ -51,6 +51,26 @@ func (a *App) ProviderFor(mountID string) (storage.Provider, error) {
 	return h.Provider, nil
 }
 
+// markMountAuthExpired flips a live mount to auth_expired: its
+// stored credential is dead (the refresh endpoint rejected the
+// grant, or the API still answers 401 after a refresh) and only
+// a fresh login in Settings → 网盘 → 重新授权 revives it. The
+// provider is dropped like the load path does (mountload.go):
+// a dead credential must not keep serving calls that can only
+// 401 again, and ProviderFor then answers with the re-authorise
+// prompt instead of another provider error. No-op when the mount
+// is unknown or already marked.
+func (a *App) markMountAuthExpired(mountID, reason string) {
+	h, ok := a.Mount(mountID)
+	if !ok || h.Mount == nil || h.Mount.Status == domain.MountAuthExpired {
+		return
+	}
+	m := *h.Mount
+	m.Status = domain.MountAuthExpired
+	m.LoadError = reason
+	a.setHandle(mountID, MountHandle{Mount: &m, Provider: nil})
+}
+
 // MountByID returns the mount metadata for a mount ID.
 func (a *App) MountByID(mountID string) (*domain.Mount, error) {
 	if mountID == domain.LocalMountID {

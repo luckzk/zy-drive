@@ -14,6 +14,25 @@ import (
 	"github.com/luckzk/zy-drive/internal/netproxy"
 )
 
+// RefreshRejected reports whether err is a token-endpoint
+// rejection of the stored grant: the refresh token (or the client
+// id) is dead and only a fresh login can revive the mount.
+// Drivers use it to mark the failure as storage.ErrSessionExpired
+// so the app layer can flip the mount to "needs re-authorisation"
+// instead of retrying a dead credential on every poll. A transport
+// failure (proxy down, timeout) or a malformed response is NOT a
+// rejection — those are retryable and must never mark the mount.
+func RefreshRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "invalid_client") ||
+		strings.Contains(msg, "unauthorized_client") ||
+		strings.Contains(msg, "no refresh token stored")
+}
+
 // FormRefresher builds a Refresher that exchanges a refresh token at a
 // standard OAuth2 token endpoint (grant_type=refresh_token, form POST).
 // It is shared by the Dropbox and Drive drivers so neither hand-rolls

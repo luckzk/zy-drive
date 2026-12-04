@@ -420,6 +420,14 @@ func (s *DesktopService) UpdateMountGroup(id, group string) error {
 	return s.app.UpdateMountGroup(id, group)
 }
 
+// UpdateMountMeta renames a mount and/or moves it to another group
+// (v0.65.0): name + group only — no credential is read, written or
+// validated, no probe runs. The rename-only path, so renaming a
+// mount never asks for its password again.
+func (s *DesktopService) UpdateMountMeta(id, displayName, group string) (*domain.Mount, error) {
+	return s.app.UpdateMountMeta(id, displayName, group)
+}
+
 // UpdateMountRoot changes an S3 mount's bucket/prefix (only the
 // non-secret config; credentials untouched). It probes the new root
 // first and saves only when the probe succeeds.
