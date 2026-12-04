@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -24,6 +25,14 @@ import (
 // the rest still report, and the whole call never fails because
 // of one mount. A mount whose provider has no QuotaSource (S3/R2:
 // no quota API exists) reports Unlimited, not an error.
+//
+// Auth convergence: a mount whose stored credential is dead is
+// marked auth_expired on its first auth failure (see mountQuota),
+// and later polls skip the probe entirely — no network call, no
+// repeat log line. A dead credential can only fail again, so
+// polling it every few minutes would only spam the log with the
+// same 401. Transient failures (network, 5xx) never mark the
+// mount and keep logging per poll.
 
 const quotaProbeTimeout = 15 * time.Second
 
@@ -39,6 +48,14 @@ func (a *App) MountQuotas(ctx context.Context) []*domain.MountQuota {
 
 func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuota {
 	q := &domain.MountQuota{MountID: m.ID}
+	if m.Status == domain.MountAuthExpired {
+		// Converged: this mount already needs re-authorisation
+		// (marked on its first auth failure below). Do not probe
+		// the network or log again on every poll — the sidebar
+		// just keeps showing the re-authorise reason.
+		q.Error = "授权已过期或被撤销：请重新授权这个网盘"
+		return q
+	}
 	p, err := a.ProviderFor(m.ID)
 	if err != nil {
 		q.Error = err.Error()
@@ -55,6 +72,14 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 	defer cancel()
 	used, total, err := qs.Quota(probeCtx)
 	if err != nil {
+		// A dead credential marks the mount once: the next poll
+		// takes the converged branch above instead of logging
+		// another 401. The first failure still logs the real
+		// reason here. Transient failures (network, 5xx) never
+		// mark the mount and keep logging per poll.
+		if isAuthExpiredError(err) {
+			a.markMountAuthExpired(m.ID, friendlyQuotaError(err))
+		}
 		// Log the real reason: the UI only shows "容量暂不可用",
 		// so without this line the cause (e.g. a missing scope)
 		// is invisible anywhere. ProviderError never contains
@@ -73,6 +98,30 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 	}
 	q.Used, q.Total = used, total
 	return q
+}
+
+// isAuthExpiredError reports whether a quota failure means the
+// stored credential is dead, not a blip: the refresh endpoint
+// rejected the grant (typed storage.ErrSessionExpired, set by the
+// Dropbox/Drive drivers on invalid_grant and friends), or the API
+// still answers 401 after the refresh. Only these mark the mount
+// auth_expired. A bare "token refresh failed" is deliberately NOT
+// enough — a network blip during the refresh must never send the
+// user to re-authorise.
+func isAuthExpiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, storage.ErrSessionExpired) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "401") ||
+		strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "invalid_client") ||
+		strings.Contains(msg, "expired_access_token") ||
+		strings.Contains(msg, "invalid_access_token") ||
+		strings.Contains(msg, "no refresh token stored")
 }
 
 // friendlyQuotaError turns a quota failure into one plain-language
@@ -94,7 +143,15 @@ func friendlyQuotaError(err error) string {
 		// not enough — an old token never gains a new scope, so
 		// the user must re-authorize this mount.
 		return "容量接口需要 account_info.read 权限：请先在 Dropbox 应用控制台 → Permissions 里勾选 account_info.read 并提交，然后在设置页 → 网盘 → 重新授权这个网盘"
-	case strings.Contains(msg, "401"), strings.Contains(msg, "invalid_access_token"), strings.Contains(msg, "expired_access_token"):
+	case strings.Contains(msg, "401"), strings.Contains(msg, "invalid_access_token"), strings.Contains(msg, "expired_access_token"),
+		// The refresh endpoint rejected the stored grant
+		// (invalid_grant / invalid_client, or the typed
+		// storage.ErrSessionExpired wrap): only a fresh login
+		// revives the mount. A bare "token refresh failed" is
+		// deliberately NOT here — a network blip during the
+		// refresh must not read as "re-authorise".
+		strings.Contains(msg, "invalid_grant"), strings.Contains(msg, "invalid_client"),
+		strings.Contains(msg, "saved session expired"), strings.Contains(msg, "no refresh token stored"):
 		return "授权已过期或被撤销：请重新授权这个网盘"
 	case strings.Contains(msg, "connection"), strings.Contains(msg, "timeout"), strings.Contains(msg, "network"), strings.Contains(msg, "no such host"):
 		return "网络问题，容量暂时查不到：请检查网络或代理设置（设置 → 网络）"

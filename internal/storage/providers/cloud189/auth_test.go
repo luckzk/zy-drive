@@ -52,19 +52,25 @@ type mock189 struct {
 
 	// Scripted getUserInfo behaviour: first call returns the
 	// session-invalid body, later calls return 200.
-	userInfoFirstInvalid bool
-	userInfoCalls        int
+	// userInfoFirstInvalidBody, when set, is the verbatim first
+	// body — the real server's error ENVELOPE
+	// (errorCode InvalidSessionKey); empty keeps the old
+	// marker-in-a-success-body shape (res_code 0).
+	userInfoFirstInvalid     bool
+	userInfoFirstInvalidBody string
+	userInfoCalls            int
 
 	// Read-path fixture (Phase 2): a tiny in-memory 189
 	// filesystem the mock serves for listFiles/download/quota.
 	// fs maps a folder id to its direct children.
-	fs               map[string][]mock189Entry
-	listCalls        int
-	listFirstInvalid bool              // first listFiles call returns the session-invalid body
-	listErr          string            // listFiles answers res_code 1 with this message
-	listErrIDs       map[string]string // folder id -> res_message for a business error
-	downloadRedirect bool              // the direct link 302s to the content URL
-	downloadURLFor   map[string]string // file id -> explicit download URL (ampersand test)
+	fs                   map[string][]mock189Entry
+	listCalls            int
+	listFirstInvalid     bool              // first listFiles call returns the session-invalid body
+	listFirstInvalidBody string            // verbatim first body (real error envelope); empty keeps the res_code-0 shape
+	listErr              string            // listFiles answers res_code 1 with this message
+	listErrIDs           map[string]string // folder id -> res_message for a business error
+	downloadRedirect     bool              // the direct link 302s to the content URL
+	downloadURLFor       map[string]string // file id -> explicit download URL (ampersand test)
 	// seenRange records the last Range header /file/ received
 	// (Phase 3); ignoreRange makes /file/ answer 200 with the
 	// whole file even when a Range was sent, so the driver must
@@ -546,6 +552,14 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.writeJSON(w, map[string]any{"res_code": "UserInvalidOpenToken", "res_message": "invalid token"})
 			return
 		}
+		if m.refreshMode == "invalid-session" && at == "AT-1" {
+			// The session endpoint itself answers
+			// InvalidSessionKey for the stale access token;
+			// after the token chain mints AT-2 the same call
+			// succeeds (see TestRefreshSessionInvalidBody...).
+			m.writeJSON(w, map[string]any{"errorCode": "InvalidSessionKey", "errorMsg": "userSessionBO is null or fail to get sessionsecret by sessionkey"})
+			return
+		}
 		m.writeJSON(w, map[string]any{
 			"res_code": 0, "sessionKey": "SK-2", "sessionSecret": "SS-2-0123456789abcdef",
 			"loginName": "test@189.cn",
@@ -570,6 +584,10 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		m.mu.Unlock()
 		if firstInvalid {
+			if m.userInfoFirstInvalidBody != "" {
+				_, _ = w.Write([]byte(m.userInfoFirstInvalidBody))
+				return
+			}
 			_, _ = w.Write([]byte(`{"res_code": 0, "res_message": "userSessionBO is null"}`))
 			return
 		}
@@ -583,8 +601,13 @@ func (m *mock189) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		firstInvalid := m.listFirstInvalid && m.listCalls == 1
 		listErr := m.listErr
 		listErrIDs := m.listErrIDs
+		firstInvalidBody := m.listFirstInvalidBody
 		m.mu.Unlock()
 		if firstInvalid {
+			if firstInvalidBody != "" {
+				_, _ = w.Write([]byte(firstInvalidBody))
+				return
+			}
 			_, _ = w.Write([]byte(`{"res_code": 0, "res_message": "userSessionBO is null"}`))
 			return
 		}
@@ -1434,8 +1457,130 @@ func TestSessionInvalidBodyRefreshAndReplay(t *testing.T) {
 	}
 }
 
-// A dead refresh token at New fails with ErrSessionExpired and
-// reports the clear (refresh_token="") through OnSessionUpdated.
+// invalidSessionEnvelope is the real server's answer for a dead
+// sessionKey, verbatim from the 2026-12-04 user log: an error
+// ENVELOPE (errorCode), not a marker inside a success body.
+// The old mock shape (res_code 0 + res_message) never reaches
+// doOnce's error path, so it refreshed fine while this envelope
+// skipped the refresh entirely.
+const invalidSessionEnvelope = `{"errorCode": "InvalidSessionKey", "errorMsg": "userSessionBO is null or fail to get sessionsecret by sessionkey"}`
+
+// The same session-invalid probe, but as the real error
+// envelope: it must still refresh once, replay once, and report
+// the rotated session — not fail New with a generic error.
+func TestSessionInvalidEnvelopeRefreshAndReplay(t *testing.T) {
+	mock := newMock189(t)
+	mock.userInfoFirstInvalid = true
+	mock.userInfoFirstInvalidBody = invalidSessionEnvelope
+	srv := httptest.NewServer(mock)
+	defer srv.Close()
+	var updates []storage.SessionUpdate
+	cfg := mock.testConfig(t, srv, map[string]string{
+		"cloud189_session_key":    "SK-1",
+		"cloud189_session_secret": "SS-1-0123456789abcdef",
+		"cloud189_device_id":      "DEV-9",
+		"cloud189_user_finger":    "1234567890",
+	})
+	cfg.Token = "AT-1"
+	cfg.Extra["refresh_token"] = "RT-1"
+	cfg.OnSessionUpdated = func(u storage.SessionUpdate) { updates = append(updates, u) }
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New with session-invalid envelope probe: %v", err)
+	}
+	mock.mu.Lock()
+	calls := mock.userInfoCalls
+	sessions := mock.sessionCalls
+	mock.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("getUserInfo calls = %d, want 2 (probe + replay)", calls)
+	}
+	if sessions != 1 {
+		t.Fatalf("refreshSession calls = %d, want 1", sessions)
+	}
+	if len(updates) != 1 {
+		t.Fatalf("OnSessionUpdated calls = %d, want 1", len(updates))
+	}
+	if updates[0]["cloud189_session_key"] != "SK-2" || updates[0]["access_token"] != "AT-1" {
+		t.Fatalf("session update = %v", updates[0])
+	}
+	sess, err := p.(*Provider).ExportCloud189Session(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.SessionKey != "SK-2" {
+		t.Fatalf("in-memory session key = %q, want SK-2", sess.SessionKey)
+	}
+}
+
+// The envelope probe plus a dead refresh token: New must fail
+// with ErrSessionExpired (so the mount loader marks the mount
+// auth_expired with a re-scan entry), not a generic error — and
+// the dead refresh token must be reported cleared, exactly once.
+func TestSessionInvalidEnvelopeDeadRefreshToken(t *testing.T) {
+	mock := newMock189(t)
+	mock.userInfoFirstInvalid = true
+	mock.userInfoFirstInvalidBody = invalidSessionEnvelope
+	mock.refreshMode = "fake-fail"
+	srv := httptest.NewServer(mock)
+	defer srv.Close()
+	var updates []storage.SessionUpdate
+	cfg := mock.testConfig(t, srv, map[string]string{
+		"cloud189_session_key":    "SK-1",
+		"cloud189_session_secret": "SS-1-0123456789abcdef",
+		"cloud189_device_id":      "DEV-9",
+		"cloud189_user_finger":    "1234567890",
+	})
+	cfg.Token = "AT-DEAD"
+	cfg.Extra["refresh_token"] = "RT-DEAD"
+	cfg.OnSessionUpdated = func(u storage.SessionUpdate) { updates = append(updates, u) }
+	_, err := New(cfg)
+	if err == nil {
+		t.Fatal("dead refresh token behind an InvalidSessionKey probe must fail New")
+	}
+	if !errors.Is(err, storage.ErrSessionExpired) {
+		t.Fatalf("err = %v, want ErrSessionExpired", err)
+	}
+	if len(updates) != 1 || updates[0]["refresh_token"] != "" {
+		t.Fatalf("must report refresh_token clear once, got %v", updates)
+	}
+	mock.mu.Lock()
+	calls, sessions, refreshes := mock.userInfoCalls, mock.sessionCalls, mock.refreshCalls
+	mock.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("getUserInfo calls = %d, want 1 (no replay after a dead refresh)", calls)
+	}
+	if sessions != 1 {
+		t.Fatalf("refreshSession calls = %d, want 1", sessions)
+	}
+	if refreshes != 1 {
+		t.Fatalf("refreshToken.do calls = %d, want 1", refreshes)
+	}
+}
+
+// getSessionForPC itself answers InvalidSessionKey for the stale
+// access token: RefreshSession must escalate to the token chain
+// (like UserInvalidOpenToken), not return a generic error.
+func TestRefreshSessionInvalidBodyFallsToTokenChain(t *testing.T) {
+	mock := newMock189(t)
+	mock.refreshMode = "invalid-session"
+	srv := httptest.NewServer(mock)
+	defer srv.Close()
+	client := NewLoginClient(mock.testConfig(t, srv, nil))
+	sess, err := client.RefreshSession(context.Background(), Session{AccessToken: "AT-1", RefreshToken: "RT-OLD"})
+	if err != nil {
+		t.Fatalf("RefreshSession: %v", err)
+	}
+	if sess.AccessToken != "AT-2" || sess.RefreshToken != "RT-2" ||
+		sess.SessionKey != "SK-2" || sess.SessionSecret != "SS-2-0123456789abcdef" {
+		t.Fatalf("refreshed session = %+v", sess)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if mock.refreshCalls != 1 {
+		t.Fatalf("refreshToken.do calls = %d, want 1", mock.refreshCalls)
+	}
+}
 func TestNewDeadRefreshToken(t *testing.T) {
 	mock := newMock189(t)
 	mock.refreshMode = "fake-fail"

@@ -474,7 +474,41 @@ func TestCloud189ListSessionInvalidRefresh(t *testing.T) {
 	}
 }
 
-// TestCloud189StaleCacheRewalk: an id cached from an earlier
+// Same as TestCloud189ListSessionInvalidRefresh, but the first
+// listFiles call answers the real error envelope: the driver
+// must still refresh once and replay, not fail the List.
+func TestCloud189ListSessionInvalidEnvelopeRefresh(t *testing.T) {
+	mock := newMock189(t)
+	seed189FS(mock)
+	mock.listFirstInvalid = true
+	mock.listFirstInvalidBody = invalidSessionEnvelope
+	p, _ := newReadProvider(t, mock)
+
+	nodes, err := p.List(context.Background(), "")
+	if err != nil {
+		t.Fatalf("List after session-invalid envelope: %v", err)
+	}
+	if len(nodes) != 8 {
+		t.Fatalf("nodes = %d, want 8", len(nodes))
+	}
+	mock.mu.Lock()
+	calls, sigErr := mock.listCalls, mock.signatureError
+	mock.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("listFiles calls = %d, want 2 (invalid + replay)", calls)
+	}
+	if sigErr != "" {
+		t.Fatalf("replay failed verification: %s", sigErr)
+	}
+	sess, err := p.ExportCloud189Session(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.SessionKey != "SK-2" {
+		t.Fatalf("session key after refresh = %q, want SK-2", sess.SessionKey)
+	}
+}
+
 // listing goes stale when the server-side tree changes — the
 // driver drops the entry, re-walks once, and reports the fresh
 // truth instead of the cached id's error.

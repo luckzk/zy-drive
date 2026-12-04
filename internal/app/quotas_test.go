@@ -3,7 +3,10 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
+	"github.com/luckzk/zy-drive/internal/storage/providers/dropbox"
 	"github.com/luckzk/zy-drive/internal/storage/providers/local"
 	"github.com/luckzk/zy-drive/internal/storage/providers/s3"
 )
@@ -97,6 +101,11 @@ func TestFriendlyQuotaError(t *testing.T) {
 			want: []string{"重新授权"},
 		},
 		{
+			name: "refresh rejected (invalid_grant)",
+			err:  fmt.Errorf("storage: dropbox.Quota: http: token refresh failed: storage: saved session expired: oauth: refresh failed: invalid_grant: refresh token is dead"),
+			want: []string{"重新授权"},
+		},
+		{
 			name: "network failure",
 			err:  fmt.Errorf("storage: drime Quota: Get \"https://app.drime.cloud/api/v1/user/space-usage\": dial tcp: connection refused"),
 			want: []string{"网络问题", "设置 → 网络"},
@@ -122,5 +131,101 @@ func TestFriendlyQuotaError(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestMountQuotaAuthExpiredConverges (2026-12-04): a Dropbox mount
+// whose refresh token is dead (invalid_grant) must be probed once,
+// marked auth_expired, and never probed or logged again — the
+// user's log showed the same 401 on every quota poll. The second
+// MountQuotas still reports the re-authorise reason, from the
+// converged branch, with no network call and no log line.
+func TestMountQuotaAuthExpiredConverges(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	logBuf := captureLog(t)
+
+	quotaCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/2/users/get_space_usage":
+			quotaCalls++
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error_summary": "expired_access_token/"})
+		case "/oauth2/token":
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant", "error_description": "refresh token is dead"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	dbxProv, err := dropbox.New(storage.Config{Token: "stale-token", Extra: map[string]string{
+		"refresh_token": "dead-refresh", "token_url": srv.URL + "/oauth2/token", "client_id": "x",
+		"api_base": srv.URL, "content_base": srv.URL,
+	}})
+	if err != nil {
+		t.Fatalf("dropbox.New: %v", err)
+	}
+	now := time.Now()
+	a.mounts["m-db"] = MountHandle{Mount: &domain.Mount{
+		ID: "m-db", DisplayName: "m-db", Provider: domain.ProviderDropbox,
+		Status: domain.MountOK, CreatedAt: now, UpdatedAt: now,
+	}, Provider: dbxProv}
+
+	first := a.MountQuotas(ctx)
+	if len(first) != 1 || first[0].Error == "" || !strings.Contains(first[0].Error, "重新授权") {
+		t.Fatalf("first MountQuotas: %+v — want the re-authorise reason", first)
+	}
+	if st := a.mounts["m-db"].Mount.Status; st != domain.MountAuthExpired {
+		t.Fatalf("mount status after dead-credential quota failure: got %q, want auth_expired", st)
+	}
+	second := a.MountQuotas(ctx)
+	if len(second) != 1 || second[0].Error == "" || !strings.Contains(second[0].Error, "重新授权") {
+		t.Fatalf("second MountQuotas: %+v — want the re-authorise reason without another probe", second)
+	}
+	if quotaCalls != 1 {
+		t.Fatalf("quota HTTP calls after two MountQuotas: got %d, want 1 (converged)", quotaCalls)
+	}
+	if n := strings.Count(logBuf.String(), "quota: mount=m-db"); n != 1 {
+		t.Fatalf("quota log lines for m-db: got %d, want exactly 1:\n%s", n, logBuf.String())
+	}
+}
+
+// TestMountQuotaTransientFailureDoesNotMarkAuthExpired: a quota
+// failure that is NOT auth (a deleted local root) must leave the
+// mount MountOK and keep probing on the next poll — convergence
+// is auth-only, never for blips.
+func TestMountQuotaTransientFailureDoesNotMarkAuthExpired(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+
+	gone := filepath.Join(t.TempDir(), "gone")
+	if err := os.MkdirAll(gone, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	goneProv, err := local.New(storage.Config{Extra: map[string]string{"root": gone}})
+	if err != nil {
+		t.Fatalf("local.New (gone): %v", err)
+	}
+	if err := os.RemoveAll(gone); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	now := time.Now()
+	a.mounts["m-gone"] = MountHandle{Mount: &domain.Mount{
+		ID: "m-gone", DisplayName: "m-gone", Provider: domain.ProviderLocal,
+		Status: domain.MountOK, CreatedAt: now, UpdatedAt: now,
+	}, Provider: goneProv}
+
+	first := a.MountQuotas(ctx)
+	second := a.MountQuotas(ctx)
+	if len(first) != 1 || first[0].Error == "" {
+		t.Fatalf("first MountQuotas: %+v — want an error", first)
+	}
+	if len(second) != 1 || second[0].Error == "" {
+		t.Fatalf("second MountQuotas: %+v — want the probe to run again for a transient failure", second)
+	}
+	if st := a.mounts["m-gone"].Mount.Status; st != domain.MountOK {
+		t.Fatalf("mount status after transient quota failure: got %q, want MountOK (no auth marking for blips)", st)
 	}
 }

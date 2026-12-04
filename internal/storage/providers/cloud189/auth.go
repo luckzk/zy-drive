@@ -417,7 +417,15 @@ func (c *LoginClient) refreshSessionWithRetry(ctx context.Context, sess Session,
 	}
 	c.captureDeviceID(resp)
 	if e := parseRespErr(body); e.HasError() {
-		if resCodeString(e) == "UserInvalidOpenToken" {
+		// A dead access token surfaces as
+		// UserInvalidOpenToken — and, on the same endpoint,
+		// as a session-invalid body (InvalidSessionKey /
+		// userSessionBO is null): either way the token path
+		// cannot mint a session, so escalate to the
+		// refresh-token chain instead of returning a generic
+		// error that the mount loader would file as a plain
+		// failure rather than "session expired, re-scan".
+		if resCodeString(e) == "UserInvalidOpenToken" || bodySessionInvalid(body) {
 			return c.refreshTokenWithRetry(ctx, sess, retry)
 		}
 		return Session{}, mapAPIError("cloud189.refresh", e)

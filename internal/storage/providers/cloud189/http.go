@@ -134,22 +134,38 @@ func (c *signedClient) doBase(ctx context.Context, base, method, path string, pa
 		}
 	}
 	raw, err := c.doOnce(ctx, base, method, path, params, query, bodyBytes, out, false)
-	if err != nil {
-		return nil, err
-	}
-	if !bodySessionInvalid(raw) {
+	if bodySessionInvalid(raw) {
+		// Session-invalid body: refresh once, replay once.
+		// The marker check runs BEFORE the error return on
+		// purpose: the real server answers InvalidSessionKey
+		// as an error ENVELOPE (errorCode/res_code), and
+		// doOnce maps that envelope to a ProviderError —
+		// returning it here would skip the refresh entirely
+		// (2026-12-04 真账号：12-02 扫码登录，12-04 启动
+		// 时首次 probe 直接报 InvalidSessionKey，刷新一
+		// 次没跑，挂载落在通用 error 而不是会话过期）。
+		// The reference checks the raw body for the markers
+		// before HasError for the same reason; the old mock
+		// only covered the marker-in-a-success-body shape
+		// (res_code 0 + res_message), so the tests passed
+		// while the real envelope never refreshed.
+		if err := c.p.refreshOnce(ctx); err != nil {
+			return nil, err
+		}
+		raw, err = c.doOnce(ctx, base, method, path, params, query, bodyBytes, out, true)
+		if err != nil {
+			if bodySessionInvalid(raw) {
+				return nil, fmt.Errorf("cloud189: 会话已过期，请重新扫码登录: %w", storage.ErrSessionExpired)
+			}
+			return nil, err
+		}
+		if bodySessionInvalid(raw) {
+			return nil, fmt.Errorf("cloud189: 会话已过期，请重新扫码登录: %w", storage.ErrSessionExpired)
+		}
 		return raw, nil
 	}
-	// Session-invalid body: refresh once, replay once.
-	if err := c.p.refreshOnce(ctx); err != nil {
-		return nil, err
-	}
-	raw, err = c.doOnce(ctx, base, method, path, params, query, bodyBytes, out, true)
 	if err != nil {
 		return nil, err
-	}
-	if bodySessionInvalid(raw) {
-		return nil, fmt.Errorf("cloud189: 会话已过期，请重新扫码登录: %w", storage.ErrSessionExpired)
 	}
 	return raw, nil
 }
