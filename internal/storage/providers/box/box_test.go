@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,13 @@ type mockEntry struct {
 	content    []byte
 	modifiedAt string
 	sha1       string
+	// trashed models Box's recycle bin: Delete marks the entry
+	// (and, for a folder, its descendants) instead of removing
+	// it, so ListTrash / RestoreTrash / DeleteTrashForever can
+	// be tested end to end. trashedAt is the fixed deletion
+	// time the trash listing reports.
+	trashed   bool
+	trashedAt string
 }
 
 type mockSession struct {
@@ -126,6 +134,85 @@ func (m *mockBox) itemJSON(e *mockEntry) map[string]any {
 	}
 }
 
+// trashItemJSON is itemJSON plus the trash-only fields the
+// driver reads: the real trashed_at, item_status, the original
+// parent, and path_collection (the original ancestors, root
+// first — empty when an ancestor is itself trashed or gone).
+// Caller holds m.mu.
+func (m *mockBox) trashItemJSON(e *mockEntry) map[string]any {
+	v := m.itemJSON(e)
+	v["trashed_at"] = e.trashedAt
+	v["item_status"] = "trashed"
+	parentName := "All Files"
+	if e.parentID != "0" {
+		if parent := m.entries[e.parentID]; parent != nil {
+			parentName = parent.name
+		}
+	}
+	v["parent"] = map[string]any{"id": e.parentID, "type": "folder", "name": parentName}
+	var names []map[string]any
+	cur := e
+	for cur.parentID != "0" {
+		parent, ok := m.entries[cur.parentID]
+		if !ok || parent.trashed {
+			names = nil
+			break
+		}
+		names = append([]map[string]any{{"name": parent.name}}, names...)
+		cur = parent
+	}
+	if names == nil {
+		names = []map[string]any{}
+	}
+	v["path_collection"] = map[string]any{"total_count": len(names), "entries": names}
+	return v
+}
+
+// trashTopLevel is what GET /folders/trash/items returns: trashed
+// entries whose parent is live (or the root). An entry inside a
+// trashed folder is not top-level — it comes back with its
+// folder when the folder is restored. Caller holds m.mu.
+func (m *mockBox) trashTopLevel() []*mockEntry {
+	var out []*mockEntry
+	for _, e := range m.entries {
+		if !e.trashed {
+			continue
+		}
+		if e.parentID != "0" {
+			if parent, ok := m.entries[e.parentID]; ok && parent.trashed {
+				continue
+			}
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+// setTrashed marks an entry (and, for a folder, all its
+// descendants) trashed or live again, like Box's Delete /
+// restore do. The parentID is left alone: a restored folder
+// brings its contents back with it.
+func (m *mockBox) setTrashed(id string, trashed bool) {
+	e, ok := m.entries[id]
+	if !ok {
+		return
+	}
+	e.trashed = trashed
+	if trashed {
+		e.trashedAt = "2026-11-26T00:00:00Z"
+	} else {
+		e.trashedAt = ""
+	}
+	if e.typ == "folder" {
+		for _, c := range m.entries {
+			if c.parentID == id {
+				m.setTrashed(c.id, trashed)
+			}
+		}
+	}
+}
+
 func (m *mockBox) writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -181,6 +268,20 @@ func (m *mockBox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handlePutPart(w, r)
 	case strings.HasPrefix(p, "/upload/2.0/files/upload_sessions") && r.Method == http.MethodDelete:
 		m.handleAbortSession(w, r)
+	case p == "/2.0/folders/trash/items" && r.Method == http.MethodGet:
+		m.handleTrashList(w, r)
+	case strings.HasPrefix(p, "/2.0/files/") && strings.HasSuffix(p, "/trash") && r.Method == http.MethodGet:
+		m.handleGetTrash(w, r, false)
+	case strings.HasPrefix(p, "/2.0/folders/") && strings.HasSuffix(p, "/trash") && r.Method == http.MethodGet:
+		m.handleGetTrash(w, r, true)
+	case strings.HasPrefix(p, "/2.0/files/") && strings.HasSuffix(p, "/trash") && r.Method == http.MethodDelete:
+		m.handleDeleteTrash(w, r, false)
+	case strings.HasPrefix(p, "/2.0/folders/") && strings.HasSuffix(p, "/trash") && r.Method == http.MethodDelete:
+		m.handleDeleteTrash(w, r, true)
+	case strings.HasPrefix(p, "/2.0/files/") && r.Method == http.MethodPost:
+		m.handleRestoreFile(w, r)
+	case strings.HasPrefix(p, "/2.0/folders/") && r.Method == http.MethodPost:
+		m.handleRestoreFolder(w, r)
 	case strings.HasPrefix(p, "/2.0/folders/") && strings.HasSuffix(p, "/items") && r.Method == http.MethodGet:
 		m.handleList(w, r)
 	case p == "/2.0/folders" && r.Method == http.MethodPost:
@@ -226,7 +327,7 @@ func (m *mockBox) children(parentID string) []*mockEntry {
 	defer m.mu.Unlock()
 	var out []*mockEntry
 	for _, e := range m.entries {
-		if e.parentID == parentID {
+		if e.parentID == parentID && !e.trashed {
 			out = append(out, e)
 		}
 	}
@@ -287,7 +388,7 @@ func (m *mockBox) handleMkdir(w http.ResponseWriter, r *http.Request) {
 
 func (m *mockBox) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/2.0/files/")
-	if e := m.entryByID(id); e != nil && e.typ == "file" {
+	if e := m.entryByID(id); e != nil && e.typ == "file" && !e.trashed {
 		m.writeJSON(w, http.StatusOK, m.itemJSON(e))
 		return
 	}
@@ -302,7 +403,7 @@ func (m *mockBox) handleGetFolder(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if e := m.entryByID(id); e != nil && e.typ == "folder" {
+	if e := m.entryByID(id); e != nil && e.typ == "folder" && !e.trashed {
 		m.writeJSON(w, http.StatusOK, m.itemJSON(e))
 		return
 	}
@@ -667,7 +768,8 @@ func (m *mockBox) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		m.writeErr(w, http.StatusNotFound, "not_found", "no such file")
 		return
 	}
-	delete(m.entries, id)
+	// Box DELETE moves to trash; it does not permanently delete.
+	m.setTrashed(id, true)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -679,17 +781,145 @@ func (m *mockBox) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
 		m.writeErr(w, http.StatusNotFound, "not_found", "no such folder")
 		return
 	}
-	// Recursive delete (Box's recursive=true).
-	var del func(pid string)
-	del = func(pid string) {
-		for _, e := range m.entries {
-			if e.parentID == pid {
-				del(e.id)
-				delete(m.entries, e.id)
+	// Recursive delete (Box's recursive=true): the folder and
+	// everything inside it go to the trash together.
+	m.setTrashed(id, true)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleTrashList serves GET /folders/trash/items: the
+// top-level trashed entries, paged by limit/offset.
+func (m *mockBox) handleTrashList(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 1000
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	all := m.trashTopLevel()
+	end := offset + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	if offset > len(all) {
+		offset = len(all)
+	}
+	var entries []map[string]any
+	for _, e := range all[offset:end] {
+		entries = append(entries, m.trashItemJSON(e))
+	}
+	m.writeJSON(w, http.StatusOK, map[string]any{
+		"total_count": len(all), "entries": entries,
+		"offset": offset, "limit": limit,
+	})
+}
+
+// handleGetTrash serves GET /files/{id}/trash and
+// /folders/{id}/trash: the trashed item, or 404 when the id is
+// live, gone, or the wrong kind.
+func (m *mockBox) handleGetTrash(w http.ResponseWriter, r *http.Request, isFolder bool) {
+	var id string
+	if isFolder {
+		id = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/2.0/folders/"), "/trash")
+	} else {
+		id = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/2.0/files/"), "/trash")
+	}
+	typ := "file"
+	if isFolder {
+		typ = "folder"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e := m.entries[id]; e != nil && e.typ == typ && e.trashed {
+		m.writeJSON(w, http.StatusOK, m.trashItemJSON(e))
+		return
+	}
+	m.writeErr(w, http.StatusNotFound, "not_found", "no such trashed item")
+}
+
+// handleRestoreFile / handleRestoreFolder serve POST
+// /files/{id} and /folders/{id}: {} restores in place,
+// {"parent": {"id": "0"}} restores to the root (and an
+// optional "name" renames on the way, which the driver never
+// asks for).
+func (m *mockBox) handleRestoreFile(w http.ResponseWriter, r *http.Request) {
+	m.handleRestore(w, r, false)
+}
+
+func (m *mockBox) handleRestoreFolder(w http.ResponseWriter, r *http.Request) {
+	m.handleRestore(w, r, true)
+}
+
+func (m *mockBox) handleRestore(w http.ResponseWriter, r *http.Request, isFolder bool) {
+	var id string
+	if isFolder {
+		id = strings.TrimPrefix(r.URL.Path, "/2.0/folders/")
+	} else {
+		id = strings.TrimPrefix(r.URL.Path, "/2.0/files/")
+	}
+	typ := "file"
+	if isFolder {
+		typ = "folder"
+	}
+	var body struct {
+		Name   string `json:"name"`
+		Parent *struct {
+			ID string `json:"id"`
+		} `json:"parent"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[id]
+	if !ok || e.typ != typ || !e.trashed {
+		m.writeErr(w, http.StatusNotFound, "not_found", "no such trashed item")
+		return
+	}
+	if body.Name != "" {
+		e.name = body.Name
+	}
+	if body.Parent != nil {
+		e.parentID = body.Parent.ID
+	}
+	m.setTrashed(id, false)
+	m.writeJSON(w, http.StatusCreated, m.itemJSON(e))
+}
+
+// handleDeleteTrash serves DELETE /files/{id}/trash and
+// /folders/{id}/trash: the permanent delete of a trashed item.
+// A live item answers 404 — only the trash endpoint removes
+// for good.
+func (m *mockBox) handleDeleteTrash(w http.ResponseWriter, r *http.Request, isFolder bool) {
+	var id string
+	if isFolder {
+		id = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/2.0/folders/"), "/trash")
+	} else {
+		id = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/2.0/files/"), "/trash")
+	}
+	typ := "file"
+	if isFolder {
+		typ = "folder"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[id]
+	if !ok || e.typ != typ || !e.trashed {
+		m.writeErr(w, http.StatusNotFound, "not_found", "no such trashed item")
+		return
+	}
+	if isFolder {
+		var del func(pid string)
+		del = func(pid string) {
+			for _, c := range m.entries {
+				if c.parentID == pid {
+					del(c.id)
+					delete(m.entries, c.id)
+				}
 			}
 		}
+		del(id)
 	}
-	del(id)
 	delete(m.entries, id)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -699,7 +929,7 @@ func (m *mockBox) handleSearch(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	var entries []map[string]any
 	for _, e := range m.entries {
-		if e.typ != "file" {
+		if e.typ != "file" || e.trashed {
 			continue
 		}
 		if !strings.Contains(strings.ToLower(e.name), q) {
@@ -781,6 +1011,99 @@ func TestContract(t *testing.T) {
 	p, srv := newTestProvider(t, mock)
 	defer srv.Close()
 	contracttest.Run(t, func() (storage.Provider, error) { return p, nil })
+}
+
+// TestBoxStatMkdirRenameDelete (P0-4): the core four had no direct
+// mock call — they only ran inside the shared contract suite
+// (contracttest.Run), so a grep for p.Stat/p.Mkdir/p.Rename/
+// p.Delete in this file found nothing and the verification matrix
+// marked all four ❌. This test pins them directly, with each
+// state change verified through List/Stat afterwards.
+func TestBoxStatMkdirRenameDelete(t *testing.T) {
+	mock := newMockBox()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+
+	// Stat: root, missing, file, folder.
+	if n, err := p.Stat(ctx, ""); err != nil || !n.IsDir {
+		t.Fatalf("Stat root: %+v, %v", n, err)
+	}
+	if _, err := p.Stat(ctx, "missing.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat missing: err=%v, want storage.ErrNotFound", err)
+	}
+	// Mkdir: create, idempotent re-create, nested under it.
+	if err := p.Mkdir(ctx, "docs"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := p.Mkdir(ctx, "docs"); err != nil {
+		t.Fatalf("Mkdir again: %v (must be idempotent)", err)
+	}
+	if err := p.Mkdir(ctx, "docs/sub"); err != nil {
+		t.Fatalf("Mkdir nested: %v", err)
+	}
+	if n, err := p.Stat(ctx, "docs/sub"); err != nil || !n.IsDir || n.Name != "sub" {
+		t.Fatalf("Stat folder: %+v, %v", n, err)
+	}
+	if _, err := p.Upload(ctx, "docs/a.txt", strings.NewReader("hello"), 5); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if n, err := p.Stat(ctx, "docs/a.txt"); err != nil || n.Size != 5 || n.Name != "a.txt" || n.IsDir {
+		t.Fatalf("Stat file: %+v, %v", n, err)
+	}
+	// Rename: same-folder file rename, then cross-folder move.
+	if err := p.Rename(ctx, "docs/a.txt", "docs/b.txt"); err != nil {
+		t.Fatalf("Rename same folder: %v", err)
+	}
+	if _, err := p.Stat(ctx, "docs/a.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat old name after rename: err=%v, want ErrNotFound", err)
+	}
+	if err := p.Mkdir(ctx, "archive"); err != nil {
+		t.Fatalf("Mkdir archive: %v", err)
+	}
+	if err := p.Rename(ctx, "docs/b.txt", "archive/b.txt"); err != nil {
+		t.Fatalf("Rename across folders: %v", err)
+	}
+	if n, err := p.Stat(ctx, "archive/b.txt"); err != nil || n.Size != 5 {
+		t.Fatalf("Stat after move: %+v, %v", n, err)
+	}
+	if err := p.Rename(ctx, "docs/nope.txt", "docs/x.txt"); err == nil {
+		t.Fatal("Rename of a missing source must fail")
+	}
+	// Folder rename (Box renames by id, children keep their parent).
+	if err := p.Rename(ctx, "docs/sub", "docs/sub2"); err != nil {
+		t.Fatalf("Rename folder: %v", err)
+	}
+	if n, err := p.Stat(ctx, "docs/sub2"); err != nil || !n.IsDir {
+		t.Fatalf("Stat renamed folder: %+v, %v", n, err)
+	}
+	if _, err := p.Upload(ctx, "docs/sub2/inner.txt", strings.NewReader("x"), 1); err != nil {
+		t.Fatalf("Upload into renamed folder: %v", err)
+	}
+	// Delete: file, then a folder with a child (recursive=true).
+	if err := p.Delete(ctx, "archive/b.txt"); err != nil {
+		t.Fatalf("Delete file: %v", err)
+	}
+	if _, err := p.Stat(ctx, "archive/b.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat after delete: err=%v, want ErrNotFound", err)
+	}
+	if err := p.Delete(ctx, "docs/sub2"); err != nil {
+		t.Fatalf("Delete folder: %v", err)
+	}
+	if _, err := p.Stat(ctx, "docs/sub2/inner.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat child of deleted folder: err=%v, want ErrNotFound", err)
+	}
+	if err := p.Delete(ctx, "docs/sub2"); err == nil {
+		t.Fatal("Delete of a missing path must fail")
+	}
+	// Root listing reflects the deletes: docs + archive left.
+	nodes, err := p.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List root: %v", err)
+	}
+	if len(nodes) != 2 {
+		t.Fatalf("List root: %+v, want docs + archive", nodes)
+	}
 }
 
 // TestBoxOpenReadRange (Phase 3): the content endpoint must
@@ -893,6 +1216,163 @@ func TestBoxQuota(t *testing.T) {
 	}
 	if used != 1_234_567_890 || total != 10_737_418_240 {
 		t.Fatalf("Quota: got (%d, %d), want (1234567890, 10737418240)", used, total)
+	}
+}
+
+// TestBoxTrash (v0.68.0): Delete moves to the trash
+// (/folders/trash/items lists it, with the real trashed_at
+// and the original path from path_collection), RestoreTrash
+// brings it back in place (or to the root when its parent is
+// gone), and DeleteTrashForever removes it for good via
+// DELETE /files/{id}/trash — the /trash suffix, not the plain
+// DELETE that only trashes a live item.
+func TestBoxTrash(t *testing.T) {
+	mock := newMockBox()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	if !p.Caps().SupportsTrashList {
+		t.Fatalf("Caps must claim SupportsTrashList")
+	}
+	// An empty trash lists empty.
+	items, err := p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash empty: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash empty: got %d items, want 0", len(items))
+	}
+	if err := p.Mkdir(ctx, "photos"); err != nil {
+		t.Fatalf("Mkdir photos: %v", err)
+	}
+	if _, err := p.Upload(ctx, "photos/a.jpg", strings.NewReader("A"), 1); err != nil {
+		t.Fatalf("Upload a.jpg: %v", err)
+	}
+	if _, err := p.Upload(ctx, "b.txt", strings.NewReader("B"), 1); err != nil {
+		t.Fatalf("Upload b.txt: %v", err)
+	}
+	if err := p.Mkdir(ctx, "gone"); err != nil {
+		t.Fatalf("Mkdir gone: %v", err)
+	}
+	if _, err := p.Upload(ctx, "gone/x.txt", strings.NewReader("X"), 1); err != nil {
+		t.Fatalf("Upload x.txt: %v", err)
+	}
+
+	// Trash a.jpg and x.txt; the list shows both, with the
+	// original path rebuilt from path_collection.
+	if err := p.Delete(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Delete a.jpg: %v", err)
+	}
+	if err := p.Delete(ctx, "gone/x.txt"); err != nil {
+		t.Fatalf("Delete x.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListTrash: got %d items, want 2", len(items))
+	}
+	byName := map[string]storage.TrashItem{}
+	for _, it := range items {
+		byName[it.Name] = it
+	}
+	a := byName["a.jpg"]
+	if a.OriginalPath != "/photos/a.jpg" || a.IsDir || a.Size != 1 {
+		t.Fatalf("a.jpg trash item: got %+v, want OriginalPath /photos/a.jpg, file, size 1", a)
+	}
+	if a.DeletedAt.IsZero() {
+		t.Fatalf("a.jpg trash item: DeletedAt must be set (Box reports a real trashed_at)")
+	}
+	if x := byName["x.txt"]; x.OriginalPath != "/gone/x.txt" {
+		t.Fatalf("x.txt trash item: got OriginalPath %q, want /gone/x.txt", x.OriginalPath)
+	}
+
+	// Restore a.jpg to its original location.
+	toRoot, err := p.RestoreTrash(ctx, a.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash a.jpg: %v", err)
+	}
+	if toRoot {
+		t.Fatalf("RestoreTrash a.jpg: restoredToRoot must be false (parent is fine)")
+	}
+	if _, err := p.Stat(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Stat after restore: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after restore: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "x.txt" {
+		t.Fatalf("ListTrash after restore: got %+v, want only x.txt", items)
+	}
+
+	// Parent gone: trash the "gone" folder, then restoring x.txt
+	// must land it in the root instead of failing.
+	if err := p.Delete(ctx, "gone"); err != nil {
+		t.Fatalf("Delete gone folder: %v", err)
+	}
+	x := byName["x.txt"]
+	toRoot, err = p.RestoreTrash(ctx, x.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash x.txt: %v", err)
+	}
+	if !toRoot {
+		t.Fatalf("RestoreTrash x.txt: restoredToRoot must be true (parent is trashed)")
+	}
+	if _, err := p.Stat(ctx, "x.txt"); err != nil {
+		t.Fatalf("Stat x.txt at root after restore: %v", err)
+	}
+	if _, err := p.Stat(ctx, "gone/x.txt"); err == nil {
+		t.Fatalf("Stat gone/x.txt after root restore: want an error")
+	}
+
+	// Permanent delete: the "gone" folder is empty now (x.txt
+	// moved out) — delete it forever too — then trash b.txt,
+	// delete it forever, and it is gone from the trash and from
+	// the drive.
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	for _, it := range items {
+		if it.Name == "gone" {
+			if err := p.DeleteTrashForever(ctx, it.Ref); err != nil {
+				t.Fatalf("DeleteTrashForever gone folder: %v", err)
+			}
+		}
+	}
+	if err := p.Delete(ctx, "b.txt"); err != nil {
+		t.Fatalf("Delete b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "b.txt" {
+		t.Fatalf("ListTrash before permanent delete: got %+v, want only b.txt", items)
+	}
+	if err := p.DeleteTrashForever(ctx, items[0].Ref); err != nil {
+		t.Fatalf("DeleteTrashForever b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after permanent delete: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash after permanent delete: got %+v, want empty", items)
+	}
+	if _, err := p.Stat(ctx, "b.txt"); err == nil {
+		t.Fatalf("Stat b.txt after permanent delete: want an error")
+	}
+
+	// Restoring or permanently deleting a live item is an error,
+	// not a silent no-op: the id is not in the trash.
+	if _, err := p.RestoreTrash(ctx, a.Ref); err == nil {
+		t.Fatalf("RestoreTrash of a live item: want an error")
+	}
+	if err := p.DeleteTrashForever(ctx, a.Ref); err == nil {
+		t.Fatalf("DeleteTrashForever of a live item: want an error")
 	}
 }
 

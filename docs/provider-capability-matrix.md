@@ -1,17 +1,19 @@
-# 各网盘能力对比矩阵（2026-11-30）
+# 各网盘能力对比矩阵（2026-12-04）
 
-> **当前基线：v0.30.0。** 本文档是 `docs/provider-capabilities.md`
+> **当前基线：v0.67.0。** 本文档是 `docs/provider-capabilities.md`
 > （2026-11-26，五家）的继任者：旧文档的 5 列结构装不下 9 家云盘 +
 > 本地文件夹的完整对比，且它记录的七处不一致到 2026-11-30 已基本
 > 解决（见 §6），故另起本文档为准，旧文档只留指向与历史对照。
 >
 > **核对方法：** 每一格以代码为准，不以 Caps 标志为准——
-> `internal/storage/provider.go`（核心 8 方法 + 14 个可选接口）、
+> `internal/storage/provider.go`（核心 8 方法 + 15 个可选接口，见 §0；
+> 另有 `IDStatter` / `SeekableSource` 两个内部接口——收藏重锚定 /
+> 可 seek 源，不进能力表）、
 > `internal/domain/caps.go`（Caps 结构）、10 家驱动的 `Caps()` 与方法表
 > （`internal/storage/providers/*/*.go`）、契约测试
 > `internal/storage/contracttest/contract.go`（`AssertCapsMatchInterfaces`，
 > 断言 Versioner / Copier / Sharer / ShareRevoker / ShareLister /
-> Presigner / ResumableUploader 七项“有方法 ⇔ 标志 true”）、
+> TrashLister / Presigner / ResumableUploader 八项“有方法 ⇔ 标志 true”）、
 > `internal/app/share.go` / `internal/app/versions.go` /
 > `internal/app/fileops.go` / `internal/app/transfers.go` /
 > `internal/sync/*.go`、前端 `InspectorInfo.tsx` / `FileBrowser.tsx` /
@@ -49,17 +51,22 @@ Mkdir / Rename / Delete / Caps`（`internal/storage/provider.go:79`）。
 | `Sharer` | `Share` | `SupportsShare` |
 | `ShareRevoker` | `RevokeShare` | `SupportsRevokeShare` |
 | `ShareLister` | `ListShares` | `SupportsShareList` |
+| `TrashLister` | `ListTrash` / `RestoreTrash` / `DeleteTrashForever` | `SupportsTrashList` |
 | `Presigner` | `PresignedURL` | `SupportsPresignedURL` |
 | `Copier` | `Copy` | `SupportsServerSideCopy` |
 | `Versioner` | `Versions` / `Restore` | `SupportsVersions` |
 | `Thumber` | `Thumbnail` | `SupportsThumbnail` |
 | `QuotaSource` | `Quota` | （无对应 Caps 键；UI 直接断言） |
 | `ResumableUploader` | `ResumeState` / `UploadResumable` | `SupportsResumableUpload` |
+| `RangedReader` | `OpenReadRange` | （无对应 Caps 键；预览代理与播放器直接断言） |
 | `DirectURLer` | `DirectURL` | （无对应 Caps 键；仅供应用内预览） |
 | `SessionExporter` | `ExportSession` | （MEGA 专用；无 Caps 键） |
 
-注意：`QuotaSource` 与 `DirectURLer` 没有 Caps 键——UI 与应用层直接
-类型断言。新盘接入时不要给它们发明 Caps 键（见 §4）。
+注意：`QuotaSource`、`DirectURLer` 与 `RangedReader` 没有 Caps 键——UI 与应用层直接
+类型断言。新盘接入时不要给它们发明 Caps 键（见 §4）。`RangedReader`（Phase 3，
+v0.61.0）10 家全接：预览代理的 Range 请求与 mpv 播放器拖进度直接走它，
+不走 `OpenRead` + 丢弃前缀的慢 seek；`domain/caps.go:17–58` 无对应键是
+有意的，不是漏登记。
 
 ## 1. 完整对比表
 
@@ -81,11 +88,12 @@ Mkdir / Rename / Delete / Caps`（`internal/storage/provider.go:79`）。
 | 浏览 List | ✓ Graph children | ✓ files.list（`in parents`） | ✓ list_folder | ✓ ListObjectsV2 | ✓ file-entries | ✓ list folders/items | ✓ listfolder | ✓ 内存树遍历 | ✓ listFiles（pageSize=1000；文件夹在前、文件在后） | ✓ os.ReadDir |
 | 单个元数据 Stat | ✓ | ✓ | ✓ | ✓ HeadObject | ✓ | ✓ | ✓ | ✓ | ✓（resolve 逐步走 idMap；根 ""→-11） | ✓ os.Stat |
 | 下载 OpenRead | ✓ | ✓（流式；原生文档走 `files.export`，见 quirks） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓（直链现取，302 Location；不带会话头） | ✓ os.Open |
+| 范围下载 OpenReadRange（`RangedReader`，Phase 3，v0.61.0） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待 Phase 6） | ✓（真实临时目录） |
 | 上传 Upload | ✓ 单段 / 会话分片 | ✓ 单段 / 可续传上传 | ✓ 单段 / 会话 | ✓ 单段 / multipart | ✓ 单段 / multipart | ✓ 单段 / 会话分片 | ✓ 单段 | ✓ 分片（go-mega 内部分片） | ✓ CAS 秒传 + 分片（10/20/50+ MiB 按文件大小；并发 3，每片 3 次重试） | ✓ 直写 |
 | 分片大小（MinPartSize） | 5 MiB | 8 MiB | 4 MiB | 5 MiB | 5 MiB | 会话定（实测 8 MiB） | 0（无分片） | 0（go-mega 内部分片） | 10 MiB（CAS 切片下限；同步引擎只把大于一片的文件走续传） | 0 |
 | 新建文件夹 Mkdir | ✓ | ✓ | ✓ | ✓ 零字节占位对象 + `/` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 重命名 / 同盘移动 Rename | ✓ PATCH | ✓ PATCH | ✓ move_v2 | △ CopyObject + DeleteObject（**非原子**） | ✓ POST 改名 | ✓ | ✓ | ✓ | ✓ 批量任务 MOVE（mock 已验：改名取响应 id 更新 idMap，移动保留原 id；真账号待 Phase 6） | ✓ 本地 rename |
-| 删除 Delete | ✓ 进回收站 | ✓ 移入回收站（`trashed=true`） | ✓ delete_v2，进回收站 | ✗ 永久删除（文件夹只删占位对象，**内容残留**，见 §5） | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站（批量任务 DELETE；文件夹服务端递归 mock 已验；真账号待 Phase 6） | ✗ 永久删除（`os.RemoveAll` 递归） |
+| 删除 Delete | ✓ 进回收站 | ✓ 移入回收站（`trashed=true`） | ✓ delete_v2，进回收站 | ✗ 永久删除（无回收站；文件夹按前缀批量删，v0.68.0 已修，mock 已验） | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站（批量任务 DELETE；文件夹服务端递归 mock 已验；真账号待 Phase 6） | ✗ 永久删除（`os.RemoveAll` 递归） |
 | 跨盘移动 MoveNodes | ✓ 复制 + 成功后删源（失败绝不删源） | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | ✓ 同左 | 同左 | ✓ 同左 |
 | 服务端复制（同盘 Copier） | ✗ | ✗（`files.copy` 语义不同，Caps false 是对的） | ✓ copy_v2 | ✓ CopyObject | ✗ | ✗ | ✗ | ✗ | ✓ 批量任务 COPY（mock 已验：新 id 取自 successedFileIdList[0]；真账号待 Phase 6） | ✗ |
 | 跨盘复制 | 全部走 OpenRead → Upload 流式（Copier 只在同盘同 Mount 生效，`internal/app/transfers.go:750`） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
@@ -102,10 +110,11 @@ Mkdir / Rename / Delete / Caps`（`internal/storage/provider.go:79`）。
 | 过期 / 密码设置 | 无入口：`Sharer` 接口无此参数；ZyDrive 从不主动设过期；想设去各家官网 | 同左 | 同左 | — | 同左 | 同左 | 同左 | 同左 | 不适用：v1 无分享 | — |
 | 分享页（v0.26.0） | 不在侧栏（无 ListShares） | 不在侧栏 | ✓ 在侧栏 | 不在侧栏 | 不在侧栏 | 不在侧栏 | ✓ 在侧栏 | 不在侧栏 | 不在侧栏（无 ListShares） | 不在侧栏 |
 
-### 表 D：版本 / 断点续传 / 变更通知 / 搜索 / 容量 / 直链 / 缩略图
+### 表 D：版本 / 断点续传 / 变更通知 / 搜索 / 容量 / 直链 / 缩略图 / 回收站列表
 
 | 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
-|---|---|---|---|---|---|---|---|---|---|---|---|
+|---|---|---|---|---|---|---|---|---|---|---|
+| 回收站列表 TrashLister（`ListTrash` / 还原 / 彻底删除，v0.32.0） | ✓（mock 已验；真账号 400 已发现 2026-11-30，drive-scoped 修复待 Mac 验） | ✓（mock 已验，TestDriveTrash） | ✗（API 无列出全部回收站的调用） | —（无回收站） | ✗（API 无回收站列表接口） | ✓（mock 已验，TestBoxTrash） | ✓（mock 已验，TestPcloudTrash） | ✓（mock 已验，TestMegaTrash；删除时间/原路径不报告） | ✗（v1 不做；2026-12-04 已探：PC 协议无列表/还原端点，停做） | —（无回收站） |
 | 历史版本 Versions / 恢复 | ✓ | ✓（revisions.list；恢复是下载旧版后重传为新 head——Google Drive v3 无服务端恢复端点） | ✓ list_revisions + restore | ✓ ListObjectVersions + GetObject(versionId)（未开版本控制时返回空列表、不报错；**R2 不支持版本控制**，只能验到空列表） | ✗ API 无版本 | ✗ | ✗ | ✗ | ✗（未发现版本接口） | ✗ |
 | 断点续传（跨重启，ResumableUploader） | ✓（v0.23.0：会话持久化 `upload_sessions`） | ✓（v0.23.0，同左） | ✓（v0.23.0，同左） | ✓（v0.23.0：手写 multipart + 持久化会话） | ✓（v0.9.1 起：uploadId + 已完成片持久化 SQLite） | ✓（v0.23.0：会话 id + part_size + 过期 + 已提交片持久化） | ✗（P3 未做；中断从头传） | ✗（**已验证不可行**：go-mega 上传持每调用随机 key + 内存 MAC 链、无重建路径，且 MEGA 无 part-list 查询） | ✓（mock 已验：getUploadFileStatus 查已传字节 + SQLite 会话表；真账号待 Phase 6） | — 不需要（本地复制） |
 | 变更通知 Delta | ✓ `/me/drive/root/delta` | ✓ `changes.list` | ✓ list_folder cursor + longpoll | ✗ 全量扫描 + ETag 比对 | ✗ 全量扫描 | ✗ 全量扫描（Box Events API 能否接成 DeltaSource **待核实**） | ✗ 全量扫描 | ✗ 全量扫描（全树遍历慢） | ✗ 全量扫描（v1 不做，Phase 7） | — |
@@ -167,7 +176,7 @@ CreatedAt / Shared / ThumbURL / Extra（各家自定键，通用代码不许读�
 | 单文件上限 MaxFileSize | 250 GB | 5 TB | 2 TiB（上传会话；Dropbox 2025-12-22 员工公告从 350 GiB 提到 2 TiB，API 文档仍写 350 GB，以新公告为准） | 5 TiB（S3 单对象上限） | 0（无文档上限） | 50 GiB（上传会话上限） | 0（无文档上限） | 0（无文档上限） | 2 GiB（Caps 写死免费档上限；会员更高上限待 Phase 6 实测后分档） | 0（文件系统上限） |
 | 路径长度上限 MaxPathLen | 400 字符 | 0（无文档硬上限） | 0（无文档硬上限） | 0 | 255（文件名 255 字节 UTF-8） | 255（文件名 255 字符） | 255 | 255 | 0（未确认，留 0；Phase 6 实测后填） | 0 |
 | 文件名非法字符 IllegalChars | `"/\:*?<>|` + 保留名 CON/PRN/AUX/NUL/COM1-9/LPT1-9（9 家唯一填了的） | —（Caps 未填） | — | — | — | — | — | — | —（Caps 未填） | — |
-| 文件夹删除 | 服务端递归 | 服务端递归 | 服务端递归 | **只删占位对象，内容残留**（见 §5） | 服务端递归 | 服务端递归（folders 端点） | 服务端递归 | 服务端递归 | 服务端递归（mock 已验；真账号待 Phase 6） | `os.RemoveAll` 递归 |
+| 文件夹删除 | 服务端递归 | 服务端递归 | 服务端递归 | 驱动内按前缀批量删（v0.68.0 已修，mock 已验；真账号待验） | 服务端递归 | 服务端递归（folders 端点） | 服务端递归 | 服务端递归 | 服务端递归（mock 已验；真账号待 Phase 6） | `os.RemoveAll` 递归 |
 
 ## 2. 每家 quirks（表里放不下的一句话）
 
@@ -185,8 +194,8 @@ CreatedAt / Shared / ThumbURL / Extra（各家自定键，通用代码不许读�
   搜索最多翻 10 页。`content_hash` 只在 Dropbox 内部有意义。
 - **S3/R2：** 无真实文件夹（零字节占位对象 + `/`）；重命名 =
   CopyObject + DeleteObject（非原子）；R2 不支持对象版本控制；
-  无桶级配额 API；删除文件夹只删占位对象（见 §5）；
-  未完成 multipart 分片会残留并计费（从不 abort、无清理）。
+  无桶级配额 API；删除文件夹按前缀批量删（v0.68.0 已修）；
+  未完成 multipart 分片同步 run 时清扫 + 手动清理入口（v0.68.0 已修，`CleanupIncompleteUploads`，默认 7 天）。
 - **Drime：** 429 惩罚约 15 小时：共享重试客户端 429 等 60 秒只重试
   一次，再 429 即报人话错停下（`internal/storage/providers/drime/drime.go:49-53,105-116`）；
   上传分片走 R2 预签名直链；`hash` 字段是 URL 安全 ID、不是内容哈希；
@@ -237,8 +246,9 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
   `cmd/*` 的注册处）；`ProviderError` 包操作名，不含密钥。
 - [ ] **Caps 只写已实现的项**：每个 `Supports*` 必须有对应方法，
   契约测试 `AssertCapsMatchInterfaces` 会断言 Versioner / Copier /
-  Sharer / ShareRevoker / ShareLister / Presigner / ResumableUploader
-  七项（`internal/storage/contracttest/contract.go:126`）；
+  Sharer / ShareRevoker / ShareLister / TrashLister / Presigner /
+  ResumableUploader
+  八项（`internal/storage/contracttest/contract.go:126`）；
   断言不过测试即失败——不要手写 aspirational 的 true。
 - [ ] **Node 映射表**：在表 F 里加一列——每个字段填 API 字段名 /
   未接入原因；`CreatedAt` 没有就空着，绝不拿 mtime 冒充创建时间
@@ -303,6 +313,8 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | 分享链接 | `Sharer.Share` | `SupportsShare` | Inspector 分享入口 + 右键菜单 |
 | 撤销分享 | `ShareRevoker.RevokeShare`（幂等：无链接也报成功） | `SupportsRevokeShare` | 同上（无此接口时 UI 显示“请到官网删除”） |
 | 列出全部已分享 | `ShareLister.ListShares` | `SupportsShareList` | 分享页侧栏 |
+| 回收站列表 / 还原 / 彻底删除 | `TrashLister.ListTrash` / `RestoreTrash` / `DeleteTrashForever` | `SupportsTrashList` | 回收站页侧栏 |
+| 范围下载（拖进度） | `RangedReader.OpenReadRange`（`[offset, offset+length)`，上游忽略 Range 回 200 全文时必须报错、不得错位串流） | （无 Caps 键，直接断言） | 预览代理 Range 请求 + mpv 播放器拖进度 |
 | 预签名直链 | `Presigner.PresignedURL`（必须报真实过期） | `SupportsPresignedURL` | Inspector 预签名入口；预览内部链接（无过期）走 `DirectURLer`，不要冒充 Presigner |
 | 服务端复制（同盘） | `Copier.Copy`（不删源；移动自己删） | `SupportsServerSideCopy` | 传输 worker 同盘复制分支（`transfers.go:750`）；跨盘仍走流式 |
 | 历史版本 | `Versioner.Versions` / `Restore` | `SupportsVersions` | Inspector 历史版本入口 |
@@ -315,7 +327,8 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 
 ### 4.3 不要做的（已确认的坑）
 
-- 不要给 `QuotaSource` / `DirectURLer` / `SessionExporter` 发明 Caps 键。
+- 不要给 `QuotaSource` / `DirectURLer` / `RangedReader` /
+  `SessionExporter` 发明 Caps 键。
 - 不要把客户端遍历标成 `SupportsSearch=true`（MEGA 的先例已修正）。
 - 不要把预览内部链接（无过期）冒充 `Presigner`（OneDrive/Dropbox 的先例）。
 - 不要在 `Share` 里加过期/密码参数（接口无此参数；想设去官网）。
@@ -328,11 +341,11 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 
 | 缺口 | 涉及 | 状态 |
 |---|---|---|
-| S3 文件夹删除只删占位对象、内容残留 | S3 | 未修。`DeleteNodes`（`internal/app/fileops.go:44`）按 ref 逐个调 `Delete`，不展开文件夹；S3 `Delete` 是单个 `DeleteObject`（`s3.go:435`）。同步删除是按文件逐项删，不受影响；界面删文件夹才中招。修法（二选一）：`DeleteNodes` 遇文件夹先 List 展开再删，或 S3 驱动内按前缀批量删；修完补测试。 |
+| S3 文件夹删除只删占位对象、内容残留 | S3 | **已修（v0.68.0）。**S3 `Delete` 改为先 `ListObjectsV2` 列出 `key/` 下全部对象，再 `DeleteObjects` 每批 1000 个删（`internal/storage/providers/s3/s3.go`）；测试 `TestS3DeleteFolderRemovesContents` 等 mock 已验，真账号待验。 |
 | 同步上传不在断点续传体系内 | 全部 | **已修（v0.49.0）。**`copyFile`（`internal/sync/run.go:322`）经 `useResumable`（`run.go:337`）按 Caps 路由：目标 `SupportsResumableUpload` 且文件大于 `MinPartSize` 且 spool 目录已配时，走 `copyFileResumable`（源端先落盘再 `UploadResumable`，会话存 SQLite 跨重启续传）；否则仍走 io.Pipe。189 符合该门（`SupportsResumableUpload=true`、`MinPartSize=10 MiB`，`cloud189.go:326,341`；`ResumeState`/`UploadResumable` 见 `resume.go:235,283`），故 **>10 MiB 的文件同步到 189 也走断点续传**；≤10 MiB 的单片文件无续传意义，仍走 pipe。 |
-| 挂载写回不在断点续传体系内 | 全部 | 未修。挂载写回（`mount/uploader.go:316`）直接调 `Upload`，不走 `ResumableUploader`；S3 未完成 multipart 分片残留并计费（从不 abort、无清理）；MEGA/pCloud 大文件中断从头传。 |
+| 挂载写回不在断点续传体系内 | 全部 | 未修。挂载写回（`mount/uploader.go:316`）直接调 `Upload`，不走 `ResumableUploader`；S3 未完成 multipart 分片 v0.68.0 已修（同步 run 时清扫 + 手动入口 `App.CleanupIncompleteUploads`，默认 7 天，失败记日志进 Failed）；MEGA/pCloud 大文件中断从头传（未修）。 |
 | Google Drive 深文件搜索导航回退到根 | Google Drive | 未修。`Search` 返回的 Node 无父路径（`drive.go:805`），导航只能回退到根。 |
-| 双向同步“保留右”是 no-op | 全部 | 已披露。双向执行只写目标端，下次同步会再次报冲突（UI 已写明）。 |
+| 双向同步“保留右”是 no-op | 全部 | **已修（v0.68.0）。**`executeConflict` 的 keep-right 改为反向复制（目标端 → 源端），两边收敛后不再重复报冲突；keep-newer 右端较新时同理；回归测试 `TestExecuteConflictKeepRightNoRepeat`。已知边界：CompareSizeTime 下 mtime 不同仍可能再报（无驱动在 Upload 时保留 mtime），需基线感知另修。 |
 | `IDBased` 标记与 Ref 形态不一致 | OneDrive / Drime / Box / MEGA / 天翼云盘 | 未收敛。见表 E 说明；该标记无代码消费，属信息性，不拦功能。 |
 | Box Events / pCloud diff 能否接成 `DeltaSource` | Box / pCloud | 待核实（未查 API 文档，不写结论）。 |
 
@@ -347,7 +360,7 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | pCloud 欧洲区换 Token 端点 | pCloud | 未在真实欧洲账号上验过。 |
 | Box 自建应用授权全流程 | Box | 须先完成自建应用注册。 |
 | MEGA 大文件上传 + 会话过期分类 | MEGA | 2026-11-26 实测全过（登录、容量、建文件夹、上传/下载往返、重命名/删除、会话导出+恢复、搜索），但大文件上传与 `ErrSessionExpired` 只在服务器拒会话时触发这两项待复测。 |
-| Drime 容量按工作区 | Drime | 真账号跑通过（aigo 流水线实测上传/下载）。 |
+| Drime 容量按工作区 | Drime | aigo Python 流水线在真实账号上跑通过，只证明 Drime 账号与 API 本身可用，**不算 ZyDrive 驱动验过**（见 §5.3 与验证矩阵 §3 第 1 条）；驱动的容量只有 mock（`TestDrimeQuotaIsWorkspaceScoped`），真账号待验。 |
 | 本地文件夹 Agent 端置灰 | 本地 | 设计已定，待真机验。 |
 | 189 家庭云全流程（建家庭云挂载、浏览/容量、转存、同步） | 天翼云盘 | v0.67.0 mock 已验（驱动 + App 测试），真账号待验：先确认账号有家庭云空间（见 `docs/189-family-cloud.md` 第 0 步），再按该文档的 Mac 验证步骤逐项验。 |
 
@@ -355,7 +368,12 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 
 - **S3/R2**：唯一全流程端到端跑过的云（R2 测试桶 hk-ecs；令牌已删除，2026-11-26 用户确认）。
 - **MEGA**：2026-11-26 真账号实测全过（见 5.2 表）；账号曾被锁（-16），重置密码后恢复，旧会话继续有效。
-- **Drime**：真实账号跑通过（上传/下载经 aigo 流水线实测）。
+- **Drime**：aigo Python 流水线在真实账号上跑通过（上传/下载），但那是
+  另一套客户端，**不算 ZyDrive Go 驱动验过**——驱动第一次碰真 API
+  （2026-12-01 同步读）当场失败（302 到 R2 预签名链接、鉴权层重定向后
+  又贴 Bearer 头、R2 报 400）。驱动本身真账号只跑通过 List
+  （2026-12-01 同步扫描出 39 项），其余全是 mock；“真账号跑通过”
+  只认 ZyDrive 驱动本身跑的，见验证矩阵 §3 第 1 条。
 
 ## 6. 旧文档七处不一致的现状（2026-11-26 → 2026-11-30）
 
@@ -363,11 +381,11 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 
 | # | 2026-11-26 的问题 | 2026-11-30 现状 |
 |---|---|---|
-| 1 | Caps 与实现对不上（Google Drive/S3/Dropbox 的 `SupportsVersions=true` 无实现；S3 的 `SupportsShare=true` 无 `Share()`） | **已解决。** v0.12.0 把 Versions 与 Copier 真做了出来（Google Drive/S3/Dropbox）；S3 的 `SupportsShare` 已改回 false（预签名走 `Presigner`）；契约测试 `AssertCapsMatchInterfaces` 七项断言已落地（`contracttest/contract.go:126`）。 |
+| 1 | Caps 与实现对不上（Google Drive/S3/Dropbox 的 `SupportsVersions=true` 无实现；S3 的 `SupportsShare=true` 无 `Share()`） | **已解决。** v0.12.0 把 Versions 与 Copier 真做了出来（Google Drive/S3/Dropbox）；S3 的 `SupportsShare` 已改回 false（预签名走 `Presigner`）；契约测试 `AssertCapsMatchInterfaces` 八项断言已落地（`contracttest/contract.go:126`；v0.32.0 加 TrashLister 后由七项变八项）。 |
 | 2 | 分享两个名字（`Share()` 与 `ShareLink()` 并存；Box/MEGA/pCloud 进不了统一入口） | **已解决。** Box/MEGA/pCloud 的 `ShareLink` 已统一改名 `Share`，实现 `Sharer` 接口；应用层 `ShareLink`（`internal/app/share.go:74`）统一断言 `Sharer`。 |
 | 3 | Ref 两套语义（路径型 vs ID 型，重建方式各写各的） | **仍在，但已登记。** 见表 E：真正用 ID 当 Ref 的只有 Google Drive 与 pCloud；其余路径形驱动内部各有 path→ID 映射（OneDrive Extra、Drime resolve、Box idMap、MEGA 树）；`IDBased` 的真实含义已写进表 E，不再含糊。 |
 | 4 | 校验值五种方言（只在注释里写“不可跨云比”，无统一规则落代码） | **部分解决。** 各家 `HashKind` 已登记（见表 E）；“算法不同不比较”的规则仍在 `domain.Node` 注释层，未落成代码断言。 |
-| 5 | 删除语义分散（S3 文件夹删除只删占位对象、内容残留） | **未修。** 见 §5.1 第一行。 |
+| 5 | 删除语义分散（S3 文件夹删除只删占位对象、内容残留） | **已修（v0.68.0）。** 见 §5.1 第一行。 |
 | 6 | Extra 是收容区（键名各家自定） | **仍在。** 各家 Extra 键已登记在表 F；通用代码不许读的规则未变。版本恢复仍依赖 Extra 里的 versionId（Google Drive/S3/OneDrive）。 |
 | 7 | 检查器“高级”是能力名清单，不是功能入口（分享、版本后端已实现但界面没接线；能力名里有实现不存在的项） | **已解决。** v0.12.0 版本已接线、v0.22.0 分享与预签名直链已接线（Inspector 入口 + 右键菜单）、v0.26.0 分享页已落地；Inspector 能力清单只列断言通过的项（`InspectorInfo.tsx:29-37`）。 |
 

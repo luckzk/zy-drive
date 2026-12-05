@@ -3,13 +3,15 @@
 // Sidebar — the same shape as Shares (v0.26.0 scheme B): the
 // global Sidebar filters to trash-capable mounts while this
 // page is open; clicks there only switch the selection below,
-// never the browse mount (see App.handleSelectMount). Only
-// Google Drive and OneDrive implement TrashLister
+// never the browse mount (see App.handleSelectMount). Google
+// Drive, OneDrive, Box, pCloud and MEGA implement TrashLister
 // (Caps.supportsTrashList); Dropbox has no list-trash call and
-// S3 / local have no recycle bin at all, so they never appear
-// here. DeletedAt is the file's last modification time on both
-// providers — neither API reports a separate deletion timestamp
-// — so the column is called "最后修改", not "删除时间".
+// S3 / local / 189 have no recycle bin at all, so they never
+// appear here. DeletedAt semantics differ per provider — Box
+// reports the real deletion time (trashed_at); Google Drive,
+// OneDrive and pCloud approximate it with the last modification
+// time; MEGA reports none (empty, shown as "—") — so the column
+// is called "删除时间".
 // OneDrive recycle bin goes through the drive-scoped endpoints
 // (/drives/{driveId}/recycleBin, v0.33.0): the /me/drive/recycleBin
 // path does not exist on some drives — seen on a work/school
@@ -47,7 +49,7 @@ export default function TrashPage({
   onAddMount: () => void
 }) {
   // Only mounts whose driver implements storage.TrashLister
-  // (Caps.supportsTrashList — Google Drive and OneDrive only)
+  // (Caps.supportsTrashList — Google Drive, OneDrive, Box, pCloud, MEGA)
   // appear here. The frontend never judges by provider name.
   const supported = useMemo(() => mounts.filter((m) => m.caps.supportsTrashList), [mounts])
   const selected = useMemo(
@@ -204,7 +206,7 @@ export default function TrashPage({
             : selected.provider === 'onedrive'
               ? '回收站里的文件 30 天后自动彻底删除（工作 / 学校账号为 93 天）。'
               : ''}
-          时间列是最后修改时间：两家网盘都不提供单独的删除时间。
+          时间列是删除时间：Box 是真实删除时间；Google Drive、OneDrive、pCloud 用最后修改时间近似；MEGA 不提供，显示 —。
         </p>
       )}
 
@@ -220,7 +222,7 @@ export default function TrashPage({
       ) : supported.length === 0 ? (
         <div className="empty">
           <h2>还没有支持回收站的网盘</h2>
-          <p>目前只有 Google Drive 和 OneDrive 支持在这里查看回收站。</p>
+          <p>目前 Google Drive、OneDrive、Box、pCloud、MEGA 支持在这里查看回收站。</p>
           <button className="btn-primary" onClick={onAddMount}>
             添加网盘
           </button>
@@ -252,7 +254,7 @@ export default function TrashPage({
                 <tr>
                   <th>名称</th>
                   <th>原位置</th>
-                  <th>最后修改</th>
+                  <th>删除时间</th>
                   <th className="num">大小</th>
                   <th>操作</th>
                 </tr>

@@ -31,6 +31,16 @@
 //     resolved to ids through a path -> id cache, like Drime.
 //   - Delete moves to trash (Box's default); folders delete
 //     recursively (recursive=true).
+//   - Trash: GET /folders/trash/items (limit/offset paged);
+//     GET /files/{id}/trash or /folders/{id}/trash to identify
+//     a trashed item; POST /files/{id} or /folders/{id} to
+//     restore ({} = in place, {"parent": {"id": "0"}} = root);
+//     DELETE /files/{id}/trash or /folders/{id}/trash to
+//     permanently delete. Trash items carry a real trashed_at
+//     and path_collection (the original path) — unlike Drive
+//     and OneDrive, no timestamp has to be approximated. The
+//     Favorites collection (/collections/{id}/items) is a
+//     different thing entirely and is never the trash.
 //   - Search: GET /search (content search; the driver filters to
 //     the name when the server matches content too).
 package box
@@ -177,6 +187,10 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // Box's Search is real server-side search, name-filtered).
 var _ storage.Searcher = (*Provider)(nil)
 
+// ListTrash / RestoreTrash / DeleteTrashForever implement
+// storage.TrashLister (v0.68.0, trash page).
+var _ storage.TrashLister = (*Provider)(nil)
+
 // Caps declares Box capabilities.
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
@@ -185,6 +199,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        false,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
+		SupportsTrashList:       true, // v0.68.0, trash page: /folders/trash/items + POST restore + DELETE /trash
 		SupportsSearch:          true,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
@@ -209,6 +224,26 @@ type boxItem struct {
 	ModifiedAt string `json:"modified_at"`
 	CreatedAt  string `json:"created_at"`
 	SHA1       string `json:"sha1"`
+	// TrashedAt is the time the item was put in the trash
+	// (trash items only; null otherwise). Box is the one
+	// provider that reports a real deletion timestamp — no
+	// approximation from the modified time is needed.
+	TrashedAt string `json:"trashed_at,omitempty"`
+	// Parent is the folder the item lives in — for a trashed
+	// item, its original parent (null when Box cannot tell).
+	Parent *struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		Name string `json:"name"`
+	} `json:"parent,omitempty"`
+	// PathCollection is the chain of ancestors, root first —
+	// for a trashed item, the original path (Search reuses
+	// the same shape for its own path_collection).
+	PathCollection *struct {
+		Entries []struct {
+			Name string `json:"name"`
+		} `json:"entries"`
+	} `json:"path_collection,omitempty"`
 	// SharedLink is present when the item has a shared link
 	// (null otherwise). Only its presence is read.
 	SharedLink *struct {
@@ -677,6 +712,153 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 	return nil
 }
 
+// --- optional interfaces: trash ---
+
+// ListTrash implements storage.TrashLister (v0.68.0, trash page):
+// GET /folders/trash/items, paged by limit/offset. Ref is the
+// Box id — trash operations take IDs, never display paths.
+// DeletedAt is the real trashed_at Box reports (unlike Drive /
+// OneDrive, which have to approximate from the modified time);
+// it falls back to modified_at when Box leaves it null.
+// OriginalPath is rebuilt from path_collection (the original
+// ancestors, root first); "" when Box reports none. This is
+// the trash — not the Favorites collection, which is a
+// separate /collections/{id}/items listing and is never read
+// here.
+func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
+	var out []storage.TrashItem
+	offset := 0
+	for {
+		u := fmt.Sprintf("%s/folders/trash/items?limit=%d&offset=%d&fields=id,type,name,size,modified_at,created_at,trashed_at,parent,path_collection",
+			p.apiBase, listLimit, offset)
+		var resp struct {
+			TotalCount int       `json:"total_count"`
+			Entries    []boxItem `json:"entries"`
+		}
+		if err := p.doJSON(ctx, "ListTrash", http.MethodGet, u, nil, &resp); err != nil {
+			return nil, err
+		}
+		for _, e := range resp.Entries {
+			it := storage.TrashItem{
+				Ref:   e.ID,
+				Name:  e.Name,
+				IsDir: e.Type == "folder",
+				Size:  -1,
+			}
+			if !it.IsDir {
+				it.Size = e.Size
+			}
+			if t, err := time.Parse(time.RFC3339, e.TrashedAt); err == nil {
+				it.DeletedAt = t
+			} else if t, err := time.Parse(time.RFC3339, e.ModifiedAt); err == nil {
+				it.DeletedAt = t
+			}
+			if e.PathCollection != nil && len(e.PathCollection.Entries) > 0 {
+				var parts []string
+				for _, pe := range e.PathCollection.Entries {
+					if pe.Name != "" {
+						parts = append(parts, pe.Name)
+					}
+				}
+				parts = append(parts, e.Name)
+				it.OriginalPath = "/" + strings.Join(parts, "/")
+			}
+			out = append(out, it)
+		}
+		if len(out) >= resp.TotalCount || len(resp.Entries) == 0 {
+			break
+		}
+		offset += len(resp.Entries)
+	}
+	return out, nil
+}
+
+// trashedItem identifies one trashed item by id: Box has no
+// single "trashed item" endpoint, so a file is probed first
+// (GET /files/{id}/trash) and then a folder (GET
+// /folders/{id}/trash). kind is "files" or "folders" — the
+// segment RestoreTrash / DeleteTrashForever must use. Both
+// probes 404ing means the id is not in the trash at all (live,
+// permanently deleted, or never existed).
+func (p *Provider) trashedItem(ctx context.Context, op, ref string) (boxItem, string, error) {
+	var item boxItem
+	if err := p.doJSON(ctx, op, http.MethodGet,
+		p.apiBase+"/files/"+url.PathEscape(ref)+"/trash?fields=id,type,name,size,modified_at,created_at,trashed_at,parent,path_collection",
+		nil, &item); err == nil {
+		return item, "files", nil
+	} else if !strings.Contains(err.Error(), "404") {
+		return boxItem{}, "", err
+	}
+	if err := p.doJSON(ctx, op, http.MethodGet,
+		p.apiBase+"/folders/"+url.PathEscape(ref)+"/trash?fields=id,type,name,size,modified_at,created_at,trashed_at,parent,path_collection",
+		nil, &item); err != nil {
+		if strings.Contains(err.Error(), "404") {
+			return boxItem{}, "", p.wrap(op, fmt.Errorf("box: no such trashed item: %q: %w", ref, storage.ErrNotFound))
+		}
+		return boxItem{}, "", err
+	}
+	return item, "folders", nil
+}
+
+// RestoreTrash implements storage.TrashLister: POST
+// /files/{id} (or /folders/{id}) with {} restores the item in
+// place; {"parent": {"id": "0"}} restores it to the root.
+// The original parent is checked first — a 404 on it means it
+// is gone or itself trashed, and the restore goes to the root
+// instead of failing, per the trash page contract (the same
+// fallback Drive and OneDrive use). A name taken in the
+// original folder is not handled: Box answers 409 and the
+// error surfaces, like on the other drivers.
+func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
+	item, kind, err := p.trashedItem(ctx, "RestoreTrash", ref)
+	if err != nil {
+		return false, err
+	}
+	restoreToRoot := false
+	if item.Parent != nil && item.Parent.ID != "" && item.Parent.ID != "0" {
+		var parent boxItem
+		if err := p.doJSON(ctx, "RestoreTrash", http.MethodGet,
+			p.apiBase+"/folders/"+url.PathEscape(item.Parent.ID)+"?fields=id,type,name,item_status",
+			nil, &parent); err != nil {
+			// A 404 means the parent is gone (permanently
+			// deleted) or itself trashed — a live folder
+			// answers 200. Any other error is real and
+			// fails the restore.
+			if strings.Contains(err.Error(), "404") {
+				restoreToRoot = true
+			} else {
+				return false, err
+			}
+		}
+	}
+	body := map[string]any{}
+	if restoreToRoot {
+		body["parent"] = map[string]any{"id": "0"}
+	}
+	u := p.apiBase + "/" + kind + "/" + url.PathEscape(item.ID)
+	if err := p.doJSON(ctx, "RestoreTrash", http.MethodPost, u, body, nil); err != nil {
+		return false, err
+	}
+	return restoreToRoot, nil
+}
+
+// DeleteTrashForever implements storage.TrashLister: DELETE
+// /files/{id}/trash (or /folders/{id}/trash) permanently
+// deletes the trashed item — the /trash suffix matters: a
+// plain DELETE would only move a live item to the trash.
+// Irreversible; the app layer asks the user to confirm first.
+func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
+	item, kind, err := p.trashedItem(ctx, "DeleteTrashForever", ref)
+	if err != nil {
+		return err
+	}
+	u := p.apiBase + "/" + kind + "/" + url.PathEscape(item.ID) + "/trash"
+	if err := p.doJSON(ctx, "DeleteTrashForever", http.MethodDelete, u, nil, nil); err != nil {
+		return err
+	}
+	return nil
+}
+
 // Search searches by name (Box's search also matches content; the
 // driver keeps only name matches, so a content hit does not
 // surprise the user with a file whose name says nothing).
@@ -691,11 +873,6 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 		TotalCount int `json:"total_count"`
 		Entries    []struct {
 			boxItem
-			PathCollection struct {
-				Entries []struct {
-					Name string `json:"name"`
-				} `json:"entries"`
-			} `json:"path_collection"`
 		} `json:"entries"`
 	}
 	if err := p.doJSON(ctx, "Search", http.MethodGet, u, nil, &resp); err != nil {
@@ -707,9 +884,11 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 			continue
 		}
 		var parts []string
-		for _, pe := range e.PathCollection.Entries {
-			if pe.Name != "" {
-				parts = append(parts, pe.Name)
+		if e.PathCollection != nil {
+			for _, pe := range e.PathCollection.Entries {
+				if pe.Name != "" {
+					parts = append(parts, pe.Name)
+				}
 			}
 		}
 		parts = append(parts, e.Name)

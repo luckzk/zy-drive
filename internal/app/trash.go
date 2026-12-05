@@ -13,8 +13,9 @@ import (
 // trash.go — the recycle-bin page (v0.32.0): list / restore /
 // permanently delete. Only mounts whose driver implements
 // storage.TrashLister offer this (Caps.SupportsTrashList —
-// Google Drive and OneDrive only); anything else gets a
-// plain-language "not supported" instead of a half-built list.
+// Google Drive, OneDrive, Box, pCloud and MEGA); anything else
+// gets a plain-language "not supported" instead of a
+// half-built list.
 // The backend re-checks the interface here — a mount whose
 // driver lost the implementation reports "not supported"
 // instead of failing halfway through.
