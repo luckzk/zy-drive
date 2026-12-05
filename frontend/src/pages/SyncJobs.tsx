@@ -217,10 +217,12 @@ function deleteCountOf(plan: Plan): number {
 }
 
 // ---- §7 conflict choices: labels + honest per-choice notes.
-// The sync engine only ever writes the target side, so "keep
-// right" is a no-op (the source still holds its version and the
-// conflict will likely come back next sync) — the UI must never
-// claim the conflict is "resolved" or both sides are now equal.
+// "keep right" (and a keep-newer that lands on the right) copies
+// the target version back over the source copy, so both sides end
+// up holding the same version and the conflict does not come back
+// next sync. "keep both" is the one choice that leaves the two
+// sides different on purpose — the target keeps both versions —
+// so that conflict may be reported again on the next preview.
 const CONFLICT_CHOICE_LABELS: Record<ConflictChoice, string> = {
   'keep-both': '保留双方',
   'keep-left': '保留源（左）',
@@ -233,7 +235,7 @@ function conflictChoiceNote(choice: ConflictChoice): string {
     case 'keep-left':
       return '源端版本覆盖目标端原名。'
     case 'keep-right':
-      return '目标端不动；源端仍保留左版本，下次同步可能再次提示这个冲突。'
+      return '目标端版本覆盖源端：两边变成同一份，下次同步不再提示这个冲突。'
     case 'keep-newer':
       return '按修改时间，新的那份占原名。'
     case 'keep-both':

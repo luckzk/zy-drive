@@ -210,7 +210,18 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 func writeErr(w http.ResponseWriter, status int, summary string) {
 	w.WriteHeader(status)
-	writeJSON(w, map[string]any{"error_summary": summary})
+	body := map[string]any{"error_summary": summary}
+	// The real API answers path errors as a tagged union
+	// ({"error": {".tag": "path", "path": {".tag": "not_found"}}}).
+	// Without it the driver's Stat ErrNotFound branch — which keys
+	// on the top-level tag — can never fire in tests, so a missing
+	// path would come back as a bare "dropbox api 409" instead of
+	// storage.ErrNotFound and no test could tell.
+	if rest, ok := strings.CutPrefix(summary, "path/"); ok {
+		seg, _, _ := strings.Cut(rest, "/")
+		body["error"] = map[string]any{".tag": "path", "path": map[string]any{".tag": seg}}
+	}
+	writeJSON(w, body)
 }
 
 // serveRange answers a file download with HTTP Range support and
@@ -611,6 +622,128 @@ func TestDropboxContractAgainstMock(t *testing.T) {
 	p, srv := newTestProvider(t)
 	defer srv.Close()
 	contracttest.Run(t, func() (storage.Provider, error) { return p, nil })
+}
+
+// TestDropboxStatMkdirRenameDelete (P0-4): the core four had no
+// direct mock call — they only ran inside the shared contract
+// suite (contracttest.Run), so a grep for p.Stat/p.Mkdir/p.Rename/
+// p.Delete in this file found nothing and the verification matrix
+// marked all four ❌. This test pins them directly, with each
+// state change verified through List/Stat afterwards.
+func TestDropboxStatMkdirRenameDelete(t *testing.T) {
+	p, srv := newTestProvider(t)
+	defer srv.Close()
+	ctx := t.Context()
+
+	// Stat: root, missing, file, folder.
+	if n, err := p.Stat(ctx, ""); err != nil || !n.IsDir {
+		t.Fatalf("Stat root: %+v, %v", n, err)
+	}
+	if _, err := p.Stat(ctx, "missing.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat missing: err=%v, want storage.ErrNotFound", err)
+	}
+	// Mkdir: create, idempotent re-create, nested under it.
+	if err := p.Mkdir(ctx, "docs"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := p.Mkdir(ctx, "docs"); err != nil {
+		t.Fatalf("Mkdir again: %v (must be idempotent)", err)
+	}
+	if err := p.Mkdir(ctx, "docs/sub"); err != nil {
+		t.Fatalf("Mkdir nested: %v", err)
+	}
+	if n, err := p.Stat(ctx, "docs/sub"); err != nil || !n.IsDir || n.Name != "sub" {
+		t.Fatalf("Stat folder: %+v, %v", n, err)
+	}
+	if _, err := p.Upload(ctx, "docs/a.txt", strings.NewReader("hello"), 5); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if n, err := p.Stat(ctx, "docs/a.txt"); err != nil || n.Size != 5 || n.Name != "a.txt" || n.IsDir {
+		t.Fatalf("Stat file: %+v, %v", n, err)
+	}
+	// Rename: same-folder file rename, then cross-folder move.
+	if err := p.Rename(ctx, "docs/a.txt", "docs/b.txt"); err != nil {
+		t.Fatalf("Rename same folder: %v", err)
+	}
+	if _, err := p.Stat(ctx, "docs/a.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat old name after rename: err=%v, want ErrNotFound", err)
+	}
+	if err := p.Mkdir(ctx, "archive"); err != nil {
+		t.Fatalf("Mkdir archive: %v", err)
+	}
+	if err := p.Rename(ctx, "docs/b.txt", "archive/b.txt"); err != nil {
+		t.Fatalf("Rename across folders: %v", err)
+	}
+	if n, err := p.Stat(ctx, "archive/b.txt"); err != nil || n.Size != 5 {
+		t.Fatalf("Stat after move: %+v, %v", n, err)
+	}
+	if err := p.Rename(ctx, "docs/nope.txt", "docs/x.txt"); err == nil {
+		t.Fatal("Rename of a missing source must fail")
+	}
+	// Folder rename (empty folder: the mock's move_v2 renames the
+	// directory key only, it does not re-parent children).
+	if err := p.Rename(ctx, "docs/sub", "docs/sub2"); err != nil {
+		t.Fatalf("Rename folder: %v", err)
+	}
+	if n, err := p.Stat(ctx, "docs/sub2"); err != nil || !n.IsDir {
+		t.Fatalf("Stat renamed folder: %+v, %v", n, err)
+	}
+	// Delete: file, then folder; Stat afterwards must fail.
+	if err := p.Delete(ctx, "archive/b.txt"); err != nil {
+		t.Fatalf("Delete file: %v", err)
+	}
+	if _, err := p.Stat(ctx, "archive/b.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat after delete: err=%v, want ErrNotFound", err)
+	}
+	if err := p.Delete(ctx, "archive"); err != nil {
+		t.Fatalf("Delete folder: %v", err)
+	}
+	if _, err := p.Stat(ctx, "archive"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat deleted folder: err=%v, want ErrNotFound", err)
+	}
+	if err := p.Delete(ctx, "archive"); err == nil {
+		t.Fatal("Delete of a missing path must fail")
+	}
+	// Root listing reflects the deletes: only docs (with sub2) left.
+	nodes, err := p.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List root: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != "docs" {
+		t.Fatalf("List root: %+v, want only docs", nodes)
+	}
+}
+
+// TestDropboxCopyServerSide (P0-4): Copy already ran in
+// TestDropboxVersionsRestoreCopy, but through a storage.Copier
+// interface variable (cp.Copy), so the verification matrix's
+// `p.Copy(` grep missed it and the Copier cell stayed ❌. This
+// is the direct-call twin: same behavior, pinned on p.Copy.
+func TestDropboxCopyServerSide(t *testing.T) {
+	p, srv := newTestProvider(t)
+	defer srv.Close()
+	ctx := t.Context()
+	if _, err := p.Upload(ctx, "a.txt", strings.NewReader("v1"), 2); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if err := p.Copy(ctx, "a.txt", "b.txt"); err != nil {
+		t.Fatalf("Copy: %v", err)
+	}
+	// The source stays and the destination has the same bytes.
+	for _, ref := range []string{"a.txt", "b.txt"} {
+		rc, err := p.OpenRead(ctx, ref)
+		if err != nil {
+			t.Fatalf("OpenRead %s: %v", ref, err)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if string(got) != "v1" {
+			t.Fatalf("OpenRead %s: %q, want %q", ref, got, "v1")
+		}
+	}
+	if err := p.Copy(ctx, "missing.txt", "c.txt"); err == nil {
+		t.Fatal("Copy of a missing source must fail")
+	}
 }
 
 func TestDropboxSearchShareThumbnail(t *testing.T) {

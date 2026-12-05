@@ -8,6 +8,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/mount"
 	"github.com/luckzk/zy-drive/internal/player"
+	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/sync"
 )
 
@@ -220,6 +221,11 @@ func (s *DesktopService) RunSync(ctx context.Context, job *domain.SyncJob, plan 
 
 // Transfers lists transfers for the bottom queue panel.
 func (s *DesktopService) Transfers() []*domain.Transfer { return s.app.Transfers() }
+
+// TransferStats returns the 本日 / 本周 completed-transfer totals
+// for the transfer dock (upload / download / copy, local day and
+// Monday-start week — see docs/transfer-stats.md).
+func (s *DesktopService) TransferStats() domain.TransferStats { return s.app.TransferStats() }
 
 // UploadFiles enqueues files dropped on the window for upload into
 // the current directory. The worker executes them asynchronously;
@@ -725,6 +731,17 @@ func (s *DesktopService) ListFavorites(ctx context.Context) ([]FavoriteItem, err
 // is provably gone and returns how many were removed (v0.32.0).
 func (s *DesktopService) CleanupInvalidFavorites(ctx context.Context) (int, error) {
 	return s.app.CleanupInvalidFavorites(ctx)
+}
+
+// CleanupIncompleteUploads aborts a mount's abandoned multipart
+// uploads older than olderThanDays (<= 0 means the driver's
+// default age, 7 days on S3) and returns what was found,
+// aborted, skipped as too new, and which aborts failed (v0.68.0,
+// P1-5). The frontend shows the counts; a mount whose driver
+// does not support cleanup fails with a plain-language error.
+// (mygo.ts is regenerated from this type by `mygo generate`.)
+func (s *DesktopService) CleanupIncompleteUploads(ctx context.Context, mountID string, olderThanDays int) (storage.IncompleteUploadCleanup, error) {
+	return s.app.CleanupIncompleteUploads(ctx, mountID, olderThanDays)
 }
 
 // RecordRecent records one user touch for the recents page

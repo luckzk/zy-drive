@@ -4,6 +4,7 @@ package pcloud
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -32,6 +33,16 @@ type mockEntry struct {
 	size     int64
 	content  []byte
 	modified string
+	// trashed models pCloud's Trash: Delete marks the entry
+	// (and, for a folder, its descendants) instead of removing
+	// it, so ListTrash / RestoreTrash / DeleteTrashForever can
+	// be tested end to end. origParentID is where the entry
+	// lived before deletion (the API's origparentfolderid);
+	// parentID is where it sits in the trash (0 = trash root,
+	// or the trashed parent folder for entries deleted with
+	// their folder).
+	trashed      bool
+	origParentID int64
 }
 
 type mockPcloud struct {
@@ -95,13 +106,122 @@ func (m *mockPcloud) metaJSON(e *mockEntry) map[string]any {
 		// v0.22.0: pCloud listfolder metadata carries both.
 		"created":  "Tue, 20 Jan 2026 03:04:05 +0000",
 		"isshared": !e.isFolder,
+		// Trash fields (live entries carry the zero values):
+		// the API's own id ("f123" / "d456"), where the entry
+		// sits in the trash, where it lived before deletion,
+		// and whether it is deleted.
+		"parentfolderid":     e.parentID,
+		"origparentfolderid": e.origParentID,
+		"isdeleted":          e.trashed,
 	}
 	if e.isFolder {
 		v["folderid"] = e.id
+		v["id"] = "d" + strconv.FormatInt(e.id, 10)
 	} else {
 		v["fileid"] = e.id
+		v["id"] = "f" + strconv.FormatInt(e.id, 10)
 	}
 	return v
+}
+
+// pathOf returns a folder's display path ("/Photos") by walking
+// its live ancestors; "" when the folder is gone or trashed.
+// Caller holds m.mu.
+func (m *mockPcloud) pathOf(folderID int64) string {
+	if folderID == 0 {
+		return "/"
+	}
+	var parts []string
+	cur, ok := m.entries[folderID]
+	if !ok || cur.trashed || !cur.isFolder {
+		return ""
+	}
+	for cur.parentID != 0 {
+		parent, ok := m.entries[cur.parentID]
+		if !ok || parent.trashed {
+			return ""
+		}
+		parts = append([]string{parent.name}, parts...)
+		cur = parent
+	}
+	parts = append(parts, m.entries[folderID].name)
+	return "/" + strings.Join(parts, "/")
+}
+
+// trashChildren lists the trashed entries sitting directly in
+// a trash folder (0 = trash root), by name. Caller holds m.mu.
+func (m *mockPcloud) trashChildren(parentID int64) []*mockEntry {
+	var out []*mockEntry
+	for _, e := range m.entries {
+		if e.trashed && e.parentID == parentID {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+// trashEntry moves a live entry to the trash (what deletefile /
+// deletefolder do): the entry keeps its contents, records
+// where it lived, and sits at the trash root unless its parent
+// is itself trashed — then it stays inside that parent. A
+// folder takes its descendants with it. Caller holds m.mu.
+func (m *mockPcloud) trashEntry(id int64) {
+	e, ok := m.entries[id]
+	if !ok || e.trashed {
+		return
+	}
+	e.trashed = true
+	e.origParentID = e.parentID
+	if e.parentID != 0 {
+		if parent, ok := m.entries[e.parentID]; ok && parent.trashed {
+			// Stays inside the trashed parent.
+		} else {
+			e.parentID = 0
+		}
+	}
+	if e.isFolder {
+		for _, c := range m.entries {
+			if c.parentID == id {
+				m.trashEntry(c.id)
+			}
+		}
+	}
+}
+
+// restoreDest is the mock of /trash_restorepath: the nearest
+// live ancestor of the entry's original parent, or 0 (the
+// root) when every ancestor is gone. Caller holds m.mu.
+func (m *mockPcloud) restoreDest(e *mockEntry) int64 {
+	pid := e.origParentID
+	for pid != 0 {
+		parent, ok := m.entries[pid]
+		if !ok {
+			return 0
+		}
+		if parent.trashed {
+			pid = parent.origParentID
+			continue
+		}
+		return pid
+	}
+	return 0
+}
+
+// untrashEntry brings a trashed entry back to the live tree at
+// dest (a folder brings its descendants with it). Caller
+// holds m.mu.
+func (m *mockPcloud) untrashEntry(e *mockEntry, dest int64) {
+	e.trashed = false
+	e.parentID = dest
+	e.origParentID = 0
+	if e.isFolder {
+		for _, c := range m.entries {
+			if c.parentID == e.id && c.trashed {
+				m.untrashEntry(c, e.id)
+			}
+		}
+	}
 }
 
 func (m *mockPcloud) writeJSON(w http.ResponseWriter, v any) {
@@ -145,6 +265,12 @@ func (m *mockPcloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleDelete(w, r, false)
 	case p == "/deletefolder" && r.Method == http.MethodGet:
 		m.handleDelete(w, r, true)
+	case p == "/trash_list" && r.Method == http.MethodGet:
+		m.handleTrashList(w, r)
+	case p == "/trash_restorepath" && r.Method == http.MethodGet:
+		m.handleTrashRestorePath(w, r)
+	case p == "/trash_restore" && r.Method == http.MethodGet:
+		m.handleTrashRestore(w, r)
 	case p == "/renamefile" && r.Method == http.MethodGet:
 		m.handleRename(w, r, false)
 	case p == "/renamefolder" && r.Method == http.MethodGet:
@@ -171,7 +297,7 @@ func (m *mockPcloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (m *mockPcloud) children(parentID int64) []*mockEntry {
 	var out []*mockEntry
 	for _, e := range m.entries {
-		if e.parentID == parentID {
+		if e.parentID == parentID && !e.trashed {
 			out = append(out, e)
 		}
 	}
@@ -191,6 +317,7 @@ func (m *mockPcloud) handleList(w http.ResponseWriter, r *http.Request) {
 		"result": 0,
 		"metadata": map[string]any{
 			"name": "root", "isfolder": true, "folderid": folderID,
+			"path":     m.pathOf(folderID),
 			"contents": contents,
 		},
 	})
@@ -324,20 +451,129 @@ func (m *mockPcloud) handleDelete(w http.ResponseWriter, r *http.Request, isFold
 		m.writeErr(w, 2005, "File or folder not found.")
 		return
 	}
-	if isFolder {
-		var del func(pid int64)
-		del = func(pid int64) {
-			for _, c := range m.entries {
-				if c.parentID == pid {
-					del(c.id)
-					delete(m.entries, c.id)
+	if e.trashed {
+		// Already in the trash: deletefile / deletefolder
+		// removes it for good (what DeleteTrashForever does).
+		if isFolder {
+			var del func(pid int64)
+			del = func(pid int64) {
+				for _, c := range m.entries {
+					if c.parentID == pid {
+						del(c.id)
+						delete(m.entries, c.id)
+					}
 				}
 			}
+			del(id)
 		}
-		del(id)
+		delete(m.entries, id)
+		m.writeJSON(w, map[string]any{"result": 0})
+		return
 	}
-	delete(m.entries, id)
+	// A live entry goes to the trash (pCloud's default).
+	m.trashEntry(id)
 	m.writeJSON(w, map[string]any{"result": 0})
+}
+
+// handleTrashList serves GET /trash_list: the contents of a
+// trash folder (0 = trash root), top-level only unless
+// recursive=1.
+func (m *mockPcloud) handleTrashList(w http.ResponseWriter, r *http.Request) {
+	folderID, _ := strconv.ParseInt(r.URL.Query().Get("folderid"), 10, 64)
+	recursive := r.URL.Query().Get("recursive") != ""
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var contents []map[string]any
+	var walk func(pid int64)
+	walk = func(pid int64) {
+		for _, e := range m.trashChildren(pid) {
+			contents = append(contents, m.metaJSON(e))
+			if recursive && e.isFolder {
+				walk(e.id)
+			}
+		}
+	}
+	walk(folderID)
+	name := "/"
+	if folderID != 0 {
+		if e, ok := m.entries[folderID]; ok {
+			name = e.name
+		}
+	}
+	m.writeJSON(w, map[string]any{
+		"result": 0,
+		"metadata": map[string]any{
+			"name": name, "isfolder": true, "folderid": folderID,
+			"path": m.pathOf(folderID), "contents": contents,
+		},
+	})
+}
+
+// handleTrashRestorePath serves GET /trash_restorepath: where
+// a restore would land (nearest live ancestor of the original
+// parent, or the root).
+func (m *mockPcloud) handleTrashRestorePath(w http.ResponseWriter, r *http.Request) {
+	fileID, _ := strconv.ParseInt(r.URL.Query().Get("fileid"), 10, 64)
+	folderID, _ := strconv.ParseInt(r.URL.Query().Get("folderid"), 10, 64)
+	var id int64
+	isFolder := folderID != 0
+	if isFolder {
+		id = folderID
+	} else {
+		id = fileID
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[id]
+	if !ok || e.isFolder != isFolder || !e.trashed {
+		m.writeErr(w, 2009, "File not found.")
+		return
+	}
+	dest := m.restoreDest(e)
+	destName := "The destination folder"
+	if dest == 0 {
+		destName = "root"
+	} else if d, ok := m.entries[dest]; ok {
+		destName = d.name
+	}
+	m.writeJSON(w, map[string]any{
+		"result":   0,
+		"metadata": m.metaJSON(e),
+		"destination": map[string]any{
+			"name": destName, "folderid": dest,
+			"isfolder": true, "ismine": true,
+		},
+	})
+}
+
+// handleTrashRestore serves GET /trash_restore: restores one
+// trashed file or folder, to restoreto= when given, else to
+// the destination /trash_restorepath would calculate.
+func (m *mockPcloud) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
+	fileID, _ := strconv.ParseInt(r.URL.Query().Get("fileid"), 10, 64)
+	folderID, _ := strconv.ParseInt(r.URL.Query().Get("folderid"), 10, 64)
+	var id int64
+	isFolder := folderID != 0
+	if isFolder {
+		id = folderID
+	} else {
+		id = fileID
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[id]
+	if !ok || e.isFolder != isFolder || !e.trashed {
+		m.writeErr(w, 2009, "File not found.")
+		return
+	}
+	dest := m.restoreDest(e)
+	if v := r.URL.Query().Get("restoreto"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			dest = n
+		}
+	}
+	m.untrashEntry(e, dest)
+	m.writeJSON(w, map[string]any{"result": 0, "metadata": m.metaJSON(e)})
 }
 
 func (m *mockPcloud) handleRename(w http.ResponseWriter, r *http.Request, isFolder bool) {
@@ -384,7 +620,7 @@ func (m *mockPcloud) handleSearch(w http.ResponseWriter, r *http.Request) {
 	defer m.mu.Unlock()
 	var entries []map[string]any
 	for _, e := range m.entries {
-		if e.isFolder || !strings.Contains(strings.ToLower(e.name), q) {
+		if e.isFolder || e.trashed || !strings.Contains(strings.ToLower(e.name), q) {
 			continue
 		}
 		v := m.metaJSON(e)
@@ -508,6 +744,254 @@ func TestContract(t *testing.T) {
 	p, srv := newTestProvider(t, mock)
 	defer srv.Close()
 	contracttest.Run(t, func() (storage.Provider, error) { return p, nil })
+}
+
+// TestPcloudRenameDelete (P0-4): Rename and Delete had no direct
+// mock call — they only ran inside the shared contract suite
+// (contracttest.Run), so a grep for p.Rename/p.Delete in this file
+// found nothing and the verification matrix marked both ❌. (Stat
+// and Mkdir already have direct calls: TestPcloudListShares and
+// TestPcloudMkdirExisting.) This test pins Rename/Delete directly,
+// with each state change verified through Stat afterwards.
+func TestPcloudRenameDelete(t *testing.T) {
+	mock := newMockPcloud()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+
+	if err := p.Mkdir(ctx, "docs"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := p.Upload(ctx, "docs/a.txt", strings.NewReader("hello"), 5); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	// Same-folder file rename.
+	if err := p.Rename(ctx, "docs/a.txt", "docs/b.txt"); err != nil {
+		t.Fatalf("Rename same folder: %v", err)
+	}
+	if _, err := p.Stat(ctx, "docs/a.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat old name after rename: err=%v, want ErrNotFound", err)
+	}
+	if n, err := p.Stat(ctx, "docs/b.txt"); err != nil || n.Size != 5 {
+		t.Fatalf("Stat after rename: %+v, %v", n, err)
+	}
+	// Cross-folder move (rename + movefile).
+	if err := p.Mkdir(ctx, "archive"); err != nil {
+		t.Fatalf("Mkdir archive: %v", err)
+	}
+	if err := p.Rename(ctx, "docs/b.txt", "archive/b.txt"); err != nil {
+		t.Fatalf("Rename across folders: %v", err)
+	}
+	if n, err := p.Stat(ctx, "archive/b.txt"); err != nil || n.Size != 5 {
+		t.Fatalf("Stat after move: %+v, %v", n, err)
+	}
+	// Folder rename.
+	if err := p.Mkdir(ctx, "docs/sub"); err != nil {
+		t.Fatalf("Mkdir nested: %v", err)
+	}
+	if err := p.Rename(ctx, "docs/sub", "docs/sub2"); err != nil {
+		t.Fatalf("Rename folder: %v", err)
+	}
+	if n, err := p.Stat(ctx, "docs/sub2"); err != nil || !n.IsDir {
+		t.Fatalf("Stat renamed folder: %+v, %v", n, err)
+	}
+	// Invalid renames must fail: missing source, same name.
+	if err := p.Rename(ctx, "docs/nope.txt", "docs/x.txt"); err == nil {
+		t.Fatal("Rename of a missing source must fail")
+	}
+	if err := p.Rename(ctx, "archive/b.txt", "archive/b.txt"); err == nil {
+		t.Fatal("Rename to the same name must fail")
+	}
+	// Delete: file, then a folder with a child (recursive).
+	if _, err := p.Upload(ctx, "docs/sub2/inner.txt", strings.NewReader("x"), 1); err != nil {
+		t.Fatalf("Upload into renamed folder: %v", err)
+	}
+	if err := p.Delete(ctx, "archive/b.txt"); err != nil {
+		t.Fatalf("Delete file: %v", err)
+	}
+	if _, err := p.Stat(ctx, "archive/b.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat after delete: err=%v, want ErrNotFound", err)
+	}
+	if err := p.Delete(ctx, "docs/sub2"); err != nil {
+		t.Fatalf("Delete folder: %v", err)
+	}
+	if _, err := p.Stat(ctx, "docs/sub2/inner.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat child of deleted folder: err=%v, want ErrNotFound", err)
+	}
+	// Delete of a missing path, and of the root, must fail.
+	if err := p.Delete(ctx, "docs/sub2"); err == nil {
+		t.Fatal("Delete of a missing path must fail")
+	}
+	if err := p.Delete(ctx, ""); err == nil {
+		t.Fatal("Delete of the root must fail")
+	}
+}
+
+// TestPcloudTrash (v0.68.0): Delete moves to the trash
+// (/trash_list lists it, with the original path rebuilt from
+// origparentfolderid), RestoreTrash brings it back in place
+// (or to the root when its parent is gone, via
+// /trash_restorepath + /trash_restore), and
+// DeleteTrashForever removes it for good with the same
+// /deletefile / /deletefolder calls Delete uses — on a
+// trashed entry they permanently remove it instead of moving
+// it anywhere.
+func TestPcloudTrash(t *testing.T) {
+	mock := newMockPcloud()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+	if !p.Caps().SupportsTrashList {
+		t.Fatalf("Caps must claim SupportsTrashList")
+	}
+	// An empty trash lists empty.
+	items, err := p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash empty: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash empty: got %d items, want 0", len(items))
+	}
+	if err := p.Mkdir(ctx, "photos"); err != nil {
+		t.Fatalf("Mkdir photos: %v", err)
+	}
+	if _, err := p.Upload(ctx, "photos/a.jpg", strings.NewReader("A"), 1); err != nil {
+		t.Fatalf("Upload a.jpg: %v", err)
+	}
+	if _, err := p.Upload(ctx, "b.txt", strings.NewReader("B"), 1); err != nil {
+		t.Fatalf("Upload b.txt: %v", err)
+	}
+	if err := p.Mkdir(ctx, "gone"); err != nil {
+		t.Fatalf("Mkdir gone: %v", err)
+	}
+	if _, err := p.Upload(ctx, "gone/x.txt", strings.NewReader("X"), 1); err != nil {
+		t.Fatalf("Upload x.txt: %v", err)
+	}
+
+	// Trash a.jpg and x.txt; the list shows both, with the
+	// original path rebuilt from origparentfolderid, and refs
+	// are the pCloud id refs ("f123"), not display paths.
+	if err := p.Delete(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Delete a.jpg: %v", err)
+	}
+	if err := p.Delete(ctx, "gone/x.txt"); err != nil {
+		t.Fatalf("Delete x.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListTrash: got %d items, want 2", len(items))
+	}
+	byName := map[string]storage.TrashItem{}
+	for _, it := range items {
+		byName[it.Name] = it
+	}
+	a := byName["a.jpg"]
+	if a.OriginalPath != "/photos/a.jpg" || a.IsDir || a.Size != 1 {
+		t.Fatalf("a.jpg trash item: got %+v, want OriginalPath /photos/a.jpg, file, size 1", a)
+	}
+	if !strings.HasPrefix(a.Ref, "f") {
+		t.Fatalf("a.jpg trash item: Ref %q, want a pCloud id ref (f...)", a.Ref)
+	}
+	if a.DeletedAt.IsZero() {
+		t.Fatalf("a.jpg trash item: DeletedAt must be set (last-modified time)")
+	}
+	if x := byName["x.txt"]; x.OriginalPath != "/gone/x.txt" {
+		t.Fatalf("x.txt trash item: got OriginalPath %q, want /gone/x.txt", x.OriginalPath)
+	}
+
+	// Restore a.jpg to its original location.
+	toRoot, err := p.RestoreTrash(ctx, a.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash a.jpg: %v", err)
+	}
+	if toRoot {
+		t.Fatalf("RestoreTrash a.jpg: restoredToRoot must be false (parent is fine)")
+	}
+	if _, err := p.Stat(ctx, "photos/a.jpg"); err != nil {
+		t.Fatalf("Stat after restore: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after restore: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "x.txt" {
+		t.Fatalf("ListTrash after restore: got %+v, want only x.txt", items)
+	}
+
+	// Parent gone: trash the "gone" folder, then restoring x.txt
+	// must land it in the root instead of failing.
+	if err := p.Delete(ctx, "gone"); err != nil {
+		t.Fatalf("Delete gone folder: %v", err)
+	}
+	x := byName["x.txt"]
+	toRoot, err = p.RestoreTrash(ctx, x.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash x.txt: %v", err)
+	}
+	if !toRoot {
+		t.Fatalf("RestoreTrash x.txt: restoredToRoot must be true (parent is trashed)")
+	}
+	if _, err := p.Stat(ctx, "x.txt"); err != nil {
+		t.Fatalf("Stat x.txt at root after restore: %v", err)
+	}
+	if _, err := p.Stat(ctx, "gone/x.txt"); err == nil {
+		t.Fatalf("Stat gone/x.txt after root restore: want an error")
+	}
+
+	// Permanent delete: the "gone" folder is empty now (x.txt
+	// moved out) — delete it forever too — then trash b.txt,
+	// delete it forever, and it is gone from the trash and from
+	// the drive.
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	for _, it := range items {
+		if it.Name == "gone" {
+			if !strings.HasPrefix(it.Ref, "d") {
+				t.Fatalf("gone trash item: Ref %q, want a pCloud id ref (d...)", it.Ref)
+			}
+			if err := p.DeleteTrashForever(ctx, it.Ref); err != nil {
+				t.Fatalf("DeleteTrashForever gone folder: %v", err)
+			}
+		}
+	}
+	if err := p.Delete(ctx, "b.txt"); err != nil {
+		t.Fatalf("Delete b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "b.txt" {
+		t.Fatalf("ListTrash before permanent delete: got %+v, want only b.txt", items)
+	}
+	if err := p.DeleteTrashForever(ctx, items[0].Ref); err != nil {
+		t.Fatalf("DeleteTrashForever b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after permanent delete: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash after permanent delete: got %+v, want empty", items)
+	}
+	if _, err := p.Stat(ctx, "b.txt"); err == nil {
+		t.Fatalf("Stat b.txt after permanent delete: want an error")
+	}
+
+	// Restoring a live item fails (the restore-path probe
+	// answers "not found"), and so does permanently deleting
+	// an id that is not in the trash at all.
+	if _, err := p.RestoreTrash(ctx, a.Ref); err == nil {
+		t.Fatalf("RestoreTrash of a live item: want an error")
+	}
+	if err := p.DeleteTrashForever(ctx, "f99999"); err == nil {
+		t.Fatalf("DeleteTrashForever of an unknown id: want an error")
+	}
 }
 
 func TestPcloudUploadSmall(t *testing.T) {

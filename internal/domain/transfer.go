@@ -85,3 +85,30 @@ type Transfer struct {
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
 }
+
+// TransferStats is the 本日 / 本周 completed-transfer totals shown
+// in the transfer dock. The full counting definition lives in
+// docs/transfer-stats.md; the short version:
+//   - Only bytes of transfers that COMPLETED are counted, at their
+//     full file size, attributed to the day they completed —
+//     failed / cancelled / interrupted attempts contribute
+//     nothing, even for bytes that crossed the wire before the
+//     failure.
+//   - "本日" is the local calendar day (00:00–24:00 machine-local
+//     time); "本周" is the local week starting Monday 00:00.
+//   - Upload / download / copy are counted separately. A sync
+//     copy counts as upload (local → cloud), download (cloud →
+//     local) or copy (cloud → cloud) by the job's sides.
+//
+// DayStart / WeekStart are the period boundaries in local time,
+// so the UI can show the exact range instead of guessing.
+type TransferStats struct {
+	DayStart      time.Time `json:"dayStart"`
+	WeekStart     time.Time `json:"weekStart"`
+	TodayUpload   int64     `json:"todayUpload"`
+	TodayDownload int64     `json:"todayDownload"`
+	TodayCopy     int64     `json:"todayCopy"`
+	WeekUpload    int64     `json:"weekUpload"`
+	WeekDownload  int64     `json:"weekDownload"`
+	WeekCopy      int64     `json:"weekCopy"`
+}

@@ -167,6 +167,14 @@ func (a *megaAdapter) Root() megaNode {
 	return &megaNodeAdapter{n: a.m.FS.GetRoot()}
 }
 
+func (a *megaAdapter) Trash() megaNode {
+	t := a.m.FS.GetTrash()
+	if t == nil {
+		return nil
+	}
+	return &megaNodeAdapter{n: t}
+}
+
 func (a *megaAdapter) Children(n megaNode) ([]megaNode, error) {
 	nodes, err := a.m.FS.GetChildren(n.(*megaNodeAdapter).n)
 	if err != nil {

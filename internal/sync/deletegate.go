@@ -92,8 +92,10 @@ const (
 	// and overwrites the target copy. Explicit user choice only.
 	ConflictKeepLeft ConflictChoice = "keep-left"
 	// ConflictKeepRight: the target (right) version wins; the
-	// source copy is left alone on its own side. Explicit user
-	// choice only; the runner does nothing for this item.
+	// runner overwrites the source copy with it (a reverse copy,
+	// target → source), so both sides converge and the conflict
+	// does not come back on the next preview. Explicit user
+	// choice only.
 	ConflictKeepRight ConflictChoice = "keep-right"
 	// ConflictKeepNewer: the newer version (by ModTime) wins the
 	// name. Only offered when both sides are cloud drives

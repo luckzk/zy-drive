@@ -103,10 +103,11 @@ func (p *Plan) CountDeletes() int {
 // summed Size of every item that moves bytes (upload / update /
 // conflict copy). Delete items move nothing and are excluded, so
 // this is the denominator for live speed and ETA, not the plan's
-// raw file count. A keep-right conflict still counts its Size
-// even though it copies nothing — the plan cannot know the
-// choice's byte cost until execution, so the total is a planned
-// upper bound, not a promise. Nil-safe.
+// raw file count. A keep-right conflict counts its Size (the left
+// version's size) even though the reverse copy moves the right
+// version's bytes — the plan cannot know the choice's byte cost
+// until execution, so the total is a planned upper bound, not a
+// promise. Nil-safe.
 func (p *Plan) TotalCopyBytes() int64 {
 	if p == nil {
 		return 0

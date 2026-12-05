@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -249,6 +249,9 @@ export const api = {
   // the safety-gate dialog — the frontend never recomputes it.
   deletePolicyForJob: (job: SyncJob) => DesktopService.deletePolicyForJob(job),
   transfers: async () => nonNull(await DesktopService.transfers()),
+  // 本日 / 本周已完成传输总量（transfer dock 统计行；口径见
+  // docs/transfer-stats.md）。后端读不到数时返回全 0，不抛错。
+  transferStats: async (): Promise<TransferStats> => (await DesktopService.transferStats()) ?? { dayStart: '', weekStart: '', todayUpload: 0, todayDownload: 0, todayCopy: 0, weekUpload: 0, weekDownload: 0, weekCopy: 0 },
   uploadFiles: async (mountID: string, ref: string, paths: string[]): Promise<{ transfers: Transfer[]; skipped: UploadSkipped[]; excluded: number }> => {
     const r = await DesktopService.uploadFiles(mountID, ref, paths)
     if (!r) return { transfers: [], skipped: [], excluded: 0 }

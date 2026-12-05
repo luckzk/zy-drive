@@ -4,6 +4,7 @@ package drime
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -715,6 +716,61 @@ func TestContract(t *testing.T) {
 	p, srv := newTestProvider(t, mock)
 	defer srv.Close()
 	contracttest.Run(t, func() (storage.Provider, error) { return p, nil })
+}
+
+// TestDrimeDelete (P0-4): Delete had no direct mock call — it only
+// ran inside the shared contract suite (contracttest.Run), so a
+// grep for p.Delete in this file found nothing and the verification
+// matrix marked Delete ❌. This test pins it directly, with each
+// state change verified through List/Stat afterwards. (The mock's
+// delete removes one entry only: a folder delete is not recursive
+// in the mock, so only an empty folder is deleted here.)
+func TestDrimeDelete(t *testing.T) {
+	mock := newMockDrime()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	ctx := t.Context()
+
+	if err := p.Mkdir(ctx, "docs"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := p.Upload(ctx, "docs/a.txt", strings.NewReader("hello"), 5); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if err := p.Mkdir(ctx, "empty"); err != nil {
+		t.Fatalf("Mkdir empty: %v", err)
+	}
+	// Delete the file: Stat afterwards must fail, the folder stays.
+	if err := p.Delete(ctx, "docs/a.txt"); err != nil {
+		t.Fatalf("Delete file: %v", err)
+	}
+	if _, err := p.Stat(ctx, "docs/a.txt"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat after delete: err=%v, want ErrNotFound", err)
+	}
+	if n, err := p.Stat(ctx, "docs"); err != nil || !n.IsDir {
+		t.Fatalf("Stat parent folder after file delete: %+v, %v", n, err)
+	}
+	nodes, err := p.List(ctx, "docs")
+	if err != nil {
+		t.Fatalf("List docs: %v", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("List docs after delete: %+v, want empty", nodes)
+	}
+	// Delete the empty folder.
+	if err := p.Delete(ctx, "empty"); err != nil {
+		t.Fatalf("Delete folder: %v", err)
+	}
+	if _, err := p.Stat(ctx, "empty"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Stat after folder delete: err=%v, want ErrNotFound", err)
+	}
+	// Delete of a missing path must fail (resolve fails first).
+	if err := p.Delete(ctx, "empty"); err == nil {
+		t.Fatal("Delete of a missing path must fail")
+	}
+	if err := p.Delete(ctx, "docs/nope.txt"); err == nil {
+		t.Fatal("Delete of a missing file must fail")
+	}
 }
 
 func TestListPagination(t *testing.T) {

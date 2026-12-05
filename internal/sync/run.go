@@ -55,6 +55,16 @@ type Runner struct {
 	// receiver must be goroutine-safe — copies run in parallel.
 	// A nil hook is never called.
 	OnBytesCopied func(runID string, n int64)
+	// OnCopyCompleted is called once per file a copyFile call
+	// finishes successfully, with the file's size. The app layer
+	// wires it to the daily-stats ledger (see
+	// cache.RecordTransferBytes): only completed copies count
+	// toward 本日 / 本周 totals — a copy that fails mid-file
+	// contributes nothing. It fires for ordinary copies and for
+	// conflict copies alike (including reverse copies,
+	// target → source); the receiver classifies the direction.
+	// A nil hook is never called.
+	OnCopyCompleted func(size int64)
 	// SpoolDir is where large sync copies stage the source file
 	// before a resumable upload (v0.49.0, see copyFileResumable
 	// and spool.go). "" disables spooling: every copy takes the
@@ -139,6 +149,17 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 	if err := validateConflictChoices(plan); err != nil {
 		return fail(err)
 	}
+	// Sweep the destination's abandoned multipart uploads
+	// (v0.68.0, P1-5): an S3 upload interrupted by a crash or a
+	// killed process leaves its parts billing storage until
+	// something aborts it, and the resumable path deliberately
+	// never aborts (aborting would throw resumable work away).
+	// The sweep runs once per run, on the destination only —
+	// the Agent runs sync jobs on a schedule, which is the
+	// periodic cadence, and desktop runs sweep the same way.
+	// Best-effort like sweepOldSpools: a failed sweep is logged
+	// and never fails the run.
+	sweepIncompleteUploads(ctx, dst)
 	// Deletes last.
 	var deletes, copies []PlanItem
 	for _, item := range plan.Items {
@@ -183,6 +204,32 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 	now := transfer.Now()
 	run.EndedAt = &now
 	return run, nil
+}
+
+// sweepIncompleteUploads aborts the destination's abandoned
+// multipart uploads (v0.68.0, P1-5). Only drivers that implement
+// storage.IncompleteUploadCleaner are touched — the rest keep
+// working exactly as before. The sweep is best-effort: a listing
+// failure or a per-upload abort failure is logged with its
+// reason and never fails the run. The counts are logged too, so
+// the residue is visible instead of silent.
+func sweepIncompleteUploads(ctx context.Context, dst storage.Provider) {
+	c, ok := dst.(storage.IncompleteUploadCleaner)
+	if !ok {
+		return
+	}
+	res, err := c.CleanupIncompleteUploads(ctx, 0)
+	if err != nil {
+		log.Printf("sync: 清理未完成分片失败：%v", err)
+		return
+	}
+	if res.Found == 0 {
+		return
+	}
+	log.Printf("sync: 清理未完成分片：发现 %d 个，清理 %d 个，跳过 %d 个（太新），失败 %d 个", res.Found, res.Aborted, res.Skipped, len(res.Failed))
+	for _, f := range res.Failed {
+		log.Printf("sync: 清理未完成分片失败：%s", f)
+	}
 }
 
 // ensureParentDirs creates the destination parent directories of
@@ -319,10 +366,16 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // Large files to a resumable destination go through
 // copyFileResumable; everything else keeps the pipe path.
 func (r *Runner) copyFile(ctx context.Context, srcPath, dstPath string, size int64, src, dst storage.Provider, run *domain.Run) error {
+	var err error
 	if r.useResumable(dst, size) {
-		return r.copyFileResumable(ctx, srcPath, dstPath, size, src, dst, run)
+		err = r.copyFileResumable(ctx, srcPath, dstPath, size, src, dst, run)
+	} else {
+		err = r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
 	}
-	return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
+	if err == nil && r.OnCopyCompleted != nil {
+		r.OnCopyCompleted(size)
+	}
+	return err
 }
 
 // useResumable reports whether this copy should go through the
@@ -563,26 +616,37 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 }
 
 // executeConflict applies the user's per-item choice (§7). The
-// runner only ever moves bytes source → target (the copy
-// direction Execute supports); the target side's own version is
-// already in place, so:
+// runner only ever moves bytes source → target for ordinary items;
+// conflicts are the exception — a winner has to propagate to the
+// losing side, or the two sides never converge and the conflict
+// comes back on the next preview (that was the old keep-right
+// no-op: the target already held its version, the runner did
+// nothing, and the source still held its own):
 //   - keep-both (default): the target version keeps the original
 //     name; the source version is uploaded as a conflict copy
 //     ("name (conflict copy from left <date>).ext"). Nothing is
 //     overwritten, nothing is deleted, no timestamp decides.
 //   - keep-left: the source version overwrites the target copy
 //     under the original name (explicit user choice).
-//   - keep-right: nothing to do — the target already holds it.
+//   - keep-right: the target version overwrites the source copy
+//     under the original name (explicit user choice) — a reverse
+//     copy, target → source, so both sides end up holding the
+//     right version and the conflict does not reappear.
 //   - keep-newer: only when both sides are cloud drives; the
 //     newer ModTime wins the name (source-newer = keep-left,
-//     target-newer = keep-right). Local-involved plans are
-//     rejected earlier by validateConflictChoices.
+//     target-newer = keep-right, i.e. the same reverse copy).
+//     Local-involved plans are rejected earlier by
+//     validateConflictChoices.
 func (r *Runner) executeConflict(ctx context.Context, plan *Plan, item PlanItem, src, dst storage.Provider, run *domain.Run) error {
 	d := plan.ConflictFor(item.Path)
 	choice := d.ChoiceOrDefault()
 	switch choice {
 	case ConflictKeepRight:
-		return nil
+		// The target already holds the winning version; the
+		// losing source copy must be overwritten with it, or
+		// the next preview still sees two different versions
+		// and reports the same conflict again.
+		return r.copyFile(ctx, item.Path, item.Path, rightSize(d, item.Size), dst, src, run)
 	case ConflictKeepLeft:
 		size := item.Size
 		if d != nil && d.LeftSize > 0 {
@@ -596,7 +660,9 @@ func (r *Runner) executeConflict(ctx context.Context, plan *Plan, item PlanItem,
 		leftMod, _ := time.Parse(time.RFC3339, d.LeftModTime)
 		rightMod, _ := time.Parse(time.RFC3339, d.RightModTime)
 		if !leftMod.IsZero() && !rightMod.IsZero() && rightMod.After(leftMod) {
-			return nil // target (right) is newer: keep it, do nothing
+			// Target (right) is newer: same reverse copy as
+			// keep-right — the winner must reach the source.
+			return r.copyFile(ctx, item.Path, item.Path, rightSize(d, item.Size), dst, src, run)
 		}
 		size := item.Size
 		if d.LeftSize > 0 {
@@ -617,4 +683,16 @@ func (r *Runner) executeConflict(ctx context.Context, plan *Plan, item PlanItem,
 		}
 		return r.copyFile(ctx, item.Path, copyName, size, src, dst, run)
 	}
+}
+
+// rightSize is the byte count a reverse copy (target → source)
+// moves: the winning right version's size when known, otherwise
+// the plan item's size (the left version's size — the best
+// available estimate; the copy itself streams whatever the
+// target actually holds).
+func rightSize(d *ConflictDetail, itemSize int64) int64 {
+	if d != nil && d.RightSize > 0 {
+		return d.RightSize
+	}
+	return itemSize
 }

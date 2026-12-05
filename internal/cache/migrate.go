@@ -465,6 +465,15 @@ var migrations = []string{
 		dir_ref TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
 		PRIMARY KEY (mount_id, ref)
 	)`,
+	// v59 (transfer daily stats): completed-transfer bytes
+	// bucketed by LOCAL date + kind, so the transfer dock can
+	// show 本日 / 本周 totals without scanning the transfers
+	// table (which never sees sync-runner copies — see
+	// docs/transfer-stats.md for the full definition).
+	`CREATE TABLE IF NOT EXISTS transfer_daily_stats (
+		day TEXT NOT NULL, kind TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (day, kind)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

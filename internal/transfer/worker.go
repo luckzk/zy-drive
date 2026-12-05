@@ -27,6 +27,14 @@ type Worker struct {
 	executor Executor
 	sem      *Semaphore
 
+	// OnCompleted is called once per transfer that finishes
+	// successfully, with a copy of the finished transfer (nil =
+	// no hook). The app layer wires it to the daily-stats ledger
+	// (see cache.RecordTransferBytes): only completed transfers
+	// count toward 本日 / 本周 totals, so failed attempts — and
+	// their partial bytes — never reach the stats.
+	OnCompleted func(t domain.Transfer)
+
 	mu      sync.Mutex
 	limiter *Limiter
 	running map[string]context.CancelFunc
@@ -134,6 +142,11 @@ func (w *Worker) runOne(ctx context.Context, t *domain.Transfer) {
 		return
 	}
 	_ = w.queue.SetStatus(t.ID, domain.TransferCompleted, "")
+	if w.OnCompleted != nil {
+		cp := *t
+		cp.Status = domain.TransferCompleted
+		w.OnCompleted(cp)
+	}
 }
 
 // Cancel cancels a running transfer by ID.

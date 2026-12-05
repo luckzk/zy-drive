@@ -513,6 +513,24 @@ export interface FlushResult {
 }
 
 /**
+ * IncompleteUploadCleanup is the result of sweeping a driver's
+ * abandoned multipart uploads: how many were listed under the
+ * mount (Found), how many were aborted (Aborted), how many were
+ * too new to touch (Skipped), and the ones whose abort failed
+ * (Failed, one human-readable "key: reason" entry each — the
+ * driver also logs every failure, so a failed abort is never
+ * silently swallowed). A non-empty Failed does not make the
+ * call an error: the rest were still cleaned, and the caller
+ * reports the failures from this list.
+ */
+export interface IncompleteUploadCleanup {
+  found: number;
+  aborted: number;
+  skipped: number;
+  failed: string[];
+}
+
+/**
  * JobProgress is GET /api/jobs/:id/progress: the live state of a
  * job's current run, if any (v0.44.0). It is the in-memory progress
  * the runner tracks while a run executes — Done counts finished plan
@@ -1655,6 +1673,35 @@ export interface Transfer {
 export type TransferKind = "upload" | "download" | "copy";
 
 /**
+ * TransferStats is the 本日 / 本周 completed-transfer totals shown
+ * in the transfer dock. The full counting definition lives in
+ * docs/transfer-stats.md; the short version:
+ *   - Only bytes of transfers that COMPLETED are counted, at their
+ *     full file size, attributed to the day they completed —
+ *     failed / cancelled / interrupted attempts contribute
+ *     nothing, even for bytes that crossed the wire before the
+ *     failure.
+ *   - "本日" is the local calendar day (00:00–24:00 machine-local
+ *     time); "本周" is the local week starting Monday 00:00.
+ *   - Upload / download / copy are counted separately. A sync
+ *     copy counts as upload (local → cloud), download (cloud →
+ *     local) or copy (cloud → cloud) by the job's sides.
+ *
+ * DayStart / WeekStart are the period boundaries in local time,
+ * so the UI can show the exact range instead of guessing.
+ */
+export interface TransferStats {
+  dayStart: string;
+  weekStart: string;
+  todayUpload: number;
+  todayDownload: number;
+  todayCopy: number;
+  weekUpload: number;
+  weekDownload: number;
+  weekCopy: number;
+}
+
+/**
  * TransferStatus is persisted to SQLite so a killed process can resume
  * or clearly mark the transfer interrupted — never pretend it is running.
  */
@@ -1877,6 +1924,16 @@ export const DesktopService = {
    * instant feedback in the Settings page before saving.
    */
   checkDownloadDir: bind<[string], void>("DesktopService.CheckDownloadDir", (path: string) => [path]),
+  /**
+   * CleanupIncompleteUploads aborts a mount's abandoned multipart
+   * uploads older than olderThanDays (<= 0 means the driver's
+   * default age, 7 days on S3) and returns what was found,
+   * aborted, skipped as too new, and which aborts failed (v0.68.0,
+   * P1-5). The frontend shows the counts; a mount whose driver
+   * does not support cleanup fails with a plain-language error.
+   * (mygo.ts is regenerated from this type by `mygo generate`.)
+   */
+  cleanupIncompleteUploads: bind<[string, number], IncompleteUploadCleanup>("DesktopService.CleanupIncompleteUploads", (mountID: string, olderThanDays: number) => [mountID, olderThanDays]),
   /**
    * CleanupInvalidFavorites deletes every starred row whose file
    * is provably gone and returns how many were removed (v0.32.0).
@@ -2505,6 +2562,12 @@ export const DesktopService = {
    * id ("" when the server did not report one).
    */
   transferCloud189FamilyToPersonal: bind<[string, string, string], string>("DesktopService.TransferCloud189FamilyToPersonal", (familyMountID: string, srcRef: string, dstRef: string) => [familyMountID, srcRef, dstRef]),
+  /**
+   * TransferStats returns the 本日 / 本周 completed-transfer totals
+   * for the transfer dock (upload / download / copy, local day and
+   * Monday-start week — see docs/transfer-stats.md).
+   */
+  transferStats: bind<[], TransferStats>("DesktopService.TransferStats", () => []),
   /** Transfers lists transfers for the bottom queue panel. */
   transfers: bind<[], (Transfer | null)[]>("DesktopService.Transfers", () => []),
   /**

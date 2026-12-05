@@ -193,6 +193,9 @@ func main() {
 	// stored values in now and on every later settings save.
 	worker := transfer.NewWorker(queue, application.ExecuteTransfer, 2, nil)
 	application.Worker = worker
+	// Daily-stats ledger: every queued transfer that completes
+	// records its bytes (see internal/app/transfer_stats.go).
+	worker.OnCompleted = func(t domain.Transfer) { application.RecordTransferBytes(t.Kind, t.Size) }
 	application.ApplyTransferSettings()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

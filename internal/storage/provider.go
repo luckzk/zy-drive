@@ -333,6 +333,40 @@ type ResumableUploader interface {
 	UploadResumable(ctx context.Context, ref string, rs SeekableSource, size int64) (domain.Node, error)
 }
 
+// IncompleteUploadCleanup is the result of sweeping a driver's
+// abandoned multipart uploads: how many were listed under the
+// mount (Found), how many were aborted (Aborted), how many were
+// too new to touch (Skipped), and the ones whose abort failed
+// (Failed, one human-readable "key: reason" entry each — the
+// driver also logs every failure, so a failed abort is never
+// silently swallowed). A non-empty Failed does not make the
+// call an error: the rest were still cleaned, and the caller
+// reports the failures from this list.
+type IncompleteUploadCleanup struct {
+	Found   int      `json:"found"`
+	Aborted int      `json:"aborted"`
+	Skipped int      `json:"skipped"`
+	Failed  []string `json:"failed"`
+}
+
+// IncompleteUploadCleaner is the optional interface for drivers
+// whose uploads can leave billable server-side residue: an S3
+// multipart upload interrupted by a crash or a killed process
+// keeps its already-uploaded parts (and their storage charge)
+// until something aborts it. CleanupIncompleteUploads lists the
+// uploads still open under the mount and aborts the ones older
+// than olderThan; olderThan <= 0 means the driver's default age
+// (7 days on S3 — old enough that no live session can still be
+// resuming it, young enough that real residue does not linger
+// for months). Aborting an upload that still has a live local
+// resume session is safe, never data loss: the next attempt sees
+// NoSuchUpload and starts fresh, re-uploading the parts. Only
+// the error return is a hard failure (the listing itself
+// failed); per-upload abort failures land in Failed instead.
+type IncompleteUploadCleaner interface {
+	CleanupIncompleteUploads(ctx context.Context, olderThan time.Duration) (IncompleteUploadCleanup, error)
+}
+
 // DirectURLer is the optional interface for drivers that can hand
 // the browser a short-lived direct download URL for a file
 // (presigned URL, temporary link, or the provider's own file

@@ -29,6 +29,11 @@ type mockProvider struct {
 	readDelay time.Duration
 	curReads  int32
 	maxReads  int32
+	// Incomplete-upload sweep support (v0.68.0, P1-5):
+	// cleanupCalls counts how often the runner swept this
+	// provider; cleanupErr is returned by the sweep when set.
+	cleanupCalls int
+	cleanupErr   error
 }
 
 func newMockProvider(files map[string][]byte, readDelay time.Duration) *mockProvider {
@@ -104,7 +109,23 @@ func (m *mockProvider) Delete(ctx context.Context, ref string) error {
 
 func (m *mockProvider) Caps() domain.Caps { return domain.Caps{} }
 
+// CleanupIncompleteUploads implements
+// storage.IncompleteUploadCleaner for runner tests: it only
+// counts the sweep (and fails when cleanupErr is set), so the
+// tests prove the runner sweeps the destination once per run
+// without needing a real S3 bucket.
+func (m *mockProvider) CleanupIncompleteUploads(ctx context.Context, olderThan time.Duration) (storage.IncompleteUploadCleanup, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanupCalls++
+	if m.cleanupErr != nil {
+		return storage.IncompleteUploadCleanup{}, m.cleanupErr
+	}
+	return storage.IncompleteUploadCleanup{}, nil
+}
+
 var _ storage.Provider = (*mockProvider)(nil)
+var _ storage.IncompleteUploadCleaner = (*mockProvider)(nil)
 
 func copyPlan(jobID string, paths ...string) *Plan {
 	p := &Plan{JobID: jobID, Direction: domain.DirectionCopy}
@@ -377,5 +398,92 @@ func TestPlanTotalCopyBytes(t *testing.T) {
 	}}
 	if got := p.TotalCopyBytes(); got != 600 {
 		t.Errorf("TotalCopyBytes = %d, want 600", got)
+	}
+}
+
+// TestRunnerSweepsIncompleteUploads (v0.68.0, P1-5): every sync
+// run sweeps the destination's abandoned multipart uploads
+// exactly once — the periodic entry for the S3 residue cleanup
+// — and only the destination, never the source.
+func TestRunnerSweepsIncompleteUploads(t *testing.T) {
+	src := newMockProvider(map[string][]byte{"a.txt": []byte("aaa")}, 0)
+	dst := newMockProvider(map[string][]byte{}, 0)
+	r := NewRunner(nil, 2, nil)
+	run, err := r.Execute(context.Background(), copyPlan("j1", "a.txt"), src, dst, "src", "dst")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v, want completed", run.Status)
+	}
+	if dst.cleanupCalls != 1 {
+		t.Fatalf("dst cleanup calls = %d, want 1 (once per run)", dst.cleanupCalls)
+	}
+	if src.cleanupCalls != 0 {
+		t.Fatalf("src cleanup calls = %d, want 0 (the sweep only touches the destination)", src.cleanupCalls)
+	}
+}
+
+// TestRunnerSweepFailureDoesNotFailRun (v0.68.0, P1-5): a
+// failing sweep is best-effort — the run still completes and
+// the copies still land.
+func TestRunnerSweepFailureDoesNotFailRun(t *testing.T) {
+	src := newMockProvider(map[string][]byte{"a.txt": []byte("aaa")}, 0)
+	dst := newMockProvider(map[string][]byte{}, 0)
+	dst.cleanupErr = fmt.Errorf("mock: listing failed")
+	r := NewRunner(nil, 2, nil)
+	run, err := r.Execute(context.Background(), copyPlan("j1", "a.txt"), src, dst, "src", "dst")
+	if err != nil {
+		t.Fatalf("Execute with a failing sweep: %v (the sweep must never fail the run)", err)
+	}
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v, want completed", run.Status)
+	}
+	if got := dst.files["a.txt"]; !bytes.Equal(got, []byte("aaa")) {
+		t.Fatalf("dst a.txt = %q, want %q (the copy must still land)", got, "aaa")
+	}
+	if dst.cleanupCalls != 1 {
+		t.Fatalf("dst cleanup calls = %d, want 1 (the sweep was attempted)", dst.cleanupCalls)
+	}
+}
+
+// TestRunnerOnCopyCompleted: the hook fires once per file a copy
+// finishes, with its size — and never for a failed copy. The app
+// layer wires it to the daily-stats ledger, so this hook is what
+// makes sync traffic count toward 本日 / 本周 totals (the queue
+// never sees sync copies).
+func TestRunnerOnCopyCompleted(t *testing.T) {
+	src := newMockProvider(map[string][]byte{"a.txt": []byte("aaa")}, 0)
+	dst := newMockProvider(map[string][]byte{}, 0)
+	r := NewRunner(nil, 2, nil)
+	var mu sync.Mutex
+	var sizes []int64
+	r.OnCopyCompleted = func(size int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		sizes = append(sizes, size)
+	}
+	if _, err := r.Execute(context.Background(), copyPlan("j1", "a.txt"), src, dst, "src", "dst"); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	mu.Lock()
+	if len(sizes) != 1 || sizes[0] != 3 {
+		t.Fatalf("OnCopyCompleted sizes = %v, want [3]", sizes)
+	}
+	mu.Unlock()
+
+	// A copy that fails (source file missing) must not record.
+	r2 := NewRunner(nil, 2, nil)
+	var sizes2 []int64
+	r2.OnCopyCompleted = func(size int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		sizes2 = append(sizes2, size)
+	}
+	if _, err := r2.Execute(context.Background(), copyPlan("j1", "missing.txt"), src, dst, "src", "dst"); err == nil {
+		t.Fatalf("Execute of a missing file must fail")
+	}
+	if len(sizes2) != 0 {
+		t.Fatalf("OnCopyCompleted sizes after failure = %v, want none", sizes2)
 	}
 }

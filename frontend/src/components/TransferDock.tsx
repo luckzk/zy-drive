@@ -4,7 +4,7 @@
 // count, pops open on click, and shows an unread dot when a transfer
 // finished while it was closed. Inside: two tabs, 传输队列 / 已完成.
 import { useEffect, useRef, useState } from 'react'
-import type { Mount, Transfer } from '../mygo'
+import type { Mount, Transfer, TransferStats } from '../mygo'
 import { api, friendlyError, friendlyErrorOrNull } from '../api/client'
 import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib/format'
 import { staggerStyle, useClosing } from './motion'
@@ -105,6 +105,41 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
     }
   }
 
+  // 本日 / 本周传输总量（P2-7）：只在面板打开时拉取，与传输列表
+  // 同频（5 秒）刷新；关着不拉。口径见 docs/transfer-stats.md：
+  // 只计已完成的传输（按全文件大小），本日 = 本机时间 00:00 起，
+  // 本周 = 本周一 00:00 起；复制只在有量时才显示。拉取失败不弹
+  // 错（与传输列表轮询同一待遇：留旧数，不挡面板）。
+  const [stats, setStats] = useState<TransferStats | null>(null)
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    const load = async () => {
+      try {
+        const s = await api.transferStats()
+        if (!cancelled) setStats(s)
+      } catch {
+        // Best-effort: keep the old numbers.
+      }
+    }
+    void load()
+    const timer = window.setInterval(() => void load(), 5000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [open ])
+
+  const statsTitle = stats
+    ? `本日：自 ${stats.dayStart.slice(0, 10)} 00:00 起（本机时间）；本周：自 ${stats.weekStart.slice(0, 10)} 周一 00:00 起；只计已完成的传输，失败 / 中断的不计`
+    : ''
+  const statsLine = (label: string, up: number, down: number, copy: number) => (
+    <div>
+      {label} 上传 {formatSize(up)} · 下载 {formatSize(down)}
+      {copy > 0 && <> · 复制 {formatSize(copy)}</>}
+    </div>
+  )
+
   const running = transfers.filter((t) => t.status === 'running' || t.status === 'queued')
   const finished = transfers.filter((t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
   const failed = finished.filter((t) => t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
@@ -163,6 +198,12 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
               <IconClose />
             </button>
           </header>
+          {stats && stats.dayStart !== '' && (
+            <div className="dock-stats" title={statsTitle}>
+              {statsLine('本日', stats.todayUpload, stats.todayDownload, stats.todayCopy)}
+              {statsLine('本周', stats.weekUpload, stats.weekDownload, stats.weekCopy)}
+            </div>
+          )}
           <div className="dock-body">
             {tab === 'queue' ? (
               running.length === 0 && transfers.length === 0 ? (

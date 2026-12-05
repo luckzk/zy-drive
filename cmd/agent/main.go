@@ -374,6 +374,11 @@ func runServer(args []string) {
 	// the stored concurrency/limit (defaults 4 / unlimited).
 	worker := transfer.NewWorker(application.Queue, application.ExecuteTransfer, 2, nil)
 	application.Worker = worker
+	// Daily-stats ledger: every queued transfer that completes
+	// records its bytes (see internal/app/transfer_stats.go).
+	// The Agent counts into its own database; the desktop's
+	// dock shows the desktop's numbers only.
+	worker.OnCompleted = func(t domain.Transfer) { application.RecordTransferBytes(t.Kind, t.Size) }
 	application.ApplyTransferSettings()
 	application.ApplyProxySettings()
 

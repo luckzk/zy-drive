@@ -124,7 +124,8 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 // only they may claim it — a driver that claims the list without
 // the method would put a dead mount in the share page's sidebar.
 // v0.32.0 adds SupportsTrashList / storage.TrashLister the same
-// way: only Google Drive and OneDrive have a list-trash call.
+// way: only Google Drive and OneDrive had a list-trash call
+// then; Box, pCloud and MEGA joined in v0.68.0.
 func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	t.Helper()
 	caps := p.Caps()

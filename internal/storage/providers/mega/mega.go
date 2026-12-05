@@ -50,6 +50,36 @@
 // the tree from the root and matches names client-side. That is
 // O(tree) and can be slow on very large accounts; it is honest
 // and correct, and the limitation is documented here.
+//
+// Trash (v0.68.0) — verified against the go-mega source, not
+// assumed from other providers:
+//   - Delete is a move to the Rubbish Bin: go-mega's
+//     Delete(node, false) is literally Move(node, FS.trash),
+//     and Delete(node, true) sends the `d` command, which
+//     destroys the node (and, for a folder, its subtree).
+//     The driver's Delete already moved to trash; this file
+//     only adds the listing / restore / destroy half.
+//   - A node record carries only its CURRENT parent handle
+//     (`p`); moving it to the trash rewrites that handle, and
+//     the server keeps no original parent — so a trashed
+//     node's original path is unrecoverable (MEGA's own
+//     MEGAsync issue #551: there is no "restore to original
+//     location" for rubbish-bin contents; the desktop app's
+//     SyncDebris restore works only because the app itself
+//     tracks its sync folders). Restore therefore always
+//     moves the node to the Cloud Drive root, and
+//     RestoreTrash always reports restoredToRoot=true.
+//   - There is no deletion timestamp either: a node's
+//     timestamp is its creation time, which must not be
+//     presented as "deleted at" — ListTrash leaves DeletedAt
+//     zero ("not reported") and OriginalPath "".
+//   - Ref is the node handle (Hash()): stable across renames,
+//     and the only handle that survives the move to trash —
+//     display paths cannot address a trashed node, because
+//     resolve() walks from the root and the trash is not
+//     under it. Restore / destroy look the node up by handle
+//     (FS.HashLookup) and refuse to act on a node that is not
+//     a child of the Rubbish Bin.
 package mega
 
 import (
@@ -112,6 +142,7 @@ type megaClient interface {
 	Session() (sessionID string, masterKey []byte)
 	Quota() (used, total uint64, err error)
 	Root() megaNode
+	Trash() megaNode
 	Children(n megaNode) ([]megaNode, error)
 	Lookup(root megaNode, names []string) ([]megaNode, error)
 	Download(n megaNode) (megaDownload, error)
@@ -175,6 +206,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
 		SupportsResumableUpload: false, // chunked, but the session is not persisted — and cannot be: go-mega's Upload holds a per-call random key + in-memory MAC chain with no rebuild path and MEGA exposes no part-list query (v0.23.0 verified, see package comment)
+		SupportsTrashList:       true,  // v0.68.0, trash page: Rubbish Bin children + Move-to-root restore + Delete(destroy=true)
 		SupportsEncryption:      true,  // MEGA encrypts everything client-side by design
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
@@ -493,6 +525,104 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 	}
 	if err := p.client.Delete(n, false); err != nil {
 		return p.wrap("Delete", err)
+	}
+	return nil
+}
+
+// --- optional interfaces: trash ---
+
+var _ storage.TrashLister = (*Provider)(nil)
+
+// ListTrash implements storage.TrashLister (v0.68.0, trash page):
+// the children of the Rubbish Bin node (FS.GetTrash). Ref is
+// the node handle — display paths cannot address a trashed
+// node, because resolve() walks from the root and the trash is
+// not under it. DeletedAt stays zero and OriginalPath stays
+// "": MEGA reports no deletion timestamp (a node's timestamp
+// is its creation time) and no original parent (see the
+// package comment) — the UI must say "not reported", never
+// invent either value.
+func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
+	trash := p.client.Trash()
+	if trash == nil {
+		return nil, p.wrap("ListTrash", fmt.Errorf("mega: rubbish bin not found"))
+	}
+	children, err := p.client.Children(trash)
+	if err != nil {
+		return nil, p.wrap("ListTrash", err)
+	}
+	var out []storage.TrashItem
+	for _, c := range children {
+		// The bin's children are files and folders; any system
+		// node that shows up here is not a trashed file.
+		if c.Type() != nodeFile && c.Type() != nodeFolder {
+			continue
+		}
+		it := storage.TrashItem{
+			Ref:   c.Hash(),
+			Name:  c.Name(),
+			IsDir: c.Type() == nodeFolder,
+			Size:  -1,
+		}
+		if !it.IsDir {
+			it.Size = c.Size()
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}
+
+// trashNode finds one trashed node by its handle among the
+// Rubbish Bin's children. A handle that is not in the trash —
+// live, already restored, permanently deleted, or never
+// existed — is ErrNotFound: RestoreTrash and
+// DeleteTrashForever must never act on a node outside the
+// trash, where a Move would stray-move a live file and a
+// destroy would delete one.
+func (p *Provider) trashNode(ctx context.Context, op, ref string) (megaNode, error) {
+	trash := p.client.Trash()
+	if trash == nil {
+		return nil, p.wrap(op, fmt.Errorf("mega: rubbish bin not found"))
+	}
+	children, err := p.client.Children(trash)
+	if err != nil {
+		return nil, p.wrap(op, err)
+	}
+	for _, c := range children {
+		if c.Hash() == ref {
+			return c, nil
+		}
+	}
+	return nil, p.wrap(op, fmt.Errorf("mega: no such trashed item: %q: %w", ref, storage.ErrNotFound))
+}
+
+// RestoreTrash implements storage.TrashLister: Move the node
+// to the Cloud Drive root. There is no "restore to original
+// location" on MEGA — the original parent is unrecoverable
+// (see the package comment) — so restoredToRoot is always
+// true, and the UI toasts the root sentence every time.
+func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
+	n, err := p.trashNode(ctx, "RestoreTrash", ref)
+	if err != nil {
+		return false, err
+	}
+	if err := p.client.Move(n, p.client.Root()); err != nil {
+		return false, p.wrap("RestoreTrash", err)
+	}
+	return true, nil
+}
+
+// DeleteTrashForever implements storage.TrashLister: Delete
+// with destroy=true sends the `d` command, which destroys
+// the node (and, for a folder, its subtree) for good.
+// Irreversible; the app layer asks the user to confirm first.
+func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
+	n, err := p.trashNode(ctx, "DeleteTrashForever", ref)
+	if err != nil {
+		return err
+	}
+	if err := p.client.Delete(n, true); err != nil {
+		return p.wrap("DeleteTrashForever", err)
 	}
 	return nil
 }

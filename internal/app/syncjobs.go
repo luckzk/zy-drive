@@ -266,6 +266,12 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// never the mount root the empty DstRef alone would mean.
 	dst = sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	runner := sync.NewRunner(a.Queue, conc, lim)
+	// Daily-stats ledger (see transfer_stats.go): every sync copy
+	// that completes records its bytes, classified by the job's
+	// sides. One wiring point covers desktop local runs and
+	// Agent runs alike — both go through runJob.
+	copyKind := a.syncCopyKind(job)
+	runner.OnCopyCompleted = func(size int64) { a.RecordTransferBytes(copyKind, size) }
 	// Resumable sync copies (v0.49.0): large files spool to a
 	// local cache dir so the destination driver can resume them
 	// part by part across restarts. A missing/unusable spool dir

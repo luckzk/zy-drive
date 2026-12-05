@@ -111,6 +111,18 @@ type fakeS3 struct {
 	abortCalls            int
 	createCalls           int
 	listPartsCalls        int
+	// Cleanup-test hooks (v0.68.0, P1-5): uploadKeys /
+	// uploadInitiated record the key and start time of every
+	// open multipart upload, so ListMultipartUploads can answer
+	// and tests can age an upload; failAbort makes
+	// AbortMultipartUpload fail for the listed upload ids, and
+	// failDeleteKeys makes DeleteObjects report a per-key
+	// failure for the listed keys.
+	uploadKeys         map[string]string
+	uploadInitiated    map[string]time.Time
+	failAbort          map[string]bool
+	failDeleteKeys     map[string]bool
+	deleteObjectsCalls int
 	// lastPutContentType / lastPutStorageClass record the
 	// metadata of the most recent PutObject, so the Restore
 	// test can pin that a restore re-uploads with the original
@@ -128,7 +140,8 @@ type fakeS3 struct {
 
 func newFakeS3() *fakeS3 {
 	return &fakeS3{objects: map[string][]byte{}, mtimes: map[string]time.Time{}, uploads: map[string]map[int][]byte{},
-		versioning: "Enabled", versions: map[string][]fakeVersion{}}
+		versioning: "Enabled", versions: map[string][]fakeVersion{},
+		uploadKeys: map[string]string{}, uploadInitiated: map[string]time.Time{}}
 }
 
 // putVersionLocked records a new version of key (and makes it the
@@ -213,6 +226,8 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.createCalls++
 		id := fmt.Sprintf("up-%d", f.nextUpload)
 		f.uploads[id] = map[int][]byte{}
+		f.uploadKeys[id] = key
+		f.uploadInitiated[id] = time.Now().UTC()
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, id)
@@ -247,16 +262,57 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.putVersionLocked(key, data)
 		delete(f.uploads, id)
+		delete(f.uploadKeys, id)
+		delete(f.uploadInitiated, id)
 		f.multipartUsed = true
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Location>/test-bucket/%s</Location><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"complete"</ETag></CompleteMultipartUploadResult>`, key, key)
+	case r.Method == http.MethodPost && q.Has("delete"):
+		// DeleteObjects: the body lists the keys; the reply
+		// names what was deleted and, for keys in
+		// failDeleteKeys, a per-key error (the key stays).
+		var req struct {
+			XMLName xml.Name `xml:"Delete"`
+			Objects []struct {
+				Key string `xml:"Key"`
+			} `xml:"Object"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = xml.Unmarshal(body, &req)
+		f.mu.Lock()
+		f.deleteObjectsCalls++
+		var sb strings.Builder
+		sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+		for _, obj := range req.Objects {
+			if f.failDeleteKeys != nil && f.failDeleteKeys[obj.Key] {
+				fmt.Fprintf(&sb, `<Error><Key>%s</Key><Code>InternalError</Code><Message>simulated delete failure</Message></Error>`, xmlEsc(obj.Key))
+				continue
+			}
+			delete(f.objects, obj.Key)
+			fmt.Fprintf(&sb, `<Deleted><Key>%s</Key></Deleted>`, xmlEsc(obj.Key))
+		}
+		sb.WriteString(`</DeleteResult>`)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(sb.String()))
 	case r.Method == http.MethodDelete && q.Has("uploadId"):
 		// AbortMultipartUpload (counted: the resume path must
-		// never call it).
+		// never call it). failAbort makes the abort fail for
+		// the listed upload ids, like a server-side error.
 		f.mu.Lock()
+		id := q.Get("uploadId")
+		if f.failAbort != nil && f.failAbort[id] {
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>simulated abort failure</Message></Error>`)
+			return
+		}
 		f.abortCalls++
-		delete(f.uploads, q.Get("uploadId"))
+		delete(f.uploads, id)
+		delete(f.uploadKeys, id)
+		delete(f.uploadInitiated, id)
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodDelete:
@@ -295,6 +351,31 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-amz-storage-class", "STANDARD")
 		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodGet && q.Has("uploads"):
+		// ListMultipartUploads: every open upload under the
+		// requested prefix, with the key and initiation time
+		// the cleanup sweep filters on. Sorted by key so the
+		// listing is deterministic for tests.
+		prefix := q.Get("prefix")
+		f.mu.Lock()
+		var ids []string
+		for id, k := range f.uploadKeys {
+			if strings.HasPrefix(k, prefix) {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return f.uploadKeys[ids[i]] < f.uploadKeys[ids[j]] })
+		var sb strings.Builder
+		sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+		fmt.Fprintf(&sb, `<Bucket>test-bucket</Bucket><KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>`)
+		for _, id := range ids {
+			fmt.Fprintf(&sb, `<Upload><Key>%s</Key><UploadId>%s</UploadId><Initiated>%s</Initiated></Upload>`,
+				xmlEsc(f.uploadKeys[id]), xmlEsc(id), f.uploadInitiated[id].Format("2006-01-02T15:04:05.000Z"))
+		}
+		sb.WriteString(`</ListMultipartUploadsResult>`)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(sb.String()))
 	case r.Method == http.MethodGet && q.Has("versioning"):
 		// GetBucketVersioning
 		f.mu.Lock()
@@ -497,6 +578,34 @@ func (f *fakeS3) createCount() int {
 	return f.createCalls
 }
 
+// setUploadInitiated backdates one open upload, so cleanup
+// tests can make an upload "old" without waiting a week.
+func (f *fakeS3) setUploadInitiated(id string, t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uploadInitiated[id] = t
+}
+
+// liveUploadIDs returns the ids of the uploads still open,
+// sorted, so tests can assert exactly which ones survived a
+// sweep.
+func (f *fakeS3) liveUploadIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ids := make([]string, 0, len(f.uploads))
+	for id := range f.uploads {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (f *fakeS3) deleteObjectsCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteObjectsCalls
+}
+
 func newTestS3Provider(t *testing.T, endpoint string) *Provider {
 	t.Helper()
 	p, err := New(storage.Config{
@@ -504,6 +613,23 @@ func newTestS3Provider(t *testing.T, endpoint string) *Provider {
 		SecretKey: "test-secret",
 		Endpoint:  endpoint,
 		Extra:     map[string]string{"bucket": "test-bucket", "pathStyle": "true"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return p.(*Provider)
+}
+
+// newTestS3ProviderWithPrefix is newTestS3Provider scoped to one
+// prefix inside the bucket, like a mount that only sees a
+// subfolder of the bucket.
+func newTestS3ProviderWithPrefix(t *testing.T, endpoint, prefix string) *Provider {
+	t.Helper()
+	p, err := New(storage.Config{
+		AccessKey: "test-access",
+		SecretKey: "test-secret",
+		Endpoint:  endpoint,
+		Extra:     map[string]string{"bucket": "test-bucket", "pathStyle": "true", "prefix": prefix},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

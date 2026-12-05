@@ -34,6 +34,18 @@
 //     display paths ("a/b/c.jpg", "" is the root, folderid 0),
 //     resolved to ids through a path -> id cache, like Box.
 //   - Delete moves to trash (pCloud's default).
+//   - Trash: GET /trash_list (the trash root is folderid 0;
+//     entries carry origparentfolderid — where the item lived
+//     before deletion — and parentfolderid — where it sits in
+//     the trash), GET /trash_restorepath to work out where a
+//     restore lands (it walks up to the root when the parent
+//     is also deleted), GET /trash_restore?fileid=N (or
+//     folderid=N, optional restoreto=) to restore, and the
+//     same /deletefile / /deletefolder calls Delete uses to
+//     permanently remove a trashed entry. There is a bulk
+//     /trash_clear, but the app empties the trash one item at
+//     a time through DeleteTrashForever (internal/app/trash.go
+//     EmptyTrash), so it is deliberately not used.
 //   - Search: GET /search (name + content; the driver keeps only
 //     name matches).
 //   - API errors are {"result": N, "error": "..."} with result 0
@@ -148,6 +160,10 @@ var _ storage.Searcher = (*Provider)(nil)
 // ListShares implements storage.ShareLister (v0.26.0, share page).
 var _ storage.ShareLister = (*Provider)(nil)
 
+// ListTrash / RestoreTrash / DeleteTrashForever implement
+// storage.TrashLister (v0.68.0, trash page).
+var _ storage.TrashLister = (*Provider)(nil)
+
 // Caps declares pCloud capabilities.
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
@@ -157,6 +173,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
 		SupportsShareList:       true, // v0.26.0, share page
+		SupportsTrashList:       true, // v0.68.0, trash page: /trash_list + /trash_restore
 		SupportsSearch:          true,
 		SupportsDelta:           false,
 		SupportsThumbnail:       false,
@@ -201,6 +218,13 @@ type pcloudMeta struct {
 	Created  string       `json:"created"`
 	IsShared bool         `json:"isshared"`
 	Content  []pcloudMeta `json:"contents"`
+	// OrigParentFolderID is the folder the entry lived in
+	// before it was moved to the trash (trash_list only); 0
+	// is the root. ParentFolderID is where the entry sits in
+	// the trash itself (0 = trash root). Both are 0 on live
+	// listings, which never set them.
+	OrigParentFolderID int64 `json:"origparentfolderid,omitempty"`
+	ParentFolderID     int64 `json:"parentfolderid,omitempty"`
 }
 
 func (m pcloudMeta) id() int64 {
@@ -990,6 +1014,191 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 	}
 	parent, _ := splitRef(ref)
 	p.invalidate(parent)
+	return nil
+}
+
+// --- optional interfaces: trash ---
+
+// ListTrash implements storage.TrashLister (v0.68.0, trash page):
+// GET /trash_list lists the trash root (folderid 0), top-level
+// entries only — a trashed folder's contents are not separate
+// trash entries, they come back with the folder. Ref is the
+// pCloud id ref ("f123" / "d456", the same form ListShares
+// uses), so the trash page can pass it back to RestoreTrash /
+// DeleteTrashForever and resolve() understands it. DeletedAt
+// is the entry's last-modified time: pCloud reports no
+// separate trashed-at timestamp. OriginalPath is rebuilt from
+// origparentfolderid via one listfolder call per distinct
+// parent (cached within the call); "" when the parent is gone
+// or the lookup fails.
+func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
+	var out struct {
+		pcloudError
+		Metadata pcloudMeta `json:"metadata"`
+	}
+	if err := p.doJSON(ctx, "ListTrash", "/trash_list", nil, &out); err != nil {
+		return nil, err
+	}
+	if err := out.err("ListTrash"); err != nil {
+		return nil, p.wrap("ListTrash", err)
+	}
+	parentPaths := map[int64]string{}
+	items := make([]storage.TrashItem, 0, len(out.Metadata.Content))
+	for _, m := range out.Metadata.Content {
+		ref := m.idString()
+		if ref == "" {
+			continue
+		}
+		it := storage.TrashItem{
+			Ref:   ref,
+			Name:  m.Name,
+			IsDir: m.IsFolder,
+			Size:  -1,
+		}
+		if !it.IsDir {
+			it.Size = m.Size
+		}
+		if t := parseModified(m.Modified); !t.IsZero() {
+			it.DeletedAt = t
+		}
+		if m.OrigParentFolderID == 0 {
+			it.OriginalPath = "/" + m.Name
+		} else if parent, ok := parentPaths[m.OrigParentFolderID]; ok {
+			if parent != "" {
+				it.OriginalPath = parent + "/" + m.Name
+			}
+		} else {
+			parent, err := p.folderPath(ctx, m.OrigParentFolderID)
+			if err == nil {
+				parentPaths[m.OrigParentFolderID] = parent
+				if parent != "" {
+					it.OriginalPath = parent + "/" + m.Name
+				}
+			} else {
+				// The parent is gone (or the lookup failed):
+				// remember the miss so a trash full of one
+				// folder's files costs one failed lookup, not
+				// one per file — and leave OriginalPath "".
+				parentPaths[m.OrigParentFolderID] = ""
+			}
+		}
+		items = append(items, it)
+	}
+	return items, nil
+}
+
+// folderPath returns a live folder's display path ("/Photos")
+// from its id, via GET /listfolder — the metadata carries
+// path. "" (nil error) when the folder is gone: the caller
+// then treats the item as parentless.
+func (p *Provider) folderPath(ctx context.Context, folderID int64) (string, error) {
+	var out struct {
+		pcloudError
+		Metadata struct {
+			Path string `json:"path"`
+		} `json:"metadata"`
+	}
+	u := fmt.Sprintf("/listfolder?folderid=%d", folderID)
+	if err := p.doJSON(ctx, "ListTrash", u, nil, &out); err != nil {
+		return "", err
+	}
+	if err := out.err("ListTrash"); err != nil {
+		return "", p.wrap("ListTrash", err)
+	}
+	return out.Metadata.Path, nil
+}
+
+// trashRestorePath asks the server where a restore would land:
+// GET /trash_restorepath. The server walks up to the root when
+// the original parent is itself deleted, and picks a
+// conflict-free name — the returned folderid is 0 exactly
+// when the item would land in the root.
+func (p *Provider) trashRestorePath(ctx context.Context, id int64, isDir bool) (int64, error) {
+	var u string
+	if isDir {
+		u = fmt.Sprintf("/trash_restorepath?folderid=%d", id)
+	} else {
+		u = fmt.Sprintf("/trash_restorepath?fileid=%d", id)
+	}
+	var out struct {
+		pcloudError
+		Destination struct {
+			FolderID int64 `json:"folderid"`
+		} `json:"destination"`
+	}
+	if err := p.doJSON(ctx, "RestoreTrash", u, nil, &out); err != nil {
+		return 0, err
+	}
+	if err := out.err("RestoreTrash"); err != nil {
+		return 0, p.wrap("RestoreTrash", err)
+	}
+	return out.Destination.FolderID, nil
+}
+
+// RestoreTrash implements storage.TrashLister: GET
+// /trash_restore?fileid=N (or folderid=N). The destination is
+// pinned with restoreto= when the probe says it is a live
+// folder, so the restore lands exactly where the probe said;
+// when the destination is the root, restoreto is left out and
+// the server computes the same root itself. restoredToRoot
+// reports the probe's answer so the UI can say so.
+func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
+	id, isDir, ok := parseIDRef(ref)
+	if !ok {
+		return false, p.wrap("RestoreTrash", fmt.Errorf("pcloud: invalid trash ref %q", ref))
+	}
+	dest, err := p.trashRestorePath(ctx, id, isDir)
+	if err != nil {
+		return false, err
+	}
+	toRoot := dest == 0
+	var u string
+	if isDir {
+		u = fmt.Sprintf("/trash_restore?folderid=%d", id)
+	} else {
+		u = fmt.Sprintf("/trash_restore?fileid=%d", id)
+	}
+	if dest != 0 {
+		u += fmt.Sprintf("&restoreto=%d", dest)
+	}
+	var out struct{ pcloudError }
+	if err := p.doJSON(ctx, "RestoreTrash", u, nil, &out); err != nil {
+		return false, err
+	}
+	if err := out.err("RestoreTrash"); err != nil {
+		return false, p.wrap("RestoreTrash", err)
+	}
+	return toRoot, nil
+}
+
+// DeleteTrashForever implements storage.TrashLister: the same
+// /deletefile / /deletefolder calls Delete uses on a live item.
+// On a trashed entry they permanently remove it (the trash
+// docs: a removed entry's information is deleted from the
+// database) instead of moving it anywhere — there is no
+// separate permanent-delete endpoint. Irreversible; the app
+// layer asks the user to confirm first. The bulk /trash_clear
+// endpoint is deliberately not used: EmptyTrash deletes one
+// item at a time through this method, so a partial empty is
+// visible instead of silent.
+func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
+	id, isDir, ok := parseIDRef(ref)
+	if !ok {
+		return p.wrap("DeleteTrashForever", fmt.Errorf("pcloud: invalid trash ref %q", ref))
+	}
+	var u string
+	if isDir {
+		u = fmt.Sprintf("/deletefolder?folderid=%d", id)
+	} else {
+		u = fmt.Sprintf("/deletefile?fileid=%d", id)
+	}
+	var out struct{ pcloudError }
+	if err := p.doJSON(ctx, "DeleteTrashForever", u, nil, &out); err != nil {
+		return err
+	}
+	if err := out.err("DeleteTrashForever"); err != nil {
+		return p.wrap("DeleteTrashForever", err)
+	}
 	return nil
 }
 

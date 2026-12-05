@@ -31,11 +31,12 @@ type Caps struct {
 	// share page's sidebar.
 	SupportsShareList bool `json:"supportsShareList"`
 	// SupportsTrashList is the recycle-bin half: true only when
-	// the driver implements storage.TrashLister. Only Google
-	// Drive and OneDrive have a list-trash API call (v0.32.0,
-	// trash page); the rest report false and stay out of the
-	// trash page's sidebar. Dropbox has no list-trash call,
-	// S3 / local have no recycle bin at all.
+	// the driver implements storage.TrashLister. Google Drive
+	// and OneDrive have a list-trash API call (v0.32.0, trash
+	// page); Box, pCloud and MEGA joined in v0.68.0; the rest
+	// report false and stay out of the trash page's sidebar.
+	// Dropbox has no list-trash call, S3 / local have no
+	// recycle bin at all.
 	SupportsTrashList bool `json:"supportsTrashList"`
 	// SupportsSearch means server-side search: the provider
 	// answers the query itself. A driver whose Search is only a

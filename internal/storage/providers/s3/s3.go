@@ -521,13 +521,96 @@ func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 	return p.wrapErr("Restore", err)
 }
 
-// Delete removes one object. S3 delete is permanent; the UI wording
-// follows Caps().DeleteToTrash == false.
+// Delete removes one node. For a file it deletes the single
+// object; for a folder (a key prefix) it deletes every object
+// under the prefix — S3 has no real folders, and deleting only
+// the zero-byte placeholder left the contents behind
+// (capability matrix §5.1, known gap). The children are listed
+// first (one extra ListObjectsV2 per delete, capped at one page
+// probe when the prefix is empty) and removed in batches of
+// 1000 via DeleteObjects; a batch that reports per-key errors
+// fails the call with the failed keys named, never silently
+// partial. The bucket root (ref "") is refused: its prefix
+// would match the whole mount. A file and a folder can share
+// one key on S3 ("sub" the file vs "sub/" the folder); deleting
+// the ref removes both — the prefix wins when children exist.
+// Other drivers already delete folders recursively (Drive,
+// OneDrive, local RemoveAll), so this only brings S3 in line;
+// the sync engine deletes deepest-first and enumerates every
+// file, so its folder deletes find only the placeholder left.
 func (p *Provider) Delete(ctx context.Context, ref string) error {
-	_, err := p.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(p.bucket), Key: aws.String(p.key(ref)),
+	if strings.Trim(ref, "/") == "" {
+		return p.wrap("Delete", fmt.Errorf("s3: 不能删除根目录"))
+	}
+	key := p.key(ref)
+	children, err := p.listKeysUnder(ctx, key+"/")
+	if err != nil {
+		return err
+	}
+	if len(children) > 0 {
+		if err := p.deleteObjects(ctx, children); err != nil {
+			return err
+		}
+	}
+	// The object itself: the file, or a same-named file that
+	// shares the folder's key. DeleteObject is idempotent — a
+	// missing key succeeds — so this is also the whole
+	// file-delete path when there were no children.
+	_, err = p.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(p.bucket), Key: aws.String(key),
 	})
 	return p.wrapErr("Delete", err)
+}
+
+// listKeysUnder returns every object key under prefix (no
+// delimiter: the whole subtree), paginated.
+func (p *Provider) listKeysUnder(ctx context.Context, prefix string) ([]string, error) {
+	paginator := s3.NewListObjectsV2Paginator(p.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(p.bucket), Prefix: aws.String(prefix),
+	})
+	var keys []string
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, p.wrap("Delete", err)
+		}
+		for _, obj := range page.Contents {
+			keys = append(keys, aws.ToString(obj.Key))
+		}
+	}
+	return keys, nil
+}
+
+// deleteObjects deletes keys in batches of 1000 (the
+// DeleteObjects limit). A response that names per-key failures
+// returns an error listing them — a half-deleted folder must
+// not report success.
+func (p *Provider) deleteObjects(ctx context.Context, keys []string) error {
+	const batchSize = 1000
+	var failed []string
+	for len(keys) > 0 {
+		n := min(batchSize, len(keys))
+		batch := keys[:n]
+		keys = keys[n:]
+		ids := make([]types.ObjectIdentifier, 0, len(batch))
+		for _, k := range batch {
+			ids = append(ids, types.ObjectIdentifier{Key: aws.String(k)})
+		}
+		out, err := p.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(p.bucket),
+			Delete: &types.Delete{Objects: ids},
+		})
+		if err != nil {
+			return p.wrap("Delete", err)
+		}
+		for _, e := range out.Errors {
+			failed = append(failed, fmt.Sprintf("%s (%s)", aws.ToString(e.Key), aws.ToString(e.Code)))
+		}
+	}
+	if len(failed) > 0 {
+		return p.wrap("Delete", fmt.Errorf("s3: 删除文件夹时 %d 个对象删除失败：%s", len(failed), strings.Join(failed, "；")))
+	}
+	return nil
 }
 
 // displayRef strips the provider prefix back to a user-facing ref.

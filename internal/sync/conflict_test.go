@@ -121,7 +121,10 @@ func TestExecuteConflictKeepBothDefault(t *testing.T) {
 }
 
 // TestExecuteConflictChoices: keep-left overwrites the target with
-// the source version; keep-right leaves the target alone.
+// the source version; keep-right overwrites the source with the
+// target version (reverse copy), so both sides converge — the old
+// keep-right no-op (target untouched AND source untouched, conflict
+// back next sync) is gone.
 func TestExecuteConflictChoices(t *testing.T) {
 	for _, tc := range []struct {
 		choice ConflictChoice
@@ -143,9 +146,14 @@ func TestExecuteConflictChoices(t *testing.T) {
 		if got := string(dst.files["/a.txt"]); got != tc.want {
 			t.Fatalf("choice %s: target = %q, want %q", tc.choice, got, tc.want)
 		}
+		// Both sides must hold the winning version after the run,
+		// whichever side won: the winner propagates to the loser.
+		if got := string(src.files["/a.txt"]); got != tc.want {
+			t.Fatalf("choice %s: source = %q, want %q (winner must propagate)", tc.choice, got, tc.want)
+		}
 		if tc.choice == ConflictKeepRight {
 			if len(dst.files) != 1 {
-				t.Fatalf("keep-right must not create a copy, files=%v", dst.files)
+				t.Fatalf("keep-right must not create a copy on the target, files=%v", dst.files)
 			}
 		}
 	}
@@ -207,5 +215,79 @@ func TestExecuteConflictKeepNewerCloud(t *testing.T) {
 	}
 	if len(dst.files) != 1 {
 		t.Fatalf("target-newer must not create a copy, files=%v", dst.files)
+	}
+	// Target-newer is keep-right by another name: the source must
+	// be overwritten with the winning version too, or the
+	// conflict comes back next sync.
+	if got := string(src.files["/a.txt"]); got != "right-newer" {
+		t.Fatalf("target-newer must propagate to the source, got %q", got)
+	}
+}
+
+// TestExecuteConflictKeepRightNoRepeat (regression, P2-6): picking
+// keep-right used to be a no-op — the source kept its version, so
+// the next preview reported the same conflict again. After the fix
+// the winning version propagates to the source, and a re-plan over
+// the post-run state reports no conflict and no items.
+//
+// The re-plan runs under CompareSize and CompareChecksum: those
+// are the modes the engine can converge on, because both sides now
+// hold byte-identical content. Under CompareSizeTime a copied file
+// still differs by mtime — no driver preserves mtime on upload,
+// so the two sides' timestamps diverge after ANY copy (keep-left
+// has the same property today). Making a resolved conflict stay
+// resolved under SizeTime needs baseline-aware detection (the
+// known "双向基线 change list 丢 Same+Modified 组合" gap), a
+// separate, larger job — not this fix.
+func TestExecuteConflictKeepRightNoRepeat(t *testing.T) {
+	leftMod := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	rightMod := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	src := newMockProvider(map[string][]byte{"/a.txt": []byte("left-content")}, 0)
+	dst := newMockProvider(map[string][]byte{"/a.txt": []byte("right-content")}, 0)
+	// Snapshots the preview would build: same path, different
+	// size/modtime/hash on each side.
+	srcSnap := &Snapshot{Nodes: map[string]domain.Node{
+		"/a.txt": {Path: "/a.txt", Size: 12, ModTime: leftMod, HashKind: "sha256", Hash: "left-hash"},
+	}}
+	dstSnap := &Snapshot{Nodes: map[string]domain.Node{
+		"/a.txt": {Path: "/a.txt", Size: 13, ModTime: rightMod, HashKind: "sha256", Hash: "right-hash"},
+	}}
+	plan := BuildBidirectionalPlanWithLocal("j1",
+		Compare(srcSnap, dstSnap, domain.CompareSizeTime, nil),
+		Compare(dstSnap, srcSnap, domain.CompareSizeTime, nil), true)
+	if len(plan.Conflicts) != 1 {
+		t.Fatalf("pre-run plan must carry one conflict, got %+v", plan.Conflicts)
+	}
+	plan.Conflicts[0].Choice = ConflictKeepRight
+	r := NewRunner(nil, 2, nil)
+	run, err := r.Execute(context.Background(), plan, src, dst, "src", "dst")
+	if err != nil || run.Status != domain.RunCompleted {
+		t.Fatalf("Execute: err=%v run=%+v", err, run)
+	}
+	// The source now holds the right version: both sides converge.
+	if got := string(src.files["/a.txt"]); got != "right-content" {
+		t.Fatalf("source after keep-right = %q, want right-content", got)
+	}
+	if got := string(dst.files["/a.txt"]); got != "right-content" {
+		t.Fatalf("target after keep-right = %q, want right-content", got)
+	}
+	// Re-plan over the post-run state: both sides hold the same
+	// bytes (same size, same hash) — no conflict, no items.
+	afterSrc := &Snapshot{Nodes: map[string]domain.Node{
+		"/a.txt": {Path: "/a.txt", Size: 13, ModTime: rightMod, HashKind: "sha256", Hash: "right-hash"},
+	}}
+	afterDst := &Snapshot{Nodes: map[string]domain.Node{
+		"/a.txt": {Path: "/a.txt", Size: 13, ModTime: rightMod, HashKind: "sha256", Hash: "right-hash"},
+	}}
+	for _, mode := range []domain.CompareMode{domain.CompareSize, domain.CompareChecksum} {
+		replan := BuildBidirectionalPlanWithLocal("j1",
+			Compare(afterSrc, afterDst, mode, nil),
+			Compare(afterDst, afterSrc, mode, nil), true)
+		if len(replan.Conflicts) != 0 {
+			t.Fatalf("mode %s: re-plan must have no conflicts, got %+v", mode, replan.Conflicts)
+		}
+		if len(replan.Items) != 0 {
+			t.Fatalf("mode %s: re-plan must have no items, got %+v", mode, replan.Items)
+		}
 	}
 }

@@ -109,6 +109,8 @@ func (c *fakeClient) Quota() (uint64, uint64, error) {
 
 func (c *fakeClient) Root() megaNode { return c.root }
 
+func (c *fakeClient) Trash() megaNode { return c.trash }
+
 func (c *fakeClient) Children(n megaNode) ([]megaNode, error) {
 	f, ok := n.(*fakeNode)
 	if !ok {
@@ -314,15 +316,24 @@ func (c *fakeClient) Delete(n megaNode, destroy bool) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if f.parent != nil {
-		var kept []*fakeNode
-		for _, ch := range f.parent.children {
-			if ch != f {
-				kept = append(kept, ch)
-			}
+	// Destroy removes the whole subtree, like go-mega's `d`
+	// command does server-side.
+	var destroyNode func(x *fakeNode)
+	destroyNode = func(x *fakeNode) {
+		for _, ch := range x.children {
+			destroyNode(ch)
 		}
-		f.parent.children = kept
+		if x.parent != nil {
+			var kept []*fakeNode
+			for _, ch := range x.parent.children {
+				if ch != x {
+					kept = append(kept, ch)
+				}
+			}
+			x.parent.children = kept
+		}
 	}
+	destroyNode(f)
 	return nil
 }
 
@@ -340,6 +351,172 @@ func TestContract(t *testing.T) {
 	contracttest.Run(t, func() (storage.Provider, error) {
 		return newProvider(newFakeClient()), nil
 	})
+}
+
+// TestMegaTrash (v0.68.0): Delete moves to the Rubbish Bin
+// (Delete(node, false) is Move-to-trash in go-mega), ListTrash
+// lists the bin's children, RestoreTrash always moves back to
+// the Cloud Drive root — MEGA keeps no original parent, so
+// restoredToRoot is always true and OriginalPath / DeletedAt
+// are always empty — and DeleteTrashForever destroys with
+// Delete(node, true).
+func TestMegaTrash(t *testing.T) {
+	p := newProvider(newFakeClient())
+	ctx := context.Background()
+	if !p.Caps().SupportsTrashList {
+		t.Fatalf("Caps must claim SupportsTrashList")
+	}
+	// An empty trash lists empty.
+	items, err := p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash empty: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash empty: got %d items, want 0", len(items))
+	}
+	if _, err := p.Upload(ctx, "a.txt", strings.NewReader("A"), 1); err != nil {
+		t.Fatalf("Upload a.txt: %v", err)
+	}
+	if err := p.Mkdir(ctx, "gone"); err != nil {
+		t.Fatalf("Mkdir gone: %v", err)
+	}
+	if _, err := p.Upload(ctx, "gone/x.txt", strings.NewReader("X"), 1); err != nil {
+		t.Fatalf("Upload x.txt: %v", err)
+	}
+
+	// Trash a.txt: the list shows it with the node handle as
+	// Ref — and, by design, no original path and no deletion
+	// time: MEGA reports neither (the node timestamp is its
+	// creation time, not a deletion time).
+	if err := p.Delete(ctx, "a.txt"); err != nil {
+		t.Fatalf("Delete a.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("ListTrash: got %d items, want 1", len(items))
+	}
+	a := items[0]
+	if a.Name != "a.txt" || a.IsDir || a.Size != 1 {
+		t.Fatalf("a.txt trash item: got %+v, want file, size 1", a)
+	}
+	if a.Ref == "" {
+		t.Fatalf("a.txt trash item: Ref must be the node handle, got empty")
+	}
+	if !a.DeletedAt.IsZero() {
+		t.Fatalf("a.txt trash item: DeletedAt=%v, want zero (MEGA reports no deletion time)", a.DeletedAt)
+	}
+	if a.OriginalPath != "" {
+		t.Fatalf("a.txt trash item: OriginalPath=%q, want empty (original parent is unrecoverable)", a.OriginalPath)
+	}
+
+	// Restore a.txt: it always lands in the Cloud Drive root.
+	toRoot, err := p.RestoreTrash(ctx, a.Ref)
+	if err != nil {
+		t.Fatalf("RestoreTrash a.txt: %v", err)
+	}
+	if !toRoot {
+		t.Fatalf("RestoreTrash a.txt: restoredToRoot must be true (MEGA has no original location)")
+	}
+	if _, err := p.Stat(ctx, "a.txt"); err != nil {
+		t.Fatalf("Stat after restore: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after restore: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash after restore: got %+v, want empty", items)
+	}
+	// Restoring the same handle again fails: it is not in the
+	// trash any more.
+	if _, err := p.RestoreTrash(ctx, a.Ref); err == nil {
+		t.Fatalf("RestoreTrash of a restored item: want an error")
+	}
+
+	// Parent gone is the same as parent alive on MEGA: the
+	// restore target is always the root.
+	if err := p.Delete(ctx, "gone/x.txt"); err != nil {
+		t.Fatalf("Delete x.txt: %v", err)
+	}
+	if err := p.Delete(ctx, "gone"); err != nil {
+		t.Fatalf("Delete gone folder: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListTrash: got %d items, want 2 (x.txt + gone)", len(items))
+	}
+	var xRef, goneRef string
+	for _, it := range items {
+		if it.Name == "x.txt" {
+			xRef = it.Ref
+		}
+		if it.Name == "gone" {
+			if !it.IsDir {
+				t.Fatalf("gone trash item: got %+v, want a folder", it)
+			}
+			goneRef = it.Ref
+		}
+	}
+	if xRef == "" || goneRef == "" {
+		t.Fatalf("ListTrash: missing refs (x=%q gone=%q)", xRef, goneRef)
+	}
+	toRoot, err = p.RestoreTrash(ctx, xRef)
+	if err != nil {
+		t.Fatalf("RestoreTrash x.txt: %v", err)
+	}
+	if !toRoot {
+		t.Fatalf("RestoreTrash x.txt: restoredToRoot must be true")
+	}
+	if _, err := p.Stat(ctx, "x.txt"); err != nil {
+		t.Fatalf("Stat x.txt at root after restore: %v", err)
+	}
+
+	// Permanent delete: the "gone" folder, then a fresh file.
+	if err := p.DeleteTrashForever(ctx, goneRef); err != nil {
+		t.Fatalf("DeleteTrashForever gone folder: %v", err)
+	}
+	if _, err := p.Upload(ctx, "b.txt", strings.NewReader("B"), 1); err != nil {
+		t.Fatalf("Upload b.txt: %v", err)
+	}
+	if err := p.Delete(ctx, "b.txt"); err != nil {
+		t.Fatalf("Delete b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash before permanent delete: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "b.txt" {
+		t.Fatalf("ListTrash before permanent delete: got %+v, want only b.txt", items)
+	}
+	if err := p.DeleteTrashForever(ctx, items[0].Ref); err != nil {
+		t.Fatalf("DeleteTrashForever b.txt: %v", err)
+	}
+	items, err = p.ListTrash(ctx)
+	if err != nil {
+		t.Fatalf("ListTrash after permanent delete: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListTrash after permanent delete: got %+v, want empty", items)
+	}
+	if _, err := p.Stat(ctx, "b.txt"); err == nil {
+		t.Fatalf("Stat b.txt after permanent delete: want an error")
+	}
+
+	// Permanently deleting a LIVE node is an error, not a
+	// stray destroy: the handle is not in the trash.
+	live, err := p.Stat(ctx, "a.txt")
+	if err != nil {
+		t.Fatalf("Stat a.txt: %v", err)
+	}
+	if err := p.DeleteTrashForever(ctx, live.StableID); err == nil {
+		t.Fatalf("DeleteTrashForever of a live item: want an error")
+	}
 }
 
 func TestMegaUploadDownload(t *testing.T) {

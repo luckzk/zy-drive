@@ -4,6 +4,7 @@ package transfer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -224,4 +225,61 @@ func TestWorkerCancelReportsHumanError(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("transfer was not marked cancelled within 5s")
+}
+
+// TestWorkerOnCompleted: OnCompleted fires exactly once per
+// successful transfer, with its kind and size — and never for a
+// failed one. The app layer wires it to the daily-stats ledger,
+// so this hook is what makes 本日 / 本周 totals move.
+func TestWorkerOnCompleted(t *testing.T) {
+	q := NewQueue(testQueueDB(t))
+	var mu sync.Mutex
+	var completed []domain.Transfer
+	exec := func(ctx context.Context, tr *domain.Transfer, report func(done, speedBps int64)) error {
+		if tr.ID == "t-fail" {
+			return errors.New("boom")
+		}
+		return nil
+	}
+	w := NewWorker(q, exec, 2, nil)
+	w.OnCompleted = func(tr domain.Transfer) {
+		mu.Lock()
+		defer mu.Unlock()
+		completed = append(completed, tr)
+	}
+	for _, tr := range []*domain.Transfer{
+		{ID: "t-ok", Kind: domain.TransferDownload, Size: 1234},
+		{ID: "t-fail", Kind: domain.TransferUpload, Size: 9999},
+	} {
+		if err := q.Enqueue(tr); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Start(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		allDone := true
+		for _, tr := range q.List() {
+			if tr.Status == domain.TransferQueued || tr.Status == domain.TransferRunning {
+				allDone = false
+			}
+		}
+		if allDone {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(completed) != 1 {
+		t.Fatalf("OnCompleted fired %d times, want 1 (only the success)", len(completed))
+	}
+	if completed[0].ID != "t-ok" || completed[0].Kind != domain.TransferDownload || completed[0].Size != 1234 {
+		t.Fatalf("OnCompleted = %+v, want t-ok/download/1234", completed[0])
+	}
+	if completed[0].Status != domain.TransferCompleted {
+		t.Fatalf("OnCompleted status = %q, want completed", completed[0].Status)
+	}
 }
