@@ -602,6 +602,68 @@ func (s *DesktopService) BatchDownload(ctx context.Context, mountID string, refs
 	return s.app.BatchDownload(ctx, mountID, refs, destDir)
 }
 
+// ListGPGKeys returns the imported OpenPGP private keys
+// (v0.69.0) for Settings → GPG 私钥.
+func (s *DesktopService) ListGPGKeys() ([]GPGKeyInfo, error) {
+	return s.app.ListGPGKeys()
+}
+
+// ImportGPGKeyFile imports every private key in a file; one
+// file may carry several keys.
+func (s *DesktopService) ImportGPGKeyFile(path string) (*GPGImportResult, error) {
+	return s.app.ImportGPGKeyFile(path)
+}
+
+// ImportGPGKeyText imports every private key in pasted text.
+func (s *DesktopService) ImportGPGKeyText(text string) (*GPGImportResult, error) {
+	return s.app.ImportGPGKeyText(text)
+}
+
+// DeleteGPGKey removes an imported key.
+func (s *DesktopService) DeleteGPGKey(id string) error {
+	return s.app.DeleteGPGKey(id)
+}
+
+// RenameGPGKey sets a key's display label.
+func (s *DesktopService) RenameGPGKey(id, label string) error {
+	return s.app.RenameGPGKey(id, label)
+}
+
+// SetDefaultGPGKey marks the key automatic choice prefers.
+func (s *DesktopService) SetDefaultGPGKey(id string) error {
+	return s.app.SetDefaultGPGKey(id)
+}
+
+// UnlockGPGKey verifies a passphrase and caches the unlocked
+// key per rememberMinutes (0 = verify only, positive =
+// minutes, -1 = until exit).
+func (s *DesktopService) UnlockGPGKey(id, passphrase string, rememberMinutes int) error {
+	return s.app.UnlockGPGKey(id, passphrase, rememberMinutes)
+}
+
+// LockGPGKey drops the in-memory unlocked copy.
+func (s *DesktopService) LockGPGKey(id string) error {
+	return s.app.LockGPGKey(id)
+}
+
+// InspectGPG reads a file's OpenPGP header: recipients,
+// matched imported keys, symmetric/anonymous flags.
+func (s *DesktopService) InspectGPG(mountID, ref string) (*GPGInspectResult, error) {
+	return s.app.InspectGPG(mountID, ref)
+}
+
+// DecryptDownload queues decrypting downloads; unqueueable
+// items land in Skipped with a human reason.
+func (s *DesktopService) DecryptDownload(mountID string, items []GPGDecryptItem, destDir string) (*BatchResult, error) {
+	return s.app.DecryptDownload(mountID, items, destDir)
+}
+
+// DecryptLocalFile decrypts a local .gpg file and returns the
+// output path.
+func (s *DesktopService) DecryptLocalFile(path, destDir, keyID, passphrase string, rememberMinutes int) (string, error) {
+	return s.app.DecryptLocalFile(path, destDir, keyID, passphrase, rememberMinutes)
+}
+
 // BatchCopy enqueues a multi-select cross-cloud copy (V0.9.0):
 // files and folders from one mount to another, streamed through a
 // pipe — never staged on local disk. Unreadable selections and

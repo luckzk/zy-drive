@@ -30,10 +30,11 @@ import { t, type Lang } from '../lib/i18n'
 import { FRONTEND_VERSION } from '../version'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import Segmented from '../components/Segmented'
+import GPGSettingsSection from '../components/GPGSettingsSection'
 import SearchableSelect from '../components/SearchableSelect'
 import { IconCheck, IconPencil, IconRefresh, IconRotate, IconTrash, SectionIcon } from '../components/icons'
 
-export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy' | 'player'
+export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy' | 'player' | 'gpg'
 
 // SectionHead — one Settings section's title row: flat-color-icons
 // glyph + 18px title (weight stays 400) + one-line description,
@@ -1307,7 +1308,7 @@ export default function SettingsPage({
   }
 
   // ---- 顶栏 tabs（Drime 式，v0.17.0） ----
-  // 十一节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
+  // 十二节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
   // 新内容按移动方向滑入（向右切：从右侧进；向左切：从左侧进），
   // 旧内容向反方向滑出；transform + opacity，350ms，40px，基础曲线
   // （220ms 太快看不到过渡，v0.17.1 放慢加长）。
@@ -1322,6 +1323,7 @@ export default function SettingsPage({
     { id: 'drives', label: t(lang, 'drives') },
     { id: 'sync', label: t(lang, 'syncDefaults') },
     { id: 'player', label: '播放器' },
+    { id: 'gpg', label: 'GPG 私钥' },
     { id: 'cache', label: '缓存' },
     { id: 'mount', label: '挂载' },
     { id: 'agent', label: t(lang, 'agent') },
@@ -1373,14 +1375,14 @@ export default function SettingsPage({
   return (
     <div className="settings-page">
       <h1 style={{ marginTop: 0 }}>{t(lang, 'settings')}</h1>
-      {/* v0.54.0：全页即时保存的规则写在页顶（十一节共用，改了就
+      {/* v0.54.0：全页即时保存的规则写在页顶（十二节共用，改了就
           自动保存，各节互不影响；点选类点下即存，输入框离开时存）。 */}
       <p className="muted" style={{ margin: '0 0 12px' }}>
         本页没有保存按钮：所有设置改了就自动保存，各节互不影响。点选类（开关、分段选择）点下即存；输入框在离开输入框时保存；保存失败时控件会弹回原来的值，原因在右上角提示。
       </p>
       {settingsError && <div className="error-box">{settingsError}</div>}
 
-      {/* 顶栏 tabs（Drime 式 pill 组）：十一节按原顺序排；切 tab 只换
+      {/* 顶栏 tabs（Drime 式 pill 组）：十二节按原顺序排；切 tab 只换
           下面一节的内容，节内行为（保存/测试/清理/Agent 操作）原样不动。 */}
       <div className="settings-tabs" role="tablist" aria-label="设置分类">
         {TABS.map((tb) => (
@@ -2211,6 +2213,20 @@ export default function SettingsPage({
             />
           </>
         )}
+        </section>
+      </div>
+
+      {/* ---- GPG 私钥（v0.69.0） ---- */}
+      <div
+        className={panelClass('gpg')}
+        role="tabpanel"
+        id="settings-panel-gpg"
+        aria-labelledby="settings-tab-gpg"
+        aria-hidden={activeTab !== 'gpg'}
+      >
+        <section className="settings-card">
+        <SectionHead section="gpg" title="GPG 私钥" desc="导入私钥后，在网盘里右键 .gpg 文件选「解密下载」，会自动选对钥匙，下载下来就是解密好的文件。私钥加密存在这台电脑上，不会上传。" />
+        <GPGSettingsSection downloadDir={saved?.downloadDir} onToast={onToast} />
         </section>
       </div>
 

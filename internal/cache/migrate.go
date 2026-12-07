@@ -474,6 +474,34 @@ var migrations = []string{
 		day TEXT NOT NULL, kind TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (day, kind)
 	)`,
+	// v60 (v0.69.0 GPG 内置私钥): imported OpenPGP private keys.
+	// key_ciphertext is the serialized private-key entity encrypted
+	// with the master.key SecretsStore (AES-256-GCM) — never
+	// plaintext key material, and the key passphrase is never
+	// stored anywhere. id is the primary-key fingerprint (hex,
+	// uppercase); subkey_ids is a JSON array of subkey key IDs
+	// (hex) for recipient matching. created_at/expires_at/
+	// last_used_at are Unix seconds (0 = unknown/none).
+	`CREATE TABLE IF NOT EXISTS gpg_keys (
+		id TEXT PRIMARY KEY,
+		label TEXT NOT NULL DEFAULT '',
+		fingerprint TEXT NOT NULL UNIQUE,
+		user_id TEXT NOT NULL DEFAULT '',
+		subkey_ids TEXT NOT NULL DEFAULT '[]',
+		created_at INTEGER NOT NULL DEFAULT 0,
+		expires_at INTEGER NOT NULL DEFAULT 0,
+		has_passphrase INTEGER NOT NULL DEFAULT 0,
+		is_default INTEGER NOT NULL DEFAULT 0,
+		revoked INTEGER NOT NULL DEFAULT 0,
+		last_used_at INTEGER NOT NULL DEFAULT 0,
+		key_ciphertext BLOB NOT NULL,
+		imported_at TEXT NOT NULL
+	)`,
+	// v61 (v0.69.0 GPG 解密下载): which imported key a download
+	// transfer decrypts with (gpg_keys.id; '' = plain download or
+	// symmetric-passphrase decrypt, whose passphrase lives only in
+	// memory and is never persisted).
+	`ALTER TABLE transfers ADD COLUMN gpg_key_id TEXT NOT NULL DEFAULT ''`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

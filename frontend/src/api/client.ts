@@ -8,9 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
+export type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -81,6 +81,10 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   // 放扫码过期后面会被误判成二维码过期。
   if (/会话已过期/.test(m)) return '会话已过期，请重新扫码登录。'
   if (/扫码.*过期|二维码.*过期|重新扫码/.test(m)) return '扫码已过期，请重新获取二维码。'
+  // GPG 解密（v0.69.0）：密码错 / 没钥匙是用户能自己解决的，
+  // 给人话，别把 OpenPGP 的英文原样糊到对话框里。
+  if (/bad passphrase|incorrect passphrase|passphrase.*(wrong|incorrect|invalid)|密码(错误|不对)/i.test(m)) return '私钥密码不对，请重新输入。'
+  if (/no secret key|secret key not found|no private key/i.test(m)) return '没有找到对应的私钥：先在设置 → GPG 私钥里导入，再回来解密。'
   if (/unknown mount/i.test(m)) return '找不到这个网盘，它可能已被移除。'
   if (/unknown agent/i.test(m)) return '找不到这个 Agent，它可能已被删除。'
   if (/connection refused/i.test(m)) return '连接被拒绝：对方服务没在运行，或地址/端口不对。'
@@ -491,4 +495,29 @@ export const api = {
   getMountExitState: () => DesktopService.getMountExitState(),
   flushMountDirty: async () => nonNullOne(await DesktopService.flushMountDirty()),
   confirmExit: (quit: boolean) => DesktopService.confirmExit(quit),
+  // v0.69.0: GPG 内置私钥解密。私钥加密存在本机（master.key
+  // 体系），解锁状态与记住时长由后端管；前端只负责选钥与
+  // 输密码。inspectGPG 只读文件头识别收件人，不下载整文件。
+  listGPGKeys: async () => nonNull(await DesktopService.listGPGKeys()),
+  importGPGKeyFile: async (path: string): Promise<GPGImportResult> => {
+    const r = nonNullOne(await DesktopService.importGPGKeyFile(path))
+    return { imported: nonNull(r.imported), skipped: r.skipped ?? [] }
+  },
+  importGPGKeyText: async (text: string): Promise<GPGImportResult> => {
+    const r = nonNullOne(await DesktopService.importGPGKeyText(text))
+    return { imported: nonNull(r.imported), skipped: r.skipped ?? [] }
+  },
+  deleteGPGKey: (id: string) => DesktopService.deleteGPGKey(id),
+  renameGPGKey: (id: string, label: string) => DesktopService.renameGPGKey(id, label),
+  setDefaultGPGKey: (id: string) => DesktopService.setDefaultGPGKey(id),
+  // rememberMinutes: 0=不记住（本次）15/60=分钟 -1=直到退出。
+  unlockGPGKey: (id: string, passphrase: string, rememberMinutes: number) =>
+    DesktopService.unlockGPGKey(id, passphrase, rememberMinutes),
+  lockGPGKey: (id: string) => DesktopService.lockGPGKey(id),
+  inspectGPG: async (mountID: string, ref: string): Promise<GPGInspectResult> =>
+    nonNullOne(await DesktopService.inspectGPG(mountID, ref)),
+  decryptDownload: (mountID: string, items: GPGDecryptItem[], destDir: string) =>
+    DesktopService.decryptDownload(mountID, items, destDir),
+  decryptLocalFile: (path: string, destDir: string, keyId: string, passphrase: string, rememberMinutes: number) =>
+    DesktopService.decryptLocalFile(path, destDir, keyId, passphrase, rememberMinutes),
 }

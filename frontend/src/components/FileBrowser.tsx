@@ -32,6 +32,7 @@ import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
 import UploadTargetDialog from './UploadTargetDialog'
+import GPGDecryptDialog from './GPGDecryptDialog'
 import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from './icons'
 
 interface Crumb {
@@ -562,6 +563,8 @@ export default function FileBrowser({
   const [transferRefs, setTransferRefs] = useState<string[]>([])
   // 右键菜单（v0.10.0）：菜单坐标 + 作用的目标（已选集合或单行）。
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; nodes: Node[] } | null>(null)
+  // v0.69.0: GPG 解密下载对话框的目标文件（右键菜单打开）。
+  const [decryptTargets, setDecryptTargets] = useState<Node[] | null>(null)
   const [moveMount, setMoveMount] = useState<Mount | null>(null)
   const [moveRefs, setMoveRefs] = useState<string[]>([])
   const [renameTarget, setRenameTarget] = useState<Node | null>(null)
@@ -765,6 +768,7 @@ export default function FileBrowser({
           if (single) void playInPlayer(single)
         },
         download: () => void handleBatchDownload(refs),
+        decryptDownload: () => setDecryptTargets(targets),
         copyTo: () => {
           setCopyRefs(refs)
           const others = mounts.filter((m) => m.id !== mount.id)
@@ -2043,6 +2047,23 @@ export default function FileBrowser({
         </div>
       )}
       {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={menuItems(ctxMenu.nodes)} onClose={() => setCtxMenu(null)} />}
+      {decryptTargets && (
+        <GPGDecryptDialog
+          mode="remote"
+          mountId={mount.id}
+          files={decryptTargets.map((n) => ({ ref: nodeKey(n), name: n.name }))}
+          onClose={() => setDecryptTargets(null)}
+          onToast={onToast}
+          onDone={() => {
+            const doneRefs = new Set(decryptTargets.map(nodeKey))
+            setChecked((prev) => {
+              const next = new Set(prev)
+              doneRefs.forEach((r) => next.delete(r))
+              return next
+            })
+          }}
+        />
+      )}
       {pendingPaths && (
         <UploadTargetDialog
           mount={mount}

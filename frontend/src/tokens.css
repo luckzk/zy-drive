@@ -633,6 +633,10 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 }
 .context-menu button:hover { background: var(--card); }
 .context-menu button.danger { color: var(--danger); }
+/* v0.69.0: 菜单项禁用态（混选时「解密下载」）——灰字、不可点，
+   原因跟在标签后面（.muted 小字），不靠悬停才看得见。 */
+.context-menu button:disabled { color: var(--ink-secondary); cursor: not-allowed; }
+.context-menu button:disabled:hover { background: none; }
 .context-menu .context-menu-sep { height: 1px; background: var(--border); margin: 4px 8px; }
 
 /* ---- 文件表 ---- */

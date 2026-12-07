@@ -254,11 +254,12 @@ export interface Caps {
   supportsShareList: boolean;
   /**
    * SupportsTrashList is the recycle-bin half: true only when
-   * the driver implements storage.TrashLister. Only Google
-   * Drive and OneDrive have a list-trash API call (v0.32.0,
-   * trash page); the rest report false and stay out of the
-   * trash page's sidebar. Dropbox has no list-trash call,
-   * S3 / local have no recycle bin at all.
+   * the driver implements storage.TrashLister. Google Drive
+   * and OneDrive have a list-trash API call (v0.32.0, trash
+   * page); Box, pCloud and MEGA joined in v0.68.0; the rest
+   * report false and stay out of the trash page's sidebar.
+   * Dropbox has no list-trash call, S3 / local have no
+   * recycle bin at all.
    */
   supportsTrashList: boolean;
   /**
@@ -510,6 +511,64 @@ export interface FlushResult {
   flushed: number;
   remaining: number;
   timedOut: boolean;
+}
+
+/**
+ * GPGDecryptItem is one file in a DecryptDownload batch. KeyID
+ * empty means "choose for me" (recipient match, then default,
+ * then most recently used). Passphrase unlocks the chosen key
+ * (or decrypts a symmetric file); RememberMinutes follows
+ * UnlockGPGKey: 0 = this batch only, 15/60 = minutes,
+ * -1 = until exit.
+ */
+export interface GPGDecryptItem {
+  ref: string;
+  keyId: string;
+  passphrase: string;
+  rememberMinutes: number;
+}
+
+/**
+ * GPGImportResult reports an import: the keys that landed plus
+ * a human reason for every key that was skipped (public-only,
+ * already imported, ...). One file may carry several keys.
+ */
+export interface GPGImportResult {
+  imported: GPGKeyInfo[];
+  skipped: string[];
+}
+
+/**
+ * GPGInspectResult is what a file's OpenPGP header says before
+ * any decryption: who it was encrypted to, which imported keys
+ * match, and whether it is passphrase-encrypted instead.
+ */
+export interface GPGInspectResult {
+  recipientKeyIds: string[];
+  matchedKeyIds: string[];
+  symmetric: boolean;
+  anonymous: boolean;
+}
+
+/**
+ * GPGKeyInfo is one imported key as the settings UI shows it.
+ * ID is the primary-key fingerprint (hex, uppercase) — stable
+ * across renames and the value every other GPG call takes.
+ */
+export interface GPGKeyInfo {
+  id: string;
+  label: string;
+  fingerprint: string;
+  userId: string;
+  subkeyIds: string[];
+  createdAt: number;
+  expiresAt: number;
+  hasPassphrase: boolean;
+  unlocked: boolean;
+  isDefault: boolean;
+  expired: boolean;
+  revoked: boolean;
+  lastUsedAt: number;
 }
 
 /**
@@ -1665,6 +1724,18 @@ export interface Transfer {
   partSize?: number;
   resumedBytes?: number;
   resumed?: boolean;
+  /**
+   * GPGKeyID, when non-empty, marks a download that decrypts
+   * with the imported OpenPGP private key of this ID
+   * (gpg_keys.id, the key fingerprint) while streaming
+   * (v0.69.0). Persisted (transfers.gpg_key_id, migration
+   * v61) so a queued decrypt survives a restart — the key
+   * itself must be unlocked again after a restart, the
+   * executor says so in human words. Symmetric-passphrase
+   * decrypts leave this empty: that passphrase lives only in
+   * process memory, never in this record.
+   */
+  gpgKeyId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1968,11 +2039,23 @@ export const DesktopService = {
    */
   confirmExit: bind<[boolean], void>("DesktopService.ConfirmExit", (quit: boolean) => [quit]),
   /**
+   * DecryptDownload queues decrypting downloads; unqueueable
+   * items land in Skipped with a human reason.
+   */
+  decryptDownload: bind<[string, GPGDecryptItem[], string], BatchResult | null>("DesktopService.DecryptDownload", (mountID: string, items: GPGDecryptItem[], destDir: string) => [mountID, items, destDir]),
+  /**
+   * DecryptLocalFile decrypts a local .gpg file and returns the
+   * output path.
+   */
+  decryptLocalFile: bind<[string, string, string, string, number], string>("DesktopService.DecryptLocalFile", (path: string, destDir: string, keyID: string, passphrase: string, rememberMinutes: number) => [path, destDir, keyID, passphrase, rememberMinutes]),
+  /**
    * DeleteCustomOAuthApp removes the user's own OAuth app for a
    * provider. The builtin official app is untouched — the wizard
    * falls back to it immediately.
    */
   deleteCustomOAuthApp: bind<[ProviderKind], void>("DesktopService.DeleteCustomOAuthApp", (provider: ProviderKind) => [provider]),
+  /** DeleteGPGKey removes an imported key. */
+  deleteGPGKey: bind<[string], void>("DesktopService.DeleteGPGKey", (id: string) => [id]),
   /**
    * DeleteNodes deletes the selected files/folders on a mount
    * (v0.10.0, right-click menu). Per-item results: a failure only
@@ -2088,6 +2171,18 @@ export const DesktopService = {
    */
   getVersions: bind<[], VersionInfo>("DesktopService.GetVersions", () => []),
   /**
+   * ImportGPGKeyFile imports every private key in a file; one
+   * file may carry several keys.
+   */
+  importGPGKeyFile: bind<[string], GPGImportResult | null>("DesktopService.ImportGPGKeyFile", (path: string) => [path]),
+  /** ImportGPGKeyText imports every private key in pasted text. */
+  importGPGKeyText: bind<[string], GPGImportResult | null>("DesktopService.ImportGPGKeyText", (text: string) => [text]),
+  /**
+   * InspectGPG reads a file's OpenPGP header: recipients,
+   * matched imported keys, symmetric/anonymous flags.
+   */
+  inspectGPG: bind<[string, string], GPGInspectResult | null>("DesktopService.InspectGPG", (mountID: string, ref: string) => [mountID, ref]),
+  /**
    * IsFavorite reports whether a file is starred (v0.32.0), for
    * the row star / Inspector toggle state. ref is the display path.
    */
@@ -2106,6 +2201,11 @@ export const DesktopService = {
    * proved the file gone ("原文件已不在").
    */
   listFavorites: bind<[], FavoriteItem[]>("DesktopService.ListFavorites", () => []),
+  /**
+   * ListGPGKeys returns the imported OpenPGP private keys
+   * (v0.69.0) for Settings → GPG 私钥.
+   */
+  listGPGKeys: bind<[], GPGKeyInfo[]>("DesktopService.ListGPGKeys", () => []),
   /**
    * ListJobProgress returns the live progress of every sync job
    * for the sync page's 10s poll (v0.44.0).
@@ -2156,6 +2256,8 @@ export const DesktopService = {
    * storage.Versioner offer this (Caps.SupportsVersions).
    */
   listVersions: bind<[string, string], Node[]>("DesktopService.ListVersions", (mountID: string, ref: string) => [mountID, ref]),
+  /** LockGPGKey drops the in-memory unlocked copy. */
+  lockGPGKey: bind<[string], void>("DesktopService.LockGPGKey", (id: string) => [id]),
   /** Mkdir creates one folder on a mount (upload target picker). */
   mkdir: bind<[string, string], void>("DesktopService.Mkdir", (mountID: string, ref: string) => [mountID, ref]),
   /**
@@ -2403,6 +2505,8 @@ export const DesktopService = {
    * there is a no-op, not an error.
    */
   removeRecent: bind<[string, string], void>("DesktopService.RemoveRecent", (mountID: string, ref: string) => [mountID, ref]),
+  /** RenameGPGKey sets a key's display label. */
+  renameGPGKey: bind<[string, string], void>("DesktopService.RenameGPGKey", (id: string, label: string) => [id, label]),
   /**
    * RenameNode renames one file/folder in place (v0.10.0,
    * right-click menu) and returns the new ref.
@@ -2493,6 +2597,8 @@ export const DesktopService = {
   setBrowseState: bind<[string, string, string], void>("DesktopService.SetBrowseState", (mountID: string, ref: string, path: string) => [mountID, ref, path]),
   /** SetDefaultAgent flags one Agent as the default executor. */
   setDefaultAgent: bind<[string], void>("DesktopService.SetDefaultAgent", (id: string) => [id]),
+  /** SetDefaultGPGKey marks the key automatic choice prefers. */
+  setDefaultGPGKey: bind<[string], void>("DesktopService.SetDefaultGPGKey", (id: string) => [id]),
   /**
    * SetMountEnabled flips one mount's FUSE switch. Enabling a
    * mount that is not loaded (or auth-expired) is refused with a
@@ -2581,6 +2687,12 @@ export const DesktopService = {
    * path; it still clears the row when the file is already gone.
    */
   unfavorite: bind<[string, string], void>("DesktopService.Unfavorite", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * UnlockGPGKey verifies a passphrase and caches the unlocked
+   * key per rememberMinutes (0 = verify only, positive =
+   * minutes, -1 = until exit).
+   */
+  unlockGPGKey: bind<[string, string, number], void>("DesktopService.UnlockGPGKey", (id: string, passphrase: string, rememberMinutes: number) => [id, passphrase, rememberMinutes]),
   /**
    * UpdateMountCredentials re-authorizes a mount in place (V0.9.0):
    * new credentials on the SAME mount — jobs, groups and cache stay.

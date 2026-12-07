@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ProtonMail/go-crypto/openpgp"
+
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -620,6 +622,23 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 	if t.DstMount != domain.LocalMountID {
 		return fmt.Errorf("app: 下载目标必须是本机文件夹")
 	}
+	// GPG 解密下载 (v0.69.0): resolve the key/passphrase before
+	// opening the stream, so a locked key fails fast with a
+	// human sentence instead of after a full ciphertext
+	// download. The one-shot in-memory secrets are dropped
+	// when this run ends, success or failure.
+	isGPG := t.GPGKeyID != "" || a.gpgHasSymPass(t.ID)
+	var gpgEntity *openpgp.Entity
+	var gpgSymPass string
+	if isGPG {
+		var cleanup func()
+		var humanErr string
+		gpgEntity, gpgSymPass, cleanup, humanErr = a.gpgTransferDecryptSetup(t)
+		defer cleanup()
+		if humanErr != "" {
+			return errors.New(humanErr)
+		}
+	}
 	src, err := a.ProviderFor(t.SrcMount)
 	if err != nil {
 		// ProviderFor failures (unknown mount, expired auth,
@@ -650,10 +669,22 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 		log.Printf("transfer: download dst=%s: %v", partPath, err)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
-	_, copyErr := io.Copy(f, newProgressReader(rc, report, a.transferLimiter))
+	var copyErr error
+	if isGPG {
+		// Progress counts ciphertext bytes off the wire; the
+		// plaintext written is smaller, which is fine — the bar
+		// tracks the download, not the output file.
+		copyErr = decryptGPGStream(f, newProgressReader(rc, report, a.transferLimiter), gpgEntity, gpgSymPass)
+	} else {
+		_, copyErr = io.Copy(f, newProgressReader(rc, report, a.transferLimiter))
+	}
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(partPath)
+		if he, ok := copyErr.(*gpgHumanError); ok {
+			log.Printf("transfer: gpg decrypt download mount=%s ref=%s: %v", t.SrcMount, t.SrcRef, he.raw)
+			return errors.New(he.msg)
+		}
 		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, t.SrcRef, copyErr)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), copyErr))
 	}
@@ -668,6 +699,9 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
 	report(t.Size, 0)
+	if t.GPGKeyID != "" && t.GPGKeyID != gpgSymmetricMarker && a.DB != nil {
+		_ = a.DB.TouchGPGKeyLastUsed(t.GPGKeyID, time.Now())
+	}
 	// v0.32.0 recents: a finished download is a user touch
 	// (sync runs never come through here).
 	a.recordRecentForPath(ctx, t.SrcMount, t.SrcRef, string(cache.RecentDownload))

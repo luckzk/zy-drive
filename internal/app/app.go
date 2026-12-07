@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ProtonMail/go-crypto/openpgp"
+
 	"github.com/luckzk/zy-drive/internal/agentapi"
 	"github.com/luckzk/zy-drive/internal/auth"
 	"github.com/luckzk/zy-drive/internal/cache"
@@ -186,6 +188,24 @@ type App struct {
 	// no secret is stored or logged here.
 	testedMu sync.Mutex
 	testedOK map[string]time.Time
+	// gpgMu guards the two GPG in-memory maps below (v0.69.0).
+	// Neither ever touches disk: unlocked private-key entities
+	// and symmetric-decrypt passphrases live only for this
+	// process run.
+	gpgMu sync.Mutex
+	// gpgUnlocked caches passphrase-unlocked OpenPGP entities by
+	// key ID, each with its remember-me expiry (zero = until
+	// exit). Lazily created by gpgStateLocked.
+	gpgUnlocked map[string]*gpgUnlockedEntry
+	// gpgSymPass holds symmetric-decrypt passphrases by transfer
+	// ID between DecryptDownload enqueue and executeDownload;
+	// the executor deletes its entry when the transfer runs.
+	gpgSymPass map[string]string
+	// gpgTransferEntities parks an unlocked entity against one
+	// transfer when the user said "don't remember" (remember=0)
+	// but still queued a decrypt download with a passphrase:
+	// usable for that transfer only, deleted by the executor.
+	gpgTransferEntities map[string]*openpgp.Entity
 	// cloud189Mu guards cloud189Login.
 	cloud189Mu sync.Mutex
 	// cloud189Login holds the in-flight 189 login state (plan

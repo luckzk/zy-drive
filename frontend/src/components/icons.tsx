@@ -119,12 +119,13 @@ export function IconAlert({ size = 16 }: { size?: number }) {
 // likewise uses a neutral line database cylinder (IconDatabase),
 // mount a neutral line hard drive (IconHardDrive), proxy a
 // neutral line pass-through glyph (IconProxy, v0.29.0).
-export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'search' | 'proxy' | 'player'; size?: number }) {
+export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'search' | 'proxy' | 'player' | 'gpg'; size?: number }) {
   if (section === 'network') return <IconGlobe size={size} />
   if (section === 'cache') return <IconDatabase size={size} />
   if (section === 'mount') return <IconHardDrive size={size} />
   if (section === 'proxy') return <IconProxy size={size} />
   if (section === 'player') return <IconPlay size={size} />
+  if (section === 'gpg') return <IconKey size={size} />
   const data =
     section === 'general'
       ? settingsIcon
@@ -138,6 +139,39 @@ export function SectionIcon({ section, size = 20 }: { section: 'general' | 'driv
               ? searchIcon
               : infoIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
+}
+
+// GPG 私钥（v0.69.0）：钥匙 / 锁 / 开锁，flat-color-icons 里
+// 没有钥匙，沿用 LineSvg 的中性线条画法（同 IconGlobe 一家）。
+export function IconKey({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <circle cx="8" cy="15" r="4.5" />
+      <path d="M11.2 11.8L20 3" />
+      <path d="M16 7l3 3" />
+      <path d="M13.5 9.5l2 2" />
+    </LineSvg>
+  )
+}
+
+export function IconLock({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <rect x="5" y="11" width="14" height="9" rx="2" />
+      <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+      <circle cx="12" cy="15.5" r="1" fill="currentColor" stroke="none" />
+    </LineSvg>
+  )
+}
+
+export function IconUnlock({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <rect x="5" y="11" width="14" height="9" rx="2" />
+      <path d="M8 11V8a4 4 0 0 1 7.8-1.3" />
+      <circle cx="12" cy="15.5" r="1" fill="currentColor" stroke="none" />
+    </LineSvg>
+  )
 }
 
 export function IconDatabase({ size = 20 }: { size?: number }) {

@@ -77,13 +77,23 @@ type Transfer struct {
 	// v40–v44). Zero / false means "unknown, not resumed":
 	// the UI renders nothing for them, it never derives a
 	// number from size/partSize.
-	DoneParts    int       `json:"doneParts,omitempty"`
-	TotalParts   int       `json:"totalParts,omitempty"`
-	PartSize     int64     `json:"partSize,omitempty"`
-	ResumedBytes int64     `json:"resumedBytes,omitempty"`
-	Resumed      bool      `json:"resumed,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	DoneParts    int   `json:"doneParts,omitempty"`
+	TotalParts   int   `json:"totalParts,omitempty"`
+	PartSize     int64 `json:"partSize,omitempty"`
+	ResumedBytes int64 `json:"resumedBytes,omitempty"`
+	Resumed      bool  `json:"resumed,omitempty"`
+	// GPGKeyID, when non-empty, marks a download that decrypts
+	// with the imported OpenPGP private key of this ID
+	// (gpg_keys.id, the key fingerprint) while streaming
+	// (v0.69.0). Persisted (transfers.gpg_key_id, migration
+	// v61) so a queued decrypt survives a restart — the key
+	// itself must be unlocked again after a restart, the
+	// executor says so in human words. Symmetric-passphrase
+	// decrypts leave this empty: that passphrase lives only in
+	// process memory, never in this record.
+	GPGKeyID  string    `json:"gpgKeyId,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // TransferStats is the 本日 / 本周 completed-transfer totals shown
