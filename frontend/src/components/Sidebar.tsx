@@ -22,7 +22,9 @@ import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
 import { HelpTip } from './AddMountDialog'
 import { mountStatusLabel, providerLabel } from '../lib/format'
+import type { VaultInfo } from '../lib/vault'
 import QuotaBar from './QuotaBar'
+import VaultSection from './VaultSection'
 
 export type Page = 'browse' | 'sync' | 'shares' | 'favorites' | 'recents' | 'trash' | 'settings'
 
@@ -66,6 +68,14 @@ export default function Sidebar({
   // v0.32.0：过滤后一张盘都没留下时侧栏里的弱提示（默认是
   // 分享页那句；回收站页传自己的）。
   mountFilterEmptyNote,
+  // v0.70.0：端到端加密保险库分组（挂载分组之后）。状态在
+  // App 层（浏览态与 activeMount 互斥）；分享 / 回收站页
+  // （mountFilter 生效时）不渲染这一组。
+  vaults,
+  activeVaultId,
+  onOpenVault,
+  onVaultsChanged,
+  onVaultGone,
 }: {
   page: Page
   lang: Lang
@@ -106,6 +116,11 @@ export default function Sidebar({
   onManageAgents?: () => void
   mountFilter?: (m: Mount) => boolean
   mountFilterEmptyNote?: string
+  vaults?: VaultInfo[]
+  activeVaultId?: string | null
+  onOpenVault?: (vault: VaultInfo) => void
+  onVaultsChanged?: () => void
+  onVaultGone?: (vaultId: string) => void
 }) {
   const [extraGroups, setExtraGroups] = useState<string[]>([])
   const [addingGroup, setAddingGroup] = useState(false)
@@ -1174,6 +1189,20 @@ export default function Sidebar({
           </div>
         )
       })}
+      {/* v0.70.0：保险库分组，排在全部挂载分组之后。分享 /
+          回收站页（mountFilter 生效）不显示——那两页的侧栏
+          只列支持对应能力的盘，保险库两者都不支持。 */}
+      {!loading && !mountFilter && vaults && onOpenVault && onVaultsChanged && onVaultGone && (
+        <VaultSection
+          vaults={vaults}
+          mounts={mounts}
+          activeVaultId={activeVaultId ?? null}
+          onOpenVault={onOpenVault}
+          onVaultsChanged={onVaultsChanged}
+          onVaultGone={onVaultGone}
+          onToast={onToast}
+        />
+      )}
       {/* v0.11.0 插入线：拖拽中由 JS 直接写 style 定位（top/left/
           width），平时不渲染。fixed 定位，不随侧栏滚动走。 */}
       {dragMountId && <div ref={lineRef} className="insert-line" aria-hidden />}

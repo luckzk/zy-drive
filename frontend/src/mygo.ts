@@ -11,6 +11,17 @@ export interface ABLoop {
 }
 
 /**
+ * AddExistingVaultInput registers a vault folder that already
+ * exists on a mount (created on another device). Name may be
+ * empty, defaulting to the folder's last path segment.
+ */
+export interface AddExistingVaultInput {
+  mountId: string;
+  path: string;
+  name: string;
+}
+
+/**
  * AddMountInput is the wizard's payload for registering one mount
  * with credentials. It is flat on purpose: mygo.Bind generates the
  * TypeScript client from it, and every field is one form input.
@@ -374,6 +385,27 @@ export interface ConflictDetail {
   defaultChoice: ConflictChoice;
   /** user's pick; "" = default */
   choice?: ConflictChoice;
+}
+
+/**
+ * CreateVaultInput creates a vault folder under ParentPath on a
+ * mount. FolderName is the (plaintext, visible on the cloud)
+ * folder name and doubles as the vault's display name.
+ */
+export interface CreateVaultInput {
+  mountId: string;
+  parentPath: string;
+  folderName: string;
+  passphrase: string;
+}
+
+/**
+ * CreateVaultResult carries the new vault plus the recovery code,
+ * shown once for the user to save.
+ */
+export interface CreateVaultResult {
+  vault: VaultInfo | null;
+  recoveryCode: string;
 }
 
 /**
@@ -1825,6 +1857,17 @@ export interface UploadSkipped {
   reason: string;
 }
 
+/** VaultInfo is one registered vault as the sidebar shows it. */
+export interface VaultInfo {
+  id: string;
+  name: string;
+  mountId: string;
+  mountName: string;
+  path: string;
+  unlocked: boolean;
+  createdAt: number;
+}
+
 /**
  * VersionInfo is the About section: backend + protocol versions
  * from the Go build. The frontend version is a frontend constant
@@ -1901,6 +1944,8 @@ export const DesktopService = {
    * The sidebar offers it as "添加家庭云" on personal 189 mounts.
    */
   addCloud189FamilyMount: bind<[string], Mount | null>("DesktopService.AddCloud189FamilyMount", (sourceMountID: string) => [sourceMountID]),
+  /** AddExistingVault registers a vault folder created elsewhere. */
+  addExistingVault: bind<[AddExistingVaultInput], VaultInfo | null>("DesktopService.AddExistingVault", (in_: AddExistingVaultInput) => [in_]),
   /**
    * AddMount registers a mount with credentials: it probes the root
    * listing first and only persists when the probe succeeds — unless
@@ -1991,6 +2036,11 @@ export const DesktopService = {
    */
   cancelTransfer: bind<[string], Transfer | null>("DesktopService.CancelTransfer", (id: string) => [id]),
   /**
+   * ChangeVaultPassphrase re-wraps the master key under a new
+   * passphrase after verifying the old one.
+   */
+  changeVaultPassphrase: bind<[string, string, string], void>("DesktopService.ChangeVaultPassphrase", (id: string, oldPass: string, newPass: string) => [id, oldPass, newPass]),
+  /**
    * CheckDownloadDir checks a path exists and is a directory, for
    * instant feedback in the Settings page before saving.
    */
@@ -2038,6 +2088,11 @@ export const DesktopService = {
    * OnBeforeQuit again.
    */
   confirmExit: bind<[boolean], void>("DesktopService.ConfirmExit", (quit: boolean) => [quit]),
+  /**
+   * CreateVault creates a vault in a new or empty folder and
+   * returns it plus the one-time recovery code.
+   */
+  createVault: bind<[CreateVaultInput], CreateVaultResult | null>("DesktopService.CreateVault", (in_: CreateVaultInput) => [in_]),
   /**
    * DecryptDownload queues decrypting downloads; unqueueable
    * items land in Skipped with a human reason.
@@ -2250,6 +2305,11 @@ export const DesktopService = {
    */
   listTrash: bind<[string], TrashItem[]>("DesktopService.ListTrash", (mountID: string) => [mountID]),
   /**
+   * ListVaults returns the registered end-to-end encrypted vaults
+   * (v0.70.0) for the sidebar vault group.
+   */
+  listVaults: bind<[], (VaultInfo | null)[]>("DesktopService.ListVaults", () => []),
+  /**
    * ListVersions returns the version history of one file (v0.12.0):
    * one node per version, oldest first, each carrying its version id
    * in Extra["versionId"]. Only mounts whose driver implements
@@ -2258,6 +2318,8 @@ export const DesktopService = {
   listVersions: bind<[string, string], Node[]>("DesktopService.ListVersions", (mountID: string, ref: string) => [mountID, ref]),
   /** LockGPGKey drops the in-memory unlocked copy. */
   lockGPGKey: bind<[string], void>("DesktopService.LockGPGKey", (id: string) => [id]),
+  /** LockVault drops the in-memory master key. */
+  lockVault: bind<[string], void>("DesktopService.LockVault", (id: string) => [id]),
   /** Mkdir creates one folder on a mount (upload target picker). */
   mkdir: bind<[string, string], void>("DesktopService.Mkdir", (mountID: string, ref: string) => [mountID, ref]),
   /**
@@ -2495,6 +2557,11 @@ export const DesktopService = {
    * isDir says whether it is a folder.
    */
   recordRecent: bind<[string, string, string, string, number, boolean], void>("DesktopService.RecordRecent", (mountID: string, ref: string, name: string, kind: string, size: number, isDir: boolean) => [mountID, ref, name, kind, size, isDir]),
+  /**
+   * RegenerateVaultRecoveryCode replaces the recovery code after
+   * verifying the passphrase and returns the new code.
+   */
+  regenerateVaultRecoveryCode: bind<[string, string], string>("DesktopService.RegenerateVaultRecoveryCode", (id: string, passphrase: string) => [id, passphrase]),
   /** RemoveAgent unregisters an Agent. */
   removeAgent: bind<[string], void>("DesktopService.RemoveAgent", (id: string) => [id]),
   /** RemoveMount unregisters a mount. */
@@ -2505,6 +2572,11 @@ export const DesktopService = {
    * there is a no-op, not an error.
    */
   removeRecent: bind<[string, string], void>("DesktopService.RemoveRecent", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * RemoveVault deletes the registration only; the folder on the
+   * cloud is untouched.
+   */
+  removeVault: bind<[string], void>("DesktopService.RemoveVault", (id: string) => [id]),
   /** RenameGPGKey sets a key's display label. */
   renameGPGKey: bind<[string, string], void>("DesktopService.RenameGPGKey", (id: string, label: string) => [id, label]),
   /**
@@ -2693,6 +2765,11 @@ export const DesktopService = {
    * minutes, -1 = until exit).
    */
   unlockGPGKey: bind<[string, string, number], void>("DesktopService.UnlockGPGKey", (id: string, passphrase: string, rememberMinutes: number) => [id, passphrase, rememberMinutes]),
+  /**
+   * UnlockVault unlocks a vault with its passphrase, or with the
+   * recovery code when useRecovery is set.
+   */
+  unlockVault: bind<[string, string, boolean], void>("DesktopService.UnlockVault", (id: string, secret: string, useRecovery: boolean) => [id, secret, useRecovery]),
   /**
    * UpdateMountCredentials re-authorizes a mount in place (V0.9.0):
    * new credentials on the SAME mount — jobs, groups and cache stay.

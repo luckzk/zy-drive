@@ -17,7 +17,7 @@
 // Motion (ai-design-skills, B7): page switches fade + rise 500ms
 // (base curve) via .page-enter, keyed by page; loading states are
 // skeleton blocks shaped like the real content, never "加载中…" text.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Agent, AgentStatus, ExitState, FlushResult, Mount, MountQuota, MountSummary, PlayerState, Settings, Transfer, VolumeStatus } from './mygo'
 import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError, isPlayerCrashExit } from './api/client'
@@ -41,6 +41,7 @@ import FavoritesPage from './pages/Favorites'
 import RecentsPage from './pages/Recents'
 import SettingsPage, { type SettingsSection } from './pages/Settings'
 import type { LocateTarget } from './lib/locate'
+import { vaultMount, type VaultInfo } from './lib/vault'
 
 function applyTheme(theme: string) {
   document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light'
@@ -72,6 +73,12 @@ export default function App() {
   // 重数——任务在同步页里增删，App 靠页面切换感知变化。
   const [syncJobCount, setSyncJobCount] = useState(0)
   const [activeMountId, setActiveMountId] = useState<string | null>(null)
+  // v0.70.0：端到端加密保险库。vaults 是后端登记列表（侧栏
+  // 分组用）；activeVaultId 是当前浏览的保险库，与普通挂载
+  // 浏览互斥——它非空且已解锁时主区浏览保险库，activeMountId
+  // 只作锁定 / 移除后退回的落点，不同时高亮。
+  const [vaults, setVaults] = useState<VaultInfo[]>([])
+  const [activeVaultId, setActiveVaultId] = useState<string | null>(null)
   // #4: a search result the palette just picked — the directory to
   // open plus the node to select once it loads. FileBrowser
   // consumes it (and reports back) once; sidebar navigation clears
@@ -426,6 +433,25 @@ export default function App() {
     }
   }, [])
 
+  // v0.70.0：保险库登记列表。失败不挡浏览（侧栏分组先空
+  // 着），但要出声——静默空列表会让用户以为保险库没了。
+  // 正在浏览的保险库若不在新列表里（被移除登记）或已锁定，
+  // 退回普通挂载浏览。
+  const loadVaults = useCallback(async () => {
+    try {
+      const vs = await api.listVaults()
+      setVaults(vs)
+      setActiveVaultId((cur) => {
+        if (!cur) return cur
+        const v = vs.find((x) => x.id === cur)
+        return v && v.unlocked ? cur : null
+      })
+    } catch (e) {
+      console.error('[vaults] list failed', e)
+      pushToast(`保险库列表没加载出来：${friendlyError(e)}`, 'error')
+    }
+  }, [pushToast])
+
   const loadSettings = useCallback(async () => {
     try {
       const s = await api.getSettings()
@@ -440,8 +466,8 @@ export default function App() {
 
   useEffect(() => {
     setLoading(true)
-    void Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadMountSummaries(), loadSyncJobCount()]).finally(() => setLoading(false))
-  }, [loadMounts, loadAgents, loadTransfers, loadSettings, loadQuotas, loadMountSummaries, loadSyncJobCount])
+    void Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadMountSummaries(), loadSyncJobCount(), loadVaults()]).finally(() => setLoading(false))
+  }, [loadMounts, loadAgents, loadTransfers, loadSettings, loadQuotas, loadMountSummaries, loadSyncJobCount, loadVaults])
 
   // v0.18.0: the backend loads mounts asynchronously after the
   // window opens, so poll mountsLoading() every 2s and refresh
@@ -573,6 +599,12 @@ export default function App() {
   // next to navigate, so they can call it — see below).
 
   const activeMount = mounts.find((m) => m.id === activeMountId) ?? null
+  // v0.70.0：当前浏览的保险库（已解锁才算浏览态；锁定后
+  // activeVaultId 已被清掉，这里再兜一层）。合成 Mount 用
+  // useMemo 稳住身份，FileBrowser 不因每次渲染的新对象重拉。
+  const activeVault = vaults.find((v) => v.id === activeVaultId && v.unlocked) ?? null
+  const activeVaultMount = useMemo(() => (activeVault ? vaultMount(activeVault) : null), [activeVault])
+  const browseMount = activeVaultMount ?? activeMount
 
   // v0.26.0：分享页的页内选中盘。Sidebar 在 App 外面，所以这
   // 个状态只能放在 App 层——但它与浏览的 activeMountId 完全
@@ -634,8 +666,34 @@ export default function App() {
 
   const selectMount = (m: Mount) => {
     setSearchTarget(null)
+    // v0.70.0：选普通挂载即离开保险库浏览（互斥）。
+    setActiveVaultId(null)
     setActiveMount(m.id)
     setPage('browse')
+  }
+
+  // v0.70.0：进入保险库浏览（侧栏点已解锁条目 / 解锁成功 /
+  // 创建完成）。先把这条登记并进本地列表再切浏览态——创建
+  // 与解锁刚完成时 loadVaults 还没回来，activeVault 不能等
+  // 它；随后 onVaultsChanged 的重拉会与后端对齐。
+  const openVault = (vault: VaultInfo) => {
+    setVaults((prev) => {
+      const i = prev.findIndex((v) => v.id === vault.id)
+      if (i < 0) return [...prev, vault]
+      const next = [...prev]
+      next[i] = { ...next[i], ...vault }
+      return next
+    })
+    setSearchTarget(null)
+    setActiveVaultId(vault.id)
+    setPage('browse')
+  }
+
+  // v0.70.0：保险库被锁定 / 移除登记时，若正在浏览它就退回
+  // 普通挂载（activeMountId 一直留着作落点；没有挂载时主区
+  // 是“还没有网盘”空态）。
+  const handleVaultGone = (vaultId: string) => {
+    setActiveVaultId((cur) => (cur === vaultId ? null : cur))
   }
 
   // v0.26.0：侧栏点盘的路由。分享页里只切页内选中，不跳页、
@@ -668,6 +726,7 @@ export default function App() {
   //   Drive driver to return parent paths (follow-up, needs a
   //   real-account check).
   const pickSearchResult = (m: Mount, r: PaletteResult) => {
+    setActiveVaultId(null)
     setActiveMount(m.id)
     setPage('browse')
     const nonce = Date.now()
@@ -699,6 +758,7 @@ export default function App() {
     (item: LocateTarget, openFile: boolean) => {
       const m = mounts.find((x) => x.id === item.mountId)
       if (!m) return
+      setActiveVaultId(null)
       setActiveMount(m.id)
       setPage('browse')
       const nonce = Date.now()
@@ -801,8 +861,14 @@ export default function App() {
           onNavigate={navigate}
           mounts={mounts}
           quotas={quotas}
-          activeMountId={activeMountId}
+          // v0.70.0：浏览保险库时普通挂载不高亮（互斥）。
+          activeMountId={activeVault ? null : activeMountId}
           onSelectMount={handleSelectMount}
+          vaults={vaults}
+          activeVaultId={activeVault?.id ?? null}
+          onOpenVault={openVault}
+          onVaultsChanged={() => void loadVaults()}
+          onVaultGone={handleVaultGone}
           // v0.26.0：分享页的侧栏只列支持列分享的盘
           // （caps.supportsShareList：Dropbox、pCloud）。
           // v0.32.0：回收站页同款，只列支持列回收站的盘
@@ -853,7 +919,7 @@ export default function App() {
                       {t(lang, 'retry')}
                     </button>
                   </div>
-                ) : mounts.length === 0 ? (
+                ) : mounts.length === 0 && !activeVaultMount ? (
                   <div style={{ padding: 16 }}>
                     <div className="empty">
                       <h2>还没有添加网盘</h2>
@@ -863,10 +929,10 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-                ) : activeMount ? (
+                ) : browseMount ? (
                   <FileBrowser
-                    key={activeMount.id}
-                    mount={activeMount}
+                    key={browseMount.id}
+                    mount={browseMount}
                     mounts={mounts}
                     onToast={pushToast}
                     onOpenMpvGuide={() => openSettingsTab('player')}
@@ -972,7 +1038,9 @@ export default function App() {
       {showPalette && (
         <CommandPalette
           mounts={mounts}
-          activeMount={activeMount}
+          // v0.70.0：浏览保险库时“当前网盘”不指向退回落点的
+          // 普通挂载（那会搜错盘）；保险库内搜索走文件列表。
+          activeMount={activeVault ? null : activeMount}
           onClose={() => setShowPalette(false)}
           onPick={pickSearchResult}
         />

@@ -165,6 +165,9 @@ func (a *App) Stat(ctx context.Context, mountID, ref string) (domain.Node, error
 // wording; unknown mounts (including the local pseudo-mount) report
 // "" so the wording stays generic instead of guessing.
 func providerKindOf(a *App, mountID string) domain.ProviderKind {
+	if _, ok := parseVaultMountID(mountID); ok {
+		return domain.ProviderKind("vault")
+	}
 	if h, ok := a.Mount(mountID); ok && h.Mount != nil {
 		return h.Mount.Provider
 	}

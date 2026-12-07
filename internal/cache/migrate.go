@@ -502,6 +502,17 @@ var migrations = []string{
 	// symmetric-passphrase decrypt, whose passphrase lives only in
 	// memory and is never persisted).
 	`ALTER TABLE transfers ADD COLUMN gpg_key_id TEXT NOT NULL DEFAULT ''`,
+	// v62 (v0.70.0 端到端加密保险库): registered vaults — mount +
+	// folder path only, never key material (the master key lives
+	// wrapped in the vault's zy-vault.json on the cloud and in
+	// memory while unlocked). created_at is Unix seconds.
+	`CREATE TABLE IF NOT EXISTS vaults (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		mount_id TEXT NOT NULL,
+		path TEXT NOT NULL,
+		created_at INTEGER NOT NULL DEFAULT 0
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

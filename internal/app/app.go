@@ -206,6 +206,10 @@ type App struct {
 	// but still queued a decrypt download with a passphrase:
 	// usable for that transfer only, deleted by the executor.
 	gpgTransferEntities map[string]*openpgp.Entity
+	// vaultMu guards vaultUnlocked (v0.70.0): master keys of
+	// unlocked end-to-end vaults, memory only, zeroed on lock.
+	vaultMu       sync.Mutex
+	vaultUnlocked map[string]*vaultUnlocked
 	// cloud189Mu guards cloud189Login.
 	cloud189Mu sync.Mutex
 	// cloud189Login holds the in-flight 189 login state (plan

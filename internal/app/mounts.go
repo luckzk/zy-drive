@@ -24,6 +24,11 @@ import (
 // kind each built their own provider in AddMount, with their own
 // token, cache and cursors.
 func (a *App) ProviderFor(mountID string) (storage.Provider, error) {
+	if id, ok := parseVaultMountID(mountID); ok {
+		// Synthetic vault mount (v0.70.0): locked vaults fail
+		// with vault.ErrLocked ("保险库已锁定，请先解锁").
+		return a.vaultProviderFor(id)
+	}
 	if mountID == domain.LocalMountID {
 		// Lazy init under the write lock: two concurrent first
 		// calls must not build two providers.
@@ -73,6 +78,9 @@ func (a *App) markMountAuthExpired(mountID, reason string) {
 
 // MountByID returns the mount metadata for a mount ID.
 func (a *App) MountByID(mountID string) (*domain.Mount, error) {
+	if id, ok := parseVaultMountID(mountID); ok {
+		return a.vaultMountByID(id)
+	}
 	if mountID == domain.LocalMountID {
 		return &domain.Mount{
 			ID: mountID, DisplayName: "本地文件夹",

@@ -1188,3 +1188,43 @@ func (s *DesktopService) PlayerSetAudioDevice(id string) error {
 func (s *DesktopService) PlayerBringToFront() error {
 	return s.app.player().BringToFront()
 }
+
+// ListVaults returns the registered end-to-end encrypted vaults
+// (v0.70.0) for the sidebar vault group.
+func (s *DesktopService) ListVaults() []*VaultInfo { return s.app.ListVaults() }
+
+// CreateVault creates a vault in a new or empty folder and
+// returns it plus the one-time recovery code.
+func (s *DesktopService) CreateVault(ctx context.Context, in CreateVaultInput) (*CreateVaultResult, error) {
+	return s.app.CreateVault(ctx, in)
+}
+
+// AddExistingVault registers a vault folder created elsewhere.
+func (s *DesktopService) AddExistingVault(ctx context.Context, in AddExistingVaultInput) (*VaultInfo, error) {
+	return s.app.AddExistingVault(ctx, in)
+}
+
+// UnlockVault unlocks a vault with its passphrase, or with the
+// recovery code when useRecovery is set.
+func (s *DesktopService) UnlockVault(ctx context.Context, id, secret string, useRecovery bool) error {
+	return s.app.UnlockVault(ctx, id, secret, useRecovery)
+}
+
+// LockVault drops the in-memory master key.
+func (s *DesktopService) LockVault(id string) error { return s.app.LockVault(id) }
+
+// RemoveVault deletes the registration only; the folder on the
+// cloud is untouched.
+func (s *DesktopService) RemoveVault(id string) error { return s.app.RemoveVault(id) }
+
+// ChangeVaultPassphrase re-wraps the master key under a new
+// passphrase after verifying the old one.
+func (s *DesktopService) ChangeVaultPassphrase(ctx context.Context, id, oldPass, newPass string) error {
+	return s.app.ChangeVaultPassphrase(ctx, id, oldPass, newPass)
+}
+
+// RegenerateVaultRecoveryCode replaces the recovery code after
+// verifying the passphrase and returns the new code.
+func (s *DesktopService) RegenerateVaultRecoveryCode(ctx context.Context, id, passphrase string) (string, error) {
+	return s.app.RegenerateVaultRecoveryCode(ctx, id, passphrase)
+}

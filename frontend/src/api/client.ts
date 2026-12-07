@@ -8,6 +8,9 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
+import type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo } from '../lib/vault'
+
+export type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo }
 import type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
 
 export type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
@@ -520,4 +523,25 @@ export const api = {
     DesktopService.decryptDownload(mountID, items, destDir),
   decryptLocalFile: (path: string, destDir: string, keyId: string, passphrase: string, rememberMinutes: number) =>
     DesktopService.decryptLocalFile(path, destDir, keyId, passphrase, rememberMinutes),
+  // v0.70.0: 端到端加密保险库（docs/e2e-vault-design.md）。
+  // 口令 / 恢复码只经这里传给后端，不落盘、不进日志。
+  listVaults: async (): Promise<VaultInfo[]> =>
+    nonNull(await DesktopService.listVaults()),
+  createVault: async (input: CreateVaultInput): Promise<CreateVaultResult> => {
+    const r = nonNullOne(await DesktopService.createVault(input))
+    return { vault: nonNullOne(r.vault), recoveryCode: r.recoveryCode }
+  },
+  addExistingVault: async (input: AddExistingVaultInput): Promise<VaultInfo> =>
+    nonNullOne(await DesktopService.addExistingVault(input)),
+  // useRecovery=true 时 secret 是恢复码，否则是口令；错了后
+  // 端抛人话错误，解锁对话框原地显示、留在原地重试。
+  unlockVault: (id: string, secret: string, useRecovery: boolean): Promise<void> =>
+    DesktopService.unlockVault(id, secret, useRecovery),
+  lockVault: (id: string): Promise<void> => DesktopService.lockVault(id),
+  // 只删本地登记，网盘上的保险库文件夹不动。
+  removeVault: (id: string): Promise<void> => DesktopService.removeVault(id),
+  changeVaultPassphrase: (id: string, oldPass: string, newPass: string): Promise<void> =>
+    DesktopService.changeVaultPassphrase(id, oldPass, newPass),
+  regenerateVaultRecoveryCode: async (id: string, passphrase: string): Promise<string> =>
+    nonNullOne(await DesktopService.regenerateVaultRecoveryCode(id, passphrase)),
 }

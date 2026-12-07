@@ -302,8 +302,8 @@ button {
 .settings-panel { grid-area: 1 / 1; min-width: 0; }
 .settings-panel-hidden { display: none; }
 .settings-panel .stagger-item { animation: none; }
-.settings-panel-enter-right { animation: settings-in-right 350ms var(--ease) both; }
-.settings-panel-enter-left { animation: settings-in-left 350ms var(--ease) both; }
+.settings-panel-enter-right { animation: settings-in-right 350ms var(--ease) backwards; }
+.settings-panel-enter-left { animation: settings-in-left 350ms var(--ease) backwards; }
 .settings-panel-exit-right { animation: settings-out-left 350ms var(--ease) both; }
 .settings-panel-exit-left { animation: settings-out-right 350ms var(--ease) both; }
 @keyframes settings-in-right { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: translateX(0); } }
