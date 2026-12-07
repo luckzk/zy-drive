@@ -8,6 +8,9 @@ import { useEffect, useRef, useState } from 'react'
 export interface ContextMenuItem {
   label: string
   danger?: boolean
+  /** 灰掉不可点（v0.69.0：混选时「解密下载」），hint 写清为什么。 */
+  disabled?: boolean
+  hint?: string
   onClick: () => void
 }
 
@@ -60,12 +63,16 @@ export default function ContextMenu({
             key={it.label}
             role="menuitem"
             className={it.danger ? 'danger' : undefined}
+            disabled={it.disabled}
+            title={it.disabled ? it.hint : undefined}
             onClick={() => {
+              if (it.disabled) return
               onClose()
               it.onClick()
             }}
           >
             {it.label}
+            {it.disabled && it.hint && <span className="muted">（{it.hint}）</span>}
           </button>
         ),
       )}

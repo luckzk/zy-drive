@@ -14,6 +14,14 @@
 // function is pure for test purposes (same inputs → same labels).
 import type { ContextMenuEntry } from '../components/ContextMenu'
 
+// GPG 加密文件后缀（与 lib/gpg.ts 的 isGPGFileName 同一口径；
+// 这里内联一份是因为本文件要能被 Node 测试直接加载，
+// 无扩展名的相对导入在 Node ESM 下解析不了）。
+function isGPGFileName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return ['.gpg', '.pgp', '.asc'].some((ext) => lower.endsWith(ext) && lower.length > ext.length)
+}
+
 /** The per-row facts the menu needs: identity + kind only. */
 export interface FileMenuTarget {
   ref: string
@@ -30,6 +38,8 @@ export interface FileMenuActions {
   /** v0.62.0 (M1): play one audio file in the music session. Optional: callers without an audio path pass nothing and the item never appears. */
   playAudio?: () => void
   download: () => void
+  /** v0.69.0: GPG 解密下载。Optional: callers without it pass nothing and the item never appears. */
+  decryptDownload?: () => void
   copyTo: () => void
   moveTo: () => void
   /** v0.67.0 (Phase 7): family→personal server-side transfer.
@@ -84,6 +94,18 @@ export function buildFileContextMenuItems(opts: {
     }
   }
   items.push({ label: '下载', onClick: a.download })
+  // v0.69.0: GPG 解密下载——选中的全是 .gpg/.pgp/.asc 文件时
+  // 可用（单选多选都行）；混选了别的文件/文件夹时灰掉并写清
+  // 原因，而不是悄悄消失让用户以为功能没了；一个加密文件都
+  // 没有时不出现。
+  if (a.decryptDownload && targets.some((t) => !t.isDir && isGPGFileName(t.name))) {
+    const allGPG = targets.every((t) => !t.isDir && isGPGFileName(t.name))
+    items.push(
+      allGPG
+        ? { label: '解密下载', onClick: a.decryptDownload }
+        : { label: '解密下载', disabled: true, hint: '只选 .gpg 文件时可用', onClick: a.decryptDownload },
+    )
+  }
   items.push({ label: '复制到…', onClick: a.copyTo })
   items.push({ label: '移动到…', onClick: a.moveTo })
   // v0.67.0 (Phase 7): family→personal server-side transfer —

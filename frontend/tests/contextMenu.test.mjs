@@ -223,3 +223,43 @@ test('转存到个人云… invokes transferToPersonal, not another action', () 
   item.onClick()
   assert.equal(called, 1)
 })
+
+test('GPG: all-encrypted selection gets enabled 解密下载 after 下载', () => {
+  let called = ''
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [
+      { ref: '/a.txt.gpg', name: 'a.txt.gpg', isDir: false },
+      { ref: '/b.pgp', name: 'b.pgp', isDir: false },
+    ],
+    actions: { ...actions, decryptDownload: () => { called = 'decrypt' } },
+  })
+  const got = labels(items)
+  assert.equal(got.indexOf('解密下载'), got.indexOf('下载') + 1)
+  const item = items.find((it) => it !== 'sep' && it.label === '解密下载')
+  assert.ok(item && item !== 'sep' && !item.disabled)
+  item.onClick()
+  assert.equal(called, 'decrypt')
+})
+
+test('GPG: mixed selection gets disabled 解密下载 with a reason', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [
+      { ref: '/a.txt.gpg', name: 'a.txt.gpg', isDir: false },
+      { ref: '/b.txt', name: 'b.txt', isDir: false },
+    ],
+    actions: { ...actions, decryptDownload: noop },
+  })
+  const item = items.find((it) => it !== 'sep' && it.label === '解密下载')
+  assert.ok(item && item !== 'sep' && item.disabled && item.hint)
+})
+
+test('GPG: no encrypted file, no 解密下载 item', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: '/a.txt', name: 'a.txt', isDir: false }],
+    actions: { ...actions, decryptDownload: noop },
+  })
+  assert.ok(!labels(items).includes('解密下载'))
+})
