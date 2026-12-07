@@ -5,6 +5,7 @@
 // 私钥加密存在本机；导入后下载 .gpg 文件时会自动选对钥匙，
 // 这里不用预先给每把钥匙做任何配置。
 import { useCallback, useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { GPGKeyInfo } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatTime } from '../lib/format'
@@ -362,7 +363,8 @@ export default function GPGSettingsSection({
         ))
       )}
 
-      {pasteOpen && (
+      {pasteOpen &&
+        createPortal(
         <div className={`dialog-backdrop${pasteClosing ? ' closing' : ''}`} onClick={requestPasteClose}>
           <div className={`dialog${pasteClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>粘贴导入私钥</h1>
@@ -394,9 +396,10 @@ export default function GPGSettingsSection({
             </div>
           </div>
         </div>
-      )}
+        , document.body)}
 
-      {renaming && (
+      {renaming &&
+        createPortal(
         <div className={`dialog-backdrop${renameClosing ? ' closing' : ''}`} onClick={requestRenameClose}>
           <div className={`dialog${renameClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>给钥匙改名</h1>
@@ -429,9 +432,10 @@ export default function GPGSettingsSection({
             </div>
           </div>
         </div>
-      )}
+        , document.body)}
 
-      {deleting && (
+      {deleting &&
+        createPortal(
         <div className={`dialog-backdrop${deleteClosing ? ' closing' : ''}`} onClick={requestDeleteClose}>
           <div className={`dialog${deleteClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>删除私钥「{gpgKeyDisplay(deleting)}」？</h1>
@@ -451,9 +455,10 @@ export default function GPGSettingsSection({
             </div>
           </div>
         </div>
-      )}
+        , document.body)}
 
-      {unlocking && (
+      {unlocking &&
+        createPortal(
         <div className={`dialog-backdrop${unlockClosing ? ' closing' : ''}`} onClick={requestUnlockClose}>
           <div className={`dialog${unlockClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>解锁「{gpgKeyDisplay(unlocking)}」</h1>
@@ -499,7 +504,7 @@ export default function GPGSettingsSection({
             </div>
           </div>
         </div>
-      )}
+        , document.body)}
 
       {localFiles && (
         <GPGDecryptDialog

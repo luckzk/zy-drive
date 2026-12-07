@@ -10,6 +10,7 @@
 // 本地模式同样 inspect（mountID 传空、ref 是本地路径），
 // 自动匹配与远程一致；已解好的文件重试时不会重复解。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { GPGInspectResult, GPGKeyInfo } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import {
@@ -418,7 +419,7 @@ export default function GPGDecryptDialog({
 
   const needsImport = unmatchedRows.length > 0 || (keys.length === 0 && !loading)
 
-  return (
+  return createPortal(
     <div
       className={`dialog-backdrop${closing ? ' closing' : ''}`}
       onClick={() => {
@@ -562,5 +563,5 @@ export default function GPGDecryptDialog({
         </div>
       </div>
     </div>
-  )
+    , document.body)
 }

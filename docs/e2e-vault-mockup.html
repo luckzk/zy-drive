@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZyDrive 端到端保险库 Demo</title>
+<style>
+*{box-sizing:border-box;font-family:-apple-system,"PingFang SC",sans-serif}
+body{margin:0;background:#eef1f4;color:#1c2430;padding:24px}
+.bar{max-width:980px;margin:0 auto 14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.bar h1{font-size:17px;margin:0 12px 0 0}
+.bar p{margin:0;color:#5b6675;font-size:13px;flex:1;min-width:260px}
+button{border:1px solid #c9d2dc;background:#fff;border-radius:8px;padding:7px 14px;cursor:pointer;font-size:13px}
+button.primary{background:#16794c;border-color:#16794c;color:#fff}
+button.on{background:#16794c;color:#fff;border-color:#16794c}
+.win{max-width:980px;margin:0 auto;background:#fff;border-radius:14px;box-shadow:0 8px 32px rgba(20,30,45,.14);overflow:hidden;display:flex;min-height:560px}
+.side{width:210px;background:#f6f8fa;border-right:1px solid #e3e9ef;padding:16px 12px;flex-shrink:0}
+.side h4{margin:6px 8px 10px;font-size:12px;color:#8a95a5;font-weight:600}
+.mount{padding:8px 10px;border-radius:8px;font-size:13.5px;cursor:pointer;display:flex;justify-content:space-between;align-items:center}
+.mount.sel{background:#e2f0e8;color:#0d5c39;font-weight:600}
+.lock{font-size:11px;color:#b07d10}
+.main{flex:1;padding:18px 22px;min-width:0}
+.crumb{font-size:13px;color:#5b6675;margin-bottom:14px}
+.crumb b{color:#1c2430}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th{text-align:left;color:#8a95a5;font-weight:500;font-size:12px;padding:8px;border-bottom:1px solid #e3e9ef}
+td{padding:10px 8px;border-bottom:1px solid #eef2f6}
+tr.file{cursor:pointer}tr.file:hover{background:#f6fbf8}
+.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px}
+.dim{color:#8a95a5;font-size:12.5px}
+.locked{padding:70px 20px;text-align:center}
+.locked .ico{font-size:44px}
+.locked h2{margin:14px 0 6px;font-size:18px}
+.locked p{color:#5b6675;font-size:13.5px;margin:0 0 20px}
+input{border:1px solid #c9d2dc;border-radius:8px;padding:9px 12px;font-size:14px;width:260px}
+.err{color:#c0392b;font-size:13px;min-height:20px;margin-top:8px}
+.tabs{display:flex;gap:8px;justify-content:center;margin-bottom:16px}
+.preview{margin-top:18px;border:1px solid #e3e9ef;border-radius:10px;padding:16px;background:#fbfcfd;display:none}
+.preview h3{margin:0 0 8px;font-size:14px}
+.preview pre{margin:0;white-space:pre-wrap;font-size:13px;line-height:1.7;color:#33404f}
+.note{margin-top:14px;font-size:12.5px;color:#5b6675;background:#f6f8fa;border-radius:8px;padding:10px 12px;line-height:1.7}
+.mask{position:fixed;inset:0;background:rgba(20,28,38,.45);display:none;align-items:center;justify-content:center;padding:20px}
+.dialog{background:#fff;border-radius:14px;max-width:460px;width:100%;padding:24px}
+.dialog h2{margin:0 0 6px;font-size:17px}
+.dialog p{color:#5b6675;font-size:13.5px;line-height:1.7}
+.dialog input{width:100%;margin:6px 0}
+.steps{display:flex;gap:6px;margin-bottom:16px}
+.steps span{flex:1;height:4px;border-radius:2px;background:#e3e9ef}
+.steps span.on{background:#16794c}
+.code{font-family:ui-monospace,Menlo,monospace;background:#f6f8fa;border:1px dashed #c9d2dc;border-radius:10px;padding:16px;text-align:center;font-size:16px;letter-spacing:1px;margin:12px 0}
+.row{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
+label.chk{display:flex;gap:8px;align-items:center;font-size:13.5px;margin-top:10px}
+label.chk input{width:auto}
+@media(max-width:640px){.side{display:none}}
+</style></head><body>
+<div class="bar">
+  <h1>端到端保险库 Demo</h1>
+  <p>口令 + 恢复码解锁。先解锁看文件，再切到「网盘视角」看网盘上实际存的是什么。</p>
+  <button id="btnView" onclick="toggleView()">网盘视角</button>
+  <button onclick="openWizard()">＋ 新建保险库</button>
+  <button id="btnLock" onclick="lock()" style="display:none">锁定</button>
+</div>
+
+<div class="win">
+  <div class="side">
+    <h4>网盘</h4>
+    <div class="mount">Google Drive</div>
+    <div class="mount">OneDrive</div>
+    <div class="mount">S3 · my-bucket</div>
+    <h4>保险库</h4>
+    <div class="mount sel"><span>🔒 备份保险库</span><span class="lock" id="sideState">已锁定</span></div>
+    <div class="mount" style="color:#8a95a5">＋ 新建保险库</div>
+  </div>
+  <div class="main">
+    <div class="crumb">S3 · my-bucket / backup-vault / <b id="crumbState">备份保险库</b></div>
+
+    <div id="lockedView" class="locked">
+      <div class="ico">🔒</div>
+      <h2>备份保险库已锁定</h2>
+      <p>文件在网盘上是密文，输入口令在本机解密。<br>Demo 口令随便输（输 <b>wrong</b> 看错误提示）。</p>
+      <div class="tabs">
+        <button id="tabPw" class="on" onclick="tab('pw')">口令</button>
+        <button id="tabRc" onclick="tab('rc')">恢复码</button>
+      </div>
+      <input id="pw" type="password" placeholder="保险库口令" onkeydown="if(event.key==='Enter')unlock()">
+      <div class="err" id="err"></div>
+      <button class="primary" onclick="unlock()" style="padding:9px 26px">解锁</button>
+    </div>
+
+    <div id="filesView" style="display:none">
+      <table>
+        <tr><th>名称</th><th>大小</th><th>修改时间</th><th></th></tr>
+        <tbody id="tbody"></tbody>
+      </table>
+      <div class="preview" id="preview">
+        <h3 id="pvTitle"></h3><pre id="pvBody"></pre>
+        <div class="note">预览是流式下载密文、本机解密后直接显示，不生成明文文件。点「下载」才会落明文。</div>
+      </div>
+      <div class="note" id="viewNote"></div>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="mask">
+  <div class="dialog">
+    <div class="steps"><span id="s1" class="on"></span><span id="s2"></span><span id="s3"></span></div>
+    <div id="w1">
+      <h2>新建保险库</h2>
+      <p>保险库是网盘上的一个文件夹，里面的文件全部在本机加密后上传，网盘只存密文。</p>
+      <input value="S3 · my-bucket" readonly>
+      <input value="backup-vault" placeholder="文件夹名">
+      <div class="row"><button onclick="closeWizard()">取消</button><button class="primary" onclick="step(2)">下一步</button></div>
+    </div>
+    <div id="w2" style="display:none">
+      <h2>设置口令</h2>
+      <p>口令用来解开保险库主密钥，不会上传。忘了口令只能用恢复码，两样都丢数据不可恢复。</p>
+      <input type="password" placeholder="口令（至少 10 位）" value="••••••••••••">
+      <input type="password" placeholder="再输一遍" value="••••••••••••">
+      <div class="row"><button onclick="step(1)">上一步</button><button class="primary" onclick="step(3)">下一步</button></div>
+    </div>
+    <div id="w3" style="display:none">
+      <h2>保存恢复码</h2>
+      <p>恢复码只显示这一次。存进密码管理器或打印出来，不要和网盘放一起。</p>
+      <div class="code">ZYV1-8K2P-4QX7-M9RD<br>3T6W-Z5HB-N2JC-7F4A</div>
+      <button onclick="this.textContent='已复制 ✓'">复制恢复码</button>
+      <label class="chk"><input type="checkbox" id="saved" onchange="document.getElementById('done').disabled=!this.checked">我已保存恢复码</label>
+      <div class="row"><button onclick="step(2)">上一步</button><button class="primary" id="done" disabled onclick="closeWizard();unlock(true)">完成并解锁</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const files=[
+ {name:"a.txt",cipher:"k7f2m9x4p8q1r6t3v0w5y2a9.zyv",size:"2.1 KB",time:"今天 16:20",body:"这是 a.txt 的明文内容。\n它在网盘上存的是 k7f2…a9.zyv 密文，\n只有解锁后在你的电脑上才看得到这一段。"},
+ {name:"家庭照片",cipher:"p9d4z7k2m8x1q5r3t6v0w9y4",size:"—",time:"昨天 21:03",dir:true},
+ {name:"合同-2026.pdf",cipher:"m3x8q2r7t5v9w1y4z6k0p8d3.zyv",size:"1.4 MB",time:"12月5日",body:"（PDF 预览：流式解密渲染，不落明文文件）"},
+ {name:"backup-20261207.zip",cipher:"z5hbn2jc7f4a8k2p4qx7m9rd.zyv",size:"842 MB",time:"12月7日",body:"（大文件按 64 KiB 分块加密，可断点续传密文）"}
+];
+let unlocked=false, cloud=false, mode="pw";
+function render(){
+  document.getElementById("tbody").innerHTML=files.map((f,i)=>`
+   <tr class="file" onclick="openFile(${i})">
+    <td>${f.dir?"📁":"📄"} <span class="${cloud?"mono":""}">${cloud?f.cipher:f.name}</span> ${cloud?"":'<span class="lock">🔒</span>'}</td>
+    <td class="dim">${f.size}</td><td class="dim">${f.time}</td>
+    <td class="dim">${cloud?"密文":(f.dir?"":"预览 · 下载")}</td></tr>`).join("");
+  document.getElementById("viewNote").textContent=cloud
+    ?"这是网盘服务商看到的样子：只有密文名和密文内容，外加 zy-vault.json（主密钥的包裹副本）。文件名、内容都看不到；能看到的只有数量、近似大小、修改时间。"
+    :"这是你解锁后看到的样子：文件名在内存里解密，像普通文件夹一样浏览、搜索、预览。";
+  document.getElementById("btnView").textContent=cloud?"ZyDrive 视角":"网盘视角";
+  document.getElementById("btnView").className=cloud?"on":"";
+}
+function toggleView(){
+  if(!unlocked){document.getElementById("err").textContent="先解锁，再切网盘视角对比。";return;}
+  cloud=!cloud;document.getElementById("preview").style.display="none";render();
+}
+function openFile(i){
+  const f=files[i]; if(f.dir||cloud)return;
+  document.getElementById("preview").style.display="block";
+  document.getElementById("pvTitle").textContent=f.name+" 🔒";
+  document.getElementById("pvBody").textContent=f.body;
+}
+function tab(m){
+  mode=m;
+  document.getElementById("tabPw").className=m==="pw"?"on":"";
+  document.getElementById("tabRc").className=m==="rc"?"on":"";
+  const inp=document.getElementById("pw");
+  inp.placeholder=m==="pw"?"保险库口令":"ZYV1-XXXX-XXXX-…";
+  inp.type=m==="pw"?"password":"text";
+}
+function unlock(skip){
+  if(!skip && document.getElementById("pw").value==="wrong"){
+    document.getElementById("err").textContent=mode==="pw"?"口令不对，再试一次。":"恢复码不对，再试一次。";return;
+  }
+  unlocked=true;cloud=false;
+  document.getElementById("lockedView").style.display="none";
+  document.getElementById("filesView").style.display="block";
+  document.getElementById("btnLock").style.display="";
+  document.getElementById("sideState").textContent="已解锁";
+  document.getElementById("err").textContent="";
+  render();
+}
+function lock(){
+  unlocked=false;cloud=false;
+  document.getElementById("lockedView").style.display="block";
+  document.getElementById("filesView").style.display="none";
+  document.getElementById("btnLock").style.display="none";
+  document.getElementById("sideState").textContent="已锁定";
+  document.getElementById("pw").value="";
+}
+function openWizard(){document.getElementById("mask").style.display="flex";step(1);}
+function closeWizard(){document.getElementById("mask").style.display="none";}
+function step(n){
+  [1,2,3].forEach(i=>{
+    document.getElementById("w"+i).style.display=i===n?"block":"none";
+    document.getElementById("s"+i).className=i<=n?"on":"";
+  });
+}
+</script></body></html>

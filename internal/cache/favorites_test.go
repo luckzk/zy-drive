@@ -16,8 +16,8 @@ func TestFavoritesRoundTrip(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 61 {
-		t.Fatalf("schema version = %d, err = %v, want 61", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 62 {
+		t.Fatalf("schema version = %d, err = %v, want 62", v, err)
 	}
 
 	if err := db.AddFavorite("m1", "/a.txt", "/a.txt", "a.txt", false); err != nil {
