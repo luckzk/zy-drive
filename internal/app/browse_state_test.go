@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -200,5 +201,55 @@ func TestLastActiveMountRoundTrip(t *testing.T) {
 	}
 	if got, _ := a.GetLastActiveMount(); got != "" {
 		t.Fatalf("deleted mount: got %q, want \"\"", got)
+	}
+}
+
+// TestLastActiveMountSurvivesRestartBeforeMountLoad (v0.72.6
+// regression): simulate quit + reopen on the same app.db. The
+// reopened App has NO mounts in its in-memory registry yet
+// (LoadMountsAsync has not landed — exactly when the frontend
+// asks), so GetLastActiveMount must validate against the
+// persisted mount rows. The v0.72.0 in-memory check answered
+// "" here and the app reopened on the first mount every time.
+// The remembered folder must read back too.
+func TestLastActiveMountSurvivesRestartBeforeMountLoad(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	ctx := context.Background()
+
+	before := newTestAppWithDB(t, dbPath)
+	addTestMount(t, before, "m-a", "盘A", domain.ProviderS3, &fakeBaseProvider{})
+	addTestMount(t, before, "m-b", "盘B", domain.ProviderS3, &fakeBaseProvider{})
+	if err := before.SetLastActiveMount("m-b"); err != nil {
+		t.Fatalf("SetLastActiveMount: %v", err)
+	}
+	if err := before.SetBrowseState(ctx, "m-b", "/Photos/2026", "/Photos/2026"); err != nil {
+		t.Fatalf("SetBrowseState: %v", err)
+	}
+
+	// Restart: fresh App on the same DB, mounts not loaded yet.
+	after := newTestAppWithDB(t, dbPath)
+	if _, ok := after.Mount("m-b"); ok {
+		t.Fatalf("precondition: restarted app must have no in-memory mounts")
+	}
+	got, err := after.GetLastActiveMount()
+	if err != nil || got != "m-b" {
+		t.Fatalf("after restart before mount load: got=%q err=%v, want m-b", got, err)
+	}
+	st, err := after.GetBrowseState(ctx, "m-b")
+	if err != nil || st == nil || st.Ref != "/Photos/2026" {
+		t.Fatalf("folder after restart: got=%+v err=%v, want /Photos/2026", st, err)
+	}
+	// Vault still never recorded; deleted mount still falls back.
+	if err := after.SetLastActiveMount("vault:v1"); err != nil {
+		t.Fatalf("SetLastActiveMount vault: %v", err)
+	}
+	if got, _ := after.GetLastActiveMount(); got != "m-b" {
+		t.Fatalf("after vault: got %q, want m-b", got)
+	}
+	if err := after.DB.SetSetting(lastActiveMountKey, "gone"); err != nil {
+		t.Fatalf("seed gone: %v", err)
+	}
+	if got, err := after.GetLastActiveMount(); err != nil || got != "" {
+		t.Fatalf("deleted mount: got=%q err=%v, want empty no error", got, err)
 	}
 }

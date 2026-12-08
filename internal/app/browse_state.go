@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
@@ -54,6 +55,7 @@ func (a *App) GetBrowseState(ctx context.Context, mountID string) (*BrowseState,
 		return nil, nil
 	}
 	if !found || st.Ref == "" {
+		log.Printf("browse-restore: mount=%s folder=<root> (no row)", mountID)
 		return nil, nil
 	}
 	path, valid := a.validateBrowseState(ctx, mountID, st.Ref, st.Path)
@@ -64,8 +66,10 @@ func (a *App) GetBrowseState(ctx context.Context, mountID string) (*BrowseState,
 		if err := a.DB.DeleteBrowseState(mountID); err != nil {
 			log.Printf("browse-state: delete gone mount=%s ref=%s: %v", mountID, logRef(mountID, st.Ref), err)
 		}
+		log.Printf("browse-restore: mount=%s folder=<gone, forgotten>", mountID)
 		return nil, nil
 	}
+	log.Printf("browse-restore: mount=%s folder=%s", mountID, logRef(mountID, path))
 	return &BrowseState{Ref: st.Ref, Path: path}, nil
 }
 
@@ -138,6 +142,7 @@ func (a *App) SetBrowseState(ctx context.Context, mountID, ref, path string) err
 			log.Printf("browse-state: delete root mount=%s: %v", mountID, err)
 			return fmt.Errorf("app: 保存浏览位置失败，请重试")
 		}
+		log.Printf("browse-save: mount=%s folder=<root>", mountID)
 		return nil
 	}
 	if path == "" {
@@ -147,6 +152,7 @@ func (a *App) SetBrowseState(ctx context.Context, mountID, ref, path string) err
 		log.Printf("browse-state: set mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: 保存浏览位置失败，请重试")
 	}
+	log.Printf("browse-save: mount=%s folder=%s", mountID, logRef(mountID, path))
 	return nil
 }
 
@@ -156,6 +162,33 @@ func (a *App) SetBrowseState(ctx context.Context, mountID, ref, path string) err
 // first mount in the list. Per-mount folder memory alone was
 // not enough: the active mount itself was never persisted.
 const lastActiveMountKey = "browse.last_mount_id"
+
+// mountPersisted reports whether a regular mount row exists in
+// SQLite. Existence must be checked against the persisted rows,
+// NOT the in-memory registry (MountByID): at startup the mounts
+// load asynchronously (LoadMountsAsync) and the frontend asks
+// for the last mount before that load lands, so an in-memory
+// check answered "gone" for a perfectly good mount and the app
+// reopened on the first mount every time (v0.72.0 bug, fixed
+// v0.72.6).
+func (a *App) mountPersisted(mountID string) (bool, error) {
+	if mountID == domain.LocalMountID {
+		return true, nil
+	}
+	if _, ok := a.Mount(mountID); ok {
+		return true, nil
+	}
+	persisted, err := a.DB.ListMounts()
+	if err != nil {
+		return false, err
+	}
+	for _, pm := range persisted {
+		if pm.Mount != nil && pm.Mount.ID == mountID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 // GetLastActiveMount returns the last browsed regular mount id,
 // or "" when none was recorded (or it no longer exists).
@@ -167,9 +200,15 @@ func (a *App) GetLastActiveMount() (string, error) {
 	if err != nil || !ok || id == "" {
 		return "", err
 	}
-	if _, err := a.MountByID(id); err != nil {
+	exists, err := a.mountPersisted(id)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		log.Printf("browse-restore: last mount=%s no longer exists, falling back", id)
 		return "", nil // mount deleted since; caller falls back
 	}
+	log.Printf("browse-restore: last mount=%s", id)
 	return id, nil
 }
 
@@ -180,8 +219,16 @@ func (a *App) SetLastActiveMount(mountID string) error {
 	if a.DB == nil || mountID == "" || strings.HasPrefix(mountID, "vault:") {
 		return nil
 	}
-	if _, err := a.MountByID(mountID); err != nil {
+	exists, err := a.mountPersisted(mountID)
+	if err != nil {
 		return err
 	}
-	return a.DB.SetSetting(lastActiveMountKey, mountID)
+	if !exists {
+		return fmt.Errorf("app: unknown mount %q", mountID)
+	}
+	if err := a.DB.SetSetting(lastActiveMountKey, mountID); err != nil {
+		return err
+	}
+	log.Printf("browse-save: last mount=%s", mountID)
+	return nil
 }
