@@ -23,6 +23,7 @@ import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
+import { decideMountSelection } from './lib/mountRestore'
 import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
 import FileBrowser, { type SearchTarget } from './components/FileBrowser'
@@ -350,10 +351,46 @@ export default function App() {
   // reopening lands on the mount (and, via browse_state, folder)
   // the user left — not always the first mount in the list.
   const restoredMountIdRef = useRef<string | null>(null)
+  // v0.72.7: startup selection gate. The mounts poll can land a
+  // partial list before getLastActiveMount returns; selecting
+  // the first loaded mount then froze the restore (the restored
+  // mount arriving later never replaced it). Selection now waits
+  // until the restore query is known and either the restored
+  // mount has loaded or the whole list finished loading.
+  const restoreKnownRef = useRef(false)
+  const mountsLoadCompleteRef = useRef(false)
+  const mountsRef = useRef<Mount[]>([])
+  const restoreWaitedRef = useRef(false)
   const setActiveMount = (id: string | null, record = true) => {
     activeMountIdRef.current = id
     setActiveMountId(id)
     if (record && id) void api.setLastActiveMount(id).catch(() => {})
+  }
+
+  // v0.72.7: the one place startup/fallback selection happens,
+  // re-evaluated whenever the mount list, the restore answer, or
+  // the load-complete flag changes (see lib/mountRestore.ts).
+  const trySelectMount = () => {
+    const decision = decideMountSelection({
+      restoreKnown: restoreKnownRef.current,
+      restoredId: restoredMountIdRef.current,
+      mountIds: mountsRef.current.map((m) => m.id),
+      mountsLoadComplete: mountsLoadCompleteRef.current,
+      activeId: activeMountIdRef.current,
+    })
+    if (decision.action === 'wait') {
+      restoreWaitedRef.current = true
+      console.log(
+        `[browse-restore] waiting (${decision.reason}), last mount=${restoredMountIdRef.current ?? '<unknown>'} loaded=${mountsRef.current.length}`,
+      )
+      return
+    }
+    if (decision.action === 'select') {
+      console.log(
+        `[browse-restore] final selection mount=${decision.id} reason=${decision.reason}${restoreWaitedRef.current ? ' (waited)' : ''}`,
+      )
+      setActiveMount(decision.id, false)
+    }
   }
 
   // v0.30.0: loadMounts goes through the generation guard
@@ -370,22 +407,10 @@ export default function App() {
     loadMountsFetcherRef.current = createLatestFetcher<Mount[]>(
       () => api.listMounts(),
       (ms) => {
+        mountsRef.current = ms
         setMounts(ms)
         setLoadError(null)
-        if (ms.length > 0 && !ms.some((m) => m.id === activeMountIdRef.current)) {
-          const restored = restoredMountIdRef.current
-          if (restored && ms.some((m) => m.id === restored)) {
-            console.log(`[browse-restore] selected last mount=${restored}`)
-            setActiveMount(restored, false)
-          } else if (!restored) {
-            console.log(`[browse-restore] no last mount recorded, selected first=${ms[0].id}`)
-            setActiveMount(ms[0].id, false)
-          } else {
-            console.log(`[browse-restore] last mount=${restored} not in list yet (${ms.length} loaded), waiting`)
-          }
-          // restored mount not in this (possibly partial) list yet:
-          // wait for a later load instead of jumping to ms[0].
-        }
+        trySelectMount()
       },
       (e) => setLoadError(friendlyError(e)),
     )
@@ -492,6 +517,11 @@ export default function App() {
       } catch {
         // No recorded mount: first-mount fallback as before.
       }
+      restoreKnownRef.current = true
+      // The poll may already have delivered the restored mount
+      // while this query was in flight — select now instead of
+      // waiting for the next poll tick.
+      trySelectMount()
       await Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadMountSummaries(), loadSyncJobCount(), loadVaults()])
     })().finally(() => setLoading(false))
   }, [loadMounts, loadAgents, loadTransfers, loadSettings, loadQuotas, loadMountSummaries, loadSyncJobCount, loadVaults])
@@ -556,11 +586,19 @@ export default function App() {
     const finishPoll = async (reason: string): Promise<void> => {
       setMountsLoading(false)
       if (await finalRefresh()) {
+        // v0.72.7: list is complete — a restored mount still
+        // missing now truly does not exist, fall back to first.
+        mountsLoadCompleteRef.current = true
+        trySelectMount()
         console.log(`[mounts] poll stopped (${reason}, final refresh done)`)
         return
       }
       finalRetries += 1
       if (finalRetries >= 5) {
+        // Giving up: unblock startup selection with the list we
+        // have instead of leaving the browse page loading forever.
+        mountsLoadCompleteRef.current = true
+        trySelectMount()
         console.log(`[mounts] poll stopped (${reason}): final refresh failed 5 times`)
         return
       }
@@ -916,7 +954,7 @@ export default function App() {
           onToast={pushToast}
           // v0.11.0：拖拽排序松手时先乐观更新本地顺序（Sidebar
           // 内部算好新数组直接 setMounts），再调后端确认。
-          onMountsReordered={(next) => setMounts(next)}
+          onMountsReordered={(next) => { mountsRef.current = next; setMounts(next) }}
           syncJobCount={syncJobCount}
           volumeStatus={volumeStatus}
           runningTransfers={transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}
@@ -930,7 +968,7 @@ export default function App() {
           <div key={page} className="page-enter" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {page === 'browse' && (
               <>
-                {loading ? (
+                {loading || (!browseMount && (mountsLoading || mounts.length > 0)) ? (
                   <div style={{ padding: 16 }}>
                     <Skeleton height={20} width={240} />
                     <div style={{ marginTop: 16, display: 'grid', gap: 8 }}>
