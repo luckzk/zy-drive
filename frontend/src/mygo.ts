@@ -169,6 +169,15 @@ export interface AgentTestResult {
   message: string;
 }
 
+/**
+ * AudioCoverResult is the single return value of AudioCover.
+ * DataURL is "" when the file carries no usable embedded
+ * picture — never an error for that case.
+ */
+export interface AudioCoverResult {
+  dataUrl: string;
+}
+
 /** AudioDevice is one mpv audio output device. */
 export interface AudioDevice {
   id: string;
@@ -1966,6 +1975,12 @@ export const DesktopService = {
   addMount: bind<[AddMountInput], Mount | null>("DesktopService.AddMount", (in_: AddMountInput) => [in_]),
   /** AgentStatus summarises the Agent list for the sidebar card. */
   agentStatus: bind<[], AgentStatus>("DesktopService.AgentStatus", () => []),
+  /**
+   * AudioCover returns the embedded album art of an audio file as
+   * a data URL ("" when none). Head-read only, cached in memory;
+   * failures are silent by design (placeholder cover).
+   */
+  audioCover: bind<[string, string], AudioCoverResult | null>("DesktopService.AudioCover", (mountID: string, ref: string) => [mountID, ref]),
   /**
    * BatchCopy enqueues a multi-select cross-cloud copy (V0.9.0):
    * files and folders from one mount to another, streamed through a

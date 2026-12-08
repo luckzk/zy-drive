@@ -98,6 +98,13 @@ func (s *DesktopService) PreviewText(ctx context.Context, mountID, ref string) (
 	return s.app.PreviewText(ctx, mountID, ref)
 }
 
+// AudioCover returns the embedded album art of an audio file as
+// a data URL ("" when none). Head-read only, cached in memory;
+// failures are silent by design (placeholder cover).
+func (s *DesktopService) AudioCover(ctx context.Context, mountID, ref string) (*AudioCoverResult, error) {
+	return s.app.AudioCover(ctx, mountID, ref)
+}
+
 // OpenWithSystemApp downloads a file to the preview cache (or
 // reuses the cached copy) and opens it with the system default
 // app — macOS prefers Quick Look. It returns the local cached

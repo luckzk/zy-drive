@@ -1667,14 +1667,14 @@ export default function FileBrowser({
           if (e.target === e.currentTarget) closeInspector()
         }}
       >
-        <div className="crumbs">
-          <button onClick={() => setCrumbs([])} style={{ fontWeight: 400 }}>
+        <div className="crumbs browser-toolbar">
+          <button onClick={() => setCrumbs([])} style={{ fontWeight: 400 }} title={mount.displayName}>
             {mount.displayName}
           </button>
           {crumbs.map((c, i) => (
-            <span key={`${c.ref}-${i}`} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span key={`${c.ref}-${i}`} className="crumb-item" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <span className="crumb-sep">/</span>
-              <button onClick={() => setCrumbs(crumbs.slice(0, i + 1))}>{c.name}</button>
+              <button onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>{c.name}</button>
             </span>
           ))}
           <span style={{ flex: 1 }} />

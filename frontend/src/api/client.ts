@@ -470,6 +470,8 @@ export const api = {
   // not change on regeneration.
   playerPlayAudio: (mountID: string, ref: string, dirRef: string, resume: boolean) =>
     DesktopService.playerPlayAudio(mountID, ref, dirRef, resume),
+  // v0.72.9: embedded album art (data URL, '' when none).
+  audioCover: async (mountID: string, ref: string): Promise<string> => (await DesktopService.audioCover(mountID, ref))?.dataUrl ?? '',
   playerLyrics: async (mountID: string, ref: string): Promise<LyricLine[]> => (await DesktopService.playerLyrics(mountID, ref)) ?? [],
   playerMoveInPlaylist: (from: number, to: number) => DesktopService.playerMoveInPlaylist(from, to),
   playerNext: () => DesktopService.playerNext(),
