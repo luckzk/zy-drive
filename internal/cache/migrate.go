@@ -513,6 +513,17 @@ var migrations = []string{
 		path TEXT NOT NULL,
 		created_at INTEGER NOT NULL DEFAULT 0
 	)`,
+	// v63–v65 (v0.72.10 backend-fields display): the three Node
+	// fields added for display — webUrl (Google Drive /
+	// OneDrive web page), sharedReadOnly and notDownloadable
+	// (Dropbox) — join the nodes cache like storageClass did
+	// in v30, so a cached listing keeps its badges and web
+	// link until the live refresh. Defaults match "unknown".
+	// Vault rows never carry these (nodes_vault payload has no
+	// such fields), so nothing about a vault leaks here.
+	`ALTER TABLE nodes ADD COLUMN web_url TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE nodes ADD COLUMN shared_read_only INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE nodes ADD COLUMN not_downloadable INTEGER NOT NULL DEFAULT 0`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

@@ -12,9 +12,10 @@
 // and reports header clicks back.
 import type { Node } from '../mygo'
 import { formatSize, formatTime } from '../lib/format'
+import { storageClassBadge, storageClassLabel } from '../lib/storageClass'
 import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
-import { FileTypeIcon, IconPlay } from './icons'
+import { FileTypeIcon, IconPlay, IconShare } from './icons'
 import StarButton from './StarButton'
 import { tierOf } from './previewShared'
 import { EqualizerBars } from './musicShared'
@@ -192,6 +193,31 @@ export default function FileTable({
                   </span>
                   <span className="row-name-text">{n.name}</span>
                   {n.isDir && <span className="muted">›</span>}
+                  {/* v0.72.10: S3 非标准存储类型小徽标（IA/GIR/GDA…），
+                      标准不显示免噪音；flex:none 不挤压文件名。 */}
+                  {!n.isDir && storageClassBadge(n.storageClass) && (
+                    <span className="badge storage-badge" title={`存储类型：${storageClassLabel(n.storageClass)}`}>
+                      {storageClassBadge(n.storageClass)}
+                    </span>
+                  )}
+                  {/* v0.72.10: 已分享小图标（node.shared，有才显示；
+                      只读共享再加「只读」徽标）。 */}
+                  {n.shared && (
+                    <span className="row-shared" title={n.sharedReadOnly ? '已分享（只读）' : '已分享'} aria-label={n.sharedReadOnly ? '已分享（只读）' : '已分享'}>
+                      <IconShare size={12} />
+                    </span>
+                  )}
+                  {n.sharedReadOnly && (
+                    <span className="badge storage-badge" title="别人分享给你的，只读，不能改">
+                      只读
+                    </span>
+                  )}
+                  {/* v0.72.10: Dropbox 不可下载（只读共享文件）。 */}
+                  {n.notDownloadable && (
+                    <span className="badge badge-amber storage-badge" title="这个文件被设为不可下载">
+                      不可下载
+                    </span>
+                  )}
                   {isPlayingRow && (
                     <span className="row-eq-slot" aria-hidden>
                       {playing && <EqualizerBars color="#16a34a" />}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/platform/scheduler"
 	"github.com/luckzk/zy-drive/internal/sync"
 )
 
@@ -406,6 +407,20 @@ func (a *App) ListSyncJobs() []*domain.SyncJob {
 	jobs, err := a.DB.ListSyncJobs()
 	if err != nil {
 		return []*domain.SyncJob{}
+	}
+	// v0.72.10: NextRunAt is computed fresh for display — the
+	// stored value is only refreshed by the Agent runner, so a
+	// desktop-local job's stored value is nil or stale. Enabled
+	// + scheduled jobs get the real next run; manual/disabled
+	// jobs get nil (the card hides the row, never invents one).
+	now := time.Now()
+	for _, j := range jobs {
+		j.NextRunAt = nil
+		if j.Enabled && j.Schedule != "" {
+			if next, err := scheduler.NextRun(j.Schedule, now); err == nil && !next.IsZero() {
+				j.NextRunAt = &next
+			}
+		}
 	}
 	return jobs
 }

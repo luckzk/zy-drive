@@ -248,6 +248,12 @@ func humanCloudError(what string, provider domain.ProviderKind, err error) strin
 		strings.Contains(msg, "token expired"), strings.Contains(msg, "invalid_grant"),
 		strings.Contains(msg, "授权已过期"):
 		return what + "失败：授权已过期或无效，请重新授权后再试"
+	case strings.Contains(msg, "InvalidObjectState"):
+		// S3 归档类（GLACIER / DEEP_ARCHIVE）未恢复时 GetObject
+		// 报 403 InvalidObjectState（v0.72.10）：必须排在 403
+		// 分支前，否则误报成 AccessKey 不对。ZyDrive 不发起
+		// 恢复，只说清要先去 S3 控制台恢复。
+		return what + "失败：这个文件在 S3 归档存储里，还没恢复，不能直接读取，请先在 S3 控制台发起恢复、等恢复完成后再试"
 	case containsHTTPCode(msg, "403"), strings.Contains(msg, "SignatureDoesNotMatch"),
 		strings.Contains(msg, "InvalidAccessKeyId"), strings.Contains(msg, "AccessDenied"):
 		if provider == domain.ProviderS3 {

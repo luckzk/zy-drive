@@ -33,6 +33,10 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
     }
   }, [transfers])
   const transferErrorText = (t: Transfer): string | null => (t.error ? friendlyErrorOrNull(t.error) : null)
+  // v0.72.10: 跨云移动是 kind=copy + deleteSource，行首标
+  // 「移动」徽标与复制区分（源文件传完会被删，要看得出来）。
+  const kindLabel = (t: Transfer) =>
+    t.kind === 'copy' ? '复制' : t.kind === 'upload' ? '上传' : '下载'
 
   // v0.31.0：重试成功走右上角 Toast；失败留行内 error-box。
   const [retryError, setRetryError] = useState<string | null>(null)
@@ -218,7 +222,7 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
                             时回退到 srcRef。目标路径移到下面的
                             细行里。 */}
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {t.kind === 'copy' ? '复制' : t.kind === 'upload' ? '上传' : '下载'} · {t.displayName || t.srcRef || t.srcMount}
+                          {kindLabel(t)} · {t.displayName || t.srcRef || t.srcMount}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
                         </span>
                         <span style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}>
                           <span className="muted">
@@ -271,7 +275,7 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
                   <div key={t.id} className="transfer-row stagger-item" style={staggerStyle(i)}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {t.kind === 'copy' ? '复制' : t.kind === 'upload' ? '上传' : '下载'} · {t.displayName || t.srcRef || t.srcMount}
+                        {kindLabel(t)} · {t.displayName || t.srcRef || t.srcMount}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
                       </span>
                       <span className="muted" style={{ whiteSpace: 'nowrap' }}>
                         {transferStatusLabel(t.status)} · {formatTime(t.updatedAt)}

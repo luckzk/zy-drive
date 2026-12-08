@@ -770,6 +770,14 @@ func TestDropboxSearchShareThumbnail(t *testing.T) {
 	if !found[0].Shared {
 		t.Fatalf("Search node Shared: got false, want true")
 	}
+	// v0.72.10: sharing_info.read_only refines Shared; the mock
+	// omits is_downloadable, which must not read as not-downloadable.
+	if !found[0].SharedReadOnly {
+		t.Fatalf("Search node SharedReadOnly: got false, want true")
+	}
+	if found[0].NotDownloadable {
+		t.Fatalf("Search node NotDownloadable: got true, want false (field absent)")
+	}
 	if info, err := p.Share(ctx, "a.txt"); err != nil {
 		t.Fatalf("Share: %v", err)
 	} else if info.URL == "" || !info.ExpiresAt.IsZero() {
@@ -1386,5 +1394,26 @@ func TestDropboxQuotaNoRefreshTokenStill401s(t *testing.T) {
 	}
 	if errors.Is(err, storage.ErrSessionExpired) {
 		t.Fatalf("Quota error: %v — a bare 401 without a refresh attempt must not claim the session is expired", err)
+	}
+}
+
+// TestDropboxNodeNotDownloadable (v0.72.10): is_downloadable=false
+// on a file marks NotDownloadable; folders (field absent) and
+// downloadable files stay false.
+func TestDropboxNodeNotDownloadable(t *testing.T) {
+	no, yes := false, true
+	cases := []struct {
+		entry dbxEntry
+		want  bool
+	}{
+		{dbxEntry{Tag: "file", Name: "a.txt", PathDisplay: "/a.txt", IsDownloadable: &no}, true},
+		{dbxEntry{Tag: "file", Name: "b.txt", PathDisplay: "/b.txt", IsDownloadable: &yes}, false},
+		{dbxEntry{Tag: "file", Name: "c.txt", PathDisplay: "/c.txt"}, false},
+		{dbxEntry{Tag: "folder", Name: "d", PathDisplay: "/d", IsDownloadable: &no}, false},
+	}
+	for _, c := range cases {
+		if got := c.entry.node().NotDownloadable; got != c.want {
+			t.Errorf("%s: NotDownloadable=%v, want %v", c.entry.Name, got, c.want)
+		}
 	}
 }

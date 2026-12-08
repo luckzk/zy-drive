@@ -18,7 +18,7 @@ import { isMyGo, onFileDrop } from 'mygo-runtime'
 import type { Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, isMpvMissingError, type UploadSkipped } from '../api/client'
-import { formatSize } from '../lib/format'
+import { formatSize, providerLabel } from '../lib/format'
 import { Skeleton, useClosing } from './motion'
 import ContextMenu, { type ContextMenuEntry } from './ContextMenu'
 import FileTable, { type SortDir, type SortKey } from './FileTable'
@@ -31,6 +31,7 @@ import type { ToastAction } from './Toasts'
 import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
+import { nameRuleHint, validateName } from '../lib/nameRules'
 import { isVaultMountId } from '../lib/vault'
 import UploadTargetDialog from './UploadTargetDialog'
 import GPGDecryptDialog from './GPGDecryptDialog'
@@ -638,8 +639,16 @@ export default function FileBrowser({
 
   // refs 显式传入：右键菜单可能只作用于单行（不在已选集合
   // 里），只清掉实际操作过的那些，不动其余已选项。
-  const handleBatchDownload = async (refs: string[]) => {
-    if (refs.length === 0 || batchBusy) return
+  const handleBatchDownload = async (refsIn: string[]) => {
+    if (refsIn.length === 0 || batchBusy) return
+    // v0.72.10: 不可下载文件（Dropbox 只读共享）事前拦下并
+    // 说明，其余照常下；全是不可下载时只提示不发请求。
+    const blocked = refsIn.filter((r) => nodes.find((n) => nodeKey(n) === r)?.notDownloadable)
+    const refs = refsIn.filter((r) => !blocked.includes(r))
+    if (blocked.length > 0) {
+      onToast?.(`${blocked.length} 个文件被设为不可下载，已跳过。`)
+      if (refs.length === 0) return
+    }
     setBatchBusy(true)
     setBatchError(null)
     try {
@@ -760,7 +769,8 @@ export default function FileBrowser({
         : undefined
     const canTransferToPersonal = !!siblingPersonalMount
     return buildFileContextMenuItems({
-      targets: targets.map((n) => ({ ref: nodeKey(n), name: n.name, isDir: n.isDir })),
+      targets: targets.map((n) => ({ ref: nodeKey(n), name: n.name, isDir: n.isDir, notDownloadable: n.notDownloadable })),
+      webOpenLabel: single?.webUrl ? `在 ${providerLabel(mount.provider)} 中打开` : undefined,
       favorite: single ? favoriteRefs.has(nodeKey(single)) : false,
       canRename: mount.caps.canRename,
       canDelete: mount.caps.canDelete,
@@ -788,6 +798,9 @@ export default function FileBrowser({
           if (single) void playInPlayer(single)
         },
         download: () => void handleBatchDownload(refs),
+        webOpen: () => {
+          if (single?.webUrl) window.open(single.webUrl, '_blank', 'noopener')
+        },
         decryptDownload: () => setDecryptTargets(targets),
         copyTo: () => {
           setCopyRefs(refs)
@@ -866,8 +879,10 @@ export default function FileBrowser({
   const handleRenameConfirm = async () => {
     if (!renameTarget || batchBusy) return
     const name = renameValue.trim()
-    if (!name || name.includes('/') || name.includes('\\')) {
-      setRenameError('新名字不能为空，也不能含 /。')
+    // v0.72.10: 事前校验 Caps 非法字符/保留名，不等服务端报错。
+    const nameErr = validateName(name, mount.caps)
+    if (nameErr) {
+      setRenameError(nameErr)
       return
     }
     const target = renameTarget
@@ -898,8 +913,9 @@ export default function FileBrowser({
   const handleNewFolderConfirm = async () => {
     if (newFolderBusy) return
     const name = newFolderName.trim().replace(/^\/+|\/+$/g, '')
-    if (!name || name.includes('/') || name.includes('\\')) {
-      setNewFolderError('文件夹名不能留空，也不能含 /。')
+    const nameErr = validateName(name, mount.caps)
+    if (nameErr) {
+      setNewFolderError(nameErr)
       return
     }
     const target = ref ? `${ref}/${name}` : name
@@ -1165,6 +1181,9 @@ export default function FileBrowser({
             freshSel.storageClass !== sel.storageClass ||
             freshSel.createdAt !== sel.createdAt ||
             freshSel.shared !== sel.shared ||
+            freshSel.sharedReadOnly !== sel.sharedReadOnly ||
+            freshSel.notDownloadable !== sel.notDownloadable ||
+            freshSel.webUrl !== sel.webUrl ||
             freshSel.thumbUrl !== sel.thumbUrl ||
             freshSel.stableId !== sel.stableId ||
             freshSel.isDir !== sel.isDir
@@ -2009,6 +2028,7 @@ export default function FileBrowser({
               placeholder="新名字（只填文件名，不能含 /）"
               aria-label="新名字"
             />
+            {nameRuleHint(mount.caps) && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>{nameRuleHint(mount.caps)}</p>}
             {renameError && <div className="error-box" style={{ marginTop: 8 }}>{renameError}</div>}
             <div className="dialog-actions">
               <button className="btn" onClick={requestRenameClose}>取消</button>
@@ -2040,6 +2060,7 @@ export default function FileBrowser({
               placeholder="文件夹名（不能含 /）"
               aria-label="文件夹名"
             />
+            {nameRuleHint(mount.caps) && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>{nameRuleHint(mount.caps)}</p>}
             {newFolderError && <div className="error-box" style={{ marginTop: 8 }}>{newFolderError}</div>}
             <div className="dialog-actions">
               <button className="btn" onClick={requestNewFolderClose}>取消</button>

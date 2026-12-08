@@ -1492,6 +1492,10 @@ func TestSearchDeltaShareVersionsThumbnail(t *testing.T) {
 		if n.CreatedAt != "2026-01-02T03:04:05Z" || !n.Shared {
 			t.Fatalf("List node: got %+v, want CreatedAt=2026-01-02T03:04:05Z Shared=true", n)
 		}
+		// v0.72.10: webUrl lands in Node.WebURL.
+		if !strings.HasPrefix(n.WebURL, "https://onedrive.live.com/?id=") {
+			t.Fatalf("List node WebURL: got %q, want the webUrl", n.WebURL)
+		}
 	}
 	if !foundReport {
 		t.Fatalf("List node: quarterly-report.docx missing from %+v", nodes)

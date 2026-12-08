@@ -41,7 +41,8 @@ func (db *DB) SearchLocal(mountID, query string, limit int) ([]domain.Node, erro
 		fetch = searchLocalFetchLimit
 	}
 	rows, err := db.SQL.Query(`SELECT path, ref, is_dir, size, mod_time, hash, hash_kind, mime,
-		storage_class, created_at, shared, thumb_url, stable_id
+		storage_class, created_at, shared, thumb_url, stable_id,
+		web_url, shared_read_only, not_downloadable
 		FROM nodes WHERE mount_id = ? AND path LIKE ? ORDER BY path ASC LIMIT ?`,
 		mountID, "%"+escapeLike(query)+"%", fetch)
 	if err != nil {
@@ -54,13 +55,16 @@ func (db *DB) SearchLocal(mountID, query string, limit int) ([]domain.Node, erro
 		var n domain.Node
 		var isDir int
 		var modTime string
-		var shared int
+		var shared, sharedReadOnly, notDownloadable int
 		if err := rows.Scan(&n.Path, &n.Ref, &isDir, &n.Size, &modTime, &n.Hash, &n.HashKind, &n.Mime,
-			&n.StorageClass, &n.CreatedAt, &shared, &n.ThumbURL, &n.StableID); err != nil {
+			&n.StorageClass, &n.CreatedAt, &shared, &n.ThumbURL, &n.StableID,
+			&n.WebURL, &sharedReadOnly, &notDownloadable); err != nil {
 			return nil, err
 		}
 		n.IsDir = isDir != 0
 		n.Shared = shared != 0
+		n.SharedReadOnly = sharedReadOnly != 0
+		n.NotDownloadable = notDownloadable != 0
 		// v0.25.0 E9/#7: ModTime was never parsed here at all
 		// (zero time on every local-search hit); parse it at
 		// full precision like ListCached does.

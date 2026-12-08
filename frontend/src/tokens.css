@@ -265,16 +265,24 @@ button {
    七节横排进一个 pill 组：激活项是白色 pill（边框 + 轻阴影），
    其余是 plain text。只用 Drime tokens；深色主题下 --card/--paper
    跟随 data-theme 变深，pill 仍是纸面色。 */
+/* v0.72.10：十二节一行放不下时不换行，容器内横向滑动；
+   滚动条隐藏（触控板/滚轮横滑），选中项由页面滚入可见区。 */
 .settings-tabs {
-  display: inline-flex;
-  flex-wrap: wrap;
+  position: relative;
+  display: flex;
+  flex-wrap: nowrap;
   gap: 2px;
   padding: 4px;
   margin-bottom: 16px;
   background: var(--card);
   border-radius: 999px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.settings-tabs::-webkit-scrollbar { display: none; }
 .settings-tab {
+  flex: 0 0 auto;
+  white-space: nowrap;
   padding: 6px 14px;
   border: 1px solid transparent;
   border-radius: 999px;
@@ -426,6 +434,9 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .badge-green { background: #dcfce7; color: #15803d; }
 .badge-red { background: #fee2e2; color: #b91c1c; }
 .badge-amber { background: #fef3c7; color: #92400e; }
+/* S3 存储类型徽标（v0.72.10）：小一号、不收缩，文件名先截断。 */
+.storage-badge { flex: none; font-size: 10px; line-height: 15px; padding: 0 6px; }
+.row-shared { flex: none; display: inline-flex; color: var(--ink-secondary); }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
 .dot-green { background: var(--brand); }
 .dot-red { background: var(--danger); }

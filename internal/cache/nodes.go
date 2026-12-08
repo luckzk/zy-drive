@@ -29,8 +29,9 @@ func (db *DB) UpsertNodes(mountID, parentPath string, nodes []domain.Node) error
 	}
 	stmt, err := tx.Prepare(`INSERT INTO nodes
 		(mount_id, path, ref, is_dir, size, mod_time, hash, hash_kind, mime,
-			storage_class, created_at, shared, thumb_url, stable_id, indexed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			storage_class, created_at, shared, thumb_url, stable_id, indexed_at,
+			web_url, shared_read_only, not_downloadable)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(mount_id, path) DO UPDATE SET
 		ref=excluded.ref, is_dir=excluded.is_dir, size=excluded.size,
 		mod_time=excluded.mod_time, hash=excluded.hash,
@@ -38,7 +39,9 @@ func (db *DB) UpsertNodes(mountID, parentPath string, nodes []domain.Node) error
 		storage_class=excluded.storage_class,
 		created_at=excluded.created_at, shared=excluded.shared,
 		thumb_url=excluded.thumb_url, stable_id=excluded.stable_id,
-		indexed_at=excluded.indexed_at`)
+		indexed_at=excluded.indexed_at, web_url=excluded.web_url,
+		shared_read_only=excluded.shared_read_only,
+		not_downloadable=excluded.not_downloadable`)
 	if err != nil {
 		return err
 	}
@@ -54,7 +57,8 @@ func (db *DB) UpsertNodes(mountID, parentPath string, nodes []domain.Node) error
 			// live node with sub-second ModTime must round-trip
 			// exactly or the first refresh swaps the object.
 			n.ModTime.UTC().Format(time.RFC3339Nano), n.Hash, n.HashKind, n.Mime,
-			n.StorageClass, n.CreatedAt, boolToInt(n.Shared), n.ThumbURL, n.StableID, now); err != nil {
+			n.StorageClass, n.CreatedAt, boolToInt(n.Shared), n.ThumbURL, n.StableID, now,
+			n.WebURL, boolToInt(n.SharedReadOnly), boolToInt(n.NotDownloadable)); err != nil {
 			return fmt.Errorf("cache: upsert node %s: %w", n.Path, err)
 		}
 	}
@@ -136,7 +140,8 @@ func (db *DB) ListCached(mountID, parentPath string) ([]domain.Node, error) {
 		return db.listCachedVault(mountID, parentPath)
 	}
 	rows, err := db.SQL.Query(`SELECT path, ref, is_dir, size, mod_time, hash, hash_kind, mime,
-		storage_class, created_at, shared, thumb_url, stable_id
+		storage_class, created_at, shared, thumb_url, stable_id,
+		web_url, shared_read_only, not_downloadable
 		FROM nodes WHERE mount_id = ? AND path LIKE ? AND path NOT LIKE ?
 		ORDER BY is_dir DESC, path ASC`,
 		mountID, parentPath+"/%", parentPath+"/%/%")
@@ -149,13 +154,16 @@ func (db *DB) ListCached(mountID, parentPath string) ([]domain.Node, error) {
 		var n domain.Node
 		var isDir int
 		var modTime string
-		var shared int
+		var shared, sharedReadOnly, notDownloadable int
 		if err := rows.Scan(&n.Path, &n.Ref, &isDir, &n.Size, &modTime, &n.Hash, &n.HashKind, &n.Mime,
-			&n.StorageClass, &n.CreatedAt, &shared, &n.ThumbURL, &n.StableID); err != nil {
+			&n.StorageClass, &n.CreatedAt, &shared, &n.ThumbURL, &n.StableID,
+			&n.WebURL, &sharedReadOnly, &notDownloadable); err != nil {
 			return nil, err
 		}
 		n.IsDir = isDir != 0
 		n.Shared = shared != 0
+		n.SharedReadOnly = sharedReadOnly != 0
+		n.NotDownloadable = notDownloadable != 0
 		n.ModTime = parseModTime(modTime)
 		n.Name = baseName(n.Path)
 		out = append(out, n)

@@ -312,6 +312,10 @@ func (f driveFile) node(displayPath string) domain.Node {
 	if f.Shared {
 		n.Shared = true
 	}
+	// v0.72.10: webViewLink into Node.WebURL for the
+	// "在 Google Drive 中打开" entry (was parsed but only
+	// used as the share-link fallback).
+	n.WebURL = f.WebViewLink
 	if f.ThumbnailLink != "" {
 		n.ThumbURL = f.ThumbnailLink
 	}

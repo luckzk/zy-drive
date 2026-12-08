@@ -1331,6 +1331,22 @@ export default function SettingsPage({
   ]
   const TAB_ORDER: SettingsSection[] = TABS.map((tb) => tb.id)
   const [activeTab, setActiveTab] = useState<SettingsSection>('general')
+  // v0.72.10：顶栏 tabs 单行横滑（CSS overflow-x），选中项
+  // 自动滚入可见区——只动容器 scrollLeft，不用 scrollIntoView
+  // 以免连带滚页面。外部跳 Tab（initialTab）同样覆盖。
+  const tabsRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const box = tabsRef.current
+    const btn = box?.querySelector<HTMLElement>(`#settings-tab-${activeTab}`)
+    if (!box || !btn) return
+    const pad = 8
+    const left = btn.offsetLeft - pad
+    const right = btn.offsetLeft + btn.offsetWidth + pad
+    if (left < box.scrollLeft) box.scrollTo({ left, behavior: 'smooth' })
+    else if (right > box.scrollLeft + box.clientWidth) {
+      box.scrollTo({ left: right - box.clientWidth, behavior: 'smooth' })
+    }
+  }, [activeTab])
   // v0.54.0: 外部跳 Tab 的请求（侧栏 Agent 卡片“管理 Agent”带
   // initialTab='agent' 进来）；消费后父级清掉请求，已在设置页
   // 里时再点按钮也能重新切过去。
@@ -1384,7 +1400,7 @@ export default function SettingsPage({
 
       {/* 顶栏 tabs（Drime 式 pill 组）：十二节按原顺序排；切 tab 只换
           下面一节的内容，节内行为（保存/测试/清理/Agent 操作）原样不动。 */}
-      <div className="settings-tabs" role="tablist" aria-label="设置分类">
+      <div className="settings-tabs" role="tablist" aria-label="设置分类" ref={tabsRef}>
         {TABS.map((tb) => (
           <button
             key={tb.id}
@@ -1899,6 +1915,9 @@ export default function SettingsPage({
                   {mountStatusLabel(m.status, m.provider) ? ` · ${mountStatusLabel(m.status, m.provider)}` : ''}
                   {m.rootLabel || m.rootRef ? ` · ${m.rootLabel || m.rootRef}` : ''}
                   {m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}
+                  {/* v0.72.10: 单文件上限（Caps.maxFileSize，有值才显示；
+                      上传超限后端入队前已拦截并给人话原因）。 */}
+                  {m.caps.maxFileSize > 0 ? ` · 单文件上限 ${formatSize(m.caps.maxFileSize)}` : ''}
                 </div>
                 {testMountMsg[m.id] && (
                   <div className={`test-result${testMountMsg[m.id].ok ? '' : ' test-result-error'}`}>

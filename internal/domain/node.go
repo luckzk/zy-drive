@@ -69,6 +69,26 @@ type Node struct {
 	// fill Shared — filling it would need a per-file share
 	// lookup, and inventing it from nothing would be worse.
 	Shared bool `json:"shared,omitempty"`
+	// SharedReadOnly refines Shared: the share is read-only for
+	// this account (Dropbox sharing_info.read_only — a folder
+	// shared TO the user without edit rights). Only set when
+	// the driver reports it; false means "not reported", never
+	// "writable" — the UI only badges the true case.
+	SharedReadOnly bool `json:"sharedReadOnly,omitempty"`
+	// NotDownloadable marks a file the provider forbids
+	// downloading (Dropbox is_downloadable=false, e.g. a
+	// view-only shared file). Negated so the zero value is
+	// the common case: drivers that never report it leave it
+	// false and downloads proceed as before.
+	NotDownloadable bool `json:"notDownloadable,omitempty"`
+	// WebURL is the provider's own web page for this item
+	// (Google Drive webViewLink, OneDrive webUrl), for an
+	// "在 Google Drive 中打开" entry. Empty when the provider
+	// has no such page in its listing. Display/navigation
+	// only — never fetched by ZyDrive itself, and never set
+	// inside a vault (the ciphertext page would leak the
+	// vault's existence and shape).
+	WebURL string `json:"webUrl,omitempty"`
 	// ThumbURL is short-lived; it is cached in the nodes table only
 	// so a cold-cache open does not lose thumbnails on the first
 	// background refresh (v0.25.0, E9) — a stale cached URL is

@@ -15,6 +15,7 @@ import { api, friendlyError } from '../api/client'
 import { Skeleton, useClosing } from './motion'
 import { FileTypeIcon } from './icons'
 import SearchableSelect from './SearchableSelect'
+import { nameRuleHint, validateName } from '../lib/nameRules'
 
 interface Crumb {
   name: string
@@ -99,8 +100,9 @@ export default function UploadTargetDialog({
 
   const createFolder = async () => {
     const name = newName.trim().replace(/^\/+|\/+$/g, '')
-    if (!name || name.includes('/')) {
-      setMkdirError('文件夹名不能留空，也不能含 /。')
+    const nameErr = validateName(name, mount.caps)
+    if (nameErr) {
+      setMkdirError(nameErr)
       return
     }
     const target = ref ? `${ref}/${name}` : name
@@ -213,6 +215,7 @@ export default function UploadTargetDialog({
               {mkdirBusy ? '新建中…' : '新建'}
             </button>
           </div>
+          {nameRuleHint(mount.caps) && <div className="hint">{nameRuleHint(mount.caps)}</div>}
           {mkdirError && <div className="hint" style={{ color: 'var(--danger)' }}>{mkdirError}</div>}
         </div>
         </div>

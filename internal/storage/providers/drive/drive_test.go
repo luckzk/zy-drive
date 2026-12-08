@@ -738,6 +738,10 @@ func TestDriveSearchShareDelta(t *testing.T) {
 	if !found[0].Shared {
 		t.Fatalf("Search node Shared: got false, want true")
 	}
+	// v0.72.10: webViewLink lands in Node.WebURL.
+	if !strings.HasPrefix(found[0].WebURL, "https://drive.google.com/file/d/") {
+		t.Fatalf("Search node WebURL: got %q, want the webViewLink", found[0].WebURL)
+	}
 	if info, err := p.Share(ctx, "report.txt"); err != nil {
 		t.Fatalf("Share: %v", err)
 	} else if info.URL == "" || !info.ExpiresAt.IsZero() {

@@ -2085,6 +2085,9 @@ export default function SyncJobsPage({
               {srcLabel(job)} → {dstLabel(job)}
               {' · '}定时：{scheduleLabel(job.schedule)}
               {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
+              {/* v0.72.10: 下次运行（后端调度器已算好，有才显示；
+                  暂停的任务不显示，避免误导）。 */}
+              {job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
             </div>
             {/* v0.53.0：实时进度移到卡片层（本地运行也走同一条
                 ListJobProgress 通道）；不运行时 LiveProgressLine

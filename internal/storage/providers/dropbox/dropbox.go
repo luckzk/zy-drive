@@ -213,9 +213,13 @@ type dbxEntry struct {
 	ClientModified string `json:"client_modified"`
 	ServerModified string `json:"server_modified"`
 	ContentHash    string `json:"content_hash"`
-	IsDownloadable bool   `json:"is_downloadable"`
+	// IsDownloadable is a pointer: folder entries omit it, and
+	// "absent" must not read as "not downloadable".
+	IsDownloadable *bool `json:"is_downloadable"`
+
 	// SharingInfo is present when the entry is shared (directly,
-	// or via a parent shared folder). Only its presence is read.
+	// or via a parent shared folder). Presence marks Shared;
+	// ReadOnly refines it (v0.72.10).
 	SharingInfo *struct {
 		ReadOnly             bool   `json:"read_only"`
 		ParentSharedFolderID string `json:"parent_shared_folder_id"`
@@ -257,6 +261,15 @@ func (e dbxEntry) node() domain.Node {
 	// modification time available.
 	if e.SharingInfo != nil {
 		n.Shared = true
+		// v0.72.10: read_only refines the share badge — a
+		// folder shared to this account without edit rights.
+		n.SharedReadOnly = e.SharingInfo.ReadOnly
+	}
+	// v0.72.10: is_downloadable=false (view-only shared
+	// files) into Node.NotDownloadable so the UI can badge
+	// it and disable download before it fails server-side.
+	if e.Tag == "file" && e.IsDownloadable != nil && !*e.IsDownloadable {
+		n.NotDownloadable = true
 	}
 	if ref == "" {
 		n.Path = "/"

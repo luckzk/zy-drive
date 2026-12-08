@@ -440,6 +440,9 @@ func (it driveItem) node(displayPath string) domain.Node {
 	if it.Shared != nil {
 		n.Shared = true
 	}
+	// v0.72.10: webUrl into Node.WebURL for the
+	// "在 OneDrive 中打开" entry (was parsed but dropped).
+	n.WebURL = it.WebURL
 	if n.Ref == "" {
 		n.Path = "/"
 		n.Name = ""
