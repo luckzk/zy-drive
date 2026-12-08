@@ -2,14 +2,15 @@
 // VaultSection — 侧栏「保险库」分组（v0.70.0，设计见
 // docs/e2e-vault-design.md §8），排在挂载分组之后。每条：
 // 锁图标 + 名称 + 锁定/已解锁状态 + 所在挂载名与路径小字。
-// 「＋ 新建保险库」全应用只有一个入口，就在这个分组里；
-// 「添加已有保险库」也在这里。点击已解锁 → 进入文件浏览
+// 新建 / 添加已有保险库全应用只有一个入口：分组标题右侧的
+// + 按钮（与网盘分组添加按钮同一套样式与菜单），点开选
+// 「新建保险库」/「添加已有保险库」。点击已解锁 → 进入文件浏览
 // （App 用合成 Mount 复用 FileBrowser）；点击已锁定 → 解锁
 // 对话框，成功后进入浏览。右键菜单：锁定（已解锁时）、
 // 改口令、重新生成恢复码、移除登记；已解锁条目悬停还有
 // 一个锁定按钮。卡片不用 data-mount-id——侧栏长按拖拽的
 // 几何测量只认挂载卡片，保险库不参与排序。
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Mount } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import type { VaultInfo } from '../lib/vault'
@@ -52,6 +53,25 @@ export default function VaultSection({
   const [regenerating, setRegenerating] = useState<VaultInfo | null>(null)
   const [removing, setRemoving] = useState<VaultInfo | null>(null)
   const [lockingId, setLockingId] = useState<string | null>(null)
+  // 标题右侧 + 菜单：新建保险库 / 添加已有保险库（与网盘标题
+  // 旁 + 菜单同一套做法：点其他地方、按 Esc、选完一项收起）。
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const headRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (!addMenuOpen) return
+    const onPointer = (e: MouseEvent) => {
+      if (headRef.current && !headRef.current.contains(e.target as Node)) setAddMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAddMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [addMenuOpen])
   // 条目右键菜单：fixed 定位在指针处，点别处 / Esc / 选完
   // 一项后收起（与侧栏网盘卡片菜单同一套做法）。
   const [menu, setMenu] = useState<{ vault: VaultInfo; x: number; y: number } | null>(null)
@@ -89,15 +109,46 @@ export default function VaultSection({
 
   return (
     <div>
-      <div className="drives-head">
+      <div className="drives-head" ref={headRef}>
         <span className="nav-section" style={{ margin: 0, flex: 1 }}>
           保险库
         </span>
         <span className="badge">{vaults.length}</span>
+        <button
+          className="icon-btn"
+          title="新建或添加已有保险库"
+          aria-label="新建或添加已有保险库"
+          aria-expanded={addMenuOpen}
+          onClick={() => setAddMenuOpen((v) => !v)}
+        >
+          +
+        </button>
+        {addMenuOpen && (
+          <div className="sidebar-menu" role="menu">
+            <button
+              role="menuitem"
+              onClick={() => {
+                setAddMenuOpen(false)
+                setCreating(true)
+              }}
+            >
+              新建保险库
+            </button>
+            <button
+              role="menuitem"
+              onClick={() => {
+                setAddMenuOpen(false)
+                setAddingExisting(true)
+              }}
+            >
+              添加已有保险库
+            </button>
+          </div>
+        )}
       </div>
       {vaults.length === 0 && (
         <p className="muted" style={{ fontSize: 13, margin: '0 4px 8px' }}>
-          还没有保险库。建一个后，里面的文件在网盘上只存密文。
+          还没有保险库。点上面保险库旁边的 + 建一个，里面的文件在网盘上只存密文。
         </p>
       )}
       {vaults.map((v) => (
@@ -162,15 +213,6 @@ export default function VaultSection({
           )}
         </div>
       ))}
-      <div style={{ display: 'flex', gap: 8, margin: '2px 0 8px 12px', flexWrap: 'wrap' }}>
-        <button className="btn btn-sm" onClick={() => setCreating(true)}>
-          ＋ 新建保险库
-        </button>
-        <button className="btn btn-sm" onClick={() => setAddingExisting(true)}>
-          添加已有保险库
-        </button>
-      </div>
-
       {menu && (
         <div
           className="sidebar-menu"
