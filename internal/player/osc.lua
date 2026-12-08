@@ -51,7 +51,7 @@ local GREEN      = "56E16C"  -- ZyDrive 品牌绿（原型）
 local GREEN_DK   = "48CC5D"
 local AMBER      = "F59E0B"  -- A-B 循环段
 local WHITE      = "FFFFFF"
-local BAR_BG     = "000000"  -- 控制条底
+local BAR_BG     = "101418"  -- 控制条底（深蓝灰，半透明透画面）
 local MENU_BG    = "1E1E20"  -- 深色菜单底（原型）
 local MENU_LINE  = "3A3A3E"
 local MENU_HOVER = "FFFFFF"
@@ -264,6 +264,19 @@ local function draw_circle(ass, x, y, r, hex, opacity)
     ass:bezier_curve(x - k, y + r, x - r, y + k, x - r, y)
     ass:bezier_curve(x - r, y - k, x - k, y - r, x, y - r)
     ass:bezier_curve(x + k, y - r, x + r, y - k, x + r, y)
+    ass:draw_stop()
+end
+
+-- 一个 ASS 事件：多边形（图标矢量绘制，不依赖字体字形）。
+local function draw_poly(ass, pts, hex, opacity)
+    ass:new_event()
+    ass:an(7)
+    ass:pos(0, 0)
+    ass:append("{\\bord0\\shad0}")
+    ass:append(ass_color(hex, opacity))
+    ass:draw_start()
+    ass:move_to(pts[1][1], pts[1][2])
+    for i = 2, #pts do ass:line_to(pts[i][1], pts[i][2]) end
     ass:draw_stop()
 end
 
@@ -613,99 +626,169 @@ local function bar_subtitle()
 end
 
 local function render_bar(ass, w, h)
-    local margin = 18          -- 条与窗口边缘的距离（悬浮感）
-    local pad = 18             -- 条内边距
-    local bar_x0, bar_x1 = margin, w - margin
-    local title_h, seek_h, btn_h = 40, 22, 40
-    local bar_h = pad + title_h + seek_h + btn_h + pad - 8
-    local bar_y1 = h - margin
+    -- 按窗口高缩放：720p 为基准 1，Retina/大窗图标不缩水。
+    local u = clamp(h / 720, 0.85, 1.7)
+    local margin_b = math.max(16, h * 0.032)  -- 底部悬浮边距
+    local pad = 20 * u
+    -- 最大宽度上限并居中：宽屏/全屏不拉满（窗口宽 72% 与 1150u 取小，
+    -- 窄窗口保底不小于可用宽，按钮不挤叠）。
+    local bar_w = math.min(w * 0.72, 1150 * u)
+    bar_w = math.max(bar_w, math.min(w - 32, 680 * u))
+    bar_w = math.min(bar_w, w - 24)
+    local bar_x0 = (w - bar_w) / 2
+    local bar_x1 = bar_x0 + bar_w
+    local title_h, seek_h, btn_h = 30 * u, 16 * u, 42 * u
+    local bar_h = 12 * u + title_h + seek_h + btn_h + 10 * u
+    local bar_y1 = h - margin_b
     local bar_top = bar_y1 - bar_h
     if bar_top < 0 then bar_top = 0 end
     local inner_x0, inner_x1 = bar_x0 + pad, bar_x1 - pad
+    local radius = 18 * u
 
-    -- 条底：半透明深色 + 圆角 + 一圈极淡描边（近似玻璃）。
-    draw_box(ass, bar_x0, bar_top, bar_x1, bar_y1, 16, WHITE, 0.14)
-    draw_box(ass, bar_x0 + 1, bar_top + 1, bar_x1 - 1, bar_y1 - 1, 15,
-             BAR_BG, 0.62)
+    -- 条底：轻阴影 + 细描边 + 深色半透明（约 52% 不透明，透画面色，
+    -- ASS 无真毛玻璃模糊，半透明近似）。
+    draw_box(ass, bar_x0, bar_top + 5 * u, bar_x1, bar_y1 + 5 * u,
+             radius, "000000", 0.28)
+    draw_box(ass, bar_x0, bar_top, bar_x1, bar_y1, radius, WHITE, 0.20)
+    draw_box(ass, bar_x0 + 1, bar_top + 1, bar_x1 - 1, bar_y1 - 1,
+             radius - 1, BAR_BG, 0.52)
 
     -- 第一行：左标题 + 副标题，右时间（当前 / 总时长）。
-    local ty = bar_top + pad - 4
+    local ty = bar_top + 10 * u
     local time_txt = fmt_time(S.pos) .. " / " .. fmt_time(S.duration)
-    local time_w = text_width(time_txt, 13)
-    draw_text_r(ass, inner_x1, ty + 2, 13, WHITE, 0.92, time_txt)
-    local title = truncate(bar_title(), inner_x1 - inner_x0 - time_w - 24, 16)
-    draw_text(ass, inner_x0, ty, 16, WHITE, 1, title, true)
+    local time_w = text_width(time_txt, 14 * u)
+    draw_text_r(ass, inner_x1, ty + 3 * u, 14 * u, WHITE, 0.92, time_txt)
+    local title_max = math.min((inner_x1 - inner_x0) * 0.62,
+                               inner_x1 - inner_x0 - time_w - 28 * u)
+    local title = truncate(bar_title(), title_max, 17 * u)
+    draw_text(ass, inner_x0, ty, 17 * u, WHITE, 1, title, true)
     local sub = bar_subtitle()
     if sub ~= "" then
-        draw_text(ass, inner_x0, ty + 21, 12, TEXT_DIM, 0.9, sub)
+        draw_text(ass, inner_x0, ty + 20 * u, 12 * u, TEXT_DIM, 0.95, sub)
     end
 
     -- 第二行：细进度条（底 / 已缓冲 / A-B 段 / 已播 / 圆点滑块）。
-    local seek_y = bar_top + pad + title_h
+    local seek_y = bar_top + 12 * u + title_h
     local track_y = seek_y + seek_h / 2
-    draw_box(ass, inner_x0, track_y - 1.5, inner_x1, track_y + 1.5, 2,
-             WHITE, 0.35)
+    draw_box(ass, inner_x0, track_y - 1.5 * u, inner_x1, track_y + 1.5 * u,
+             2 * u, WHITE, 0.35)
     if S.duration ~= nil and S.duration > 0 then
         local frac = function(t)
             return inner_x0 + clamp(t / S.duration, 0, 1)
                 * (inner_x1 - inner_x0)
         end
         if S.buffered_end ~= nil and S.buffered_end > S.pos then
-            draw_box(ass, frac(S.pos), track_y - 1.5, frac(S.buffered_end),
-                     track_y + 1.5, 2, WHITE, 0.45)
+            draw_box(ass, frac(S.pos), track_y - 1.5 * u, frac(S.buffered_end),
+                     track_y + 1.5 * u, 2 * u, WHITE, 0.45)
         end
         if S.ab_a ~= nil and S.ab_b ~= nil then
-            draw_box(ass, frac(S.ab_a), track_y - 1.5, frac(S.ab_b),
-                     track_y + 1.5, 2, AMBER, 0.7)
+            draw_box(ass, frac(S.ab_a), track_y - 1.5 * u, frac(S.ab_b),
+                     track_y + 1.5 * u, 2 * u, AMBER, 0.7)
         end
-        draw_box(ass, inner_x0, track_y - 1.5, frac(S.pos),
-                 track_y + 1.5, 2, WHITE, 0.95)
-        draw_circle(ass, frac(S.pos), track_y, 5.5, WHITE, 1)
+        draw_box(ass, inner_x0, track_y - 1.5 * u, frac(S.pos),
+                 track_y + 1.5 * u, 2 * u, WHITE, 0.95)
+        draw_circle(ass, frac(S.pos), track_y, 6 * u, WHITE, 1)
     end
-    add_hit("seek", inner_x0, track_y - 10, inner_x1, track_y + 10, "seek")
+    add_hit("seek", inner_x0, track_y - 11 * u, inner_x1, track_y + 11 * u,
+            "seek")
 
     -- 第三行：左播放/暂停 + ±10 秒；右音量/字幕/全屏/更多。
+    -- 图标矢量绘制（不依赖 Mac 字体字形），间距拉开。
     local by = seek_y + seek_h
+    local cy = by + btn_h / 2
     btn_rects = {}
-    local function icon_btn(id, label, cx, fs)
-        local bw = 40
+    local function icon_btn(id, cx, draw)
+        local bw = 52 * u
         local x0, x1 = cx - bw / 2, cx + bw / 2
         btn_rects[id] = { x0 = x0, y0 = by, x1 = x1, y1 = by + btn_h }
         if S.hover == id then
-            draw_circle(ass, cx, by + btn_h / 2, 19, WHITE, 0.16)
+            draw_circle(ass, cx, cy, 21 * u, WHITE, 0.18)
         end
-        draw_text_c(ass, cx, by + btn_h / 2 - (fs or 17) / 2 - 1,
-                    fs or 17, WHITE, 0.96, label)
+        draw(cx)
         add_hit(id, x0, by, x1, by + btn_h, "btn", id)
     end
-    icon_btn("play", S.paused and "▶" or "❚❚", inner_x0 + 20, 16)
-    icon_btn("back10", "↺10", inner_x0 + 66, 14)
-    icon_btn("fwd10", "10↻", inner_x0 + 112, 14)
+    local function draw_play(cx)
+        if S.paused then
+            draw_poly(ass, { { cx - 7 * u, cy - 10 * u },
+                             { cx - 7 * u, cy + 10 * u },
+                             { cx + 10 * u, cy } }, WHITE, 0.97)
+        else
+            draw_box(ass, cx - 8 * u, cy - 10 * u, cx - 2.5 * u,
+                     cy + 10 * u, 1.5 * u, WHITE, 0.97)
+            draw_box(ass, cx + 2.5 * u, cy - 10 * u, cx + 8 * u,
+                     cy + 10 * u, 1.5 * u, WHITE, 0.97)
+        end
+    end
+    local function draw_skip(cx, dir)
+        -- 圆弧箭头字形放大 + 10 分开排，不挤在一起。
+        draw_text_c(ass, cx - 8 * u, cy - 13 * u, 25 * u, WHITE, 0.97,
+                    dir < 0 and "⟲" or "⟳")
+        draw_text_c(ass, cx + 11 * u, cy - 2 * u, 12 * u, WHITE, 0.97, "10")
+    end
+    icon_btn("play", inner_x0 + 26 * u, draw_play)
+    icon_btn("back10", inner_x0 + 92 * u, function(cx) draw_skip(cx, -1) end)
+    icon_btn("fwd10", inner_x0 + 158 * u, function(cx) draw_skip(cx, 1) end)
 
-    -- 右侧组：音量图标 + 滑条、字幕、全屏、更多，统一 40px 间距。
-    local rx = inner_x1 - 20
-    icon_btn("more", "⋮", rx, 18)
-    icon_btn("fs", "⛶", rx - 46, 16)
-    icon_btn("sub", "字幕", rx - 92, 13)
-    -- 音量滑条（图标左侧，60px）。
-    local vol_x1 = rx - 92 - 26
-    local vol_x0 = vol_x1 - 60
-    local cy = by + btn_h / 2
-    draw_box(ass, vol_x0, cy - 1.5, vol_x1, cy + 1.5, 2, WHITE, 0.35)
+    -- 右侧组：音量图标 + 滑条、字幕、全屏、更多，56u 间距。
+    local rx = inner_x1 - 26 * u
+    icon_btn("more", rx, function(cx)
+        for _, dy in ipairs({ -9, 0, 9 }) do
+            draw_circle(ass, cx, cy + dy * u, 2.6 * u, WHITE, 0.97)
+        end
+    end)
+    icon_btn("fs", rx - 56 * u, function(cx)
+        -- 四角括号全屏图标，线宽 2.4u。
+        local a, b, t = 10 * u, 4.5 * u, 2.4 * u
+        for _, sx in ipairs({ -1, 1 }) do
+            for _, sy in ipairs({ -1, 1 }) do
+                local ex, ey = cx + sx * a, cy + sy * a
+                draw_box(ass, math.min(ex, ex - sx * (a - b)), ey - t / 2,
+                         math.max(ex, ex - sx * (a - b)), ey + t / 2,
+                         1 * u, WHITE, 0.97)
+                draw_box(ass, ex - t / 2, math.min(ey, ey - sy * (a - b)),
+                         ex + t / 2, math.max(ey, ey - sy * (a - b)),
+                         1 * u, WHITE, 0.97)
+            end
+        end
+    end)
+    icon_btn("sub", rx - 112 * u, function(cx)
+        draw_text_c(ass, cx, cy - 9 * u, 16 * u, WHITE, 0.97, "字幕")
+    end)
+    -- 音量滑条（图标左侧，76u）。
+    local vol_x1 = rx - 112 * u - 34 * u
+    local vol_x0 = vol_x1 - 76 * u
+    draw_box(ass, vol_x0, cy - 1.5 * u, vol_x1, cy + 1.5 * u, 2 * u,
+             WHITE, 0.35)
     local fx = vol_x0 + clamp(S.volume, 0, 130) / 130 * (vol_x1 - vol_x0)
-    draw_box(ass, vol_x0, cy - 1.5, fx, cy + 1.5, 2, WHITE, 0.95)
-    draw_circle(ass, fx, cy, 5, WHITE, 1)
+    draw_box(ass, vol_x0, cy - 1.5 * u, fx, cy + 1.5 * u, 2 * u, WHITE, 0.95)
+    draw_circle(ass, fx, cy, 5.5 * u, WHITE, 1)
     add_hit("vol", vol_x0 - 2, by, vol_x1 + 2, by + btn_h, "vol")
     btn_rects["vol"] = { x0 = vol_x0, y0 = by, x1 = vol_x1, y1 = by + btn_h }
-    icon_btn("mute", (S.mute or S.volume == 0) and "♪✕" or "♪",
-             vol_x0 - 26, 16)
-    btn_rects["sub"] = btn_rects["sub"]  -- 菜单锚点已由 icon_btn 记录
+    icon_btn("mute", vol_x0 - 30 * u, function(cx)
+        -- 喇叭：方块 + 三角锥 + 声波弧（用细竖条近似）；静音画叉。
+        draw_box(ass, cx - 11 * u, cy - 4 * u, cx - 6 * u, cy + 4 * u,
+                 1 * u, WHITE, 0.97)
+        draw_poly(ass, { { cx - 6 * u, cy - 4 * u }, { cx - 6 * u, cy + 4 * u },
+                         { cx + 2 * u, cy + 10 * u }, { cx + 2 * u, cy - 10 * u } },
+                  WHITE, 0.97)
+        if S.mute or S.volume == 0 then
+            draw_text_c(ass, cx + 9 * u, cy - 8 * u, 15 * u, WHITE, 0.97, "✕")
+        else
+            draw_box(ass, cx + 6 * u, cy - 5 * u, cx + 8 * u, cy + 5 * u,
+                     1 * u, WHITE, 0.9)
+            draw_box(ass, cx + 11 * u, cy - 8 * u, cx + 13 * u, cy + 8 * u,
+                     1 * u, WHITE, 0.65)
+        end
+    end)
 
     -- 暂停态：画面中央圆形半透明暂停按钮（参考图）。
     if S.paused and S.has_file then
-        draw_circle(ass, w / 2, h * 0.44, 42, BAR_BG, 0.42)
-        draw_circle(ass, w / 2, h * 0.44, 42, WHITE, 0.08)
-        draw_text_c(ass, w / 2, h * 0.44 - 15, 28, WHITE, 0.96, "❚❚", true)
+        draw_circle(ass, w / 2, h * 0.44, 44 * u, BAR_BG, 0.45)
+        draw_circle(ass, w / 2, h * 0.44, 44 * u, WHITE, 0.10)
+        draw_box(ass, w / 2 - 11 * u, h * 0.44 - 14 * u, w / 2 - 3.5 * u,
+                 h * 0.44 + 14 * u, 2 * u, WHITE, 0.97)
+        draw_box(ass, w / 2 + 3.5 * u, h * 0.44 - 14 * u, w / 2 + 11 * u,
+                 h * 0.44 + 14 * u, 2 * u, WHITE, 0.97)
     end
 
     return bar_top
