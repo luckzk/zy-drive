@@ -49,9 +49,15 @@ func ensurePlaybackProgressTable(db *sql.DB) error {
 // savePlaybackProgress upserts one row. Callers pass the file's
 // current size/mtime so a later read can tell a replaced file
 // from the one that was actually watched.
-func savePlaybackProgress(db *sql.DB, mountID, ref string, positionMs, durationMs, size int64, mtime time.Time, dirRef string) error {
+func savePlaybackProgress(db *sql.DB, codec *LocalRefCodec, mountID, ref string, positionMs, durationMs, size int64, mtime time.Time, dirRef string) error {
 	if db == nil {
 		return nil
+	}
+	if codec != nil && codec.Seal != nil {
+		var err error
+		if ref, dirRef, err = codec.Seal(mountID, ref, dirRef); err != nil {
+			return err
+		}
 	}
 	_, err := db.Exec(`INSERT INTO playback_progress
 		(mount_id, ref, position_ms, duration_ms, size, mtime, dir_ref, updated_at)
@@ -68,9 +74,12 @@ func savePlaybackProgress(db *sql.DB, mountID, ref string, positionMs, durationM
 
 // deletePlaybackProgress drops one row (watched-through, or a
 // stale row whose file changed).
-func deletePlaybackProgress(db *sql.DB, mountID, ref string) error {
+func deletePlaybackProgress(db *sql.DB, codec *LocalRefCodec, mountID, ref string) error {
 	if db == nil {
 		return nil
+	}
+	if codec != nil && codec.Token != nil {
+		ref = codec.Token(mountID, ref)
 	}
 	_, err := db.Exec(`DELETE FROM playback_progress WHERE mount_id = ? AND ref = ?`, mountID, ref)
 	return err
@@ -78,12 +87,16 @@ func deletePlaybackProgress(db *sql.DB, mountID, ref string) error {
 
 // loadPlaybackProgress reads one row. nil (no error) means the
 // file was never watched.
-func loadPlaybackProgress(db *sql.DB, mountID, ref string) (*playbackRow, error) {
+func loadPlaybackProgress(db *sql.DB, codec *LocalRefCodec, mountID, ref string) (*playbackRow, error) {
 	if db == nil {
 		return nil, nil
 	}
+	storedRef := ref
+	if codec != nil && codec.Token != nil {
+		storedRef = codec.Token(mountID, ref)
+	}
 	row := db.QueryRow(`SELECT mount_id, ref, position_ms, duration_ms, size, mtime, dir_ref, updated_at
-		FROM playback_progress WHERE mount_id = ? AND ref = ?`, mountID, ref)
+		FROM playback_progress WHERE mount_id = ? AND ref = ?`, mountID, storedRef)
 	var r playbackRow
 	var mtimeStr, updatedStr string
 	if err := row.Scan(&r.MountID, &r.Ref, &r.PositionMs, &r.DurationMs, &r.Size, &mtimeStr, &r.DirRef, &updatedStr); err != nil {
@@ -102,11 +115,17 @@ func loadPlaybackProgress(db *sql.DB, mountID, ref string) (*playbackRow, error)
 			r.UpdatedAt = t
 		}
 	}
+	if codec != nil && codec.Open != nil {
+		var err error
+		if r.Ref, r.DirRef, err = codec.Open(r.MountID, r.Ref, r.DirRef); err != nil {
+			return nil, err
+		}
+	}
 	return &r, nil
 }
 
 // listPlaybackProgress reads all rows, newest first.
-func listPlaybackProgress(db *sql.DB) ([]playbackRow, error) {
+func listPlaybackProgress(db *sql.DB, codec *LocalRefCodec) ([]playbackRow, error) {
 	if db == nil {
 		return nil, nil
 	}
@@ -131,6 +150,12 @@ func listPlaybackProgress(db *sql.DB) ([]playbackRow, error) {
 		if updatedStr != "" {
 			if t, err := time.Parse(time.RFC3339Nano, updatedStr); err == nil {
 				r.UpdatedAt = t
+			}
+		}
+		if codec != nil && codec.Open != nil {
+			var err error
+			if r.Ref, r.DirRef, err = codec.Open(r.MountID, r.Ref, r.DirRef); err != nil {
+				return nil, err
 			}
 		}
 		out = append(out, r)

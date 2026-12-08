@@ -43,6 +43,12 @@ type FavoriteItem struct {
 	IsDir   bool   `json:"isDir"`
 	AddedAt string `json:"addedAt,omitempty"` // RFC3339
 	Valid   bool   `json:"valid"`
+	// Locked marks a vault row shown as placeholder while the
+	// vault is locked (v0.71.0): Name is "保险库文件", Path is
+	// empty, Ref is the opaque lookup token (removal still
+	// works). VaultName names the vault to unlock.
+	Locked    bool   `json:"locked,omitempty"`
+	VaultName string `json:"vaultName,omitempty"`
 }
 
 // storedRefFor derives the favorites/recents row key for a UI
@@ -57,7 +63,7 @@ func (a *App) storedRefFor(ctx context.Context, mountID, pathRef string) (string
 	}
 	n, err := p.Stat(ctx, pathRef)
 	if err != nil {
-		log.Printf("favorites: stat mount=%s ref=%s: %v", mountID, pathRef, err)
+		log.Printf("favorites: stat mount=%s ref=%s: %v", mountID, logRef(mountID, pathRef), err)
 		return "", domain.Node{}, fmt.Errorf("app: %s", humanCloudError("查看文件", providerKindOf(a, mountID), err))
 	}
 	switch providerKindOf(a, mountID) {
@@ -154,7 +160,7 @@ func (a *App) Favorite(ctx context.Context, mountID, ref string) error {
 		path = ref
 	}
 	if err := a.DB.AddFavorite(mountID, storedRef, path, n.Name, n.IsDir); err != nil {
-		log.Printf("favorites: add mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("favorites: add mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: 收藏失败，请重试")
 	}
 	return nil
@@ -168,7 +174,7 @@ func (a *App) Unfavorite(mountID, ref string) error {
 		return fmt.Errorf("app: 本地数据库不可用")
 	}
 	if err := a.DB.RemoveFavorite(mountID, strings.TrimSpace(ref)); err != nil {
-		log.Printf("favorites: remove mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("favorites: remove mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: 取消收藏失败，请重试")
 	}
 	return nil
@@ -197,6 +203,15 @@ func (a *App) ListFavorites(ctx context.Context) ([]FavoriteItem, error) {
 	}
 	out := make([]FavoriteItem, 0, len(rows))
 	for _, r := range rows {
+		if isVault, locked, vaultName := a.vaultLockedState(r.MountID); isVault && locked {
+			out = append(out, FavoriteItem{
+				MountID: r.MountID, Ref: vaultLocalCodec{a: a}.Token(r.MountID, r.Ref),
+				Name: "保险库文件", IsDir: r.IsDir,
+				AddedAt: r.AddedAt.Format(time.RFC3339), Valid: true,
+				Locked: true, VaultName: vaultName,
+			})
+			continue
+		}
 		path, name, isDir, valid := a.validateStoredRef(ctx, r.MountID, r.Ref, r.Path, r.Name, r.IsDir)
 		out = append(out, FavoriteItem{
 			MountID: r.MountID,

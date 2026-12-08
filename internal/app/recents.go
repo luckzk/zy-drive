@@ -36,6 +36,9 @@ type RecentItem struct {
 	IsDir        bool   `json:"isDir"`
 	LastOpenedAt string `json:"lastOpenedAt,omitempty"` // RFC3339
 	Valid        bool   `json:"valid"`
+	// Locked: vault placeholder while locked (see FavoriteItem).
+	Locked    bool   `json:"locked,omitempty"`
+	VaultName string `json:"vaultName,omitempty"`
 }
 
 // RecordRecent records one user touch (v0.32.0). ref is the
@@ -67,7 +70,7 @@ func (a *App) RecordRecent(ctx context.Context, mountID, ref, name, kind string,
 		size = n.Size
 	}
 	if err := a.DB.RecordRecent(mountID, storedRef, name, cache.RecentKind(kind), size, isDir || n.IsDir); err != nil {
-		log.Printf("recents: record mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("recents: record mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: 记录最近文件失败，请重试")
 	}
 	return nil
@@ -85,11 +88,11 @@ func (a *App) recordRecentForPath(ctx context.Context, mountID, pathRef, kind st
 	}
 	storedRef, n, err := a.storedRefFor(ctx, mountID, pathRef)
 	if err != nil {
-		log.Printf("recents: record mount=%s ref=%s kind=%s: %v", mountID, pathRef, kind, err)
+		log.Printf("recents: record mount=%s ref=%s kind=%s: %v", mountID, logRef(mountID, pathRef), kind, err)
 		return
 	}
 	if err := a.DB.RecordRecent(mountID, storedRef, n.Name, cache.RecentKind(kind), n.Size, n.IsDir); err != nil {
-		log.Printf("recents: record mount=%s ref=%s kind=%s: %v", mountID, pathRef, kind, err)
+		log.Printf("recents: record mount=%s ref=%s kind=%s: %v", mountID, logRef(mountID, pathRef), kind, err)
 	}
 }
 
@@ -107,6 +110,15 @@ func (a *App) ListRecents(ctx context.Context) ([]RecentItem, error) {
 	}
 	out := make([]RecentItem, 0, len(rows))
 	for _, r := range rows {
+		if isVault, locked, vaultName := a.vaultLockedState(r.MountID); isVault && locked {
+			out = append(out, RecentItem{
+				MountID: r.MountID, Ref: vaultLocalCodec{a: a}.Token(r.MountID, r.Ref),
+				Name: "保险库文件", Kind: string(r.Kind), Size: r.Size,
+				IsDir: r.IsDir, LastOpenedAt: r.LastOpenedAt.Format(time.RFC3339),
+				Valid: true, Locked: true, VaultName: vaultName,
+			})
+			continue
+		}
 		// Recents store no path column: the stored ref is the
 		// lookup key (a server ID on ID-based mounts, the path
 		// elsewhere), and validation re-resolves the current
@@ -135,7 +147,7 @@ func (a *App) RemoveRecent(ctx context.Context, mountID, ref string) error {
 		return fmt.Errorf("app: 本地数据库不可用")
 	}
 	if _, err := a.DB.DeleteRecents([]cache.Recent{{MountID: mountID, Ref: ref}}); err != nil {
-		log.Printf("recents: remove mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("recents: remove mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: 移除最近文件失败，请重试")
 	}
 	return nil

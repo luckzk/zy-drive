@@ -26,9 +26,25 @@ type Favorite struct {
 
 // AddFavorite stars a file (upsert: re-starring only refreshes
 // the display values, never duplicates the row).
+// favoritePayload is the sealed form of a vault favorite row
+// (v0.71.0): stored in the path column, name column holds the
+// placeholder. The ref column holds the lookup token.
+type favoritePayload struct {
+	Ref  string `json:"ref"`
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
 func (db *DB) AddFavorite(mountID, ref, path, name string, isDir bool) error {
 	if mountID == "" || ref == "" {
 		return fmt.Errorf("cache: favorite needs a mount and a ref")
+	}
+	if db.vaultMount(mountID) {
+		sealed, err := db.sealPayload(mountID, favoritePayload{Ref: ref, Path: path, Name: name})
+		if err != nil {
+			return fmt.Errorf("cache: seal favorite: %w", err)
+		}
+		ref, path, name = db.refToken(mountID, ref), sealed, "保险库文件"
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := db.SQL.Exec(`INSERT INTO favorites
@@ -52,6 +68,7 @@ func (db *DB) AddFavorite(mountID, ref, path, name string, isDir bool) error {
 // clear the row. A path never equals another row's ID, so the
 // OR cannot remove the wrong star.
 func (db *DB) RemoveFavorite(mountID, ref string) error {
+	ref = db.refToken(mountID, ref)
 	if _, err := db.SQL.Exec(`DELETE FROM favorites
 		WHERE mount_id = ? AND (ref = ? OR path = ?)`,
 		mountID, ref, ref); err != nil {
@@ -63,6 +80,7 @@ func (db *DB) RemoveFavorite(mountID, ref string) error {
 // IsFavorite reports whether a file is starred, matching on ref
 // OR path for the same reason as RemoveFavorite.
 func (db *DB) IsFavorite(mountID, ref string) (bool, error) {
+	ref = db.refToken(mountID, ref)
 	var n int
 	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM favorites
 		WHERE mount_id = ? AND (ref = ? OR path = ?)`,
@@ -87,6 +105,14 @@ func (db *DB) ListFavorites() ([]Favorite, error) {
 		var addedAt string
 		if err := rows.Scan(&f.MountID, &f.Ref, &f.Path, &f.Name, &isDir, &addedAt); err != nil {
 			return nil, fmt.Errorf("cache: list favorites: %w", err)
+		}
+		if db.vaultMount(f.MountID) {
+			var payload favoritePayload
+			if ok, err := db.openPayload(f.MountID, f.Path, &payload); err != nil {
+				return nil, err
+			} else if ok {
+				f.Ref, f.Path, f.Name = payload.Ref, payload.Path, payload.Name
+			}
 		}
 		f.IsDir = isDir != 0
 		if t, err := time.Parse(time.RFC3339, addedAt); err == nil {
@@ -120,7 +146,7 @@ func (db *DB) DeleteFavorites(rows []Favorite) (int, error) {
 	defer stmt.Close()
 	n := 0
 	for _, f := range rows {
-		res, err := stmt.Exec(f.MountID, f.Ref)
+		res, err := stmt.Exec(f.MountID, db.refToken(f.MountID, f.Ref))
 		if err != nil {
 			return 0, fmt.Errorf("cache: delete favorite: %w", err)
 		}

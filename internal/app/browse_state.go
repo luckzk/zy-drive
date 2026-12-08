@@ -45,6 +45,9 @@ func (a *App) GetBrowseState(ctx context.Context, mountID string) (*BrowseState,
 	if a.DB == nil {
 		return nil, nil
 	}
+	if _, locked, _ := a.vaultLockedState(mountID); locked {
+		return nil, nil // locked vault opens at root, no plaintext path
+	}
 	st, found, err := a.DB.GetBrowseState(mountID)
 	if err != nil {
 		log.Printf("browse-state: get mount=%s: %v", mountID, err)
@@ -59,7 +62,7 @@ func (a *App) GetBrowseState(ctx context.Context, mountID string) (*BrowseState,
 		// mount / trashed on an ID-based one): forget it so
 		// the next switch does not re-validate a dead row.
 		if err := a.DB.DeleteBrowseState(mountID); err != nil {
-			log.Printf("browse-state: delete gone mount=%s ref=%s: %v", mountID, st.Ref, err)
+			log.Printf("browse-state: delete gone mount=%s ref=%s: %v", mountID, logRef(mountID, st.Ref), err)
 		}
 		return nil, nil
 	}
@@ -122,10 +125,11 @@ func (a *App) SetBrowseState(ctx context.Context, mountID, ref, path string) err
 	if a.DB == nil {
 		return fmt.Errorf("app: 本地数据库不可用")
 	}
-	h, ok := a.Mount(mountID)
-	if !ok {
-		return fmt.Errorf("app: unknown mount %q", mountID)
+	mount, err := a.MountByID(mountID)
+	if err != nil {
+		return err
 	}
+	h := MountHandle{Mount: mount}
 	ref = strings.TrimSpace(ref)
 	path = strings.TrimSpace(path)
 	if ref == "" || ref == h.Mount.RootRef {
@@ -140,7 +144,7 @@ func (a *App) SetBrowseState(ctx context.Context, mountID, ref, path string) err
 		path = ref
 	}
 	if err := a.DB.SetBrowseState(mountID, ref, path); err != nil {
-		log.Printf("browse-state: set mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("browse-state: set mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: 保存浏览位置失败，请重试")
 	}
 	return nil

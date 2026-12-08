@@ -1185,7 +1185,7 @@ func TestServiceProgressResumeAndWatchList(t *testing.T) {
 	md.files["ep01.mp4"].mtime = now.Add(time.Hour)
 	md.mu.Unlock()
 	// Re-save a row at 40s, then check the mtime mismatch drops it.
-	if err := savePlaybackProgress(db.SQL, "m1", "ep01.mp4", 40000, 120000, 1000, now, "dir1"); err != nil {
+	if err := savePlaybackProgress(db.SQL, nil, "m1", "ep01.mp4", 40000, 120000, 1000, now, "dir1"); err != nil {
 		t.Fatalf("savePlaybackProgress: %v", err)
 	}
 	info, err = s.ResumeInfo(ctx, "m1", "ep01.mp4")
@@ -1199,7 +1199,7 @@ func TestServiceProgressResumeAndWatchList(t *testing.T) {
 	md.mu.Lock()
 	md.files["ep01.mp4"].mtime = now
 	md.mu.Unlock()
-	if err := savePlaybackProgress(db.SQL, "m1", "ep01.mp4", 115000, 120000, 1000, now, "dir1"); err != nil {
+	if err := savePlaybackProgress(db.SQL, nil, "m1", "ep01.mp4", 115000, 120000, 1000, now, "dir1"); err != nil {
 		t.Fatalf("savePlaybackProgress: %v", err)
 	}
 	info, err = s.ResumeInfo(ctx, "m1", "ep01.mp4")
@@ -1227,10 +1227,10 @@ func TestProgressTableRoundTrip(t *testing.T) {
 	if err := ensurePlaybackProgressTable(db.SQL); err != nil {
 		t.Fatalf("ensurePlaybackProgressTable: %v", err)
 	}
-	if err := savePlaybackProgress(db.SQL, "m1", "a.mp4", 45000, 120000, 777, now, "d1"); err != nil {
+	if err := savePlaybackProgress(db.SQL, nil, "m1", "a.mp4", 45000, 120000, 777, now, "d1"); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	row, err := loadPlaybackProgress(db.SQL, "m1", "a.mp4")
+	row, err := loadPlaybackProgress(db.SQL, nil, "m1", "a.mp4")
 	if err != nil || row == nil {
 		t.Fatalf("load: row=%+v err=%v", row, err)
 	}
@@ -1244,17 +1244,17 @@ func TestProgressTableRoundTrip(t *testing.T) {
 		t.Fatalf("row should not be watched-through")
 	}
 	// Upsert overwrites.
-	if err := savePlaybackProgress(db.SQL, "m1", "a.mp4", 114000, 120000, 777, now, "d1"); err != nil {
+	if err := savePlaybackProgress(db.SQL, nil, "m1", "a.mp4", 114000, 120000, 777, now, "d1"); err != nil {
 		t.Fatalf("save2: %v", err)
 	}
-	row, _ = loadPlaybackProgress(db.SQL, "m1", "a.mp4")
+	row, _ = loadPlaybackProgress(db.SQL, nil, "m1", "a.mp4")
 	if !row.watchedThrough() {
 		t.Fatalf("114s of 120s should be watched-through")
 	}
-	if err := deletePlaybackProgress(db.SQL, "m1", "a.mp4"); err != nil {
+	if err := deletePlaybackProgress(db.SQL, nil, "m1", "a.mp4"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	row, _ = loadPlaybackProgress(db.SQL, "m1", "a.mp4")
+	row, _ = loadPlaybackProgress(db.SQL, nil, "m1", "a.mp4")
 	if row != nil {
 		t.Fatalf("load after delete = %+v, want nil", row)
 	}

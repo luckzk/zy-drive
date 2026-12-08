@@ -74,7 +74,7 @@ type PresignedLink struct {
 func (a *App) ShareLink(ctx context.Context, mountID, ref string) (ShareLink, error) {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		log.Printf("share: ShareLink mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("share: ShareLink mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return ShareLink{}, fmt.Errorf("app: %s", humanCloudError("创建分享链接", providerKindOf(a, mountID), err))
 	}
 	s, ok := p.(storage.Sharer)
@@ -83,7 +83,7 @@ func (a *App) ShareLink(ctx context.Context, mountID, ref string) (ShareLink, er
 	}
 	info, err := s.Share(ctx, ref)
 	if err != nil {
-		log.Printf("share: ShareLink mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("share: ShareLink mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		if strings.Contains(err.Error(), "cannot share a folder") {
 			return ShareLink{}, fmt.Errorf("app: 创建分享链接失败：这个网盘只能分享文件，文件夹不能分享")
 		}
@@ -108,7 +108,7 @@ func (a *App) ShareLink(ctx context.Context, mountID, ref string) (ShareLink, er
 func (a *App) RevokeShare(ctx context.Context, mountID, ref string) error {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		log.Printf("share: RevokeShare mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("share: RevokeShare mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("撤销分享链接", providerKindOf(a, mountID), err))
 	}
 	if _, ok := p.(storage.Sharer); !ok {
@@ -119,7 +119,7 @@ func (a *App) RevokeShare(ctx context.Context, mountID, ref string) error {
 		return fmt.Errorf("app: 这个网盘的分享链接创建后无法从这里撤销，请到该网盘官网的分享管理里删除")
 	}
 	if err := r.RevokeShare(ctx, ref); err != nil {
-		log.Printf("share: RevokeShare mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("share: RevokeShare mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("撤销分享链接", providerKindOf(a, mountID), err))
 	}
 	return nil
@@ -188,7 +188,7 @@ func (a *App) ListShares(ctx context.Context, mountID string) ([]SharedFile, err
 func (a *App) PresignedURL(ctx context.Context, mountID, ref string) (PresignedLink, error) {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		log.Printf("share: PresignedURL mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("share: PresignedURL mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return PresignedLink{}, fmt.Errorf("app: %s", humanCloudError("生成预签名链接", providerKindOf(a, mountID), err))
 	}
 	pr, ok := p.(storage.Presigner)
@@ -196,12 +196,12 @@ func (a *App) PresignedURL(ctx context.Context, mountID, ref string) (PresignedL
 		return PresignedLink{}, fmt.Errorf("app: 这个网盘不支持预签名链接")
 	}
 	if _, err := p.Stat(ctx, ref); err != nil {
-		log.Printf("share: PresignedURL stat mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("share: PresignedURL stat mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return PresignedLink{}, fmt.Errorf("app: %s", humanCloudError("生成预签名链接", providerKindOf(a, mountID), err))
 	}
 	u, exp, err := pr.PresignedURL(ctx, ref)
 	if err != nil {
-		log.Printf("share: PresignedURL mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("share: PresignedURL mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return PresignedLink{}, fmt.Errorf("app: %s", humanCloudError("生成预签名链接", providerKindOf(a, mountID), err))
 	}
 	out := PresignedLink{URL: u}

@@ -48,8 +48,9 @@ func findMpv(customPath string) (string, error) {
 }
 
 // mpvVersionRe parses the first line of `mpv --version`,
-// e.g. "mpv 0.40.0 Copyright © 2000-2025 mpv/MPlayer/mplayer2 projects".
-var mpvVersionRe = regexp.MustCompile(`(?m)^mpv (\d+)\.(\d+)(?:\.(\d+))?`)
+// e.g. "mpv 0.40.0 Copyright ..." or, since 0.42, "mpv v0.42.0 Copyright ..."
+// (the v prefix made detection report a working mpv as not installed).
+var mpvVersionRe = regexp.MustCompile(`(?m)^mpv v?(\d+)\.(\d+)(?:\.(\d+))?`)
 
 func parseMpvVersion(out string) (major, minor int, full string, err error) {
 	m := mpvVersionRe.FindStringSubmatch(out)

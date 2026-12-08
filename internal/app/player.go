@@ -69,22 +69,22 @@ func (a *App) player() *player.Service {
 			return out, nil
 		},
 		Stat: func(ctx context.Context, mountID, ref string) (int64, time.Time, string, error) {
-			h, ok := a.Mount(mountID)
-			if !ok {
-				return 0, time.Time{}, "", fmt.Errorf("app: 未知的网盘 %q", mountID)
+			p, err := a.ProviderFor(mountID)
+			if err != nil {
+				return 0, time.Time{}, "", err
 			}
-			st, err := h.Provider.Stat(ctx, ref)
+			st, err := p.Stat(ctx, ref)
 			if err != nil {
 				return 0, time.Time{}, "", err
 			}
 			return st.Size, st.ModTime, st.Name, nil
 		},
 		OpenRead: func(ctx context.Context, mountID, ref string) (io.ReadCloser, error) {
-			h, ok := a.Mount(mountID)
-			if !ok {
-				return nil, fmt.Errorf("app: 未知的网盘 %q", mountID)
+			p, err := a.ProviderFor(mountID)
+			if err != nil {
+				return nil, err
 			}
-			return h.Provider.OpenRead(ctx, ref)
+			return p.OpenRead(ctx, ref)
 		},
 		// Subtitles go through the preview cache (2 GB LRU,
 		// size+mtime reuse): a sidecar downloaded once is
@@ -113,7 +113,8 @@ func (a *App) player() *player.Service {
 			}
 			return s.PlayerBuiltinOSC
 		},
-		Logf: log.Printf,
+		Logf:          log.Printf,
+		LocalRefCodec: a.playerLocalRefCodec(),
 	}, player.Options{ExtraArgs: mpvExtraArgsFromEnv()})
 	// Prime the mpv cache once, so PlayerState().MpvInstalled
 	// is right from the first poll without spawning

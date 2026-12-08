@@ -70,11 +70,14 @@ export function buildFileContextMenuItems(opts: {
       with a sibling personal mount — "转存到个人云…" shows.
       Optional, defaults to false. */
   canTransferToPersonal?: boolean
+  /** v0.71.0: vault files cannot open in a system app (that
+      would land plaintext on disk) — items show disabled. */
+  canSystemOpen?: boolean
   /** OS-appropriate "show in file manager" wording (PreviewPane.revealLabel()); passed in so the builder stays pure. */
   revealLabel: string
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, revealLabel, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, revealLabel, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -128,8 +131,13 @@ export function buildFileContextMenuItems(opts: {
   }
   if (single && !single.isDir) {
     items.push('sep')
-    items.push({ label: revealLabel, onClick: a.reveal })
-    items.push({ label: '用系统应用打开', onClick: a.systemOpen })
+    if (canSystemOpen === false) {
+      items.push({ label: revealLabel, disabled: true, hint: '保险库文件不能用系统应用打开', onClick: a.reveal })
+      items.push({ label: '用系统应用打开', disabled: true, hint: '保险库文件不能用系统应用打开', onClick: a.systemOpen })
+    } else {
+      items.push({ label: revealLabel, onClick: a.reveal })
+      items.push({ label: '用系统应用打开', onClick: a.systemOpen })
+    }
   }
   if (single) {
     items.push('sep')

@@ -72,7 +72,7 @@ export default function RecentsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadNonce])
 
-  const mountName = (mountId: string) => mounts.find((m) => m.id === mountId)?.displayName ?? '未知网盘'
+  const mountName = (item: RecentItem) => item.locked ? `保险库「${item.vaultName ?? ''}」` : mounts.find((m) => m.id === item.mountId)?.displayName ?? '未知网盘'
   const hasInvalid = useMemo(() => (items ?? []).some((x) => !x.valid), [items])
 
   const cleanupInvalid = async () => {
@@ -146,6 +146,10 @@ export default function RecentsPage({
                     className={item.valid ? undefined : 'gone'}
                     style={{ cursor: item.valid ? 'pointer' : 'default' }}
                     onClick={() => {
+                      if (item.locked) {
+                        onToast(`保险库「${item.vaultName ?? ''}」已锁定，请先在左侧保险库分组解锁。`)
+                        return
+                      }
                       if (item.valid) onLocate(target, true)
                     }}
                   >
@@ -155,18 +159,19 @@ export default function RecentsPage({
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.name}>
                           {item.name}
                         </span>
+                        {item.locked && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>已锁定，解锁后显示</span>}
                         {!item.valid && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>原文件已不在</span>}
                       </span>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      <span className="badge">{mountName(item.mountId)}</span>
+                      <span className="badge">{mountName(item)}</span>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }} title={formatTime(item.lastOpenedAt)}>
                       {formatRelativeTime(item.lastOpenedAt)}
                     </td>
                     <td className="num">{item.isDir ? '—' : formatSize(item.size)}</td>
                     <td style={{ whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
-                      {item.valid && (
+                      {item.valid && !item.locked && (
                         <>
                           <button className="icon-btn" title="打开" aria-label="打开" onClick={() => onLocate(target, true)}>
                             <IconOpenExternal size={18} />

@@ -56,7 +56,7 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 	res := newFileOpResult()
 	for _, ref := range refs {
 		if err := p.Delete(ctx, ref); err != nil {
-			log.Printf("delete: mount=%s ref=%s: %v", mountID, ref, err)
+			log.Printf("delete: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("删除", providerKindOf(a, mountID), err)})
 			continue
 		}
@@ -67,7 +67,7 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 		// itself already succeeded.
 		if a.DB != nil {
 			if err := a.DB.DeleteIndexedNode(mountID, ref); err != nil {
-				log.Printf("delete: mount=%s ref=%s: clear search index: %v", mountID, ref, err)
+				log.Printf("delete: mount=%s ref=%s: clear search index: %v", mountID, logRef(mountID, ref), err)
 			}
 		}
 		res.Done = append(res.Done, ref)
@@ -109,7 +109,7 @@ func (a *App) RenameNode(ctx context.Context, mountID, srcRef, newName string) (
 	if err := p.Rename(ctx, srcRef, dst); err != nil {
 		// Human sentence to the frontend (mygo Bind error);
 		// raw error stays in the backend log.
-		log.Printf("rename: mount=%s src=%s dst=%s: %v", mountID, srcRef, dst, err)
+		log.Printf("rename: mount=%s src=%s dst=%s: %v", mountID, logRef(mountID, srcRef), logRef(mountID, dst), err)
 		return "", fmt.Errorf("app: %s", humanCloudError("重命名", providerKindOf(a, mountID), err))
 	}
 	// S8: the old path must stop matching local search at once
@@ -117,7 +117,7 @@ func (a *App) RenameNode(ctx context.Context, mountID, srcRef, newName string) (
 	// Best-effort: the rename itself already succeeded.
 	if a.DB != nil {
 		if err := a.DB.DeleteIndexedNode(mountID, srcRef); err != nil {
-			log.Printf("rename: mount=%s src=%s: clear search index: %v", mountID, srcRef, err)
+			log.Printf("rename: mount=%s src=%s: clear search index: %v", mountID, logRef(mountID, srcRef), err)
 		}
 	}
 	// v0.32.0 recents: a rename is a user touch. Best-effort:
@@ -174,7 +174,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 				continue
 			}
 			if err := src.Rename(ctx, ref, dst); err != nil {
-				log.Printf("move: mount=%s src=%s dst=%s: %v", srcMount, ref, dst, err)
+				log.Printf("move: mount=%s src=%s dst=%s: %v", srcMount, logRef(srcMount, ref), logRef(dstMount, dst), err)
 				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("移动", providerKindOf(a, srcMount), err)})
 				continue
 			}
@@ -184,7 +184,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 			// already succeeded.
 			if a.DB != nil {
 				if err := a.DB.DeleteIndexedNode(srcMount, ref); err != nil {
-					log.Printf("move: mount=%s src=%s: clear search index: %v", srcMount, ref, err)
+					log.Printf("move: mount=%s src=%s: clear search index: %v", srcMount, logRef(srcMount, ref), err)
 				}
 			}
 			res.Done = append(res.Done, ref)
@@ -219,14 +219,14 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 		}
 		dstDir := joinRef(dstRef, node.Name)
 		if err := dst.Mkdir(ctx, dstDir); err != nil {
-			log.Printf("move: mount=%s ref=%s: %v", dstMount, dstDir, err)
+			log.Printf("move: mount=%s ref=%s: %v", dstMount, logRef(dstMount, dstDir), err)
 			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("移动", providerKindOf(a, dstMount), err)})
 			continue
 		}
 		if err := src.Delete(ctx, ref); err != nil {
 			// The human sentence already says the source is
 			// still there; the raw error stays in the log.
-			log.Printf("move: mount=%s ref=%s: delete source failed: %v", srcMount, ref, err)
+			log.Printf("move: mount=%s ref=%s: delete source failed: %v", srcMount, logRef(srcMount, ref), err)
 			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: "目标文件夹已建好，但删除源文件夹失败（源文件夹还在），请稍后重试"})
 			continue
 		}
@@ -238,7 +238,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 		// and that path has no index hook yet.)
 		if a.DB != nil {
 			if err := a.DB.DeleteIndexedNode(srcMount, ref); err != nil {
-				log.Printf("move: mount=%s src=%s: clear search index: %v", srcMount, ref, err)
+				log.Printf("move: mount=%s src=%s: clear search index: %v", srcMount, logRef(srcMount, ref), err)
 			}
 		}
 		res.Done = append(res.Done, ref)

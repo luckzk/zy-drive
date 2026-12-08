@@ -38,6 +38,7 @@ import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
 import { DesignCoverBig, stripExt } from './musicShared'
 import type { ToastAction } from './Toasts'
+import { isVaultMountId } from '../lib/vault'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
 
 // Failure panel: reason + Download + system-open (+ retry when
@@ -433,16 +434,18 @@ export default function PreviewOverlay({
             <IconPlay size={18} />
           </button>
         )}
-        <button
-          type="button"
-          className="preview-icon-btn"
-          aria-label="用系统应用打开"
-          title="用系统应用打开"
-          disabled={busy}
-          onClick={() => void handleSystemOpen()}
-        >
-          <IconOpenExternal size={18} />
-        </button>
+        {!isVaultMountId(mount.id) && (
+          <button
+            type="button"
+            className="preview-icon-btn"
+            aria-label="用系统应用打开"
+            title="用系统应用打开"
+            disabled={busy}
+            onClick={() => void handleSystemOpen()}
+          >
+            <IconOpenExternal size={18} />
+          </button>
+        )}
         <button type="button" className="preview-icon-btn" aria-label="关闭预览" title="关闭 (Esc)" onClick={requestClose}>
           <IconXLine size={18} />
         </button>

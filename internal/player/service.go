@@ -1602,7 +1602,7 @@ func (s *Service) ResumeInfo(ctx context.Context, mountID, ref string) (*PlayerR
 	if s.deps.DB == nil {
 		return nil, nil
 	}
-	row, err := loadPlaybackProgress(s.deps.DB, mountID, ref)
+	row, err := loadPlaybackProgress(s.deps.DB, s.deps.LocalRefCodec, mountID, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1617,7 +1617,7 @@ func (s *Service) ResumeInfo(ctx context.Context, mountID, ref string) (*PlayerR
 		return nil, fmt.Errorf("断点续播：找不到这个文件了：%v", err)
 	}
 	if size != row.Size || !mtime.Equal(row.Mtime) {
-		_ = deletePlaybackProgress(s.deps.DB, mountID, ref)
+		_ = deletePlaybackProgress(s.deps.DB, s.deps.LocalRefCodec, mountID, ref)
 		return nil, nil
 	}
 	// The resume bar depends on the kind (design §8): audio
@@ -1642,7 +1642,7 @@ func (s *Service) WatchList() ([]PlayerWatchItem, error) {
 	if s.deps.DB == nil || s.deps.Stat == nil {
 		return nil, nil
 	}
-	rows, err := listPlaybackProgress(s.deps.DB)
+	rows, err := listPlaybackProgress(s.deps.DB, s.deps.LocalRefCodec)
 	if err != nil {
 		return nil, err
 	}
@@ -1653,7 +1653,7 @@ func (s *Service) WatchList() ([]PlayerWatchItem, error) {
 			continue
 		}
 		if size != row.Size || !mtime.Equal(row.Mtime) {
-			_ = deletePlaybackProgress(s.deps.DB, row.MountID, row.Ref)
+			_ = deletePlaybackProgress(s.deps.DB, s.deps.LocalRefCodec, row.MountID, row.Ref)
 			continue
 		}
 		if !row.resumableKind(resumeKind(name)) {
@@ -1693,10 +1693,10 @@ func (s *Service) saveProgress() {
 		return
 	}
 	if dur > 0 && pos >= dur*0.95 {
-		_ = deletePlaybackProgress(s.deps.DB, mountID, ref)
+		_ = deletePlaybackProgress(s.deps.DB, s.deps.LocalRefCodec, mountID, ref)
 		return
 	}
-	_ = savePlaybackProgress(s.deps.DB, mountID, ref,
+	_ = savePlaybackProgress(s.deps.DB, s.deps.LocalRefCodec, mountID, ref,
 		int64(pos*1000), int64(dur*1000), size, mtime, dirRef)
 }
 

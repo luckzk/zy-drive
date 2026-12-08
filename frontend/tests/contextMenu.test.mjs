@@ -263,3 +263,17 @@ test('GPG: no encrypted file, no 解密下载 item', () => {
   })
   assert.ok(!labels(items).includes('解密下载'))
 })
+
+test('vault file: system-open items disabled with reason (v0.71.0)', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    canSystemOpen: false,
+    targets: [{ ref: 'a.txt', name: 'a.txt', isDir: false }],
+  })
+  const sys = items.find((it) => it !== 'sep' && it.label === '用系统应用打开')
+  assert.ok(sys, 'menu lacks 用系统应用打开')
+  assert.equal(sys.disabled, true)
+  assert.match(sys.hint, /保险库/)
+  const reveal = items.find((it) => it !== 'sep' && it.label === '在 Finder 中显示')
+  assert.equal(reveal.disabled, true)
+})

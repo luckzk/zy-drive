@@ -39,9 +39,23 @@ type Recent struct {
 
 // RecordRecent upserts one recent row: a file touched again
 // keeps its row and moves to the top (last_opened_at = now).
+// recentPayload is the sealed form of a vault recent row
+// (v0.71.0): stored in the name column; ref holds the token.
+type recentPayload struct {
+	Ref  string `json:"ref"`
+	Name string `json:"name"`
+}
+
 func (db *DB) RecordRecent(mountID, ref, name string, kind RecentKind, size int64, isDir bool) error {
 	if mountID == "" || ref == "" {
 		return fmt.Errorf("cache: recent needs a mount and a ref")
+	}
+	if db.vaultMount(mountID) {
+		sealed, err := db.sealPayload(mountID, recentPayload{Ref: ref, Name: name})
+		if err != nil {
+			return fmt.Errorf("cache: seal recent: %w", err)
+		}
+		ref, name = db.refToken(mountID, ref), sealed
 	}
 	if kind == "" {
 		kind = RecentOpen
@@ -81,6 +95,14 @@ func (db *DB) ListRecents(limit int) ([]Recent, error) {
 		if err := rows.Scan(&r.MountID, &r.Ref, &r.Name, &kind, &r.Size, &isDir, &openedAt); err != nil {
 			return nil, fmt.Errorf("cache: list recents: %w", err)
 		}
+		if db.vaultMount(r.MountID) {
+			var payload recentPayload
+			if ok, err := db.openPayload(r.MountID, r.Name, &payload); err != nil {
+				return nil, err
+			} else if ok {
+				r.Ref, r.Name = payload.Ref, payload.Name
+			}
+		}
 		r.Kind = RecentKind(kind)
 		r.IsDir = isDir != 0
 		if t, err := time.Parse(time.RFC3339Nano, openedAt); err == nil {
@@ -116,7 +138,7 @@ func (db *DB) DeleteRecents(rows []Recent) (int, error) {
 	defer stmt.Close()
 	n := 0
 	for _, r := range rows {
-		res, err := stmt.Exec(r.MountID, r.Ref)
+		res, err := stmt.Exec(r.MountID, db.refToken(r.MountID, r.Ref))
 		if err != nil {
 			return 0, fmt.Errorf("cache: delete recent: %w", err)
 		}

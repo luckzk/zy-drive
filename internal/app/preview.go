@@ -83,7 +83,7 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 		// Human sentence to the frontend (mygo Bind error, the
 		// "app:" prefix is stripped by friendlyError); raw
 		// error stays in the backend log.
-		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	if st.IsDir {
@@ -101,7 +101,7 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 	}
 	tok, err := a.previewProxy().mint(h.Provider, a.transferLimiter, ref, st.Size, mime)
 	if err != nil {
-		log.Printf("preview: mount=%s ref=%s: mint failed: %v", mountID, ref, err)
+		log.Printf("preview: mount=%s ref=%s: mint failed: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	return &PreviewURLResult{URL: previewSchemeBase + tok, Kind: "proxy", Mime: mime, Size: st.Size}, nil
@@ -126,7 +126,7 @@ func (a *App) PlaybackURL(ctx context.Context, mountID, ref string) (url, token 
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
-		log.Printf("playback: mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("playback: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return "", "", fmt.Errorf("app: %s", humanCloudError("播放", providerKindOf(a, mountID), err))
 	}
 	if st.IsDir {
@@ -138,7 +138,7 @@ func (a *App) PlaybackURL(ctx context.Context, mountID, ref string) (url, token 
 	}
 	tok, err := a.previewProxy().mintPlayback(h.Provider, a.transferLimiter, ref, st.Size, mime)
 	if err != nil {
-		log.Printf("playback: mount=%s ref=%s: mint failed: %v", mountID, ref, err)
+		log.Printf("playback: mount=%s ref=%s: mint failed: %v", mountID, logRef(mountID, ref), err)
 		return "", "", fmt.Errorf("app: %s", humanCloudError("播放", providerKindOf(a, mountID), err))
 	}
 	return previewSchemeBase + tok, tok, nil
@@ -163,7 +163,7 @@ func (a *App) PreviewText(ctx context.Context, mountID, ref string) (*PreviewTex
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
-		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	if st.IsDir {
@@ -171,13 +171,13 @@ func (a *App) PreviewText(ctx context.Context, mountID, ref string) (*PreviewTex
 	}
 	rc, err := h.Provider.OpenRead(ctx, ref)
 	if err != nil {
-		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	defer rc.Close()
 	data, err := io.ReadAll(io.LimitReader(rc, previewTextLimit+1))
 	if err != nil {
-		log.Printf("preview: mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("preview: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	truncated := len(data) > previewTextLimit

@@ -192,11 +192,11 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var err error
 			rc, err = rr.OpenReadRange(r.Context(), t.ref, start, end-start+1)
 			if err != nil {
-				log.Printf("preview: ref=%s: ranged read failed (%v), falling back to discard", t.ref, err)
+				log.Printf("preview: ranged read failed (%v), falling back to discard", err)
 				rc = nil
 			}
 		} else {
-			log.Printf("preview: ref=%s: provider has no ranged reads, discarding %d bytes", t.ref, start)
+			log.Printf("preview: provider has no ranged reads, discarding %d bytes", start)
 		}
 	}
 	if rc == nil {

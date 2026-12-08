@@ -31,8 +31,15 @@ func (db *DB) SetBrowseState(mountID, ref, path string) error {
 	if mountID == "" || ref == "" {
 		return fmt.Errorf("cache: browse state needs a mount and a ref")
 	}
+	var err error
+	if ref, err = db.sealField(mountID, ref); err != nil {
+		return fmt.Errorf("cache: seal browse state: %w", err)
+	}
+	if path, err = db.sealField(mountID, path); err != nil {
+		return fmt.Errorf("cache: seal browse state: %w", err)
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := db.SQL.Exec(`INSERT INTO browse_state
+	_, err = db.SQL.Exec(`INSERT INTO browse_state
 		(mount_id, ref, path, updated_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(mount_id) DO UPDATE SET
@@ -59,6 +66,12 @@ func (db *DB) GetBrowseState(mountID string) (BrowseState, bool, error) {
 		return BrowseState{}, false, fmt.Errorf("cache: get browse state: %w", err)
 	}
 	st.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
+	if st.Ref, err = db.openField(mountID, st.Ref); err != nil {
+		return BrowseState{}, false, err
+	}
+	if st.Path, err = db.openField(mountID, st.Path); err != nil {
+		return BrowseState{}, false, err
+	}
 	return st, true, nil
 }
 

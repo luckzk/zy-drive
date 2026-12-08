@@ -56,7 +56,7 @@ export default function FavoritesPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadNonce])
 
-  const mountName = (mountId: string) => mounts.find((m) => m.id === mountId)?.displayName ?? '未知网盘'
+  const mountName = (item: FavoriteItem) => item.locked ? `保险库「${item.vaultName ?? ''}」` : mounts.find((m) => m.id === item.mountId)?.displayName ?? '未知网盘'
   const hasInvalid = useMemo(() => (items ?? []).some((x) => !x.valid), [items])
 
   const removeOne = async (item: FavoriteItem) => {
@@ -145,6 +145,10 @@ export default function FavoritesPage({
                     className={item.valid ? undefined : 'gone'}
                     style={{ cursor: item.valid ? 'pointer' : 'default' }}
                     onClick={() => {
+                      if (item.locked) {
+                        onToast(`保险库「${item.vaultName ?? ''}」已锁定，请先在左侧保险库分组解锁。`)
+                        return
+                      }
                       // v0.53.0：点行打开文件（与最近页一致），
                       // 不再跳到所在目录。
                       if (item.valid) onLocate({ mountId: item.mountId, ref: item.ref, path: item.path, isDir: item.isDir }, true)
@@ -156,24 +160,27 @@ export default function FavoritesPage({
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.name}>
                           {item.name}
                         </span>
+                        {item.locked && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>已锁定，解锁后显示</span>}
                         {!item.valid && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>原文件已不在</span>}
                       </span>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      <span className="badge">{mountName(item.mountId)}</span>
+                      <span className="badge">{mountName(item)}</span>
                     </td>
                     <td style={{ maxWidth: 0 }}>
                       <span
                         className="muted"
                         style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        title={parentDirOf(item.path)}
+                        title={item.locked ? '—' : parentDirOf(item.path)}
                       >
-                        {parentDirOf(item.path)}
+                        {item.locked ? '—' : parentDirOf(item.path)}
                       </span>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>{formatTime(item.addedAt)}</td>
                     <td style={{ whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
-                      {item.valid ? (
+                      {item.locked ? (
+                        <StarButton faved onToggle={() => void removeOne(item)} />
+                      ) : item.valid ? (
                         <>
                           <StarButton faved onToggle={() => void removeOne(item)} />{' '}
                           <button

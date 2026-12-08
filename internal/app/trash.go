@@ -82,7 +82,7 @@ func (a *App) ListTrash(ctx context.Context, mountID string) ([]TrashItem, error
 func (a *App) RestoreTrash(ctx context.Context, mountID, ref string) (RestoreResult, error) {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		log.Printf("trash: RestoreTrash mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("trash: RestoreTrash mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return RestoreResult{}, fmt.Errorf("app: %s", humanCloudError("恢复文件", providerKindOf(a, mountID), err))
 	}
 	l, ok := p.(storage.TrashLister)
@@ -91,7 +91,7 @@ func (a *App) RestoreTrash(ctx context.Context, mountID, ref string) (RestoreRes
 	}
 	toRoot, err := l.RestoreTrash(ctx, ref)
 	if err != nil {
-		log.Printf("trash: RestoreTrash mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("trash: RestoreTrash mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return RestoreResult{}, fmt.Errorf("app: %s", humanCloudError("恢复文件", providerKindOf(a, mountID), err))
 	}
 	// The restored node is indexed again when its parent is next
@@ -127,7 +127,7 @@ func (a *App) EmptyTrash(ctx context.Context, mountID string) (int, error) {
 func (a *App) DeleteTrashForever(ctx context.Context, mountID, ref string) error {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		log.Printf("trash: DeleteTrashForever mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("trash: DeleteTrashForever mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("永久删除", providerKindOf(a, mountID), err))
 	}
 	l, ok := p.(storage.TrashLister)
@@ -135,7 +135,7 @@ func (a *App) DeleteTrashForever(ctx context.Context, mountID, ref string) error
 		return fmt.Errorf("app: 这个网盘不支持查看回收站")
 	}
 	if err := l.DeleteTrashForever(ctx, ref); err != nil {
-		log.Printf("trash: DeleteTrashForever mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("trash: DeleteTrashForever mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("永久删除", providerKindOf(a, mountID), err))
 	}
 	return nil

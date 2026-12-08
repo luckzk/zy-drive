@@ -714,13 +714,13 @@ func (a *App) InspectGPG(mountID, ref string) (*GPGInspectResult, error) {
 	} else {
 		head, err = a.gpgReadHead(context.Background(), mountID, ref)
 		if err != nil {
-			log.Printf("gpg: inspect mount=%s ref=%s: %v", mountID, ref, err)
+			log.Printf("gpg: inspect mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			return nil, fmt.Errorf("app: %s", humanCloudError("读取文件头", providerKindOf(a, mountID), err))
 		}
 	}
 	res, _, err := gpgInspectFromHead(a, head)
 	if err != nil {
-		log.Printf("gpg: inspect parse mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("gpg: inspect parse mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: 这个文件不是 GPG 加密文件，或文件头已损坏")
 	}
 	return res, nil
@@ -916,7 +916,7 @@ func (a *App) DecryptDownload(mountID string, items []GPGDecryptItem, destDir st
 		}
 		inspect, matched, err := gpgInspectFromHead(a, head)
 		if err != nil {
-			log.Printf("gpg: decrypt-download inspect ref=%s: %v", item.Ref, err)
+			log.Printf("gpg: decrypt-download inspect mount=%s ref=%s: %v", mountID, logRef(mountID, item.Ref), err)
 			skip("文件损坏或不是 GPG 文件")
 			continue
 		}

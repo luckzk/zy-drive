@@ -30,7 +30,7 @@ import (
 func (a *App) ListVersions(ctx context.Context, mountID, ref string) ([]domain.Node, error) {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		log.Printf("versions: ListVersions mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("versions: ListVersions mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("读历史版本", providerKindOf(a, mountID), err))
 	}
 	v, ok := p.(storage.Versioner)
@@ -39,7 +39,7 @@ func (a *App) ListVersions(ctx context.Context, mountID, ref string) ([]domain.N
 	}
 	vs, err := v.Versions(ctx, ref)
 	if err != nil {
-		log.Printf("versions: ListVersions mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("versions: ListVersions mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("读历史版本", providerKindOf(a, mountID), err))
 	}
 	if vs == nil {
@@ -58,7 +58,7 @@ func (a *App) RestoreVersion(ctx context.Context, mountID, ref, versionID string
 	}
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
-		log.Printf("versions: RestoreVersion mount=%s ref=%s version=%s: %v", mountID, ref, versionID, err)
+		log.Printf("versions: RestoreVersion mount=%s ref=%s version=%s: %v", mountID, logRef(mountID, ref), versionID, err)
 		return fmt.Errorf("app: %s", humanCloudError("恢复历史版本", providerKindOf(a, mountID), err))
 	}
 	v, ok := p.(storage.Versioner)
@@ -66,7 +66,7 @@ func (a *App) RestoreVersion(ctx context.Context, mountID, ref, versionID string
 		return fmt.Errorf("app: 这个网盘不支持历史版本")
 	}
 	if err := v.Restore(ctx, ref, versionID); err != nil {
-		log.Printf("versions: RestoreVersion mount=%s ref=%s version=%s: %v", mountID, ref, versionID, err)
+		log.Printf("versions: RestoreVersion mount=%s ref=%s version=%s: %v", mountID, logRef(mountID, ref), versionID, err)
 		if strings.Contains(err.Error(), "Google-native") {
 			return fmt.Errorf("app: 恢复历史版本失败：这是 Google 原生文档（文档/表格/幻灯片），没有可下载的文件内容，无法这样恢复版本")
 		}

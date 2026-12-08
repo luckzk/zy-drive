@@ -27,6 +27,7 @@ import { formatSize } from '../lib/format'
 import { extOf, renderMarkdownSafe, tierOf, usePreviewSource } from './previewShared'
 import { DesignCoverMini, stripExt } from './musicShared'
 import { Skeleton } from './motion'
+import { isVaultMountId } from '../lib/vault'
 
 // revealLabel is the OS-appropriate wording for "show in the
 // system file manager": the desktop runs on the user's machine,
@@ -121,7 +122,9 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
     }
   }
 
-  const systemButtons = (
+  const systemButtons = isVaultMountId(mountID) ? (
+    <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>保险库文件不能用系统应用打开，请用应用内预览，或先下载到本地再打开。</p>
+  ) : (
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
       <button className="btn btn-sm" disabled={opening} onClick={() => void openSystem()}>
         {opening ? '打开中…' : '用系统应用打开'}

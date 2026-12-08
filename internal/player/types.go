@@ -56,6 +56,18 @@ type Deps struct {
 	// instead of the ZyDrive Lua script.
 	UseBuiltinOSC func() bool
 	Logf          func(format string, args ...any)
+	// LocalRefCodec seals vault-mount playback refs at rest
+	// (v0.71.0). Nil = store plaintext (tests / non-vault).
+	LocalRefCodec *LocalRefCodec
+}
+
+// LocalRefCodec transforms playback_progress refs for vault
+// mounts: Seal returns the stored (ref, dirRef) pair, Open
+// reverses it, Token maps a plaintext ref to its stored key.
+type LocalRefCodec struct {
+	Seal  func(mountID, ref, dirRef string) (string, string, error)
+	Open  func(mountID, storedRef, storedDirRef string) (string, string, error)
+	Token func(mountID, ref string) string
 }
 
 // Options tunes a Service. Only NewWithOptions takes it; New

@@ -210,7 +210,7 @@ func TestRealMpvPlaySeekPauseNext(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 	waitState(t, s, 5*time.Second, "inactive", func(st PlayerState) bool { return !st.Active })
-	row, err := loadPlaybackProgress(db.SQL, "m1", "test-ep02.mp4")
+	row, err := loadPlaybackProgress(db.SQL, nil, "m1", "test-ep02.mp4")
 	if err != nil {
 		t.Fatalf("loadPlaybackProgress: %v", err)
 	}
@@ -356,7 +356,7 @@ func TestRealMpvAudio(t *testing.T) {
 	if info.Position < 29 || info.Position > 33 {
 		t.Fatalf("ResumeInfo.Position = %v, want ~30", info.Position)
 	}
-	row, err := loadPlaybackProgress(db.SQL, "m1", "test-song01.mp3")
+	row, err := loadPlaybackProgress(db.SQL, nil, "m1", "test-song01.mp3")
 	if err != nil {
 		t.Fatalf("loadPlaybackProgress: %v", err)
 	}
