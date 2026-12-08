@@ -149,3 +149,39 @@ func (a *App) SetBrowseState(ctx context.Context, mountID, ref, path string) err
 	}
 	return nil
 }
+
+// lastActiveMountKey stores which regular mount was last being
+// browsed, so a restart reopens that mount (and, via its
+// browse_state row, its last folder) instead of always the
+// first mount in the list. Per-mount folder memory alone was
+// not enough: the active mount itself was never persisted.
+const lastActiveMountKey = "browse.last_mount_id"
+
+// GetLastActiveMount returns the last browsed regular mount id,
+// or "" when none was recorded (or it no longer exists).
+func (a *App) GetLastActiveMount() (string, error) {
+	if a.DB == nil {
+		return "", nil
+	}
+	id, ok, err := a.DB.GetSetting(lastActiveMountKey)
+	if err != nil || !ok || id == "" {
+		return "", err
+	}
+	if _, err := a.MountByID(id); err != nil {
+		return "", nil // mount deleted since; caller falls back
+	}
+	return id, nil
+}
+
+// SetLastActiveMount records the mount being browsed. Vault
+// mounts are not recorded: a locked vault must fall back to a
+// regular mount on restart, never reopen into the vault.
+func (a *App) SetLastActiveMount(mountID string) error {
+	if a.DB == nil || mountID == "" || strings.HasPrefix(mountID, "vault:") {
+		return nil
+	}
+	if _, err := a.MountByID(mountID); err != nil {
+		return err
+	}
+	return a.DB.SetSetting(lastActiveMountKey, mountID)
+}

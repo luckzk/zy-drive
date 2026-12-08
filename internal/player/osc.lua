@@ -588,207 +588,124 @@ local function short_track_label(list, id)
     return ""
 end
 
--- 控制条按钮表（顺序与原型 v3 一致）。pill 宽固定（见 build_buttons 内注释）。
-local function build_buttons()
-    local btns = {}
-    -- pill 固定宽：按最长文案预留，状态变化不改宽，整条不回流（见 #12）。
-    -- 循环/倍速/A-B/定时按最长文案量；字幕/音轨按截断上限量。
-    local LOOP_W = round(text_width("循环 · 全部", 13)) + 20
-    local AB_W = round(text_width("A-B 12:34:56–12:34:56", 13)) + 20
-    local SPEED_W = round(text_width("1.25x", 13)) + 20
-    local TIMER_W = round(math.max(text_width("定时 · 本集 ▾", 13),
-                                   text_width("定时 · 180分 ▾", 13))) + 20
-    local SUB_W, AUDIO_W = 170, 150  -- = 截断上限 150/130 + 两侧各 10px
-    local function pill(id, label, on, fixed_w)
-        btns[#btns + 1] = { id = id, label = label, on = on or false,
-                            w = fixed_w or round(text_width(label, 13)) + 20,
-                            kind = "btn", pill = true }
-    end
-    local function icon(id, label, on)
-        btns[#btns + 1] = { id = id, label = label, on = on or false,
-                            w = 32, kind = "btn" }
-    end
-    btns[#btns + 1] = { id = "play", label = S.paused and "▶" or "❚❚",
-                        on = false, w = 40, kind = "btn" }
-    icon("prev", "|◀")
-    icon("next", "▶|")
-    pill("skip", "跳过片头")
-    local loop_label = S.loop == "all" and "循环 · 全部"
-        or S.loop == "one" and "循环 · 单个" or "循环 · 关"
-    pill("loop", loop_label, S.loop ~= "off", LOOP_W)
-    local ab_label = "A-B 循环"
-    if S.ab_a ~= nil and S.ab_b == nil then
-        ab_label = "A 点 " .. fmt_time(S.ab_a) .. " · 设 B"
-    elseif S.ab_a ~= nil and S.ab_b ~= nil then
-        ab_label = "A-B " .. fmt_time(S.ab_a) .. "–" .. fmt_time(S.ab_b)
-    end
-    pill("ab", ab_label, S.ab_a ~= nil and S.ab_b ~= nil, AB_W)
-    pill("frame", "逐帧")
-    pill("speed", speed_label(S.speed), false, SPEED_W)
-    icon("mute", (S.mute or S.volume == 0) and "♪✕" or "♪")
-    btns[#btns + 1] = { id = "vol", label = "", w = 60, kind = "vol" }
-    btns[#btns + 1] = { id = "voltxt", label = math.floor(S.volume + 0.5) .. "%",
-                        w = 38, kind = "text" }
-    local sub_name = S.sid == "no" and "关闭"
-        or short_track_label(S.tracks_sub, S.sid)
-    if sub_name == "" then sub_name = "字幕 " .. S.sid end
-    local sub_label = "字幕 · " .. sub_name
-    if S.secondary_sid ~= "no" then
-        local s2 = short_track_label(S.tracks_sub, S.secondary_sid)
-        if s2 ~= "" then sub_label = sub_label .. " + " .. s2 end
-    end
-    pill("sub", truncate(sub_label, 150, 13), false, SUB_W)
-    local au_name = S.aid == "no" and "关闭"
-        or short_track_label(S.tracks_audio, S.aid)
-    if au_name == "" and S.aid ~= "no" then au_name = "音轨 " .. S.aid end
-    pill("audio", truncate("音轨 · " .. au_name, 130, 13), false, AUDIO_W)
-    pill("video", "画面 ▾")
-    if #S.chapters > 0 then pill("chapter", "章节 ▾") end
-    icon("list", "☰", S.drawer)
-    icon("shot", "◎")
-    pill("top", "置顶", S.ontop)
-    local timer_label = "定时 ▾"
-    if S.timer == "episode" then timer_label = "定时 · 本集 ▾"
-    elseif S.timer ~= "off" then
-        local left = S.timer_left or parse_seconds(S.timer)
-        if left then timer_label = "定时 · " .. math.ceil(left / 60) .. "分 ▾"
-        else timer_label = "定时 · 开 ▾" end
-    end
-    pill("timer", timer_label, S.timer ~= "off", TIMER_W)
-    icon("info", "i")
-    icon("fs", "▣", S.fullscreen)
-    icon("close", "✕")
-    return btns
+-- 控制条（v0.72.0 按参考图重排）：底部悬浮的半透明深色圆角条。
+-- 主条只留标题/副标题、时间、细进度条、播放/暂停、±10 秒、
+-- 音量、字幕、全屏、更多（⋮）；其余功能全部收进「更多」菜单
+-- （build_menu 的 "more"），不丢功能。ASS 画不了真毛玻璃模糊，
+-- 用深色半透明 + 细描边近似。
+local function bar_title()
+    local t = getp("media-title", nil) or getp("filename", nil) or ""
+    -- 代理 URL 时 media-title 可能是长 URL，只留最后一段。
+    if t:match("^https?://") then t = t:match("([^/]+)$") or t end
+    return t
 end
 
--- 把按钮按可用宽度折成若干行；返回 { rows, row_h, total_h }。
-local function wrap_buttons(btns, avail_w)
-    local rows, cur, cur_w = {}, {}, 0
-    for _, b in ipairs(btns) do
-        if cur_w > 0 and cur_w + 4 + b.w > avail_w then
-            rows[#rows + 1] = cur
-            cur, cur_w = {}, 0
-        end
-        cur[#cur + 1] = b
-        cur_w = cur_w + (cur_w > 0 and 4 or 0) + b.w
+local function bar_subtitle()
+    if #S.playlist > 1 then
+        return string.format("第 %d / %d 个",
+            (S.playlist_pos or 0) + 1, #S.playlist)
     end
-    if #cur > 0 then rows[#rows + 1] = cur end
-    return rows
+    if S.buffered_end ~= nil and S.duration ~= nil
+        and S.buffered_end < S.duration then
+        return "已缓冲 " .. fmt_time(S.buffered_end)
+    end
+    return ""
 end
 
 local function render_bar(ass, w, h)
-    local margin = 16
-    local btns = build_buttons()
-    local rows = wrap_buttons(btns, w - margin * 2)
-    local row_h = 34
-    local seek_h = 26
-    local bar_h = 10 + seek_h + #rows * (row_h + 4) + 8
-    local bar_top = h - bar_h
+    local margin = 18          -- 条与窗口边缘的距离（悬浮感）
+    local pad = 18             -- 条内边距
+    local bar_x0, bar_x1 = margin, w - margin
+    local title_h, seek_h, btn_h = 40, 22, 40
+    local bar_h = pad + title_h + seek_h + btn_h + pad - 8
+    local bar_y1 = h - margin
+    local bar_top = bar_y1 - bar_h
     if bar_top < 0 then bar_top = 0 end
+    local inner_x0, inner_x1 = bar_x0 + pad, bar_x1 - pad
 
-    -- 条底：深色半透明（原型是底部渐变黑，ASS 用整块半透明近似）。
-    draw_box(ass, 0, bar_top, w, h, 0, BAR_BG, 0.82)
+    -- 条底：半透明深色 + 圆角 + 一圈极淡描边（近似玻璃）。
+    draw_box(ass, bar_x0, bar_top, bar_x1, bar_y1, 16, WHITE, 0.14)
+    draw_box(ass, bar_x0 + 1, bar_top + 1, bar_x1 - 1, bar_y1 - 1, 15,
+             BAR_BG, 0.62)
 
-    -- seek 行：时间 | 滑条 | 已缓冲。
-    local seek_y = bar_top + 10
-    local time_fs = 13
-    local cur_txt = fmt_time(S.pos)
-    local tot_txt = fmt_time(S.duration)
-    draw_text(ass, margin, seek_y, time_fs, WHITE, 1, cur_txt, true)
-    local cur_w = text_width(cur_txt, time_fs)
-    draw_text(ass, margin + cur_w, seek_y, time_fs, TEXT_DIM, 0.85,
-              " / " .. tot_txt)
-    local buf_txt = ""
-    if S.buffered_end ~= nil and S.duration ~= nil then
-        buf_txt = "已缓冲 " .. fmt_time(S.buffered_end)
+    -- 第一行：左标题 + 副标题，右时间（当前 / 总时长）。
+    local ty = bar_top + pad - 4
+    local time_txt = fmt_time(S.pos) .. " / " .. fmt_time(S.duration)
+    local time_w = text_width(time_txt, 13)
+    draw_text_r(ass, inner_x1, ty + 2, 13, WHITE, 0.92, time_txt)
+    local title = truncate(bar_title(), inner_x1 - inner_x0 - time_w - 24, 16)
+    draw_text(ass, inner_x0, ty, 16, WHITE, 1, title, true)
+    local sub = bar_subtitle()
+    if sub ~= "" then
+        draw_text(ass, inner_x0, ty + 21, 12, TEXT_DIM, 0.9, sub)
     end
-    local buf_w = text_width(buf_txt, 12)
-    local seek_x0 = margin + cur_w + text_width(" / " .. tot_txt, time_fs) + 12
-    local seek_x1 = w - margin - buf_w - (buf_w > 0 and 10 or 0)
-    if seek_x1 - seek_x0 < 60 then seek_x1 = seek_x0 + 60 end
-    local track_y = seek_y + 9
-    if buf_txt ~= "" then
-        draw_text_r(ass, w - margin, seek_y + 1, 12, TEXT_DIM, 0.85, buf_txt)
-    end
-    -- 滑条：底 / 已缓冲（浅绿） / 已播（绿）/ A-B 段（琥珀）/ 圆钮。
-    draw_box(ass, seek_x0, track_y - 2, seek_x1, track_y + 3, 3, WHITE, 0.35)
+
+    -- 第二行：细进度条（底 / 已缓冲 / A-B 段 / 已播 / 圆点滑块）。
+    local seek_y = bar_top + pad + title_h
+    local track_y = seek_y + seek_h / 2
+    draw_box(ass, inner_x0, track_y - 1.5, inner_x1, track_y + 1.5, 2,
+             WHITE, 0.35)
     if S.duration ~= nil and S.duration > 0 then
         local frac = function(t)
-            return seek_x0 + clamp(t / S.duration, 0, 1) * (seek_x1 - seek_x0)
+            return inner_x0 + clamp(t / S.duration, 0, 1)
+                * (inner_x1 - inner_x0)
         end
         if S.buffered_end ~= nil and S.buffered_end > S.pos then
-            draw_box(ass, frac(S.pos), track_y - 2, frac(S.buffered_end),
-                     track_y + 3, 2, GREEN, 0.35)
+            draw_box(ass, frac(S.pos), track_y - 1.5, frac(S.buffered_end),
+                     track_y + 1.5, 2, WHITE, 0.45)
         end
         if S.ab_a ~= nil and S.ab_b ~= nil then
-            draw_box(ass, frac(S.ab_a), track_y - 2, frac(S.ab_b),
-                     track_y + 3, 2, AMBER, 0.6)
+            draw_box(ass, frac(S.ab_a), track_y - 1.5, frac(S.ab_b),
+                     track_y + 1.5, 2, AMBER, 0.7)
         end
-        draw_box(ass, seek_x0, track_y - 2, frac(S.pos), track_y + 3, 3,
-                 GREEN, 1)
-        draw_circle(ass, frac(S.pos), track_y, 6.5, WHITE, 1)
-        draw_circle(ass, frac(S.pos), track_y, 4, GREEN, 1)
+        draw_box(ass, inner_x0, track_y - 1.5, frac(S.pos),
+                 track_y + 1.5, 2, WHITE, 0.95)
+        draw_circle(ass, frac(S.pos), track_y, 5.5, WHITE, 1)
     end
-    add_hit("seek", seek_x0, track_y - 9, seek_x1, track_y + 9, "seek")
+    add_hit("seek", inner_x0, track_y - 10, inner_x1, track_y + 10, "seek")
 
-    -- 控制按钮行（可折行）。
-    local y = bar_top + 10 + seek_h
+    -- 第三行：左播放/暂停 + ±10 秒；右音量/字幕/全屏/更多。
+    local by = seek_y + seek_h
     btn_rects = {}
-    for _, row in ipairs(rows) do
-        local x = margin
-        for _, b in ipairs(row) do
-            local x0, y0, x1, y1 = x, y, x + b.w, y + row_h
-            btn_rects[b.id] = { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
-            if b.kind == "vol" then
-                -- 音量滑条：底 / 填充 / 圆钮。
-                local cy = y0 + row_h / 2
-                draw_box(ass, x0, cy - 2, x1, cy + 2, 2, WHITE, 0.35)
-                local fx = x0 + clamp(S.volume, 0, 130) / 130 * (x1 - x0)
-                draw_box(ass, x0, cy - 2, fx, cy + 2, 2, GREEN, 1)
-                draw_circle(ass, fx, cy, 5.5, WHITE, 1)
-                add_hit("vol", x0 - 2, y0, x1 + 2, y1, "vol")
-            elseif b.kind == "text" then
-                draw_text(ass, x0, y0 + 10, 12, TEXT_DIM, 0.9, b.label)
-            else
-                local hovered = S.hover == b.id
-                local active = b.on
-                if b.id == "play" then
-                    draw_circle(ass, x0 + b.w / 2, y0 + row_h / 2, 18,
-                                hovered and GREEN_DK or GREEN, 1)
-                    draw_text_c(ass, x0 + b.w / 2, y0 + 8, 15, WHITE, 1,
-                                b.label, true)
-                else
-                    if b.pill then
-                        -- 原型 v3：pill 一圈浅色描边 + 淡底；激活态走绿边绿底。
-                        local border, bop, bg, bgop = WHITE, 0.28, WHITE, 0.12
-                        if active then
-                            border, bop, bg, bgop = GREEN, 0.6, GREEN, 0.16
-                        elseif hovered then
-                            bg, bgop = WHITE, 0.2
-                        end
-                        draw_box(ass, x0, y0, x1, y1, 6, border, bop)
-                        draw_box(ass, x0 + 1, y0 + 1, x1 - 1, y1 - 1, 5,
-                                 bg, bgop)
-                    elseif hovered then
-                        draw_box(ass, x0, y0, x1, y1, 6, WHITE, 0.14)
-                    elseif active then
-                        draw_box(ass, x0, y0, x1, y1, 6, GREEN, 0.16)
-                    end
-                    local col = active and GREEN or WHITE
-                    draw_text_c(ass, x0 + b.w / 2, y0 + 9, 13, col, 1,
-                                b.label, active)
-                end
-                add_hit(b.id, x0, y0, x1, y1, "btn", b.id)
-            end
-            x = x1 + 4
+    local function icon_btn(id, label, cx, fs)
+        local bw = 40
+        local x0, x1 = cx - bw / 2, cx + bw / 2
+        btn_rects[id] = { x0 = x0, y0 = by, x1 = x1, y1 = by + btn_h }
+        if S.hover == id then
+            draw_circle(ass, cx, by + btn_h / 2, 19, WHITE, 0.16)
         end
-        y = y + row_h + 4
+        draw_text_c(ass, cx, by + btn_h / 2 - (fs or 17) / 2 - 1,
+                    fs or 17, WHITE, 0.96, label)
+        add_hit(id, x0, by, x1, by + btn_h, "btn", id)
     end
+    icon_btn("play", S.paused and "▶" or "❚❚", inner_x0 + 20, 16)
+    icon_btn("back10", "↺10", inner_x0 + 66, 14)
+    icon_btn("fwd10", "10↻", inner_x0 + 112, 14)
 
-    -- 暂停态：画面中央大暂停标记（原型里的 pause overlay）。
+    -- 右侧组：音量图标 + 滑条、字幕、全屏、更多，统一 40px 间距。
+    local rx = inner_x1 - 20
+    icon_btn("more", "⋮", rx, 18)
+    icon_btn("fs", "⛶", rx - 46, 16)
+    icon_btn("sub", "字幕", rx - 92, 13)
+    -- 音量滑条（图标左侧，60px）。
+    local vol_x1 = rx - 92 - 26
+    local vol_x0 = vol_x1 - 60
+    local cy = by + btn_h / 2
+    draw_box(ass, vol_x0, cy - 1.5, vol_x1, cy + 1.5, 2, WHITE, 0.35)
+    local fx = vol_x0 + clamp(S.volume, 0, 130) / 130 * (vol_x1 - vol_x0)
+    draw_box(ass, vol_x0, cy - 1.5, fx, cy + 1.5, 2, WHITE, 0.95)
+    draw_circle(ass, fx, cy, 5, WHITE, 1)
+    add_hit("vol", vol_x0 - 2, by, vol_x1 + 2, by + btn_h, "vol")
+    btn_rects["vol"] = { x0 = vol_x0, y0 = by, x1 = vol_x1, y1 = by + btn_h }
+    icon_btn("mute", (S.mute or S.volume == 0) and "♪✕" or "♪",
+             vol_x0 - 26, 16)
+    btn_rects["sub"] = btn_rects["sub"]  -- 菜单锚点已由 icon_btn 记录
+
+    -- 暂停态：画面中央圆形半透明暂停按钮（参考图）。
     if S.paused and S.has_file then
-        draw_circle(ass, w / 2, h * 0.42, 36, BAR_BG, 0.45)
-        draw_text_c(ass, w / 2, h * 0.42 - 14, 26, WHITE, 1, "❚❚", true)
+        draw_circle(ass, w / 2, h * 0.44, 42, BAR_BG, 0.42)
+        draw_circle(ass, w / 2, h * 0.44, 42, WHITE, 0.08)
+        draw_text_c(ass, w / 2, h * 0.44 - 15, 28, WHITE, 0.96, "❚❚", true)
     end
 
     return bar_top
@@ -994,6 +911,9 @@ local function do_button(id)
     elseif id == "top" then setbool("ontop", not S.ontop)
     elseif id == "timer" then toggle_menu("timer")
     elseif id == "info" then toggle_menu("info")
+    elseif id == "back10" then cmd("seek", -10, "relative")
+    elseif id == "fwd10" then cmd("seek", 10, "relative")
+    elseif id == "more" then toggle_menu("more")
     elseif id == "fs" then cmd("cycle", "fullscreen")
     elseif id == "close" then cmd("quit") end
     poll_props()
@@ -1185,6 +1105,58 @@ local function build_menu(name)
         info_row("容器", getp("file-format", nil) or "—")
         info_row("文件大小", fmt_size(getp("file-size", nil)))
         info_row("时长", fmt_time(S.duration))
+    elseif name == "more" then
+        -- v0.72.0：主条收纳进来的全部功能，一项不少。
+        local function sub(label, sub_txt, menu)
+            items[#items + 1] = menu_item(label, sub_txt, false,
+                function() S.menu = menu; S.menu_scroll = 0 end, true)
+        end
+        items[#items + 1] = menu_item("上一集", "", false,
+            function() cmd("playlist-prev") end)
+        items[#items + 1] = menu_item("下一集", "", false,
+            function() cmd("playlist-next") end)
+        items[#items + 1] = menu_item("跳过片头", "+85 秒", false,
+            function() skip_intro() end)
+        items[#items + 1] = { t = "sep" }
+        local loop_label = S.loop == "all" and "全部"
+            or S.loop == "one" and "单个" or "关"
+        items[#items + 1] = menu_item("循环", loop_label, S.loop ~= "off",
+            function() cycle_loop() end, true)
+        local ab_label = "未设"
+        if S.ab_a ~= nil and S.ab_b == nil then
+            ab_label = "A 点 " .. fmt_time(S.ab_a) .. " · 设 B"
+        elseif S.ab_a ~= nil and S.ab_b ~= nil then
+            ab_label = fmt_time(S.ab_a) .. "–" .. fmt_time(S.ab_b)
+        end
+        items[#items + 1] = menu_item("A-B 循环", ab_label,
+            S.ab_a ~= nil and S.ab_b ~= nil,
+            function() cycle_ab() end, true)
+        items[#items + 1] = menu_item("逐帧", "", false,
+            function() cmd("frame-step") end)
+        sub("倍速", speed_label(S.speed), "speed")
+        sub("音轨", "", "audio")
+        sub("画面设置", "", "video")
+        if #S.chapters > 0 then sub("章节", "", "chapter") end
+        items[#items + 1] = { t = "sep" }
+        items[#items + 1] = menu_item("播放列表", "", S.drawer,
+            function() S.drawer = true; S.menu = nil; S.drawer_scroll = 0 end,
+            true)
+        items[#items + 1] = menu_item("截图", "", false,
+            function() take_screenshot() end)
+        items[#items + 1] = { t = "toggle", label = "窗口置顶",
+            on = S.ontop,
+            fn = function() setbool("ontop", not S.ontop) end }
+        local timer_label = "关"
+        if S.timer == "episode" then timer_label = "本集"
+        elseif S.timer ~= "off" then
+            local left = S.timer_left or parse_seconds(S.timer)
+            timer_label = left and (math.ceil(left / 60) .. " 分") or "开"
+        end
+        sub("定时停止", timer_label, "timer")
+        sub("视频信息", "", "info")
+        items[#items + 1] = { t = "sep" }
+        items[#items + 1] = menu_item("关闭播放器", "", false,
+            function() cmd("quit") end)
     end
     return items
 end
@@ -1201,8 +1173,9 @@ local function item_height(it)
     return 30
 end
 
-local MENU_ANCHOR = { speed = "speed", sub = "sub", audio = "audio",
-    video = "video", chapter = "chapter", timer = "timer", info = "info" }
+local MENU_ANCHOR = { speed = "more", sub = "sub", audio = "more",
+    video = "more", chapter = "more", timer = "more", info = "more",
+    more = "more" }
 
 local function render_menu(ass, w, h, bar_top)
     local name = S.menu

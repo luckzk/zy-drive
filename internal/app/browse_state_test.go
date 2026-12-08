@@ -166,3 +166,39 @@ func TestRemoveMountDeletesBrowseState(t *testing.T) {
 		t.Fatalf("browse state survived RemoveMount")
 	}
 }
+
+// TestLastActiveMountRoundTrip (v0.72.0): the last browsed mount
+// persists across restarts (same DB), vault mounts are never
+// recorded, and a deleted mount reads back as "".
+func TestLastActiveMountRoundTrip(t *testing.T) {
+	a := newTestApp(t)
+	addTestMount(t, a, "m-a", "盘A", domain.ProviderS3, &fakeBaseProvider{})
+	addTestMount(t, a, "m-b", "盘B", domain.ProviderS3, &fakeBaseProvider{})
+
+	if got, err := a.GetLastActiveMount(); err != nil || got != "" {
+		t.Fatalf("empty: got=%q err=%v, want \"\"", got, err)
+	}
+	if err := a.SetLastActiveMount("m-b"); err != nil {
+		t.Fatalf("SetLastActiveMount: %v", err)
+	}
+	if got, _ := a.GetLastActiveMount(); got != "m-b" {
+		t.Fatalf("got %q, want m-b", got)
+	}
+	// Vault mounts never overwrite the regular-mount record.
+	if err := a.SetLastActiveMount("vault:v1"); err != nil {
+		t.Fatalf("SetLastActiveMount vault: %v", err)
+	}
+	if got, _ := a.GetLastActiveMount(); got != "m-b" {
+		t.Fatalf("after vault: got %q, want m-b", got)
+	}
+	if err := a.SetLastActiveMount("nope"); err == nil {
+		t.Fatalf("unknown mount: want error")
+	}
+	// Record pointing at a since-deleted mount reads as "".
+	if err := a.DB.SetSetting(lastActiveMountKey, "gone"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if got, _ := a.GetLastActiveMount(); got != "" {
+		t.Fatalf("deleted mount: got %q, want \"\"", got)
+	}
+}
