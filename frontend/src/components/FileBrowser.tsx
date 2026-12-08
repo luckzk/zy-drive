@@ -34,6 +34,7 @@ import { buildFileContextMenuItems } from '../lib/contextMenu'
 import { isVaultMountId } from '../lib/vault'
 import UploadTargetDialog from './UploadTargetDialog'
 import GPGDecryptDialog from './GPGDecryptDialog'
+import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from './icons'
 
 interface Crumb {
@@ -368,21 +369,29 @@ export default function FileBrowser({
       onToast?.(friendlyError(e), 'error')
     }
   }
-  const startPlayback = async (n: Node, resume: boolean) => {
-    try {
-      // v0.62.0 (M1): audio files start the music session
-      // (PlayerPlayAudio), video the mpv window (PlayerPlay).
-      // One function, so the resume prompt and the context menu
-      // never disagree about which session a file belongs to.
-      if (tierOf(n) === 'audio') {
-        await api.playerPlayAudio(mount.id, nodeKey(n), ref, resume)
-      } else {
-        await api.playerPlay(mount.id, nodeKey(n), ref, resume)
-      }
-      onPlayerStarted?.()
-    } catch (e) {
-      handlePlayerError(e)
+  // v0.72.2: 启动即时反馈——点击立刻出「正在启动播放器…」，
+  // 防重复点，15 秒没起来报超时（mpv 冷启动慢时不再像没反应）。
+  const { starting: playerStarting, run: runPlayerStart } = usePlayerStarting(() =>
+    onToast?.('播放器启动超时，请再试一次；如果一直这样，检查 mpv 是否能正常打开。', 'error'),
+  )
+  const doStartPlayback = async (n: Node, resume: boolean) => {
+    // v0.62.0 (M1): audio files start the music session
+    // (PlayerPlayAudio), video the mpv window (PlayerPlay).
+    if (tierOf(n) === 'audio') {
+      await api.playerPlayAudio(mount.id, nodeKey(n), ref, resume)
+    } else {
+      await api.playerPlay(mount.id, nodeKey(n), ref, resume)
     }
+    onPlayerStarted?.()
+  }
+  const startPlayback = async (n: Node, resume: boolean) => {
+    await runPlayerStart(async () => {
+      try {
+        await doStartPlayback(n, resume)
+      } catch (e) {
+        handlePlayerError(e)
+      }
+    })
   }
   const playInPlayer = async (n: Node) => {
     // Ask the backend whether there is a resumable position
@@ -398,46 +407,53 @@ export default function FileBrowser({
     // widen, the backend's answer.
     const audio = tierOf(n) === 'audio'
     const bar = audio ? 10 : 30
-    try {
-      const info = await api.playerResumeInfo(mount.id, nodeKey(n))
-      if (info && info.position > bar && info.duration > 0 && info.position < info.duration - bar) {
-        setResumePrompt(info)
-        return
+    await runPlayerStart(async () => {
+      try {
+        const info = await api.playerResumeInfo(mount.id, nodeKey(n))
+        if (info && info.position > bar && info.duration > 0 && info.position < info.duration - bar) {
+          setResumePrompt(info)
+          return
+        }
+      } catch {
+        // No resume info (lookup failed / backend predates the
+        // player): play from the start, never block on it.
       }
-    } catch {
-      // No resume info (lookup failed / backend predates the
-      // player): play from the start, never block on it.
-    }
-    await startPlayback(n, false)
+      try {
+        await doStartPlayback(n, false)
+      } catch (e) {
+        handlePlayerError(e)
+      }
+    })
   }
   const handleResumePlay = async () => {
     if (!resumePrompt) return
     const info = resumePrompt
     setResumePrompt(null)
-    try {
-      // Continue Watching / Continue Listening resumes through
-      // PlayerPlayAt for both kinds (M1 contract): the backend
-      // routes an audio ref to the music session.
-      await api.playerPlayAt(info.mountId, info.ref, info.dirRef, info.position)
-      onPlayerStarted?.()
-    } catch (e) {
-      handlePlayerError(e)
-    }
+    await runPlayerStart(async () => {
+      try {
+        await api.playerPlayAt(info.mountId, info.ref, info.dirRef, info.position)
+        onPlayerStarted?.()
+      } catch (e) {
+        handlePlayerError(e)
+      }
+    })
   }
   const handleResumeRestart = async () => {
     if (!resumePrompt) return
     const info = resumePrompt
     setResumePrompt(null)
-    try {
-      if (isAudioFile(info.name)) {
-        await api.playerPlayAudio(info.mountId, info.ref, info.dirRef, false)
-      } else {
-        await api.playerPlay(info.mountId, info.ref, info.dirRef, false)
+    await runPlayerStart(async () => {
+      try {
+        if (isAudioFile(info.name)) {
+          await api.playerPlayAudio(info.mountId, info.ref, info.dirRef, false)
+        } else {
+          await api.playerPlay(info.mountId, info.ref, info.dirRef, false)
+        }
+        onPlayerStarted?.()
+      } catch (e) {
+        handlePlayerError(e)
       }
-      onPlayerStarted?.()
-    } catch (e) {
-      handlePlayerError(e)
-    }
+    })
   }
   // v0.62.0 (M1): the audio row currently playing in THIS
   // mount (mount check first: path-based refs can collide
@@ -447,12 +463,14 @@ export default function FileBrowser({
     playerState && playerState.active && playerState.kind === 'audio' && playerState.mountId === mount.id ? playerState.ref : null
   const playingAudio = playerState?.active === true && playerState.kind === 'audio' && playerState.playing === true
   const handleWatchPlay = async (item: PlayerWatchItem) => {
-    try {
-      await api.playerPlayAt(item.mountId, item.ref, item.dirRef, item.position)
-      onPlayerStarted?.()
-    } catch (e) {
-      handlePlayerError(e)
-    }
+    await runPlayerStart(async () => {
+      try {
+        await api.playerPlayAt(item.mountId, item.ref, item.dirRef, item.position)
+        onPlayerStarted?.()
+      } catch (e) {
+        handlePlayerError(e)
+      }
+    })
   }
   // v0.53.0：星星切换的 in-flight 锁（见 toggleFavorite）。
   const favoriteInFlight = useRef<Set<string>>(new Set())
@@ -1808,6 +1826,7 @@ export default function FileBrowser({
         {/* v0.60.0: 继续观看 — above the file list, hidden
             entirely when there is nothing in progress. */}
         <ContinueWatching items={watchItems} onPlay={(item) => void handleWatchPlay(item)} />
+        {playerStarting && <PlayerStartingPill />}
 
         {error ? (
           <div className="error-box">
