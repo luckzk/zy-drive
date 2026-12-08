@@ -1763,4 +1763,8 @@ func humanProbeError(provider domain.ProviderKind, err error) error {
 // SetSecrets attaches the master-key store used to encrypt mount
 // credentials at rest. Called once at startup from the config dir's
 // master.key; tests attach a throwaway store instead.
-func (a *App) SetSecrets(s *auth.SecretsStore) { a.secrets = s }
+func (a *App) SetSecrets(s *auth.SecretsStore) {
+	a.secrets = s
+	// v0.71.0: seal vault local records + migrate legacy rows.
+	a.installVaultLocalCodec()
+}

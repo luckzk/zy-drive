@@ -30,6 +30,10 @@ type DB struct {
 	// in-process mutex: the low-level Exec helpers never take it
 	// themselves, so callers must not nest RunSerialized calls.
 	mu sync.Mutex
+
+	// localCodec seals vault-mount local records (v0.71.0, see
+	// local_codec.go). Nil until the app layer attaches it.
+	localCodec LocalCodec
 }
 
 // RunSerialized runs fn while holding the DB-wide serializing

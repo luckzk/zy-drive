@@ -50,7 +50,7 @@ func (a *App) Browse(ctx context.Context, mountID, ref string) ([]domain.Node, e
 		// was covered by a sync error box afterwards.
 		nodes, err := p.List(ctx, ref)
 		if err != nil {
-			log.Printf("browse: mount=%s ref=%s: %v", mountID, ref, err)
+			log.Printf("browse: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			return nil, fmt.Errorf("app: %s", humanCloudError("打开这个文件夹", kind, err))
 		}
 		_ = a.DB.UpsertNodes(mountID, ref, nodes)
@@ -79,12 +79,12 @@ func (a *App) Browse(ctx context.Context, mountID, ref string) ([]domain.Node, e
 		}()
 		nodes, err := p.List(context.Background(), ref)
 		if err != nil {
-			log.Printf("browse: mount=%s ref=%s: %v", mountID, ref, err)
+			log.Printf("browse: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			a.Events().Publish(Event{Type: EventBrowseError, MountID: mountID, Ref: ref, Message: humanCloudError("打开这个文件夹", kind, err)})
 			return
 		}
 		if err := a.DB.UpsertNodes(mountID, ref, nodes); err != nil {
-			log.Printf("browse: mount=%s ref=%s: cache write failed: %v", mountID, ref, err)
+			log.Printf("browse: mount=%s ref=%s: cache write failed: %v", mountID, logRef(mountID, ref), err)
 			a.Events().Publish(Event{Type: EventBrowseError, MountID: mountID, Ref: ref, Message: "打开这个文件夹失败：本地缓存写不进去，请重试"})
 			return
 		}
@@ -103,12 +103,12 @@ func (a *App) Browse(ctx context.Context, mountID, ref string) ([]domain.Node, e
 // reload. An unknown mount still errors, like Browse.
 func (a *App) BrowseCached(mountID, ref string) ([]domain.Node, error) {
 	if _, err := a.ProviderFor(mountID); err != nil {
-		log.Printf("browse: browseCached mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("browse: browseCached mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, err
 	}
 	nodes, err := a.DB.ListCached(mountID, ref)
 	if err != nil {
-		log.Printf("browse: browseCached mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("browse: browseCached mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, err
 	}
 	return nodes, nil
@@ -126,7 +126,7 @@ func (a *App) Mkdir(ctx context.Context, mountID, ref string) error {
 		return fmt.Errorf("app: 请先选一个文件夹")
 	}
 	if err := p.Mkdir(ctx, ref); err != nil {
-		log.Printf("browse: mkdir mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("browse: mkdir mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("新建文件夹", providerKindOf(a, mountID), err))
 	}
 	return nil

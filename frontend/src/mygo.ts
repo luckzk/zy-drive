@@ -521,6 +521,14 @@ export interface FavoriteItem {
   /** RFC3339 */
   addedAt?: string;
   valid: boolean;
+  /**
+   * Locked marks a vault row shown as placeholder while the
+   * vault is locked (v0.71.0): Name is "保险库文件", Path is
+   * empty, Ref is the opaque lookup token (removal still
+   * works). VaultName names the vault to unlock.
+   */
+  locked?: boolean;
+  vaultName?: string;
 }
 
 /**
@@ -1347,6 +1355,9 @@ export interface RecentItem {
   /** RFC3339 */
   lastOpenedAt?: string;
   valid: boolean;
+  /** Locked: vault placeholder while locked (see FavoriteItem). */
+  locked?: boolean;
+  vaultName?: string;
 }
 
 /**

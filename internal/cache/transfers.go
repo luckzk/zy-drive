@@ -10,8 +10,42 @@ import (
 )
 
 // SaveTransfer persists a transfer. It implements transfer.Store.
+// Vault-mount refs / display name / error are sealed at rest
+// (v0.71.0) and opened again on load; the in-memory transfer is
+// never mutated.
 func (db *DB) SaveTransfer(t *domain.Transfer) error {
-	_, err := db.SQL.Exec(`INSERT INTO transfers
+	cp := *t
+	t = &cp
+	var err error
+	// Either side being a vault seals both refs: the other
+	// side's local path carries the plaintext file name too.
+	if db.vaultMount(t.SrcMount) || db.vaultMount(t.DstMount) {
+		mount := t.SrcMount
+		if !db.vaultMount(mount) {
+			mount = t.DstMount
+		}
+		if t.SrcRef, err = db.sealField(mount, t.SrcRef); err != nil {
+			return err
+		}
+		if t.DstRef, err = db.sealField(mount, t.DstRef); err != nil {
+			return err
+		}
+	}
+	if db.vaultMount(t.SrcMount) || db.vaultMount(t.DstMount) {
+		// Display name and error text can carry the plaintext
+		// file name / path; seal both under the vault side.
+		mount := t.SrcMount
+		if !db.vaultMount(mount) {
+			mount = t.DstMount
+		}
+		if t.DisplayName, err = db.sealField(mount, t.DisplayName); err != nil {
+			return err
+		}
+		if t.Error, err = db.sealField(mount, t.Error); err != nil {
+			return err
+		}
+	}
+	_, err = db.SQL.Exec(`INSERT INTO transfers
 		(id, kind, job_id, run_id, src_mount, src_ref, dst_mount, dst_ref, display_name,
 		 size, done, status, speed_bps, retries, error, session_id, delete_source,
 		 done_parts, total_parts, part_size, resumed_bytes, resumed, gpg_key_id, created_at, updated_at)
@@ -47,7 +81,7 @@ func (db *DB) LoadTransfers(status domain.TransferStatus) ([]*domain.Transfer, e
 		return nil, fmt.Errorf("cache: load transfers: %w", err)
 	}
 	defer rows.Close()
-	return scanTransfers(rows)
+	return db.scanTransfers(rows)
 }
 
 // LoadInterrupted returns transfers that were running when the process
@@ -61,10 +95,10 @@ func (db *DB) LoadInterrupted() ([]*domain.Transfer, error) {
 		return nil, fmt.Errorf("cache: load interrupted: %w", err)
 	}
 	defer rows.Close()
-	return scanTransfers(rows)
+	return db.scanTransfers(rows)
 }
 
-func scanTransfers(rows *sql.Rows) ([]*domain.Transfer, error) {
+func (db *DB) scanTransfers(rows *sql.Rows) ([]*domain.Transfer, error) {
 	var out []*domain.Transfer
 	for rows.Next() {
 		var t domain.Transfer
@@ -81,6 +115,31 @@ func scanTransfers(rows *sql.Rows) ([]*domain.Transfer, error) {
 		t.Status = domain.TransferStatus(status)
 		t.DeleteSource = deleteSource != 0
 		t.Resumed = resumed != 0
+		var err error
+		if db.vaultMount(t.SrcMount) || db.vaultMount(t.DstMount) {
+			mount := t.SrcMount
+			if !db.vaultMount(mount) {
+				mount = t.DstMount
+			}
+			if t.SrcRef, err = db.openField(mount, t.SrcRef); err != nil {
+				return nil, err
+			}
+			if t.DstRef, err = db.openField(mount, t.DstRef); err != nil {
+				return nil, err
+			}
+		}
+		if db.vaultMount(t.SrcMount) || db.vaultMount(t.DstMount) {
+			mount := t.SrcMount
+			if !db.vaultMount(mount) {
+				mount = t.DstMount
+			}
+			if t.DisplayName, err = db.openField(mount, t.DisplayName); err != nil {
+				return nil, err
+			}
+			if t.Error, err = db.openField(mount, t.Error); err != nil {
+				return nil, err
+			}
+		}
 		t.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 		t.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)
 		out = append(out, &t)

@@ -35,31 +35,31 @@ func (a *App) Download(ctx context.Context, mountID, ref, localPath string) erro
 	if err != nil {
 		// Human sentence to the caller; the raw provider error
 		// stays in the backend log for diagnosis.
-		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), err))
 	}
 	defer rc.Close()
 	partPath := localPath + ".part"
 	f, err := os.Create(partPath)
 	if err != nil {
-		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), err))
 	}
 	_, copyErr := io.Copy(f, rc)
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(partPath)
-		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, copyErr)
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, logRef(mountID, ref), copyErr)
 		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), copyErr))
 	}
 	if closeErr != nil {
 		_ = os.Remove(partPath)
-		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, closeErr)
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, logRef(mountID, ref), closeErr)
 		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), closeErr))
 	}
 	if err := os.Rename(partPath, localPath); err != nil {
 		_ = os.Remove(partPath)
-		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("transfer: download mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("下载", providerKindOf(a, mountID), err))
 	}
 	return nil
@@ -76,26 +76,26 @@ func (a *App) Upload(ctx context.Context, mountID, ref, localPath string) (domai
 	}
 	f, err := os.Open(localPath)
 	if err != nil {
-		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return domain.Node{}, fmt.Errorf("app: %s", humanCloudError("上传", providerKindOf(a, mountID), err))
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return domain.Node{}, fmt.Errorf("app: %s", humanCloudError("上传", providerKindOf(a, mountID), err))
 	}
 	if ru, ok := p.(storage.ResumableUploader); ok {
 		node, err := ru.UploadResumable(ctx, ref, f, st.Size())
 		if err != nil {
-			log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, ref, err)
+			log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			return domain.Node{}, fmt.Errorf("app: %s", humanCloudError("上传", providerKindOf(a, mountID), err))
 		}
 		return node, nil
 	}
 	node, err := p.Upload(ctx, ref, f, st.Size())
 	if err != nil {
-		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, ref, err)
+		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return domain.Node{}, fmt.Errorf("app: %s", humanCloudError("上传", providerKindOf(a, mountID), err))
 	}
 	return node, nil
@@ -319,7 +319,7 @@ func (a *App) RetryFailedTransfers() (int, error) {
 // MoveNodes). The raw error never rides along in the reason
 // itself — diagnosis stays in the backend log.
 func skippedReason(tag, what string, kind domain.ProviderKind, ref string, err error) string {
-	log.Printf("%s: %s ref=%s: %v", tag, what, ref, err)
+	log.Printf("%s: %s: %v", tag, what, err)
 	return humanCloudError(what, kind, err)
 }
 
@@ -328,7 +328,7 @@ func skippedReason(tag, what string, kind domain.ProviderKind, ref string, err e
 // provider error, so there is no provider sentence to map — a
 // plain retry prompt, with the raw error in the log.
 func queueSkippedReason(tag, ref string, err error) string {
-	log.Printf("%s: enqueue ref=%s: %v", tag, ref, err)
+	log.Printf("%s: enqueue: %v", tag, err)
 	return "加入传输队列失败，请重试"
 }
 
@@ -381,7 +381,26 @@ func (a *App) expandBatchDir(ctx context.Context, src storage.Provider, dir doma
 }
 
 // TransferQueue exposes the queue for the UI (list, pause, cancel).
-func (a *App) Transfers() []*domain.Transfer { return a.Queue.List() }
+func (a *App) Transfers() []*domain.Transfer {
+	items := a.Queue.List()
+	// v0.71.0: while a vault is locked its transfer rows show
+	// placeholders, not plaintext names/refs.
+	for _, t := range items {
+		_, srcLocked, _ := a.vaultLockedState(t.SrcMount)
+		_, dstLocked, _ := a.vaultLockedState(t.DstMount)
+		if srcLocked {
+			t.SrcRef = "<vault>"
+		}
+		if dstLocked {
+			t.DstRef = "<vault>"
+		}
+		if srcLocked || dstLocked {
+			t.DisplayName = "保险库文件"
+			t.Error = ""
+		}
+	}
+	return items
+}
 
 // UploadSkipped is one dropped path that never entered the transfer
 // queue (unreadable, too big, ...), with a human reason. The UI shows
@@ -536,7 +555,7 @@ func (a *App) expandDrop(ctx context.Context, m *domain.Mount, dirRef, p string,
 		}
 		targetRef := joinRef(dirRef, target)
 		if err := dst.Mkdir(ctx, targetRef); err != nil {
-			log.Printf("transfer: upload mkdir mount=%s ref=%s: %v", m.ID, targetRef, err)
+			log.Printf("transfer: upload mkdir mount=%s ref=%s: %v", m.ID, logRef(m.ID, targetRef), err)
 			res.Skipped = append(res.Skipped, UploadSkipped{Path: filepath.Join(p, filepath.FromSlash(relSlash)), Reason: humanCloudError("新建文件夹", m.Provider, err)})
 		}
 	}
@@ -645,7 +664,7 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 		// unloadable mount) land in Transfer.Error verbatim, so
 		// they get the human sentence here, not the raw error.
 		// Raw error stays in the backend log.
-		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, t.SrcRef, err)
+		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), err)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
 	rc, err := src.OpenRead(ctx, t.SrcRef)
@@ -654,19 +673,19 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 		// dock renders verbatim (no "app:" stripping, unlike
 		// mygo Bind errors) — so no prefix here, just the human
 		// sentence. Raw error stays in the backend log.
-		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, t.SrcRef, err)
+		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), err)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
 	defer rc.Close()
 	if err := os.MkdirAll(filepath.Dir(t.DstRef), 0o755); err != nil {
-		log.Printf("transfer: download dst=%s: %v", t.DstRef, err)
+		log.Printf("transfer: download dst=%s: %v", logRef(t.SrcMount, t.DstRef), err)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
 	partPath := t.DstRef + ".part"
 	_ = os.Remove(partPath)
 	f, err := os.Create(partPath)
 	if err != nil {
-		log.Printf("transfer: download dst=%s: %v", partPath, err)
+		log.Printf("transfer: download dst=%s: %v", logRef(t.SrcMount, partPath), err)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
 	var copyErr error
@@ -682,20 +701,20 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 	if copyErr != nil {
 		_ = os.Remove(partPath)
 		if he, ok := copyErr.(*gpgHumanError); ok {
-			log.Printf("transfer: gpg decrypt download mount=%s ref=%s: %v", t.SrcMount, t.SrcRef, he.raw)
+			log.Printf("transfer: gpg decrypt download mount=%s ref=%s: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), he.raw)
 			return errors.New(he.msg)
 		}
-		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, t.SrcRef, copyErr)
+		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), copyErr)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), copyErr))
 	}
 	if closeErr != nil {
 		_ = os.Remove(partPath)
-		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, t.SrcRef, closeErr)
+		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), closeErr)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), closeErr))
 	}
 	if err := os.Rename(partPath, t.DstRef); err != nil {
 		_ = os.Remove(partPath)
-		log.Printf("transfer: download dst=%s: %v", t.DstRef, err)
+		log.Printf("transfer: download dst=%s: %v", logRef(t.SrcMount, t.DstRef), err)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))
 	}
 	report(t.Size, 0)
@@ -830,17 +849,17 @@ func (a *App) clearResumeSnapshot(t *domain.Transfer) {
 func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func(done, speedBps int64)) error {
 	src, err := a.ProviderFor(domain.LocalMountID)
 	if err != nil {
-		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
 	dst, err := a.ProviderFor(t.DstMount)
 	if err != nil {
-		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
 	rc, err := src.OpenRead(ctx, t.SrcRef)
 	if err != nil {
-		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
 	defer rc.Close()
@@ -868,7 +887,7 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 			snap, snapOK := a.recordResumeSnapshot(t, done)
 			rr := newResumableReader(rs, report, a.transferLimiter, done)
 			if _, err := ru.UploadResumable(ctx, t.DstRef, rr, t.Size); err != nil {
-				log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+				log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 				return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 			}
 			// The driver deletes the session row on success,
@@ -886,7 +905,7 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 	}
 	pr := newProgressReader(rc, report, a.transferLimiter)
 	if _, err := dst.Upload(ctx, t.DstRef, pr, t.Size); err != nil {
-		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
 	report(t.Size, 0)
@@ -897,12 +916,12 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(done, speedBps int64)) error {
 	src, err := a.ProviderFor(t.SrcMount)
 	if err != nil {
-		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("复制", providerKindOf(a, t.SrcMount), err))
 	}
 	dst, err := a.ProviderFor(t.DstMount)
 	if err != nil {
-		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("复制", providerKindOf(a, t.DstMount), err))
 	}
 	// Same-mount server-side copy (v0.12.0): when source and
@@ -916,7 +935,7 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 	if t.SrcMount == t.DstMount {
 		if cp, ok := dst.(storage.Copier); ok {
 			if err := cp.Copy(ctx, t.SrcRef, t.DstRef); err != nil {
-				log.Printf("transfer: copy mount=%s src=%s dst=%s: %v", t.SrcMount, t.SrcRef, t.DstRef, err)
+				log.Printf("transfer: copy mount=%s src=%s dst=%s: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), logRef(t.DstMount, t.DstRef), err)
 				return errors.New(humanCloudError("复制", providerKindOf(a, t.DstMount), err))
 			}
 			if t.DeleteSource {
@@ -925,7 +944,7 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 					// human sentence (source still there), drop
 					// the raw error from the return — it stays
 					// in the backend log.
-					log.Printf("transfer: move mount=%s ref=%s: delete source failed: %v", t.SrcMount, t.SrcRef, err)
+					log.Printf("transfer: move mount=%s ref=%s: delete source failed: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), err)
 					return errors.New("已复制到目标，但删除源文件失败（源文件还在），请稍后重试")
 				}
 			}
@@ -935,7 +954,7 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 	}
 	rc, err := src.OpenRead(ctx, t.SrcRef)
 	if err != nil {
-		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("复制", providerKindOf(a, t.SrcMount), err))
 	}
 	defer rc.Close()
@@ -945,7 +964,7 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 		_ = pw.CloseWithError(err)
 	}()
 	if _, err := dst.Upload(ctx, t.DstRef, pr, t.Size); err != nil {
-		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("复制", providerKindOf(a, t.DstMount), err))
 	}
 	// v0.10.0 move: the copy succeeded, so the source goes now —
@@ -956,7 +975,7 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 	// retries the delete.
 	if t.DeleteSource {
 		if err := src.Delete(ctx, t.SrcRef); err != nil {
-			log.Printf("transfer: move src=%s dst=%s ref=%s: delete source failed: %v", t.SrcMount, t.DstMount, t.SrcRef, err)
+			log.Printf("transfer: move src=%s dst=%s ref=%s: delete source failed: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 			return errors.New("已复制到目标，但删除源文件失败（源文件还在），请稍后重试")
 		}
 	}

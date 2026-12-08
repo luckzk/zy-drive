@@ -31,6 +31,7 @@ import type { ToastAction } from './Toasts'
 import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
+import { isVaultMountId } from '../lib/vault'
 import UploadTargetDialog from './UploadTargetDialog'
 import GPGDecryptDialog from './GPGDecryptDialog'
 import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from './icons'
@@ -749,6 +750,7 @@ export default function FileBrowser({
       canPlayInPlayer,
       canPlayAudio,
       canTransferToPersonal,
+      canSystemOpen: !isVaultMountId(mount.id),
       revealLabel: revealLabel(),
       actions: {
         open: () => {

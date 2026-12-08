@@ -30,6 +30,9 @@ const searchLocalFetchLimit = 500
 // contortion); the name filter runs in Go over at most
 // searchLocalFetchLimit candidates.
 func (db *DB) SearchLocal(mountID, query string, limit int) ([]domain.Node, error) {
+	if db.vaultMount(mountID) {
+		return db.searchLocalVault(mountID, query, limit)
+	}
 	if limit <= 0 {
 		limit = 50
 	}

@@ -14,6 +14,9 @@ import (
 // prefix). Callers pass the full fresh listing; stale rows under the
 // same parent are removed in the same transaction.
 func (db *DB) UpsertNodes(mountID, parentPath string, nodes []domain.Node) error {
+	if db.vaultMount(mountID) {
+		return db.upsertVaultNodes(mountID, parentPath, nodes)
+	}
 	tx, err := db.SQL.Begin()
 	if err != nil {
 		return err
@@ -90,6 +93,9 @@ func (db *DB) IndexUpdatedAt(mountID string) (time.Time, error) {
 // parent is re-browsed — the driver reports no parent path for
 // them, so there is nothing exact to match on.
 func (db *DB) DeleteIndexedNode(mountID, refOrPath string) error {
+	if db.vaultMount(mountID) {
+		return db.deleteIndexedVaultNode(mountID, refOrPath)
+	}
 	trimmed := strings.Trim(refOrPath, "/")
 	if trimmed == "" {
 		// The root itself: nothing to remove (the root row, if
@@ -126,6 +132,9 @@ func parseModTime(s string) time.Time {
 // ListCached returns the cached children of a directory for instant
 // rendering; the app layer refreshes in the background afterwards.
 func (db *DB) ListCached(mountID, parentPath string) ([]domain.Node, error) {
+	if db.vaultMount(mountID) {
+		return db.listCachedVault(mountID, parentPath)
+	}
 	rows, err := db.SQL.Query(`SELECT path, ref, is_dir, size, mod_time, hash, hash_kind, mime,
 		storage_class, created_at, shared, thumb_url, stable_id
 		FROM nodes WHERE mount_id = ? AND path LIKE ? AND path NOT LIKE ?
@@ -156,6 +165,13 @@ func (db *DB) ListCached(mountID, parentPath string) ([]domain.Node, error) {
 
 // PutIDMap stores one path->ref mapping for ID-based drivers.
 func (db *DB) PutIDMap(mountID, path, ref string) error {
+	if db.vaultMount(mountID) {
+		sealed, err := db.sealField(mountID, ref)
+		if err != nil {
+			return err
+		}
+		path, ref = db.refToken(mountID, path), sealed
+	}
 	_, err := db.SQL.Exec(`INSERT INTO idmap (mount_id, path, ref) VALUES (?, ?, ?)
 		ON CONFLICT(mount_id, path) DO UPDATE SET ref=excluded.ref`,
 		mountID, path, ref)
@@ -166,11 +182,17 @@ func (db *DB) PutIDMap(mountID, path, ref string) error {
 func (db *DB) RefForPath(mountID, path string) (string, error) {
 	var ref string
 	err := db.SQL.QueryRow(`SELECT ref FROM idmap WHERE mount_id = ? AND path = ?`,
-		mountID, path).Scan(&ref)
+		mountID, db.refToken(mountID, path)).Scan(&ref)
 	if err == sql.ErrNoRows {
+		if db.vaultMount(mountID) {
+			return "", fmt.Errorf("cache: no ref for vault path")
+		}
 		return "", fmt.Errorf("cache: no ref for path %s", path)
 	}
-	return ref, err
+	if err != nil {
+		return "", err
+	}
+	return db.openField(mountID, ref)
 }
 
 // SaveCursor stores a delta cursor for a mount.
