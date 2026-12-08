@@ -79,6 +79,29 @@ func (a *App) player() *player.Service {
 			}
 			return out, nil
 		},
+		// ListDir is the live provider listing (not the
+		// browse cache): WatchList validates a whole folder
+		// of continue-watching rows with one listing
+		// (v0.72.5), and a stale cache must not resurrect a
+		// deleted file or hide a replaced one.
+		ListDir: func(ctx context.Context, mountID, ref string) ([]player.DirEntry, error) {
+			p, err := a.ProviderFor(mountID)
+			if err != nil {
+				return nil, err
+			}
+			nodes, err := p.List(ctx, ref)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]player.DirEntry, 0, len(nodes))
+			for _, n := range nodes {
+				out = append(out, player.DirEntry{
+					Name: n.Name, Ref: n.Ref, IsDir: n.IsDir,
+					Size: n.Size, ModTime: n.ModTime,
+				})
+			}
+			return out, nil
+		},
 		Stat: func(ctx context.Context, mountID, ref string) (int64, time.Time, string, error) {
 			p, err := a.ProviderFor(mountID)
 			if err != nil {

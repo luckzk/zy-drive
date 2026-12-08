@@ -3,11 +3,14 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/storage"
 )
 
 // TestFavoritesAndRecentsLocal (v0.32.0): starring, listing with
@@ -166,5 +169,113 @@ func TestRemoveRecentSingle(t *testing.T) {
 	// existed, must not error.
 	if err := a.RemoveRecent(ctx, m.ID, "a.txt"); err != nil {
 		t.Fatalf("RemoveRecent of a missing row: %v", err)
+	}
+}
+
+// groupedCountingProvider records List/Stat calls per ref; List
+// answers from a fixed folder map, Stat always errors (the
+// grouped path must never call it).
+type groupedCountingProvider struct {
+	folders   map[string][]domain.Node
+	listCalls map[string]int
+	statCalls int
+}
+
+func (p *groupedCountingProvider) List(_ context.Context, ref string) ([]domain.Node, error) {
+	p.listCalls[ref]++
+	nodes, ok := p.folders[ref]
+	if !ok {
+		return nil, fmt.Errorf("fake: no such folder %q: %w", ref, storage.ErrNotFound)
+	}
+	return nodes, nil
+}
+func (p *groupedCountingProvider) Stat(_ context.Context, ref string) (domain.Node, error) {
+	p.statCalls++
+	return domain.Node{}, fmt.Errorf("fake: Stat must not be called for %q", ref)
+}
+func (p *groupedCountingProvider) OpenRead(context.Context, string) (io.ReadCloser, error) {
+	return nil, fmt.Errorf("fake: no download")
+}
+func (p *groupedCountingProvider) Upload(context.Context, string, io.Reader, int64) (domain.Node, error) {
+	return domain.Node{}, fmt.Errorf("fake: no upload")
+}
+func (p *groupedCountingProvider) Mkdir(context.Context, string) error { return nil }
+func (p *groupedCountingProvider) Rename(context.Context, string, string) error {
+	return nil
+}
+func (p *groupedCountingProvider) Delete(context.Context, string) error { return nil }
+func (p *groupedCountingProvider) Caps() domain.Caps                    { return domain.Caps{} }
+
+// TestFavoritesRecentsGroupedValidation is the v0.72.5
+// regression: on an expensive-Stat mount (cloud189), many
+// favorite/recent rows in one folder validate with a single
+// List of that parent and zero per-row Stat; a vanished row
+// still comes back invalid, a row in a vanished folder too,
+// and an inconclusive listing failure keeps rows valid.
+func TestFavoritesRecentsGroupedValidation(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	prov := &groupedCountingProvider{
+		folders: map[string][]domain.Node{
+			"music": {
+				{Ref: "music/a.mp3", Path: "/music/a.mp3", Name: "a.mp3"},
+				{Ref: "music/b.mp3", Path: "/music/b.mp3", Name: "b.mp3"},
+				{Ref: "music/c.mp3", Path: "/music/c.mp3", Name: "c.mp3"},
+			},
+		},
+		listCalls: map[string]int{},
+	}
+	a.mounts["m189"] = MountHandle{
+		Mount: &domain.Mount{
+			ID: "m189", DisplayName: "天翼云盘", Provider: domain.ProviderCloud189,
+			Status: domain.MountOK,
+		},
+		Provider: prov,
+	}
+	// Three favorites in music/ (one vanished) + one in a
+	// vanished folder; two recents in music/.
+	for _, f := range []struct{ ref, path, name string }{
+		{"music/a.mp3", "/music/a.mp3", "a.mp3"},
+		{"music/b.mp3", "/music/b.mp3", "b.mp3"},
+		{"music/gone.mp3", "/music/gone.mp3", "gone.mp3"},
+		{"old/x.mp3", "/old/x.mp3", "x.mp3"},
+	} {
+		if err := a.DB.AddFavorite("m189", f.ref, f.path, f.name, false); err != nil {
+			t.Fatalf("AddFavorite %s: %v", f.ref, err)
+		}
+	}
+	for _, name := range []string{"a.mp3", "c.mp3"} {
+		if err := a.DB.RecordRecent("m189", "music/"+name, name, "open", 100, false); err != nil {
+			t.Fatalf("RecordRecent %s: %v", name, err)
+		}
+	}
+	favs, err := a.ListFavorites(ctx)
+	if err != nil {
+		t.Fatalf("ListFavorites: %v", err)
+	}
+	if len(favs) != 4 {
+		t.Fatalf("ListFavorites = %d rows, want 4", len(favs))
+	}
+	validByName := map[string]bool{}
+	for _, f := range favs {
+		validByName[f.Name] = f.Valid
+	}
+	if !validByName["a.mp3"] || !validByName["b.mp3"] || validByName["gone.mp3"] || validByName["x.mp3"] {
+		t.Fatalf("favorite validity = %v, want a/b valid, gone/x invalid", validByName)
+	}
+	recs, err := a.ListRecents(ctx)
+	if err != nil {
+		t.Fatalf("ListRecents: %v", err)
+	}
+	if len(recs) != 2 || !recs[0].Valid || !recs[1].Valid {
+		t.Fatalf("ListRecents = %+v, want 2 valid", recs)
+	}
+	if prov.statCalls != 0 {
+		t.Fatalf("Stat calls = %d, want 0 (grouped validation)", prov.statCalls)
+	}
+	// music/ listed once for favorites and once for recents;
+	// the vanished folder listed once. Never per row.
+	if prov.listCalls["music"] != 2 || prov.listCalls["old"] != 1 || len(prov.listCalls) != 2 {
+		t.Fatalf("List calls = %v, want music x2 (fav+recent) + old x1", prov.listCalls)
 	}
 }

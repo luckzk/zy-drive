@@ -88,56 +88,254 @@ func (a *App) storedRefFor(ctx context.Context, mountID, pathRef string) (string
 	return pathRef, n, nil
 }
 
-// validateStoredRef checks one stored (ref, path) pair against
-// the live provider and reports the current display values.
+// storedRefRow is one favorites/recents row to validate.
+type storedRefRow struct {
+	mountID, ref, storedPath, storedName string
+	storedIsDir                          bool
+}
+
+// storedRefResult is the validated display values for one row.
+type storedRefResult struct {
+	path, name string
+	isDir      bool
+	valid      bool
+}
+
+// validateStoredRefs checks stored (ref, path) rows against
+// their live providers and reports the current display values.
 // Only a provable absence (storage.IsNotFound on every lookup
-// tried) yields valid=false; any other failure keeps the stored
-// values with valid=true.
-func (a *App) validateStoredRef(ctx context.Context, mountID, ref, storedPath, storedName string, storedIsDir bool) (path, name string, isDir, valid bool) {
-	keep := func() (string, string, bool, bool) {
-		return storedPath, storedName, storedIsDir, true
-	}
-	p, err := a.ProviderFor(mountID)
-	if err != nil {
-		return keep()
-	}
-	// ID-based lookup first where the driver has one (Drive /
-	// OneDrive): the stored ref is the server ID, so a rename
-	// re-resolves instead of invalidating.
-	if s, ok := p.(storage.IDStatter); ok {
-		if n, err := s.StatByID(ctx, ref); err == nil {
-			return n.Path, n.Name, n.IsDir, true
-		} else if !storage.IsNotFound(err) {
-			return keep()
+// tried, or absence from a successfully listed parent folder)
+// yields valid=false; any other failure keeps the stored
+// values with valid=true — a blip must never offer to delete
+// a good row.
+//
+// Rows are grouped by mount (v0.72.5). ID-based mounts
+// (Google Drive / OneDrive) keep the per-row StatByID single
+// request, and cheap-Stat mounts (Dropbox / S3 / MEGA /
+// local: one metadata request, no folder listing) keep the
+// per-row Stat — listing a huge parent folder there would
+// cost more than the Stats it replaces. Expensive-Stat
+// mounts (天翼云盘, where one Stat re-lists the whole parent
+// folder; Drime / Box / pCloud cold resolution; vaults on
+// top of any of those) group rows by parent folder and List
+// each parent once, validating every row in it from that
+// one listing: O(parents) listings instead of
+// O(rows x folder size). pCloud id refs ("f123") resolve
+// directly without a folder walk, so those rows keep the
+// per-row Stat (and a rename still re-resolves).
+func (a *App) validateStoredRefs(ctx context.Context, rows []storedRefRow) []storedRefResult {
+	out := make([]storedRefResult, len(rows))
+	byMount := map[string][]int{}
+	var mounts []string
+	for i, r := range rows {
+		out[i] = storedRefResult{path: r.storedPath, name: r.storedName, isDir: r.storedIsDir, valid: true}
+		if _, seen := byMount[r.mountID]; !seen {
+			mounts = append(mounts, r.mountID)
 		}
-		// The ID is provably gone — but the row may predate the
-		// ID scheme (its ref is a path): one fallback Stat on
-		// the stored path before declaring it invalid.
-		if storedPath != "" && storedPath != ref {
-			if n, err := p.Stat(ctx, storedPath); err == nil {
-				return n.Path, n.Name, n.IsDir, true
-			} else if !storage.IsNotFound(err) {
-				return keep()
+		byMount[r.mountID] = append(byMount[r.mountID], i)
+	}
+	for _, mountID := range mounts {
+		idxs := byMount[mountID]
+		p, err := a.ProviderFor(mountID)
+		if err != nil {
+			continue // unloaded mount: rows stay unvalidated
+		}
+		if s, ok := p.(storage.IDStatter); ok {
+			for _, i := range idxs {
+				out[i] = validateOneByID(ctx, p, s, rows[i])
+			}
+			continue
+		}
+		switch providerKindOf(a, mountID) {
+		case domain.ProviderCloud189, domain.ProviderDrime, domain.ProviderBox,
+			domain.ProviderPCloud, domain.ProviderKind("vault"):
+			a.validateGroupedByParent(ctx, p, providerKindOf(a, mountID), rows, idxs, out)
+		default:
+			for _, i := range idxs {
+				out[i] = validateOneByStat(ctx, p, rows[i])
 			}
 		}
-		return storedPath, storedName, storedIsDir, false
 	}
-	// Everywhere else the stored ref is itself Stat'able
-	// (a path, or pCloud's "f123" id ref): try it, then the
-	// stored path as a fallback for rows whose ref went stale.
-	if n, err := p.Stat(ctx, ref); err == nil {
-		return n.Path, n.Name, n.IsDir, true
+	return out
+}
+
+// validateOneByID is the ID-based lookup (Drive / OneDrive):
+// the stored ref is the server ID, so a rename re-resolves
+// instead of invalidating. A provably-gone ID falls back to
+// one Stat on the stored path (rows predating the ID scheme
+// store a path as ref) before declaring the row invalid.
+func validateOneByID(ctx context.Context, p storage.Provider, s storage.IDStatter, r storedRefRow) storedRefResult {
+	keep := storedRefResult{path: r.storedPath, name: r.storedName, isDir: r.storedIsDir, valid: true}
+	if n, err := s.StatByID(ctx, r.ref); err == nil {
+		return storedRefResult{path: n.Path, name: n.Name, isDir: n.IsDir, valid: true}
 	} else if !storage.IsNotFound(err) {
-		return keep()
+		return keep
 	}
-	if storedPath != "" && storedPath != ref {
-		if n, err := p.Stat(ctx, storedPath); err == nil {
-			return n.Path, n.Name, n.IsDir, true
+	if r.storedPath != "" && r.storedPath != r.ref {
+		if n, err := p.Stat(ctx, r.storedPath); err == nil {
+			return storedRefResult{path: n.Path, name: n.Name, isDir: n.IsDir, valid: true}
 		} else if !storage.IsNotFound(err) {
-			return keep()
+			return keep
 		}
 	}
-	return storedPath, storedName, storedIsDir, false
+	keep.valid = false
+	return keep
+}
+
+// validateOneByStat is the per-row path lookup: the stored
+// ref itself (a path, or pCloud's "f123" id ref), then the
+// stored path as a fallback for rows whose ref went stale.
+func validateOneByStat(ctx context.Context, p storage.Provider, r storedRefRow) storedRefResult {
+	keep := storedRefResult{path: r.storedPath, name: r.storedName, isDir: r.storedIsDir, valid: true}
+	if n, err := p.Stat(ctx, r.ref); err == nil {
+		return storedRefResult{path: n.Path, name: n.Name, isDir: n.IsDir, valid: true}
+	} else if !storage.IsNotFound(err) {
+		return keep
+	}
+	if r.storedPath != "" && r.storedPath != r.ref {
+		if n, err := p.Stat(ctx, r.storedPath); err == nil {
+			return storedRefResult{path: n.Path, name: n.Name, isDir: n.IsDir, valid: true}
+		} else if !storage.IsNotFound(err) {
+			return keep
+		}
+	}
+	keep.valid = false
+	return keep
+}
+
+// validateGroupedByParent validates one mount's rows with one
+// List per parent folder (see validateStoredRefs). Each row
+// tries its ref first, then its stored path, exactly like
+// validateOneByStat; a lookup is provably absent when the
+// parent listing succeeds without the name, or the parent
+// itself is provably gone. Any other listing failure is
+// inconclusive and keeps the row valid.
+func (a *App) validateGroupedByParent(ctx context.Context, p storage.Provider, kind domain.ProviderKind, rows []storedRefRow, idxs []int, out []storedRefResult) {
+	// lookups[i] is the ordered candidate paths for row i;
+	// rows with none (root, pCloud id ref) validate per-row.
+	lookups := map[int][]string{}
+	var pending []int
+	for _, i := range idxs {
+		r := rows[i]
+		if kind == domain.ProviderPCloud && isPCloudIDRef(r.ref) {
+			out[i] = validateOneByStat(ctx, p, r)
+			continue
+		}
+		var paths []string
+		for _, cand := range []string{r.ref, r.storedPath} {
+			cand = strings.Trim(cand, "/")
+			if cand == "" {
+				continue
+			}
+			dup := false
+			for _, seen := range paths {
+				if seen == cand {
+					dup = true
+				}
+			}
+			if !dup {
+				paths = append(paths, cand)
+			}
+		}
+		if len(paths) == 0 {
+			out[i] = validateOneByStat(ctx, p, r)
+			continue
+		}
+		lookups[i] = paths
+		pending = append(pending, i)
+	}
+	// One pass per candidate position: pass 0 tries every
+	// row's ref grouped by parent; rows provably absent
+	// there retry their stored path in pass 1, grouped the
+	// same way. A parent listed in an earlier pass is not
+	// listed again.
+	type listing struct {
+		byName map[string][]domain.Node
+		gone   bool // parent provably absent
+		failed bool // inconclusive failure
+	}
+	listings := map[string]*listing{}
+	listParent := func(parent string) *listing {
+		if l, ok := listings[parent]; ok {
+			return l
+		}
+		l := &listing{byName: map[string][]domain.Node{}}
+		nodes, err := p.List(ctx, parent)
+		switch {
+		case err == nil:
+			for _, n := range nodes {
+				l.byName[n.Name] = append(l.byName[n.Name], n)
+			}
+		case storage.IsNotFound(err):
+			l.gone = true
+		default:
+			l.failed = true
+		}
+		listings[parent] = l
+		return l
+	}
+	for pass := 0; pass < 2 && len(pending) > 0; pass++ {
+		var retry []int
+		for _, i := range pending {
+			paths := lookups[i]
+			if pass >= len(paths) {
+				// Every lookup provably absent.
+				out[i].valid = false
+				continue
+			}
+			parent, name := splitParentPath(paths[pass])
+			l := listParent(parent)
+			switch {
+			case l.failed:
+				// Inconclusive: keep stored values, valid.
+			case l.gone:
+				retry = append(retry, i)
+			default:
+				cands := l.byName[name]
+				if len(cands) == 0 {
+					retry = append(retry, i)
+					continue
+				}
+				n := cands[0]
+				for _, c := range cands {
+					if c.IsDir == rows[i].storedIsDir {
+						n = c
+						break
+					}
+				}
+				out[i] = storedRefResult{path: n.Path, name: n.Name, isDir: n.IsDir, valid: true}
+			}
+		}
+		pending = retry
+	}
+	// Rows still pending after the last pass had every lookup
+	// provably absent.
+	for _, i := range pending {
+		out[i].valid = false
+	}
+}
+
+// splitParentPath splits a trimmed logical path into parent
+// folder ("" for root) and base name.
+func splitParentPath(p string) (parent, name string) {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[:i], p[i+1:]
+	}
+	return "", p
+}
+
+// isPCloudIDRef reports whether ref is pCloud's "f123"/"d456"
+// id form, which resolves directly without a folder walk.
+func isPCloudIDRef(ref string) bool {
+	if len(ref) < 2 || (ref[0] != 'f' && ref[0] != 'd') {
+		return false
+	}
+	for _, c := range ref[1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Favorite stars one file or folder (v0.32.0). ref is the display
@@ -201,8 +399,27 @@ func (a *App) ListFavorites(ctx context.Context) ([]FavoriteItem, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: 列出收藏失败，请重试")
 	}
+	// Locked vault rows are placeholders and never validated
+	// (v0.71.0); the rest validate in one grouped batch.
+	toValidate := make([]storedRefRow, 0, len(rows))
+	validateIdx := make([]int, 0, len(rows))
+	for i, r := range rows {
+		if isVault, locked, _ := a.vaultLockedState(r.MountID); isVault && locked {
+			continue
+		}
+		toValidate = append(toValidate, storedRefRow{
+			mountID: r.MountID, ref: r.Ref, storedPath: r.Path,
+			storedName: r.Name, storedIsDir: r.IsDir,
+		})
+		validateIdx = append(validateIdx, i)
+	}
+	results := a.validateStoredRefs(ctx, toValidate)
+	byRow := make(map[int]storedRefResult, len(results))
+	for j, i := range validateIdx {
+		byRow[i] = results[j]
+	}
 	out := make([]FavoriteItem, 0, len(rows))
-	for _, r := range rows {
+	for i, r := range rows {
 		if isVault, locked, vaultName := a.vaultLockedState(r.MountID); isVault && locked {
 			out = append(out, FavoriteItem{
 				MountID: r.MountID, Ref: vaultLocalCodec{a: a}.Token(r.MountID, r.Ref),
@@ -212,15 +429,15 @@ func (a *App) ListFavorites(ctx context.Context) ([]FavoriteItem, error) {
 			})
 			continue
 		}
-		path, name, isDir, valid := a.validateStoredRef(ctx, r.MountID, r.Ref, r.Path, r.Name, r.IsDir)
+		res := byRow[i]
 		out = append(out, FavoriteItem{
 			MountID: r.MountID,
 			Ref:     r.Ref,
-			Path:    path,
-			Name:    name,
-			IsDir:   isDir,
+			Path:    res.path,
+			Name:    res.name,
+			IsDir:   res.isDir,
 			AddedAt: r.AddedAt.Format(time.RFC3339),
-			Valid:   valid,
+			Valid:   res.valid,
 		})
 	}
 	return out, nil

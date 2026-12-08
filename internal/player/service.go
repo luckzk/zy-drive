@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -310,13 +311,15 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	if idx >= 0 && idx < len(items) {
 		items[idx].Size = size // fresh Stat wins over listing size
 	}
-	// Audio keeps the whole folder as the queue (v0.72.4,
-	// virtual-queue style like Navidrome/Jellyfin): entries
-	// come from the listing already in hand and sized
-	// minting is a local token mint with no cloud request,
-	// so a big folder costs no per-track Stat. Playback of
-	// the clicked track starts before the rest is appended
-	// (spawn/replace below), so queue size never delays it.
+	// The whole folder is the queue (audio v0.72.4, video
+	// v0.72.5; virtual-queue style like Navidrome/Jellyfin):
+	// entries come from the listing already in hand and
+	// sized minting is a local token mint with no cloud
+	// request, so a big folder costs no per-item Stat (on
+	// cloud189 one Stat re-lists the whole parent folder).
+	// Playback of the clicked item starts before the rest
+	// is appended (spawn/replace below), so queue size
+	// never delays it.
 
 	// A dead session lingers (process exited, cleanup not yet
 	// run): clear it BEFORE minting, so its cleanup revokes
@@ -342,7 +345,7 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	// The returned items/idx are the kept ones: dropping an
 	// item shifts the start index, so the caller must use
 	// these, not the buildPlaylist result.
-	items, urls, tokens, idx, err := s.mintPlaylist(ctx, mountID, items, idx, kind == "audio")
+	items, urls, tokens, idx, err := s.mintPlaylist(ctx, mountID, items, idx)
 	if err != nil {
 		return err
 	}
@@ -500,25 +503,26 @@ func (s *Service) buildPlaylist(ctx context.Context, mountID, ref, dirRef, name 
 // mintPlaylist mints a playback URL per item. The requested
 // item's failure fails Play; other items are skipped. It
 // returns the kept items plus the start index inside them.
-// Audio items with a listing size mint through
-// PlaybackURLSized when wired — no per-track Stat (v0.72.4);
-// video keeps the original per-item PlaybackURL path.
-func (s *Service) mintPlaylist(ctx context.Context, mountID string, items []PlaylistItem, idx int, audio bool) ([]PlaylistItem, []string, []string, int, error) {
+// Items with a listing size mint through PlaybackURLSized
+// when wired — no per-item Stat (audio v0.72.4, video
+// v0.72.5). The requested item carries its fresh Stat size
+// (playAt), so it always mints sized when wired.
+func (s *Service) mintPlaylist(ctx context.Context, mountID string, items []PlaylistItem, idx int) ([]PlaylistItem, []string, []string, int, error) {
 	kept := make([]PlaylistItem, 0, len(items))
 	var urls, tokens []string
 	newIdx := 0
 	for i, it := range items {
 		var url, tok string
 		var err error
-		if audio && s.deps.PlaybackURLSized != nil && it.Size <= 0 && i != idx {
+		if s.deps.PlaybackURLSized != nil && it.Size <= 0 && i != idx {
 			// No listing size: minting would need a Stat
 			// (on cloud189, a whole parent re-listing).
-			// Skip the track rather than reintroduce the
-			// per-track cloud cost this path exists to kill.
+			// Skip the item rather than reintroduce the
+			// per-item cloud cost this path exists to kill.
 			s.logf("player: 跳过大小未知的 %s", it.Name)
 			continue
 		}
-		if audio && s.deps.PlaybackURLSized != nil && it.Size > 0 {
+		if s.deps.PlaybackURLSized != nil && it.Size > 0 {
 			url, tok, err = s.deps.PlaybackURLSized(ctx, mountID, it.Ref, it.Name, it.Size)
 		} else {
 			url, tok, err = s.deps.PlaybackURL(ctx, mountID, it.Ref)
@@ -1677,18 +1681,86 @@ func (s *Service) ResumeInfo(ctx context.Context, mountID, ref string) (*PlayerR
 // WatchList returns the resumable files, newest first, for the
 // "继续观看" list. Rows whose file changed or vanished are
 // dropped silently.
+//
+// Validation is grouped by (mount, DirRef) when ListDir is
+// wired (v0.72.5): one live listing of the parent folder
+// validates every row in it, instead of one Stat per row —
+// on cloud189 a Stat re-lists the whole parent folder, so
+// per-row Stat was O(rows x folder size), and a pile of
+// vanished rows made it worse. Listings are fetched lazily
+// in row order and cached for the call, so groups holding
+// only rows past the 50-item cutoff are never listed. A
+// failed listing drops its rows for this call (the old Stat
+// error path did the same) without deleting them; a row
+// absent from a successful listing has vanished and is
+// dropped, also without deleting (same as a Stat error
+// before); only a size/mtime mismatch deletes the row, as
+// before. Without ListDir the original per-row Stat path
+// runs unchanged.
 func (s *Service) WatchList() ([]PlayerWatchItem, error) {
-	if s.deps.DB == nil || s.deps.Stat == nil {
+	if s.deps.DB == nil || (s.deps.Stat == nil && s.deps.ListDir == nil) {
 		return nil, nil
 	}
 	rows, err := listPlaybackProgress(s.deps.DB, s.deps.LocalRefCodec)
 	if err != nil {
 		return nil, err
 	}
+	// group listing cache: nil entries + failed=true means the
+	// listing errored; every row of the group is dropped.
+	type group struct {
+		byRef  map[string]DirEntry
+		byName map[string]DirEntry
+		failed bool
+	}
+	groups := map[string]*group{}
+	lookup := func(row playbackRow) (size int64, mtime time.Time, name string, ok bool) {
+		if s.deps.ListDir == nil {
+			sz, mt, nm, err := s.deps.Stat(context.Background(), row.MountID, row.Ref)
+			if err != nil {
+				return 0, time.Time{}, "", false
+			}
+			return sz, mt, nm, true
+		}
+		key := row.MountID + "\x00" + row.DirRef
+		g, seen := groups[key]
+		if !seen {
+			g = &group{byRef: map[string]DirEntry{}, byName: map[string]DirEntry{}}
+			entries, err := s.deps.ListDir(context.Background(), row.MountID, row.DirRef)
+			if err != nil {
+				g.failed = true
+			} else {
+				for _, e := range entries {
+					if e.IsDir {
+						continue
+					}
+					g.byRef[strings.Trim(e.Ref, "/")] = e
+					if _, dup := g.byName[e.Name]; !dup {
+						g.byName[e.Name] = e
+					}
+				}
+			}
+			groups[key] = g
+		}
+		if g.failed {
+			return 0, time.Time{}, "", false
+		}
+		e, found := g.byRef[strings.Trim(row.Ref, "/")]
+		if !found {
+			// Ref spellings differ per driver (leading slash,
+			// id-anchored); the name inside its own parent
+			// folder is the stable match.
+			base := row.Ref[strings.LastIndex(row.Ref, "/")+1:]
+			e, found = g.byName[base]
+		}
+		if !found {
+			return 0, time.Time{}, "", false
+		}
+		return e.Size, e.ModTime, e.Name, true
+	}
 	var out []PlayerWatchItem
 	for _, row := range rows {
-		size, mtime, name, err := s.deps.Stat(context.Background(), row.MountID, row.Ref)
-		if err != nil {
+		size, mtime, name, ok := lookup(row)
+		if !ok {
 			continue
 		}
 		if size != row.Size || !mtime.Equal(row.Mtime) {

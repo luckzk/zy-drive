@@ -1407,10 +1407,12 @@ func TestServiceErrorRecovery(t *testing.T) {
 	waitState(t, s, 5*time.Second, "active playback", func(st PlayerState) bool { return st.Active })
 	// The fake emits end-file reason=error after 1s. The
 	// service must re-mint once and keep playing, not stop.
+	// The first mint is sized (v0.72.5), the recovery re-mint
+	// is the plain single-file path: count both.
 	waitState(t, s, 8*time.Second, "recovery re-mint", func(st PlayerState) bool {
 		md.mu.Lock()
 		defer md.mu.Unlock()
-		return len(md.minted) >= 2
+		return len(md.minted)+len(md.sizedMinted) >= 2
 	})
 	st := s.State()
 	if !st.Active {
@@ -1421,5 +1423,129 @@ func TestServiceErrorRecovery(t *testing.T) {
 	}
 	if err := s.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// TestPlayVideoBigFolderVirtualQueue is the v0.72.5 regression:
+// a 500-episode folder queues in full, but every episode mints
+// through the sized path — local token minting, zero per-episode
+// Stat/cloud requests (on cloud189 one Stat re-lists the whole
+// parent folder). Queue order and start index are unchanged.
+func TestPlayVideoBigFolderVirtualQueue(t *testing.T) {
+	fakeMpvEnv(t, "")
+	db := openPlayerDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	md := &memDeps{
+		files: map[string]*memFile{},
+		dirs:  map[string][]DirEntry{},
+	}
+	for i := 0; i < 500; i++ {
+		ref := "ep" + pad3(i) + ".mkv"
+		md.files[ref] = &memFile{name: ref, size: 1000000 + int64(i), mtime: now}
+		md.dirs["season"] = append(md.dirs["season"], DirEntry{Name: ref, Ref: ref, Size: 1000000 + int64(i), ModTime: now})
+	}
+	s := NewWithOptions(md.deps(t, db), Options{ExtraArgs: []string{"--vo=null", "--ao=null"}})
+	defer s.Shutdown()
+	if err := s.Play(context.Background(), "m1", "ep250.mkv", "season", false); err != nil {
+		t.Fatalf("Play(big folder): %v", err)
+	}
+	st := s.State()
+	if len(st.Playlist) != 500 {
+		t.Fatalf("playlist = %d items, want the full 500-episode queue", len(st.Playlist))
+	}
+	// Mirror order is the listing order; mpv's own position
+	// follows the historical video append order (start item
+	// first), which this change deliberately does not touch.
+	if st.Playlist[0].Ref != "ep000.mkv" || st.Playlist[250].Ref != "ep250.mkv" || st.Playlist[499].Ref != "ep499.mkv" {
+		t.Fatalf("playlist order = %q...%q...%q, want ep000/ep250/ep499",
+			st.Playlist[0].Ref, st.Playlist[250].Ref, st.Playlist[499].Ref)
+	}
+	md.mu.Lock()
+	sized, plain := len(md.sizedMinted), len(md.minted)
+	md.mu.Unlock()
+	if sized != 500 || plain != 0 {
+		t.Fatalf("minted sized=%d plain=%d, want 500/0 (no per-episode Stat path)", sized, plain)
+	}
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+// TestWatchListGroupedValidation is the v0.72.5 regression:
+// continue-watching rows validate with one ListDir per
+// (mount, folder) and zero per-row Stat, however many rows
+// share the folder or have vanished. Vanished rows drop,
+// size/mtime-mismatched rows drop and are deleted, valid
+// rows keep newest-first order.
+func TestWatchListGroupedValidation(t *testing.T) {
+	db := openPlayerDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	// Rows newest first: a1 valid, a2 vanished, a3 replaced
+	// (size differs), b1 valid — all resumable positions.
+	rows := []struct {
+		ref, dir string
+		size     int64
+		updated  string
+	}{
+		{"seasonA/ep01.mkv", "seasonA", 1000, "2026-12-08T04:00:00Z"},
+		{"seasonA/ep02.mkv", "seasonA", 1000, "2026-12-08T03:00:00Z"},
+		{"seasonA/ep03.mkv", "seasonA", 1000, "2026-12-08T02:00:00Z"},
+		{"seasonB/ep01.mkv", "seasonB", 2000, "2026-12-08T01:00:00Z"},
+	}
+	for _, r := range rows {
+		if _, err := db.SQL.Exec(`INSERT INTO playback_progress
+			(mount_id, ref, position_ms, duration_ms, size, mtime, dir_ref, updated_at)
+			VALUES ('m1', ?, 60000, 3600000, ?, ?, ?, ?)`,
+			r.ref, r.size, now.Format(time.RFC3339Nano), r.dir, r.updated); err != nil {
+			t.Fatalf("insert progress %s: %v", r.ref, err)
+		}
+	}
+	listCalls := map[string]int{}
+	statCalls := 0
+	s := NewWithOptions(Deps{
+		DB: db.SQL,
+		ListDir: func(ctx context.Context, mountID, ref string) ([]DirEntry, error) {
+			listCalls[ref]++
+			switch ref {
+			case "seasonA":
+				// ep02 vanished; ep03 replaced (size 9999).
+				return []DirEntry{
+					{Name: "ep01.mkv", Ref: "seasonA/ep01.mkv", Size: 1000, ModTime: now},
+					{Name: "ep03.mkv", Ref: "seasonA/ep03.mkv", Size: 9999, ModTime: now},
+				}, nil
+			case "seasonB":
+				return []DirEntry{
+					{Name: "ep01.mkv", Ref: "seasonB/ep01.mkv", Size: 2000, ModTime: now},
+				}, nil
+			}
+			return nil, fmt.Errorf("no such dir %q", ref)
+		},
+		Stat: func(ctx context.Context, mountID, ref string) (int64, time.Time, string, error) {
+			statCalls++
+			return 0, time.Time{}, "", fmt.Errorf("Stat must not be called")
+		},
+	}, Options{})
+	defer s.Shutdown()
+	wl, err := s.WatchList()
+	if err != nil {
+		t.Fatalf("WatchList: %v", err)
+	}
+	if len(wl) != 2 || wl[0].Ref != "seasonA/ep01.mkv" || wl[1].Ref != "seasonB/ep01.mkv" {
+		t.Fatalf("WatchList = %+v, want [seasonA/ep01 seasonB/ep01]", wl)
+	}
+	if statCalls != 0 {
+		t.Fatalf("Stat calls = %d, want 0 (grouped validation)", statCalls)
+	}
+	if listCalls["seasonA"] != 1 || listCalls["seasonB"] != 1 || len(listCalls) != 2 {
+		t.Fatalf("ListDir calls = %v, want one per folder", listCalls)
+	}
+	// The replaced row is deleted; the vanished row is not
+	// (same as the old Stat-error path).
+	var n int
+	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM playback_progress WHERE ref = 'seasonA/ep03.mkv'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("replaced row count = %d err=%v, want deleted", n, err)
+	}
+	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM playback_progress WHERE ref = 'seasonA/ep02.mkv'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("vanished row count = %d err=%v, want kept", n, err)
 	}
 }

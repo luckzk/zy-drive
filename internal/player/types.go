@@ -39,16 +39,23 @@ type Deps struct {
 	PlaybackURL func(ctx context.Context, mountID, ref string) (url, token string, err error)
 	// PlaybackURLSized mints like PlaybackURL but takes the
 	// file's name/size from the directory listing instead of
-	// Stat-ing the file again (v0.72.4). Optional: nil, or a
-	// zero size, falls back to PlaybackURL. Audio queues use
-	// it — on cloud189 one Stat re-lists the whole parent
-	// folder, so minting a big music folder track by track
-	// was one huge listing per track.
+	// Stat-ing the file again (v0.72.4). Optional: nil falls
+	// back to PlaybackURL; a zero-size non-requested item is
+	// skipped rather than Stat'ed. Audio and video queues
+	// use it — on cloud189 one Stat re-lists the whole
+	// parent folder, so minting a big folder item by item
+	// was one huge listing per item.
 	PlaybackURLSized func(ctx context.Context, mountID, ref, name string, size int64) (url, token string, err error)
 	RevokeToken      func(token string)
 	Browse           func(ctx context.Context, mountID, ref string) ([]DirEntry, error)
-	Stat             func(ctx context.Context, mountID, ref string) (size int64, mtime time.Time, name string, err error)
-	OpenRead         func(ctx context.Context, mountID, ref string) (io.ReadCloser, error)
+	// ListDir is a live (uncached) listing of one folder,
+	// used by WatchList to validate every continue-watching
+	// row in a folder with one listing instead of one Stat
+	// per row (v0.72.5). Optional: nil keeps the per-row
+	// Stat validation.
+	ListDir  func(ctx context.Context, mountID, ref string) ([]DirEntry, error)
+	Stat     func(ctx context.Context, mountID, ref string) (size int64, mtime time.Time, name string, err error)
+	OpenRead func(ctx context.Context, mountID, ref string) (io.ReadCloser, error)
 	// DownloadSubtitle downloads one subtitle file through the
 	// preview cache and returns its local path.
 	DownloadSubtitle func(ctx context.Context, mountID, ref string) (string, error)

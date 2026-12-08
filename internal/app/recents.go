@@ -108,8 +108,31 @@ func (a *App) ListRecents(ctx context.Context) ([]RecentItem, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: 列出最近文件失败，请重试")
 	}
+	// Locked vault rows are placeholders and never validated
+	// (v0.71.0); the rest validate in one grouped batch.
+	// Recents store no path column: the stored ref is the
+	// lookup key (a server ID on ID-based mounts, the path
+	// elsewhere), and validation re-resolves the current
+	// path from it.
+	toValidate := make([]storedRefRow, 0, len(rows))
+	validateIdx := make([]int, 0, len(rows))
+	for i, r := range rows {
+		if isVault, locked, _ := a.vaultLockedState(r.MountID); isVault && locked {
+			continue
+		}
+		toValidate = append(toValidate, storedRefRow{
+			mountID: r.MountID, ref: r.Ref,
+			storedName: r.Name, storedIsDir: r.IsDir,
+		})
+		validateIdx = append(validateIdx, i)
+	}
+	results := a.validateStoredRefs(ctx, toValidate)
+	byRow := make(map[int]storedRefResult, len(results))
+	for j, i := range validateIdx {
+		byRow[i] = results[j]
+	}
 	out := make([]RecentItem, 0, len(rows))
-	for _, r := range rows {
+	for i, r := range rows {
 		if isVault, locked, vaultName := a.vaultLockedState(r.MountID); isVault && locked {
 			out = append(out, RecentItem{
 				MountID: r.MountID, Ref: vaultLocalCodec{a: a}.Token(r.MountID, r.Ref),
@@ -119,21 +142,17 @@ func (a *App) ListRecents(ctx context.Context) ([]RecentItem, error) {
 			})
 			continue
 		}
-		// Recents store no path column: the stored ref is the
-		// lookup key (a server ID on ID-based mounts, the path
-		// elsewhere), and validation re-resolves the current
-		// path from it.
-		path, name, isDir, valid := a.validateStoredRef(ctx, r.MountID, r.Ref, "", r.Name, r.IsDir)
+		res := byRow[i]
 		out = append(out, RecentItem{
 			MountID:      r.MountID,
 			Ref:          r.Ref,
-			Path:         path,
-			Name:         name,
+			Path:         res.path,
+			Name:         res.name,
 			Kind:         string(r.Kind),
 			Size:         r.Size,
-			IsDir:        isDir,
+			IsDir:        res.isDir,
 			LastOpenedAt: r.LastOpenedAt.Format(time.RFC3339),
-			Valid:        valid,
+			Valid:        res.valid,
 		})
 	}
 	return out, nil
