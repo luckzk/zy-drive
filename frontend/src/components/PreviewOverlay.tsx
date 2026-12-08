@@ -39,6 +39,7 @@ import { tierOf, usePreviewSource } from './previewShared'
 import { DesignCoverBig, stripExt } from './musicShared'
 import type { ToastAction } from './Toasts'
 import { isVaultMountId } from '../lib/vault'
+import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
 
 // Failure panel: reason + Download + system-open (+ retry when
@@ -146,6 +147,9 @@ export default function PreviewOverlay({
   const [pdfState, setPdfState] = useState<{ page: number; total: number; scale: number } | null>(null)
   const pdfApiRef = useRef<PdfApi | null>(null)
   const [busy, setBusy] = useState(false)
+  const { starting: playerStarting, run: runPlayerStart } = usePlayerStarting(() =>
+    onToast?.('播放器启动超时，请再试一次；如果一直这样，检查 mpv 是否能正常打开。', 'error'),
+  )
   // Bottom toolbar: visible on mouse activity, fades out after
   // 2s of stillness (report §四). The top bar stays visible.
   const [chromeHidden, setChromeHidden] = useState(false)
@@ -250,8 +254,8 @@ export default function PreviewOverlay({
   // is in the mpv window now, not here. mpv missing gets the
   // install guidance, never the raw engine error.
   const handlePlayInPlayer = async () => {
-    if (busy) return
-    setBusy(true)
+    if (busy || playerStarting) return
+    await runPlayerStart(async () => {
     try {
       await api.playerPlay(mount.id, node.ref, dirRef ?? '', false)
       onPlayerStarted?.()
@@ -265,9 +269,8 @@ export default function PreviewOverlay({
       } else {
         onToast?.(friendlyError(e), 'error')
       }
-    } finally {
-      setBusy(false)
     }
+    })
   }
 
   // v0.62.0 (M1): 内置音乐播放器 — play this audio file in
@@ -277,8 +280,8 @@ export default function PreviewOverlay({
   // bar / Now Playing page now, not here. mpv missing gets the
   // install guidance, never the raw engine error.
   const handlePlayAudio = async () => {
-    if (busy) return
-    setBusy(true)
+    if (busy || playerStarting) return
+    await runPlayerStart(async () => {
     try {
       await api.playerPlayAudio(mount.id, node.ref, dirRef ?? '', false)
       onPlayerStarted?.()
@@ -292,9 +295,8 @@ export default function PreviewOverlay({
       } else {
         onToast?.(friendlyError(e), 'error')
       }
-    } finally {
-      setBusy(false)
     }
+    })
   }
 
   const handleCopyText = async () => {
@@ -398,6 +400,7 @@ export default function PreviewOverlay({
       onKeyDown={onKeyDown}
       onMouseMove={pokeChrome}
     >
+      {playerStarting && <PlayerStartingPill />}
       {/* Top bar: info toggle left, filename centered (ellipsis),
           download / system-open / close right. No share button —
           there is no Share wiring behind it (provider-todo §0.2). */}
@@ -428,10 +431,10 @@ export default function PreviewOverlay({
             className="preview-icon-btn"
             aria-label="用内置播放器播放"
             title="用内置播放器播放"
-            disabled={busy}
+            disabled={busy || playerStarting}
             onClick={() => void handlePlayInPlayer()}
           >
-            <IconPlay size={18} />
+            {playerStarting ? <span className="player-starting-spinner" aria-hidden="true" /> : <IconPlay size={18} />}
           </button>
         )}
         {!isVaultMountId(mount.id) && (
@@ -552,8 +555,8 @@ export default function PreviewOverlay({
           {tier === 'audio' && (
             <div className="preview-audio-panel" onClick={(e) => e.stopPropagation()}>
               <DesignCoverBig title={stripExt(node.name)} artist="" album="" accent="" />
-              <button type="button" className="btn-primary" disabled={busy} onClick={() => void handlePlayAudio()}>
-                播放
+              <button type="button" className="btn-primary" disabled={busy || playerStarting} onClick={() => void handlePlayAudio()}>
+                {playerStarting ? '正在启动播放器…' : '播放'}
               </button>
             </div>
           )}

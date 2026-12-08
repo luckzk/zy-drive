@@ -52,7 +52,7 @@ local GREEN_DK   = "48CC5D"
 local AMBER      = "F59E0B"  -- A-B 循环段
 local WHITE      = "FFFFFF"
 local BAR_BG     = "101418"  -- 控制条底（深蓝灰，半透明透画面）
-local MENU_BG    = "1E1E20"  -- 深色菜单底（原型）
+local MENU_BG    = "101418"  -- 菜单底与控制条同色半透明
 local MENU_LINE  = "3A3A3E"
 local MENU_HOVER = "FFFFFF"
 local TEXT_DIM   = "AAAAAA"
@@ -656,15 +656,15 @@ local function render_bar(ass, w, h)
     -- 第一行：左标题 + 副标题，右时间（当前 / 总时长）。
     local ty = bar_top + 10 * u
     local time_txt = fmt_time(S.pos) .. " / " .. fmt_time(S.duration)
-    local time_w = text_width(time_txt, 14 * u)
-    draw_text_r(ass, inner_x1, ty + 3 * u, 14 * u, WHITE, 0.92, time_txt)
+    local time_w = text_width(time_txt, 13 * u)
+    draw_text_r(ass, inner_x1, ty + 2 * u, 13 * u, WHITE, 0.92, time_txt)
     local title_max = math.min((inner_x1 - inner_x0) * 0.62,
                                inner_x1 - inner_x0 - time_w - 28 * u)
-    local title = truncate(bar_title(), title_max, 17 * u)
-    draw_text(ass, inner_x0, ty, 17 * u, WHITE, 1, title, true)
+    local title = truncate(bar_title(), title_max, 16 * u)
+    draw_text(ass, inner_x0, ty, 16 * u, WHITE, 1, title)
     local sub = bar_subtitle()
     if sub ~= "" then
-        draw_text(ass, inner_x0, ty + 20 * u, 12 * u, TEXT_DIM, 0.95, sub)
+        draw_text(ass, inner_x0, ty + 19 * u, 13 * u, TEXT_DIM, 0.95, sub)
     end
 
     -- 第二行：细进度条（底 / 已缓冲 / A-B 段 / 已播 / 圆点滑块）。
@@ -720,10 +720,25 @@ local function render_bar(ass, w, h)
         end
     end
     local function draw_skip(cx, dir)
-        -- 圆弧箭头字形放大 + 10 分开排，不挤在一起。
-        draw_text_c(ass, cx - 8 * u, cy - 13 * u, 25 * u, WHITE, 0.97,
-                    dir < 0 and "⟲" or "⟳")
-        draw_text_c(ass, cx + 11 * u, cy - 2 * u, 12 * u, WHITE, 0.97, "10")
+        -- 矢量圆弧箭头（不依赖字体字形）：小圆点连成 250° 弧，
+        -- 箭头在弧顶指向 dir 方向（快退朝左、快进朝右），
+        -- 数字 10 居中在弧内，与播放图标同高。
+        local r = 12.5 * u
+        local a0 = dir < 0 and -35 or 215   -- 弧起点（度，0=右，逆时针为正的数学角取反）
+        local sweep = dir < 0 and -250 or 250
+        for i = 0, 28 do
+            local ang = math.rad(a0 + sweep * i / 28)
+            draw_circle(ass, cx + r * math.cos(ang), cy - r * math.sin(ang),
+                        1.7 * u, WHITE, 0.97)
+        end
+        -- 箭头：弧终点在顶部，三角指向 dir 水平方向。
+        local tipx = cx + dir * 3 * u
+        local tipy = cy - r - 1 * u
+        draw_poly(ass, { { tipx + dir * 7 * u, tipy },
+                         { tipx - dir * 3 * u, tipy - 5.5 * u },
+                         { tipx - dir * 3 * u, tipy + 5.5 * u } },
+                  WHITE, 0.97)
+        draw_text_c(ass, cx, cy - 6 * u, 11.5 * u, WHITE, 0.97, "10")
     end
     icon_btn("play", inner_x0 + 26 * u, draw_play)
     icon_btn("back10", inner_x0 + 92 * u, function(cx) draw_skip(cx, -1) end)
@@ -752,7 +767,7 @@ local function render_bar(ass, w, h)
         end
     end)
     icon_btn("sub", rx - 112 * u, function(cx)
-        draw_text_c(ass, cx, cy - 9 * u, 16 * u, WHITE, 0.97, "字幕")
+        draw_text_c(ass, cx, cy - 8 * u, 13.5 * u, WHITE, 0.97, "字幕")
     end)
     -- 音量滑条（图标左侧，76u）。
     local vol_x1 = rx - 112 * u - 34 * u
@@ -1244,16 +1259,17 @@ local function build_menu(name)
     return items
 end
 
-local function item_height(it)
-    if it.t == "head" then return 22
-    elseif it.t == "sep" then return 9
-    elseif it.t == "item" then return 30
-    elseif it.t == "step" then return 32
-    elseif it.t == "slider" then return 32
-    elseif it.t == "toggle" then return 30
-    elseif it.t == "seg" then return 32
-    elseif it.t == "info" then return 26 end
-    return 30
+local function item_height(it, u)
+    u = u or 1
+    if it.t == "head" then return 24 * u
+    elseif it.t == "sep" then return 10 * u
+    elseif it.t == "item" then return 34 * u
+    elseif it.t == "step" then return 36 * u
+    elseif it.t == "slider" then return 36 * u
+    elseif it.t == "toggle" then return 34 * u
+    elseif it.t == "seg" then return 36 * u
+    elseif it.t == "info" then return 30 * u end
+    return 34 * u
 end
 
 local MENU_ANCHOR = { speed = "more", sub = "sub", audio = "more",
@@ -1266,9 +1282,12 @@ local function render_menu(ass, w, h, bar_top)
     if S.drawer then return end  -- 菜单与抽屉互斥（见 #13）
     local items = build_menu(name)
     if #items == 0 then return end
-    local mw = name == "info" and 300 or 260
+    -- 菜单与控制条同一缩放（按窗口高），字阶统一 14u 一档，
+    -- 不再出现条大菜单小的脱节。
+    local u = clamp(h / 720, 0.85, 1.7)
+    local mw = (name == "info" and 320 or 285) * u
     local sum_h = 0
-    for _, it in ipairs(items) do sum_h = sum_h + item_height(it) end
+    for _, it in ipairs(items) do sum_h = sum_h + item_height(it, u) end
     local anchor = btn_rects[MENU_ANCHOR[name]]
     local mx = 8
     if anchor then mx = clamp(anchor.x0, 8, w - mw - 8) end
@@ -1286,60 +1305,60 @@ local function render_menu(ass, w, h, bar_top)
     -- 往下滚到底也要让最后一行露出来：尾巴不够一页时往回挪。
     local function tail_h(from)
         local t = 0
-        for i = from, #items do t = t + item_height(items[i]) end
+        for i = from, #items do t = t + item_height(items[i], u) end
         return t
     end
     while S.menu_scroll > 0 and tail_h(S.menu_scroll + 1) < area_h do
         S.menu_scroll = S.menu_scroll - 1
     end
 
-    draw_box(ass, mx - 1, my - 1, mx + mw + 1, my + mh + 1, 10, MENU_LINE, 1)
-    draw_box(ass, mx, my, mx + mw, my + mh, 10, MENU_BG, 0.97)
+    draw_box(ass, mx - 1, my - 1, mx + mw + 1, my + mh + 1, 14 * u, WHITE, 0.20)
+    draw_box(ass, mx, my, mx + mw, my + mh, 14 * u, MENU_BG, 0.88)
 
     local y = my + 4
     local first_visible, last_visible = nil, nil
     for idx = S.menu_scroll + 1, #items do
         local it = items[idx]
-        local ih = item_height(it)
+        local ih = item_height(it, u)
         if y + ih > my + 4 + area_h then break end
         local hid = "menu-" .. idx
         if first_visible == nil then first_visible = idx end
         last_visible = idx
         if it.t == "head" then
-            draw_text(ass, mx + 12, y + 3, 11, TEXT_DIM, 1, it.label)
+            draw_text(ass, mx + 16 * u, y + 4 * u, 12.5 * u, TEXT_DIM, 1, it.label)
         elseif it.t == "sep" then
-            draw_box(ass, mx + 8, y + 4, mx + mw - 8, y + 5, 0, MENU_LINE, 1)
+            draw_box(ass, mx + 12 * u, y + 4 * u, mx + mw - 12 * u, y + 5 * u, 0, MENU_LINE, 0.8)
         elseif it.t == "item" then
             if S.hover == hid then
                 draw_box(ass, mx + 4, y, mx + mw - 4, y + ih, 6, MENU_HOVER, 0.08)
             end
             local label = it.label
             if it.checked then
-                draw_text(ass, mx + 12, y + 7, 13, GREEN, 1, "✓", true)
+                draw_text(ass, mx + 14 * u, y + 9 * u, 14 * u, GREEN, 1, "✓", true)
             end
-            local lw = mw - 30 - (it.sub ~= "" and text_width(it.sub, 11) + 10 or 0)
-            draw_text(ass, mx + 30, y + 7, 13, WHITE, 1,
-                      truncate(label, lw, 13))
+            local lw = mw - 38 * u - (it.sub ~= "" and text_width(it.sub, 12.5 * u) + 12 * u or 0)
+            draw_text(ass, mx + 36 * u, y + 9 * u, 14 * u, WHITE, 1,
+                      truncate(label, lw, 14 * u))
             if it.sub ~= "" then
-                draw_text_r(ass, mx + mw - 10, y + 8, 11, TEXT_DIM, 1, it.sub)
+                draw_text_r(ass, mx + mw - 14 * u, y + 10 * u, 12.5 * u, TEXT_DIM, 1, it.sub)
             end
             add_hit(hid, mx + 4, y, mx + mw - 4, y + ih, "menu-item", it)
         elseif it.t == "step" then
-            draw_text(ass, mx + 12, y + 8, 13, WHITE, 1, it.label)
+            draw_text(ass, mx + 12, y + 8, 14 * u, WHITE, 1, it.label)
             local plus_x = mx + mw - 12 - 24
             local val_x = plus_x - 48
             local minus_x = val_x - 28
             draw_box(ass, minus_x, y + 4, minus_x + 24, y + 28, 5, "2A2A2E", 1)
-            draw_text_c(ass, minus_x + 12, y + 8, 13, WHITE, 1, "−")
-            draw_text_c(ass, val_x + 24, y + 8, 13, TEXT_DIM, 1, tostring(it.value))
+            draw_text_c(ass, minus_x + 12, y + 8, 14 * u, WHITE, 1, "−")
+            draw_text_c(ass, val_x + 24, y + 8, 14 * u, TEXT_DIM, 1, tostring(it.value))
             draw_box(ass, plus_x, y + 4, plus_x + 24, y + 28, 5, "2A2A2E", 1)
-            draw_text_c(ass, plus_x + 12, y + 8, 13, WHITE, 1, "＋")
+            draw_text_c(ass, plus_x + 12, y + 8, 14 * u, WHITE, 1, "＋")
             add_hit(hid .. "-minus", minus_x, y + 4, minus_x + 24, y + 28,
                     "menu-step", it.minus)
             add_hit(hid .. "-plus", plus_x, y + 4, plus_x + 24, y + 28,
                     "menu-step", it.plus)
         elseif it.t == "slider" then
-            draw_text(ass, mx + 12, y + 8, 13, WHITE, 1, it.label)
+            draw_text(ass, mx + 12, y + 8, 14 * u, WHITE, 1, it.label)
             local tx0, tx1 = mx + 72, mx + mw - 46
             local cy = y + ih / 2
             draw_box(ass, tx0, cy - 2, tx1, cy + 2, 2, MENU_LINE, 1)
@@ -1349,16 +1368,16 @@ local function render_menu(ass, w, h, bar_top)
             draw_circle(ass, fx, cy, 5.5, WHITE, 1)
             local disp = it.fmt and it.fmt(it.value)
                 or tostring(math.floor(it.value + 0.5))
-            draw_text_r(ass, mx + mw - 10, y + 8, 12, TEXT_DIM, 1, disp)
+            draw_text_r(ass, mx + mw - 10, y + 8, 12.5 * u, TEXT_DIM, 1, disp)
             add_hit(hid, tx0 - 4, y, tx1 + 4, y + ih, "menu-slider", it)
         elseif it.t == "toggle" then
             if S.hover == hid then
                 draw_box(ass, mx + 4, y, mx + mw - 4, y + ih, 6, MENU_HOVER, 0.08)
             end
             if it.on then
-                draw_text(ass, mx + 12, y + 7, 13, GREEN, 1, "✓", true)
+                draw_text(ass, mx + 14 * u, y + 9 * u, 14 * u, GREEN, 1, "✓", true)
             end
-            draw_text(ass, mx + 30, y + 7, 13, WHITE, 1, it.label)
+            draw_text(ass, mx + 30, y + 7, 14 * u, WHITE, 1, it.label)
             local sx = mx + mw - 12 - 30
             local sy = y + 6
             draw_box(ass, sx, sy, sx + 30, sy + 17, 8,
@@ -1368,20 +1387,20 @@ local function render_menu(ass, w, h, bar_top)
             add_hit(hid, mx + 4, y, mx + mw - 4, y + ih, "menu-toggle", it)
         elseif it.t == "seg" then
             if it.label then
-                draw_text(ass, mx + 12, y + 8, 13, WHITE, 1, it.label)
+                draw_text(ass, mx + 12, y + 8, 14 * u, WHITE, 1, it.label)
             end
-            local sx = mx + 12 + (it.label and text_width(it.label, 13) + 10 or 0)
+            local sx = mx + 12 + (it.label and text_width(it.label, 14 * u) + 10 or 0)
             for oi, opt in ipairs(it.options) do
-                local ow = round(text_width(opt.label, 12)) + 18
+                local ow = round(text_width(opt.label, 12.5 * u)) + 18
                 if sx + ow > mx + mw - 8 then break end
                 local oy = y + 4
                 if opt.selected then
                     draw_box(ass, sx, oy, sx + ow, oy + 24, 5, GREEN, 0.16)
-                    draw_text_c(ass, sx + ow / 2, oy + 5, 12, GREEN, 1,
+                    draw_text_c(ass, sx + ow / 2, oy + 5, 12.5 * u, GREEN, 1,
                                 opt.label, true)
                 else
                     draw_box(ass, sx, oy, sx + ow, oy + 24, 5, "2A2A2E", 1)
-                    draw_text_c(ass, sx + ow / 2, oy + 5, 12, WHITE, 1,
+                    draw_text_c(ass, sx + ow / 2, oy + 5, 12.5 * u, WHITE, 1,
                                 opt.label)
                 end
                 add_hit(hid .. "-seg" .. oi, sx, oy, sx + ow, oy + 24,
@@ -1389,9 +1408,9 @@ local function render_menu(ass, w, h, bar_top)
                 sx = sx + ow + 4
             end
         elseif it.t == "info" then
-            draw_text(ass, mx + 12, y + 5, 13, TEXT_DIM, 1, it.label)
-            draw_text(ass, mx + 96, y + 5, 13, WHITE, 1,
-                      truncate(tostring(it.value), mw - 110, 13))
+            draw_text(ass, mx + 12, y + 5, 14 * u, TEXT_DIM, 1, it.label)
+            draw_text(ass, mx + 96, y + 5, 14 * u, WHITE, 1,
+                      truncate(tostring(it.value), mw - 120 * u, 14 * u))
         end
         y = y + ih
     end
@@ -1402,9 +1421,9 @@ local function render_menu(ass, w, h, bar_top)
         local fy = my + mh - 28
         local up_x, dn_x = mx + mw / 2 - 34, mx + mw / 2 + 6
         draw_box(ass, up_x, fy, up_x + 28, fy + 24, 5, "2A2A2E", 1)
-        draw_text_c(ass, up_x + 14, fy + 4, 12, WHITE, 1, "▲")
+        draw_text_c(ass, up_x + 14, fy + 4, 12.5 * u, WHITE, 1, "▲")
         draw_box(ass, dn_x, fy, dn_x + 28, fy + 24, 5, "2A2A2E", 1)
-        draw_text_c(ass, dn_x + 14, fy + 4, 12, WHITE, 1, "▼")
+        draw_text_c(ass, dn_x + 14, fy + 4, 12.5 * u, WHITE, 1, "▼")
         add_hit("menu-up", up_x, fy, up_x + 28, fy + 24, "menu-scroll", -page)
         add_hit("menu-down", dn_x, fy, dn_x + 28, fy + 24, "menu-scroll",
                 page)
@@ -1416,7 +1435,8 @@ end
 ----------------------------------------------------------------------
 local function render_drawer(ass, w, h, bar_top)
     if not S.drawer then return end
-    local dw = math.min(300, math.floor(w * 0.38))
+    local u = clamp(h / 720, 0.85, 1.7)
+    local dw = math.min(320 * u, math.floor(w * 0.38))
     local x0, y0, y1 = w - dw, 0, bar_top
     if y1 < 60 then y1 = h end
     draw_box(ass, x0, y0, w, y1, 0, "121214", 0.96)
@@ -1424,7 +1444,7 @@ local function render_drawer(ass, w, h, bar_top)
 
     -- 窄抽屉收起标题（见 #14）：dw < 212 时“随机”会盖住标题“列表”两字。
     if dw >= 212 then
-        draw_text(ass, x0 + 14, 14, 14, WHITE, 1, "播放列表", true)
+        draw_text(ass, x0 + 14, 15 * u, 14, WHITE, 1, "播放列表", true)
     end
     -- 头部工具：随机 / 清空 / 关闭。
     local hx = w - 14
@@ -1438,7 +1458,7 @@ local function render_drawer(ass, w, h, bar_top)
         else
             draw_box(ass, bx, 10, bx + bw, 34, 5, WHITE, 0.08)
         end
-        draw_text_c(ass, bx + bw / 2, 15, 12, on and GREEN or WHITE, 1, label)
+        draw_text_c(ass, bx + bw / 2, 15, 12.5 * u, on and GREEN or WHITE, 1, label)
         add_hit(id, bx, 10, bx + bw, 34, "drawer-btn", id)
         hx = hx - 6
     end
@@ -1453,10 +1473,10 @@ local function render_drawer(ass, w, h, bar_top)
     end
 
     local list_y = 48
-    local row_h = 34
+    local row_h = 36 * u
     local n = #S.playlist
     if n == 0 then
-        draw_text_c(ass, x0 + dw / 2, list_y + 20, 13, TEXT_DIM, 1, "列表为空")
+        draw_text_c(ass, x0 + dw / 2, list_y + 20, 14 * u, TEXT_DIM, 1, "列表为空")
         return
     end
     local visible = math.max(1, math.floor((y1 - list_y - 8) / row_h))
@@ -1468,9 +1488,9 @@ local function render_drawer(ass, w, h, bar_top)
         list_bottom = y1 - 34
         local up_x, dn_x = x0 + dw / 2 - 34, x0 + dw / 2 + 6
         draw_box(ass, up_x, y1 - 30, up_x + 28, y1 - 6, 5, "2A2A2E", 1)
-        draw_text_c(ass, up_x + 14, y1 - 26, 12, WHITE, 1, "▲")
+        draw_text_c(ass, up_x + 14, y1 - 26, 12.5 * u, WHITE, 1, "▲")
         draw_box(ass, dn_x, y1 - 30, dn_x + 28, y1 - 6, 5, "2A2A2E", 1)
-        draw_text_c(ass, dn_x + 14, y1 - 26, 12, WHITE, 1, "▼")
+        draw_text_c(ass, dn_x + 14, y1 - 26, 12.5 * u, WHITE, 1, "▼")
         add_hit("drawer-up", up_x, y1 - 30, up_x + 28, y1 - 6,
                 "drawer-scroll", -1)
         add_hit("drawer-down", dn_x, y1 - 30, dn_x + 28, y1 - 6,
@@ -1490,7 +1510,7 @@ local function render_drawer(ass, w, h, bar_top)
             draw_box(ass, x0 + 6, ry, w - 6, ry + row_h - 2, 6, WHITE, 0.08)
         end
         local num = is_cur and "▶" or tostring(i)
-        draw_text(ass, x0 + 16, ry + 9, 12, is_cur and GREEN or TEXT_DIM, 1,
+        draw_text(ass, x0 + 16, ry + 9, 12.5 * u, is_cur and GREEN or TEXT_DIM, 1,
                   num, is_cur)
         -- 已看完徽标（见 #22）：下标在 user-data/zydrive/done 数组里且不是
         -- 当前行时，行尾画绿色“已看完”（原型 v3 同款，当前行不画）。
@@ -1498,14 +1518,14 @@ local function render_drawer(ass, w, h, bar_top)
             and S.done_idx[i - 1] == true
         local name_w = dw - 62 - (is_cur and 0 or 26)
             - (show_done and 44 or 0)
-        draw_text(ass, x0 + 40, ry + 9, 13, WHITE, 1,
-                  truncate(it.title, name_w, 13))
+        draw_text(ass, x0 + 40, ry + 9, 14 * u, WHITE, 1,
+                  truncate(it.title, name_w, 14 * u))
         if show_done then
-            draw_text_r(ass, w - 12, ry + 9, 11, GREEN, 1, "已看完")
+            draw_text_r(ass, w - 12, ry + 9, 12 * u, GREEN, 1, "已看完")
         end
         if not is_cur and S.hover == hid then
             local rm_x = show_done and (w - 72) or (w - 28)
-            draw_text(ass, rm_x, ry + 9, 13, TEXT_DIM, 1, "✕")
+            draw_text(ass, rm_x, ry + 9, 14 * u, TEXT_DIM, 1, "✕")
             add_hit("drawer-rm-" .. i, rm_x - 4, ry + 4, rm_x + 20,
                     ry + row_h - 4, "drawer-rm", i - 1)
         end
