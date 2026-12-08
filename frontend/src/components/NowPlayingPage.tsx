@@ -49,6 +49,7 @@ import {
   playlistItemArtistLine,
   trackArtistLine,
   trackTitle,
+  useAudioCover,
 } from './musicShared'
 import type { ToastTone } from './Toasts'
 
@@ -66,6 +67,7 @@ export default function NowPlayingPage({
   onToast?: (message: string, tone?: ToastTone) => void
 }) {
   const acc = accentOf(state) || DEFAULT_ACCENT
+  const coverUrl = useAudioCover(state.mountId, state.ref)
   const title = trackTitle(state)
   const artistLine = trackArtistLine(state)
   const artist = state.metadata?.artist?.trim() ?? ''
@@ -432,7 +434,7 @@ export default function NowPlayingPage({
               {moreMenuEl}
             </span>
           </div>
-          {playerStyle === 'vu' ? vuPanelEl : <DesignCoverBig title={title} artist={artist} album={album} accent={acc} />}
+          {playerStyle === 'vu' ? vuPanelEl : <DesignCoverBig title={title} artist={artist} album={album} accent={acc} coverUrl={coverUrl} />}
           <div className="music-page-title">
             <span className="music-page-title-text">
               <b>{title}</b>

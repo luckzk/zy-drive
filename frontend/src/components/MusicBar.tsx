@@ -29,6 +29,7 @@ import {
   hexA,
   trackArtistLine,
   trackTitle,
+  useAudioCover,
 } from './musicShared'
 import type { ToastTone } from './Toasts'
 
@@ -44,6 +45,7 @@ export default function MusicBar({
   onToast?: (message: string, tone?: ToastTone) => void
 }) {
   const acc = accentOf(state) || DEFAULT_ACCENT
+  const coverUrl = useAudioCover(state.mountId, state.ref)
   const title = trackTitle(state)
   const artistLine = trackArtistLine(state)
   const pct = state.duration > 0 ? Math.min(100, Math.max(0, (state.position / state.duration) * 100)) : 0
@@ -104,7 +106,7 @@ export default function MusicBar({
         <button type="button" className="music-bar-btn" aria-label="下一首" onClick={() => void api.playerNext().catch(fail)}>
           <IconNextFill />
         </button>
-        <DesignCoverMini title={title} accent={acc} playing={state.playing} onClick={() => onExpand('lyrics')} label="打开播放页" />
+        <DesignCoverMini title={title} accent={acc} coverUrl={coverUrl} playing={state.playing} onClick={() => onExpand('lyrics')} label="打开播放页" />
         <span className="music-bar-info" onClick={() => onExpand('lyrics')}>
           <b>{title}</b>
           {artistLine && <span>{artistLine}</span>}

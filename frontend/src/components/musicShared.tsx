@@ -11,7 +11,9 @@
 // app's real brand green, a missing title to the file name
 // (extension stripped), a missing artist/album to nothing —
 // never an invented name.
+import { useEffect, useState } from 'react'
 import type { CSSProperties } from 'react'
+import { api } from '../api/client'
 import type { PlayerState, PlaylistItem } from '../mygo'
 
 /** DEFAULT_ACCENT is the fallback when PlayerState.accent is empty: the app's real brand green, not an invented per-track colour. */
@@ -173,6 +175,35 @@ export function IconQueue({ size = 16 }: { size?: number }) {
   )
 }
 
+// ---- Embedded cover (v0.72.9) ----
+// One shared fetch per track: the preview pane, mini bar and
+// Now Playing page all ask through this cache, and the backend
+// caches too, so a track's head is read at most once. '' means
+// no embedded picture (or not loaded yet) — placeholder shows.
+const coverCache = new Map<string, Promise<string>>()
+
+export function useAudioCover(mountID: string, ref: string): string {
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    setUrl('')
+    if (!mountID || !ref) return
+    const key = `${mountID}\x00${ref}`
+    let pending = coverCache.get(key)
+    if (!pending) {
+      pending = api.audioCover(mountID, ref).catch(() => '')
+      coverCache.set(key, pending)
+    }
+    let cancelled = false
+    void pending.then((u) => {
+      if (!cancelled) setUrl(u)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [mountID, ref])
+  return url
+}
+
 // ---- Designed cover (mockup v4 §①) ----
 // v1 draws the cover, it does not read one: accent gradient +
 // big title + artist/album排版 + noise + gloss + vinyl rings.
@@ -185,16 +216,22 @@ export function DesignCoverMini({
   playing,
   onClick,
   label,
+  coverUrl,
 }: {
   title: string
   accent: string
   playing?: boolean
   onClick?: () => void
   label?: string
+  coverUrl?: string
 }) {
   const inner = (
     <>
-      <span aria-hidden>{title.charAt(0) || '♪'}</span>
+      {coverUrl ? (
+        <img src={coverUrl} alt="" aria-hidden style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+      ) : (
+        <span aria-hidden>{title.charAt(0) || '♪'}</span>
+      )}
       {playing && (
         <span className="music-cover-eq" aria-hidden>
           <EqualizerBars color="#fff" />
@@ -218,8 +255,15 @@ export function DesignCoverMini({
 }
 
 /** DesignCoverBig is the large cover on the Now Playing page's left page. */
-export function DesignCoverBig({ title, artist, album, accent }: { title: string; artist: string; album: string; accent: string }) {
+export function DesignCoverBig({ title, artist, album, accent, coverUrl }: { title: string; artist: string; album: string; accent: string; coverUrl?: string }) {
   const size = title.length > 20 ? 26 : title.length > 10 ? 32 : 42
+  if (coverUrl) {
+    return (
+      <div className="music-cover-big">
+        <img src={coverUrl} alt="" aria-hidden style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+      </div>
+    )
+  }
   return (
     <div className="music-cover-big" style={{ background: coverGradient(accent) }}>
       <span className="music-cover-vin" aria-hidden />

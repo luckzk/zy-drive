@@ -36,7 +36,7 @@ import {
 } from './icons'
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
-import { DesignCoverBig, stripExt } from './musicShared'
+import { DesignCoverBig, stripExt, useAudioCover } from './musicShared'
 import type { ToastAction } from './Toasts'
 import { isVaultMountId } from '../lib/vault'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
@@ -117,6 +117,7 @@ export default function PreviewOverlay({
   // means "no fetch": the idle branch below is guarded so the
   // system viewer never renders for audio.
   const source = usePreviewSource(mount.id, node.ref, tier === 'audio' ? 'system' : tier, retry)
+  const coverUrl = useAudioCover(tier === 'audio' ? mount.id : '', tier === 'audio' ? node.ref : '')
 
   // v0.32.0 最近文件：全屏预览里看到的每个文件记一条
   // preview（切到下一个文件也记，打开即记、不等看完）。
@@ -554,7 +555,7 @@ export default function PreviewOverlay({
               and closes the overlay. */}
           {tier === 'audio' && (
             <div className="preview-audio-panel" onClick={(e) => e.stopPropagation()}>
-              <DesignCoverBig title={stripExt(node.name)} artist="" album="" accent="" />
+              <DesignCoverBig title={stripExt(node.name)} artist="" album="" accent="" coverUrl={coverUrl} />
               <button type="button" className="btn-primary" disabled={busy || playerStarting} onClick={() => void handlePlayAudio()}>
                 {playerStarting ? '正在启动播放器…' : '播放'}
               </button>

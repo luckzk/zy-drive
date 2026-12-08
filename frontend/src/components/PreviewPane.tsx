@@ -25,7 +25,8 @@ import type { Node } from '../mygo'
 import { api, friendlyError, isMpvMissingError } from '../api/client'
 import { formatSize } from '../lib/format'
 import { extOf, renderMarkdownSafe, tierOf, usePreviewSource } from './previewShared'
-import { DesignCoverMini, stripExt } from './musicShared'
+import { DesignCoverBig, stripExt, useAudioCover } from './musicShared'
+import { usePlayerStarting } from './PlayerStarting'
 import { Skeleton } from './motion'
 import { isVaultMountId } from '../lib/vault'
 
@@ -49,7 +50,10 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
   const source = usePreviewSource(mountID, node.ref, tier === 'audio' ? 'system' : tier, retry)
   const [mediaFailed, setMediaFailed] = useState(false)
   const [opening, setOpening] = useState(false)
-  const [playing, setPlaying] = useState(false)
+  const coverUrl = useAudioCover(tier === 'audio' ? mountID : '', tier === 'audio' ? node.ref : '')
+  const { starting: playerStarting, run: runPlayerStart } = usePlayerStarting(() =>
+    onToast?.('播放器启动超时，请再试一次；如果一直这样，检查 mpv 是否能正常打开。'),
+  )
   // System-open / reveal failures surface here (the preview
   // source itself is fine — the file just wouldn't open).
   const [openError, setOpenError] = useState<string | null>(null)
@@ -107,19 +111,18 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
   // session, same as the fullscreen overlay — no webview <audio>
   // here, so a glance play can never double up with the session.
   const handlePlayAudio = async () => {
-    if (playing) return
-    setPlaying(true)
-    try {
-      await api.playerPlayAudio(mountID, node.ref, dirRef ?? '', false)
-    } catch (e) {
-      if (isMpvMissingError(e)) {
-        setOpenError('没有找到 mpv，请先安装：brew install mpv（mpv.io）。')
-      } else {
-        setOpenError(friendlyError(e))
+    if (playerStarting) return
+    await runPlayerStart(async () => {
+      try {
+        await api.playerPlayAudio(mountID, node.ref, dirRef ?? '', false)
+      } catch (e) {
+        if (isMpvMissingError(e)) {
+          setOpenError('没有找到 mpv，请先安装：brew install mpv（mpv.io）。')
+        } else {
+          setOpenError(friendlyError(e))
+        }
       }
-    } finally {
-      setPlaying(false)
-    }
+    })
   }
 
   const systemButtons = isVaultMountId(mountID) ? (
@@ -200,11 +203,17 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
               name stands in for the title; no artist or album
               is invented). */}
           {tier === 'audio' && (
-            <div style={{ height: 240, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8, textAlign: 'center' }}>
-              <DesignCoverMini title={stripExt(node.name)} accent="" />
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 8, textAlign: 'center' }}>
+              {/* v0.72.9: embedded album art when the file has
+                  one (head-read only, shared cache); the
+                  designed cover is the placeholder. No audio
+                  stream is preloaded either way. */}
+              <div style={{ width: 150 }}>
+                <DesignCoverBig title={stripExt(node.name)} artist="" album="" accent="" coverUrl={coverUrl} />
+              </div>
               <p style={{ margin: 0, fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>{node.name}</p>
-              <button type="button" className="btn-primary" disabled={playing} onClick={() => void handlePlayAudio()}>
-                {playing ? '正在播放…' : '播放'}
+              <button type="button" className="btn-primary" disabled={playerStarting} onClick={() => void handlePlayAudio()}>
+                {playerStarting ? '正在启动播放器…' : '播放'}
               </button>
             </div>
           )}
