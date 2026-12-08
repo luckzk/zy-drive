@@ -766,3 +766,67 @@ func TestExitReasonFor(t *testing.T) {
 		t.Fatalf("exitReasonFor(audio, signal) = %q, want 被信号终止", got)
 	}
 }
+
+// TestPlayAudioBigFolderVirtualQueue is the v0.72.4 regression: a
+// 500-track folder queues in full (virtual-queue style), but
+// every track mints through the sized path — local token
+// minting, zero per-track Stat/cloud requests — and mpv's
+// order matches the mirror, so Next from a mid-folder click
+// lands on the neighbouring track.
+func TestPlayAudioBigFolderVirtualQueue(t *testing.T) {
+	fakeMpvEnv(t, "")
+	db := openPlayerDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	md := &memDeps{
+		files: map[string]*memFile{},
+		dirs:  map[string][]DirEntry{},
+	}
+	for i := 0; i < 500; i++ {
+		ref := "song" + pad3(i) + ".mp3"
+		md.files[ref] = &memFile{name: ref, size: 1000 + int64(i), mtime: now}
+		md.dirs["big"] = append(md.dirs["big"], DirEntry{Name: ref, Ref: ref, Size: 1000 + int64(i), ModTime: now})
+	}
+	s := NewWithOptions(md.deps(t, db), Options{ExtraArgs: []string{"--vo=null", "--ao=null"}})
+	defer s.Shutdown()
+	if err := s.PlayAudio(context.Background(), "m1", "song250.mp3", "big", false); err != nil {
+		t.Fatalf("PlayAudio(big folder): %v", err)
+	}
+	st := s.State()
+	if len(st.Playlist) != 500 {
+		t.Fatalf("playlist = %d items, want the full 500-track queue", len(st.Playlist))
+	}
+	if st.PlaylistPos != 250 || st.Playlist[250].Ref != "song250.mp3" {
+		t.Fatalf("pos = %d ref = %q, want 250/song250.mp3", st.PlaylistPos, st.Playlist[st.PlaylistPos].Ref)
+	}
+	md.mu.Lock()
+	sized, plain := len(md.sizedMinted), len(md.minted)
+	md.mu.Unlock()
+	if sized != 500 || plain != 0 {
+		t.Fatalf("minted sized=%d plain=%d, want 500/0 (no per-track Stat path)", sized, plain)
+	}
+	if err := s.Next(); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	waitState(t, s, 5*time.Second, "next track is the neighbour", func(st PlayerState) bool {
+		return st.PlaylistPos == 251 && st.Ref == "song251.mp3"
+	})
+	if err := s.Prev(); err != nil {
+		t.Fatalf("Prev: %v", err)
+	}
+	waitState(t, s, 5*time.Second, "prev track is the neighbour", func(st PlayerState) bool {
+		return st.PlaylistPos == 250 && st.Ref == "song250.mp3"
+	})
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func pad3(i int) string {
+	s := "000"
+	n := i
+	for k := 2; k >= 0 && n > 0; k-- {
+		s = s[:k] + string(rune('0'+n%10)) + s[k+1:]
+		n /= 10
+	}
+	return s
+}

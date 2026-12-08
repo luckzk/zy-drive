@@ -136,7 +136,30 @@ func (a *App) PlaybackURL(ctx context.Context, mountID, ref string) (url, token 
 	if st.Mime != "" {
 		mime = st.Mime
 	}
-	tok, err := a.previewProxy().mintPlayback(h.Provider, a.transferLimiter, ref, st.Size, mime)
+	return a.mintPlaybackURL(mountID, h.Provider, ref, st.Size, mime)
+}
+
+// PlaybackURLWithSize mints a playback URL from the directory
+// listing's name/size, without Stat-ing the file (v0.72.4).
+// The music queue mints a whole window of tracks this way: on
+// cloud189 one Stat re-lists the parent folder, so per-track
+// Stat made a big music folder effectively unplayable. The
+// listing size is what the user sees in the file browser; if
+// the file changed size outside ZyDrive since, the proxy's
+// length for that track is stale until the folder refreshes.
+func (a *App) PlaybackURLWithSize(mountID, ref, name string, size int64) (url, token string, err error) {
+	prov, err := a.ProviderFor(mountID)
+	if err != nil {
+		return "", "", err
+	}
+	if size <= 0 {
+		return "", "", fmt.Errorf("app: 文件大小未知，无法播放")
+	}
+	return a.mintPlaybackURL(mountID, prov, ref, size, previewMime(name))
+}
+
+func (a *App) mintPlaybackURL(mountID string, prov storage.Provider, ref string, size int64, mime string) (string, string, error) {
+	tok, err := a.previewProxy().mintPlayback(prov, a.transferLimiter, ref, size, mime)
 	if err != nil {
 		log.Printf("playback: mount=%s ref=%s: mint failed: %v", mountID, logRef(mountID, ref), err)
 		return "", "", fmt.Errorf("app: %s", humanCloudError("播放", providerKindOf(a, mountID), err))

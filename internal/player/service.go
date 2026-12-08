@@ -307,6 +307,16 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	// Browse failure degrades to a one-item queue instead of
 	// failing playback of the file itself.
 	items, idx := s.buildPlaylist(ctx, mountID, ref, dirRef, name, kind == "audio")
+	if idx >= 0 && idx < len(items) {
+		items[idx].Size = size // fresh Stat wins over listing size
+	}
+	// Audio keeps the whole folder as the queue (v0.72.4,
+	// virtual-queue style like Navidrome/Jellyfin): entries
+	// come from the listing already in hand and sized
+	// minting is a local token mint with no cloud request,
+	// so a big folder costs no per-track Stat. Playback of
+	// the clicked track starts before the rest is appended
+	// (spawn/replace below), so queue size never delays it.
 
 	// A dead session lingers (process exited, cleanup not yet
 	// run): clear it BEFORE minting, so its cleanup revokes
@@ -332,7 +342,7 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	// The returned items/idx are the kept ones: dropping an
 	// item shifts the start index, so the caller must use
 	// these, not the buildPlaylist result.
-	items, urls, tokens, idx, err := s.mintPlaylist(ctx, mountID, items, idx)
+	items, urls, tokens, idx, err := s.mintPlaylist(ctx, mountID, items, idx, kind == "audio")
 	if err != nil {
 		return err
 	}
@@ -379,7 +389,7 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 		if _, err := ipc.Command([]any{"loadfile", urls[idx], "replace"}); err != nil {
 			return fmt.Errorf("播放失败：%v", err)
 		}
-		s.appendRest(ipc, urls, idx)
+		s.appendRest(ipc, urls, idx, kind == "audio")
 		// New queue, new finished set: the reused mpv may
 		// still carry the previous session's done indices.
 		s.pushDoneIndicesNow()
@@ -412,7 +422,7 @@ func (s *Service) playAt(ctx context.Context, mountID, ref, dirRef string, posit
 	if err != nil {
 		return err
 	}
-	s.appendRest(ipc, urls, idx)
+	s.appendRest(ipc, urls, idx, kind == "audio")
 	// The file may already be loaded (mpv starts fast): if the
 	// resume seek has not been consumed by file-loaded yet,
 	// apply it now; a failure leaves it for file-loaded.
@@ -475,7 +485,7 @@ func (s *Service) buildPlaylist(ctx context.Context, mountID, ref, dirRef, name 
 		} else if !isVideoFile(e.Name) {
 			continue
 		}
-		items = append(items, PlaylistItem{Name: e.Name, Ref: e.Ref})
+		items = append(items, PlaylistItem{Name: e.Name, Ref: e.Ref, Size: e.Size})
 	}
 	for i, it := range items {
 		if it.Ref == ref {
@@ -490,12 +500,29 @@ func (s *Service) buildPlaylist(ctx context.Context, mountID, ref, dirRef, name 
 // mintPlaylist mints a playback URL per item. The requested
 // item's failure fails Play; other items are skipped. It
 // returns the kept items plus the start index inside them.
-func (s *Service) mintPlaylist(ctx context.Context, mountID string, items []PlaylistItem, idx int) ([]PlaylistItem, []string, []string, int, error) {
+// Audio items with a listing size mint through
+// PlaybackURLSized when wired — no per-track Stat (v0.72.4);
+// video keeps the original per-item PlaybackURL path.
+func (s *Service) mintPlaylist(ctx context.Context, mountID string, items []PlaylistItem, idx int, audio bool) ([]PlaylistItem, []string, []string, int, error) {
 	kept := make([]PlaylistItem, 0, len(items))
 	var urls, tokens []string
 	newIdx := 0
 	for i, it := range items {
-		url, tok, err := s.deps.PlaybackURL(ctx, mountID, it.Ref)
+		var url, tok string
+		var err error
+		if audio && s.deps.PlaybackURLSized != nil && it.Size <= 0 && i != idx {
+			// No listing size: minting would need a Stat
+			// (on cloud189, a whole parent re-listing).
+			// Skip the track rather than reintroduce the
+			// per-track cloud cost this path exists to kill.
+			s.logf("player: 跳过大小未知的 %s", it.Name)
+			continue
+		}
+		if audio && s.deps.PlaybackURLSized != nil && it.Size > 0 {
+			url, tok, err = s.deps.PlaybackURLSized(ctx, mountID, it.Ref, it.Name, it.Size)
+		} else {
+			url, tok, err = s.deps.PlaybackURL(ctx, mountID, it.Ref)
+		}
 		if err != nil {
 			if i == idx {
 				return nil, nil, nil, 0, fmt.Errorf("播放失败：取播放链接失败：%v", err)
@@ -513,12 +540,24 @@ func (s *Service) mintPlaylist(ctx context.Context, mountID string, items []Play
 	return kept, urls, tokens, newIdx, nil
 }
 
-// appendRest appends every playlist URL except the start index
-// to mpv (append-play keeps the current item playing).
-func (s *Service) appendRest(ipc *ipcClient, urls []string, idx int) {
+// appendRest adds every playlist URL except the start index
+// to mpv (the start item is already playing). Video keeps the
+// historical append order. Audio inserts the tracks before
+// the start index at their real positions (loadfile
+// insert-at) and appends the rest, so mpv's order matches the
+// mirror: Next/Prev from a mid-folder click go to the
+// neighbouring tracks, and playlist-pos means the same index
+// on both sides. mpv older than insert-at support falls back
+// to appending that track (the old order).
+func (s *Service) appendRest(ipc *ipcClient, urls []string, idx int, audio bool) {
 	for i, u := range urls {
 		if i == idx {
 			continue
+		}
+		if audio && i < idx {
+			if _, err := ipc.Command([]any{"loadfile", u, "insert-at", i}); err == nil {
+				continue
+			}
 		}
 		if _, err := ipc.Command([]any{"loadfile", u, "append-play"}); err != nil {
 			s.logf("player: 追加 %s 到播放列表失败：%v", u, err)

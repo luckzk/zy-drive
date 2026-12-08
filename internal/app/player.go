@@ -53,6 +53,17 @@ func (a *App) player() *player.Service {
 			}
 			return httpURL, tok, nil
 		},
+		PlaybackURLSized: func(ctx context.Context, mountID, ref, name string, size int64) (string, string, error) {
+			url, tok, err := a.PlaybackURLWithSize(mountID, ref, name, size)
+			if err != nil {
+				return "", "", err
+			}
+			httpURL, err := a.playbackHTTPURL(url)
+			if err != nil {
+				return "", "", err
+			}
+			return httpURL, tok, nil
+		},
 		RevokeToken: a.RevokePlaybackToken,
 		Browse: func(ctx context.Context, mountID, ref string) ([]player.DirEntry, error) {
 			nodes, err := a.Browse(ctx, mountID, ref)

@@ -556,6 +556,20 @@ func (st *fakeMPVState) handle(cmd string, args []any) (data any, errStr string,
 			st.paused = false
 		case "append-play", "append":
 			st.playlist = append(st.playlist, url)
+		case "insert-at":
+			at := int(numArg(2))
+			if at < 0 {
+				at = 0
+			}
+			if at > len(st.playlist) {
+				at = len(st.playlist)
+			}
+			st.playlist = append(st.playlist, "")
+			copy(st.playlist[at+1:], st.playlist[at:])
+			st.playlist[at] = url
+			if at <= st.posIdx {
+				st.posIdx++
+			}
 		default:
 			st.playlist = []string{url}
 			st.posIdx = 0
@@ -716,13 +730,14 @@ type memFile struct {
 }
 
 type memDeps struct {
-	mu       sync.Mutex
-	files    map[string]*memFile // ref -> file
-	dirs     map[string][]DirEntry
-	contents map[string]string // ref -> file bytes (OpenRead)
-	minted   []string          // refs PlaybackURL was called for, in order
-	revoked  []string
-	subDir   string
+	mu          sync.Mutex
+	files       map[string]*memFile // ref -> file
+	dirs        map[string][]DirEntry
+	contents    map[string]string // ref -> file bytes (OpenRead)
+	minted      []string          // refs PlaybackURL was called for, in order
+	sizedMinted []string          // refs PlaybackURLSized was called for, in order
+	revoked     []string
+	subDir      string
 }
 
 func (m *memDeps) deps(t *testing.T, db *cache.DB) Deps {
@@ -739,6 +754,19 @@ func (m *memDeps) deps(t *testing.T, db *cache.DB) Deps {
 			}
 			tok := "tok-" + ref
 			m.minted = append(m.minted, ref)
+			return "http://127.0.0.1:9/preview/" + tok, tok, nil
+		},
+		PlaybackURLSized: func(ctx context.Context, mountID, ref, name string, size int64) (string, string, error) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if _, ok := m.files[ref]; !ok {
+				return "", "", fmt.Errorf("mem: no such file %q", ref)
+			}
+			if size <= 0 {
+				return "", "", fmt.Errorf("mem: sized mint with size %d", size)
+			}
+			tok := "tok-" + ref
+			m.sizedMinted = append(m.sizedMinted, ref)
 			return "http://127.0.0.1:9/preview/" + tok, tok, nil
 		},
 		RevokeToken: func(tok string) {

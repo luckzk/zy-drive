@@ -37,10 +37,18 @@ type Deps struct {
 	// translates its preview-scheme token URL to the loopback
 	// HTTP form before handing it here.
 	PlaybackURL func(ctx context.Context, mountID, ref string) (url, token string, err error)
-	RevokeToken func(token string)
-	Browse      func(ctx context.Context, mountID, ref string) ([]DirEntry, error)
-	Stat        func(ctx context.Context, mountID, ref string) (size int64, mtime time.Time, name string, err error)
-	OpenRead    func(ctx context.Context, mountID, ref string) (io.ReadCloser, error)
+	// PlaybackURLSized mints like PlaybackURL but takes the
+	// file's name/size from the directory listing instead of
+	// Stat-ing the file again (v0.72.4). Optional: nil, or a
+	// zero size, falls back to PlaybackURL. Audio queues use
+	// it — on cloud189 one Stat re-lists the whole parent
+	// folder, so minting a big music folder track by track
+	// was one huge listing per track.
+	PlaybackURLSized func(ctx context.Context, mountID, ref, name string, size int64) (url, token string, err error)
+	RevokeToken      func(token string)
+	Browse           func(ctx context.Context, mountID, ref string) ([]DirEntry, error)
+	Stat             func(ctx context.Context, mountID, ref string) (size int64, mtime time.Time, name string, err error)
+	OpenRead         func(ctx context.Context, mountID, ref string) (io.ReadCloser, error)
 	// DownloadSubtitle downloads one subtitle file through the
 	// preview cache and returns its local path.
 	DownloadSubtitle func(ctx context.Context, mountID, ref string) (string, error)
@@ -109,8 +117,11 @@ type Chapter struct {
 // Unplayed items keep "" — the frontend treats empty as "no
 // tags", never invented data.
 type PlaylistItem struct {
-	Name     string  `json:"name"`
-	Ref      string  `json:"ref"`
+	Name string `json:"name"`
+	Ref  string `json:"ref"`
+	// Size is the listing size, kept for sized minting
+	// (v0.72.4); never sent to the frontend.
+	Size     int64   `json:"-"`
 	Duration float64 `json:"duration"`
 	Done     bool    `json:"done"`
 	Artist   string  `json:"artist,omitempty"`
