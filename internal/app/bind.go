@@ -72,6 +72,17 @@ func (s *DesktopService) SetBrowseState(ctx context.Context, mountID, ref, path 
 	return s.app.SetBrowseState(ctx, mountID, ref, path)
 }
 
+// GetLastActiveMount returns the regular mount last browsed, so
+// startup reopens it instead of the first mount in the list.
+func (s *DesktopService) GetLastActiveMount() (string, error) {
+	return s.app.GetLastActiveMount()
+}
+
+// SetLastActiveMount records the regular mount being browsed.
+func (s *DesktopService) SetLastActiveMount(mountID string) error {
+	return s.app.SetLastActiveMount(mountID)
+}
+
 // PreviewURL resolves a file to a URL the webview renders
 // directly (images, streaming video/audio, PDF). Kind is
 // "direct" (a provider-issued short-lived URL) or "proxy" (a

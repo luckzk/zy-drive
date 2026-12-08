@@ -2202,6 +2202,11 @@ export const DesktopService = {
    */
   getCustomOAuthApp: bind<[ProviderKind], CustomOAuthApp | null>("DesktopService.GetCustomOAuthApp", (provider: ProviderKind) => [provider]),
   /**
+   * GetLastActiveMount returns the regular mount last browsed, so
+   * startup reopens it instead of the first mount in the list.
+   */
+  getLastActiveMount: bind<[], string>("DesktopService.GetLastActiveMount", () => []),
+  /**
    * GetMountCacheInfo reports the mount cache (size, file count,
    * dirty files/bytes, limit) for Settings → 挂载.
    */
@@ -2682,6 +2687,8 @@ export const DesktopService = {
   setDefaultAgent: bind<[string], void>("DesktopService.SetDefaultAgent", (id: string) => [id]),
   /** SetDefaultGPGKey marks the key automatic choice prefers. */
   setDefaultGPGKey: bind<[string], void>("DesktopService.SetDefaultGPGKey", (id: string) => [id]),
+  /** SetLastActiveMount records the regular mount being browsed. */
+  setLastActiveMount: bind<[string], void>("DesktopService.SetLastActiveMount", (mountID: string) => [mountID]),
   /**
    * SetMountEnabled flips one mount's FUSE switch. Enabling a
    * mount that is not loaded (or auth-expired) is refused with a

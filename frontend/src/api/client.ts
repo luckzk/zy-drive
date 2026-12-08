@@ -230,6 +230,8 @@ export const api = {
   // browsing, so callers void it with a catch.
   getBrowseState: (mountID: string) => DesktopService.getBrowseState(mountID),
   setBrowseState: (mountID: string, ref: string, path: string) => DesktopService.setBrowseState(mountID, ref, path),
+  getLastActiveMount: () => DesktopService.getLastActiveMount(),
+  setLastActiveMount: (mountID: string) => DesktopService.setLastActiveMount(mountID),
   // v0.22.0: cache-only read for browse.refreshed events — the
   // cache is already fresh when the event fires, and calling
   // browse() here would spawn another background refresh whose

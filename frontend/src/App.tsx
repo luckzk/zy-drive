@@ -346,9 +346,14 @@ export default function App() {
   const [lang, setLang] = useState<Lang>('zh')
 
   const activeMountIdRef = useRef<string | null>(null)
-  const setActiveMount = (id: string | null) => {
+  // v0.72.0: last browsed regular mount, restored at startup so
+  // reopening lands on the mount (and, via browse_state, folder)
+  // the user left — not always the first mount in the list.
+  const restoredMountIdRef = useRef<string | null>(null)
+  const setActiveMount = (id: string | null, record = true) => {
     activeMountIdRef.current = id
     setActiveMountId(id)
+    if (record && id) void api.setLastActiveMount(id).catch(() => {})
   }
 
   // v0.30.0: loadMounts goes through the generation guard
@@ -368,7 +373,14 @@ export default function App() {
         setMounts(ms)
         setLoadError(null)
         if (ms.length > 0 && !ms.some((m) => m.id === activeMountIdRef.current)) {
-          setActiveMount(ms[0].id)
+          const restored = restoredMountIdRef.current
+          if (restored && ms.some((m) => m.id === restored)) {
+            setActiveMount(restored, false)
+          } else if (!restored) {
+            setActiveMount(ms[0].id, false)
+          }
+          // restored mount not in this (possibly partial) list yet:
+          // wait for a later load instead of jumping to ms[0].
         }
       },
       (e) => setLoadError(friendlyError(e)),
@@ -466,7 +478,17 @@ export default function App() {
 
   useEffect(() => {
     setLoading(true)
-    void Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadMountSummaries(), loadSyncJobCount(), loadVaults()]).finally(() => setLoading(false))
+    // Restore the last browsed mount before the first mount list
+    // lands, so loadMounts picks it instead of the first mount.
+    void (async () => {
+      try {
+        const last = await api.getLastActiveMount()
+        if (last) restoredMountIdRef.current = last
+      } catch {
+        // No recorded mount: first-mount fallback as before.
+      }
+      await Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadMountSummaries(), loadSyncJobCount(), loadVaults()])
+    })().finally(() => setLoading(false))
   }, [loadMounts, loadAgents, loadTransfers, loadSettings, loadQuotas, loadMountSummaries, loadSyncJobCount, loadVaults])
 
   // v0.18.0: the backend loads mounts asynchronously after the
