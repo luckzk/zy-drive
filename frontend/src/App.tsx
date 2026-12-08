@@ -375,9 +375,13 @@ export default function App() {
         if (ms.length > 0 && !ms.some((m) => m.id === activeMountIdRef.current)) {
           const restored = restoredMountIdRef.current
           if (restored && ms.some((m) => m.id === restored)) {
+            console.log(`[browse-restore] selected last mount=${restored}`)
             setActiveMount(restored, false)
           } else if (!restored) {
+            console.log(`[browse-restore] no last mount recorded, selected first=${ms[0].id}`)
             setActiveMount(ms[0].id, false)
+          } else {
+            console.log(`[browse-restore] last mount=${restored} not in list yet (${ms.length} loaded), waiting`)
           }
           // restored mount not in this (possibly partial) list yet:
           // wait for a later load instead of jumping to ms[0].
@@ -483,6 +487,7 @@ export default function App() {
     void (async () => {
       try {
         const last = await api.getLastActiveMount()
+        console.log(`[browse-restore] last mount from backend=${last || '<none>'}`)
         if (last) restoredMountIdRef.current = last
       } catch {
         // No recorded mount: first-mount fallback as before.

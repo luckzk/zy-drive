@@ -1103,7 +1103,12 @@ export default function FileBrowser({
   // (crumbs []) cannot overwrite the stored directory before
   // the restore has read it.
   useEffect(() => {
-    if (!restoreDone) return
+    // restoredMountRef must match too: on a mount switch this
+    // effect runs before the reset effect below re-arms the
+    // gate, with restoreDone still true and crumbs still the
+    // OLD mount's folder — writing that into the new mount's
+    // browse_state would clobber its remembered folder.
+    if (!restoreDone || restoredMountRef.current !== mount.id) return
     const path = crumbs.length === 0 ? '/' : `/${crumbs.map((c) => c.name).join('/')}`
     void api.setBrowseState(mount.id, ref, path).catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
