@@ -24,7 +24,8 @@
 import { useEffect, useState } from 'react'
 import type { Caps, Mount, Node, ShareLink } from '../mygo'
 import { api, friendlyError } from '../api/client'
-import { formatSize, formatTime, mimeLabel } from '../lib/format'
+import { formatSize, formatTime, mimeLabel, providerLabel } from '../lib/format'
+import { storageClassLabel } from '../lib/storageClass'
 
 // "支持的能力"只列本页确实有对应区块/操作的能力
 // （v0.53.0）：历史版本、分享链接、预签名直链——且可见条件
@@ -98,7 +99,7 @@ export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount |
         {node.storageClass && (
           <div className="insp-kv">
             <span className="k">存储类型</span>
-            <span className="v">{node.storageClass}</span>
+            <span className="v" title={node.storageClass}>{storageClassLabel(node.storageClass)}</span>
           </div>
         )}
         <div className="insp-kv">
@@ -119,6 +120,27 @@ export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount |
           <div className="insp-kv">
             <span className="k">来源</span>
             <span className="v">{mount.displayName}</span>
+          </div>
+        )}
+        {/* v0.72.10: 只读共享 / 不可下载（Dropbox），有才显示。 */}
+        {node.sharedReadOnly && (
+          <div className="insp-kv">
+            <span className="k">共享权限</span>
+            <span className="v">只读（别人分享给你的）</span>
+          </div>
+        )}
+        {node.notDownloadable && (
+          <div className="insp-kv">
+            <span className="k">下载</span>
+            <span className="v">被设为不可下载</span>
+          </div>
+        )}
+        {/* v0.72.10: 网盘网页打开（Google Drive / OneDrive webUrl）。 */}
+        {mount && node.webUrl && (
+          <div style={{ marginTop: 8 }}>
+            <button className="btn btn-sm" onClick={() => window.open(node.webUrl, '_blank', 'noopener')}>
+              在 {providerLabel(mount.provider)} 中打开
+            </button>
           </div>
         )}
       </div>
@@ -365,7 +387,7 @@ export function InspectorDetails({
           {node.shared !== undefined && (
             <div className="insp-kv">
               <span className="k">分享状态</span>
-              <span className="v">{node.shared ? '已分享' : '未分享'}</span>
+              <span className="v">{node.shared ? (node.sharedReadOnly ? '已分享（只读）' : '已分享') : '未分享'}</span>
             </div>
           )}
           {share && (

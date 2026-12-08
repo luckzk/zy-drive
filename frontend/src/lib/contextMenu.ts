@@ -27,6 +27,8 @@ export interface FileMenuTarget {
   ref: string
   name: string
   isDir: boolean
+  /** v0.72.10: Dropbox is_downloadable=false。 */
+  notDownloadable?: boolean
 }
 
 /** One callback per menu action; the caller wires them to its own handlers. */
@@ -38,6 +40,9 @@ export interface FileMenuActions {
   /** v0.62.0 (M1): play one audio file in the music session. Optional: callers without an audio path pass nothing and the item never appears. */
   playAudio?: () => void
   download: () => void
+  /** v0.72.10: 在网盘网页中打开（Google Drive / OneDrive webUrl）。
+      Optional: 无 webUrl 时不传，菜单项不出现。 */
+  webOpen?: () => void
   /** v0.69.0: GPG 解密下载。Optional: callers without it pass nothing and the item never appears. */
   decryptDownload?: () => void
   copyTo: () => void
@@ -73,11 +78,14 @@ export function buildFileContextMenuItems(opts: {
   /** v0.71.0: vault files cannot open in a system app (that
       would land plaintext on disk) — items show disabled. */
   canSystemOpen?: boolean
+  /** v0.72.10: 「在 Google Drive 中打开」文案（调用方按厂商拼，
+      说 Google Drive 不说 Drive）；空 = 不显示这一项。 */
+  webOpenLabel?: string
   /** OS-appropriate "show in file manager" wording (PreviewPane.revealLabel()); passed in so the builder stays pure. */
   revealLabel: string
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, revealLabel, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, webOpenLabel, revealLabel, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -96,7 +104,17 @@ export function buildFileContextMenuItems(opts: {
       items.push({ label: '播放', onClick: a.playAudio })
     }
   }
-  items.push({ label: '下载', onClick: a.download })
+  // v0.72.10: 不可下载文件（Dropbox 只读共享）下载项灰掉并
+  // 写清原因，不等点了才失败；多选时照常可用，批量下载会
+  // 跳过不可下载的并说明。
+  if (single && single.notDownloadable) {
+    items.push({ label: '下载', disabled: true, hint: '这个文件被设为不可下载', onClick: a.download })
+  } else {
+    items.push({ label: '下载', onClick: a.download })
+  }
+  if (single && webOpenLabel && a.webOpen) {
+    items.push({ label: webOpenLabel, onClick: a.webOpen })
+  }
   // v0.69.0: GPG 解密下载——选中的全是 .gpg/.pgp/.asc 文件时
   // 可用（单选多选都行）；混选了别的文件/文件夹时灰掉并写清
   // 原因，而不是悄悄消失让用户以为功能没了；一个加密文件都

@@ -112,8 +112,14 @@ func TestHumanCloudError(t *testing.T) {
 			t.Errorf("humanCloudError(%q) echoes raw text: %q", c.raw, got)
 		}
 	}
+	// S3 archived object (GLACIER/DEEP_ARCHIVE, not restored):
+	// 403 InvalidObjectState must not read as bad credentials.
+	got := humanCloudError("下载", domain.ProviderS3, errors.New("storage: s3.OpenRead: operation error S3: GetObject, https response error StatusCode: 403, InvalidObjectState"))
+	if !strings.Contains(got, "归档") || strings.Contains(got, "AccessKey") {
+		t.Errorf("S3 InvalidObjectState should explain archive restore, got %q", got)
+	}
 	// S3 gets its own 403 wording.
-	got := humanCloudError("打开这个文件夹", domain.ProviderS3, errors.New("403 AccessDenied"))
+	got = humanCloudError("打开这个文件夹", domain.ProviderS3, errors.New("403 AccessDenied"))
 	if !strings.Contains(got, "S3 拒绝访问") {
 		t.Errorf("S3 403 should name S3 credentials, got %q", got)
 	}

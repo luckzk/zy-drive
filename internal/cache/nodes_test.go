@@ -20,15 +20,17 @@ func TestNodesRoundTripNewFields(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 62 {
-		t.Fatalf("schema version = %d, err = %v, want 62", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 65 {
+		t.Fatalf("schema version = %d, err = %v, want 65", v, err)
 	}
 
 	modTime := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 	want := []domain.Node{
 		{Path: "/report.pdf", Ref: "id-1", Size: 1024, ModTime: modTime,
 			Mime: "application/pdf", StorageClass: "STANDARD_IA",
-			CreatedAt: "2026-11-20T08:30:00Z", Shared: true},
+			CreatedAt: "2026-11-20T08:30:00Z", Shared: true,
+			WebURL:         "https://drive.google.com/file/d/id-1/view",
+			SharedReadOnly: true, NotDownloadable: true},
 		{Path: "/notes.txt", Ref: "id-2", Size: 42, ModTime: modTime,
 			Mime: "text/plain"},
 	}
@@ -53,8 +55,13 @@ func TestNodesRoundTripNewFields(t *testing.T) {
 			t.Fatalf("%s: report.pdf = storageClass %q createdAt %q shared %v, want STANDARD_IA / 2026-11-20T08:30:00Z / true",
 				where, rep.StorageClass, rep.CreatedAt, rep.Shared)
 		}
+		// v0.72.10 display fields round-trip too (v63–v65).
+		if rep.WebURL != "https://drive.google.com/file/d/id-1/view" || !rep.SharedReadOnly || !rep.NotDownloadable {
+			t.Fatalf("%s: report.pdf = webUrl %q sharedReadOnly %v notDownloadable %v, want the written values",
+				where, rep.WebURL, rep.SharedReadOnly, rep.NotDownloadable)
+		}
 		notes := byPath["/notes.txt"]
-		if notes.StorageClass != "" || notes.CreatedAt != "" || notes.Shared {
+		if notes.StorageClass != "" || notes.CreatedAt != "" || notes.Shared || notes.WebURL != "" || notes.SharedReadOnly || notes.NotDownloadable {
 			t.Fatalf("%s: notes.txt = storageClass %q createdAt %q shared %v, want empty / empty / false",
 				where, notes.StorageClass, notes.CreatedAt, notes.Shared)
 		}

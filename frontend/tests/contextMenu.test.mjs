@@ -277,3 +277,37 @@ test('vault file: system-open items disabled with reason (v0.71.0)', () => {
   const reveal = items.find((it) => it !== 'sep' && it.label === '在 Finder 中显示')
   assert.equal(reveal.disabled, true)
 })
+
+test('v0.72.10: web open item appears only with label + action', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'a.docx', isDir: false }],
+    webOpenLabel: '在 Google Drive 中打开',
+    actions: { ...actions, webOpen: noop },
+  })
+  assert.ok(labels(items).includes('在 Google Drive 中打开'))
+  const without = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'a.docx', isDir: false }],
+  })
+  assert.ok(!labels(without).some((l) => l.includes('中打开')))
+})
+
+test('v0.72.10: not-downloadable single file gets disabled download with hint', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: '/a.pdf', name: 'a.pdf', isDir: false, notDownloadable: true }],
+  })
+  const dl = items.find((it) => it !== 'sep' && it.label === '下载')
+  assert.equal(dl.disabled, true)
+  assert.match(dl.hint, /不可下载/)
+  const multi = buildFileContextMenuItems({
+    ...base,
+    targets: [
+      { ref: '/a.pdf', name: 'a.pdf', isDir: false, notDownloadable: true },
+      { ref: '/b.pdf', name: 'b.pdf', isDir: false },
+    ],
+  })
+  const dlMulti = multi.find((it) => it !== 'sep' && it.label === '下载')
+  assert.notEqual(dlMulti.disabled, true)
+})

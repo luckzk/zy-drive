@@ -889,3 +889,37 @@ func TestPreviewCopyDefaultTargetRecursiveLocal(t *testing.T) {
 		t.Fatalf("plan = %+v, want exactly one upload of /new.txt", plan.Items)
 	}
 }
+
+// TestListSyncJobsNextRunAt (v0.72.10): the desktop card's
+// 下次运行 is computed fresh in ListSyncJobs — enabled+scheduled
+// jobs get a future NextRunAt, manual and disabled jobs get nil
+// (never an invented time).
+func TestListSyncJobsNextRunAt(t *testing.T) {
+	a := newTestApp(t)
+	save := func(id, schedule string, enabled bool) {
+		t.Helper()
+		if _, err := a.SaveSyncJob(&domain.SyncJob{
+			ID: id, Name: id, SrcMount: "mnt-1", DstMount: "mnt-2",
+			Direction: domain.DirectionCopy, RunOn: domain.RunOnLocal,
+			Schedule: schedule, Enabled: enabled,
+		}); err != nil {
+			t.Fatalf("SaveSyncJob %s: %v", id, err)
+		}
+	}
+	save("job-daily", "daily 02:00", true)
+	save("job-manual", "", true)
+	save("job-paused", "daily 02:00", false)
+	byID := map[string]*domain.SyncJob{}
+	for _, j := range a.ListSyncJobs() {
+		byID[j.ID] = j
+	}
+	if j := byID["job-daily"]; j == nil || j.NextRunAt == nil || !j.NextRunAt.After(time.Now().Add(-time.Minute)) {
+		t.Fatalf("job-daily NextRunAt = %v, want a future time", j)
+	}
+	if j := byID["job-manual"]; j == nil || j.NextRunAt != nil {
+		t.Fatalf("job-manual NextRunAt = %v, want nil", j.NextRunAt)
+	}
+	if j := byID["job-paused"]; j == nil || j.NextRunAt != nil {
+		t.Fatalf("job-paused NextRunAt = %v, want nil", j.NextRunAt)
+	}
+}

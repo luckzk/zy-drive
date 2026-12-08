@@ -72,6 +72,14 @@ export default function NowPlayingPage({
   const artistLine = trackArtistLine(state)
   const artist = state.metadata?.artist?.trim() ?? ''
   const album = state.metadata?.album?.trim() ?? ''
+  // v0.72.10: 流派 / 曲目号 / 年份（后端标签早已返回，有才显示）。
+  const metaLine = [
+    state.metadata?.genre?.trim(),
+    state.metadata?.track?.trim() ? `第 ${state.metadata.track.trim()} 首` : '',
+    state.metadata?.date?.trim(),
+  ]
+    .filter(Boolean)
+    .join(' · ')
   const playlist = state.playlist ?? []
   const posInList = Math.min(Math.max(state.playlistPos, 0), Math.max(playlist.length - 1, 0)) + 1
   const total = playlist.length
@@ -439,6 +447,7 @@ export default function NowPlayingPage({
             <span className="music-page-title-text">
               <b>{title}</b>
               {artistLine && <span>{artistLine}</span>}
+              {metaLine && <span>{metaLine}</span>}
             </span>
             <button
               type="button"
