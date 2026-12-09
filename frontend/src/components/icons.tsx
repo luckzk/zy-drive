@@ -659,14 +659,14 @@ export function BrandLogo({ provider, endpointHost, size = 20 }: { provider: Pro
       return <Icon icon={folderIcon} width={size} height={size} aria-hidden="true" style={style} />
     case 'drive':
       return svg('Google Drive', 'drive', <>
-        <path d="M8 3h3.5L5.5 17H2z" fill="#34A853" />
-        <path d="M11.5 3H15l7 14h-3.5z" fill="#FBBC04" />
-        <path d="M2 17h20l-3.5 4h-13z" fill="#4285F4" />
+        <path d="M8.2 3h4.2L6.4 16.5H2.2z" fill="#34A853" />
+        <path d="M12.4 3h4.2l5.2 13.5h-4.2z" fill="#FBBC04" />
+        <path d="M2.2 16.5h19.6L18.4 21H5.6z" fill="#4285F4" />
       </>)
     case 'onedrive':
       return svg('Microsoft OneDrive', 'onedrive', <>
-        <path d={CLOUD_PATH} fill="#0364B8" transform="translate(1.5 -1.5) scale(0.92)" />
-        <path d={CLOUD_PATH} fill="#28A8EA" transform="translate(-0.5 1.8) scale(0.94)" />
+        <defs><linearGradient id="od-grad" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stopColor="#0B5CAB" /><stop offset=".55" stopColor="#1B88D4" /><stop offset="1" stopColor="#4FC3F7" /></linearGradient></defs>
+        <path d={CLOUD_PATH} fill="url(#od-grad)" />
       </>)
     case 'dropbox':
       return svg('Dropbox', 'dropbox', <path d={DROPBOX_PATH} fill="#0061FF" />)
@@ -691,16 +691,16 @@ export function BrandLogo({ provider, endpointHost, size = 20 }: { provider: Pro
       </>)
     case 'pcloud':
       return svg('pCloud', 'pcloud', <>
-        <path d={CLOUD_PATH} fill="#17BED0" />
+        <path d={CLOUD_PATH} fill="#1EBCC5" />
         <text x="12" y="16.5" textAnchor="middle" fontSize="11" fontWeight="700" fill="#fff" fontFamily="sans-serif">P</text>
       </>)
     case 'drime':
       return svg('Drime', 'drime', DRIME_PATHS.map((d) => <path key={d.slice(0, 12)} d={d} fill="#56E16C" />))
     case 'cloud189':
       return svg('天翼云盘', 'cloud189', <>
-        <path d={CLOUD_PATH} fill="#02489D" />
-        <path d="M4 17.5a9 9 0 0 0 16 0" fill="none" stroke="#E60012" strokeWidth="1.6" strokeLinecap="round" />
-        <text x="12" y="15.8" textAnchor="middle" fontSize="7.5" fontWeight="700" fill="#fff" fontFamily="sans-serif">189</text>
+        <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="#0B6FD6" />
+        <path d="M7.5 17.2a3.5 3.5 0 1 1 .4-6.9A5.3 5.3 0 0 1 18 11.6a3.3 3.3 0 0 1-1.2 5.6Z" fill="#fff" />
+        <path d="M4.5 19.2c5.3 2.5 11.3 1.9 15-1.8-1 3.3-4.5 5.2-8.3 5.2-2.8 0-5.2-1.3-6.7-3.4z" fill="#E60012" />
       </>)
     case 'facebook':
       return svg('Facebook', 'facebook', <>
