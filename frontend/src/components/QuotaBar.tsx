@@ -18,7 +18,7 @@
 import type { MountQuota } from '../mygo'
 import { formatQuotaSize } from '../lib/format'
 
-export default function QuotaBar({ quota, compact = false }: { quota: MountQuota | undefined; compact?: boolean }) {
+export default function QuotaBar({ quota, compact = false, note }: { quota: MountQuota | undefined; compact?: boolean; note?: string }) {
   if (!quota) return null
   if (quota.error) {
     // The backend maps the failure to one plain-language reason
@@ -47,11 +47,12 @@ export default function QuotaBar({ quota, compact = false }: { quota: MountQuota
   if (quota.total <= 0) {
     return (
       <div className="quota-bar">
-        <div className="quota-text">
+        <div className="quota-text" title={note}>
           {usedText}
           {compact ? '' : diskNote}
         </div>
         {compact && quota.isLocalDisk && <div className="quota-text">本机磁盘</div>}
+        {!compact && note && <div className="quota-text muted">{note}</div>}
       </div>
     )
   }
@@ -59,11 +60,12 @@ export default function QuotaBar({ quota, compact = false }: { quota: MountQuota
   const hot = pct > 90
   return (
     <div className="quota-bar">
-      <div className="quota-text">
+      <div className="quota-text" title={note}>
         {compact ? `${usedText} / ${formatQuotaSize(quota.total)}` : `${usedText} / 共 ${formatQuotaSize(quota.total)}`}
         {compact ? '' : diskNote}
       </div>
       {compact && quota.isLocalDisk && <div className="quota-text">本机磁盘</div>}
+      {!compact && note && <div className="quota-text muted">{note}</div>}
       <div className="quota-track" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label={`已用 ${Math.round(pct)}%`}>
         <div className={`quota-fill${hot ? ' hot' : ''}`} style={{ width: `${pct}%` }} />
       </div>
