@@ -45,6 +45,8 @@ export interface FileMenuActions {
   webOpen?: () => void
   /** v0.69.0: GPG 解密下载。Optional: callers without it pass nothing and the item never appears. */
   decryptDownload?: () => void
+  /** v0.72.19: 图床直链（OneDrive 试点）。Optional: 非图片/不支持的盘不传，菜单项不出现。 */
+  imageHost?: () => void
   copyTo: () => void
   moveTo: () => void
   /** v0.67.0 (Phase 7): family→personal server-side transfer.
@@ -78,6 +80,8 @@ export function buildFileContextMenuItems(opts: {
   /** v0.71.0: vault files cannot open in a system app (that
       would land plaintext on disk) — items show disabled. */
   canSystemOpen?: boolean
+  /** v0.72.19: 单选图片且挂载支持图床直链（caps.supportsImageHost）。Optional, defaults to false. */
+  canImageHost?: boolean
   /** v0.72.10: 「在 Google Drive 中打开」文案（调用方按厂商拼，
       说 Google Drive 不说 Drive）；空 = 不显示这一项。 */
   webOpenLabel?: string
@@ -85,7 +89,7 @@ export function buildFileContextMenuItems(opts: {
   revealLabel: string
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, webOpenLabel, revealLabel, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -126,6 +130,10 @@ export function buildFileContextMenuItems(opts: {
         ? { label: '解密下载', onClick: a.decryptDownload }
         : { label: '解密下载', disabled: true, hint: '只选 .gpg 文件时可用', onClick: a.decryptDownload },
     )
+  }
+  // v0.72.19: 图床直链——单选图片 + 支持的盘（OneDrive 试点）。
+  if (single && !single.isDir && canImageHost && a.imageHost) {
+    items.push({ label: '图床直链', onClick: a.imageHost })
   }
   items.push({ label: '复制到…', onClick: a.copyTo })
   items.push({ label: '移动到…', onClick: a.moveTo })

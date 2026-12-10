@@ -210,3 +210,45 @@ func (a *App) PresignedURL(ctx context.Context, mountID, ref string) (PresignedL
 	}
 	return out, nil
 }
+
+// ImageHostLink is the 图床 result (v0.72.19, OneDrive pilot):
+// a direct content URL that embeds in <img>/Markdown. The file
+// is publicly reachable by anyone holding the URL until the
+// share is revoked (RevokeShare, same as any share link).
+type ImageHostLink struct {
+	URL       string `json:"url"`
+	CanRevoke bool   `json:"canRevoke"`
+}
+
+// ImageHostLink mints a direct image-hosting URL for one file.
+// Only mounts whose driver implements storage.ImageHoster offer
+// this (Caps.SupportsImageHost — OneDrive only in the pilot).
+// The common failure is a work/school tenant forbidding
+// anonymous links; that gets its own plain-language wording
+// instead of the generic cloud error.
+func (a *App) ImageHostLink(ctx context.Context, mountID, ref string) (ImageHostLink, error) {
+	p, err := a.ProviderFor(mountID)
+	if err != nil {
+		log.Printf("share: ImageHostLink mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
+		return ImageHostLink{}, fmt.Errorf("app: %s", humanCloudError("生成图床直链", providerKindOf(a, mountID), err))
+	}
+	h, ok := p.(storage.ImageHoster)
+	if !ok {
+		return ImageHostLink{}, fmt.Errorf("app: 这个网盘还不支持图床直链")
+	}
+	u, err := h.ImageDirectLink(ctx, ref)
+	if err != nil {
+		log.Printf("share: ImageHostLink mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "anonymous") || strings.Contains(low, "sharingdisabled") ||
+			strings.Contains(low, "not allowed") || strings.Contains(low, "accessdenied") {
+			return ImageHostLink{}, fmt.Errorf("app: 生成图床直链失败：这个账号不允许匿名分享（工作/学校账号常被管理员禁用），图床直链需要任何人可查看的链接")
+		}
+		return ImageHostLink{}, fmt.Errorf("app: %s", humanCloudError("生成图床直链", providerKindOf(a, mountID), err))
+	}
+	out := ImageHostLink{URL: u}
+	if _, ok := p.(storage.ShareRevoker); ok {
+		out.CanRevoke = true
+	}
+	return out, nil
+}

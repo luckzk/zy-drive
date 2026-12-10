@@ -53,6 +53,7 @@ export function vaultMount(vault: VaultInfo): Mount {
       supportsShare: false,
       supportsRevokeShare: false,
       supportsShareList: false,
+      supportsImageHost: false,
       supportsTrashList: false,
       supportsSearch: false,
       supportsDelta: false,
