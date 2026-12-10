@@ -1482,22 +1482,30 @@ func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
 
 // Quota implements storage.QuotaSource via about.get
 // (GET /drive/v3/about?fields=storageQuota): storageQuota.limit
-// and .usage are decimal strings in bytes. An empty limit means
-// the account reports no cap (unlimited Workspace storage): it
-// is returned as -1, never guessed.
+// and .usageInDrive are decimal strings in bytes. usageInDrive
+// is this account's Drive usage; plain .usage is the whole
+// organization total under pooled Workspace storage, so it is
+// only a fallback when usageInDrive is absent. An empty limit
+// means the account reports no cap (unlimited Workspace
+// storage): it is returned as -1, never guessed.
 func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
 	var resp struct {
 		StorageQuota struct {
-			Limit string `json:"limit"`
-			Usage string `json:"usage"`
+			Limit        string `json:"limit"`
+			Usage        string `json:"usage"`
+			UsageInDrive string `json:"usageInDrive"`
 		} `json:"storageQuota"`
 	}
 	if err := p.getJSON(ctx, "Quota", p.apiBase+"/drive/v3/about?fields=storageQuota", &resp); err != nil {
 		return 0, 0, err
 	}
-	used, err = strconv.ParseInt(resp.StorageQuota.Usage, 10, 64)
+	usedStr := resp.StorageQuota.UsageInDrive
+	if usedStr == "" {
+		usedStr = resp.StorageQuota.Usage
+	}
+	used, err = strconv.ParseInt(usedStr, 10, 64)
 	if err != nil {
-		return 0, 0, p.wrap("Quota", fmt.Errorf("drive: bad storageQuota.usage %q", resp.StorageQuota.Usage))
+		return 0, 0, p.wrap("Quota", fmt.Errorf("drive: bad storageQuota usage %q", usedStr))
 	}
 	if resp.StorageQuota.Limit == "" {
 		return used, -1, nil

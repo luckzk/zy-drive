@@ -220,7 +220,7 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 	case p == "/drive/v3/changes/startPageToken":
 		writeJSON(w, map[string]any{"startPageToken": "tok-1"})
 	case p == "/drive/v3/about":
-		writeJSON(w, map[string]any{"storageQuota": map[string]any{"limit": "1099511627776", "usage": "123456789"}})
+		writeJSON(w, map[string]any{"storageQuota": map[string]any{"limit": "1099511627776", "usage": "999999999999", "usageInDrive": "123456789"}})
 	case p == "/drive/v3/changes":
 		writeJSON(w, map[string]any{"newStartPageToken": "tok-2", "changes": []any{}})
 	case p == "/drive/v3/files" && r.Method == http.MethodGet:
