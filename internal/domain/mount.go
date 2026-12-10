@@ -209,9 +209,14 @@ type MountSummary struct {
 // quota fetch failed for this mount: the UI shows "容量暂不可用"
 // for that mount only.
 type MountQuota struct {
-	MountID     string `json:"mountId"`
-	Used        int64  `json:"used"`
-	Total       int64  `json:"total"`
+	MountID string `json:"mountId"`
+	Used    int64  `json:"used"`
+	Total   int64  `json:"total"`
+	// OrgUsed is the organization-wide usage when Total is a
+	// pooled organization cap (Google Workspace pooled storage:
+	// Used is the individual's Drive usage, OrgUsed/Total are
+	// the organization's). Zero when not applicable.
+	OrgUsed     int64  `json:"orgUsed,omitempty"`
 	Unlimited   bool   `json:"unlimited"`
 	IsLocalDisk bool   `json:"isLocalDisk"`
 	Error       string `json:"error,omitempty"`

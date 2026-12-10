@@ -220,7 +220,7 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 	case p == "/drive/v3/changes/startPageToken":
 		writeJSON(w, map[string]any{"startPageToken": "tok-1"})
 	case p == "/drive/v3/about":
-		writeJSON(w, map[string]any{"storageQuota": map[string]any{"limit": "1099511627776", "usage": "999999999999", "usageInDrive": "123456789"}})
+		writeJSON(w, map[string]any{"storageQuota": map[string]any{"limit": "1099511627776", "usage": "999999999999", "usageInDrive": "123456789"}, "user": map[string]any{"emailAddress": "hub@example.com"}})
 	case p == "/drive/v3/changes":
 		writeJSON(w, map[string]any{"newStartPageToken": "tok-2", "changes": []any{}})
 	case p == "/drive/v3/files" && r.Method == http.MethodGet:
@@ -880,6 +880,13 @@ func TestDriveQuota(t *testing.T) {
 	}
 	if used != 123456789 || total != 1099511627776 {
 		t.Fatalf("Quota: got used=%d total=%d, want 123456789 / 1099511627776", used, total)
+	}
+	d, err := any(p).(storage.DetailedQuotaSource).QuotaDetail(t.Context())
+	if err != nil {
+		t.Fatalf("QuotaDetail: %v", err)
+	}
+	if d.Used != 123456789 || d.OrgUsed != 999999999999 || d.Total != 1099511627776 {
+		t.Fatalf("QuotaDetail: got %+v, want used=123456789 orgUsed=999999999999 total=1099511627776", d)
 	}
 }
 

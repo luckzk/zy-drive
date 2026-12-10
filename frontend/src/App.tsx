@@ -1009,6 +1009,8 @@ export default function App() {
                     // playing audio row ("正在播放" + EQ bars)
                     // and routes audio rows to the music session.
                     playerState={playerState}
+                    onSwitchMount={selectMount}
+                    onMountsChanged={() => void loadMounts()}
                   />
                 ) : null}
               </>

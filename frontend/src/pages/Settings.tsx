@@ -30,6 +30,7 @@ import { t, type Lang } from '../lib/i18n'
 import { FRONTEND_VERSION } from '../version'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import Segmented from '../components/Segmented'
+import QuotaBar from '../components/QuotaBar'
 import GPGSettingsSection from '../components/GPGSettingsSection'
 import SearchableSelect from '../components/SearchableSelect'
 import { IconCheck, IconPencil, IconRefresh, IconRotate, IconTrash, SectionIcon } from '../components/icons'
@@ -1925,6 +1926,7 @@ export default function SettingsPage({
                     {testMountMsg[m.id].text}
                   </div>
                 )}
+                {quotas?.[m.id] && !quotas[m.id].error && <QuotaBar quota={quotas[m.id]} />}
                 {quotas?.[m.id]?.error && (
                   <div style={{ fontSize: 13, marginTop: 4 }}>
                     容量暂不可用：{quotas[m.id].error}

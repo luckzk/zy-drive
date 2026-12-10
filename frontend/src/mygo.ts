@@ -327,6 +327,19 @@ export interface Chapter {
 }
 
 /**
+ * Cloud189Family is one family of a 189 account, as listed for
+ * the add-family dialog: the family id + display name, plus
+ * whether that family already has a mount from this source.
+ */
+export interface Cloud189Family {
+  familyId: string;
+  name: string;
+  added: boolean;
+  mountId?: string;
+  mountName?: string;
+}
+
+/**
  * Cloud189PasswordLoginResult is what BeginCloud189PasswordLogin
  * returns: the login id, and whether the -133 SMS second
  * verification is needed before the session exists.
@@ -867,6 +880,13 @@ export interface MountQuota {
   mountId: string;
   used: number;
   total: number;
+  /**
+   * OrgUsed is the organization-wide usage when Total is a
+   * pooled organization cap (Google Workspace pooled storage:
+   * Used is the individual's Drive usage, OrgUsed/Total are
+   * the organization's). Zero when not applicable.
+   */
+  orgUsed?: number;
   unlimited: boolean;
   isLocalDisk: boolean;
   error?: string;
@@ -1982,14 +2002,7 @@ export interface VolumeStatus {
 
 /** DesktopService is the mygo.Bind service for the desktop frontend. */
 export const DesktopService = {
-  /**
-   * AddCloud189FamilyMount creates the family mount for an
-   * existing personal 189 mount (Phase 7, free feature): same
-   * account, same credentials, no fresh login. It fails with a
-   * plain-language error when the account has no family space.
-   * The sidebar offers it as "添加家庭云" on personal 189 mounts.
-   */
-  addCloud189FamilyMount: bind<[string], Mount | null>("DesktopService.AddCloud189FamilyMount", (sourceMountID: string) => [sourceMountID]),
+  addCloud189FamilyMount: bind<[string, string], Mount | null>("DesktopService.AddCloud189FamilyMount", (sourceMountID: string, familyID: string) => [sourceMountID, familyID]),
   /** AddExistingVault registers a vault folder created elsewhere. */
   addExistingVault: bind<[AddExistingVaultInput], VaultInfo | null>("DesktopService.AddExistingVault", (in_: AddExistingVaultInput) => [in_]),
   /**
@@ -2301,6 +2314,14 @@ export const DesktopService = {
   isFavorite: bind<[string, string], boolean>("DesktopService.IsFavorite", (mountID: string, ref: string) => [mountID, ref]),
   /** ListAgents returns the configured server Agents. */
   listAgents: bind<[], (Agent | null)[]>("DesktopService.ListAgents", () => []),
+  /**
+   * AddCloud189FamilyMount creates the family mount for an
+   * existing personal 189 mount (Phase 7, free feature): same
+   * account, same credentials, no fresh login. It fails with a
+   * plain-language error when the account has no family space.
+   * The sidebar offers it as "添加家庭云" on personal 189 mounts.
+   */
+  listCloud189Families: bind<[string], Cloud189Family[]>("DesktopService.ListCloud189Families", (sourceMountID: string) => [sourceMountID]),
   /**
    * ListDrimeWorkspaces lists the workspaces a Drime token can see
    * (GET /me/workspaces), personal workspace first. The add-mount

@@ -303,6 +303,22 @@ type QuotaSource interface {
 	Quota(ctx context.Context) (used, total int64, err error)
 }
 
+// QuotaDetail is Quota plus the organization-wide usage for
+// pooled-storage accounts (Google Workspace): Used is the
+// individual's usage, OrgUsed/Total are the organization's.
+// OrgUsed is 0 when the account is not on pooled storage.
+type QuotaDetail struct {
+	Used    int64
+	Total   int64
+	OrgUsed int64
+}
+
+// DetailedQuotaSource is the optional richer quota interface;
+// the app layer prefers it over QuotaSource when implemented.
+type DetailedQuotaSource interface {
+	QuotaDetail(ctx context.Context) (QuotaDetail, error)
+}
+
 // SeekableSource is what UploadResumable reads from: a local
 // file (or any source that supports random access). It needs
 // ReadAt for part reads (io.SectionReader) and Seek+Read for

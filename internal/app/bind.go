@@ -464,8 +464,12 @@ func (s *DesktopService) UpdateMountRoot(ctx context.Context, id, bucket, prefix
 // account, same credentials, no fresh login. It fails with a
 // plain-language error when the account has no family space.
 // The sidebar offers it as "添加家庭云" on personal 189 mounts.
-func (s *DesktopService) AddCloud189FamilyMount(ctx context.Context, sourceMountID string) (*domain.Mount, error) {
-	return s.app.AddCloud189FamilyMount(ctx, sourceMountID)
+func (s *DesktopService) ListCloud189Families(ctx context.Context, sourceMountID string) ([]Cloud189Family, error) {
+	return s.app.ListCloud189Families(ctx, sourceMountID)
+}
+
+func (s *DesktopService) AddCloud189FamilyMount(ctx context.Context, sourceMountID, familyID string) (*domain.Mount, error) {
+	return s.app.AddCloud189FamilyMount(ctx, sourceMountID, familyID)
 }
 
 // TransferCloud189FamilyToPersonal copies one file or folder

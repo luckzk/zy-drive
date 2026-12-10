@@ -1480,41 +1480,75 @@ func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
 	return f.ThumbnailLink, nil
 }
 
-// Quota implements storage.QuotaSource via about.get
-// (GET /drive/v3/about?fields=storageQuota): storageQuota.limit
-// and .usageInDrive are decimal strings in bytes. usageInDrive
-// is this account's Drive usage; plain .usage is the whole
-// organization total under pooled Workspace storage, so it is
-// only a fallback when usageInDrive is absent. An empty limit
-// means the account reports no cap (unlimited Workspace
-// storage): it is returned as -1, never guessed.
+// Quota implements storage.QuotaSource via QuotaDetail.
 func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
+	d, err := p.QuotaDetail(ctx)
+	return d.Used, d.Total, err
+}
+
+// QuotaDetail implements storage.DetailedQuotaSource via
+// about.get (GET /drive/v3/about?fields=storageQuota,user).
+// storageQuota fields are decimal strings in bytes:
+// usageInDrive is this account's Drive usage; plain usage and
+// limit are the whole organization's under pooled Workspace
+// storage (personal accounts: the account's own totals). A
+// custom-domain account is a Workspace account, so when its
+// usage clearly exceeds usageInDrive the difference is the
+// organization pool and OrgUsed reports it; personal
+// (gmail.com) accounts and near-equal values report no
+// OrgUsed, so the UI keeps the single used/total line. An
+// empty limit means no cap is reported: Total is -1, never
+// guessed.
+func (p *Provider) QuotaDetail(ctx context.Context) (storage.QuotaDetail, error) {
 	var resp struct {
 		StorageQuota struct {
 			Limit        string `json:"limit"`
 			Usage        string `json:"usage"`
 			UsageInDrive string `json:"usageInDrive"`
 		} `json:"storageQuota"`
+		User struct {
+			EmailAddress string `json:"emailAddress"`
+		} `json:"user"`
 	}
-	if err := p.getJSON(ctx, "Quota", p.apiBase+"/drive/v3/about?fields=storageQuota", &resp); err != nil {
-		return 0, 0, err
+	if err := p.getJSON(ctx, "Quota", p.apiBase+"/drive/v3/about?fields=storageQuota,user(emailAddress)", &resp); err != nil {
+		return storage.QuotaDetail{}, err
 	}
-	usedStr := resp.StorageQuota.UsageInDrive
-	if usedStr == "" {
-		usedStr = resp.StorageQuota.Usage
+	parse := func(v string) (int64, error) {
+		if v == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(v, 10, 64)
 	}
-	used, err = strconv.ParseInt(usedStr, 10, 64)
+	usage, err := parse(resp.StorageQuota.Usage)
 	if err != nil {
-		return 0, 0, p.wrap("Quota", fmt.Errorf("drive: bad storageQuota usage %q", usedStr))
+		return storage.QuotaDetail{}, p.wrap("Quota", fmt.Errorf("drive: bad storageQuota.usage %q", resp.StorageQuota.Usage))
 	}
-	if resp.StorageQuota.Limit == "" {
-		return used, -1, nil
-	}
-	total, err = strconv.ParseInt(resp.StorageQuota.Limit, 10, 64)
+	used, err := parse(resp.StorageQuota.UsageInDrive)
 	if err != nil {
-		return 0, 0, p.wrap("Quota", fmt.Errorf("drive: bad storageQuota.limit %q", resp.StorageQuota.Limit))
+		return storage.QuotaDetail{}, p.wrap("Quota", fmt.Errorf("drive: bad storageQuota.usageInDrive %q", resp.StorageQuota.UsageInDrive))
 	}
-	return used, total, nil
+	if resp.StorageQuota.UsageInDrive == "" {
+		used = usage
+	}
+	d := storage.QuotaDetail{Used: used, Total: -1}
+	if resp.StorageQuota.Limit != "" {
+		total, err := strconv.ParseInt(resp.StorageQuota.Limit, 10, 64)
+		if err != nil {
+			return storage.QuotaDetail{}, p.wrap("Quota", fmt.Errorf("drive: bad storageQuota.limit %q", resp.StorageQuota.Limit))
+		}
+		d.Total = total
+	}
+	domain := ""
+	if i := strings.LastIndex(resp.User.EmailAddress, "@"); i >= 0 {
+		domain = strings.ToLower(resp.User.EmailAddress[i+1:])
+	}
+	workspace := domain != "" && domain != "gmail.com" && domain != "googlemail.com"
+	// Near-equal (within 5% or 10 MB) means the pool is
+	// effectively this account alone — no separate org line.
+	if workspace && usage > used && usage-used > max(used/20, 10<<20) {
+		d.OrgUsed = usage
+	}
+	return d, nil
 }
 
 func mimeOf(name string) string {
@@ -1543,12 +1577,13 @@ func mimeOf(name string) string {
 }
 
 var (
-	_ storage.Provider          = (*Provider)(nil)
-	_ storage.ResumableUploader = (*Provider)(nil)
-	_ storage.DeltaSource       = (*Provider)(nil)
-	_ storage.Searcher          = (*Provider)(nil)
-	_ storage.Sharer            = (*Provider)(nil)
-	_ storage.Thumber           = (*Provider)(nil)
-	_ storage.QuotaSource       = (*Provider)(nil)
-	_ storage.Versioner         = (*Provider)(nil)
+	_ storage.Provider            = (*Provider)(nil)
+	_ storage.ResumableUploader   = (*Provider)(nil)
+	_ storage.DeltaSource         = (*Provider)(nil)
+	_ storage.Searcher            = (*Provider)(nil)
+	_ storage.Sharer              = (*Provider)(nil)
+	_ storage.Thumber             = (*Provider)(nil)
+	_ storage.QuotaSource         = (*Provider)(nil)
+	_ storage.DetailedQuotaSource = (*Provider)(nil)
+	_ storage.Versioner           = (*Provider)(nil)
 )

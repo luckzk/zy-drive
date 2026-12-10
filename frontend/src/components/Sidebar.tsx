@@ -15,7 +15,7 @@
 // cloud files are never touched.
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import type { AgentStatus, Mount, MountEntryStatus, MountQuota, MountSummary, VolumeStatus } from '../mygo'
+import type { AgentStatus, Cloud189Family, Mount, MountEntryStatus, MountQuota, MountSummary, VolumeStatus } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
@@ -1125,6 +1125,22 @@ export default function Sidebar({
                         （悬停才出现）。点按不选中卡片、不触发
                         长按拖拽。 */}
                     <div className="mount-side-actions" onPointerDown={(e) => e.stopPropagation()}>
+                      {/* v0.72.18：改名给可见入口（悬停铅笔），
+                          不再只有右键菜单——家庭云挂载同款。 */}
+                      <button
+                        className="icon-btn mount-side-hover"
+                        title="改名"
+                        aria-label="改名"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setRenamingMount(m)
+                          setRenameName(m.displayName)
+                          setRenameGroup(m.group ?? '')
+                          setRenameError(null)
+                        }}
+                      >
+                        <IconPencil />
+                      </button>
                       <button
                         className="icon-btn mount-refresh mount-side-hover"
                         title="刷新全部容量"
@@ -1407,11 +1423,11 @@ export default function Sidebar({
           onClose={() => {
             if (!familyBusy) setAddingFamilyMount(null)
           }}
-          onConfirm={async () => {
+          onConfirm={async (familyID) => {
             setFamilyBusy(true)
             setFamilyError(null)
             try {
-              const created = await api.addCloud189FamilyMount(addingFamilyMount.id)
+              const created = await api.addCloud189FamilyMount(addingFamilyMount.id, familyID)
               setAddingFamilyMount(null)
               onGroupsChanged()
               onToast?.(`已添加家庭云挂载“${created.displayName}”。`)
@@ -1427,11 +1443,10 @@ export default function Sidebar({
   )
 }
 
-// AddFamilyMountDialog — 添加家庭云确认弹窗（v0.67.0）。只
-// 做确认，不填任何凭证：家庭云挂载复用个人挂载已保存的会话
-// （同一账号登录时个人云与家庭云的会话密钥一起下发），所以
-// 不用重新扫码。账号没有家庭云空间时，后端在建挂载时直接
-// 报错，错误留在行内 error-box，不弹 Toast。
+// AddFamilyMountDialog — 添加家庭云弹窗（v0.67.0，v0.72.18
+// 多家庭可选）。列出账号全部家庭，已添加的禁用标记；不填
+// 任何凭证，复用个人挂载已保存的会话，不用重新扫码。文件
+// 列表顶部的空间切换也能直接切到家庭云，这里保留手动添加。
 function AddFamilyMountDialog({
   mount,
   error,
@@ -1443,22 +1458,69 @@ function AddFamilyMountDialog({
   error: string | null
   busy: boolean
   onClose: () => void
-  onConfirm: () => void
+  onConfirm: (familyID: string) => void
 }) {
   const [closing, requestClose] = useClosing(onClose)
+  const [families, setFamilies] = useState<Cloud189Family[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [selected, setSelected] = useState('')
+  useEffect(() => {
+    let cancelled = false
+    api
+      .listCloud189Families(mount.id)
+      .then((rows) => {
+        if (cancelled) return
+        setFamilies(rows)
+        setSelected(rows.find((f) => !f.added)?.familyId ?? '')
+      })
+      .catch((e) => {
+        if (!cancelled) setLoadError(friendlyError(e))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [mount.id])
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
       <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>添加家庭云</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
-          为「{mount.displayName}」添加家庭云挂载，不用重新登录；新挂载叫「{mount.displayName}（家庭云）」，之后可以在家庭云和个人云之间同步或转存文件。
+          为「{mount.displayName}」添加家庭云挂载，不用重新登录。账号有多个家庭时选一个，每个家庭独立一个挂载；也可以直接在文件列表顶部切换个人云 / 家庭云。
         </p>
-        {error && <div className="error-box">{error}</div>}
+        {families === null && !loadError && <p className="muted">正在读取家庭列表…</p>}
+        {families && families.length > 0 && (
+          <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
+            {families.map((f) => (
+              <label
+                key={f.familyId}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  opacity: f.added ? 0.55 : 1,
+                  cursor: f.added ? 'default' : 'pointer',
+                }}
+              >
+                <input
+                  type="radio"
+                  name="cloud189-family"
+                  value={f.familyId}
+                  checked={selected === f.familyId}
+                  disabled={f.added || busy}
+                  onChange={() => setSelected(f.familyId)}
+                />
+                <span>{f.name ? `家庭云·${f.name}` : '家庭云'}</span>
+                {f.added && <span className="badge">已添加{f.mountName ? `（${f.mountName}）` : ''}</span>}
+              </label>
+            ))}
+          </div>
+        )}
+        {(loadError || error) && <div className="error-box">{loadError ?? error}</div>}
         <div className="dialog-actions">
           <button className="btn" disabled={busy} onClick={requestClose}>
             取消
           </button>
-          <button className="btn-primary" disabled={busy} onClick={onConfirm}>
+          <button className="btn-primary" disabled={busy || !selected} onClick={() => onConfirm(selected)}>
             {busy ? '添加中…' : '添加'}
           </button>
         </div>

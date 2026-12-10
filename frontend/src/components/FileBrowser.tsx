@@ -15,7 +15,7 @@
 // transfers() every 5s.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMyGo, onFileDrop } from 'mygo-runtime'
-import type { Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
+import type { Cloud189Family, Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, isMpvMissingError, type UploadSkipped } from '../api/client'
 import { formatSize, providerLabel } from '../lib/format'
@@ -152,6 +152,99 @@ export interface SearchTarget {
   openFile?: boolean
 }
 
+
+// 189 空间切换（v0.72.18）：个人云 / 各家庭云在文件列表顶部
+// 切换，不必先单独添加家庭云挂载。底层仍是每空间一个挂载
+// （虚拟子挂载）：文件列表、容量、上传下载、同步任务天然
+// 隔离，不动 provider；首次切到某家庭时自动建它的挂载，
+// 之后直接切。已有家庭云独立挂载就是这里的家庭空间，兼容。
+const cloud189FamiliesCache = new Map<string, Cloud189Family[]>()
+
+function Cloud189SpaceSwitcher({
+  mount,
+  mounts,
+  onSwitchMount,
+  onMountsChanged,
+  onToast,
+}: {
+  mount: Mount
+  mounts: Mount[]
+  onSwitchMount?: (m: Mount) => void
+  onMountsChanged?: () => void
+  onToast?: (message: string, tone?: 'ok' | 'error') => void
+}) {
+  const source = mount.familyCloud ? mounts.find((m) => m.id === mount.familySourceMountId) : mount
+  const [families, setFamilies] = useState<Cloud189Family[] | null>(
+    source ? (cloud189FamiliesCache.get(source.id) ?? null) : null,
+  )
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    if (!source || cloud189FamiliesCache.has(source.id)) return
+    let cancelled = false
+    api
+      .listCloud189Families(source.id)
+      .then((rows) => {
+        cloud189FamiliesCache.set(source.id, rows)
+        if (!cancelled) setFamilies(rows)
+      })
+      .catch(() => {
+        // 没开通家庭云 / 会话失效：不显示切换器，不打扰浏览。
+        if (!cancelled) setFamilies([])
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [source?.id])
+  if (!source || !families || families.length === 0) return null
+  const current = mount.familyCloud
+    ? (families.find((f) => f.mountId === mount.id)?.familyId ?? '')
+    : 'personal'
+  const switchTo = async (value: string) => {
+    if (busy || value === current) return
+    if (value === 'personal') {
+      onSwitchMount?.(source)
+      return
+    }
+    const fam = families.find((f) => f.familyId === value)
+    if (!fam) return
+    const existing = fam.mountId ? mounts.find((m) => m.id === fam.mountId) : undefined
+    if (existing) {
+      onSwitchMount?.(existing)
+      return
+    }
+    setBusy(true)
+    try {
+      const created = await api.addCloud189FamilyMount(source.id, fam.familyId)
+      cloud189FamiliesCache.delete(source.id)
+      onMountsChanged?.()
+      onSwitchMount?.(created)
+    } catch (e) {
+      onToast?.(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <select
+      className="select"
+      aria-label="切换个人云 / 家庭云"
+      title="切换个人云 / 家庭云"
+      style={{ width: 'auto', maxWidth: 200, flexShrink: 0 }}
+      value={current}
+      disabled={busy}
+      onChange={(e) => void switchTo(e.target.value)}
+    >
+      <option value="personal">个人云</option>
+      {families.map((f) => (
+        <option key={f.familyId} value={f.familyId}>
+          {f.name ? `家庭云·${f.name}` : '家庭云'}
+        </option>
+      ))}
+    </select>
+  )
+}
+
 export default function FileBrowser({
   mount,
   mounts,
@@ -162,6 +255,8 @@ export default function FileBrowser({
   onPlayerStarted,
   watchRefreshNonce,
   playerState,
+  onSwitchMount,
+  onMountsChanged,
 }: {
   mount: Mount
   mounts: Mount[]
@@ -184,6 +279,10 @@ export default function FileBrowser({
   // threshold (audio 10s, video 30s, design §8). Null/absent
   // means nothing is playing.
   playerState?: PlayerState | null
+  // v0.72.18: 189 空间切换（个人云/家庭云）切到对应挂载；
+  // 首次切家庭自动建挂载后刷新挂载列表。
+  onSwitchMount?: (m: Mount) => void
+  onMountsChanged?: () => void
 }) {
   const nodeKey = (n: Node) => n.ref || n.path
   // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
@@ -1687,6 +1786,15 @@ export default function FileBrowser({
         }}
       >
         <div className="crumbs browser-toolbar">
+          {mount.provider === 'cloud189' && (
+            <Cloud189SpaceSwitcher
+              mount={mount}
+              mounts={mounts}
+              onSwitchMount={onSwitchMount}
+              onMountsChanged={onMountsChanged}
+              onToast={onToast}
+            />
+          )}
           <button onClick={() => setCrumbs([])} style={{ fontWeight: 400 }} title={mount.displayName}>
             {mount.displayName}
           </button>
