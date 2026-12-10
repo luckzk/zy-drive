@@ -98,6 +98,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -345,6 +346,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        true,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
+		SupportsImageHost:       true, // v0.72.19 图床试点: anonymous share → api.onedrive.com shares/u!…/root/content direct URL
 		SupportsTrashList:       true, // v0.32.0, trash page: /drives/{driveId}/recycleBin (v0.33.0: drive-scoped — /me/drive/recycleBin does not exist on some drives)
 		SupportsSearch:          true,
 		SupportsDelta:           true,
@@ -1865,6 +1867,32 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("onedrive: share link created but no webUrl returned"))
 	}
 	return storage.ShareInfo{URL: out.Link.WebURL}, nil
+}
+
+// ImageDirectLink implements storage.ImageHoster (v0.72.19
+// 图床试点): create the same anonymous view share as Share,
+// then rewrite its webUrl into the legacy OneDrive sharing
+// API's direct-content form —
+// https://api.onedrive.com/v1.0/shares/u!{base64url(webUrl)}/root/content
+// — which 302-redirects to the file bytes, so the URL embeds
+// directly in <img>/Markdown. Work/school tenants that forbid
+// anonymous links fail inside Share; the app layer turns that
+// into plain language.
+func (p *Provider) ImageDirectLink(ctx context.Context, ref string) (string, error) {
+	info, err := p.Share(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	return directContentURL(info.URL), nil
+}
+
+// directContentURL encodes a share webUrl as a OneDrive
+// sharing token: "u!" + base64url(url) with padding stripped
+// (the documented encoding for the shares API).
+func directContentURL(shareURL string) string {
+	enc := base64.URLEncoding.EncodeToString([]byte(shareURL))
+	enc = strings.TrimRight(enc, "=")
+	return "https://api.onedrive.com/v1.0/shares/u!" + enc + "/root/content"
 }
 
 // RevokeShare implements storage.ShareRevoker: a share link IS a

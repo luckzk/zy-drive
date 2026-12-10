@@ -26,7 +26,7 @@ import type { VaultInfo } from '../lib/vault'
 import QuotaBar from './QuotaBar'
 import VaultSection from './VaultSection'
 
-export type Page = 'browse' | 'sync' | 'shares' | 'favorites' | 'recents' | 'trash' | 'settings'
+export type Page = 'browse' | 'sync' | 'shares' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'settings'
 
 const UNGROUPED = ''
 
@@ -784,7 +784,7 @@ export default function Sidebar({
   return (
     <aside ref={sidebarRef} className={`sidebar${dragMountId ? ' dragging' : ''}`}>
       <nav>
-        {(['browse', 'sync', 'shares', 'favorites', 'recents', 'trash'] as const).map((p, i) => {
+        {(['browse', 'sync', 'shares', 'favorites', 'recents', 'trash', 'imagehost'] as const).map((p, i) => {
           // v0.53.0：导航快捷键（⌘1 文件浏览 / ⌘2 同步任务 /
           // ⌘3 分享，见 App 的 keydown）。只有这三项有快捷键，
           // 其余项 title 就是名字本身。

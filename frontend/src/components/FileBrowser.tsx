@@ -684,6 +684,25 @@ export default function FileBrowser({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; nodes: Node[] } | null>(null)
   // v0.69.0: GPG 解密下载对话框的目标文件（右键菜单打开）。
   const [decryptTargets, setDecryptTargets] = useState<Node[] | null>(null)
+  // v0.72.19: 图床直链弹窗（OneDrive 试点）：目标图片 + 生成结果。
+  const [imageHostTarget, setImageHostTarget] = useState<Node | null>(null)
+  const [imageHostURL, setImageHostURL] = useState<string | null>(null)
+  const [imageHostError, setImageHostError] = useState<string | null>(null)
+  const [imageHostBusy, setImageHostBusy] = useState(false)
+  const openImageHost = async (n: Node) => {
+    setImageHostTarget(n)
+    setImageHostURL(null)
+    setImageHostError(null)
+    setImageHostBusy(true)
+    try {
+      const r = await api.imageHostLink(mount.id, nodeKey(n))
+      setImageHostURL(r.url)
+    } catch (e) {
+      setImageHostError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setImageHostBusy(false)
+    }
+  }
   const [moveMount, setMoveMount] = useState<Mount | null>(null)
   const [moveRefs, setMoveRefs] = useState<string[]>([])
   const [renameTarget, setRenameTarget] = useState<Node | null>(null)
@@ -878,6 +897,7 @@ export default function FileBrowser({
       canPlayAudio,
       canTransferToPersonal,
       canSystemOpen: !isVaultMountId(mount.id),
+      canImageHost: !!mount.caps.supportsImageHost && !!single && !single.isDir && tierOf(single) === 'image',
       revealLabel: revealLabel(),
       actions: {
         open: () => {
@@ -901,6 +921,9 @@ export default function FileBrowser({
           if (single?.webUrl) window.open(single.webUrl, '_blank', 'noopener')
         },
         decryptDownload: () => setDecryptTargets(targets),
+        imageHost: () => {
+          if (single) void openImageHost(single)
+        },
         copyTo: () => {
           setCopyRefs(refs)
           const others = mounts.filter((m) => m.id !== mount.id)
@@ -2197,6 +2220,43 @@ export default function FileBrowser({
               <button className="btn-danger" disabled={batchBusy} onClick={() => void handleDeleteConfirm()}>
                 {batchBusy ? '删除中…' : '删除'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {imageHostTarget && (
+        <div className="dialog-backdrop" onClick={() => setImageHostTarget(null)}>
+          <div className="dialog" onClick={(e) => e.stopPropagation()}>
+            <h1>图床直链</h1>
+            <p className="muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
+              {imageHostTarget.name} 已设为任何人可查看，拿到链接的人都能打开这张图；不用时可在详情里撤销分享。
+            </p>
+            {imageHostBusy && <p className="muted">生成中…</p>}
+            {imageHostError && <div className="error-box">{imageHostError}</div>}
+            {imageHostURL &&
+              [
+                { label: '直链', value: imageHostURL },
+                { label: 'Markdown', value: `![${imageHostTarget.name}](${imageHostURL})` },
+                { label: 'HTML', value: `<img src="${imageHostURL}" alt="${imageHostTarget.name}">` },
+              ].map((row) => (
+                <div key={row.label} style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+                  <span style={{ width: 72, flex: 'none', fontSize: 13 }}>{row.label}</span>
+                  <input className="input" readOnly value={row.value} onFocus={(e) => e.target.select()} style={{ flex: 1 }} />
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(row.value).then(
+                        () => onToast?.(`已复制${row.label}。`),
+                        () => onToast?.('复制失败，请手动选中复制。'),
+                      )
+                    }}
+                  >
+                    复制
+                  </button>
+                </div>
+              ))}
+            <div className="dialog-actions">
+              <button className="btn" onClick={() => setImageHostTarget(null)}>关闭</button>
             </div>
           </div>
         </div>

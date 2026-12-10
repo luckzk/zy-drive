@@ -9,7 +9,7 @@
 // 样式只用 Drime tokens（卡片 #F5F5F5、边框 #E5E5E5、品牌绿
 // #56E16C），动效复用 .dialog（基础曲线 500ms 入场、300ms 关闭），
 // 只动 transform/opacity。字重 400。
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Mount, Node } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { Skeleton, useClosing } from './motion'
@@ -34,6 +34,8 @@ export default function UploadTargetDialog({
   verb,
   mounts,
   onMountChange,
+  initialCrumbs,
+  description,
 }: {
   mount: Mount
   initialRef: string
@@ -53,9 +55,15 @@ export default function UploadTargetDialog({
   // dialog (upload flow passes none and the mount is fixed).
   mounts?: Mount[]
   onMountChange?: (m: Mount) => void
+  // v0.72.21 图床选文件夹：initialRef 是路径型 ref 时，把它拆成
+  // 面包屑传进来，弹窗打开就停在记住的文件夹，点网盘名能回根
+  // 目录。普通上传不传，行为不变。
+  initialCrumbs?: Crumb[]
+  // 说明行覆盖（图床不是"上传 N 个文件"，文案不同）。
+  description?: string
 }) {
   const [closing, requestClose] = useClosing(onCancel)
-  const [crumbs, setCrumbs] = useState<Crumb[]>([])
+  const [crumbs, setCrumbs] = useState<Crumb[]>(initialCrumbs ?? [])
   const [dirs, setDirs] = useState<Node[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -63,7 +71,10 @@ export default function UploadTargetDialog({
   const [mkdirBusy, setMkdirBusy] = useState(false)
   const [mkdirError, setMkdirError] = useState<string | null>(null)
 
-  const ref = crumbs.length > 0 ? crumbs[crumbs.length - 1].ref : initialRef
+  // With initialCrumbs the crumbs carry the whole path, so the
+  // root crumb is the mount root (''); without them the dialog
+  // is anchored at initialRef as before.
+  const ref = crumbs.length > 0 ? crumbs[crumbs.length - 1].ref : initialCrumbs ? '' : initialRef
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -84,8 +95,14 @@ export default function UploadTargetDialog({
   }, [load])
 
   // Switching the target mount (copy flow) resets the folder
-  // navigation — the crumbs belong to the previous mount.
+  // navigation — the crumbs belong to the previous mount. The
+  // first run is skipped so initialCrumbs survives opening.
+  const firstMount = useRef(true)
   useEffect(() => {
+    if (firstMount.current) {
+      firstMount.current = false
+      return
+    }
     setCrumbs([])
   }, [mount.id])
 
@@ -128,7 +145,8 @@ export default function UploadTargetDialog({
         <h1>{title ?? '上传到哪里？'}</h1>
         <div className="dialog-body">
         <p className="muted" style={{ margin: '0 0 12px' }}>
-          {fileCount} 个{itemLabel ?? '文件'}将{verb ?? (confirmLabel ? '复制' : '上传')}到下面选中的文件夹，点“{confirmLabel ?? '上传到这里'}”才开始。
+          {description ??
+            `${fileCount} 个${itemLabel ?? '文件'}将${verb ?? (confirmLabel ? '复制' : '上传')}到下面选中的文件夹，点“${confirmLabel ?? '上传到这里'}”才开始。`}
         </p>
 
         {mounts && mounts.length > 0 && (

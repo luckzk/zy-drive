@@ -439,6 +439,17 @@ export function IconClock({ size = 18 }: { size?: number }) {
   )
 }
 
+// Image line icon for the 图床 nav entry (v0.72.20).
+export function IconImageLine({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <rect x="3.5" y="5" width="17" height="14" rx="2" />
+      <circle cx="9" cy="10" r="1.6" />
+      <path d="m5 17 4.5-4.5 3 3L16 12l3 3" />
+    </LineSvg>
+  )
+}
+
 export function IconInfoLine({ size = 18 }: { size?: number }) {
   return (
     <LineSvg size={size}>
@@ -573,11 +584,12 @@ export function IconChevronDown({ size = 14, open = false }: { size?: number; op
   )
 }
 
-export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash'; size?: number }) {
+export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash' | 'imagehost'; size?: number }) {
   if (page === 'shares') return <IconShare size={size} />
   if (page === 'favorites') return <IconStarLine size={size} />
   if (page === 'recents') return <IconClock size={size} />
   if (page === 'trash') return <IconTrash size={size} />
+  if (page === 'imagehost') return <IconImageLine size={size} />
   const data = page === 'browse' ? folderIcon : page === 'sync' ? synchronizeIcon : settingsIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
 }

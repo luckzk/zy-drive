@@ -38,6 +38,7 @@ import ExitDialog from './components/ExitDialog'
 import SyncJobsPage from './pages/SyncJobs'
 import SharesPage from './pages/Shares'
 import TrashPage from './pages/Trash'
+import ImageHostPage from './pages/ImageHost'
 import FavoritesPage from './pages/Favorites'
 import RecentsPage from './pages/Recents'
 import SettingsPage, { type SettingsSection } from './pages/Settings'
@@ -1054,6 +1055,11 @@ export default function App() {
                   onToast={pushToast}
                   onAddMount={() => setShowAddMount(true)}
                 />
+              </div>
+            )}
+            {page === 'imagehost' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+                <ImageHostPage mounts={mounts} onToast={pushToast} />
               </div>
             )}
             {page === 'settings' && (

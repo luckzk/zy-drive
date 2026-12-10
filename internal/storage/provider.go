@@ -174,6 +174,17 @@ type ShareRevoker interface {
 	RevokeShare(ctx context.Context, ref string) error
 }
 
+// ImageHoster is the optional image-hosting interface
+// (v0.72.19, OneDrive pilot): mint an anonymous view share for
+// one file and return a direct content URL — one that serves
+// the file bytes themselves (302 to content), so it embeds in
+// <img> tags and Markdown, unlike a share landing page. The
+// file becomes publicly reachable by anyone holding the URL;
+// revoking goes through ShareRevoker like any share link.
+type ImageHoster interface {
+	ImageDirectLink(ctx context.Context, ref string) (string, error)
+}
+
 // SharedItem is one entry of a provider's list of shared files:
 // the file or folder a public link points at, the link itself,
 // and the real expiry when the provider reports one. Ref is the

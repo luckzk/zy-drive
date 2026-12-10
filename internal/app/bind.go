@@ -741,6 +741,23 @@ func (s *DesktopService) ShareLink(ctx context.Context, mountID, ref string) (Sh
 // When the mount can share but has no revoke call (MEGA), this
 // returns a plain-language error telling the user to remove the
 // link from that cloud's own web UI.
+// ImageHostLink mints a direct image-hosting URL for one image
+// file (v0.72.19, OneDrive pilot): {url, canRevoke}. Only mounts
+// whose driver implements storage.ImageHoster offer this
+// (Caps.SupportsImageHost).
+func (s *DesktopService) ImageHostLink(ctx context.Context, mountID, ref string) (ImageHostLink, error) {
+	return s.app.ImageHostLink(ctx, mountID, ref)
+}
+
+// ImageHostUpload uploads one image (base64 bytes from the
+// webview: dropped / picked / pasted) into folderRef on the
+// mount ("" = root, created if missing) and returns its direct
+// link (v0.72.20 图床页面, 目标文件夹可指定 v0.72.21). Only
+// ImageHoster mounts (Caps.SupportsImageHost).
+func (s *DesktopService) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dataBase64 string) (ImageHostUploadResult, error) {
+	return s.app.ImageHostUpload(ctx, mountID, folderRef, name, dataBase64)
+}
+
 func (s *DesktopService) RevokeShare(ctx context.Context, mountID, ref string) error {
 	return s.app.RevokeShare(ctx, mountID, ref)
 }

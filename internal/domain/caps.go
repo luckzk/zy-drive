@@ -30,6 +30,12 @@ type Caps struct {
 	// share page); the rest report false and stay out of the
 	// share page's sidebar.
 	SupportsShareList bool `json:"supportsShareList"`
+	// SupportsImageHost is the image-hosting (图床) half of
+	// sharing (v0.72.19 pilot): true only when the driver
+	// implements storage.ImageHoster, i.e. it can turn an
+	// anonymous view share into a direct content URL that
+	// embeds in <img>/Markdown. OneDrive only for now.
+	SupportsImageHost bool `json:"supportsImageHost"`
 	// SupportsTrashList is the recycle-bin half: true only when
 	// the driver implements storage.TrashLister. Google Drive
 	// and OneDrive have a list-trash API call (v0.32.0, trash

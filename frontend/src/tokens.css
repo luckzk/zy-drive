@@ -1979,3 +1979,59 @@ button.music-cover-mini { cursor: pointer; }
   border-top-color: currentColor;
   animation: spin 800ms linear infinite;
 }
+
+/* 图床页面 (v0.72.20): 大拖拽区 + 目标网盘 + 结果卡片。
+   绿色系贴合全站 token，输入框用 .input 同款描边。 */
+.imagehost { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.imagehost-title { margin: 8px 0 0; font-size: 28px; font-weight: 400; }
+.imagehost-sub { margin: 0; }
+.imagehost-drop {
+  border: 2px dashed var(--border); border-radius: var(--radius);
+  background: var(--card); padding: 44px 24px; text-align: center;
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  cursor: pointer;
+}
+.imagehost-drop:hover, .imagehost-drop.dragging { border-color: var(--brand); background: var(--selected); }
+.imagehost-drop-icon {
+  width: 52px; height: 52px; border-radius: 14px; background: var(--paper);
+  border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;
+  color: var(--brand-dark);
+}
+.imagehost-pick { color: var(--brand-dark); }
+.imagehost-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.imagehost-target {
+  display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px;
+  border: 1px solid var(--border); border-radius: 999px; background: var(--paper);
+  font-family: var(--font-sans); font-size: 14px; color: var(--ink); cursor: pointer;
+}
+.imagehost-target.active { border-color: var(--brand); background: var(--selected); }
+.imagehost-target:disabled { opacity: 0.45; cursor: not-allowed; }
+.imagehost-folder { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.imagehost-folder-path {
+  border: 1px solid var(--border); border-radius: 8px; background: var(--paper);
+  padding: 6px 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.imagehost-card {
+  display: flex; gap: 16px; border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px; background: var(--paper);
+}
+.imagehost-thumb {
+  width: 96px; height: 96px; object-fit: contain; border-radius: 8px;
+  background: var(--card); flex: none;
+}
+.imagehost-card-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.imagehost-status { color: var(--brand-dark); }
+.imagehost-linkrow { display: flex; gap: 8px; }
+.imagehost-link {
+  flex: 1; min-width: 0; font-family: var(--font-sans); font-size: 14px;
+  color: var(--ink); background: var(--paper); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 12px;
+}
+.imagehost-link:focus { outline: 2px solid var(--brand); outline-offset: 0; border-color: var(--brand); }
+.imagehost-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.imagehost-chip {
+  padding: 3px 12px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--paper); font-family: var(--font-sans); font-size: 13px;
+  color: var(--ink-secondary); cursor: pointer;
+}
+.imagehost-chip:hover { border-color: var(--brand); color: var(--ink); }

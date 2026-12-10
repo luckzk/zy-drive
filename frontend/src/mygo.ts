@@ -273,6 +273,14 @@ export interface Caps {
    */
   supportsShareList: boolean;
   /**
+   * SupportsImageHost is the image-hosting (图床) half of
+   * sharing (v0.72.19 pilot): true only when the driver
+   * implements storage.ImageHoster, i.e. it can turn an
+   * anonymous view share into a direct content URL that
+   * embeds in <img>/Markdown. OneDrive only for now.
+   */
+  supportsImageHost: boolean;
+  /**
    * SupportsTrashList is the recycle-bin half: true only when
    * the driver implements storage.TrashLister. Google Drive
    * and OneDrive have a list-trash API call (v0.32.0, trash
@@ -631,6 +639,26 @@ export interface GPGKeyInfo {
   expired: boolean;
   revoked: boolean;
   lastUsedAt: number;
+}
+
+/**
+ * ImageHostLink is the 图床 result (v0.72.19, OneDrive pilot):
+ * a direct content URL that embeds in <img>/Markdown. The file
+ * is publicly reachable by anyone holding the URL until the
+ * share is revoked (RevokeShare, same as any share link).
+ */
+export interface ImageHostLink {
+  url: string;
+  canRevoke: boolean;
+}
+
+/** ImageHostUploadResult is one uploaded image plus its direct link. */
+export interface ImageHostUploadResult {
+  url: string;
+  name: string;
+  size: number;
+  ref: string;
+  canRevoke: boolean;
 }
 
 /**
@@ -2296,6 +2324,25 @@ export const DesktopService = {
    */
   getVersions: bind<[], VersionInfo>("DesktopService.GetVersions", () => []),
   /**
+   * RevokeShare deletes the share link for one file (v0.22.0).
+   * When the mount can share but has no revoke call (MEGA), this
+   * returns a plain-language error telling the user to remove the
+   * link from that cloud's own web UI.
+   * ImageHostLink mints a direct image-hosting URL for one image
+   * file (v0.72.19, OneDrive pilot): {url, canRevoke}. Only mounts
+   * whose driver implements storage.ImageHoster offer this
+   * (Caps.SupportsImageHost).
+   */
+  imageHostLink: bind<[string, string], ImageHostLink>("DesktopService.ImageHostLink", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * ImageHostUpload uploads one image (base64 bytes from the
+   * webview: dropped / picked / pasted) into folderRef on the
+   * mount ("" = root, created if missing) and returns its direct
+   * link (v0.72.20 图床页面, 目标文件夹可指定 v0.72.21). Only
+   * ImageHoster mounts (Caps.SupportsImageHost).
+   */
+  imageHostUpload: bind<[string, string, string, string], ImageHostUploadResult>("DesktopService.ImageHostUpload", (mountID: string, folderRef: string, name: string, dataBase64: string) => [mountID, folderRef, name, dataBase64]),
+  /**
    * ImportGPGKeyFile imports every private key in a file; one
    * file may carry several keys.
    */
@@ -2696,12 +2743,6 @@ export const DesktopService = {
    * returns the local cached path.
    */
   revealInFinder: bind<[string, string], string>("DesktopService.RevealInFinder", (mountID: string, ref: string) => [mountID, ref]),
-  /**
-   * RevokeShare deletes the share link for one file (v0.22.0).
-   * When the mount can share but has no revoke call (MEGA), this
-   * returns a plain-language error telling the user to remove the
-   * link from that cloud's own web UI.
-   */
   revokeShare: bind<[string, string], void>("DesktopService.RevokeShare", (mountID: string, ref: string) => [mountID, ref]),
   /** RunSync executes a confirmed plan. */
   runSync: bind<[SyncJob | null, Plan | null], Run | null>("DesktopService.RunSync", (job: SyncJob | null, plan: Plan | null) => [job, plan]),

@@ -387,6 +387,12 @@ export const api = {
   // 同一份定义：ShareLink {url, expiresAt, canRevoke}、
   // PresignedLink {url, expiresAt}；expiresAt 为空 = 无有效期。
   shareLink: async (mountID: string, ref: string) => nonNullOne(await DesktopService.shareLink(mountID, ref)),
+  // v0.72.19 图床试点（OneDrive）：直链 URL，可嵌 <img>/Markdown。
+  imageHostLink: async (mountID: string, ref: string) => nonNullOne(await DesktopService.imageHostLink(mountID, ref)),
+  // v0.72.20 图床页面（v0.72.21 目标文件夹可指定）：图片字节
+  // base64 上传到挂载的 folderRef（空 = 根目录）并生成直链。
+  imageHostUpload: async (mountID: string, folderRef: string, name: string, dataBase64: string) =>
+    nonNullOne(await DesktopService.imageHostUpload(mountID, folderRef, name, dataBase64)),
   revokeShare: (mountID: string, ref: string) => DesktopService.revokeShare(mountID, ref),
   presignedUrl: async (mountID: string, ref: string) => nonNullOne(await DesktopService.presignedURL(mountID, ref)),
   // v0.26.0 分享页：列出一个网盘上的全部分享链接。只在
