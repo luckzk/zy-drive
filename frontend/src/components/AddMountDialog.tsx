@@ -970,8 +970,20 @@ export default function AddMountDialog({
     // access token expired failed with invalid_client. Store the
     // builtin ID here (the backend also heals existing rows on
     // load); the custom flow still stores the typed ID.
-    clientId: (appSource === 'builtin' && builtinClientId ? builtinClientId : clientId.trim()) || undefined,
-    clientSecret: clientSecret || undefined,
+    // Empty fields with a saved own app (re-auth): the link was
+    // built from the saved app, so store that ID / Secret on the
+    // mount too — storing "" would break the first token refresh.
+    clientId:
+      (appSource === 'builtin' && builtinClientId
+        ? builtinClientId
+        : clientId.trim() || linkClientId || customApp?.clientId || '') || undefined,
+    clientSecret:
+      clientSecret ||
+      (linkClientId && (clientId.trim() || linkClientId) === linkClientId ? linkClientSecret : '') ||
+      (customApp && (clientId.trim() || linkClientId || customApp.clientId) === customApp.clientId
+        ? (customApp.clientSecret ?? '')
+        : '') ||
+      undefined,
     workspaceId: workspaceId.trim() || undefined,
     localPath: localPath.trim() || undefined,
     megaEmail: megaEmail.trim() || undefined,
@@ -1301,8 +1313,35 @@ export default function AddMountDialog({
 
   const genAuthLink = async (id: string, secret: string) => {
     if (!provider || !isOAuthProvider(provider)) return
-    if (!id.trim()) {
-      setOauthMsg({ text: '请先填 Client ID。', tone: 'error' })
+    // Empty fields mean "use the saved own app" (re-auth: the
+    // user should not have to retype the Client ID / Secret they
+    // already saved as “我的应用”). Typed values always win.
+    // customApp is loaded when entering step 2, but fetch fresh
+    // if the click beat that load.
+    let effectiveId = id.trim()
+    let effectiveSecret = secret
+    let savedApp = customApp
+    if (!effectiveId) {
+      if (!savedApp) {
+        try {
+          savedApp = (await api.getCustomOAuthApp(provider)) ?? null
+          if (savedApp) setCustomApp(savedApp)
+        } catch {
+          savedApp = null
+        }
+      }
+      if (savedApp) {
+        effectiveId = savedApp.clientId
+        effectiveSecret = savedApp.clientSecret ?? ''
+        if (savedApp.hasSecret) setNeedSecret(true)
+      }
+    } else if (!effectiveSecret && savedApp && effectiveId === savedApp.clientId) {
+      // Same app as the saved one, secret left blank: reuse the
+      // saved secret instead of exchanging without it.
+      effectiveSecret = savedApp.clientSecret ?? ''
+    }
+    if (!effectiveId) {
+      setOauthMsg({ text: '请先填 Client ID（或先保存为“我的应用”，之后不填也能直接生成）。', tone: 'error' })
       return
     }
     // A previous link (other provider, or a retry) is dropped
@@ -1318,7 +1357,10 @@ export default function AddMountDialog({
     // option), so their secret is saved regardless of the
     // needSecret checkbox, which their branches do not show.
     if (appSource === 'custom' && saveCustomAppChecked && clientId.trim()) {
-      const secretToSave = provider === 'box' || provider === 'pcloud' ? clientSecret : (needSecret ? clientSecret : '')
+      // effectiveSecret carries the saved secret when the typed ID
+      // is the saved app and the secret field was left blank —
+      // never overwrite the saved secret with "".
+      const secretToSave = provider === 'box' || provider === 'pcloud' ? effectiveSecret : (needSecret ? effectiveSecret : '')
       try {
         await api.saveCustomOAuthApp(provider, clientId.trim(), secretToSave)
         setCustomApp({ clientId: clientId.trim(), clientSecret: secretToSave, hasSecret: secretToSave.trim() !== '' })
@@ -1340,7 +1382,7 @@ export default function AddMountDialog({
       // (US my/api.pcloud.com vs EU e/eapi.pcloud.com). Every
       // other provider ignores the third argument.
       const region = provider === 'pcloud' ? pcloudRegion : ''
-      const start = await api.beginOAuth(provider, id.trim(), region)
+      const start = await api.beginOAuth(provider, effectiveId, region)
       if (!start) throw new Error('生成授权链接失败。')
       // A fresh link voids everything from the previous one: the
       // old code (if any) was issued for the old link's verifier
@@ -1353,10 +1395,10 @@ export default function AddMountDialog({
       setRefreshToken('')
       setAuthUrl(start.authUrl)
       oauthStateRef.current = start.state
-      setLinkClientId(id.trim())
-      setLinkClientSecret(secret)
-      linkClientIdRef.current = id.trim()
-      linkClientSecretRef.current = secret
+      setLinkClientId(effectiveId)
+      setLinkClientSecret(effectiveSecret)
+      linkClientIdRef.current = effectiveId
+      linkClientSecretRef.current = effectiveSecret
       setLinkAt(Date.now())
       setOauthMsg({ text: '已在浏览器里打开授权页：点允许后会自动跳回、自动换 Token、自动测试连接。', tone: 'info' })
       startWaiting(start.state)
@@ -1671,7 +1713,7 @@ export default function AddMountDialog({
             </button>
           </div>
           <div className="field">
-            <label>OAuth 客户端 ID（必填）</label>
+            <label>OAuth 客户端 ID{customApp ? '（不填则用已保存的“我的应用”）' : '（必填）'}</label>
             <input className="input" autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} />
           </div>
           <OwnAppSecretField
@@ -1681,6 +1723,9 @@ export default function AddMountDialog({
             onClientSecretChange={setClientSecret}
             secretLabel="客户端密钥（Client Secret，加密存在本机）"
           />
+          {customApp && (
+            <p className="muted">已保存“我的应用”：上面不填，点“生成授权链接”就直接用之前保存的 Client ID{customApp.hasSecret ? ' 和密钥' : ''}；填了则用填的。</p>
+          )}
           <p className="muted">谷歌换取 Token 时要求 Secret，即使应用类型选了“桌面应用”也要填（2026-12-01 实测：不填会报 client_secret is missing）；建 OAuth 客户端时选“桌面应用”类型即可。</p>
           <p className="muted">本次授权请求的权限：https://www.googleapis.com/auth/drive（完整访问 Drive；需先在“API 和服务”里启用 Google Drive API）。</p>
           <OAuthCodeFlow
