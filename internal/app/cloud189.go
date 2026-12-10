@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -408,16 +409,145 @@ func mergeCloud189SessionUpdate(creds *mountCredentials, u storage.SessionUpdate
 // session already persists it. Free feature (user decision
 // 2026-12-04): no Pro gate anywhere on this path.
 
-// AddCloud189FamilyMount creates the family mount for an existing
-// personal 189 mount: same account, same credentials, family
-// cloud. The driver resolves the family id at build (New fails
-// with a plain-language error when the account has no family
-// space, so the mount is never saved in that case). The new
-// mount is named "<个人挂载名>（家庭云）", in the same group and
-// with the same proxy. One family mount per personal mount: a
-// second add for the same source is refused — the family id is
-// per-account, a duplicate would just be the same cloud twice.
-func (a *App) AddCloud189FamilyMount(ctx context.Context, sourceMountID string) (*domain.Mount, error) {
+// Cloud189Family is one family of a 189 account, as listed for
+// the add-family dialog: the family id + display name, plus
+// whether that family already has a mount from this source.
+type Cloud189Family struct {
+	FamilyID  string `json:"familyId"`
+	Name      string `json:"name"`
+	Added     bool   `json:"added"`
+	MountID   string `json:"mountId,omitempty"`
+	MountName string `json:"mountName,omitempty"`
+}
+
+// cloud189FamilyLister is the driver method listing the
+// account's families (getFamilyList).
+type cloud189FamilyLister interface {
+	GetFamilyList(ctx context.Context) ([]cloud189.FamilyInfoResp, error)
+}
+
+// familyMountIDs maps family id -> existing family mount for
+// one personal source mount. The id comes from the mount's
+// persisted config, falling back to the live provider (older
+// mounts saved before the id was persisted).
+func (a *App) familyMountIDs(sourceMountID string) map[string]*domain.Mount {
+	out := map[string]*domain.Mount{}
+	for _, h := range a.mounts {
+		if h.Mount.FamilySourceMountID != sourceMountID {
+			continue
+		}
+		fid := ""
+		if cfg, err := a.persistedConfig(h.Mount.ID); err == nil {
+			fid = strings.TrimSpace(cfg["cloud189_family_id"])
+		}
+		if fid == "" {
+			if f, ok := h.Provider.(interface{ FamilyID() string }); ok {
+				fid = f.FamilyID()
+			}
+		}
+		if fid != "" {
+			out[fid] = h.Mount
+		}
+	}
+	return out
+}
+
+// buildCloud189FamilyProvider builds a throwaway (or to-be-live)
+// family provider from a personal mount's stored config +
+// credentials. familyID "" lets the driver pick (remark match,
+// else first). mountID is the runtime id for the session hook /
+// resume store.
+func (a *App) buildCloud189FamilyProvider(sourceMountID, mountID, familyID string) (storage.Provider, map[string]string, mountCredentials, error) {
+	srcCfg, err := a.persistedConfig(sourceMountID)
+	if err != nil {
+		return nil, nil, mountCredentials{}, err
+	}
+	// Copy: storedConfig aliases the map into cfg.Extra, and the
+	// family keys must not leak into the source's config copy.
+	cfgMap := map[string]string{}
+	for k, v := range srcCfg {
+		cfgMap[k] = v
+	}
+	cfg, creds, _, err := a.storedConfig(sourceMountID, cfgMap)
+	if err != nil {
+		return nil, nil, mountCredentials{}, err
+	}
+	cfg.Extra["cloud189_cloud_type"] = "family"
+	if familyID != "" {
+		cfg.Extra["cloud189_family_id"] = familyID
+	} else {
+		delete(cfg.Extra, "cloud189_family_id")
+	}
+	a.mountRuntime(&cfg, mountID, domain.ProviderCloud189)
+	p, err := a.Registry.New(domain.ProviderCloud189, cfg)
+	if err != nil {
+		return nil, nil, mountCredentials{}, err
+	}
+	return p, srcCfg, creds, nil
+}
+
+// ListCloud189Families lists every family of the account behind
+// a personal 189 mount, marking the ones already added as
+// mounts from this source. An account can belong to several
+// families; each becomes its own mount.
+func (a *App) ListCloud189Families(ctx context.Context, sourceMountID string) ([]Cloud189Family, error) {
+	src, ok := a.Mount(sourceMountID)
+	if !ok {
+		return nil, fmt.Errorf("app: unknown mount %q", sourceMountID)
+	}
+	if src.Mount.Provider != domain.ProviderCloud189 || src.Mount.FamilyCloud {
+		return nil, fmt.Errorf("app: 家庭云只能从天翼云盘个人挂载添加")
+	}
+	p, _, _, err := a.buildCloud189FamilyProvider(sourceMountID, sourceMountID, "")
+	if err != nil {
+		return nil, err
+	}
+	lister, ok := p.(cloud189FamilyLister)
+	if !ok {
+		return nil, fmt.Errorf("app: 天翼云盘驱动不支持列出家庭")
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	infos, err := lister.GetFamilyList(listCtx)
+	if err != nil {
+		return nil, humanProbeError(domain.ProviderCloud189, err)
+	}
+	if len(infos) == 0 {
+		return nil, fmt.Errorf("app: 该账号没有家庭云空间，请先在天翼云盘 App 里确认已开通家庭云")
+	}
+	added := a.familyMountIDs(sourceMountID)
+	out := make([]Cloud189Family, 0, len(infos))
+	for _, info := range infos {
+		fid := strconv.FormatInt(info.FamilyID, 10)
+		f := Cloud189Family{FamilyID: fid, Name: strings.TrimSpace(info.RemarkName)}
+		if m, ok := added[fid]; ok {
+			f.Added = true
+			f.MountID = m.ID
+			f.MountName = m.DisplayName
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// familyMountDisplayName titles a family mount with its family
+// name so several families of one account stay tellable apart.
+func familyMountDisplayName(sourceName, familyName string) string {
+	if familyName == "" {
+		return sourceName + "（家庭云）"
+	}
+	return sourceName + "（家庭云·" + familyName + "）"
+}
+
+// AddCloud189FamilyMount creates a family mount for one family
+// of an existing personal 189 mount: same account, same
+// credentials, family cloud. familyID selects the family (from
+// ListCloud189Families); "" keeps the driver's pick rule. The
+// new mount is named "<个人挂载名>（家庭云·<家庭名>）", in the
+// same group and with the same proxy. One mount per family: a
+// second add of the same family is refused, other families of
+// the same account can still be added.
+func (a *App) AddCloud189FamilyMount(ctx context.Context, sourceMountID, familyID string) (*domain.Mount, error) {
 	src, ok := a.Mount(sourceMountID)
 	if !ok {
 		return nil, fmt.Errorf("app: unknown mount %q", sourceMountID)
@@ -428,24 +558,15 @@ func (a *App) AddCloud189FamilyMount(ctx context.Context, sourceMountID string) 
 	if src.Mount.FamilyCloud {
 		return nil, fmt.Errorf("app: 这已经是家庭云挂载，不能再添加一次")
 	}
-	for _, h := range a.mounts {
-		if h.Mount.FamilySourceMountID == sourceMountID {
-			return nil, fmt.Errorf("app: 该账号的家庭云已经添加过了（%s）", h.Mount.DisplayName)
+	familyID = strings.TrimSpace(familyID)
+	if familyID != "" {
+		if m, ok := a.familyMountIDs(sourceMountID)[familyID]; ok {
+			return nil, fmt.Errorf("app: 这个家庭已经添加过了（%s）", m.DisplayName)
 		}
 	}
 	if a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
 	}
-	srcCfg, err := a.persistedConfig(sourceMountID)
-	if err != nil {
-		return nil, err
-	}
-	cfg, creds, _, err := a.storedConfig(sourceMountID, srcCfg)
-	if err != nil {
-		return nil, err
-	}
-	// The family cloud: same credentials, family signing keys.
-	cfg.Extra["cloud189_cloud_type"] = "family"
 	// Mint the id BEFORE building the provider (same rule as
 	// AddMountWithCredentials: the driver needs MountID for its
 	// resume store, and the probe builds the provider that
@@ -456,10 +577,39 @@ func (a *App) AddCloud189FamilyMount(ctx context.Context, sourceMountID string) 
 		return nil, fmt.Errorf("app: add mount: %w", err)
 	}
 	id := "mnt-" + hex.EncodeToString(idBytes[:])
-	a.mountRuntime(&cfg, id, domain.ProviderCloud189)
-	p, err := a.Registry.New(domain.ProviderCloud189, cfg)
+	p, srcCfg, creds, err := a.buildCloud189FamilyProvider(sourceMountID, id, familyID)
 	if err != nil {
 		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
+	}
+	// Resolve the family name for the mount title, and refuse a
+	// familyID the account does not belong to.
+	familyName := ""
+	resolvedID := familyID
+	if f, ok := p.(interface{ FamilyID() string }); ok && f.FamilyID() != "" {
+		resolvedID = f.FamilyID()
+	}
+	if lister, ok := p.(cloud189FamilyLister); ok {
+		listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		infos, lerr := lister.GetFamilyList(listCtx)
+		cancel()
+		if lerr == nil {
+			found := false
+			for _, info := range infos {
+				if strconv.FormatInt(info.FamilyID, 10) == resolvedID {
+					familyName = strings.TrimSpace(info.RemarkName)
+					found = true
+					break
+				}
+			}
+			if familyID != "" && !found {
+				return nil, fmt.Errorf("app: 这个账号不在所选家庭里，请刷新家庭列表再试")
+			}
+		}
+	}
+	if resolvedID != "" {
+		if m, ok := a.familyMountIDs(sourceMountID)[resolvedID]; ok {
+			return nil, fmt.Errorf("app: 这个家庭已经添加过了（%s）", m.DisplayName)
+		}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -494,7 +644,7 @@ func (a *App) AddCloud189FamilyMount(ctx context.Context, sourceMountID string) 
 	}
 	m := &domain.Mount{
 		ID:                  id,
-		DisplayName:         src.Mount.DisplayName + "（家庭云）",
+		DisplayName:         familyMountDisplayName(src.Mount.DisplayName, familyName),
 		Provider:            domain.ProviderCloud189,
 		AccountID:           secretIDFor(id),
 		RootRef:             "",

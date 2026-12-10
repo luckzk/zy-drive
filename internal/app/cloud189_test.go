@@ -67,7 +67,7 @@ func (m *mock189AppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"res_code":0,"familyInfoResp":[]}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"res_code":0,"familyInfoResp":[{"familyId":777001,"remarkName":"test"}]}`))
+		_, _ = w.Write([]byte(`{"res_code":0,"familyInfoResp":[{"familyId":777001,"remarkName":"test"},{"familyId":777002,"remarkName":"爸妈家"}]}`))
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -465,14 +465,14 @@ func TestAddCloud189FamilyMount(t *testing.T) {
 
 	src := hold189FamilySession(t, a, srv)
 
-	fam, err := a.AddCloud189FamilyMount(ctx, src.ID)
+	fam, err := a.AddCloud189FamilyMount(ctx, src.ID, "777001")
 	if err != nil {
 		t.Fatalf("AddCloud189FamilyMount: %v", err)
 	}
 	if !fam.FamilyCloud || fam.FamilySourceMountID != src.ID {
 		t.Fatalf("family link wrong: familyCloud=%v source=%q", fam.FamilyCloud, fam.FamilySourceMountID)
 	}
-	if fam.DisplayName != src.DisplayName+"（家庭云）" {
+	if fam.DisplayName != src.DisplayName+"（家庭云·test）" {
 		t.Fatalf("family display name = %q", fam.DisplayName)
 	}
 	if fam.Provider != domain.ProviderCloud189 || fam.Group != src.Group {
@@ -494,16 +494,47 @@ func TestAddCloud189FamilyMount(t *testing.T) {
 	if _, err := fh.Provider.List(ctx, ""); err != nil {
 		t.Fatalf("family provider List root: %v", err)
 	}
-	// One family mount per personal mount.
-	if _, err := a.AddCloud189FamilyMount(ctx, src.ID); err == nil || !strings.Contains(err.Error(), "已经添加过了") {
-		t.Fatalf("second add for same source must fail with 已经添加过了, got %v", err)
+	// One mount per family: the same family again is refused,
+	// but the account's other family can still be added.
+	if _, err := a.AddCloud189FamilyMount(ctx, src.ID, "777001"); err == nil || !strings.Contains(err.Error(), "已经添加过了") {
+		t.Fatalf("second add of same family must fail with 已经添加过了, got %v", err)
+	}
+	families, err := a.ListCloud189Families(ctx, src.ID)
+	if err != nil {
+		t.Fatalf("ListCloud189Families: %v", err)
+	}
+	if len(families) != 2 || !families[0].Added || families[0].MountID != fam.ID || families[1].Added || families[1].Name != "爸妈家" {
+		t.Fatalf("family list wrong: %+v", families)
+	}
+	fam2, err := a.AddCloud189FamilyMount(ctx, src.ID, "777002")
+	if err != nil {
+		t.Fatalf("AddCloud189FamilyMount (second family): %v", err)
+	}
+	if fam2.DisplayName != src.DisplayName+"（家庭云·爸妈家）" {
+		t.Fatalf("second family display name = %q", fam2.DisplayName)
+	}
+	cfg2, err := a.persistedConfig(fam2.ID)
+	if err != nil {
+		t.Fatalf("persistedConfig (second family): %v", err)
+	}
+	if cfg2["cloud189_family_id"] != "777002" {
+		t.Fatalf("second family id config wrong: %v", cfg2)
+	}
+	// A family mount renames like any other mount (display name
+	// only, credentials untouched).
+	renamed, err := a.UpdateMountMeta(fam2.ID, "爸妈的家庭云", fam2.Group)
+	if err != nil {
+		t.Fatalf("UpdateMountMeta (family): %v", err)
+	}
+	if renamed.DisplayName != "爸妈的家庭云" || !renamed.FamilyCloud {
+		t.Fatalf("renamed family mount wrong: %+v", renamed)
 	}
 	// A family mount cannot spawn another family mount.
-	if _, err := a.AddCloud189FamilyMount(ctx, fam.ID); err == nil || !strings.Contains(err.Error(), "已经是家庭云挂载") {
+	if _, err := a.AddCloud189FamilyMount(ctx, fam.ID, ""); err == nil || !strings.Contains(err.Error(), "已经是家庭云挂载") {
 		t.Fatalf("add from a family mount must fail, got %v", err)
 	}
 	// Non-189 mounts cannot spawn a family mount either.
-	if _, err := a.AddCloud189FamilyMount(ctx, "mnt-nope"); err == nil || !strings.Contains(err.Error(), "unknown mount") {
+	if _, err := a.AddCloud189FamilyMount(ctx, "mnt-nope", ""); err == nil || !strings.Contains(err.Error(), "unknown mount") {
 		t.Fatalf("add from unknown mount must fail with unknown mount, got %v", err)
 	}
 }
@@ -520,7 +551,7 @@ func TestAddCloud189FamilyMountNoSpace(t *testing.T) {
 	ctx := context.Background()
 
 	src := hold189FamilySession(t, a, srv)
-	if _, err := a.AddCloud189FamilyMount(ctx, src.ID); err == nil || !strings.Contains(err.Error(), "没有家庭云空间") {
+	if _, err := a.AddCloud189FamilyMount(ctx, src.ID, ""); err == nil || !strings.Contains(err.Error(), "没有家庭云空间") {
 		t.Fatalf("no-space add must fail with 没有家庭云空间, got %v", err)
 	}
 	rows, err := a.DB.ListMounts()

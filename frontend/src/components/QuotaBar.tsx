@@ -56,12 +56,17 @@ export default function QuotaBar({ quota, compact = false, note }: { quota: Moun
       </div>
     )
   }
-  const pct = Math.min(100, Math.max(0, (quota.used / quota.total) * 100))
+  const org = quota.orgUsed && quota.orgUsed > 0
+  const pct = Math.min(100, Math.max(0, ((org ? quota.orgUsed! : quota.used) / quota.total) * 100))
   const hot = pct > 90
   return (
     <div className="quota-bar">
       <div className="quota-text" title={note}>
-        {compact ? `${usedText} / ${formatQuotaSize(quota.total)}` : `${usedText} / 共 ${formatQuotaSize(quota.total)}`}
+        {org
+          ? `${usedText} · 组织 ${formatQuotaSize(quota.orgUsed!)} / ${formatQuotaSize(quota.total)}`
+          : compact
+            ? `${usedText} / ${formatQuotaSize(quota.total)}`
+            : `${usedText} / 共 ${formatQuotaSize(quota.total)}`}
         {compact ? '' : diskNote}
       </div>
       {compact && quota.isLocalDisk && <div className="quota-text">本机磁盘</div>}

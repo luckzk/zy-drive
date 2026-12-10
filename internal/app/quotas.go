@@ -70,7 +70,14 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
 	defer cancel()
-	used, total, err := qs.Quota(probeCtx)
+	var used, total, orgUsed int64
+	if ds, ok := p.(storage.DetailedQuotaSource); ok {
+		var d storage.QuotaDetail
+		d, err = ds.QuotaDetail(probeCtx)
+		used, total, orgUsed = d.Used, d.Total, d.OrgUsed
+	} else {
+		used, total, err = qs.Quota(probeCtx)
+	}
 	if err != nil {
 		// A dead credential marks the mount once: the next poll
 		// takes the converged branch above instead of logging
@@ -96,7 +103,7 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 		// show used only, never invent a total.
 		total = -1
 	}
-	q.Used, q.Total = used, total
+	q.Used, q.Total, q.OrgUsed = used, total, orgUsed
 	return q
 }
 
