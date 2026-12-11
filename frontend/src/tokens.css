@@ -1998,14 +1998,8 @@ button.music-cover-mini { cursor: pointer; }
   color: var(--brand-dark);
 }
 .imagehost-pick { color: var(--brand-dark); }
-.imagehost-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.imagehost-target {
-  display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px;
-  border: 1px solid var(--border); border-radius: 999px; background: var(--paper);
-  font-family: var(--font-sans); font-size: 14px; color: var(--ink); cursor: pointer;
-}
-.imagehost-target.active { border-color: var(--brand); background: var(--selected); }
-.imagehost-target:disabled { opacity: 0.45; cursor: not-allowed; }
+.imagehost-targets { display: flex; align-items: center; gap: 8px; }
+.imagehost-target-select { flex: 1; max-width: 420px; min-width: 0; }
 .imagehost-folder { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .imagehost-folder-path {
   border: 1px solid var(--border); border-radius: 8px; background: var(--paper);
