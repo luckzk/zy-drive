@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -123,6 +125,9 @@ func (p *Provider) EnsureImageHostExpiry(ctx context.Context, prefix string, day
 		if strings.HasPrefix(id, imageHostRuleIDPrefix) && rulePrefix(r) == fullPrefix {
 			continue // our rule for this prefix, other lifetime
 		}
+		if strings.HasPrefix(id, imageHostRuleIDPrefix) && staleDateRule(rulePrefix(r), time.Now()) {
+			continue // date folder long past expiry; rule spent
+		}
 		merged = append(merged, r)
 	}
 	merged = append(merged, types.LifecycleRule{
@@ -143,6 +148,33 @@ func (p *Provider) EnsureImageHostExpiry(ctx context.Context, prefix string, day
 		return p.expiryError("PutBucketLifecycleConfiguration", err)
 	}
 	return nil
+}
+
+// staleDateRule reports whether a rule prefix is one of our
+// date-folder expiry prefixes (…/YYYY-MM-DD/expire-<n>d/,
+// v0.72.28) whose objects are all long expired: the folder
+// date plus the lifetime plus a week's grace for lifecycle
+// deletion lag is before today. Without pruning, one rule per
+// day per lifetime would stack toward the bucket rule limit.
+// Anything not exactly that shape is never stale.
+func staleDateRule(prefix string, now time.Time) bool {
+	parts := strings.Split(strings.Trim(prefix, "/"), "/")
+	if len(parts) < 2 {
+		return false
+	}
+	expireSeg, dateSeg := parts[len(parts)-1], parts[len(parts)-2]
+	if !strings.HasPrefix(expireSeg, "expire-") || !strings.HasSuffix(expireSeg, "d") {
+		return false
+	}
+	days, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(expireSeg, "expire-"), "d"))
+	if err != nil || days <= 0 {
+		return false
+	}
+	date, err := time.ParseInLocation("2006-01-02", dateSeg, now.Location())
+	if err != nil {
+		return false
+	}
+	return date.AddDate(0, 0, days+7).Before(now.Truncate(24 * time.Hour))
 }
 
 // rulePrefix reads a rule's filter prefix ("" when the rule

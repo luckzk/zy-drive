@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/storage"
 )
@@ -136,5 +137,27 @@ func TestEnsureImageHostExpiryPermission(t *testing.T) {
 	err = p.(*Provider).EnsureImageHostExpiry(context.Background(), "ZyDrive图床/expire-1d", 1)
 	if !errors.Is(err, storage.ErrImageHostExpiryPermission) {
 		t.Fatalf("err = %v, want ErrImageHostExpiryPermission", err)
+	}
+}
+
+// Date-folder expiry rules (v0.72.28) are pruned once the
+// folder's objects are long expired; anything else stays.
+func TestStaleDateRule(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.Local)
+	cases := []struct {
+		prefix string
+		want   bool
+	}{
+		{"ZyDrive图床/2026-11-01/expire-7d/", true},  // expired + grace passed
+		{"ZyDrive图床/2026-12-10/expire-7d/", false}, // still live
+		{"ZyDrive图床/2026-12-01/expire-30d/", false},
+		{"ZyDrive图床/expire-7d/", false}, // pre-date-folder shape
+		{"backups/2026-01-01/keep/", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := staleDateRule(c.prefix, now); got != c.want {
+			t.Errorf("staleDateRule(%q) = %v, want %v", c.prefix, got, c.want)
+		}
 	}
 }
