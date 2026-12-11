@@ -346,7 +346,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsVersions:        true,
 		SupportsShare:           true,
 		SupportsRevokeShare:     true,
-		SupportsImageHost:       true, // v0.72.19 图床试点: anonymous share → api.onedrive.com shares/u!…/root/content direct URL
+		SupportsImageHost:       true, // v0.72.19 图床试点: anonymous share → direct URL (personal: api.onedrive.com shares/u!…/root/content; work/school: sharepoint anyone-link + download=1, v0.72.22)
 		SupportsTrashList:       true, // v0.32.0, trash page: /drives/{driveId}/recycleBin (v0.33.0: drive-scoped — /me/drive/recycleBin does not exist on some drives)
 		SupportsSearch:          true,
 		SupportsDelta:           true,
@@ -1871,13 +1871,23 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 
 // ImageDirectLink implements storage.ImageHoster (v0.72.19
 // 图床试点): create the same anonymous view share as Share,
-// then rewrite its webUrl into the legacy OneDrive sharing
-// API's direct-content form —
-// https://api.onedrive.com/v1.0/shares/u!{base64url(webUrl)}/root/content
-// — which 302-redirects to the file bytes, so the URL embeds
-// directly in <img>/Markdown. Work/school tenants that forbid
-// anonymous links fail inside Share; the app layer turns that
-// into plain language.
+// then rewrite its webUrl into a direct-content form that
+// serves the file bytes, so the URL embeds directly in
+// <img>/Markdown. The rewrite depends on the account kind,
+// which the share host gives away (v0.72.22):
+//
+//   - Personal (1drv.ms / onedrive.live.com): the legacy
+//     OneDrive sharing API form,
+//     https://api.onedrive.com/v1.0/shares/u!{base64url(webUrl)}/root/content
+//     — that endpoint only knows consumer accounts.
+//   - Work/school (…sharepoint.com): the same anyone-link
+//     with download=1 appended, which makes SharePoint serve
+//     the bytes instead of the preview page. Encoding a
+//     SharePoint link into the consumer shares endpoint
+//     resolves to nothing.
+//
+// Work/school tenants that forbid anonymous links fail inside
+// Share; the app layer turns that into plain language.
 func (p *Provider) ImageDirectLink(ctx context.Context, ref string) (string, error) {
 	info, err := p.Share(ctx, ref)
 	if err != nil {
@@ -1886,10 +1896,17 @@ func (p *Provider) ImageDirectLink(ctx context.Context, ref string) (string, err
 	return directContentURL(info.URL), nil
 }
 
-// directContentURL encodes a share webUrl as a OneDrive
-// sharing token: "u!" + base64url(url) with padding stripped
-// (the documented encoding for the shares API).
+// directContentURL rewrites a share webUrl per the account
+// kind above. An unparseable URL falls back to the consumer
+// encoding (the pre-v0.72.22 behaviour).
 func directContentURL(shareURL string) string {
+	if u, err := url.Parse(shareURL); err == nil &&
+		(u.Host == "sharepoint.com" || strings.HasSuffix(u.Host, ".sharepoint.com")) {
+		q := u.Query()
+		q.Set("download", "1")
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
 	enc := base64.URLEncoding.EncodeToString([]byte(shareURL))
 	enc = strings.TrimRight(enc, "=")
 	return "https://api.onedrive.com/v1.0/shares/u!" + enc + "/root/content"

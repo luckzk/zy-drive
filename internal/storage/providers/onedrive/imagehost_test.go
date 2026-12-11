@@ -46,3 +46,20 @@ func TestImageDirectLink(t *testing.T) {
 		t.Fatal("Caps.SupportsImageHost=false, want true (OneDrive pilot)")
 	}
 }
+
+// v0.72.22: work/school share links live on …sharepoint.com
+// and must not go through the consumer api.onedrive.com
+// shares endpoint; they take download=1 on the anyone-link
+// itself. Personal links keep the u! encoding.
+func TestDirectContentURLSharePoint(t *testing.T) {
+	share := "https://contoso-my.sharepoint.com/:i:/g/personal/zy_contoso_com/EaBcDeFgHiJk?e=xYz123"
+	got := directContentURL(share)
+	want := "https://contoso-my.sharepoint.com/:i:/g/personal/zy_contoso_com/EaBcDeFgHiJk?download=1&e=xYz123"
+	if got != want {
+		t.Fatalf("directContentURL(%q)=%q, want %q", share, got, want)
+	}
+	personal := directContentURL("https://1drv.ms/i/c/abc/TOKEN?e=xyz")
+	if !strings.HasPrefix(personal, "https://api.onedrive.com/v1.0/shares/u!") {
+		t.Fatalf("personal direct=%q, want api.onedrive.com shares form", personal)
+	}
+}
