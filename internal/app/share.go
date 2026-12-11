@@ -3,8 +3,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"path"
 	"strings"
 	"time"
 
@@ -122,6 +124,14 @@ func (a *App) RevokeShare(ctx context.Context, mountID, ref string) error {
 		log.Printf("share: RevokeShare mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return fmt.Errorf("app: %s", humanCloudError("撤销分享链接", providerKindOf(a, mountID), err))
 	}
+	// 图床 history rows for this file die with the share
+	// (v0.72.24); marking is best-effort, the revoke already
+	// succeeded either way.
+	if a.DB != nil {
+		if err := a.DB.MarkImageHostLinkRevoked(mountID, ref); err != nil {
+			log.Printf("share: mark image host revoked mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
+		}
+	}
 	return nil
 }
 
@@ -217,6 +227,7 @@ func (a *App) PresignedURL(ctx context.Context, mountID, ref string) (PresignedL
 // share is revoked (RevokeShare, same as any share link).
 type ImageHostLink struct {
 	URL       string `json:"url"`
+	ShareURL  string `json:"shareUrl,omitempty"`
 	CanRevoke bool   `json:"canRevoke"`
 }
 
@@ -236,9 +247,12 @@ func (a *App) ImageHostLink(ctx context.Context, mountID, ref string) (ImageHost
 	if !ok {
 		return ImageHostLink{}, fmt.Errorf("app: 这个网盘还不支持图床直链")
 	}
-	u, err := h.ImageDirectLink(ctx, ref)
+	links, err := h.ImageDirectLink(ctx, ref)
 	if err != nil {
 		log.Printf("share: ImageHostLink mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
+		if errors.Is(err, storage.ErrImageHostNeedsPublicDomain) {
+			return ImageHostLink{}, fmt.Errorf("app: 这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址（桶需开启公开访问，建议单独建一个桶放图床）")
+		}
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "anonymous") || strings.Contains(low, "sharingdisabled") ||
 			strings.Contains(low, "not allowed") || strings.Contains(low, "accessdenied") {
@@ -246,9 +260,20 @@ func (a *App) ImageHostLink(ctx context.Context, mountID, ref string) (ImageHost
 		}
 		return ImageHostLink{}, fmt.Errorf("app: %s", humanCloudError("生成图床直链", providerKindOf(a, mountID), err))
 	}
-	out := ImageHostLink{URL: u}
+	out := ImageHostLink{URL: links.DirectURL, ShareURL: links.ShareURL}
 	if _, ok := p.(storage.ShareRevoker); ok {
 		out.CanRevoke = true
 	}
+	// History (v0.72.24): right-click mints are recorded too.
+	// Name/size are best-effort — a failed Stat never blocks
+	// handing back the link that was just minted.
+	name, size := path.Base(ref), int64(-1)
+	if node, serr := p.Stat(ctx, ref); serr == nil {
+		if node.Name != "" {
+			name = node.Name
+		}
+		size = node.Size
+	}
+	a.recordImageHostLink(mountID, ref, name, size, links.DirectURL, links.ShareURL, 0, "")
 	return out, nil
 }

@@ -23,8 +23,12 @@ import (
 // Per-mount isolation: each mount is probed with its own 15s
 // timeout, and a failure fills only that mount's Error field —
 // the rest still report, and the whole call never fails because
-// of one mount. A mount whose provider has no QuotaSource (S3/R2:
-// no quota API exists) reports Unlimited, not an error.
+// of one mount. A mount whose provider has no QuotaSource
+// reports Unlimited, not an error. S3 implements the detailed
+// interface anyway: plain S3 reports Unlimited from inside,
+// while an R2 mount with a Cloudflare token saved fills the
+// R2 free-tier usage fields (v0.72.25) — a failed usage query
+// lands in R2Error and never blocks the quota line.
 //
 // Auth convergence: a mount whose stored credential is dead is
 // marked auth_expired on its first auth failure (see mountQuota),
@@ -63,8 +67,8 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 	}
 	qs, ok := p.(storage.QuotaSource)
 	if !ok {
-		// No quota API for this provider (S3/R2): unlimited, and
-		// this is not a failure — the UI shows "不限量".
+		// No quota API for this provider: unlimited, and this
+		// is not a failure — the UI shows "不限量".
 		q.Unlimited = true
 		return q
 	}
@@ -75,6 +79,8 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 		var d storage.QuotaDetail
 		d, err = ds.QuotaDetail(probeCtx)
 		used, total, orgUsed = d.Used, d.Total, d.OrgUsed
+		q.Unlimited = d.Unlimited
+		q.R2, q.R2Hint, q.R2Error = d.R2, d.R2Hint, d.R2Error
 	} else {
 		used, total, err = qs.Quota(probeCtx)
 	}

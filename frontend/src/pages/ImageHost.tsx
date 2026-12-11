@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// 图床 page (v0.72.20, 目标文件夹可指定 v0.72.21): drop / pick /
+// 图床 page (v0.72.20, 目标文件夹可指定 v0.72.21, 链接记录
+// v0.72.24): drop / pick /
 // paste images, they upload into the folder picked on the chosen
 // mount (remembered per mount) and each result card
 // offers the direct link in the usual embed formats. Pilot:
@@ -10,9 +11,10 @@
 // the link — the page says so up front, and revoking goes
 // through the file's share controls like any share link.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Mount } from '../mygo'
+import type { ImageHostRecord, Mount } from '../mygo'
 import { api, friendlyError } from '../api/client'
-import { formatSize, providerLabel } from '../lib/format'
+import { formatSize, formatTime, providerLabel } from '../lib/format'
+import { useClosing } from '../components/motion'
 import { BrandLogo } from '../components/icons'
 import SearchableSelect from '../components/SearchableSelect'
 import UploadTargetDialog from '../components/UploadTargetDialog'
@@ -25,7 +27,18 @@ interface HostedItem {
   status: 'uploading' | 'done' | 'error'
   url?: string
   error?: string
+  expireDays?: number
+  expiresAt?: string
 }
+
+// 有效期选项 (v0.72.26): S3/R2 lifecycle expiry; other
+// drives only offer 不过期.
+const EXPIRY_OPTIONS = [
+  { days: 0, label: '不过期' },
+  { days: 1, label: '1 天' },
+  { days: 7, label: '7 天' },
+  { days: 30, label: '30 天' },
+]
 
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico|tiff?)$/i
 
@@ -100,13 +113,26 @@ export default function ImageHostPage({
     }
   })
   const [folders, setFolders] = useState<Record<string, string>>({})
+  const [expireDays, setExpireDays] = useState(0)
   const [pickingFolder, setPickingFolder] = useState(false)
   const [items, setItems] = useState<HostedItem[]>([])
+  // 历史记录 (v0.72.24): every minted link, newest first.
+  // null = not loaded yet (no empty-state flash).
+  const [records, setRecords] = useState<ImageHostRecord[] | null>(null)
+  const [recordsError, setRecordsError] = useState<string | null>(null)
+  const [confirm, setConfirm] = useState<{ kind: 'revoke' | 'delete'; rec: ImageHostRecord } | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  const [closing, requestClose, resetClosing] = useClosing(() => setConfirm(null))
   const [dragging, setDragging] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const nextId = useRef(0)
 
   const target = supported.find((m) => m.id === mountId) ?? supported[0] ?? null
+  // S3/R2 图床需要公开访问域名 (v0.72.26); 没填先提示,
+  // 不上传。有效期只有 S3/R2 能做 (桶生命周期规则)。
+  const targetNeedsPublicDomain = !!target && target.provider === 's3' && !target.publicDomain
+  const targetCanExpire = !!target && target.provider === 's3'
+  const effectiveExpireDays = targetCanExpire ? expireDays : 0
   const folder = target ? (folders[target.id] ?? rememberedFolder(target.id)) : DEFAULT_FOLDER
 
   const pickMount = (id: string) => {
@@ -128,6 +154,20 @@ export default function ImageHostPage({
     setPickingFolder(false)
   }
 
+  const loadRecords = useCallback(async () => {
+    try {
+      setRecords(await api.listImageHostRecords())
+      setRecordsError(null)
+    } catch (e) {
+      console.error('[imagehost] list records failed', e)
+      setRecordsError(friendlyError(e))
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadRecords()
+  }, [loadRecords])
+
   const upload = useCallback(
     async (files: File[]) => {
       const images = files.filter(isImageFile)
@@ -136,7 +176,11 @@ export default function ImageHostPage({
         return
       }
       if (!target) {
-        onToast('还没有支持图床的网盘，先添加一个 OneDrive。', 'error')
+        onToast('还没有支持图床的网盘，先添加一个 OneDrive 或 S3/R2。', 'error')
+        return
+      }
+      if (targetNeedsPublicDomain) {
+        onToast('这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址。', 'error')
         return
       }
       for (const f of images) {
@@ -148,10 +192,15 @@ export default function ImageHostPage({
         ])
         try {
           const data = await fileToBase64(f)
-          const r = await api.imageHostUpload(target.id, folder, name, data)
+          const r = await api.imageHostUpload(target.id, folder, name, data, effectiveExpireDays)
           setItems((prev) =>
-            prev.map((it) => (it.id === id ? { ...it, status: 'done', url: r.url, name: r.name, size: r.size } : it)),
+            prev.map((it) =>
+              it.id === id
+                ? { ...it, status: 'done', url: r.url, name: r.name, size: r.size, expireDays: r.expireDays, expiresAt: r.expiresAt }
+                : it,
+            ),
           )
+          void loadRecords()
         } catch (e) {
           setItems((prev) =>
             prev.map((it) => (it.id === id ? { ...it, status: 'error', error: friendlyError(e) } : it)),
@@ -159,7 +208,7 @@ export default function ImageHostPage({
         }
       }
     },
-    [target, folder, onToast],
+    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, effectiveExpireDays],
   )
 
   // Ctrl+V anywhere on the page: clipboard images upload
@@ -176,6 +225,28 @@ export default function ImageHostPage({
     return () => window.removeEventListener('paste', onPaste)
   }, [upload])
 
+  const runConfirm = async () => {
+    if (!confirm || confirmBusy) return
+    setConfirmBusy(true)
+    try {
+      if (confirm.kind === 'revoke') {
+        await api.revokeImageHostRecord(confirm.rec.id)
+        onToast('分享已撤销，这条直链已失效。')
+      } else {
+        await api.deleteImageHostRecord(confirm.rec.id)
+        onToast('记录已删除，分享链接本身不受影响。')
+      }
+      setConfirm(null)
+      await loadRecords()
+    } catch (e) {
+      console.error('[imagehost] confirm failed', confirm.kind, e)
+      setConfirm(null)
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setConfirmBusy(false)
+    }
+  }
+
   const copy = (value: string, label: string) => {
     void navigator.clipboard.writeText(value).then(
       () => onToast(`已复制${label}。`),
@@ -187,7 +258,7 @@ export default function ImageHostPage({
     <div className="imagehost">
       <h1 className="imagehost-title">图床</h1>
       <p className="muted imagehost-sub">
-        图片存到你自己的网盘里，生成可直接嵌进网页和 Markdown 的直链。拿到链接的人都能打开图片，不用时可在文件详情里撤销分享。
+        图片存到你自己的网盘里，生成可直接嵌进网页和 Markdown 的直链。拿到链接的人都能打开图片。OneDrive 可在文件详情里撤销分享；S3/R2 直链靠桶的公开访问域名，删文件或关公开访问才失效。
       </p>
 
       <div
@@ -235,7 +306,7 @@ export default function ImageHostPage({
       <div className="imagehost-targets">
         <span className="muted">存到</span>
         {mounts.length === 0 ? (
-          <span className="muted">还没有网盘，先添加一个 OneDrive。</span>
+          <span className="muted">还没有网盘，先添加一个 OneDrive 或 S3/R2。</span>
         ) : (
           <>
             {target && <BrandLogo provider={target.provider} endpointHost={target.endpointHost} size={20} />}
@@ -280,6 +351,33 @@ export default function ImageHostPage({
         </div>
       )}
 
+      {target && (
+        <div className="imagehost-folder">
+          <span className="muted">有效期</span>
+          {EXPIRY_OPTIONS.map((o) => (
+            <button
+              key={o.days}
+              className={`imagehost-chip${effectiveExpireDays === o.days ? ' selected' : ''}`}
+              disabled={o.days > 0 && !targetCanExpire}
+              title={o.days > 0 && !targetCanExpire ? '只有 S3/R2 支持有效期（桶生命周期规则）' : undefined}
+              onClick={() => setExpireDays(o.days)}
+            >
+              {o.label}
+            </button>
+          ))}
+          {effectiveExpireDays > 0 && (
+            <span className="muted">到期自动删除（存到 expire-{effectiveExpireDays}d 子目录，需 Admin 权限密钥挂生命周期规则）</span>
+          )}
+        </div>
+      )}
+
+      {targetNeedsPublicDomain && (
+        <div className="error-box">
+          这个 S3/R2 网盘还没填公开访问域名，暂时不能当图床：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev
+          地址。桶需开启公开访问，建议单独建一个桶放图床，不要把私人文件桶公开。
+        </div>
+      )}
+
       {pickingFolder && target && (
         <UploadTargetDialog
           mount={target}
@@ -305,7 +403,9 @@ export default function ImageHostPage({
             {it.status === 'error' && <div className="error-box">{it.error}</div>}
             {it.status === 'done' && it.url && (
               <>
-                <div className="imagehost-status">上传成功</div>
+                <div className="imagehost-status">
+                  上传成功{it.expireDays ? ` · ${it.expireDays} 天后到期${it.expiresAt ? `（${formatTime(it.expiresAt)}）` : ''}` : ''}
+                </div>
                 <div className="imagehost-linkrow">
                   <input className="imagehost-link" readOnly value={it.url} onFocus={(e) => e.target.select()} />
                   <button className="btn-primary" onClick={() => copy(it.url!, '直链')}>
@@ -324,6 +424,103 @@ export default function ImageHostPage({
           </div>
         </div>
       ))}
+
+      <h2 className="imagehost-history-title">历史记录</h2>
+      {recordsError ? (
+        <div className="error-box">{recordsError}</div>
+      ) : records === null ? (
+        <p className="muted">正在读取记录…</p>
+      ) : records.length === 0 ? (
+        <p className="muted">还没有图床记录。上传图片或在文件列表里右键生成图床直链后，链接都会记在这里。</p>
+      ) : (
+        records.map((rec) => (
+          <div key={rec.id} className={`imagehost-card${rec.revoked ? ' revoked' : ''}`}>
+            {rec.revoked ? (
+              <div className="imagehost-thumb imagehost-thumb-dead" aria-hidden="true">已失效</div>
+            ) : (
+              <img className="imagehost-thumb" src={rec.url} alt="" loading="lazy" />
+            )}
+            <div className="imagehost-card-main">
+              <div className="muted">
+                {rec.name}
+                {rec.size >= 0 ? ` · ${formatSize(rec.size)}` : ''} · {rec.mountName || '未知网盘'} · {rec.ref} ·{' '}
+                {formatTime(rec.createdAt)}
+                {rec.expireDays
+                  ? ` · 有效期 ${rec.expireDays} 天${rec.expiresAt ? `，${formatTime(rec.expiresAt)} 到期` : ''}${rec.expiresAt && new Date(rec.expiresAt).getTime() < Date.now() ? '（已到期）' : ''}`
+                  : ''}
+                {rec.revoked ? ' · 已失效' : ''}
+              </div>
+              <div className="imagehost-linkrow">
+                <input className="imagehost-link" readOnly value={rec.url} onFocus={(e) => e.target.select()} />
+                <button className="btn-primary" onClick={() => copy(rec.url, '直链')}>
+                  复制
+                </button>
+              </div>
+              <div className="imagehost-chips">
+                {formats(rec.name, rec.url).map((f) => (
+                  <button key={f.label} className="imagehost-chip" title={f.value} onClick={() => copy(f.value, f.label)}>
+                    {f.label}
+                  </button>
+                ))}
+                {rec.shareUrl && (
+                  <button className="imagehost-chip" title={rec.shareUrl} onClick={() => copy(rec.shareUrl!, '分享链接')}>
+                    分享链接
+                  </button>
+                )}
+              </div>
+              <div className="imagehost-record-actions">
+                {!rec.revoked && !rec.canRevoke && (
+                  <span className="muted">公开域名直链：删文件或关公开访问才失效</span>
+                )}
+                {!rec.revoked && rec.canRevoke && (
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => {
+                      resetClosing()
+                      setConfirm({ kind: 'revoke', rec })
+                    }}
+                  >
+                    撤销分享
+                  </button>
+                )}
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    resetClosing()
+                    setConfirm({ kind: 'delete', rec })
+                  }}
+                >
+                  删除记录
+                </button>
+              </div>
+            </div>
+          </div>
+        ))
+      )}
+
+      {confirm && (
+        <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+          <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+            <h1>{confirm.kind === 'revoke' ? '撤销分享？' : '删除这条记录？'}</h1>
+            <p style={{ margin: '0 0 8px' }}>
+              {confirm.kind === 'revoke'
+                ? `撤销后，“${confirm.rec.name}”的直链就打不开了，别人手里的链接也会失效。`
+                : `只删本地记录，“${confirm.rec.name}”的分享链接本身不受影响，拿到链接的人仍能打开。`}
+            </p>
+            <p className="muted" style={{ margin: '0 0 12px' }}>
+              {confirm.kind === 'revoke' ? '文件本身不受影响，只删链接；记录会保留并标记已失效。' : '删掉后这条链接就找不回来了。'}
+            </p>
+            <div className="dialog-actions">
+              <button className="btn" disabled={confirmBusy} onClick={requestClose}>
+                取消
+              </button>
+              <button className="btn-danger" disabled={confirmBusy} onClick={() => void runConfirm()}>
+                {confirmBusy ? '处理中…' : confirm.kind === 'revoke' ? '确认撤销' : '确认删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
@@ -215,8 +216,15 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 	cfg := storage.Config{
 		Endpoint: pm.Config["endpoint"],
 		Region:   pm.Config["region"],
-		Extra:    pm.Config,
+		// Clone: secrets injected below must never mutate
+		// pm.Config — heal paths save it back as plaintext.
+		Extra: maps.Clone(pm.Config),
 	}
+	if cfg.Extra == nil {
+		cfg.Extra = map[string]string{}
+	}
+	m.CloudflareAccountID = pm.Config["cloudflare_account_id"]
+	m.PublicDomain = pm.Config["public_domain"]
 	cfg.Proxy = a.resolveMountProxyConfig(m.ProxyRef)
 	a.mountRuntime(&cfg, m.ID, m.Provider)
 	if a.secrets != nil {
@@ -232,6 +240,10 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 			cfg.AccessKey = creds.AccessKey
 			cfg.SecretKey = creds.SecretKey
 			cfg.Token = creds.AccessToken
+			if creds.CloudflareAPIToken != "" {
+				cfg.Extra["cloudflare_api_token"] = creds.CloudflareAPIToken
+				m.HasCloudflareToken = true
+			}
 			cfg.Extra["refresh_token"] = creds.RefreshToken
 			cfg.Extra["client_secret"] = creds.ClientSecret
 			// MEGA: the stored session (never the password).
@@ -281,6 +293,10 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 	// back best-effort, like the S3 root heal above. A stored
 	// custom Client ID is never overwritten.
 	if a.fillBuiltinClientID(m.Provider, cfg.Extra) {
+		// cfg.Extra is a clone (secrets live there now), so
+		// copy just the healed client_id back into the
+		// persisted map before saving it.
+		pm.Config["client_id"] = cfg.Extra["client_id"]
 		_ = a.DB.SaveMount(&m, pm.Config)
 	}
 	p, err := a.Registry.New(m.Provider, cfg)

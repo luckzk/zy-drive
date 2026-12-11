@@ -4,13 +4,17 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"path"
 	"strings"
 	"time"
 
+	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
@@ -38,16 +42,21 @@ var imageHostExts = map[string]bool{
 // ImageHostUploadResult is one uploaded image plus its direct link.
 type ImageHostUploadResult struct {
 	URL       string `json:"url"`
+	ShareURL  string `json:"shareUrl,omitempty"`
 	Name      string `json:"name"`
 	Size      int64  `json:"size"`
 	Ref       string `json:"ref"`
 	CanRevoke bool   `json:"canRevoke"`
+	// ExpireDays / ExpiresAt (v0.72.26): lifetime chosen at
+	// upload; 0 / "" = never expires.
+	ExpireDays int    `json:"expireDays,omitempty"`
+	ExpiresAt  string `json:"expiresAt,omitempty"`
 }
 
 // ImageHostUpload uploads one image (base64) into folderRef on
 // the mount ("" = mount root; the folder is created if missing)
 // and mints its direct link.
-func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dataBase64 string) (ImageHostUploadResult, error) {
+func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dataBase64 string, expireDays int) (ImageHostUploadResult, error) {
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
 		log.Printf("imagehost: upload mount=%s: %v", mountID, err)
@@ -57,7 +66,10 @@ func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dat
 	if err != nil {
 		return ImageHostUploadResult{}, fmt.Errorf("app: 图片数据读不出来，请重新选择或粘贴")
 	}
-	res, err := uploadImageHost(ctx, p, folderRef, name, data, time.Now())
+	res, err := uploadImageHost(ctx, p, folderRef, name, data, expireDays, time.Now())
+	if err == nil {
+		a.recordImageHostLink(mountID, res.Ref, res.Name, res.Size, res.URL, res.ShareURL, res.ExpireDays, res.ExpiresAt)
+	}
 	if err != nil {
 		log.Printf("imagehost: upload mount=%s name=%s: %v", mountID, name, err)
 		// uploadImageHost already returns plain-language errors
@@ -71,10 +83,25 @@ func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dat
 	return res, nil
 }
 
-func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name string, data []byte, now time.Time) (ImageHostUploadResult, error) {
+func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name string, data []byte, expireDays int, now time.Time) (ImageHostUploadResult, error) {
 	hoster, ok := p.(storage.ImageHoster)
 	if !ok {
 		return ImageHostUploadResult{}, fmt.Errorf("app: 这个网盘还不支持图床")
+	}
+	// Preflight before any bytes move: an S3/R2 mount without
+	// a public domain cannot mint a link at all.
+	if pre, ok := p.(storage.ImageHostPreflight); ok {
+		if err := pre.ImageHostReady(); err != nil {
+			if errors.Is(err, storage.ErrImageHostNeedsPublicDomain) {
+				return ImageHostUploadResult{}, fmt.Errorf("app: 这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址（桶需开启公开访问，建议单独建一个桶放图床）")
+			}
+			return ImageHostUploadResult{}, err
+		}
+	}
+	switch expireDays {
+	case 0, 1, 7, 30:
+	default:
+		return ImageHostUploadResult{}, fmt.Errorf("app: 有效期只能选不过期、1 天、7 天或 30 天")
 	}
 	name = path.Base(strings.TrimSpace(name))
 	ext := strings.ToLower(path.Ext(name))
@@ -93,6 +120,26 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 	}
 	if err := ensureImageHostFolder(ctx, p, folder); err != nil {
 		return ImageHostUploadResult{}, err
+	}
+	// Expiry (v0.72.26): expiring uploads land in an
+	// expire-<n>d subfolder and the lifecycle rule is merged
+	// BEFORE the upload, so a permission failure leaves no
+	// orphan image behind.
+	if expireDays > 0 {
+		expirer, ok := p.(storage.ImageHostExpirer)
+		if !ok {
+			return ImageHostUploadResult{}, fmt.Errorf("app: 这个网盘不支持图床有效期（目前只有 S3/R2 可以），请选不过期")
+		}
+		folder = joinRef(folder, fmt.Sprintf("expire-%dd", expireDays))
+		if err := ensureImageHostFolder(ctx, p, folder); err != nil {
+			return ImageHostUploadResult{}, err
+		}
+		if err := expirer.EnsureImageHostExpiry(ctx, folder, expireDays); err != nil {
+			if errors.Is(err, storage.ErrImageHostExpiryPermission) {
+				return ImageHostUploadResult{}, fmt.Errorf("app: 设置有效期失败：这个密钥没有改桶生命周期规则的权限。R2 需要 Admin 权限的 API 令牌（对象读写令牌不够），换一个 Admin 令牌重新填写凭证后再试，或选不过期")
+			}
+			return ImageHostUploadResult{}, fmt.Errorf("app: 设置有效期失败，图片没有上传，请稍后再试")
+		}
 	}
 	// Never overwrite an earlier hosted image: a same-name file
 	// (pasted images are all "pasted-image.png") gets a
@@ -114,8 +161,11 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 	if err != nil {
 		return ImageHostUploadResult{}, err
 	}
-	u, err := hoster.ImageDirectLink(ctx, ref)
+	links, err := hoster.ImageDirectLink(ctx, ref)
 	if err != nil {
+		if errors.Is(err, storage.ErrImageHostNeedsPublicDomain) {
+			return ImageHostUploadResult{}, fmt.Errorf("app: 图片已上传，但这个 S3/R2 网盘还没填公开访问域名，生成不了直链：编辑网盘填上自定义域名或 pub-xxx.r2.dev 后，在文件列表里右键重试")
+		}
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "anonymous") || strings.Contains(low, "sharingdisabled") ||
 			strings.Contains(low, "not allowed") || strings.Contains(low, "accessdenied") {
@@ -123,7 +173,10 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 		}
 		return ImageHostUploadResult{}, fmt.Errorf("app: 图片已上传到 %s，但生成直链失败，请稍后在文件列表里右键重试", ref)
 	}
-	res := ImageHostUploadResult{URL: u, Name: name, Size: int64(len(data)), Ref: ref}
+	res := ImageHostUploadResult{URL: links.DirectURL, ShareURL: links.ShareURL, Name: name, Size: int64(len(data)), Ref: ref, ExpireDays: expireDays}
+	if expireDays > 0 {
+		res.ExpiresAt = now.AddDate(0, 0, expireDays).UTC().Format(time.RFC3339)
+	}
 	if node.Size > 0 {
 		res.Size = node.Size
 	}
@@ -181,4 +234,142 @@ func ensureImageHostFolder(ctx context.Context, p storage.Provider, folder strin
 		}
 	}
 	return nil
+}
+
+// --- 图床链接记录 (v0.72.24) -----------------------------------
+//
+// Every minted direct link — 图床 page upload or file-list
+// right-click — lands in the local image_host_links table so
+// the 图床 page can list the whole history for re-copying or
+// revoking. Recording is best-effort: the link is already live
+// on the cloud, so a local write failure is logged, never
+// turned into an upload failure.
+
+// recordImageHostLink stores one minted link (upsert per
+// mount+ref in the cache layer).
+func (a *App) recordImageHostLink(mountID, ref, name string, size int64, directURL, shareURL string, expireDays int, expiresAt string) {
+	if a.DB == nil || directURL == "" {
+		return
+	}
+	mountName := ""
+	if m, err := a.MountByID(mountID); err == nil && m != nil {
+		mountName = m.DisplayName
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		log.Printf("imagehost: record link mount=%s ref=%s: %v", mountID, ref, err)
+		return
+	}
+	var expires time.Time
+	if expiresAt != "" {
+		expires, _ = time.Parse(time.RFC3339, expiresAt)
+	}
+	err := a.DB.RecordImageHostLink(cache.ImageHostLink{
+		ID:         "img-" + hex.EncodeToString(b[:]),
+		MountID:    mountID,
+		MountName:  mountName,
+		Ref:        ref,
+		Name:       name,
+		Size:       size,
+		DirectURL:  directURL,
+		ShareURL:   shareURL,
+		CreatedAt:  time.Now(),
+		ExpireDays: expireDays,
+		ExpiresAt:  expires,
+	})
+	if err != nil {
+		log.Printf("imagehost: record link mount=%s ref=%s: %v", mountID, ref, err)
+	}
+}
+
+// ImageHostRecord is one history row for the 图床 page.
+// CreatedAt is RFC3339; Revoked rows stay listed, marked 已失效.
+type ImageHostRecord struct {
+	ID        string `json:"id"`
+	MountID   string `json:"mountId"`
+	MountName string `json:"mountName"`
+	Ref       string `json:"ref"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	URL       string `json:"url"`
+	ShareURL  string `json:"shareUrl,omitempty"`
+	Revoked   bool   `json:"revoked"`
+	CreatedAt string `json:"createdAt"`
+	// ExpireDays / ExpiresAt (v0.72.26); CanRevoke is false
+	// for S3/R2 public-domain links (no share to delete —
+	// the link dies with the object or public access off).
+	ExpireDays int    `json:"expireDays,omitempty"`
+	ExpiresAt  string `json:"expiresAt,omitempty"`
+	CanRevoke  bool   `json:"canRevoke"`
+}
+
+// ListImageHostRecords returns the whole 图床 history, newest
+// first. MountName prefers the mount's current display name
+// and falls back to the snapshot taken at mint time (mount
+// renamed or removed since).
+func (a *App) ListImageHostRecords() ([]ImageHostRecord, error) {
+	if a.DB == nil {
+		return []ImageHostRecord{}, nil
+	}
+	rows, err := a.DB.ListImageHostLinks()
+	if err != nil {
+		log.Printf("imagehost: list records: %v", err)
+		return nil, fmt.Errorf("app: 读取图床记录失败，请重试")
+	}
+	out := make([]ImageHostRecord, 0, len(rows))
+	for _, r := range rows {
+		rec := ImageHostRecord{
+			ID: r.ID, MountID: r.MountID, MountName: r.MountName,
+			Ref: r.Ref, Name: r.Name, Size: r.Size, URL: r.DirectURL,
+			ShareURL: r.ShareURL, Revoked: r.Revoked,
+			CreatedAt:  r.CreatedAt.Format(time.RFC3339),
+			ExpireDays: r.ExpireDays,
+		}
+		if !r.ExpiresAt.IsZero() {
+			rec.ExpiresAt = r.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		if m, err := a.MountByID(r.MountID); err == nil && m != nil {
+			if m.DisplayName != "" {
+				rec.MountName = m.DisplayName
+			}
+			rec.CanRevoke = m.Caps.SupportsRevokeShare
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// DeleteImageHostRecord removes one history row. The share
+// itself stays live — deleting the record never revokes.
+func (a *App) DeleteImageHostRecord(id string) error {
+	if a.DB == nil {
+		return fmt.Errorf("app: 图床记录不可用")
+	}
+	if err := a.DB.DeleteImageHostLink(id); err != nil {
+		log.Printf("imagehost: delete record %s: %v", id, err)
+		return fmt.Errorf("app: 删除图床记录失败，请重试")
+	}
+	return nil
+}
+
+// RevokeImageHostRecord revokes the share behind one history
+// row (the same RevokeShare as the file detail) and marks the
+// row 已失效. The row stays as history.
+func (a *App) RevokeImageHostRecord(ctx context.Context, id string) error {
+	if a.DB == nil {
+		return fmt.Errorf("app: 图床记录不可用")
+	}
+	row, ok, err := a.DB.GetImageHostLink(id)
+	if err != nil {
+		log.Printf("imagehost: get record %s: %v", id, err)
+		return fmt.Errorf("app: 读取图床记录失败，请重试")
+	}
+	if !ok {
+		return fmt.Errorf("app: 这条图床记录已经不在了")
+	}
+	if row.Revoked {
+		return nil
+	}
+	// RevokeShare marks the history rows revoked on success.
+	return a.RevokeShare(ctx, row.MountID, row.Ref)
 }

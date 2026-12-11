@@ -3,12 +3,15 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 )
@@ -16,8 +19,13 @@ import (
 // fakeImageHostProvider is an in-memory path provider with the
 // ImageHoster half, for the 图床 upload flow.
 type fakeImageHostProvider struct {
-	files map[string][]byte
-	dirs  map[string]bool
+	files   map[string][]byte
+	dirs    map[string]bool
+	revoked []string
+	// expiryCalls records EnsureImageHostExpiry invocations;
+	// expiryErr, when set, makes it fail.
+	expiryCalls []string
+	expiryErr   error
 }
 
 func newFakeImageHostProvider() *fakeImageHostProvider {
@@ -56,14 +64,31 @@ func (f *fakeImageHostProvider) Delete(_ context.Context, _ string) error    { r
 func (f *fakeImageHostProvider) Caps() domain.Caps {
 	return domain.Caps{SupportsImageHost: true}
 }
-func (f *fakeImageHostProvider) ImageDirectLink(_ context.Context, ref string) (string, error) {
-	return "https://img.example/" + ref, nil
+func (f *fakeImageHostProvider) ImageDirectLink(_ context.Context, ref string) (storage.ImageHostLinks, error) {
+	return storage.ImageHostLinks{
+		DirectURL: "https://img.example/" + ref,
+		ShareURL:  "https://share.example/" + ref,
+	}, nil
+}
+
+// RevokeShare makes the fake a storage.ShareRevoker too, so the
+// history revoke path can run against it.
+func (f *fakeImageHostProvider) Share(_ context.Context, ref string) (storage.ShareInfo, error) {
+	return storage.ShareInfo{URL: "https://share.example/" + ref}, nil
+}
+func (f *fakeImageHostProvider) RevokeShare(_ context.Context, ref string) error {
+	f.revoked = append(f.revoked, ref)
+	return nil
+}
+func (f *fakeImageHostProvider) EnsureImageHostExpiry(_ context.Context, prefix string, days int) error {
+	f.expiryCalls = append(f.expiryCalls, fmt.Sprintf("%s:%d", prefix, days))
+	return f.expiryErr
 }
 
 func TestUploadImageHost(t *testing.T) {
 	p := newFakeImageHostProvider()
 	now := time.Date(2026, 12, 10, 16, 50, 0, 0, time.Local)
-	res, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "pasted-image.png", []byte("png-bytes"), now)
+	res, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "pasted-image.png", []byte("png-bytes"), 0, now)
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -74,7 +99,7 @@ func TestUploadImageHost(t *testing.T) {
 		t.Fatal("folder was not created")
 	}
 	// Same name again: timestamp suffix, never overwrite.
-	res2, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "pasted-image.png", []byte("other"), now)
+	res2, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "pasted-image.png", []byte("other"), 0, now)
 	if err != nil {
 		t.Fatalf("second upload: %v", err)
 	}
@@ -85,11 +110,11 @@ func TestUploadImageHost(t *testing.T) {
 		t.Fatal("first file was overwritten")
 	}
 	// Non-image and empty are refused in plain language.
-	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.txt", []byte("x"), now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.txt", []byte("x"), 0, now); err == nil ||
 		!strings.Contains(err.Error(), "只支持图片") {
 		t.Fatalf("txt err = %v", err)
 	}
-	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.png", nil, now); err == nil {
+	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.png", nil, 0, now); err == nil {
 		t.Fatal("empty image accepted")
 	}
 }
@@ -99,7 +124,7 @@ func TestUploadImageHostFolderChoice(t *testing.T) {
 	now := time.Date(2026, 12, 10, 16, 50, 0, 0, time.Local)
 	// A user-picked nested folder that does not exist yet is
 	// created with its parents; surrounding slashes are dropped.
-	res, err := uploadImageHost(context.Background(), p, "/照片/图床/", "a.png", []byte("x"), now)
+	res, err := uploadImageHost(context.Background(), p, "/照片/图床/", "a.png", []byte("x"), 0, now)
 	if err != nil {
 		t.Fatalf("nested upload: %v", err)
 	}
@@ -107,17 +132,136 @@ func TestUploadImageHostFolderChoice(t *testing.T) {
 		t.Fatalf("ref = %q dirs = %v", res.Ref, p.dirs)
 	}
 	// Root is a valid choice.
-	res, err = uploadImageHost(context.Background(), p, "", "b.png", []byte("x"), now)
+	res, err = uploadImageHost(context.Background(), p, "", "b.png", []byte("x"), 0, now)
 	if err != nil || res.Ref != "b.png" {
 		t.Fatalf("root upload: %v ref = %q", err, res.Ref)
 	}
 	// ".." and a file as the target are refused in plain language.
-	if _, err := uploadImageHost(context.Background(), p, "../elsewhere", "c.png", []byte("x"), now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), p, "../elsewhere", "c.png", []byte("x"), 0, now); err == nil ||
 		!strings.Contains(err.Error(), "重新选择文件夹") {
 		t.Fatalf("dotdot err = %v", err)
 	}
-	if _, err := uploadImageHost(context.Background(), p, "b.png", "c.png", []byte("x"), now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), p, "b.png", "c.png", []byte("x"), 0, now); err == nil ||
 		!strings.Contains(err.Error(), "不是文件夹") {
 		t.Fatalf("file-target err = %v", err)
+	}
+}
+
+// v0.72.24 图床链接记录: uploads and right-click mints both
+// land in the local history; revoke marks the row 已失效,
+// delete removes only the row.
+func TestImageHostRecords(t *testing.T) {
+	db, err := cache.Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("cache.Open: %v", err)
+	}
+	defer db.SQL.Close()
+	p := newFakeImageHostProvider()
+	a := &App{DB: db, mounts: map[string]MountHandle{
+		"mnt-1": {
+			Mount:    &domain.Mount{ID: "mnt-1", DisplayName: "我的 OneDrive", Provider: domain.ProviderOneDrive},
+			Provider: p,
+		},
+	}}
+	ctx := context.Background()
+
+	// Upload path records.
+	res, err := a.ImageHostUpload(ctx, "mnt-1", "ZyDrive图床", "a.png",
+		base64.StdEncoding.EncodeToString([]byte("png-bytes")), 0)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	// Right-click path records too.
+	if _, err := a.ImageHostLink(ctx, "mnt-1", "照片/b.jpg"); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	// Re-minting the uploaded file refreshes, never duplicates.
+	if _, err := a.ImageHostLink(ctx, "mnt-1", res.Ref); err != nil {
+		t.Fatalf("re-link: %v", err)
+	}
+
+	recs, err := a.ListImageHostRecords()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want 2: %+v", len(recs), recs)
+	}
+	var up *ImageHostRecord
+	for i := range recs {
+		if recs[i].Ref == res.Ref {
+			up = &recs[i]
+		}
+		if recs[i].MountName != "我的 OneDrive" || recs[i].ShareURL == "" || recs[i].URL == "" || recs[i].CreatedAt == "" {
+			t.Fatalf("record incomplete: %+v", recs[i])
+		}
+	}
+	if up == nil || up.Name != "a.png" || up.Size != int64(len("png-bytes")) {
+		t.Fatalf("upload record = %+v", up)
+	}
+
+	// Revoke: provider revoke runs, row stays marked revoked.
+	if err := a.RevokeImageHostRecord(ctx, up.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if len(p.revoked) != 1 || p.revoked[0] != res.Ref {
+		t.Fatalf("provider revoked = %v", p.revoked)
+	}
+	recs, _ = a.ListImageHostRecords()
+	for _, r := range recs {
+		if r.ID == up.ID && !r.Revoked {
+			t.Fatal("revoked record not marked")
+		}
+	}
+	// Revoking again is a no-op, not an error.
+	if err := a.RevokeImageHostRecord(ctx, up.ID); err != nil {
+		t.Fatalf("re-revoke: %v", err)
+	}
+
+	// Delete removes only the row.
+	if err := a.DeleteImageHostRecord(up.ID); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	recs, _ = a.ListImageHostRecords()
+	if len(recs) != 1 {
+		t.Fatalf("after delete records = %d, want 1", len(recs))
+	}
+	if err := a.RevokeImageHostRecord(ctx, "img-gone"); err == nil {
+		t.Fatal("revoke of missing record accepted")
+	}
+}
+
+// TestUploadImageHostExpiry (v0.72.26): an expiring upload
+// lands in the expire-<n>d subfolder, the lifecycle rule is
+// ensured first, and a permission failure uploads nothing and
+// explains the Admin-key requirement.
+func TestUploadImageHostExpiry(t *testing.T) {
+	p := newFakeImageHostProvider()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	res, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.png", []byte("x"), 7, now)
+	if err != nil {
+		t.Fatalf("expiry upload: %v", err)
+	}
+	if res.Ref != "ZyDrive图床/expire-7d/a.png" || res.ExpireDays != 7 ||
+		res.ExpiresAt != "2026-12-18T12:00:00Z" {
+		t.Fatalf("res = %+v", res)
+	}
+	if len(p.expiryCalls) != 1 || p.expiryCalls[0] != "ZyDrive图床/expire-7d:7" {
+		t.Fatalf("expiryCalls = %v", p.expiryCalls)
+	}
+	// Bad lifetime refused.
+	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.png", []byte("x"), 3, now); err == nil ||
+		!strings.Contains(err.Error(), "有效期只能选") {
+		t.Fatalf("bad days err = %v", err)
+	}
+	// Permission failure: nothing uploaded, Admin explained.
+	p2 := newFakeImageHostProvider()
+	p2.expiryErr = fmt.Errorf("%w: AccessDenied", storage.ErrImageHostExpiryPermission)
+	if _, err := uploadImageHost(context.Background(), p2, "ZyDrive图床", "a.png", []byte("x"), 1, now); err == nil ||
+		!strings.Contains(err.Error(), "Admin") {
+		t.Fatalf("permission err = %v", err)
+	}
+	if len(p2.files) != 0 {
+		t.Fatalf("files uploaded despite expiry failure: %v", p2.files)
 	}
 }

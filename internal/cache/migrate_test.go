@@ -145,8 +145,8 @@ func TestMigrateBackfillsSortOrder(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 65 {
-		t.Fatalf("schema version = %d, err = %v, want 65", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 68 {
+		t.Fatalf("schema version = %d, err = %v, want 68", v, err)
 	}
 	got, err := db.ListMounts()
 	if err != nil {

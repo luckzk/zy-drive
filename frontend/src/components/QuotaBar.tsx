@@ -15,8 +15,56 @@
 // with the reason on the title tooltip instead of inline; the
 // local-disk note gets its own line ("本机磁盘") instead of being
 // squeezed onto the numbers line.
-import type { MountQuota } from '../mygo'
+import type { MountQuota, R2Usage } from '../mygo'
 import { formatQuotaSize } from '../lib/format'
+
+// R2 free-tier usage (v0.72.25): account-level this-month
+// numbers against the free tier (10 GB storage, 1M Class A,
+// 10M Class B). Each line is "label used / free · pct%" with
+// a thin bar; >=80% turns amber, >=100% red. Compact
+// (sidebar) shows one summary line with the highest percentage
+// so the card never grows three bars tall.
+function pctOf(used: number, free: number): number {
+  return free > 0 ? (used / free) * 100 : 0
+}
+function pctText(pct: number): string {
+  return pct >= 100 ? `${Math.round(pct)}%` : `${pct.toFixed(pct < 10 ? 1 : 0)}%`
+}
+function fillClass(pct: number): string {
+  return pct >= 100 ? ' hot' : pct >= 80 ? ' warn' : ''
+}
+function formatCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  return String(n)
+}
+function R2UsageLines({ r2 }: { r2: R2Usage }) {
+  const rows = [
+    { label: '存储', used: formatQuotaSize(r2.storageBytes), free: formatQuotaSize(r2.storageFreeBytes), pct: pctOf(r2.storageBytes, r2.storageFreeBytes) },
+    { label: 'Class A 操作', used: formatCount(r2.classA), free: formatCount(r2.classAFree), pct: pctOf(r2.classA, r2.classAFree) },
+    { label: 'Class B 操作', used: formatCount(r2.classB), free: formatCount(r2.classBFree), pct: pctOf(r2.classB, r2.classBFree) },
+  ]
+  return (
+    <div className="quota-bar">
+      <div className="quota-text">R2 免费额度（账号本月）</div>
+      {rows.map((r) => (
+        <div key={r.label}>
+          <div className="quota-text">
+            {r.label} {r.used} / {r.free} · {pctText(r.pct)}
+            {r.pct >= 100 ? '（已超免费额度）' : r.pct >= 80 ? '（接近免费额度）' : ''}
+          </div>
+          <div className="quota-track" role="progressbar" aria-valuenow={Math.min(100, Math.round(r.pct))} aria-valuemin={0} aria-valuemax={100} aria-label={`${r.label} 已用免费额度 ${pctText(r.pct)}`}>
+            <div className={`quota-fill${fillClass(r.pct)}`} style={{ width: `${Math.min(100, r.pct)}%` }} />
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+function r2CompactText(r2: R2Usage): string {
+  const pcts = [pctOf(r2.storageBytes, r2.storageFreeBytes), pctOf(r2.classA, r2.classAFree), pctOf(r2.classB, r2.classBFree)]
+  return `R2 免费额度最高 ${pctText(Math.max(...pcts))}`
+}
 
 export default function QuotaBar({ quota, compact = false, note }: { quota: MountQuota | undefined; compact?: boolean; note?: string }) {
   if (!quota) return null
@@ -35,7 +83,43 @@ export default function QuotaBar({ quota, compact = false, note }: { quota: Moun
       </div>
     )
   }
+  if (quota.r2) {
+    // R2 monitoring on: the free-tier lines replace the
+    // generic unlimited text (the mount itself is still
+    // unlimited — the free tier is a billing allowance, not
+    // a cap). Compact keeps one summary line.
+    if (compact) {
+      return (
+        <div className="quota-text" title="R2 免费额度：存储 10 GB、Class A 100 万次、Class B 1000 万次（账号本月）">
+          {r2CompactText(quota.r2)}
+        </div>
+      )
+    }
+    return <R2UsageLines r2={quota.r2} />
+  }
   if (quota.unlimited) {
+    if (quota.r2Error) {
+      return (
+        <div className="quota-bar">
+          <div className="quota-text">容量：不限量</div>
+          {!compact && <div className="quota-text muted">{quota.r2Error}</div>}
+        </div>
+      )
+    }
+    if (quota.r2Hint) {
+      // R2 mount without a Cloudflare token yet: say how to
+      // turn monitoring on instead of a bare "不限量".
+      return (
+        <div className="quota-bar">
+          <div className="quota-text" title={compact ? '在编辑这个网盘时填 Cloudflare Account ID + API Token 可监控 R2 免费额度' : undefined}>
+            {compact ? '不限量' : '容量：不限量'}
+          </div>
+          {!compact && (
+            <div className="quota-text muted">填 Cloudflare Account ID + API Token（编辑这个网盘）可监控 R2 免费额度用量。</div>
+          )}
+        </div>
+      )
+    }
     return (
       <div className="quota-text" title={compact ? 'S3 / R2 没有配额接口' : undefined}>
         {compact ? '不限量' : '容量：不限量（S3 / R2 没有配额接口）'}
