@@ -14,6 +14,7 @@ import type { Mount } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, providerLabel } from '../lib/format'
 import { BrandLogo } from '../components/icons'
+import SearchableSelect from '../components/SearchableSelect'
 import UploadTargetDialog from '../components/UploadTargetDialog'
 
 interface HostedItem {
@@ -233,27 +234,37 @@ export default function ImageHostPage({
 
       <div className="imagehost-targets">
         <span className="muted">存到</span>
-        {mounts.length === 0 && <span className="muted">还没有网盘，先添加一个 OneDrive。</span>}
-        {mounts.map((m) => {
-          const ok = !!m.caps.supportsImageHost
-          const active = ok && target?.id === m.id
-          return (
-            <button
-              key={m.id}
-              className={`imagehost-target${active ? ' active' : ''}`}
-              disabled={!ok}
-              title={ok ? `存到 ${m.displayName}` : '这个网盘暂不支持图床'}
-              onClick={() => pickMount(m.id)}
-            >
-              <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
-              <span>
-                {m.displayName}
-                <span className="muted"> · {providerLabel(m.provider)}</span>
-                {!ok && <span className="muted"> · 暂不支持</span>}
-              </span>
-            </button>
-          )
-        })}
+        {mounts.length === 0 ? (
+          <span className="muted">还没有网盘，先添加一个 OneDrive。</span>
+        ) : (
+          <>
+            {target && <BrandLogo provider={target.provider} endpointHost={target.endpointHost} size={20} />}
+            <div className="imagehost-target-select">
+              <SearchableSelect
+                value={target?.id ?? ''}
+                showLabel
+                ariaLabel="存到哪个网盘"
+                placeholder="选择网盘"
+                options={[...mounts]
+                  .sort((a, b) => Number(!!b.caps.supportsImageHost) - Number(!!a.caps.supportsImageHost))
+                  .map((m) => {
+                    const ok = !!m.caps.supportsImageHost
+                    return {
+                      value: m.id,
+                      label: `${m.displayName} · ${providerLabel(m.provider)}${ok ? '' : ' · 暂不支持'}`,
+                      keywords: `${m.displayName} ${providerLabel(m.provider)}`,
+                      disabled: !ok,
+                    }
+                  })}
+                onChange={(id) => {
+                  // 输入筛选时 onChange 也会带出半截文字，只认
+                  // 真实选中的支持盘。
+                  if (supported.some((m) => m.id === id)) pickMount(id)
+                }}
+              />
+            </div>
+          </>
+        )}
       </div>
 
       {target && (
