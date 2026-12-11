@@ -19,7 +19,8 @@ import (
 )
 
 // imagehost.go — 图床页面上传 (v0.72.20, 目标文件夹可指定
-// v0.72.21): the page drops / pastes images, they land in the
+// v0.72.21, 按日期分子文件夹 v0.72.28): the page drops /
+// pastes images, they land in a YYYY-MM-DD subfolder of the
 // folder the user picked on a mount whose driver implements
 // storage.ImageHoster (OneDrive pilot), and each one immediately
 // gets its direct link minted. Bytes arrive base64 from the
@@ -118,11 +119,17 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 	if err != nil {
 		return ImageHostUploadResult{}, err
 	}
+	// Date subfolder (v0.72.28): uploads land under
+	// <picked folder>/YYYY-MM-DD/ (local date) so a busy
+	// 图床 folder stays browsable by day. Root picks land in
+	// a bare date folder at the mount root.
+	folder = joinRef(folder, now.Format("2006-01-02"))
 	if err := ensureImageHostFolder(ctx, p, folder); err != nil {
 		return ImageHostUploadResult{}, err
 	}
 	// Expiry (v0.72.26): expiring uploads land in an
-	// expire-<n>d subfolder and the lifecycle rule is merged
+	// expire-<n>d subfolder under the date folder and the
+	// lifecycle rule (prefix = that full path) is merged
 	// BEFORE the upload, so a permission failure leaves no
 	// orphan image behind.
 	if expireDays > 0 {

@@ -374,6 +374,7 @@ export default function ImageHostPage({
           <button className="btn btn-sm" onClick={() => setPickingFolder(true)}>
             选择文件夹
           </button>
+          <span className="muted">上传时自动按日期分子文件夹</span>
         </div>
       )}
 
@@ -392,7 +393,7 @@ export default function ImageHostPage({
             </button>
           ))}
           {effectiveExpireDays > 0 && (
-            <span className="muted">到期自动删除（存到 expire-{effectiveExpireDays}d 子目录，需 Admin 权限密钥挂生命周期规则）</span>
+            <span className="muted">到期自动删除（存到日期文件夹下的 expire-{effectiveExpireDays}d 子目录，需 Admin 权限密钥挂生命周期规则）</span>
           )}
         </div>
       )}

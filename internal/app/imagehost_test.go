@@ -92,10 +92,10 @@ func TestUploadImageHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
-	if res.Ref != "ZyDrive图床/pasted-image.png" || res.URL != "https://img.example/ZyDrive图床/pasted-image.png" {
+	if res.Ref != "ZyDrive图床/2026-12-10/pasted-image.png" || res.URL != "https://img.example/ZyDrive图床/2026-12-10/pasted-image.png" {
 		t.Fatalf("ref/url = %q %q", res.Ref, res.URL)
 	}
-	if !p.dirs["ZyDrive图床"] {
+	if !p.dirs["ZyDrive图床"] || !p.dirs["ZyDrive图床/2026-12-10"] {
 		t.Fatal("folder was not created")
 	}
 	// Same name again: timestamp suffix, never overwrite.
@@ -106,7 +106,7 @@ func TestUploadImageHost(t *testing.T) {
 	if res2.Name != "pasted-image-20261210-165000.png" {
 		t.Fatalf("second name = %q", res2.Name)
 	}
-	if string(p.files["ZyDrive图床/pasted-image.png"]) != "png-bytes" {
+	if string(p.files["ZyDrive图床/2026-12-10/pasted-image.png"]) != "png-bytes" {
 		t.Fatal("first file was overwritten")
 	}
 	// Non-image and empty are refused in plain language.
@@ -128,12 +128,12 @@ func TestUploadImageHostFolderChoice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nested upload: %v", err)
 	}
-	if res.Ref != "照片/图床/a.png" || !p.dirs["照片"] || !p.dirs["照片/图床"] {
+	if res.Ref != "照片/图床/2026-12-10/a.png" || !p.dirs["照片"] || !p.dirs["照片/图床"] || !p.dirs["照片/图床/2026-12-10"] {
 		t.Fatalf("ref = %q dirs = %v", res.Ref, p.dirs)
 	}
-	// Root is a valid choice.
+	// Root is a valid choice: bare date folder at the root.
 	res, err = uploadImageHost(context.Background(), p, "", "b.png", []byte("x"), 0, now)
-	if err != nil || res.Ref != "b.png" {
+	if err != nil || res.Ref != "2026-12-10/b.png" {
 		t.Fatalf("root upload: %v ref = %q", err, res.Ref)
 	}
 	// ".." and a file as the target are refused in plain language.
@@ -141,7 +141,7 @@ func TestUploadImageHostFolderChoice(t *testing.T) {
 		!strings.Contains(err.Error(), "重新选择文件夹") {
 		t.Fatalf("dotdot err = %v", err)
 	}
-	if _, err := uploadImageHost(context.Background(), p, "b.png", "c.png", []byte("x"), 0, now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), p, "2026-12-10/b.png", "c.png", []byte("x"), 0, now); err == nil ||
 		!strings.Contains(err.Error(), "不是文件夹") {
 		t.Fatalf("file-target err = %v", err)
 	}
@@ -232,7 +232,8 @@ func TestImageHostRecords(t *testing.T) {
 }
 
 // TestUploadImageHostExpiry (v0.72.26): an expiring upload
-// lands in the expire-<n>d subfolder, the lifecycle rule is
+// lands in the expire-<n>d subfolder under the date folder
+// (v0.72.28), the lifecycle rule prefix covers that path and is
 // ensured first, and a permission failure uploads nothing and
 // explains the Admin-key requirement.
 func TestUploadImageHostExpiry(t *testing.T) {
@@ -242,11 +243,11 @@ func TestUploadImageHostExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expiry upload: %v", err)
 	}
-	if res.Ref != "ZyDrive图床/expire-7d/a.png" || res.ExpireDays != 7 ||
+	if res.Ref != "ZyDrive图床/2026-12-11/expire-7d/a.png" || res.ExpireDays != 7 ||
 		res.ExpiresAt != "2026-12-18T12:00:00Z" {
 		t.Fatalf("res = %+v", res)
 	}
-	if len(p.expiryCalls) != 1 || p.expiryCalls[0] != "ZyDrive图床/expire-7d:7" {
+	if len(p.expiryCalls) != 1 || p.expiryCalls[0] != "ZyDrive图床/2026-12-11/expire-7d:7" {
 		t.Fatalf("expiryCalls = %v", p.expiryCalls)
 	}
 	// Bad lifetime refused.
