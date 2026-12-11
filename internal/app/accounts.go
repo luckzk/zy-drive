@@ -43,29 +43,43 @@ type Account struct {
 // Secrets travel here only in memory, from the user's own Mac UI;
 // they are encrypted before anything is written to SQLite.
 type AddMountInput struct {
-	DisplayName   string              `json:"displayName"`
-	Provider      domain.ProviderKind `json:"provider"`
-	Group         string              `json:"group,omitempty"`
-	Endpoint      string              `json:"endpoint,omitempty"`      // S3-compatible endpoint (R2/MinIO/...)
-	Region        string              `json:"region,omitempty"`        // S3 region
-	Bucket        string              `json:"bucket,omitempty"`        // S3 bucket
-	Prefix        string              `json:"prefix,omitempty"`        // S3 key prefix inside the bucket
-	PathStyle     bool                `json:"pathStyle,omitempty"`     // S3 path-style addressing (MinIO/...)
-	AccessKey     string              `json:"accessKey,omitempty"`     // S3 AccessKey (secret)
-	SecretKey     string              `json:"secretKey,omitempty"`     // S3 SecretKey (secret)
-	AccessToken   string              `json:"accessToken,omitempty"`   // OAuth access token (secret)
-	RefreshToken  string              `json:"refreshToken,omitempty"`  // OAuth refresh token (secret)
-	ClientID      string              `json:"clientId,omitempty"`      // OAuth app client id (not secret)
-	ClientSecret  string              `json:"clientSecret,omitempty"`  // OAuth app client secret (secret)
-	TokenURL      string              `json:"tokenUrl,omitempty"`      // OAuth token endpoint override (tests)
-	APIBase       string              `json:"apiBase,omitempty"`       // API base override for Dropbox/Drive/cloud189 (tests / proxied deployments; normally empty)
-	RootID        string              `json:"rootId,omitempty"`        // Drive root folder id, default "root"
-	WorkspaceID   string              `json:"workspaceId,omitempty"`   // Drime workspace id, default "" = personal workspace (0)
-	LocalPath     string              `json:"localPath,omitempty"`     // local mount: absolute folder path
-	MegaEmail     string              `json:"megaEmail,omitempty"`     // MEGA account email
-	MegaPassword  string              `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
-	MegaTwoFactor string              `json:"megaTwoFactor,omitempty"` // MEGA 2FA code (optional, one login only)
-	PCloudRegion  string              `json:"pcloudRegion,omitempty"`  // pCloud region: "auto" | "us" | "eu", default "auto"
+	DisplayName string              `json:"displayName"`
+	Provider    domain.ProviderKind `json:"provider"`
+	Group       string              `json:"group,omitempty"`
+	Endpoint    string              `json:"endpoint,omitempty"`  // S3-compatible endpoint (R2/MinIO/...)
+	Region      string              `json:"region,omitempty"`    // S3 region
+	Bucket      string              `json:"bucket,omitempty"`    // S3 bucket
+	Prefix      string              `json:"prefix,omitempty"`    // S3 key prefix inside the bucket
+	PathStyle   bool                `json:"pathStyle,omitempty"` // S3 path-style addressing (MinIO/...)
+	AccessKey   string              `json:"accessKey,omitempty"` // S3 AccessKey (secret)
+	SecretKey   string              `json:"secretKey,omitempty"` // S3 SecretKey (secret)
+	// CloudflareAccountID / CloudflareAPIToken enable R2
+	// free-tier monitoring on an R2 mount (v0.72.25): the
+	// account id is non-secret, the token (Account Analytics
+	// Read) is a secret stored encrypted like the others. On
+	// re-auth the dialog prefills the account id and leaves
+	// the token blank = keep the saved one; clearing the
+	// account id turns monitoring off.
+	CloudflareAccountID string `json:"cloudflareAccountId,omitempty"`
+	CloudflareAPIToken  string `json:"cloudflareApiToken,omitempty"` // Cloudflare API token (secret)
+	// PublicDomain is the S3/R2 image-hosting public-access
+	// domain (v0.72.26, custom domain or pub-xxx.r2.dev),
+	// non-secret. On re-auth the dialog prefills it; clearing
+	// it turns S3 image hosting off for the mount.
+	PublicDomain  string `json:"publicDomain,omitempty"`
+	AccessToken   string `json:"accessToken,omitempty"`   // OAuth access token (secret)
+	RefreshToken  string `json:"refreshToken,omitempty"`  // OAuth refresh token (secret)
+	ClientID      string `json:"clientId,omitempty"`      // OAuth app client id (not secret)
+	ClientSecret  string `json:"clientSecret,omitempty"`  // OAuth app client secret (secret)
+	TokenURL      string `json:"tokenUrl,omitempty"`      // OAuth token endpoint override (tests)
+	APIBase       string `json:"apiBase,omitempty"`       // API base override for Dropbox/Drive/cloud189 (tests / proxied deployments; normally empty)
+	RootID        string `json:"rootId,omitempty"`        // Drive root folder id, default "root"
+	WorkspaceID   string `json:"workspaceId,omitempty"`   // Drime workspace id, default "" = personal workspace (0)
+	LocalPath     string `json:"localPath,omitempty"`     // local mount: absolute folder path
+	MegaEmail     string `json:"megaEmail,omitempty"`     // MEGA account email
+	MegaPassword  string `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
+	MegaTwoFactor string `json:"megaTwoFactor,omitempty"` // MEGA 2FA code (optional, one login only)
+	PCloudRegion  string `json:"pcloudRegion,omitempty"`  // pCloud region: "auto" | "us" | "eu", default "auto"
 	// Cloud189LoginID hands a confirmed 189 login to the save
 	// (plan §4.1, G5): BeginCloud189QRCode / BeginCloud189Password
 	// Login hold the session server-side, and mountConfig takes it
@@ -111,11 +125,17 @@ type AddMountInput struct {
 // else is omitted. It is JSON-marshal'd, AES-256-GCM encrypted with
 // the master key (internal/auth) and stored in the secrets table.
 type mountCredentials struct {
-	AccessKey    string `json:"accessKey,omitempty"`
-	SecretKey    string `json:"secretKey,omitempty"`
-	AccessToken  string `json:"accessToken,omitempty"`
-	RefreshToken string `json:"refreshToken,omitempty"`
-	ClientSecret string `json:"clientSecret,omitempty"`
+	AccessKey string `json:"accessKey,omitempty"`
+	SecretKey string `json:"secretKey,omitempty"`
+	// CloudflareAPIToken is the R2 free-tier monitoring token
+	// (v0.72.25), encrypted at rest like every other secret.
+	// It is never exported in Agent bundles: monitoring is a
+	// desktop display concern, the Agent only needs the S3
+	// keys to run jobs.
+	CloudflareAPIToken string `json:"cloudflareApiToken,omitempty"`
+	AccessToken        string `json:"accessToken,omitempty"`
+	RefreshToken       string `json:"refreshToken,omitempty"`
+	ClientSecret       string `json:"clientSecret,omitempty"`
 	// MEGA exported session (v0.9.1): the session ID + base64
 	// master key, exported after a password login and stored
 	// encrypted at rest. Restarts log in with LoginWithKeys —
@@ -272,11 +292,16 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		RootLabel:      rootLabelFor(in),
 		WorkspaceLabel: workspaceLabelFor(in),
 		EndpointHost:   endpointHost(in.Endpoint),
-		Group:          strings.TrimSpace(in.Group),
-		ProxyRef:       strings.TrimSpace(in.ProxyRef),
-		Caps:           p.Caps(),
-		Status:         domain.MountOK,
-		Verified:       verified,
+		// R2 monitoring edit state (v0.72.25): account id for
+		// the dialog to prefill, token presence only.
+		CloudflareAccountID: strings.TrimSpace(in.CloudflareAccountID),
+		HasCloudflareToken:  strings.TrimSpace(in.CloudflareAPIToken) != "",
+		PublicDomain:        strings.TrimSpace(in.PublicDomain),
+		Group:               strings.TrimSpace(in.Group),
+		ProxyRef:            strings.TrimSpace(in.ProxyRef),
+		Caps:                p.Caps(),
+		Status:              domain.MountOK,
+		Verified:            verified,
 		// Fresh mounts default live search on (§21,
 		// v0.21.0) — the same as a missing "search_live"
 		// key at load, so the switch the Settings page
@@ -393,6 +418,28 @@ func (a *App) mountConfig(ctx context.Context, in AddMountInput) (storage.Config
 		cfg.SecretKey = in.SecretKey
 		creds.AccessKey = in.AccessKey
 		creds.SecretKey = in.SecretKey
+		// R2 free-tier monitoring (v0.72.25): account id is
+		// non-secret config, the token travels in Extra in
+		// memory only and persists in the encrypted blob.
+		// One without the other cannot query anything, so a
+		// half-filled pair is a plain-language error here —
+		// except on re-auth with a blank token, where
+		// UpdateMountCredentials merges the saved token back
+		// in before this validation would matter (it patches
+		// the input first; see there).
+		cfID := strings.TrimSpace(in.CloudflareAccountID)
+		cfToken := strings.TrimSpace(in.CloudflareAPIToken)
+		if (cfID == "") != (cfToken == "") {
+			return cfg, creds, fmt.Errorf("app: R2 免费额度监控需要 Cloudflare Account ID 和 API Token 都填；不想监控就都留空")
+		}
+		if cfID != "" {
+			cfg.Extra["cloudflare_account_id"] = cfID
+			cfg.Extra["cloudflare_api_token"] = cfToken
+			creds.CloudflareAPIToken = cfToken
+		}
+		if pd := strings.TrimSpace(in.PublicDomain); pd != "" {
+			cfg.Extra["public_domain"] = pd
+		}
 		cfg.Extra["bucket"] = bucket
 		cfg.Extra["prefix"] = prefix
 		if in.PathStyle {
@@ -571,6 +618,14 @@ func (a *App) nonSecretConfig(in AddMountInput) map[string]string {
 		cfg["prefix"] = strings.Trim(strings.TrimSpace(in.Prefix), "/")
 		if in.PathStyle {
 			cfg["pathStyle"] = "true"
+		}
+		// R2 monitoring account id (non-secret). The token
+		// never lands here — encrypted blob only.
+		if cfID := strings.TrimSpace(in.CloudflareAccountID); cfID != "" {
+			cfg["cloudflare_account_id"] = cfID
+		}
+		if pd := strings.TrimSpace(in.PublicDomain); pd != "" {
+			cfg["public_domain"] = pd
 		}
 	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud:
 		cfg["client_id"] = strings.TrimSpace(in.ClientID)
@@ -902,7 +957,9 @@ func (a *App) UpdateMountRoot(ctx context.Context, id, bucket, prefix string) (*
 	cfg := storage.Config{
 		Endpoint: newCfg["endpoint"],
 		Region:   newCfg["region"],
-		Extra:    newCfg,
+		// Clone: the token injected below must never ride
+		// into the persisted config map (newCfg is saved).
+		Extra: maps.Clone(newCfg),
 	}
 	// The mount keeps its own proxy (v0.18.0): the rebuilt driver
 	// must travel through it, not the global setting.
@@ -916,6 +973,9 @@ func (a *App) UpdateMountRoot(ctx context.Context, id, bucket, prefix string) (*
 		if found {
 			cfg.AccessKey = creds.AccessKey
 			cfg.SecretKey = creds.SecretKey
+			if creds.CloudflareAPIToken != "" {
+				cfg.Extra["cloudflare_api_token"] = creds.CloudflareAPIToken
+			}
 		}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1004,12 +1064,56 @@ func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in
 		cfgMap = maps.Clone(cfgMap)
 		cfgMap["proxy_ref"] = proxyRef
 	}
+	// R2 monitoring (v0.72.25) is editable on this path too:
+	// adding a Cloudflare token to an existing R2 mount must
+	// not demand re-typing the S3 keys. The dialog prefills
+	// the account id, so the input value is the user's choice
+	// (clearing it turns monitoring off); a blank token keeps
+	// the saved one.
+	cfAccountID := strings.TrimSpace(in.CloudflareAccountID)
+	publicDomain := strings.TrimSpace(in.PublicDomain)
+	if in.Provider == domain.ProviderS3 &&
+		(cfAccountID != cfgMap["cloudflare_account_id"] || publicDomain != cfgMap["public_domain"]) {
+		cfgMap = maps.Clone(cfgMap)
+		if cfAccountID == "" {
+			delete(cfgMap, "cloudflare_account_id")
+		} else {
+			cfgMap["cloudflare_account_id"] = cfAccountID
+		}
+		if publicDomain == "" {
+			delete(cfgMap, "public_domain")
+		} else {
+			cfgMap["public_domain"] = publicDomain
+		}
+	}
 	cfg, creds, found, err := a.storedConfig(id, cfgMap)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
 		return nil, fmt.Errorf("app: 这个网盘没有保存的凭证，请重新填写凭证后再保存")
+	}
+	secretDirty := false
+	if in.Provider == domain.ProviderS3 {
+		if cfToken := strings.TrimSpace(in.CloudflareAPIToken); cfToken != "" && cfToken != creds.CloudflareAPIToken {
+			creds.CloudflareAPIToken = cfToken
+			secretDirty = true
+		}
+		if cfAccountID == "" && creds.CloudflareAPIToken != "" {
+			creds.CloudflareAPIToken = ""
+			secretDirty = true
+		}
+		if cfAccountID != "" && creds.CloudflareAPIToken == "" {
+			return nil, fmt.Errorf("app: R2 免费额度监控需要 Cloudflare Account ID 和 API Token 都填；不想监控就都留空")
+		}
+		if cfg.Extra == nil {
+			cfg.Extra = map[string]string{}
+		}
+		if creds.CloudflareAPIToken != "" {
+			cfg.Extra["cloudflare_api_token"] = creds.CloudflareAPIToken
+		} else {
+			delete(cfg.Extra, "cloudflare_api_token")
+		}
 	}
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {
@@ -1039,6 +1143,11 @@ func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in
 	}
 	m.Group = strings.TrimSpace(in.Group)
 	m.ProxyRef = strings.TrimSpace(in.ProxyRef)
+	if in.Provider == domain.ProviderS3 {
+		m.CloudflareAccountID = cfAccountID
+		m.HasCloudflareToken = creds.CloudflareAPIToken != ""
+		m.PublicDomain = publicDomain
+	}
 	m.Caps = p.Caps()
 	m.Status = domain.MountOK
 	m.LoadError = ""
@@ -1046,25 +1155,29 @@ func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in
 	m.UpdatedAt = time.Now().UTC()
 	if a.DB != nil {
 		// 189: a session rotated during the probe must be
-		// persisted, like the normal path does; every other
-		// provider keeps the old blob untouched.
+		// persisted, like the normal path does. S3: a changed
+		// Cloudflare monitoring token (secretDirty) likewise.
+		// Every other edit keeps the old blob untouched.
 		if in.Provider == domain.ProviderCloud189 {
 			if u, ok := a.takeCloud189SessionUpdate(id); ok {
 				mergeCloud189SessionUpdate(&creds, u)
-				plain, err := json.Marshal(creds)
-				if err != nil {
-					return nil, fmt.Errorf("app: 重新授权：%w", err)
-				}
-				ct, err := a.secrets.Encrypt(plain)
-				if err != nil {
-					return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
-				}
-				if err := a.DB.SaveMountAndSecret(&m, cfgMap, secretIDFor(id), ct); err != nil {
-					return nil, err
-				}
-				a.setHandle(id, MountHandle{Mount: &m, Provider: p})
-				return &m, nil
+				secretDirty = true
 			}
+		}
+		if secretDirty {
+			plain, err := json.Marshal(creds)
+			if err != nil {
+				return nil, fmt.Errorf("app: 重新授权：%w", err)
+			}
+			ct, err := a.secrets.Encrypt(plain)
+			if err != nil {
+				return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
+			}
+			if err := a.DB.SaveMountAndSecret(&m, cfgMap, secretIDFor(id), ct); err != nil {
+				return nil, err
+			}
+			a.setHandle(id, MountHandle{Mount: &m, Provider: p})
+			return &m, nil
 		}
 		if err := a.DB.SaveMount(&m, cfgMap); err != nil {
 			return nil, err
@@ -1132,6 +1245,18 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 			}
 		}
 	}
+	// R2 monitoring (v0.72.25): the dialog prefills the
+	// account id and leaves the token blank = keep the saved
+	// one, so merge it back before mountConfig's pair
+	// validation. Clearing the account id turns monitoring
+	// off (both stay empty, the new blob drops the token).
+	if in.Provider == domain.ProviderS3 &&
+		strings.TrimSpace(in.CloudflareAccountID) != "" &&
+		strings.TrimSpace(in.CloudflareAPIToken) == "" {
+		if saved, found, err := a.decryptMountCreds(h.Mount.AccountID); err == nil && found {
+			in.CloudflareAPIToken = saved.CloudflareAPIToken
+		}
+	}
 	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
 		return nil, err
@@ -1197,6 +1322,9 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	m.RootLabel = rootLabelFor(in)
 	m.WorkspaceLabel = workspaceLabelFor(in)
 	m.EndpointHost = endpointHost(in.Endpoint)
+	m.CloudflareAccountID = strings.TrimSpace(in.CloudflareAccountID)
+	m.HasCloudflareToken = strings.TrimSpace(in.CloudflareAPIToken) != ""
+	m.PublicDomain = strings.TrimSpace(in.PublicDomain)
 	m.Caps = p.Caps()
 	m.Status = domain.MountOK
 	m.LoadError = ""
@@ -1592,7 +1720,15 @@ func (a *App) storedConfig(id string, cfgMap map[string]string) (storage.Config,
 	cfg := storage.Config{
 		Endpoint: cfgMap["endpoint"],
 		Region:   cfgMap["region"],
-		Extra:    cfgMap,
+		// Clone: secrets injected into Extra below (refresh
+		// token, client secret, Cloudflare token, sessions)
+		// must never mutate the caller's map — several
+		// callers save that map back as the mount's plaintext
+		// config.
+		Extra: maps.Clone(cfgMap),
+	}
+	if cfg.Extra == nil {
+		cfg.Extra = map[string]string{}
 	}
 	cfg.Proxy = a.resolveMountProxyConfig(cfgMap["proxy_ref"])
 	a.mountRuntime(&cfg, id, h.Mount.Provider)
@@ -1610,6 +1746,11 @@ func (a *App) storedConfig(id string, cfgMap map[string]string) (storage.Config,
 			cfg.Token = creds.AccessToken
 			cfg.Extra["refresh_token"] = creds.RefreshToken
 			cfg.Extra["client_secret"] = creds.ClientSecret
+			// R2 monitoring token (v0.72.25): memory only,
+			// never in the plaintext config map.
+			if creds.CloudflareAPIToken != "" {
+				cfg.Extra["cloudflare_api_token"] = creds.CloudflareAPIToken
+			}
 			// MEGA: the stored session (never the password).
 			if creds.MegaSession != "" {
 				cfg.Extra["mega_session_id"] = creds.MegaSession

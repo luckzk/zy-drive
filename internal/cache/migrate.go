@@ -524,6 +524,35 @@ var migrations = []string{
 	`ALTER TABLE nodes ADD COLUMN web_url TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN shared_read_only INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE nodes ADD COLUMN not_downloadable INTEGER NOT NULL DEFAULT 0`,
+	// v66 (v0.72.24 图床链接记录): every direct link the 图床
+	// page or the file-list right-click menu mints, kept locally
+	// so the user can find, re-copy or revoke it later. One row
+	// per (mount, ref): re-minting the same file refreshes the
+	// row instead of piling up duplicates. mount_name is a
+	// snapshot so history still reads after the mount is
+	// removed. revoked marks rows whose share was revoked here;
+	// the row stays as history. Desktop-only, never synced.
+	`CREATE TABLE IF NOT EXISTS image_host_links (
+		id TEXT PRIMARY KEY,
+		mount_id TEXT NOT NULL,
+		mount_name TEXT NOT NULL DEFAULT '',
+		ref TEXT NOT NULL,
+		name TEXT NOT NULL DEFAULT '',
+		size INTEGER NOT NULL DEFAULT -1,
+		direct_url TEXT NOT NULL,
+		share_url TEXT NOT NULL DEFAULT '',
+		revoked INTEGER NOT NULL DEFAULT 0,
+		created_at TEXT NOT NULL,
+		UNIQUE (mount_id, ref)
+	)`,
+	// v67–v68 (v0.72.26 图床有效期): the lifetime chosen at
+	// upload (days, 0 = never expires) and the resulting
+	// expiry moment (RFC3339, '' = none), so history can say
+	// when a hosted image will disappear. S3/R2 expiry is a
+	// bucket lifecycle rule; the recorded moment is the
+	// upload time + days (deletion may lag a little).
+	`ALTER TABLE image_host_links ADD COLUMN expire_days INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE image_host_links ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

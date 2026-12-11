@@ -466,6 +466,15 @@ export default function AddMountDialog({
   const [pathStyle, setPathStyle] = useState(false)
   const [accessKey, setAccessKey] = useState('')
   const [secretKey, setSecretKey] = useState('')
+  // R2 free-tier monitoring (v0.72.25): optional Cloudflare
+  // Account ID + API Token. Re-auth prefills the account id;
+  // the token is never sent back to the frontend, so blank =
+  // keep the saved one (hasCloudflareToken says one exists).
+  const [cfAccountId, setCfAccountId] = useState(reauthMount?.cloudflareAccountId ?? '')
+  const [cfApiToken, setCfApiToken] = useState('')
+  // S3/R2 图床公开访问域名 (v0.72.26): custom domain or
+  // pub-xxx.r2.dev; re-auth prefills, clearing turns off.
+  const [publicDomain, setPublicDomain] = useState(reauthMount?.publicDomain ?? '')
   // OAuth
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
@@ -961,6 +970,9 @@ export default function AddMountDialog({
     pathStyle: pathStyle || undefined,
     accessKey: accessKey || undefined,
     secretKey: secretKey || undefined,
+    cloudflareAccountId: cfAccountId.trim() || undefined,
+    cloudflareApiToken: cfApiToken.trim() || undefined,
+    publicDomain: publicDomain.trim() || undefined,
     accessToken: accessToken || undefined,
     refreshToken: refreshToken || undefined,
     // One-click builtin flow: the auth link and the code exchange
@@ -1004,7 +1016,19 @@ export default function AddMountDialog({
   const validateStep2 = (): string | null => {
     if (!displayName.trim()) return '请给网盘起个名字。'
     switch (provider) {
-      case 's3':
+      case 's3': {
+        // Re-auth with both keys blank keeps the stored
+        // credentials (backend keep-creds path) — that is how
+        // a Cloudflare monitoring token gets added to an
+        // existing R2 mount without re-typing the S3 keys.
+        const keepCreds = !!reauthMount && !accessKey.trim() && !secretKey.trim()
+        if (
+          (cfAccountId.trim() === '') !== (cfApiToken.trim() === '') &&
+          !(reauthMount?.hasCloudflareToken && cfAccountId.trim() !== '' && cfApiToken.trim() === '')
+        ) {
+          return 'R2 免费额度监控需要 Cloudflare Account ID 和 API Token 都填；不想监控就都留空。'
+        }
+        if (keepCreds) return null
         if (!bucket.trim()) return '请填桶名（Bucket）。'
         if (bucket.trim().includes('/')) return '桶名里不能有 /：桶名就是一个名字，桶里面的子文件夹请填到“桶内前缀”里。'
         {
@@ -1015,6 +1039,7 @@ export default function AddMountDialog({
         }
         if (!accessKey.trim() || !secretKey.trim()) return '请填 AccessKey 和 SecretKey。'
         return null
+      }
       case 'dropbox':
       case 'drive':
       case 'onedrive':
@@ -1222,6 +1247,10 @@ export default function AddMountDialog({
   // A pass records the exact input it ran against; editing any
   // field afterwards makes it stale.
   const testConnection = async () => {
+    if (reauthMount && provider === 's3' && !accessKey.trim() && !secretKey.trim()) {
+      setFormError('AccessKey / SecretKey 留空表示保持原凭证，直接保存即可，不用测试连接。')
+      return
+    }
     const err = validateStep2()
     if (err) {
       setFormError(err)
@@ -1256,7 +1285,10 @@ export default function AddMountDialog({
     setSaving(true)
     try {
       const fresh = testedKey !== null && testedKey === JSON.stringify(buildInput())
-      const m = await saveMount({ ...buildInput(), skipProbe: !fresh })
+      // Re-auth keeping stored credentials: let the backend
+      // probe with them, so the mount stays verified.
+      const keepCreds = !!reauthMount && provider === 's3' && !accessKey.trim() && !secretKey.trim()
+      const m = await saveMount({ ...buildInput(), skipProbe: keepCreds ? false : !fresh })
       if (!m) throw new Error('添加失败：后端没有返回网盘信息。')
       onAdded(m)
     } catch (e) {
@@ -2106,6 +2138,46 @@ export default function AddMountDialog({
                   />
                 </div>
                 <p className="muted">AccessKey / SecretKey 去哪里拿：AWS 在 IAM → 用户 → 安全凭证；R2 在 Cloudflare 控制台 → R2 → 管理 R2 API 令牌；MinIO 在控制台 → Access Keys。</p>
+                {reauthMount && (
+                  <p className="muted">AccessKey / SecretKey 留空 = 保持原凭证，只改下面的监控设置也可以直接保存。</p>
+                )}
+                <div className="field">
+                  <label>公开访问域名（可选，S3/R2 图床）</label>
+                  <input
+                    className="input"
+                    autoComplete="off"
+                    placeholder="例如 img.example.com 或 pub-xxxx.r2.dev"
+                    value={publicDomain}
+                    onChange={(e) => setPublicDomain(e.target.value)}
+                  />
+                  <div className="hint">
+                    填了这个盘就能当图床：直链 = 域名 + 文件路径。桶需开启公开访问并绑定这个域名（R2 在桶设置里开公开访问或绑自定义域名），建议单独建一个桶放图床，不要把私人文件桶公开。
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Cloudflare Account ID（可选，R2 免费额度监控）</label>
+                  <input
+                    className="input"
+                    autoComplete="off"
+                    placeholder="只对 Cloudflare R2 有效；清空 = 关闭监控"
+                    value={cfAccountId}
+                    onChange={(e) => setCfAccountId(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>Cloudflare API Token（可选）</label>
+                  <input
+                    className="input"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={reauthMount?.hasCloudflareToken ? '已保存，留空不改' : '需要 Account Analytics Read 权限'}
+                    value={cfApiToken}
+                    onChange={(e) => setCfApiToken(e.target.value)}
+                  />
+                  <div className="hint">
+                    填了就能在设置页看到 R2 本月存储、Class A / B 操作数占免费额度（10 GB / 100 万次 / 1000 万次）的百分比。Token 在 Cloudflare 控制台 → 我的个人资料 → API 令牌 里创建，权限只给 Account → Account Analytics → Read；S3 密钥本身查不到用量。
+                  </div>
+                </div>
               </>
             )}
 

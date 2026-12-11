@@ -46,6 +46,25 @@ export interface AddMountInput {
   accessKey?: string;
   /** S3 SecretKey (secret) */
   secretKey?: string;
+  /**
+   * CloudflareAccountID / CloudflareAPIToken enable R2
+   * free-tier monitoring on an R2 mount (v0.72.25): the
+   * account id is non-secret, the token (Account Analytics
+   * Read) is a secret stored encrypted like the others. On
+   * re-auth the dialog prefills the account id and leaves
+   * the token blank = keep the saved one; clearing the
+   * account id turns monitoring off.
+   */
+  cloudflareAccountId?: string;
+  /** Cloudflare API token (secret) */
+  cloudflareApiToken?: string;
+  /**
+   * PublicDomain is the S3/R2 image-hosting public-access
+   * domain (v0.72.26, custom domain or pub-xxx.r2.dev),
+   * non-secret. On re-auth the dialog prefills it; clearing
+   * it turns S3 image hosting off for the mount.
+   */
+  publicDomain?: string;
   /** OAuth access token (secret) */
   accessToken?: string;
   /** OAuth refresh token (secret) */
@@ -649,16 +668,49 @@ export interface GPGKeyInfo {
  */
 export interface ImageHostLink {
   url: string;
+  shareUrl?: string;
+  canRevoke: boolean;
+}
+
+/**
+ * ImageHostRecord is one history row for the 图床 page.
+ * CreatedAt is RFC3339; Revoked rows stay listed, marked 已失效.
+ */
+export interface ImageHostRecord {
+  id: string;
+  mountId: string;
+  mountName: string;
+  ref: string;
+  name: string;
+  size: number;
+  url: string;
+  shareUrl?: string;
+  revoked: boolean;
+  createdAt: string;
+  /**
+   * ExpireDays / ExpiresAt (v0.72.26); CanRevoke is false
+   * for S3/R2 public-domain links (no share to delete —
+   * the link dies with the object or public access off).
+   */
+  expireDays?: number;
+  expiresAt?: string;
   canRevoke: boolean;
 }
 
 /** ImageHostUploadResult is one uploaded image plus its direct link. */
 export interface ImageHostUploadResult {
   url: string;
+  shareUrl?: string;
   name: string;
   size: number;
   ref: string;
   canRevoke: boolean;
+  /**
+   * ExpireDays / ExpiresAt (v0.72.26): lifetime chosen at
+   * upload; 0 / "" = never expires.
+   */
+  expireDays?: number;
+  expiresAt?: string;
 }
 
 /**
@@ -785,6 +837,28 @@ export interface Mount {
    * public endpoint URL, never a credential.
    */
   endpointHost?: string;
+  /**
+   * CloudflareAccountID / HasCloudflareToken (v0.72.25, R2
+   * free-tier monitoring): an S3 mount on a Cloudflare R2
+   * endpoint may carry a Cloudflare Account ID (non-secret,
+   * persisted in the config map) plus an API token (secret,
+   * encrypted blob only — the Mount carries just whether one
+   * is saved, so the edit dialog can say "已保存，留空不改"
+   * without the token ever reaching the frontend). Both are
+   * display/edit only; the driver reads them from its config.
+   */
+  cloudflareAccountId?: string;
+  hasCloudflareToken?: boolean;
+  /**
+   * PublicDomain is the S3/R2 mount's public-access domain
+   * for image hosting (v0.72.26): a custom domain bound to
+   * the bucket or its pub-xxx.r2.dev address. Non-secret,
+   * persisted in the config map; the driver builds direct
+   * links as domain + key. "" = image hosting not set up
+   * on this mount yet (the 图床 page says so instead of
+   * uploading into a bucket nobody can read).
+   */
+  publicDomain?: string;
   /**
    * Group is the sidebar group this mount belongs to (2026-11-24
    * decision). "" means "未分组". Groups are display-only: they
@@ -918,6 +992,23 @@ export interface MountQuota {
   unlimited: boolean;
   isLocalDisk: boolean;
   error?: string;
+  /**
+   * R2 is the Cloudflare account's current-month R2 usage
+   * against the free tier (v0.72.25), present only when the
+   * mount is an R2 endpoint with a Cloudflare Account ID +
+   * API token saved and the GraphQL query succeeded. The
+   * numbers are account-level (the free tier is per account,
+   * not per bucket), so several mounts of one account show
+   * the same figures. R2Hint is set instead when the mount
+   * IS R2 but no token is saved yet: the UI invites filling
+   * one in the mount edit dialog. R2Error carries a
+   * plain-language reason when the query failed — it never
+   * replaces the quota itself (the mount still reports
+   * Unlimited), it just explains the missing numbers.
+   */
+  r2?: R2Usage;
+  r2Hint?: boolean;
+  r2Error?: string;
 }
 
 /** MountStatus is the health of one mount as shown in the sidebar. */
@@ -1417,6 +1508,24 @@ export interface ProxyEntry {
 export interface ProxyTestResult {
   ok: boolean;
   detail: string;
+}
+
+/**
+ * R2Usage is one Cloudflare account's R2 usage this month
+ * (UTC calendar month) against the free tier: 10 GB storage,
+ * 1M Class A operations, 10M Class B operations. StorageBytes
+ * is the latest reported account total (payload + metadata,
+ * summed over buckets); the operation counts are month-to-date
+ * sums classified by Cloudflare's pricing page (deletes and
+ * aborts are free and excluded).
+ */
+export interface R2Usage {
+  storageBytes: number;
+  storageFreeBytes: number;
+  classA: number;
+  classAFree: number;
+  classB: number;
+  classBFree: number;
 }
 
 /**
@@ -2205,6 +2314,11 @@ export const DesktopService = {
   /** DeleteGPGKey removes an imported key. */
   deleteGPGKey: bind<[string], void>("DesktopService.DeleteGPGKey", (id: string) => [id]),
   /**
+   * DeleteImageHostRecord removes one 图床 history row; the share
+   * itself stays live (v0.72.24).
+   */
+  deleteImageHostRecord: bind<[string], void>("DesktopService.DeleteImageHostRecord", (id: string) => [id]),
+  /**
    * DeleteNodes deletes the selected files/folders on a mount
    * (v0.10.0, right-click menu). Per-item results: a failure only
    * fails itself, the rest still run.
@@ -2341,7 +2455,7 @@ export const DesktopService = {
    * link (v0.72.20 图床页面, 目标文件夹可指定 v0.72.21). Only
    * ImageHoster mounts (Caps.SupportsImageHost).
    */
-  imageHostUpload: bind<[string, string, string, string], ImageHostUploadResult>("DesktopService.ImageHostUpload", (mountID: string, folderRef: string, name: string, dataBase64: string) => [mountID, folderRef, name, dataBase64]),
+  imageHostUpload: bind<[string, string, string, string, number], ImageHostUploadResult>("DesktopService.ImageHostUpload", (mountID: string, folderRef: string, name: string, dataBase64: string, expireDays: number) => [mountID, folderRef, name, dataBase64, expireDays]),
   /**
    * ImportGPGKeyFile imports every private key in a file; one
    * file may carry several keys.
@@ -2386,6 +2500,11 @@ export const DesktopService = {
    * (v0.69.0) for Settings → GPG 私钥.
    */
   listGPGKeys: bind<[], GPGKeyInfo[]>("DesktopService.ListGPGKeys", () => []),
+  /**
+   * ListImageHostRecords returns the whole 图床 link history,
+   * newest first (v0.72.24).
+   */
+  listImageHostRecords: bind<[], ImageHostRecord[]>("DesktopService.ListImageHostRecords", () => []),
   /**
    * ListJobProgress returns the live progress of every sync job
    * for the sync page's 10s poll (v0.44.0).
@@ -2743,6 +2862,11 @@ export const DesktopService = {
    * returns the local cached path.
    */
   revealInFinder: bind<[string, string], string>("DesktopService.RevealInFinder", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * RevokeImageHostRecord revokes the share behind one 图床
+   * history row and marks it 已失效 (v0.72.24).
+   */
+  revokeImageHostRecord: bind<[string], void>("DesktopService.RevokeImageHostRecord", (id: string) => [id]),
   revokeShare: bind<[string, string], void>("DesktopService.RevokeShare", (mountID: string, ref: string) => [mountID, ref]),
   /** RunSync executes a confirmed plan. */
   runSync: bind<[SyncJob | null, Plan | null], Run | null>("DesktopService.RunSync", (job: SyncJob | null, plan: Plan | null) => [job, plan]),

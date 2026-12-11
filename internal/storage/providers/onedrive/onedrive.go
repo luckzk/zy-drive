@@ -1888,12 +1888,12 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 //
 // Work/school tenants that forbid anonymous links fail inside
 // Share; the app layer turns that into plain language.
-func (p *Provider) ImageDirectLink(ctx context.Context, ref string) (string, error) {
+func (p *Provider) ImageDirectLink(ctx context.Context, ref string) (storage.ImageHostLinks, error) {
 	info, err := p.Share(ctx, ref)
 	if err != nil {
-		return "", err
+		return storage.ImageHostLinks{}, err
 	}
-	return directContentURL(info.URL), nil
+	return storage.ImageHostLinks{DirectURL: directContentURL(info.URL), ShareURL: info.URL}, nil
 }
 
 // directContentURL rewrites a share webUrl per the account

@@ -133,6 +133,24 @@ type Mount struct {
 	// to pick the R2 (Cloudflare) or AWS S3 brand mark. It is the
 	// public endpoint URL, never a credential.
 	EndpointHost string `json:"endpointHost,omitempty"`
+	// CloudflareAccountID / HasCloudflareToken (v0.72.25, R2
+	// free-tier monitoring): an S3 mount on a Cloudflare R2
+	// endpoint may carry a Cloudflare Account ID (non-secret,
+	// persisted in the config map) plus an API token (secret,
+	// encrypted blob only — the Mount carries just whether one
+	// is saved, so the edit dialog can say "已保存，留空不改"
+	// without the token ever reaching the frontend). Both are
+	// display/edit only; the driver reads them from its config.
+	CloudflareAccountID string `json:"cloudflareAccountId,omitempty"`
+	HasCloudflareToken  bool   `json:"hasCloudflareToken,omitempty"`
+	// PublicDomain is the S3/R2 mount's public-access domain
+	// for image hosting (v0.72.26): a custom domain bound to
+	// the bucket or its pub-xxx.r2.dev address. Non-secret,
+	// persisted in the config map; the driver builds direct
+	// links as domain + key. "" = image hosting not set up
+	// on this mount yet (the 图床 page says so instead of
+	// uploading into a bucket nobody can read).
+	PublicDomain string `json:"publicDomain,omitempty"`
 	// Group is the sidebar group this mount belongs to (2026-11-24
 	// decision). "" means "未分组". Groups are display-only: they
 	// never affect tokens, caches or sync.
@@ -220,4 +238,35 @@ type MountQuota struct {
 	Unlimited   bool   `json:"unlimited"`
 	IsLocalDisk bool   `json:"isLocalDisk"`
 	Error       string `json:"error,omitempty"`
+	// R2 is the Cloudflare account's current-month R2 usage
+	// against the free tier (v0.72.25), present only when the
+	// mount is an R2 endpoint with a Cloudflare Account ID +
+	// API token saved and the GraphQL query succeeded. The
+	// numbers are account-level (the free tier is per account,
+	// not per bucket), so several mounts of one account show
+	// the same figures. R2Hint is set instead when the mount
+	// IS R2 but no token is saved yet: the UI invites filling
+	// one in the mount edit dialog. R2Error carries a
+	// plain-language reason when the query failed — it never
+	// replaces the quota itself (the mount still reports
+	// Unlimited), it just explains the missing numbers.
+	R2      *R2Usage `json:"r2,omitempty"`
+	R2Hint  bool     `json:"r2Hint,omitempty"`
+	R2Error string   `json:"r2Error,omitempty"`
+}
+
+// R2Usage is one Cloudflare account's R2 usage this month
+// (UTC calendar month) against the free tier: 10 GB storage,
+// 1M Class A operations, 10M Class B operations. StorageBytes
+// is the latest reported account total (payload + metadata,
+// summed over buckets); the operation counts are month-to-date
+// sums classified by Cloudflare's pricing page (deletes and
+// aborts are free and excluded).
+type R2Usage struct {
+	StorageBytes     int64 `json:"storageBytes"`
+	StorageFreeBytes int64 `json:"storageFreeBytes"`
+	ClassA           int64 `json:"classA"`
+	ClassAFree       int64 `json:"classAFree"`
+	ClassB           int64 `json:"classB"`
+	ClassBFree       int64 `json:"classBFree"`
 }

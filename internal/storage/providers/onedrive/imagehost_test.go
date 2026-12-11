@@ -22,9 +22,13 @@ func TestImageDirectLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Share: %v", err)
 	}
-	direct, err := p.ImageDirectLink(ctx, "cat.png")
+	links, err := p.ImageDirectLink(ctx, "cat.png")
 	if err != nil {
 		t.Fatalf("ImageDirectLink: %v", err)
+	}
+	direct := links.DirectURL
+	if links.ShareURL != share.URL {
+		t.Fatalf("ShareURL=%q, want %q", links.ShareURL, share.URL)
 	}
 	const prefix = "https://api.onedrive.com/v1.0/shares/u!"
 	const suffix = "/root/content"

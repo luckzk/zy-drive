@@ -19,17 +19,19 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
-// TestS3HasNoQuota pins the honest absence: S3 has no quota API,
-// so the driver must NOT implement storage.QuotaSource — the App
-// layer then reports the mount as unlimited ("不限量") instead of
-// the driver inventing a number.
+// TestS3HasNoQuota pins the honest absence: plain S3 has no
+// quota API, so QuotaDetail reports Unlimited ("不限量")
+// instead of inventing a number. The driver implements the
+// detailed interface only so an R2 mount with a Cloudflare
+// token can report free-tier usage (v0.72.25, r2usage.go).
 func TestS3HasNoQuota(t *testing.T) {
 	p, err := New(storage.Config{Extra: map[string]string{"bucket": "test-bucket"}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if _, ok := any(p).(storage.QuotaSource); ok {
-		t.Fatal("s3 provider must NOT implement storage.QuotaSource (no quota API exists)")
+	d, err := p.(*Provider).QuotaDetail(context.Background())
+	if err != nil || !d.Unlimited || d.R2 != nil || d.R2Hint {
+		t.Fatalf("plain S3 QuotaDetail = %+v, err %v; want Unlimited only", d, err)
 	}
 }
 

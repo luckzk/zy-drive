@@ -567,6 +567,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .quota-track { height: 4px; border-radius: 999px; background: var(--border); overflow: hidden; margin-top: 4px; }
 .quota-fill { height: 100%; background: var(--brand); border-radius: 999px; }
 .quota-fill.hot { background: var(--danger); }
+.quota-fill.warn { background: var(--amber); }
 
 /* ---- 添加网盘第 1 步：原型 Demo v8 的大图标网格 ----
    两列卡片，每张一张大品牌 logo（32px）+ 名字 + 一行小字，
@@ -2029,3 +2030,12 @@ button.music-cover-mini { cursor: pointer; }
   color: var(--ink-secondary); cursor: pointer;
 }
 .imagehost-chip:hover { border-color: var(--brand); color: var(--ink); }
+.imagehost-chip.selected { border-color: var(--brand); color: var(--brand); background: var(--brand-soft, transparent); }
+.imagehost-chip:disabled { opacity: .45; cursor: not-allowed; }
+.imagehost-history-title { margin: 16px 0 0; font-size: 20px; font-weight: 400; }
+.imagehost-card.revoked { opacity: .65; }
+.imagehost-thumb-dead {
+  display: flex; align-items: center; justify-content: center;
+  color: var(--ink-secondary); font-size: 13px;
+}
+.imagehost-record-actions { display: flex; gap: 8px; }

@@ -46,6 +46,24 @@ type Provider struct {
 	bucket string
 	prefix string // key prefix inside the bucket, "" for the whole bucket
 
+	// R2 free-tier monitoring (v0.72.25, r2usage.go): the
+	// endpoint decides whether this mount is Cloudflare R2 at
+	// all; cfAccountID (non-secret config) + cfAPIToken
+	// (decrypted credential, memory only) enable the GraphQL
+	// usage query. cfAPIBase overrides the GraphQL endpoint
+	// (tests only — the wizard never sets it). httpClient is
+	// the mount's proxy-aware client, shared with the SDK.
+	endpoint     string
+	publicDomain string // 图床公开访问域名 (v0.72.26), "" = not set up
+	cfAccountID  string
+	cfAPIToken   string
+	cfAPIBase    string
+	httpClient   httpDoer
+	now          func() time.Time
+	r2Mu         sync.Mutex
+	r2Cache      *domain.R2Usage
+	r2CacheAt    time.Time
+
 	mountID string       // "" while the mount is unsaved; keys resume sessions
 	store   upload.Store // nil = resume disabled (fresh multipart, no persistence)
 
@@ -118,7 +136,14 @@ func New(cfg storage.Config) (storage.Provider, error) {
 		return nil, err
 	}
 	return &Provider{client: client, bucket: bucket, prefix: strings.Trim(cfg.Extra["prefix"], "/"),
-		mountID: cfg.MountID, store: cfg.ResumeStore, resumeLocks: map[string]*sync.Mutex{}}, nil
+		endpoint:     cfg.Endpoint,
+		publicDomain: NormalizePublicDomain(cfg.Extra["public_domain"]),
+		cfAccountID:  strings.TrimSpace(cfg.Extra["cloudflare_account_id"]),
+		cfAPIToken:   strings.TrimSpace(cfg.Extra["cloudflare_api_token"]),
+		cfAPIBase:    strings.TrimSpace(cfg.Extra["cloudflare_api_base"]),
+		httpClient:   netproxy.NewClientFor(cfg.Proxy, 0),
+		now:          time.Now,
+		mountID:      cfg.MountID, store: cfg.ResumeStore, resumeLocks: map[string]*sync.Mutex{}}, nil
 }
 
 // Caps declares S3 capabilities. Versions and server-side copy are
@@ -139,6 +164,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      true,
 		SupportsStorageClass:    true,
 		SupportsPresignedURL:    true,
+		SupportsImageHost:       true, // v0.72.26: direct link = public domain + key; needs the domain filled in the mount edit (ImageHostReady says so when missing)
 		IDBased:                 false,
 		MaxFileSize:             maxFileSize,
 		MinPartSize:             minPartSize,
@@ -676,15 +702,20 @@ func mimeOf(key string) string {
 }
 
 // Ensure Provider implements storage.Provider at compile time.
-// S3 has no quota API: there is no bucket-level "used/total" to
-// query (HeadBucket/ListObjects would have to walk the whole
-// bucket, and the account has no total to report). This driver
-// deliberately does NOT implement storage.QuotaSource, so the
-// App layer reports the mount as unlimited and the UI shows
-// "不限量" instead of a made-up number.
+// Plain S3 has no quota API: there is no bucket-level
+// "used/total" to query, so QuotaDetail reports Unlimited and
+// the UI shows "不限量" instead of a made-up number. The one
+// exception is Cloudflare R2 with a saved API token, where the
+// GraphQL Analytics API reports account usage against the free
+// tier (r2usage.go, v0.72.25).
 var (
-	_ storage.Provider          = (*Provider)(nil)
-	_ storage.Copier            = (*Provider)(nil)
-	_ storage.Versioner         = (*Provider)(nil)
-	_ storage.ResumableUploader = (*Provider)(nil)
+	_ storage.Provider            = (*Provider)(nil)
+	_ storage.Copier              = (*Provider)(nil)
+	_ storage.Versioner           = (*Provider)(nil)
+	_ storage.ResumableUploader   = (*Provider)(nil)
+	_ storage.QuotaSource         = (*Provider)(nil)
+	_ storage.DetailedQuotaSource = (*Provider)(nil)
+	_ storage.ImageHoster         = (*Provider)(nil)
+	_ storage.ImageHostPreflight  = (*Provider)(nil)
+	_ storage.ImageHostExpirer    = (*Provider)(nil)
 )

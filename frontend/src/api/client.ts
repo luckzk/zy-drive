@@ -391,8 +391,13 @@ export const api = {
   imageHostLink: async (mountID: string, ref: string) => nonNullOne(await DesktopService.imageHostLink(mountID, ref)),
   // v0.72.20 图床页面（v0.72.21 目标文件夹可指定）：图片字节
   // base64 上传到挂载的 folderRef（空 = 根目录）并生成直链。
-  imageHostUpload: async (mountID: string, folderRef: string, name: string, dataBase64: string) =>
-    nonNullOne(await DesktopService.imageHostUpload(mountID, folderRef, name, dataBase64)),
+  imageHostUpload: async (mountID: string, folderRef: string, name: string, dataBase64: string, expireDays = 0) =>
+    nonNullOne(await DesktopService.imageHostUpload(mountID, folderRef, name, dataBase64, expireDays)),
+  // v0.72.24 图床链接记录：全部历史（新到旧）、删记录（不撤销
+  // 分享）、撤销某条记录的分享（记录保留并标记已失效）。
+  listImageHostRecords: async () => nonNull(await DesktopService.listImageHostRecords()),
+  deleteImageHostRecord: (id: string) => DesktopService.deleteImageHostRecord(id),
+  revokeImageHostRecord: (id: string) => DesktopService.revokeImageHostRecord(id),
   revokeShare: (mountID: string, ref: string) => DesktopService.revokeShare(mountID, ref),
   presignedUrl: async (mountID: string, ref: string) => nonNullOne(await DesktopService.presignedURL(mountID, ref)),
   // v0.26.0 分享页：列出一个网盘上的全部分享链接。只在

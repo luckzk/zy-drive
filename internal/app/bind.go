@@ -754,8 +754,26 @@ func (s *DesktopService) ImageHostLink(ctx context.Context, mountID, ref string)
 // mount ("" = root, created if missing) and returns its direct
 // link (v0.72.20 图床页面, 目标文件夹可指定 v0.72.21). Only
 // ImageHoster mounts (Caps.SupportsImageHost).
-func (s *DesktopService) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dataBase64 string) (ImageHostUploadResult, error) {
-	return s.app.ImageHostUpload(ctx, mountID, folderRef, name, dataBase64)
+func (s *DesktopService) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dataBase64 string, expireDays int) (ImageHostUploadResult, error) {
+	return s.app.ImageHostUpload(ctx, mountID, folderRef, name, dataBase64, expireDays)
+}
+
+// ListImageHostRecords returns the whole 图床 link history,
+// newest first (v0.72.24).
+func (s *DesktopService) ListImageHostRecords() ([]ImageHostRecord, error) {
+	return s.app.ListImageHostRecords()
+}
+
+// DeleteImageHostRecord removes one 图床 history row; the share
+// itself stays live (v0.72.24).
+func (s *DesktopService) DeleteImageHostRecord(id string) error {
+	return s.app.DeleteImageHostRecord(id)
+}
+
+// RevokeImageHostRecord revokes the share behind one 图床
+// history row and marks it 已失效 (v0.72.24).
+func (s *DesktopService) RevokeImageHostRecord(ctx context.Context, id string) error {
+	return s.app.RevokeImageHostRecord(ctx, id)
 }
 
 func (s *DesktopService) RevokeShare(ctx context.Context, mountID, ref string) error {

@@ -175,14 +175,53 @@ type ShareRevoker interface {
 }
 
 // ImageHoster is the optional image-hosting interface
-// (v0.72.19, OneDrive pilot): mint an anonymous view share for
-// one file and return a direct content URL — one that serves
-// the file bytes themselves (302 to content), so it embeds in
-// <img> tags and Markdown, unlike a share landing page. The
-// file becomes publicly reachable by anyone holding the URL;
-// revoking goes through ShareRevoker like any share link.
+// (v0.72.19 OneDrive pilot, v0.72.26 S3/R2): return a direct
+// content URL for one file — one that serves the file bytes
+// themselves, so it embeds in <img> tags and Markdown, unlike
+// a share landing page. OneDrive mints an anonymous view
+// share; S3/R2 needs the bucket publicly reachable under a
+// configured public domain and the URL is domain + key. The
+// file becomes publicly reachable by anyone holding the URL.
 type ImageHoster interface {
-	ImageDirectLink(ctx context.Context, ref string) (string, error)
+	ImageDirectLink(ctx context.Context, ref string) (ImageHostLinks, error)
+}
+
+// ErrImageHostNeedsPublicDomain is returned by the S3 driver
+// when no public-access domain is configured on the mount:
+// without one there is no public URL to mint. The app layer
+// turns it into guidance (fill the domain in the mount edit,
+// bucket must allow public access).
+var ErrImageHostNeedsPublicDomain = errors.New("storage: image host needs a public domain configured")
+
+// ImageHostPreflight is the optional "can this mount host
+// right now" check, run before an upload so a missing public
+// domain fails before bytes move, not after.
+type ImageHostPreflight interface {
+	ImageHostReady() error
+}
+
+// ImageHostExpirer is the optional expiry half of image
+// hosting (v0.72.26, S3/R2): ensure objects under prefix
+// (a driver ref, e.g. "ZyDrive图床/expire-7d") are deleted
+// days after creation, via a bucket lifecycle rule scoped to
+// that prefix. Existing unrelated lifecycle rules must be
+// preserved (merge, never replace the whole configuration).
+// ErrImageHostExpiryPermission wraps a permission failure:
+// lifecycle writes need an Admin-level key, which the common
+// object-read/write R2 token is not.
+type ImageHostExpirer interface {
+	EnsureImageHostExpiry(ctx context.Context, prefix string, days int) error
+}
+
+var ErrImageHostExpiryPermission = errors.New("storage: image host expiry needs lifecycle permission")
+
+// ImageHostLinks carries both forms of a hosted image's link:
+// DirectURL serves the bytes (embeddable), ShareURL is the
+// underlying anyone-link it was derived from. Both are kept in
+// the local 图床 history so the user can tell what is public.
+type ImageHostLinks struct {
+	DirectURL string
+	ShareURL  string
 }
 
 // SharedItem is one entry of a provider's list of shared files:
@@ -308,8 +347,11 @@ type Thumber interface {
 // returns (used, total) in bytes. total <= 0 means the provider
 // reports no total (unlimited plan, or the API only reports used):
 // callers must not invent a total from it. Drivers that have no
-// quota API at all (S3/R2) simply do not implement this interface,
-// and the UI says "不限量" instead of showing a made-up number.
+// quota API at all simply do not implement this interface, and
+// the UI says "不限量" instead of showing a made-up number. The
+// S3 driver is the exception that implements it anyway: plain
+// S3 has no quota, but an R2 endpoint with a Cloudflare API
+// token saved can report free-tier usage (see QuotaDetail).
 type QuotaSource interface {
 	Quota(ctx context.Context) (used, total int64, err error)
 }
@@ -318,10 +360,23 @@ type QuotaSource interface {
 // pooled-storage accounts (Google Workspace): Used is the
 // individual's usage, OrgUsed/Total are the organization's.
 // OrgUsed is 0 when the account is not on pooled storage.
+//
+// Unlimited marks "no quota API for this mount" from inside a
+// DetailedQuotaSource (plain S3, or R2 without a Cloudflare
+// token): the app layer reports the mount unlimited instead of
+// inventing numbers. R2 / R2Hint / R2Error carry the R2
+// free-tier monitoring state (v0.72.25) alongside — see
+// domain.MountQuota. A failed R2 query fills R2Error and still
+// returns a nil error: monitoring must never break the quota
+// line itself.
 type QuotaDetail struct {
-	Used    int64
-	Total   int64
-	OrgUsed int64
+	Used      int64
+	Total     int64
+	OrgUsed   int64
+	Unlimited bool
+	R2        *domain.R2Usage
+	R2Hint    bool
+	R2Error   string
 }
 
 // DetailedQuotaSource is the optional richer quota interface;
