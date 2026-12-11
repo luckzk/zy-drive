@@ -18,6 +18,32 @@ import { useClosing } from '../components/motion'
 import { BrandLogo } from '../components/icons'
 import SearchableSelect from '../components/SearchableSelect'
 import UploadTargetDialog from '../components/UploadTargetDialog'
+import { usePreviewSource } from '../components/previewShared'
+
+// RecordThumb (v0.72.27): history thumbnails come from the
+// same preview pipeline as the file list (mount + ref →
+// previewURL, DirectURL first, else zydrive-preview://), NOT
+// from the direct link — a SharePoint download=1 link is an
+// attachment response and <img> cannot render it (broken-image
+// box). Revoked / expired rows keep the placeholder, as does
+// any fetch or load failure (mount gone, file deleted).
+function RecordThumb({ rec }: { rec: ImageHostRecord }) {
+  const [failed, setFailed] = useState(false)
+  const expired = !!rec.expiresAt && new Date(rec.expiresAt).getTime() < Date.now()
+  const dead = rec.revoked || expired
+  const source = usePreviewSource(rec.mountId, rec.ref, dead ? 'system' : 'image', 0)
+  if (dead) {
+    return (
+      <div className="imagehost-thumb imagehost-thumb-dead" aria-hidden="true">
+        {rec.revoked ? '已失效' : '已到期'}
+      </div>
+    )
+  }
+  if (failed || source.status !== 'ready' || !source.url) {
+    return <div className="imagehost-thumb imagehost-thumb-dead" aria-hidden="true" />
+  }
+  return <img className="imagehost-thumb" src={source.url} alt="" loading="lazy" onError={() => setFailed(true)} />
+}
 
 interface HostedItem {
   id: number
@@ -435,11 +461,7 @@ export default function ImageHostPage({
       ) : (
         records.map((rec) => (
           <div key={rec.id} className={`imagehost-card${rec.revoked ? ' revoked' : ''}`}>
-            {rec.revoked ? (
-              <div className="imagehost-thumb imagehost-thumb-dead" aria-hidden="true">已失效</div>
-            ) : (
-              <img className="imagehost-thumb" src={rec.url} alt="" loading="lazy" />
-            )}
+            <RecordThumb rec={rec} />
             <div className="imagehost-card-main">
               <div className="muted">
                 {rec.name}
