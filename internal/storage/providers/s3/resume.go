@@ -195,10 +195,14 @@ func (p *Provider) verifyDoneParts(rs storage.SeekableSource, s *upload.Session,
 // createMultipart starts a server multipart upload and returns
 // its UploadId.
 func (p *Provider) createMultipart(ctx context.Context, key string) (string, error) {
-	out, err := p.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+	input := &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(p.bucket),
 		Key:    aws.String(key),
-	})
+	}
+	if ct := imageContentType(key); ct != "" {
+		input.ContentType = aws.String(ct)
+	}
+	out, err := p.client.CreateMultipartUpload(ctx, input)
 	if err != nil {
 		return "", p.wrap("Upload", err)
 	}

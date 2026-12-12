@@ -2,6 +2,7 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -159,5 +160,49 @@ func TestStaleDateRule(t *testing.T) {
 		if got := staleDateRule(c.prefix, now); got != c.want {
 			t.Errorf("staleDateRule(%q) = %v, want %v", c.prefix, got, c.want)
 		}
+	}
+}
+
+// TestS3UploadImageContentType (v0.72.29): image uploads carry
+// their MIME type so a public 图床 link displays instead of
+// downloading as application/octet-stream; non-images keep the
+// unset behaviour. Both the single-part and multipart
+// (transfer manager) paths are pinned.
+func TestS3UploadImageContentType(t *testing.T) {
+	fake := newFakeS3()
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	p := newTestS3Provider(t, srv.URL)
+
+	small := []byte("png-bytes")
+	if _, err := p.Upload(context.Background(), "ZyDrive图床/pic.PNG", bytes.NewReader(small), int64(len(small))); err != nil {
+		t.Fatalf("Upload png: %v", err)
+	}
+	fake.mu.Lock()
+	got := fake.lastPutContentType
+	fake.mu.Unlock()
+	if got != "image/png" {
+		t.Errorf("single-part png Content-Type = %q, want image/png", got)
+	}
+
+	large := bytes.Repeat([]byte("x"), minPartSize+1)
+	if _, err := p.Upload(context.Background(), "big.svg", bytes.NewReader(large), int64(len(large))); err != nil {
+		t.Fatalf("Upload svg: %v", err)
+	}
+	fake.mu.Lock()
+	got = fake.lastCreateContentType
+	fake.mu.Unlock()
+	if got != "image/svg+xml" {
+		t.Errorf("multipart svg Content-Type = %q, want image/svg+xml", got)
+	}
+
+	if _, err := p.Upload(context.Background(), "page.html", bytes.NewReader(small), int64(len(small))); err != nil {
+		t.Fatalf("Upload html: %v", err)
+	}
+	fake.mu.Lock()
+	got = fake.lastPutContentType
+	fake.mu.Unlock()
+	if got == "text/html" {
+		t.Errorf("html upload must not be typed text/html, got %q", got)
 	}
 }

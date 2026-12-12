@@ -396,9 +396,13 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 		o.PartSizeBytes = minPartSize
 		o.MultipartUploadThreshold = minPartSize
 	})
-	_, err := uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
+	input := &transfermanager.UploadObjectInput{
 		Bucket: aws.String(p.bucket), Key: aws.String(p.key(ref)), Body: r,
-	})
+	}
+	if ct := imageContentType(ref); ct != "" {
+		input.ContentType = aws.String(ct)
+	}
+	_, err := uploader.UploadObject(ctx, input)
 	if err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
 	}

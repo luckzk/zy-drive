@@ -130,8 +130,9 @@ type fakeS3 struct {
 	// test can pin that a restore re-uploads with the original
 	// version's ContentType and StorageClass, not the bucket
 	// defaults.
-	lastPutContentType  string
-	lastPutStorageClass string
+	lastPutContentType    string
+	lastCreateContentType string
+	lastPutStorageClass   string
 	// Range fixtures (OpenReadRange tests): lastRange records the
 	// Range header of the most recent GetObject; ignoreRange
 	// makes it answer 200 with the whole body, like a server
@@ -226,6 +227,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.nextUpload++
 		f.createCalls++
+		f.lastCreateContentType = r.Header.Get("Content-Type")
 		id := fmt.Sprintf("up-%d", f.nextUpload)
 		f.uploads[id] = map[int][]byte{}
 		f.uploadKeys[id] = key

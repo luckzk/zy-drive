@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -210,4 +211,27 @@ func (p *Provider) expiryError(op string, err error) error {
 		return fmt.Errorf("%w: %s", storage.ErrImageHostExpiryPermission, msg)
 	}
 	return &storage.ProviderError{Op: op, Provider: "s3", Err: err}
+}
+
+// imageContentTypes maps the 图床 image extensions to their
+// MIME types (v0.72.29). Uploads used to set no Content-Type
+// at all, so S3/R2 stored the object as
+// application/octet-stream and a public 图床 link opened as a
+// download instead of displaying — SVG in an <img> tag does
+// not render at all without image/svg+xml. Only image
+// extensions are typed: everything else keeps the previous
+// unset behaviour, so uploading e.g. HTML to a public bucket
+// does not silently become a served web page.
+var imageContentTypes = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+	".svg": "image/svg+xml", ".avif": "image/avif",
+	".heic": "image/heic", ".heif": "image/heif",
+	".ico": "image/x-icon", ".tif": "image/tiff", ".tiff": "image/tiff",
+}
+
+// imageContentType returns the MIME type for an image ref/key,
+// "" for anything else.
+func imageContentType(ref string) string {
+	return imageContentTypes[strings.ToLower(path.Ext(ref))]
 }
