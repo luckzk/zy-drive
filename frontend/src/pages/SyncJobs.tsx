@@ -21,6 +21,7 @@ import { compareLabel, directionLabel, formatDurationSecs, formatSize, formatSpe
 import { Accordion, Skeleton, staggerStyle } from '../components/motion'
 import { BrandLogo, IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
+import SyncCloudAnimation from '../components/SyncCloudAnimation'
 import SearchableSelect from '../components/SearchableSelect'
 import Segmented from '../components/Segmented'
 
@@ -1494,6 +1495,32 @@ function RunTaskPanel({
             : '本次打开还没拿到过它的状态；Agent 上的任务不受桌面影响，连上后自动刷新。'}
         </div>
       )}
+      {view === 'overview' && progress.running && !unavailable && (
+        <div className="run-anim-strip">
+          <SyncCloudAnimation
+            size={150}
+            paused={progress.paused === true || phase === 'waiting-confirm'}
+          />
+          <div className="run-anim-text">
+            <div className="run-anim-phase">{phaseText}</div>
+            <div className="run-anim-sub">
+              {phase === 'waiting-confirm'
+                ? '等你确认要不要删除，确认后继续。'
+                : progress.paused
+                  ? '已暂停，恢复后继续传。'
+                  : progress.current
+                    ? `当前文件：${progress.current}`
+                    : phase === 'scanning'
+                      ? '正在扫描两边的文件夹…'
+                      : phase === 'comparing'
+                        ? '正在比对两边差异…'
+                        : progress.total > 0
+                          ? `文件 ${progress.done}/${progress.total}${speed ? ` · 平均 ${speed}` : ''}`
+                          : '正在生成同步计划…'}
+            </div>
+          </div>
+        </div>
+      )}
       {view === 'overview' && (oldAgent ? (
         <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
           Agent 版本较旧，没有阶段与日志信息；更新服务器上的 Agent 后这里会显示完整进度。
@@ -2426,6 +2453,9 @@ export default function SyncJobsPage({
         </div>
       ) : jobs.length === 0 && !creating ? (
         <div className="empty">
+          <div className="sync-empty-anim">
+            <SyncCloudAnimation size={320} />
+          </div>
           <h2>还没有同步任务</h2>
           <p>点右上角“创建同步任务”，左右各选一个文件夹，就能开始同步。也能指定 Agent 跑，桌面关掉也跑。</p>
         </div>
