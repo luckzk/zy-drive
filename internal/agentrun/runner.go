@@ -459,6 +459,13 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 			var p agentapi.JobProgress
 			if json.Unmarshal([]byte(raw), &p) == nil {
 				p.Running = false
+				// The detail was persisted mid-run; if that run
+				// has since ended (Agent restart → interrupted),
+				// the run record wins over the stale live phase
+				// and zero EndedAt (v0.72.42).
+				if run, ok, err := r.db.GetRun(p.RunID); err == nil && ok {
+					p.ReconcileWithRun(run)
+				}
 				return p, nil
 			}
 		}
@@ -579,10 +586,51 @@ func (r *Runner) loadJob(jobID string) (domain.SyncJob, error) {
 	return domain.SyncJob{}, fmt.Errorf("agentrun: unknown job %q", jobID)
 }
 
-// executeJob runs one job end to end: preview, delete guard, run,
-// record, notify. runID "" means "assign one now" (scheduled runs).
-// isRetry suppresses the automatic retry (one retry only).
 func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID string, isRetry bool) {
+	r.executeJobMode(ctx, job, runID, isRetry, false)
+}
+
+// ResumeInterruptedJobs auto-resumes, once at Agent startup,
+// every enabled job whose latest run was interrupted by the
+// previous Agent life dying/restarting (v0.72.42): the user no
+// longer has to notice and click 立即同步 after an Agent update.
+// The resumed run goes through PlanForRun like any start, so a
+// fresh scan snapshot is reused and completed items are skipped.
+// A manually cancelled run is RunCancelled, not interrupted, and
+// is never resumed; a paused (disabled) job is left alone too.
+// Returns how many jobs were resumed.
+func (r *Runner) ResumeInterruptedJobs() int {
+	jobs, err := r.db.ListSyncJobs()
+	if err != nil {
+		r.logf("agentrun: resume interrupted: %v", err)
+		return 0
+	}
+	resumed := 0
+	for _, j := range jobs {
+		if !j.Enabled {
+			continue
+		}
+		runs, err := r.db.ListRuns(j.ID, 1)
+		if err != nil || len(runs) == 0 || runs[0].Status != domain.RunInterrupted {
+			continue
+		}
+		if r.isRunning(j.ID) || r.isDeleting(j.ID) {
+			continue
+		}
+		r.logf("agentrun: job %q was interrupted by the Agent restart, resuming automatically", j.Name)
+		resumed++
+		job := *j
+		go r.executeJobMode(context.Background(), job, "", false, true)
+	}
+	return resumed
+}
+
+// executeJobMode runs one job end to end: preview, delete guard,
+// run, record, notify. runID "" means "assign one now"
+// (scheduled runs). isRetry suppresses the automatic retry (one
+// retry only). resumed marks an auto-resume after an Agent
+// restart (log line only; execution is identical).
+func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID string, isRetry, resumed bool) {
 	// Re-load: the stored job may have changed since scheduling.
 	fresh, err := r.loadJob(job.ID)
 	if err != nil {
@@ -642,7 +690,11 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		r.mu.Unlock()
 		r.persistDetail(job.ID, true)
 	}()
-	r.appendLog(job.ID, fmt.Sprintf("任务开始：%s（Agent）", job.Name))
+	if resumed {
+		r.appendLog(job.ID, fmt.Sprintf("任务开始：%s（Agent 重启后自动恢复上次中断的同步）", job.Name))
+	} else {
+		r.appendLog(job.ID, fmt.Sprintf("任务开始：%s（Agent）", job.Name))
+	}
 	_ = r.db.SaveRun(run)
 	r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: "开始执行"})
 	fail := func(err error, retryable bool) {
@@ -675,7 +727,13 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 			return
 		}
 		now := time.Now().UTC()
-		run.Status = domain.RunFailed
+		if cancelled {
+			// Manual cancel is its own terminal state — never
+			// auto-resumed after a restart (v0.72.42).
+			run.Status = domain.RunCancelled
+		} else {
+			run.Status = domain.RunFailed
+		}
 		run.Error = err.Error()
 		run.EndedAt = &now
 		_ = r.db.SaveRun(run)

@@ -4,6 +4,8 @@ package agentapi
 import (
 	"testing"
 	"time"
+
+	"github.com/luckzk/zy-drive/internal/domain"
 )
 
 // TestSpeedSampler (v0.72.37): samples land at most once per
@@ -46,5 +48,34 @@ func TestQueueTracker(t *testing.T) {
 	up, remaining = q.Upcoming(5)
 	if remaining != 0 || len(up) != 0 {
 		t.Fatalf("upcoming = %+v remaining=%d, want empty", up, remaining)
+	}
+}
+
+// TestReconcileWithRun (v0.72.42): a detail persisted mid-scan
+// (phase scanning, Running, zero EndedAt) reconciled against an
+// interrupted run record must read as ended — the panel showed
+// 正在扫描 / 已用时 0 秒 / 结束 1-01-01 after an Agent restart.
+func TestReconcileWithRun(t *testing.T) {
+	started := time.Date(2026, 12, 14, 14, 59, 0, 0, time.UTC)
+	ended := started.Add(18 * time.Minute)
+	p := JobProgress{Running: true, Phase: "scanning", StartedAt: started, Paused: true, GateTriggered: true}
+	p.ReconcileWithRun(&domain.Run{Status: domain.RunInterrupted, StartedAt: started, EndedAt: &ended, Error: "Agent 重启中断"})
+	if p.Running || p.Paused || p.GateTriggered {
+		t.Fatalf("live flags still on: %+v", p)
+	}
+	if p.Phase != "interrupted" {
+		t.Fatalf("phase = %q, want interrupted", p.Phase)
+	}
+	if !p.EndedAt.Equal(ended) {
+		t.Fatalf("endedAt = %v, want %v", p.EndedAt, ended)
+	}
+	if p.LastError == "" {
+		t.Fatal("lastError should fill from the run record")
+	}
+	// A still-running record leaves the live detail alone.
+	live := JobProgress{Running: true, Phase: "transferring", StartedAt: started}
+	live.ReconcileWithRun(&domain.Run{Status: domain.RunRunning, StartedAt: started})
+	if !live.Running || live.Phase != "transferring" {
+		t.Fatalf("live detail changed: %+v", live)
 	}
 }

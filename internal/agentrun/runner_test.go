@@ -645,3 +645,98 @@ func TestRunnerProgressDetail(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// TestResumeInterruptedJobs (v0.72.42): after an Agent restart a
+// job whose latest run was interrupted resumes on its own (no
+// manual 立即同步), a manually cancelled job does not, and the
+// stale mid-scan detail replays as interrupted with a real end
+// time instead of 正在扫描 / 结束 1-01-01.
+func TestResumeInterruptedJobs(t *testing.T) {
+	a, db, srcDir, dstDir := newRunnerApp(t)
+	writeFile(t, filepath.Join(srcDir, "a.txt"), "aaa")
+	srcID, dstID := mountIDs(t, a)
+	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionCopy, "")
+	cancelled := saveAgentJob(t, a, srcID, dstID, domain.DirectionCopy, "")
+
+	started := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
+	ended := started.Add(18 * time.Minute)
+	if err := db.SaveRun(&domain.Run{
+		ID: "run-interrupted", JobID: job.ID, Status: domain.RunInterrupted,
+		StartedAt: started, EndedAt: &ended, Error: "Agent 重启中断",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Detail persisted mid-scan by the previous Agent life.
+	stale := fmt.Sprintf(`{"jobId":%q,"running":true,"runId":"run-interrupted","startedAt":%q,"endedAt":"0001-01-01T00:00:00Z","phase":"scanning","srcDirs":2190,"dstFiles":219}`,
+		job.ID, started.Format(time.RFC3339))
+	if err := db.SaveRunDetail("run-interrupted", job.ID, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveRun(&domain.Run{
+		ID: "run-cancelled", JobID: cancelled.ID, Status: domain.RunCancelled,
+		StartedAt: started, EndedAt: &ended,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(a, db, scheduler.New())
+	prog, err := r.Progress(context.Background(), job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prog.Running || prog.Phase != "interrupted" || !prog.EndedAt.Equal(ended) {
+		t.Fatalf("stale detail not reconciled: running=%v phase=%q endedAt=%v", prog.Running, prog.Phase, prog.EndedAt)
+	}
+
+	if n := r.ResumeInterruptedJobs(); n != 1 {
+		t.Fatalf("resumed = %d, want 1 (cancelled job must not resume)", n)
+	}
+	// waitRun would return the old interrupted record until the
+	// resumed run saves its own row; poll for a new terminal run.
+	var run *domain.Run
+	deadline2 := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline2) {
+		runs, err := db.ListRuns(job.ID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) > 0 && runs[0].ID != "run-interrupted" && runs[0].Status != domain.RunRunning {
+			run = runs[0]
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if run == nil || run.Status != domain.RunCompleted {
+		t.Fatalf("resumed run = %+v, want a new completed run", run)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "a.txt")); err != nil {
+		t.Fatalf("resumed run did not copy: %v", err)
+	}
+	runs, err := db.ListRuns(cancelled.ID, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].Status != domain.RunCancelled {
+		t.Fatalf("cancelled job runs = %+v, want only the cancelled record", runs)
+	}
+	// The resumed run's log says why it started.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		prog, err = r.Progress(context.Background(), job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for _, e := range prog.Log {
+			b.WriteString(e.Text)
+			b.WriteByte('\n')
+		}
+		if strings.Contains(b.String(), "自动恢复") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("resume log line missing:\n%s", b.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

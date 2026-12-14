@@ -112,6 +112,40 @@ func (db *DB) ListRuns(jobID string, limit int) ([]*domain.Run, error) {
 	return out, rows.Err()
 }
 
+// GetRun returns one run by ID (v0.72.42: reconciling a
+// persisted panel detail against its run record). Found=false
+// when no such run exists.
+func (db *DB) GetRun(runID string) (*domain.Run, bool, error) {
+	var r domain.Run
+	var status, planJSON, started string
+	var ended sql.NullString
+	err := db.SQL.QueryRow(`SELECT id, job_id, status, plan_json, started_at, ended_at, error, deferred_deletes
+		FROM runs WHERE id = ?`, runID).
+		Scan(&r.ID, &r.JobID, &status, &planJSON, &started, &ended, &r.Error, &r.DeferredDeletes)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("cache: get run: %w", err)
+	}
+	r.Status = domain.RunStatus(status)
+	if planJSON != "" && planJSON != "{}" {
+		var pl domain.PlanSummary
+		if err := json.Unmarshal([]byte(planJSON), &pl); err == nil {
+			r.Plan = &pl
+		}
+	}
+	if t, err := time.Parse(time.RFC3339, started); err == nil {
+		r.StartedAt = t
+	}
+	if ended.Valid {
+		if t, err := time.Parse(time.RFC3339, ended.String); err == nil {
+			r.EndedAt = &t
+		}
+	}
+	return &r, true, nil
+}
+
 // SaveRunItems replaces a run's item rows in one transaction.
 func (db *DB) SaveRunItems(runID string, items []domain.RunItem) error {
 	tx, err := db.SQL.Begin()
