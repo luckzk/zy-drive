@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MPL-2.0
+package app
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/luckzk/zy-drive/internal/agentapi"
+	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/sync"
+)
+
+// Async sync tasks (v0.72.33, MultCloud-style): pressing 开始
+// creates the task and returns immediately — scan, compare and
+// transfer all happen inside the task, and the job card shows
+// the phase progress + a timestamped log stream (polled through
+// ListJobProgress). The page never sits on 「正在比对并开始」.
+//
+// A plan the editor just previewed may be handed in for reuse
+// (the caller checks freshness/fingerprint); nil means the task
+// scans and compares itself. The delete safety gate (§22) — and,
+// when requireDeleteConfirm is set, any plan containing deletes
+// the user has not confirmed — pauses the task in
+// waiting-confirm until ResolveSyncConfirm answers; the
+// semantics are the old dialog's, only the waiting moved into
+// the task. Agent jobs are not started here: they already run
+// asynchronously on the Agent via trigger.
+
+const runLogCap = 1000
+
+// StartSyncJobAsync starts a local job as a background task.
+// Returns as soon as the task exists; progress and logs are
+// read through ListJobProgress.
+func (a *App) StartSyncJobAsync(job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm bool) error {
+	if err := ValidateJob(job); err != nil {
+		return err
+	}
+	if job.RunOn != domain.RunOnLocal {
+		return fmt.Errorf("app: job %q runs on an Agent; start it on the Agent", job.Name)
+	}
+	a.runningMu.Lock()
+	if p, ok := a.localProgress[job.ID]; ok && !p.finished {
+		a.runningMu.Unlock()
+		return fmt.Errorf("app: job %q is already running", job.Name)
+	}
+	a.localProgress[job.ID] = &localLiveProgress{
+		startedAt: time.Now().UTC(),
+		phase:     "scanning",
+		confirmCh: make(chan string, 1),
+	}
+	a.runningMu.Unlock()
+	a.markJobRunning(job.ID, true)
+	go a.runSyncTask(job, plan, requireDeleteConfirm)
+	return nil
+}
+
+// ResolveSyncConfirm answers a waiting-confirm pause:
+// "confirm" (run with deletes), "non-deletes" (strip deletes
+// and run the rest), "cancel" (run nothing).
+func (a *App) ResolveSyncConfirm(jobID, choice string) error {
+	switch choice {
+	case "confirm", "non-deletes", "cancel":
+	default:
+		return fmt.Errorf("app: unknown confirm choice %q", choice)
+	}
+	a.runningMu.Lock()
+	p, ok := a.localProgress[jobID]
+	a.runningMu.Unlock()
+	if !ok || p.confirmCh == nil {
+		return fmt.Errorf("app: job %q is not waiting for confirmation", jobID)
+	}
+	select {
+	case p.confirmCh <- choice:
+		return nil
+	default:
+		return fmt.Errorf("app: job %q already has a confirmation answer", jobID)
+	}
+}
+
+func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm bool) {
+	defer a.markJobRunning(job.ID, false)
+	ctx := context.Background()
+	a.appendRunLog(job.ID, fmt.Sprintf("任务开始：%s", job.Name))
+
+	if plan != nil {
+		a.appendRunLog(job.ID, "复用刚预览的差异结果，跳过扫描比对")
+	} else {
+		a.appendRunLog(job.ID, "开始扫描源端和目标端…")
+		comparingLogged := false
+		p, err := a.PreviewJobWithProgress(ctx, job, func(phase string, dirs, files int) {
+			a.runningMu.Lock()
+			if e, ok := a.localProgress[job.ID]; ok {
+				switch phase {
+				case "scanning-src":
+					e.phase = "scanning"
+					e.srcDirs, e.srcFiles = dirs, files
+				case "scanning-dst":
+					e.phase = "scanning"
+					e.dstDirs, e.dstFiles = dirs, files
+				case "comparing":
+					e.phase = "comparing"
+				}
+			}
+			a.runningMu.Unlock()
+			if phase == "comparing" && !comparingLogged {
+				comparingLogged = true
+				a.appendRunLog(job.ID, "扫描完成，开始比对…")
+			}
+		})
+		if err != nil {
+			a.appendRunLog(job.ID, fmt.Sprintf("扫描/比对失败：%v", err))
+			a.finishRunTask(job.ID, "failed")
+			a.Events().Publish(Event{Type: EventJobFailed, JobID: job.ID, Message: err.Error()})
+			return
+		}
+		plan = p
+	}
+
+	sum := plan.Summary()
+	a.runningMu.Lock()
+	if e, ok := a.localProgress[job.ID]; ok {
+		e.toUpload, e.toUpdate, e.toDelete = sum.ToUpload, sum.ToUpdate, sum.ToDelete
+		e.hasDeletes = plan.HasDeletes
+		e.gateTriggered = plan.GateTriggered
+		e.gateReason = plan.GateReason
+		e.total = len(plan.Items)
+		e.totalBytes = plan.TotalCopyBytes()
+	}
+	a.runningMu.Unlock()
+	a.appendRunLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 暂挂删除 %d",
+		sum.ToUpload, sum.ToUpdate, sum.ToDelete, sum.Conflicts, plan.DeferredDeleteCount))
+
+	if len(plan.Items) == 0 {
+		a.appendRunLog(job.ID, "两边已经一致，没有要同步的内容")
+		a.finishRunTask(job.ID, "done")
+		a.Events().Publish(Event{Type: EventJobDone, JobID: job.ID})
+		return
+	}
+
+	needsConfirm := plan.GateTriggered || (requireDeleteConfirm && plan.HasDeletes && !plan.ConfirmDeletes)
+	if needsConfirm {
+		a.setRunPhase(job.ID, "waiting-confirm")
+		if plan.GateTriggered {
+			a.appendRunLog(job.ID, fmt.Sprintf("删除安全闸触发（%s），等待确认…", plan.GateReason))
+		} else {
+			a.appendRunLog(job.ID, fmt.Sprintf("计划包含 %d 个删除，等待确认…", sum.ToDelete))
+		}
+		a.runningMu.Lock()
+		ch := a.localProgress[job.ID].confirmCh
+		a.runningMu.Unlock()
+		switch <-ch {
+		case "cancel":
+			a.appendRunLog(job.ID, "已取消，什么都没有执行")
+			a.finishRunTask(job.ID, "cancelled")
+			return
+		case "non-deletes":
+			plan = plan.WithoutDeletes()
+			a.appendRunLog(job.ID, fmt.Sprintf("只同步非删除部分（%d 个删除暂挂）", plan.DeferredDeleteCount))
+			if len(plan.Items) == 0 {
+				a.finishRunTask(job.ID, "done")
+				a.Events().Publish(Event{Type: EventJobDone, JobID: job.ID})
+				return
+			}
+		case "confirm":
+			plan.ConfirmDeletes = true
+			a.appendRunLog(job.ID, "已确认删除，继续执行")
+		}
+	}
+
+	a.setRunPhase(job.ID, "transferring")
+	a.appendRunLog(job.ID, fmt.Sprintf("开始传输：共 %d 项", len(plan.Items)))
+	run, err := a.runJob(ctx, job, plan, true)
+	if err != nil {
+		a.appendRunLog(job.ID, fmt.Sprintf("同步失败：%v", err))
+		a.finishRunTask(job.ID, "failed")
+		return
+	}
+	_ = run
+	a.appendRunLog(job.ID, "同步完成")
+	a.finishRunTask(job.ID, "done")
+}
+
+func (a *App) setRunPhase(jobID, phase string) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	if e, ok := a.localProgress[jobID]; ok {
+		e.phase = phase
+	}
+}
+
+func (a *App) finishRunTask(jobID, phase string) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	if e, ok := a.localProgress[jobID]; ok {
+		e.phase = phase
+		e.finished = true
+		e.gateTriggered = false
+	}
+}
+
+// appendRunLog adds one timestamped line, keeping the tail
+// runLogCap lines (per-file lines on a huge job would otherwise
+// grow without bound; the dropped count is reported, not hidden).
+func (a *App) appendRunLog(jobID, text string) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	e, ok := a.localProgress[jobID]
+	if !ok {
+		return
+	}
+	e.log = append(e.log, agentapi.RunLogEntry{At: time.Now().UTC(), Text: text})
+	if len(e.log) > runLogCap {
+		drop := len(e.log) - runLogCap
+		e.log = append([]agentapi.RunLogEntry(nil), e.log[drop:]...)
+		e.logTruncated += drop
+	}
+}
