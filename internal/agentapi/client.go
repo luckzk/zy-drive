@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/netproxy"
@@ -90,6 +91,22 @@ func (c *Client) ListRuns(ctx context.Context, jobID string) ([]RunResponse, err
 // cancel, v0.72.37) to a running job on the Agent.
 func (c *Client) ControlJob(ctx context.Context, jobID, action string) error {
 	return c.do(ctx, http.MethodPost, "/api/jobs/"+jobID+"/control", map[string]string{"action": action}, nil)
+}
+
+// RunDetail returns one historical run's persisted panel
+// detail (v0.72.39). Nil when the run predates persistence or
+// the Agent is too old (404/503) — panel falls back to record.
+func (c *Client) RunDetail(ctx context.Context, jobID, runID string) (*JobProgress, error) {
+	var out JobProgress
+	err := c.do(ctx, http.MethodGet, "/api/jobs/"+jobID+"/runs/"+runID+"/detail", nil, &out)
+	if err != nil {
+		if strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "503") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out.Running = false
+	return &out, nil
 }
 
 func (c *Client) Progress(ctx context.Context, jobID string) (JobProgress, error) {

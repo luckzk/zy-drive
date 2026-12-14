@@ -537,6 +537,10 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 			// or between runs) falls back to the running flag.
 			if p, ok := a.localProgressSnapshot(job.ID); ok {
 				out = append(out, p)
+			} else if p, ok := a.latestPersistedDetail(job.ID); ok {
+				// Resident panel (v0.72.39): after an app
+				// restart the last run's detail still shows.
+				out = append(out, p)
 			} else {
 				out = append(out, agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)})
 			}
@@ -585,4 +589,66 @@ func (a *App) AgentForJob(job *domain.SyncJob) (*domain.Agent, error) {
 	default:
 		return nil, fmt.Errorf("app: unknown runOn %q", job.RunOn)
 	}
+}
+
+// latestPersistedDetail loads a local job's most recent
+// persisted run detail (v0.72.39).
+func (a *App) latestPersistedDetail(jobID string) (agentapi.JobProgress, bool) {
+	if a.DB == nil {
+		return agentapi.JobProgress{}, false
+	}
+	raw, found, err := a.DB.LatestRunDetail(jobID)
+	if err != nil || !found {
+		return agentapi.JobProgress{}, false
+	}
+	var p agentapi.JobProgress
+	if json.Unmarshal([]byte(raw), &p) != nil {
+		return agentapi.JobProgress{}, false
+	}
+	p.Running = false
+	return p, true
+}
+
+// GetJobRunDetail returns one historical run's persisted panel
+// detail (v0.72.39) — local DB or the Agent's, mirroring
+// ListJobRuns. Nil (no error) when that run predates detail
+// persistence; the panel then falls back to the run record.
+func (a *App) GetJobRunDetail(ctx context.Context, jobID, runID string) (*agentapi.JobProgress, error) {
+	var job *domain.SyncJob
+	for _, j := range a.ListSyncJobs() {
+		if j.ID == jobID {
+			job = j
+			break
+		}
+	}
+	if job == nil {
+		return nil, fmt.Errorf("app: unknown job %q", jobID)
+	}
+	if job.RunOn == domain.RunOnLocal {
+		if a.DB == nil {
+			return nil, nil
+		}
+		raw, found, err := a.DB.GetRunDetail(runID)
+		if err != nil || !found {
+			return nil, err
+		}
+		var p agentapi.JobProgress
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return nil, err
+		}
+		p.Running = false
+		return &p, nil
+	}
+	ag, err := a.AgentForJob(job)
+	if err != nil {
+		return nil, err
+	}
+	if ag == nil {
+		return nil, fmt.Errorf("app: 任务 %q 没有指定 Agent", job.Name)
+	}
+	c, err := a.agentClient(ctx, ag)
+	if err != nil {
+		return nil, err
+	}
+	return c.RunDetail(ctx, jobID, runID)
 }

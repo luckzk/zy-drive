@@ -554,6 +554,16 @@ export interface ExportResult {
 }
 
 /**
+ * FailedItem is one failed plan item of a run (v0.72.39), for
+ * the finished panel's failure list with retry.
+ */
+export interface FailedItem {
+  path: string;
+  action: string;
+  error: string;
+}
+
+/**
  * FavoriteItem is one starred file for the favorites page.
  * Valid says the file is still there: false means the live
  * Stat proved it gone ("原文件已不在"), and the row is offered
@@ -801,6 +811,13 @@ export interface JobProgress {
   queue?: QueueItem[];
   queueRemaining?: number;
   prevRun?: PrevRunSummary;
+  /**
+   * FailedItems / Skipped (v0.72.39): the finished summary's
+   * failure list (capped, tail kept) and how many items were
+   * skipped as already-identical / excluded / deferred.
+   */
+  failedItems?: FailedItem[];
+  skipped?: number;
 }
 
 /**
@@ -2517,6 +2534,11 @@ export const DesktopService = {
    * to the exchange; it is never logged or written out unencrypted.
    */
   getCustomOAuthApp: bind<[ProviderKind], CustomOAuthApp | null>("DesktopService.GetCustomOAuthApp", (provider: ProviderKind) => [provider]),
+  /**
+   * GetJobRunDetail returns one historical run's persisted
+   * panel detail (v0.72.39), nil for pre-persistence runs.
+   */
+  getJobRunDetail: bind<[string, string], JobProgress | null>("DesktopService.GetJobRunDetail", (jobID: string, runID: string) => [jobID, runID]),
   /**
    * GetLastActiveMount returns the regular mount last browsed, so
    * startup reopens it instead of the first mount in the list.

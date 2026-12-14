@@ -209,11 +209,13 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 		dstChanges := sync.Compare(dstSnap, srcSnap, job.Compare, job.Exclude)
 		plan := sync.BuildBidirectionalPlanWithLocal(job.ID, srcChanges, dstChanges, a.jobInvolvesLocal(job))
 		plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(dstSnap))
+		a.saveSnapshot(job, srcSnap, dstSnap, plan)
 		return plan, nil
 	default:
 		changes := sync.Compare(srcSnap, dstSnap, job.Compare, job.Exclude)
 		plan := sync.BuildPlan(job.ID, job.Direction, changes)
 		plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(dstSnap))
+		a.saveSnapshot(job, srcSnap, dstSnap, plan)
 		return plan, nil
 	}
 }
@@ -359,10 +361,13 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		if action == "" {
 			action = string(item.Action)
 		}
+		if err == nil && a.DB != nil {
+			_ = a.DB.MarkSnapshotItemDone(job.ID, item.Path, string(item.Action), item.Size)
+		}
 		if a.SyncResultHook != nil {
-			a.SyncResultHook(job.ID, err)
+			a.SyncResultHook(job.ID, item, err)
 		} else {
-			a.recordLocalResult(job.ID, err)
+			a.recordLocalResult(job.ID, item, err)
 		}
 		if err != nil {
 			logLine(fmt.Sprintf("%s失败 %s：%v", action, item.Path, err))
@@ -428,7 +433,20 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// The policy is resolved here, at execution time — not taken
 	// from the plan — so a plan built before the switch was turned
 	// off cannot smuggle deletes past it (see Runner).
+	a.runningMu.Lock()
+	if e, ok := a.localProgress[job.ID]; ok && e.runID != "" {
+		runner.RunID = e.runID
+	}
+	a.runningMu.Unlock()
 	run, err := runner.ExecuteWithPolicy(ctx, plan, a.DeletePolicyFor(job), src, dst, job.SrcMount, job.DstMount)
+	switch {
+	case err == nil:
+		a.SetSnapshotOutcome(job.ID, "completed")
+	case ctx.Err() != nil:
+		a.SetSnapshotOutcome(job.ID, "cancelled")
+	default:
+		a.SetSnapshotOutcome(job.ID, "failed")
+	}
 	if persist {
 		a.recordRun(job, plan, run)
 	}

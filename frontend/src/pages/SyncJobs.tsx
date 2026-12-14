@@ -1263,6 +1263,8 @@ function RunTaskPanel({
   agents,
   onResolve,
   onControl,
+  onRetry,
+  retryBusy,
 }: {
   progress?: JobProgress
   job: SyncJob
@@ -1270,6 +1272,8 @@ function RunTaskPanel({
   agents: Agent[]
   onResolve: (job: SyncJob, choice: string) => void
   onControl: (job: SyncJob, action: string) => void
+  onRetry?: () => void
+  retryBusy?: boolean
 }) {
   const logRef = useRef<HTMLDivElement>(null)
   const [logOpen, setLogOpen] = useState<boolean | null>(null)
@@ -1278,7 +1282,6 @@ function RunTaskPanel({
   // 面板关闭/收起（v0.72.38）：按 runId 记，结束后关掉卡片
   // 恢复简洁，运行中收起只留一行进度；新一轮 runId 不同，
   // 面板自动重新展开，不会被上一轮的关闭状态吞掉。
-  const [dismissedRun, setDismissedRun] = useState<string | null>(null)
   const [collapsedRun, setCollapsedRun] = useState<string | null>(null)
   const logLen = progress?.log?.length ?? 0
   const running = progress?.running ?? false
@@ -1287,8 +1290,7 @@ function RunTaskPanel({
     if (el && running) el.scrollTop = el.scrollHeight
   }, [logLen, running])
   const runKey = progress?.runId || progress?.startedAt || ''
-  if (!progress || (!progress.running && !(progress.log && progress.log.length > 0))) return null
-  if (!progress.running && dismissedRun === runKey) return null
+  if (!progress || (!progress.running && !progress.phase && !(progress.log && progress.log.length > 0))) return null
   const bytesDone = progress.bytesDone ?? 0
   const totalBytes = progress.totalBytes ?? 0
   const speed = formatSpeed(progress.speedBps ?? 0)
@@ -1459,9 +1461,6 @@ function RunTaskPanel({
           {progress.running && progress.phase !== 'waiting-confirm' && (
             <button className="btn btn-sm" onClick={() => setCollapsedRun(runKey)}>收起</button>
           )}
-          {!progress.running && (
-            <button className="btn btn-sm" onClick={() => setDismissedRun(runKey)}>关闭</button>
-          )}
           {showBar && <span className="run-percent">{percent}%</span>}
         </span>
       </div>
@@ -1568,6 +1567,40 @@ function RunTaskPanel({
             </div>
           )}
         </>
+      )}
+      {!progress.running && progress.phase && (
+        <div className="run-summary">
+          <div className="run-stat-label">本次汇总</div>
+          <div className="run-summary-grid">
+            <span>结果：{phaseText}</span>
+            <span>开始：{progress.startedAt ? formatTime(progress.startedAt) : '—'}</span>
+            <span>结束：{progress.endedAt ? formatTime(progress.endedAt) : '—'}</span>
+            <span>总用时：{elapsed || '—'}</span>
+            <span>扫描：源端 {progress.srcFiles ?? 0} 个文件 / {progress.srcDirs ?? 0} 个文件夹 · 目标端 {progress.dstFiles ?? 0} 个文件 / {progress.dstDirs ?? 0} 个文件夹</span>
+            <span>比对：上传 {progress.toUpload ?? 0} · 更新 {progress.toUpdate ?? 0} · 删除 {progress.toDelete ?? 0} · 相同 {progress.sameCount ?? 0} · 排除 {progress.filteredOut ?? 0}</span>
+            <span>成功 {progress.succeeded ?? 0} · 失败 {progress.failed ?? 0} · 跳过 {progress.skipped ?? ((progress.sameCount ?? 0) + (progress.filteredOut ?? 0))}</span>
+            <span>传输：{formatSize(bytesDone)}{totalBytes > 0 ? ` / 共 ${formatSize(totalBytes)}` : ''} · 平均 {speed || '—'}</span>
+          </div>
+          {(progress.failedItems?.length ?? 0) > 0 && (
+            <div className="run-failed-list">
+              <div className="run-stat-label">
+                失败清单（{progress.failedItems!.length} 项）
+                {onRetry && (
+                  <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={retryBusy} onClick={onRetry}>
+                    {retryBusy ? '运行中…' : '重试同步'}
+                  </button>
+                )}
+              </div>
+              {progress.failedItems!.slice(0, 50).map((f, i) => (
+                <div key={i} className="run-failed-row">
+                  <span>{actionLabel(f.action)} {truncateRunPath(f.path)}</span>
+                  <span className="muted">{friendlyErrorOrNull(f.error) ?? f.error}</span>
+                </div>
+              ))}
+              {progress.failedItems!.length > 50 && <div className="muted">…还有 {progress.failedItems!.length - 50} 项，见日志。</div>}
+            </div>
+          )}
+        </div>
       )}
       {progress.lastError && (
         <p className="run-last-error">
@@ -1685,12 +1718,46 @@ function truncateRunPath(path: string): string {
   return `${chars.slice(0, 24).join('')}…${chars.slice(-20).join('')}`
 }
 
+// synthesizeDetail builds a panel view from a run record that
+// predates detail persistence (v0.72.39): counts from the plan
+// summary, no log — the summary says so instead of inventing.
+function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
+  const run = r.run
+  const items = r.items ?? []
+  const transferred = items.reduce(
+    (sum, it) => (it.action === 'upload' || it.action === 'update' || it.action === 'conflict' ? sum + (it.size || 0) : sum),
+    0,
+  )
+  return {
+    jobId: job.id,
+    running: false,
+    runId: run.id,
+    startedAt: run.startedAt,
+    endedAt: run.endedAt ?? undefined,
+    done: items.filter((it) => it.done).length,
+    total: items.length,
+    bytesDone: run.status === 'completed' ? transferred : 0,
+    totalBytes: transferred,
+    phase: run.status === 'completed' ? 'done' : run.status === 'cancelled' || run.status === 'interrupted' ? 'cancelled' : 'failed',
+    toUpload: run.plan?.toUpload ?? 0,
+    toUpdate: run.plan?.toUpdate ?? 0,
+    toDelete: run.plan?.toDelete ?? 0,
+    succeeded: items.filter((it) => it.done).length,
+    failed: items.filter((it) => it.error).length,
+    lastError: run.error || undefined,
+    failedItems: items.filter((it) => it.error).map((it) => ({ path: it.path, action: it.action, error: it.error as string })),
+    log: [{ at: run.startedAt, text: '这次运行在详情持久化之前，没有保存完整日志；以上为运行记录汇总。' }],
+  }
+}
+
 function RunHistory({
   runs,
   loading,
   error,
   onRetry,
   retryBusy,
+  selectedRunId,
+  onSelect,
 }: {
   runs: RunResponse[]
   loading: boolean
@@ -1698,6 +1765,9 @@ function RunHistory({
   // v0.52.0: 失败行的重试入口（调卡片的“立即同步”同一路）。
   onRetry?: () => void
   retryBusy?: boolean
+  // v0.72.39: 点某条记录切换本任务面板看那次运行。
+  selectedRunId?: string | null
+  onSelect?: (run: RunResponse) => void
 }) {
   if (loading) return <p className="muted">正在拉运行记录…</p>
   if (error) return <div className="error-box">{error}</div>
@@ -1739,7 +1809,13 @@ function RunHistory({
                 ? '用时不到 1 秒'
                 : `用时 ${formatDurationSecs(durSecs)}`
         return (
-          <div key={run.id} className="plan-row" style={{ display: 'block' }}>
+          <div
+            key={run.id}
+            className="plan-row"
+            style={{ display: 'block', cursor: onSelect ? 'pointer' : undefined, outline: selectedRunId === run.id ? '2px solid var(--brand)' : undefined }}
+            onClick={() => onSelect?.(r)}
+            title="点开在本任务面板查看这次运行"
+          >
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <span className={run.status === 'completed' ? 'badge badge-green' : run.status === 'failed' ? 'badge badge-red' : 'badge badge-amber'}>
                 {run.status === 'completed'
@@ -1979,7 +2055,8 @@ export default function SyncJobsPage({
       }
       await api.startSync(job, null, false)
       onToast?.(`同步任务“${job.name}”已开始，进度和日志见卡片。`)
-      setRunsOpenId(job.id)
+      setPanelOpenByJob((prev) => ({ ...prev, [job.id]: true }))
+      setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))
       await refreshAgentProgress()
       onRan()
     } catch (e) {
@@ -2016,8 +2093,29 @@ export default function SyncJobsPage({
     }
   }
 
-  // Run history, per job, loaded on demand (and refreshed after a run).
-  const [runsOpenId, setRunsOpenId] = useState<string | null>(null)
+  // 每任务常驻面板（v0.72.39）：一个任务一个面板，展开状态/
+  // 选中记录/历史详情都按 jobId 各记各的，不全局共用。
+  const [panelOpenByJob, setPanelOpenByJob] = useState<Record<string, boolean>>({})
+  const [selectedRunByJob, setSelectedRunByJob] = useState<Record<string, string | null>>({})
+  const [detailByKey, setDetailByKey] = useState<Record<string, JobProgress | null>>({})
+  const panelOpenRef = useRef<Record<string, boolean>>({})
+  panelOpenRef.current = panelOpenByJob
+  const togglePanel = (job: SyncJob) => {
+    const open = !panelOpenByJob[job.id]
+    setPanelOpenByJob((prev) => ({ ...prev, [job.id]: open }))
+    if (open && !runsByJob[job.id]) void loadRuns(job.id)
+  }
+  const selectRun = async (job: SyncJob, r: RunResponse) => {
+    setSelectedRunByJob((prev) => ({ ...prev, [job.id]: r.run.id }))
+    const key = `${job.id}/${r.run.id}`
+    if (key in detailByKey) return
+    try {
+      const detail = await api.getJobRunDetail(job.id, r.run.id)
+      setDetailByKey((prev) => ({ ...prev, [key]: detail }))
+    } catch {
+      setDetailByKey((prev) => ({ ...prev, [key]: null }))
+    }
+  }
   const [runsByJob, setRunsByJob] = useState<Record<string, RunResponse[]>>({})
   const [runsLoadingId, setRunsLoadingId] = useState<string | null>(null)
   const [runsError, setRunsError] = useState<Record<string, string>>({})
@@ -2070,11 +2168,21 @@ export default function SyncJobsPage({
       const prev = agentProgressRef.current
       agentProgressRef.current = next
       setAgentProgress(next)
+      // 运行中/刚结束的任务面板保持展开（常驻面板不消失）。
+      const runningIds = list.filter((p) => p.running).map((p) => p.jobId)
+      if (runningIds.length > 0) {
+        setPanelOpenByJob((cur) => {
+          const nextOpen = { ...cur }
+          let changed = false
+          for (const id of runningIds) if (!nextOpen[id]) { nextOpen[id] = true; changed = true }
+          return changed ? nextOpen : cur
+        })
+      }
       let ended = false
       for (const id of Object.keys(prev)) {
         if (prev[id]?.running && next[id] && !next[id].running) {
           ended = true
-          if (runsOpenId === id) void loadRuns(id)
+          if (panelOpenRef.current[id]) void loadRuns(id)
         }
       }
       if (ended) {
@@ -2084,7 +2192,7 @@ export default function SyncJobsPage({
     } catch {
       // Best-effort poll: keep the last known state.
     }
-  }, [runsOpenId, loadRuns, loadQuiet, onRan])
+  }, [loadRuns, loadQuiet, onRan])
 
   // v0.53.0: the 10s poll is no longer gated on hasAgentJob —
   // ListJobProgress serves local runs through the same channel
@@ -2120,7 +2228,7 @@ export default function SyncJobsPage({
         const job = jobs.find((j) => j.id === ev.jobId)
         if (!job || runningId === job.id) return
         void loadQuiet()
-        if (runsOpenId === job.id) void loadRuns(job.id)
+        if (panelOpenRef.current[job.id]) void loadRuns(job.id)
         onRan()
         onToast?.(
           ev.type === 'job.done'
@@ -2135,7 +2243,7 @@ export default function SyncJobsPage({
     return () => {
       off?.()
     }
-  }, [jobs, runningId, runsOpenId, loadQuiet, loadRuns, onRan])
+  }, [jobs, runningId, loadQuiet, loadRuns, onRan])
 
   // 暂停/恢复（v0.53.0，Demo v8 卡片同款）：翻转 enabled 并
   // 保存。Agent 任务要把新配置推过去——Agent 的调度器收到
@@ -2259,7 +2367,18 @@ export default function SyncJobsPage({
           <p>点右上角“创建同步任务”，左右各选一个文件夹，就能开始同步。也能指定 Agent 跑，桌面关掉也跑。</p>
         </div>
       ) : (
-        jobs.map((job, ji) => (
+        jobs.map((job, ji) => {
+          const live = agentProgress[job.id]
+          const panelOpen = panelOpenByJob[job.id] || live?.running === true
+          const selectedRunId = selectedRunByJob[job.id] ?? null
+          const selectedRun = selectedRunId ? (runsByJob[job.id] ?? []).find((r) => r.run.id === selectedRunId) : undefined
+          const selectedDetail = selectedRunId ? detailByKey[`${job.id}/${selectedRunId}`] : undefined
+          const panelProgress =
+            selectedRunId && !live?.running
+              ? (selectedDetail ?? (selectedRun ? synthesizeDetail(job, selectedRun) : undefined))
+              : live
+          const hasPanelData = !!panelProgress && (!!panelProgress.phase || (panelProgress.log?.length ?? 0) > 0 || panelProgress.running)
+          return (
           <div
             key={job.id}
             ref={(el) => {
@@ -2268,7 +2387,7 @@ export default function SyncJobsPage({
             className={`job-card stagger-item${highlightId === job.id ? ' highlight' : ''}`}
             style={staggerStyle(ji)}
           >
-            <div className="job-title">
+            <div className="job-title" style={{ cursor: 'pointer' }} title="点开本任务面板" onClick={() => togglePanel(job)}>
               {job.name}{' '}
               {/* v0.53.0：运行状态 pill（Demo v8 卡片同款）。 */}
               {job.enabled === false ? (
@@ -2288,7 +2407,39 @@ export default function SyncJobsPage({
             {/* v0.53.0：实时进度移到卡片层（本地运行也走同一条
                 ListJobProgress 通道）；不运行时 LiveProgressLine
                 返回 null，不重复。 */}
-            <RunTaskPanel progress={agentProgress[job.id]} job={job} mounts={mounts} agents={agents} onResolve={(j, c) => void resolveConfirm(j, c)} onControl={(j, a) => void controlJob(j, a)} />
+            {panelOpen && (
+              <>
+                {selectedRunId && !live?.running && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '8px 0 0' }}>
+                    <span className="muted" style={{ fontSize: 12 }}>正在看历史运行{selectedRun ? `（${formatTime(selectedRun.run.startedAt)}）` : ''}</span>
+                    <button className="btn btn-sm" onClick={() => setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))}>
+                      回到最近一次
+                    </button>
+                  </div>
+                )}
+                {hasPanelData ? (
+                  <RunTaskPanel
+                    progress={panelProgress}
+                    job={job}
+                    mounts={mounts}
+                    agents={agents}
+                    onResolve={(j, c) => void resolveConfirm(j, c)}
+                    onControl={(j, a) => void controlJob(j, a)}
+                    onRetry={() => void runNow(job)}
+                    retryBusy={isJobRunning(job)}
+                  />
+                ) : (
+                  <div className="run-panel">
+                    <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>
+                      这个任务还没跑过，跑起来后这里会显示扫描、比对、传输进度和完整日志。
+                    </p>
+                    <button className="btn-primary btn-sm" disabled={isJobRunning(job) || job.enabled === false} onClick={() => void runNow(job)}>
+                      立即同步
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
             <div className="job-actions">
               <button
                 className="btn btn-sm"
@@ -2316,15 +2467,8 @@ export default function SyncJobsPage({
               >
                 {isJobRunning(job) ? '运行中…' : '立即同步'}
               </button>
-              <button
-                className="btn btn-sm"
-                onClick={() => {
-                  const open = runsOpenId !== job.id
-                  setRunsOpenId(open ? job.id : null)
-                  if (open && !runsByJob[job.id]) void loadRuns(job.id)
-                }}
-              >
-                {runsOpenId === job.id ? '收起运行记录' : '运行记录'}
+              <button className="btn btn-sm" onClick={() => togglePanel(job)}>
+                {panelOpen ? '收起面板' : '任务面板'}
               </button>
               {deletingId === job.id ? (
                 <>
@@ -2365,11 +2509,11 @@ export default function SyncJobsPage({
                 />
               </div>
             </Accordion>
-            <Accordion open={runsOpenId === job.id}>
+            <Accordion open={panelOpen}>
               <div className="accordion">
                 <h3 style={{ margin: '4px 0 0' }}>运行记录</h3>
                 <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
-                  {job.runOn === 'local' ? '本机运行记录。' : 'Agent 上的运行记录。'}
+                  {job.runOn === 'local' ? '本机运行记录。' : 'Agent 上的运行记录。'}点某条在本任务面板查看那次运行。
                 </p>
                 <RunHistory
                   runs={runsByJob[job.id] ?? []}
@@ -2377,11 +2521,14 @@ export default function SyncJobsPage({
                   error={runsError[job.id] ?? null}
                   onRetry={() => void runNow(job)}
                   retryBusy={isJobRunning(job)}
+                  selectedRunId={selectedRunId}
+                  onSelect={(r) => void selectRun(job, r)}
                 />
               </div>
             </Accordion>
           </div>
-        ))
+          )
+        })
       )}
 
       {deletedAgentJobs.length > 0 && (

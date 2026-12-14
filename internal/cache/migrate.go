@@ -553,6 +553,37 @@ var migrations = []string{
 	// upload time + days (deletion may lag a little).
 	`ALTER TABLE image_host_links ADD COLUMN expire_days INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE image_host_links ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`,
+	// v69 (v0.72.39 常驻面板): persisted run detail — the full
+	// JobProgress JSON (phase/counts/log/summary) per run, so a
+	// job card's panel can show the last (or any) run after the
+	// app/Agent restarts, not only while it is live in memory.
+	`CREATE TABLE IF NOT EXISTS run_details (
+		run_id TEXT PRIMARY KEY,
+		job_id TEXT NOT NULL,
+		progress_json TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	// v70 (v0.72.39 扫描快照复用): last scan snapshot + plan per
+	// job with fingerprint + outcome, so restarting a stopped
+	// task within 30 minutes skips the full rescan.
+	`CREATE TABLE IF NOT EXISTS sync_snapshots (
+		job_id TEXT PRIMARY KEY,
+		fingerprint TEXT NOT NULL,
+		plan_json TEXT NOT NULL,
+		src_json TEXT NOT NULL DEFAULT '',
+		dst_json TEXT NOT NULL DEFAULT '',
+		scanned_at TEXT NOT NULL,
+		outcome TEXT NOT NULL DEFAULT ''
+	)`,
+	// v71 (v0.72.39): plan items already completed against the
+	// stored snapshot, filtered out when the plan is reused.
+	`CREATE TABLE IF NOT EXISTS sync_snapshot_done (
+		job_id TEXT NOT NULL,
+		path TEXT NOT NULL,
+		action TEXT NOT NULL,
+		size INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (job_id, path, action, size)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

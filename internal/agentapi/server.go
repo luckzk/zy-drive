@@ -412,6 +412,32 @@ func (s *Server) handleJobSub(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 2 {
 		action = parts[1]
 	}
+	if strings.HasPrefix(action, "runs/") && strings.HasSuffix(action, "/detail") {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		runID := strings.TrimSuffix(strings.TrimPrefix(action, "runs/"), "/detail")
+		s.mu.RLock()
+		db := s.db
+		s.mu.RUnlock()
+		if db == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent store not configured"})
+			return
+		}
+		raw, found, err := db.GetRunDetail(runID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "run detail not found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(raw))
+		return
+	}
 	switch action {
 	case "run":
 		if r.Method != http.MethodPost {

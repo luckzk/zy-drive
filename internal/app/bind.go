@@ -980,6 +980,12 @@ func (s *DesktopService) ListJobRuns(ctx context.Context, jobID string) ([]agent
 	return s.app.ListJobRuns(ctx, jobID)
 }
 
+// GetJobRunDetail returns one historical run's persisted
+// panel detail (v0.72.39), nil for pre-persistence runs.
+func (s *DesktopService) GetJobRunDetail(ctx context.Context, jobID, runID string) (*agentapi.JobProgress, error) {
+	return s.app.GetJobRunDetail(ctx, jobID, runID)
+}
+
 // ExportAgentBundle writes the encrypted config bundle for one
 // Agent (its jobs + the mounts they touch) and returns the file
 // path plus the jobs it had to skip (local-folder jobs).

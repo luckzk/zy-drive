@@ -2225,6 +2225,10 @@ button.music-cover-mini { cursor: pointer; }
 [data-theme='dark'] .run-queue-action { color: #7ee2a0; }
 .run-queue-action.warn { color: var(--amber); }
 .run-prev { margin-top: 12px; font-size: 12px; color: var(--ink-secondary); }
+.run-summary { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+.run-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px 16px; margin-top: 8px; font-size: 13px; }
+.run-failed-list { margin-top: 12px; }
+.run-failed-row { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--border); }
 .run-log-tools { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .run-chip-on { border-color: var(--brand); background: var(--selected); }
 @media (prefers-reduced-motion: reduce) {

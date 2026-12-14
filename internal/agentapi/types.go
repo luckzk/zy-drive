@@ -89,6 +89,14 @@ type RunLogEntry struct {
 	Text string    `json:"text"`
 }
 
+// FailedItem is one failed plan item of a run (v0.72.39), for
+// the finished panel's failure list with retry.
+type FailedItem struct {
+	Path   string `json:"path"`
+	Action string `json:"action"`
+	Error  string `json:"error"`
+}
+
 type JobProgress struct {
 	JobID      string    `json:"jobId"`
 	Running    bool      `json:"running"`
@@ -150,6 +158,11 @@ type JobProgress struct {
 	Queue          []QueueItem     `json:"queue,omitempty"`
 	QueueRemaining int             `json:"queueRemaining,omitempty"`
 	PrevRun        *PrevRunSummary `json:"prevRun,omitempty"`
+	// FailedItems / Skipped (v0.72.39): the finished summary's
+	// failure list (capped, tail kept) and how many items were
+	// skipped as already-identical / excluded / deferred.
+	FailedItems []FailedItem `json:"failedItems,omitempty"`
+	Skipped     int          `json:"skipped,omitempty"`
 }
 
 // AverageSpeedBps is the average transfer speed over an elapsed

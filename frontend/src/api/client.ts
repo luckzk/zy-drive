@@ -439,6 +439,7 @@ export const api = {
   pushTaskBundleToAgent: (jobID: string) => DesktopService.pushTaskBundleToAgent(jobID),
   triggerAgentJob: (jobID: string) => DesktopService.triggerAgentJob(jobID),
   listJobRuns: async (jobID: string) => nonNull(await DesktopService.listJobRuns(jobID)),
+  getJobRunDetail: (jobID: string, runID: string) => DesktopService.getJobRunDetail(jobID, runID),
   // v0.44.0: live progress of every sync job, one call — the
   // sync page polls it every 10s for the "立即同步" running
   // state and the live progress line under a running record.

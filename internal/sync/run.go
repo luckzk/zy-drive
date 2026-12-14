@@ -35,6 +35,10 @@ import (
 // signature for direct callers and assumes an already-confirmed
 // plan (deletes allowed, default gate thresholds).
 type Runner struct {
+	// RunID, when set, is the run record's ID (v0.72.39: the
+	// task wrapper mints it up front so the persisted panel
+	// detail and the run history share one ID).
+	RunID     string
 	Transfers *transfer.Queue
 	// Concurrency is the parallel-copy cap from Settings (V0.9.0:
 	// the engine used to copy strictly one file at a time). Deletes
@@ -137,8 +141,12 @@ func (r *Runner) Execute(ctx context.Context, plan *Plan, src, dst storage.Provi
 // anything executes — no file is copied or deleted.
 func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy DeletePolicy, src, dst storage.Provider, srcMount, dstMount string) (*domain.Run, error) {
 	policy = policy.Normalize()
+	runID := r.RunID
+	if runID == "" {
+		runID = fmt.Sprintf("run-%d", transfer.NowUnixNano())
+	}
 	run := &domain.Run{
-		ID:        fmt.Sprintf("run-%d", transfer.NowUnixNano()),
+		ID:        runID,
 		JobID:     plan.JobID,
 		Status:    domain.RunRunning,
 		StartedAt: transfer.Now(),

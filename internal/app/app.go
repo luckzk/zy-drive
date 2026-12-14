@@ -8,6 +8,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"sort"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/mount"
 	"github.com/luckzk/zy-drive/internal/player"
 	"github.com/luckzk/zy-drive/internal/storage"
+	syncengine "github.com/luckzk/zy-drive/internal/sync"
 	"github.com/luckzk/zy-drive/internal/transfer"
 )
 
@@ -83,7 +85,7 @@ type App struct {
 	// success) so the Agent runner can count succeeded/failed
 	// and keep the most recent error for the card. The desktop
 	// leaves it nil — local runs count into localProgress.
-	SyncResultHook func(jobID string, err error)
+	SyncResultHook func(jobID string, item syncengine.PlanItem, err error)
 	// SyncItemBytesHook, when set (Agent process only,
 	// v0.72.37), receives per-file moved bytes for the panel's
 	// current-file percentage. Desktop nil — localProgress.
@@ -337,6 +339,8 @@ type localLiveProgress struct {
 	// run summary. Paused is read off the job's gate at
 	// snapshot time, not stored here.
 	currentBytes int64
+	failedItems  []agentapi.FailedItem
+	lastPersist  time.Time
 	itemBytes    map[string]int64
 	sampler      agentapi.SpeedSampler
 	queue        agentapi.QueueTracker
@@ -431,7 +435,7 @@ func (a *App) recordLocalBytes(jobID string, n int64) {
 
 // recordLocalResult counts one finished item into a desktop
 // run's live entry (v0.72.35) and keeps the most recent error.
-func (a *App) recordLocalResult(jobID string, err error) {
+func (a *App) recordLocalResult(jobID string, item syncengine.PlanItem, err error) {
 	a.runningMu.Lock()
 	defer a.runningMu.Unlock()
 	p, ok := a.localProgress[jobID]
@@ -441,6 +445,10 @@ func (a *App) recordLocalResult(jobID string, err error) {
 	if err != nil {
 		p.failed++
 		p.lastError = err.Error()
+		p.failedItems = append(p.failedItems, agentapi.FailedItem{Path: item.Path, Action: string(item.Action), Error: err.Error()})
+		if len(p.failedItems) > 200 {
+			p.failedItems = append([]agentapi.FailedItem(nil), p.failedItems[len(p.failedItems)-200:]...)
+		}
 	} else {
 		p.succeeded++
 	}
@@ -473,6 +481,12 @@ func (a *App) clearLocalProgress(jobID string) {
 func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
 	a.runningMu.Lock()
 	defer a.runningMu.Unlock()
+	return a.localProgressSnapshotLocked(jobID)
+}
+
+// localProgressSnapshotLocked is localProgressSnapshot for
+// callers already holding runningMu (detail persistence).
+func (a *App) localProgressSnapshotLocked(jobID string) (agentapi.JobProgress, bool) {
 	p, ok := a.localProgress[jobID]
 	if !ok {
 		return agentapi.JobProgress{}, false
@@ -488,7 +502,12 @@ func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
 		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
-		SpeedBps:       agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		SpeedBps: agentapi.AverageSpeedBps(p.bytesDone, func() time.Duration {
+			if !p.endedAt.IsZero() {
+				return p.endedAt.Sub(p.startedAt)
+			}
+			return time.Since(p.startedAt)
+		}()),
 		Phase:          p.phase,
 		SrcDirs:        p.srcDirs,
 		SrcFiles:       p.srcFiles,
@@ -514,7 +533,35 @@ func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
 		Queue:          queue,
 		QueueRemaining: queueRemaining,
 		PrevRun:        p.prevRun,
+		FailedItems:    append([]agentapi.FailedItem(nil), p.failedItems...),
+		Skipped:        p.sameCount + p.filteredOut,
 	}, true
+}
+
+// persistLocalDetail writes the run's panel detail to the DB
+// (v0.72.39), throttled unless force: the resident panel must
+// survive app restarts, but per-folder log lines must not
+// become per-folder DB writes of a 1000-line JSON.
+func (a *App) persistLocalDetail(jobID string, force bool) {
+	if a.DB == nil {
+		return
+	}
+	a.runningMu.Lock()
+	p, ok := a.localProgress[jobID]
+	if !ok || p.runID == "" {
+		a.runningMu.Unlock()
+		return
+	}
+	if !force && time.Since(p.lastPersist) < 2*time.Second {
+		a.runningMu.Unlock()
+		return
+	}
+	p.lastPersist = time.Now()
+	snap, _ := a.localProgressSnapshotLocked(jobID)
+	a.runningMu.Unlock()
+	if b, err := json.Marshal(snap); err == nil {
+		_ = a.DB.SaveRunDetail(snap.RunID, jobID, string(b))
+	}
 }
 
 // Mount returns the live handle for a mount ID.
