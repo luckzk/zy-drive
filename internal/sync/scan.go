@@ -9,6 +9,7 @@ import (
 	"context"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -50,7 +51,17 @@ type Snapshot struct {
 // Stat an empty folder or an empty bucket (S3 HeadObject misses,
 // then the List probe finds no children), and those roots must
 // still scan to an empty snapshot, not fail.
+// ScanProgress reports cumulative counts as a scan discovers
+// nodes: directories and files seen so far (v0.72.33, the run
+// card's "扫描源端 N 个文件夹 / M 个文件"). Called from scan
+// goroutines — must be goroutine-safe and cheap.
+type ScanProgress func(dirs, files int)
+
 func Scan(ctx context.Context, p storage.Provider, rootRef string) (*Snapshot, error) {
+	return ScanWithProgress(ctx, p, rootRef, nil)
+}
+
+func ScanWithProgress(ctx context.Context, p storage.Provider, rootRef string, progress ScanProgress) (*Snapshot, error) {
 	snap := &Snapshot{Nodes: map[string]domain.Node{}}
 	root := strings.TrimPrefix(rootRef, "local://")
 	root = strings.TrimPrefix(root, "local:")
@@ -67,29 +78,113 @@ func Scan(ctx context.Context, p storage.Provider, rootRef string) (*Snapshot, e
 		nn := node
 		nn.Path = "/" + name
 		snap.Nodes[nn.Path] = nn
+		if progress != nil {
+			progress(0, 1)
+		}
 		return snap, nil
 	}
-	if err := scanInto(ctx, p, rootRef, root, snap, 0); err != nil {
+	if err := scanIntoProgress(ctx, p, rootRef, root, snap, 0, progress); err != nil {
 		return nil, err
 	}
 	return snap, nil
 }
 
+// scanConcurrency bounds how many folder List calls one scan
+// runs at once (v0.72.33). The old walk was serial depth-first:
+// a tree nested many folders deep paid one round-trip per folder
+// in sequence, so the preview of a Copy job into an EMPTY target
+// still crawled — all of the time was the source tree, listed
+// one folder at a time. 8 is deliberately conservative: enough
+// to hide per-folder latency, low enough to stay clear of the
+// providers' rate limits (a 429 mid-scan fails the whole
+// preview, which is worse than a slower scan).
+const scanConcurrency = 8
+
+// scanInto walks ref into snap. Folder listings run
+// concurrently (bounded by scanConcurrency); the snapshot
+// contents and the levels semantics are exactly the serial
+// walk's. The first List error cancels the rest and is the
+// error returned — a partial snapshot is never handed back as
+// complete (Scan drops it on error, as before).
 func scanInto(ctx context.Context, p storage.Provider, ref, root string, snap *Snapshot, levels int) error {
-	children, err := p.List(ctx, ref)
+	return scanIntoProgress(ctx, p, ref, root, snap, levels, nil)
+}
+
+func scanIntoProgress(ctx context.Context, p storage.Provider, ref, root string, snap *Snapshot, levels int, progress ScanProgress) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s := &scanner{
+		progress: progress,
+		p:        p,
+		root:     root,
+		snap:     snap,
+		sem:      make(chan struct{}, scanConcurrency),
+		cancel:   cancel,
+	}
+	s.walk(ctx, ref, levels)
+	s.wg.Wait()
+	if s.err == nil {
+		// A caller-side cancellation can leave walkers that
+		// never listed (blocked on the semaphore): that is a
+		// failed scan, not an empty tree.
+		s.err = ctx.Err()
+	}
+	return s.err
+}
+
+type scanner struct {
+	progress ScanProgress
+	dirs     int
+	files    int
+	p        storage.Provider
+	root     string
+	snap     *Snapshot
+	sem      chan struct{}
+	cancel   context.CancelFunc
+
+	wg  sync.WaitGroup
+	mu  sync.Mutex // guards snap.Nodes and err
+	err error
+}
+
+// walk lists one folder and spawns a goroutine per subfolder.
+// The semaphore is held only around the List call itself, never
+// while waiting for children, so a deep tree cannot deadlock
+// the pool: parents release their slot before their children
+// need one.
+func (s *scanner) walk(ctx context.Context, ref string, levels int) {
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	children, err := s.p.List(ctx, ref)
+	<-s.sem
 	if err != nil {
-		return err
+		s.fail(err)
+		return
 	}
 	for _, n := range children {
 		// Display path relative to the scan root.
 		disp := n.Path
-		if root != "" {
-			rel := strings.Trim(strings.TrimPrefix(strings.Trim(n.Path, "/"), root+"/"), "/")
+		if s.root != "" {
+			rel := strings.Trim(strings.TrimPrefix(strings.Trim(n.Path, "/"), s.root+"/"), "/")
 			disp = "/" + rel
 		}
 		nn := n
 		nn.Path = disp
-		snap.Nodes[disp] = nn
+		s.mu.Lock()
+		s.snap.Nodes[disp] = nn
+		if n.IsDir {
+			s.dirs++
+		} else {
+			s.files++
+		}
+		dirs, files := s.dirs, s.files
+		s.mu.Unlock()
+		if s.progress != nil {
+			s.progress(dirs, files)
+		}
 		// levels caps how deep the walk goes below ref: 1 lists
 		// this level's children only, 2 adds one more level,
 		// <= 0 is unlimited (the old recursive Scan).
@@ -98,12 +193,24 @@ func scanInto(ctx context.Context, p storage.Provider, ref, root string, snap *S
 			if next > 0 {
 				next--
 			}
-			if err := scanInto(ctx, p, n.Ref, root, snap, next); err != nil {
-				return err
-			}
+			s.wg.Add(1)
+			go func(ref string, levels int) {
+				defer s.wg.Done()
+				s.walk(ctx, ref, levels)
+			}(n.Ref, next)
 		}
 	}
-	return nil
+}
+
+// fail records the first error and cancels sibling listings so
+// a doomed scan stops paying round-trips.
+func (s *scanner) fail(err error) {
+	s.mu.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.mu.Unlock()
+	s.cancel()
 }
 
 // DefaultExcludeRules is the default exclude list the new-job

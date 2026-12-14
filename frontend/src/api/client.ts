@@ -253,6 +253,11 @@ export const api = {
   setMountSearchLive: (mountId: string, enabled: boolean) => DesktopService.setMountSearchLive(mountId, enabled),
   previewSync: (job: SyncJob) => DesktopService.previewSync(job),
   runSync: (job: SyncJob, plan: Plan) => DesktopService.runSync(job, plan),
+  // v0.72.33: 开始即建任务（扫描/比对/传输都在任务内），
+  // plan 为刚预览的新鲜计划时复用、null 时任务内自己扫。
+  startSync: (job: SyncJob, plan: Plan | null, requireDeleteConfirm: boolean) =>
+    DesktopService.startSync(job, plan, requireDeleteConfirm),
+  resolveSyncConfirm: (jobId: string, choice: string) => DesktopService.resolveSyncConfirm(jobId, choice),
   // v0.20.0: the effective delete policy for a job (per-job
   // override + global default + gate thresholds), read live for
   // the safety-gate dialog — the frontend never recomputes it.

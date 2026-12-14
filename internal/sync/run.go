@@ -49,6 +49,11 @@ type Runner struct {
 	// called, so existing callers pay nothing.
 	OnItemStart func(runID, path string)
 	OnItemDone  func(runID, path string)
+	// OnItemResult (v0.72.33) fires once per finished item —
+	// copy, conflict or delete — with its error (nil on
+	// success): the run log's per-file lines. Goroutine-safe
+	// receiver required, like OnBytesCopied.
+	OnItemResult func(runID string, item PlanItem, err error)
 	// OnBytesCopied is the byte counter (v0.48.0): called from
 	// the copy writer goroutine with the bytes just read from
 	// the source, chunk by chunk (io.Copy's 32 KiB reads). The
@@ -194,10 +199,16 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 		if err := dst.Delete(ctx, item.Path); err != nil {
 			run.Status = domain.RunFailed
 			run.Error = err.Error()
+			if r.OnItemResult != nil {
+				r.OnItemResult(run.ID, item, err)
+			}
 			return run, fmt.Errorf("sync: delete %s: %w", item.Path, err)
 		}
 		if r.OnItemDone != nil {
 			r.OnItemDone(run.ID, item.Path)
+		}
+		if r.OnItemResult != nil {
+			r.OnItemResult(run.ID, item, nil)
 		}
 	}
 	run.Status = domain.RunCompleted
@@ -279,16 +290,40 @@ func (r *Runner) ensureParentDirs(ctx context.Context, copies []PlanItem, dst st
 		}
 		return ordered[i] < ordered[j]
 	})
-	for _, dir := range ordered {
-		if _, err := dst.Stat(ctx, dir); err == nil {
-			continue
-		} else if !storage.IsNotFound(err) {
-			log.Printf("sync: parent check %s: %v (continuing; Upload will report)", dir, err)
-			continue
+	// Same-depth directories are independent (their parents are
+	// all shallower), so each depth level runs concurrently —
+	// bounded like the scan (v0.72.33). Serial Stat+Mkdir per
+	// directory made starting a Copy into an EMPTY target crawl:
+	// every nested folder paid two sequential round-trips before
+	// the first file moved. Levels stay sequential so a parent
+	// still exists before its children are created.
+	for start := 0; start < len(ordered); {
+		depth := strings.Count(ordered[start], "/")
+		end := start
+		for end < len(ordered) && strings.Count(ordered[end], "/") == depth {
+			end++
 		}
-		if err := dst.Mkdir(ctx, dir); err != nil {
-			log.Printf("sync: create parent dir %s: %v (continuing; Upload will report)", dir, err)
+		sem := make(chan struct{}, scanConcurrency)
+		var wg sync.WaitGroup
+		for _, dir := range ordered[start:end] {
+			wg.Add(1)
+			go func(dir string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if _, err := dst.Stat(ctx, dir); err == nil {
+					return
+				} else if !storage.IsNotFound(err) {
+					log.Printf("sync: parent check %s: %v (continuing; Upload will report)", dir, err)
+					return
+				}
+				if err := dst.Mkdir(ctx, dir); err != nil {
+					log.Printf("sync: create parent dir %s: %v (continuing; Upload will report)", dir, err)
+				}
+			}(dir)
 		}
+		wg.Wait()
+		start = end
 	}
 }
 
@@ -341,6 +376,9 @@ func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src
 	}
 	if err == nil && r.OnItemDone != nil {
 		r.OnItemDone(run.ID, item.Path)
+	}
+	if r.OnItemResult != nil {
+		r.OnItemResult(run.ID, item, err)
 	}
 	return err
 }

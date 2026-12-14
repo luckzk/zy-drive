@@ -731,28 +731,6 @@ export interface IncompleteUploadCleanup {
   failed: string[];
 }
 
-/**
- * JobProgress is GET /api/jobs/:id/progress: the live state of a
- * job's current run, if any (v0.44.0). It is the in-memory progress
- * the runner tracks while a run executes — Done counts finished plan
- * items, Total is the plan size (0 while the plan is still being
- * generated), Current is the most recently started file. When
- * nothing is running, Running is false and the rest is empty: the
- * caller reads finished runs from /runs instead. A run row left
- * behind by a crashed Agent still says "running" in the history
- * (by design — see cache.SaveRun), but it never shows up here,
- * because this endpoint only reports runs live in this process.
- *
- * Bytes (v0.48.0): BytesDone is the bytes read from the source so
- * far, TotalBytes the planned transfer volume (sum of copy-item
- * sizes; 0 while the plan is still being generated), SpeedBps the
- * average speed since StartedAt (bytes / elapsed, not a sliding
- * window — the desktop polls every 10s, so an instantaneous
- * sample would jitter; the average is stable and matches the
- * history card's total-bytes / total-time). Agents older than
- * v0.48.0 leave the three byte fields zero, and the desktop hides
- * the speed line instead of showing 0 B/s.
- */
 export interface JobProgress {
   jobId: string;
   running: boolean;
@@ -764,6 +742,29 @@ export interface JobProgress {
   bytesDone?: number;
   totalBytes?: number;
   speedBps?: number;
+  /**
+   * Phase / counts / log (v0.72.33): the run is a task that
+   * contains scan → compare → transfer, and the card shows
+   * where it is. Phase is one of scanning / comparing /
+   * waiting-confirm / transferring / done / failed /
+   * cancelled ("" from older Agents). Src/Dst counts fill in
+   * during the scan; To* counts land when the compare
+   * finishes. GateTriggered/GateReason/HasDeletes describe a
+   * waiting-confirm pause the UI must resolve.
+   */
+  phase?: string;
+  srcDirs?: number;
+  srcFiles?: number;
+  dstDirs?: number;
+  dstFiles?: number;
+  toUpload?: number;
+  toUpdate?: number;
+  toDelete?: number;
+  hasDeletes?: boolean;
+  gateTriggered?: boolean;
+  gateReason?: string;
+  log?: RunLogEntry[];
+  logTruncated?: number;
 }
 
 /**
@@ -1601,6 +1602,38 @@ export interface RunItem {
 
 /** RunItemAction is what the plan does with one file. */
 export type RunItemAction = "upload" | "update" | "delete" | "conflict" | "skip";
+
+/**
+ * JobProgress is GET /api/jobs/:id/progress: the live state of a
+ * job's current run, if any (v0.44.0). It is the in-memory progress
+ * the runner tracks while a run executes — Done counts finished plan
+ * items, Total is the plan size (0 while the plan is still being
+ * generated), Current is the most recently started file. When
+ * nothing is running, Running is false and the rest is empty: the
+ * caller reads finished runs from /runs instead. A run row left
+ * behind by a crashed Agent still says "running" in the history
+ * (by design — see cache.SaveRun), but it never shows up here,
+ * because this endpoint only reports runs live in this process.
+ *
+ * Bytes (v0.48.0): BytesDone is the bytes read from the source so
+ * far, TotalBytes the planned transfer volume (sum of copy-item
+ * sizes; 0 while the plan is still being generated), SpeedBps the
+ * average speed since StartedAt (bytes / elapsed, not a sliding
+ * window — the desktop polls every 10s, so an instantaneous
+ * sample would jitter; the average is stable and matches the
+ * history card's total-bytes / total-time). Agents older than
+ * v0.48.0 leave the three byte fields zero, and the desktop hides
+ * the speed line instead of showing 0 B/s.
+ * RunLogEntry is one timestamped line of a run's log stream
+ * (v0.72.33, MultCloud-style task detail): phase starts/finishes,
+ * per-file results, errors. The desktop keeps the tail of the
+ * stream in memory for the live card; the finished run record
+ * stays the durable history.
+ */
+export interface RunLogEntry {
+  at: string;
+  text: string;
+}
 
 /** RunOn selects where a job executes. Same sync logic, two executors. */
 export type RunOn = "local" | "server" | "agent";
@@ -2829,6 +2862,12 @@ export const DesktopService = {
    */
   renameNode: bind<[string, string, string], string>("DesktopService.RenameNode", (mountID: string, srcRef: string, newName: string) => [mountID, srcRef, newName]),
   /**
+   * ResolveSyncConfirm answers a task's waiting-confirm pause
+   * (delete gate / unconfirmed deletes): "confirm" /
+   * "non-deletes" / "cancel".
+   */
+  resolveSyncConfirm: bind<[string, string], void>("DesktopService.ResolveSyncConfirm", (jobID: string, choice: string) => [jobID, choice]),
+  /**
    * RestoreTrash restores one trashed item to its original
    * location (v0.32.0). RestoredToRoot reports the fallback: true
    * means the original parent is gone and the item came back to
@@ -2939,6 +2978,13 @@ export const DesktopService = {
    * driver implements storage.Sharer offer this (Caps.SupportsShare).
    */
   shareLink: bind<[string, string], ShareLink>("DesktopService.ShareLink", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * StartSync starts a local job as a background task (v0.72.33):
+   * scan/compare/transfer happen inside the task; the card polls
+   * ListJobProgress for phase + log. plan may be nil (task scans
+   * itself) or a just-previewed plan to reuse.
+   */
+  startSync: bind<[SyncJob | null, Plan | null, boolean], void>("DesktopService.StartSync", (job: SyncJob | null, plan: Plan | null, requireDeleteConfirm: boolean) => [job, plan, requireDeleteConfirm]),
   /**
    * SubmitCloud189SMSCode completes a -133 189 password login with
    * the SMS code. On success the session is held under the loginID

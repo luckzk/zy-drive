@@ -285,6 +285,25 @@ type localLiveProgress struct {
 	current    string
 	bytesDone  int64
 	totalBytes int64
+	// v0.72.33 task detail: phase + scan/compare counts + log
+	// stream + waiting-confirm state. finished keeps the entry
+	// (and its log) readable after the run ends until the next
+	// start replaces it; Running reports !finished.
+	phase         string
+	finished      bool
+	srcDirs       int
+	srcFiles      int
+	dstDirs       int
+	dstFiles      int
+	toUpload      int
+	toUpdate      int
+	toDelete      int
+	hasDeletes    bool
+	gateTriggered bool
+	gateReason    string
+	log           []agentapi.RunLogEntry
+	logTruncated  int
+	confirmCh     chan string
 }
 
 // initLocalProgress creates the live entry for a desktop run
@@ -294,7 +313,19 @@ type localLiveProgress struct {
 func (a *App) initLocalProgress(jobID string, total int, totalBytes int64) {
 	a.runningMu.Lock()
 	defer a.runningMu.Unlock()
-	a.localProgress[jobID] = &localLiveProgress{startedAt: time.Now().UTC(), total: total, totalBytes: totalBytes}
+	if p, ok := a.localProgress[jobID]; ok && !p.finished {
+		// The async task wrapper (v0.72.33) created the entry at
+		// start and has been logging scan/compare into it —
+		// execution only fills in the plan totals, never wipes
+		// the phase/log the card is showing.
+		p.total = total
+		p.totalBytes = totalBytes
+		if p.phase == "" || p.phase == "comparing" || p.phase == "waiting-confirm" {
+			p.phase = "transferring"
+		}
+		return
+	}
+	a.localProgress[jobID] = &localLiveProgress{startedAt: time.Now().UTC(), total: total, totalBytes: totalBytes, phase: "transferring"}
 }
 
 // recordLocalProgress is the desktop-side per-file hook: same
@@ -337,6 +368,14 @@ func (a *App) recordLocalBytes(jobID string, n int64) {
 func (a *App) clearLocalProgress(jobID string) {
 	a.runningMu.Lock()
 	defer a.runningMu.Unlock()
+	if p, ok := a.localProgress[jobID]; ok && len(p.log) > 0 {
+		// Async task (v0.72.33): keep the finished entry so the
+		// card can show the final phase + log; the next start
+		// replaces it. The async wrapper sets the terminal
+		// phase; here we only stop reporting it as running.
+		p.finished = true
+		return
+	}
 	delete(a.localProgress, jobID)
 }
 
@@ -352,11 +391,26 @@ func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
 	if !ok {
 		return agentapi.JobProgress{}, false
 	}
+	logCopy := make([]agentapi.RunLogEntry, len(p.log))
+	copy(logCopy, p.log)
 	return agentapi.JobProgress{
-		JobID: jobID, Running: true, RunID: p.runID, StartedAt: p.startedAt,
+		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
-		SpeedBps: agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		SpeedBps:      agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		Phase:         p.phase,
+		SrcDirs:       p.srcDirs,
+		SrcFiles:      p.srcFiles,
+		DstDirs:       p.dstDirs,
+		DstFiles:      p.dstFiles,
+		ToUpload:      p.toUpload,
+		ToUpdate:      p.toUpdate,
+		ToDelete:      p.toDelete,
+		HasDeletes:    p.hasDeletes,
+		GateTriggered: p.gateTriggered,
+		GateReason:    p.gateReason,
+		Log:           logCopy,
+		LogTruncated:  p.logTruncated,
 	}, true
 }
 

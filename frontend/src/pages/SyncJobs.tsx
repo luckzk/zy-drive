@@ -14,11 +14,11 @@
 // Jobs are persisted in SQLite via listSyncJobs/saveSyncJob. There is
 // no demo data: an empty list is an honest empty state.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ConflictChoice, ConflictDetail, DeletePolicyInfo, Agent, JobProgress, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
+import type { ConflictChoice, ConflictDetail, Agent, JobProgress, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, friendlyErrorOrNull, type SideSel } from '../api/client'
 import { compareLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, newId } from '../lib/format'
-import { Accordion, Skeleton, staggerStyle, useClosing } from '../components/motion'
+import { Accordion, Skeleton, staggerStyle } from '../components/motion'
 import { IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
 import SearchableSelect from '../components/SearchableSelect'
@@ -187,29 +187,6 @@ function planCounts(plan: Plan) {
   return { upload, update, del, conflict }
 }
 
-// stripDeletes mirrors the backend's Plan.WithoutDeletes (§22):
-// every delete item is removed and counted as deferred, the
-// gate flag/reason are kept so the run record still says why the
-// deletes were held back. The original plan is untouched.
-function stripDeletes(plan: Plan): Plan {
-  let deferred = plan.deferredDeleteCount ?? 0
-  const items = plan.items.filter((it) => {
-    if (it.action === 'delete') {
-      deferred++
-      return false
-    }
-    return true
-  })
-  return {
-    ...plan,
-    items,
-    hasDeletes: false,
-    deleteCount: 0,
-    confirmDeletes: false,
-    deletesDeferred: deferred > 0,
-    deferredDeleteCount: deferred,
-  }
-}
 
 function deleteCountOf(plan: Plan): number {
   if (plan.deleteCount > 0) return plan.deleteCount
@@ -492,90 +469,6 @@ function PlanGrid({ items, srcLabel, dstLabel }: { items: PlanItem[]; srcLabel: 
   )
 }
 
-// ---- §22 safety-gate dialog (declarative, three-way choice).
-// Triggered ONLY by plan.gateTriggered — never by hasDeletes.
-// The reason line is the backend's gateReason verbatim: when the
-// target holds few files, a small delete count can trip the gate
-// on percentage, so the dialog must not rephrase it as a count
-// threshold. Agent jobs cannot confirm deletes from here (the
-// Agent re-previews on its side and holds gated deletes) —
-// canConfirmDeletes=false hides that option and says so.
-function DeleteGateDialog({
-  job,
-  plan,
-  canConfirmDeletes,
-  busy,
-  onConfirmDeletes,
-  onSyncNonDeletes,
-  onCancel,
-}: {
-  job: SyncJob
-  plan: Plan
-  canConfirmDeletes: boolean
-  busy: boolean
-  onConfirmDeletes: () => void
-  onSyncNonDeletes: () => void
-  onCancel: () => void
-}) {
-  const [policy, setPolicy] = useState<DeletePolicyInfo | null>(null)
-  const [closing, requestClose] = useClosing(onCancel)
-  useEffect(() => {
-    let live = true
-    api
-      .deletePolicyForJob(job)
-      .then((p) => {
-        if (live) setPolicy(p)
-      })
-      .catch(() => undefined)
-    return () => {
-      live = false
-    }
-    // The policy only depends on the job's id + delete override
-    // (the rest is read live from Settings by the backend); the
-    // caller passes a fresh job object per render, which must
-    // not refetch on every keystroke.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job.id, job.deleteEnabled])
-  return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
-      <div className={`dialog${closing ? ' closing' : ''}`} role="alertdialog" aria-label="删除安全闸" onClick={(e) => e.stopPropagation()}>
-        <h1>删除安全闸已触发</h1>
-        <p style={{ margin: '0 0 8px' }}>
-          本次同步要删除 {deleteCountOf(plan)} 个文件。{plan.gateReason || '删除数量超过了安全闸上限。'}
-        </p>
-        {policy && (
-          <p className="muted" style={{ margin: '0 0 12px', fontSize: 12 }}>
-            删除：
-            {policy.jobOverride == null
-              ? `跟随全局（${policy.globalDefault ? '开' : '关'}）`
-              : policy.jobOverride
-                ? '本任务单独开'
-                : '本任务单独关'}
-            {' · '}上限 {policy.gateMaxCount} 个 / {policy.gateMaxPercent}%
-          </p>
-        )}
-        {!canConfirmDeletes && (
-          <p className="muted" style={{ margin: '0 0 12px' }}>
-            这项任务在 Agent 上跑：删除确认目前只能在本机跑的任务上做。Agent 会先只同步非删除部分，删除暂挂、等确认。
-          </p>
-        )}
-        <div className="dialog-actions">
-          {canConfirmDeletes && (
-            <button className="btn-danger" disabled={busy} onClick={onConfirmDeletes}>
-              确认删除并执行
-            </button>
-          )}
-          <button className="btn" disabled={busy} onClick={onSyncNonDeletes}>
-            只同步非删除部分
-          </button>
-          <button className="btn" disabled={busy} onClick={requestClose}>
-            取消本次同步
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
 
 // Resolve the editor's Agent pick to a concrete id (v0.38.0:
 // the "默认 Agent" empty option is gone, so the select must
@@ -733,7 +626,6 @@ function SyncJobEditor({
 
   // Safety-gate dialog (§22): the plan awaiting the user's
   // three-way choice. Only set when plan.gateTriggered is true.
-  const [gatePlan, setGatePlan] = useState<Plan | null>(null)
 
   // Auto re-compare on any input change (debounced). Only once
   // both sides have a folder picked (DualPane reports picked on
@@ -748,28 +640,44 @@ function SyncJobEditor({
   // keeps the old plan until the new one lands (no clearing on
   // navigation).
   const readyToPreview = !!src.picked && (direction === 'copy' || !!dst.picked)
+  // 预览计划复用（v0.72.33）：计划带指纹（源/目标/方向/比较/
+  // 规则/删除开关）和时间戳。开始时指纹一致且 5 分钟内才复用，
+  // 否则传 null 让任务内自己扫——不再在页面上重扫一遍。序号
+  // 守卫防旧预览晚到覆盖新结果。
+  const planKeyOf = (j: SyncJob) =>
+    JSON.stringify([j.srcMount, j.srcRef, j.dstMount, j.dstRef, j.dstCurrentRef ?? '', j.direction, j.compare, j.exclude ?? [], j.deleteEnabled ?? null])
+  const [planMeta, setPlanMeta] = useState<{ key: string; at: number } | null>(null)
+  const previewSeqRef = useRef(0)
   useEffect(() => {
     if (!readyToPreview) {
       setPlan(null)
+      setPlanMeta(null)
       setPlanLoading(false)
       setPlanError(null)
       return
     }
     setPlanLoading(true)
     setPlanError(null)
+    const seq = ++previewSeqRef.current
+    const job = buildJob()
     const t = setTimeout(() => {
-      previewJob(buildJob())
+      previewJob(job)
         .then((p) => {
+          if (previewSeqRef.current !== seq) return
           setPlan(applyConflictChoices(p))
+          setPlanMeta({ key: planKeyOf(job), at: Date.now() })
           setPlanLoading(false)
         })
         .catch((e) => {
+          if (previewSeqRef.current !== seq) return
           setPlan(null)
+          setPlanMeta(null)
           setPlanError(friendlyError(e))
           setPlanLoading(false)
         })
     }, 600)
     return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buildJob, readyToPreview])
 
   const save = async (): Promise<SyncJob> => {
@@ -791,103 +699,33 @@ function SyncJobEditor({
     }
   }
 
-  // Executes a plan the user has already confirmed (gate /
-  // checkbox / deferred handling all decided by the caller).
-  // The plan is passed through as-is: confirmDeletes and the
-  // per-item conflict choices travel in it, and the engine
-  // re-checks the delete policy at execution time.
-  const executeRun = async (runPlan: Plan) => {
-    const deferred = runPlan.deferredDeleteCount ?? 0
-    const deferredNote = deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''
-    if (effectiveRunOn !== 'local') {
-      // Agent job: push the latest config, then start it there.
-      // The plan was previewed on the desktop (both sides are
-      // readable from here); execution + run record live on the
-      // Agent. A gated plan never reaches here with deletes: the
-      // gate dialog only offers the non-delete part for Agent
-      // jobs, and the Agent itself holds gated deletes too.
-      const saved = await save()
-      await api.triggerAgentJob(saved.id)
-      onSaved(saved)
-      onRan()
-      onToast?.(`已在 Agent 上开始同步。${deferredNote}`)
-      return
-    }
-    const saved = await save()
-    const run = await api.runSync(saved, runPlan)
-    if (!run) throw new Error('同步没有返回运行记录')
-    // Record the outcome on the saved job.
-    const done = { ...saved, lastRunAt: new Date().toISOString(), lastRunOk: run.status !== 'failed' }
-    await api.saveSyncJob(done)
-    onSaved(done)
-    onRan()
-    onToast?.(`已开始同步。${deferredNote}`)
-  }
-
+  // 开始即建任务（v0.72.33，MultCloud 式）：保存后立刻启动
+  // 后台任务并关编辑器，扫描/比对/传输都在任务里，卡片上看
+  // 阶段进度和日志。刚预览的新鲜计划复用（指纹一致、5 分钟
+  // 内），否则任务内自己扫。删除闸/未确认删除在任务里暂停等
+  // 确认（卡片上三选一），语义不变。Agent 任务直接触发，
+  // 它本来就在 Agent 上异步跑、闸门删除由 Agent 暂挂。
   const handleRun = async () => {
     if (guardBlocked()) return
     setBusy(true)
     setError(null)
     try {
-      let currentPlan = plan
-      if (!currentPlan) {
-        currentPlan = await previewJob(buildJob())
-        setPlan(applyConflictChoices(currentPlan))
-      }
-      currentPlan = applyConflictChoices(currentPlan)
-      // §22 gate first: gateTriggered is the only trigger — never
-      // hasDeletes. The dialog decides; nothing runs yet.
-      if (currentPlan.gateTriggered) {
-        setGatePlan(currentPlan)
+      const saved = await save()
+      if (effectiveRunOn !== 'local') {
+        await api.triggerAgentJob(saved.id)
+        onSaved(saved)
+        onRan()
+        onToast?.('已在 Agent 上开始同步，进度见任务卡片。')
         return
       }
-      if (currentPlan.items.length === 0) {
-        // No silent "完成 0/0/0": say what happened instead of
-        // running nothing and recording a hollow "completed".
-        if (currentPlan.deletesDeferred) {
-          onToast?.(`“${name.trim() || '未命名同步任务'}”：${currentPlan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容。`)
-        } else {
-          onToast?.(`“${name.trim() || '未命名同步任务'}”两边已经一致，没有要同步的内容。`)
-        }
-        return
-      }
-      // Gate not tripped + switch on: the existing confirm flow.
-      if (currentPlan.hasDeletes && !confirmDeletes) {
-        throw new Error('这个计划包含删除操作，请先勾选“确认删除”再开始同步。')
-      }
-      await executeRun(currentPlan)
-    } catch (e) {
-      setError(friendlyError(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  // Gate dialog outcomes (§22): confirm = set confirmDeletes and
-  // re-run; non-delete part = strip the deletes and re-run;
-  // cancel = run nothing.
-  const handleGateConfirm = async () => {
-    if (!gatePlan) return
-    const p = { ...gatePlan, confirmDeletes: true }
-    setGatePlan(null)
-    setBusy(true)
-    setError(null)
-    try {
-      await executeRun(p)
-    } catch (e) {
-      setError(friendlyError(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-  const handleGateNonDeletes = async () => {
-    if (!gatePlan) return
-    const p = stripDeletes(gatePlan)
-    setGatePlan(null)
-    setBusy(true)
-    setError(null)
-    try {
-      await executeRun(p)
+      const reusable =
+        plan && planMeta && !planLoading && planMeta.key === planKeyOf(buildJob()) && Date.now() - planMeta.at < 5 * 60 * 1000
+          ? applyConflictChoices(plan)
+          : null
+      await api.startSync(saved, reusable, !confirmDeletes)
+      onSaved(saved)
+      onRan()
+      onToast?.('同步任务已开始，进度和日志见任务卡片。')
     } catch (e) {
       setError(friendlyError(e))
     } finally {
@@ -1395,24 +1233,13 @@ function SyncJobEditor({
             <button className="btn" disabled={busy} title={blockedReason ?? undefined} onClick={() => void handleSave()}>
               {busy ? '保存中…' : '保存任务'}
             </button>
-            <button className="btn-primary" disabled={busy || planLoading} title={blockedReason ?? undefined} onClick={() => void handleRun()}>
-              {busy ? '正在比对并开始…' : initial ? '保存并开始同步' : '创建并开始同步'}
+            <button className="btn-primary" disabled={busy} title={blockedReason ?? undefined} onClick={() => void handleRun()}>
+              {busy ? '正在创建任务…' : initial ? '保存并开始同步' : '创建并开始同步'}
             </button>
           </>
         )}
       </div>
 
-      {gatePlan && (
-        <DeleteGateDialog
-          job={buildJob()}
-          plan={gatePlan}
-          canConfirmDeletes={effectiveRunOn === 'local'}
-          busy={busy}
-          onConfirmDeletes={() => void handleGateConfirm()}
-          onSyncNonDeletes={() => void handleGateNonDeletes()}
-          onCancel={() => setGatePlan(null)}
-        />
-      )}
     </div>
   )
 }
@@ -1422,18 +1249,19 @@ function SyncJobEditor({
 // the source of truth for runs that happened while the desktop
 // was off. ----
 
-// Live progress line (v0.44.0): the poll's in-memory progress
-// for a job's current run, shown above the finished records
-// while it runs. Total is 0 while the Agent is still generating
-// the plan — the line says so instead of showing "0/0".
-//
-// Speed (v0.48.0): bytes and the average speed since start
-// (server-side, stable under the 10s poll — no jittery
-// instantaneous sample), plus ETA while a total is known.
-// Agents older than v0.48.0 leave the byte fields zero and the
-// speed/ETA segments are hidden, not shown as "0 B/s".
-function LiveProgressLine({ progress }: { progress?: JobProgress }) {
-  if (!progress?.running) return null
+// 任务进度面板（v0.72.33，MultCloud 式）：阶段（扫描源/目标
+// 计数 → 比对结果 → 传输进度速度）+ 时间戳日志流 + 删除闸
+// 暂停时的三选一。旧 Agent 无 phase/log 时退回一行进度。
+function RunTaskPanel({
+  progress,
+  job,
+  onResolve,
+}: {
+  progress?: JobProgress
+  job: SyncJob
+  onResolve: (job: SyncJob, choice: string) => void
+}) {
+  if (!progress || (!progress.running && !(progress.log && progress.log.length > 0))) return null
   const bytesDone = progress.bytesDone ?? 0
   const totalBytes = progress.totalBytes ?? 0
   const speed = formatSpeed(progress.speedBps ?? 0)
@@ -1441,16 +1269,70 @@ function LiveProgressLine({ progress }: { progress?: JobProgress }) {
     totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
       ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / (progress.speedBps as number)))
       : ''
+  const phaseText =
+    progress.phase === 'scanning'
+      ? `正在扫描：源端 ${progress.srcDirs ?? 0} 个文件夹 / ${progress.srcFiles ?? 0} 个文件 · 目标端 ${progress.dstDirs ?? 0} 个文件夹 / ${progress.dstFiles ?? 0} 个文件`
+      : progress.phase === 'comparing'
+        ? '正在比对差异…'
+        : progress.phase === 'waiting-confirm'
+          ? '已暂停，等待删除确认'
+          : progress.phase === 'transferring'
+            ? `正在传输：已完成 ${progress.done}/${progress.total} 个${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''}${speed ? ` · 平均 ${speed}` : ''}${eta ? ` · 还剩约 ${eta}` : ''}${progress.current ? `，当前：${progress.current}` : ''}`
+            : progress.phase === 'done'
+              ? '同步完成'
+              : progress.phase === 'failed'
+                ? '同步失败，原因见日志'
+                : progress.phase === 'cancelled'
+                  ? '已取消'
+                  : progress.total > 0
+                    ? `正在同步：已完成 ${progress.done}/${progress.total} 个${progress.current ? `，当前：${progress.current}` : ''}`
+                    : '正在生成同步计划…'
+  const compareLine =
+    (progress.toUpload ?? 0) + (progress.toUpdate ?? 0) + (progress.toDelete ?? 0) > 0
+      ? `比对结果：待上传 ${progress.toUpload ?? 0} · 待更新 ${progress.toUpdate ?? 0} · 待删除 ${progress.toDelete ?? 0}`
+      : ''
+  const log = progress.log ?? []
   return (
-    <p style={{ fontSize: 13, margin: '8px 0 0', color: 'var(--brand)' }}>
-      {progress.total > 0
-        ? `正在同步：已完成 ${progress.done}/${progress.total} 个${
-            totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''
-          }${speed ? ` · 平均 ${speed}` : ''}${eta ? ` · 还剩约 ${eta}` : ''}${
-            progress.current ? `，当前：${progress.current}` : ''
-          }`
-        : '正在生成同步计划…'}
-    </p>
+    <div style={{ marginTop: 8 }}>
+      <p style={{ fontSize: 13, margin: 0, color: progress.phase === 'failed' ? 'var(--danger, #c0392b)' : 'var(--brand)' }}>{phaseText}</p>
+      {compareLine && progress.phase !== 'scanning' && progress.phase !== 'comparing' && (
+        <p className="muted" style={{ fontSize: 12, margin: '2px 0 0' }}>{compareLine}</p>
+      )}
+      {progress.phase === 'waiting-confirm' && (
+        <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 8 }}>
+          <p style={{ margin: '0 0 8px', fontSize: 13 }}>
+            {progress.gateTriggered
+              ? `删除安全闸已触发：本次要删除 ${progress.toDelete ?? 0} 个文件。${progress.gateReason || ''}`
+              : `本次同步要删除 ${progress.toDelete ?? 0} 个文件，请确认。`}
+          </p>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button className="btn-danger" onClick={() => onResolve(job, 'confirm')}>确认删除并执行</button>
+            <button className="btn" onClick={() => onResolve(job, 'non-deletes')}>只同步非删除部分</button>
+            <button className="btn" onClick={() => onResolve(job, 'cancel')}>取消本次同步</button>
+          </div>
+        </div>
+      )}
+      {log.length > 0 && (
+        <details open={progress.running} style={{ marginTop: 8 }}>
+          <summary className="muted" style={{ fontSize: 12, cursor: 'pointer' }}>
+            任务日志（{log.length} 条{(progress.logTruncated ?? 0) > 0 ? `，更早的 ${progress.logTruncated} 条已省略` : ''}）
+          </summary>
+          <div
+            style={{
+              marginTop: 6, maxHeight: 220, overflowY: 'auto', fontSize: 12, lineHeight: 1.7,
+              background: 'var(--surface-muted, rgba(0,0,0,0.04))', borderRadius: 8, padding: '8px 10px',
+              fontFamily: 'ui-monospace, monospace', wordBreak: 'break-all',
+            }}
+          >
+            {log.slice(-200).map((e, i) => (
+              <div key={i}>
+                <span className="muted">{formatTime(e.at)}</span> {e.text}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
   )
 }
 
@@ -1669,7 +1551,6 @@ export default function SyncJobsPage({
   const [globalDeleteDefault, setGlobalDeleteDefault] = useState(false)
   // Safety-gate dialog (§22) for "立即同步": the job + plan
   // awaiting the user's three-way choice.
-  const [gatePending, setGatePending] = useState<{ job: SyncJob; plan: Plan } | null>(null)
   const highlightRef = useRef<Record<string, HTMLDivElement | null>>({})
 
   const load = useCallback(async () => {
@@ -1743,113 +1624,27 @@ export default function SyncJobsPage({
     }, 5000)
   }
 
-  // Executes a confirmed plan for "立即同步" (local jobs only).
-  const doRunNow = async (job: SyncJob, plan: Plan) => {
-    if (runningId === job.id) return // re-entry guard: one run per job at a time
-    setRunningId(job.id)
-    try {
-      const run = await api.runSync(job, plan)
-      if (!run) throw new Error('同步没有返回运行记录')
-      const done = { ...job, lastRunAt: new Date().toISOString(), lastRunOk: run.status !== 'failed' }
-      await api.saveSyncJob(done)
-      setJobs((prev) => prev.map((j) => (j.id === job.id ? done : j)))
-      await loadRuns(job.id)
-      setRunsOpenId(job.id) // the record is visible without hunting for it
-      onRan()
-      onToast?.(`同步任务“${job.name}”已完成。`)
-    } catch (e) {
-      setError(friendlyError(e))
-    } finally {
-      setRunningId(null)
-    }
-  }
-
+  // 立即同步 = 建任务（v0.72.33）：本机任务扫描/比对/传输全在
+  // 后台任务里，卡片看阶段+日志，删除闸在任务里暂停等确认；
+  // Agent 任务直接触发（闸门删除由 Agent 暂挂，语义不变）。
   const runNow = async (job: SyncJob) => {
-    if (runningId === job.id) return // re-entry guard: one run per job at a time
+    if (runningId === job.id) return
     setError(null)
     setRunningId(job.id)
     try {
-      // Preview first (both local and Agent jobs — both sides are
-      // readable from the desktop): the gate and the deferred
-      // deletes are decided here, before anything runs.
-      const plan = await previewJob(job)
-      // §22 gate: gateTriggered is the only trigger — never
-      // hasDeletes. The dialog decides; nothing runs yet. The
-      // switch-off case never reaches here: the preview already
-      // stripped those deletes into deletesDeferred.
-      if (plan.gateTriggered) {
-        setGatePending({ job, plan })
-        return
-      }
-      if (plan.items.length === 0) {
-        // No silent "完成 0/0/0": the plan is empty because the
-        // source is empty or both sides already match — or every
-        // item was a delete held back by the switch. Say which,
-        // instead of running nothing and recording a hollow
-        // "completed".
-        if (plan.deletesDeferred) {
-          onToast?.(`“${job.name}”：${plan.deferredDeleteCount ?? 0} 个删除已暂挂（删除开关未开），没有其他要同步的内容。`)
-        } else {
-          onToast?.(`“${job.name}”两边已经一致，没有要同步的内容。`)
-        }
-        return
-      }
       if (job.runOn !== 'local') {
-        // Agent job: push latest config + start it there. The run
-        // record lives on the Agent; refresh the history below.
-        // A gated plan never reaches here (dialog above); a
-        // deferred plan runs its non-delete part on the Agent.
         await api.triggerAgentJob(job.id)
-        const deferred = plan.deferredDeleteCount ?? 0
-        onToast?.(
-          `已在 Agent 上开始同步“${job.name}”。${deferred > 0 ? `${deferred} 个删除已暂挂（删除开关未开）。` : ''}`,
-        )
-        // The run is now live on the Agent: read its progress
-        // right away (the button stays busy on the poll from
-        // here) and keep the local busy state for a 5s grace —
-        // the Agent saves its run row a moment after the
-        // trigger returns.
+        onToast?.(`已在 Agent 上开始同步“${job.name}”。`)
         await refreshAgentProgress()
         armAgentGrace(job)
         await loadRuns(job.id)
         onRan()
         return
       }
-      await doRunNow(job, plan)
-    } catch (e) {
-      setError(friendlyError(e))
-    } finally {
-      // An armed grace keeps the button busy for its 5s; the
-      // timer clears it. Anything else clears right away.
-      if (!graceTimersRef.current[job.id]) setRunningId(null)
-    }
-  }
-
-  // Gate dialog outcomes (§22) for "立即同步": confirm = set
-  // confirmDeletes and re-run; non-delete part = strip the
-  // deletes and re-run; cancel = run nothing.
-  const handleGateConfirm = async () => {
-    if (!gatePending) return
-    const { job, plan } = gatePending
-    setGatePending(null)
-    // Defensive: the dialog hides this option for Agent jobs
-    // (they cannot confirm deletes from here) — never run an
-    // Agent job through the local runner.
-    if (job.runOn !== 'local') {
-      await handleGateNonDeletesFor(job)
-      return
-    }
-    await doRunNow(job, { ...plan, confirmDeletes: true })
-  }
-  const handleGateNonDeletesFor = async (job: SyncJob) => {
-    setError(null)
-    setRunningId(job.id)
-    try {
-      await api.triggerAgentJob(job.id)
-      onToast?.(`已在 Agent 上开始同步“${job.name}”（只同步非删除部分，删除已暂挂）。`)
+      await api.startSync(job, null, false)
+      onToast?.(`同步任务“${job.name}”已开始，进度和日志见卡片。`)
+      setRunsOpenId(job.id)
       await refreshAgentProgress()
-      armAgentGrace(job)
-      await loadRuns(job.id)
       onRan()
     } catch (e) {
       setError(friendlyError(e))
@@ -1857,15 +1652,15 @@ export default function SyncJobsPage({
       if (!graceTimersRef.current[job.id]) setRunningId(null)
     }
   }
-  const handleGateNonDeletes = async () => {
-    if (!gatePending) return
-    const { job, plan } = gatePending
-    setGatePending(null)
-    if (job.runOn !== 'local') {
-      await handleGateNonDeletesFor(job)
-      return
+
+  // 任务内暂停确认（删除闸/未确认删除）：三选一答给后台任务。
+  const resolveConfirm = async (job: SyncJob, choice: string) => {
+    try {
+      await api.resolveSyncConfirm(job.id, choice)
+      await refreshAgentProgress()
+    } catch (e) {
+      setError(friendlyError(e))
     }
-    await doRunNow(job, stripDeletes(plan))
   }
 
   // Run history, per job, loaded on demand (and refreshed after a run).
@@ -1946,7 +1741,7 @@ export default function SyncJobsPage({
   // user clicks "立即同步" — the poll only reports those runs.)
   useEffect(() => {
     void refreshAgentProgress()
-    const t = window.setInterval(() => void refreshAgentProgress(), 10000)
+    const t = window.setInterval(() => void refreshAgentProgress(), 2000)
     return () => window.clearInterval(t)
   }, [refreshAgentProgress])
 
@@ -2140,7 +1935,7 @@ export default function SyncJobsPage({
             {/* v0.53.0：实时进度移到卡片层（本地运行也走同一条
                 ListJobProgress 通道）；不运行时 LiveProgressLine
                 返回 null，不重复。 */}
-            <LiveProgressLine progress={agentProgress[job.id]} />
+            <RunTaskPanel progress={agentProgress[job.id]} job={job} onResolve={(j, c) => void resolveConfirm(j, c)} />
             <div className="job-actions">
               <button
                 className="btn btn-sm"
@@ -2263,17 +2058,6 @@ export default function SyncJobsPage({
         </div>
       )}
 
-      {gatePending && (
-        <DeleteGateDialog
-          job={gatePending.job}
-          plan={gatePending.plan}
-          canConfirmDeletes={gatePending.job.runOn === 'local'}
-          busy={runningId === gatePending.job.id}
-          onConfirmDeletes={() => void handleGateConfirm()}
-          onSyncNonDeletes={() => void handleGateNonDeletes()}
-          onCancel={() => setGatePending(null)}
-        />
-      )}
     </div>
   )
 }

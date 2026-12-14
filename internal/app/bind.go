@@ -237,6 +237,21 @@ func (s *DesktopService) RunSync(ctx context.Context, job *domain.SyncJob, plan 
 	return s.app.RunJob(ctx, job, plan)
 }
 
+// StartSync starts a local job as a background task (v0.72.33):
+// scan/compare/transfer happen inside the task; the card polls
+// ListJobProgress for phase + log. plan may be nil (task scans
+// itself) or a just-previewed plan to reuse.
+func (s *DesktopService) StartSync(job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm bool) error {
+	return s.app.StartSyncJobAsync(job, plan, requireDeleteConfirm)
+}
+
+// ResolveSyncConfirm answers a task's waiting-confirm pause
+// (delete gate / unconfirmed deletes): "confirm" /
+// "non-deletes" / "cancel".
+func (s *DesktopService) ResolveSyncConfirm(jobID, choice string) error {
+	return s.app.ResolveSyncConfirm(jobID, choice)
+}
+
 // Transfers lists transfers for the bottom queue panel.
 func (s *DesktopService) Transfers() []*domain.Transfer { return s.app.Transfers() }
 

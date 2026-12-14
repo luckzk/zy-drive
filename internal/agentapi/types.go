@@ -78,6 +78,16 @@ type RunResponse struct {
 // history card's total-bytes / total-time). Agents older than
 // v0.48.0 leave the three byte fields zero, and the desktop hides
 // the speed line instead of showing 0 B/s.
+// RunLogEntry is one timestamped line of a run's log stream
+// (v0.72.33, MultCloud-style task detail): phase starts/finishes,
+// per-file results, errors. The desktop keeps the tail of the
+// stream in memory for the live card; the finished run record
+// stays the durable history.
+type RunLogEntry struct {
+	At   time.Time `json:"at"`
+	Text string    `json:"text"`
+}
+
 type JobProgress struct {
 	JobID      string    `json:"jobId"`
 	Running    bool      `json:"running"`
@@ -89,6 +99,27 @@ type JobProgress struct {
 	BytesDone  int64     `json:"bytesDone,omitempty"`
 	TotalBytes int64     `json:"totalBytes,omitempty"`
 	SpeedBps   int64     `json:"speedBps,omitempty"`
+	// Phase / counts / log (v0.72.33): the run is a task that
+	// contains scan → compare → transfer, and the card shows
+	// where it is. Phase is one of scanning / comparing /
+	// waiting-confirm / transferring / done / failed /
+	// cancelled ("" from older Agents). Src/Dst counts fill in
+	// during the scan; To* counts land when the compare
+	// finishes. GateTriggered/GateReason/HasDeletes describe a
+	// waiting-confirm pause the UI must resolve.
+	Phase         string        `json:"phase,omitempty"`
+	SrcDirs       int           `json:"srcDirs,omitempty"`
+	SrcFiles      int           `json:"srcFiles,omitempty"`
+	DstDirs       int           `json:"dstDirs,omitempty"`
+	DstFiles      int           `json:"dstFiles,omitempty"`
+	ToUpload      int           `json:"toUpload,omitempty"`
+	ToUpdate      int           `json:"toUpdate,omitempty"`
+	ToDelete      int           `json:"toDelete,omitempty"`
+	HasDeletes    bool          `json:"hasDeletes,omitempty"`
+	GateTriggered bool          `json:"gateTriggered,omitempty"`
+	GateReason    string        `json:"gateReason,omitempty"`
+	Log           []RunLogEntry `json:"log,omitempty"`
+	LogTruncated  int           `json:"logTruncated,omitempty"`
 }
 
 // AverageSpeedBps is the average transfer speed over an elapsed

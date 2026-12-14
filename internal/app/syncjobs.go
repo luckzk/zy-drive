@@ -62,7 +62,17 @@ func EffectiveDstRef(job *domain.SyncJob) string {
 // the target tree is walked in full. Correctness of the plan
 // wins — Copy never deletes, but a spurious re-upload of every
 // nested file is not a plan the user can trust.
+// PreviewProgress reports scan/compare phases while a plan is
+// built inside a running task (v0.72.33): phase is
+// "scanning-src" / "scanning-dst" / "comparing", dirs/files the
+// cumulative counts for that side. Nil hook = plain preview.
+type PreviewProgress func(phase string, dirs, files int)
+
 func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, error) {
+	return a.PreviewJobWithProgress(ctx, job, nil)
+}
+
+func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, progress PreviewProgress) (*sync.Plan, error) {
 	src, err := a.ProviderFor(job.SrcMount)
 	if err != nil {
 		return nil, err
@@ -82,47 +92,82 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 	// is built on the server.
 	src = a.withSearchIndex(job.SrcMount, src)
 	dst = a.withSearchIndex(job.DstMount, dst)
-	srcSnap, err := sync.Scan(ctx, src, job.SrcRef)
-	if err != nil {
-		return nil, fmt.Errorf("app: preview scan source: %w", err)
-	}
 	// Root kinds decide the file-root semantics. A Stat error means
 	// "not provably a file": folder behaviour is kept, exactly as
 	// Scan does, so a driver that cannot Stat a root changes
-	// nothing. The kinds are read BEFORE the target scan: a
-	// single-file source only needs one targeted Stat on the
-	// target, never a recursive walk of the whole target folder.
+	// nothing. The kinds are read BEFORE the scans: a single-file
+	// source only needs one targeted Stat on the target, never a
+	// recursive walk of the whole target folder.
 	srcRoot, srcErr := src.Stat(ctx, job.SrcRef)
 	dstRoot, dstErr := dst.Stat(ctx, dstRef)
 	srcIsFile := srcErr == nil && !srcRoot.IsDir
 	dstIsFile := dstErr == nil && !dstRoot.IsDir
+	if dstIsFile && !srcIsFile {
+		// A whole folder cannot sync into one file.
+		return nil, fmt.Errorf("app: preview: target %q is a single file but the source is a folder — pick a folder as the target, or a single file as the source", dstRef)
+	}
+	// Both sides scan concurrently (v0.72.33): the serial
+	// source-then-target walk doubled the preview wait on
+	// nested trees, and an empty target still waited for the
+	// whole source tree before its single List even started.
+	// Each Scan bounds its own List concurrency; the two sides
+	// are usually different drives, and same-drive jobs stay
+	// within the same per-scan bound the serial walk's
+	// replacement already accepts.
+	type scanResult struct {
+		snap *sync.Snapshot
+		err  error
+	}
+	srcCh := make(chan scanResult, 1)
+	dstCh := make(chan scanResult, 1)
+	go func() {
+		var hook sync.ScanProgress
+		if progress != nil {
+			hook = func(dirs, files int) { progress("scanning-src", dirs, files) }
+		}
+		snap, err := sync.ScanWithProgress(ctx, src, job.SrcRef, hook)
+		srcCh <- scanResult{snap, err}
+	}()
+	go func() {
+		var snap *sync.Snapshot
+		var err error
+		if srcIsFile && !dstIsFile {
+			// Single file into a folder: the only target path
+			// that can ever matter is DstRef/<source file
+			// name>. One Stat answers it; the rest of the
+			// target folder — however many files it holds —
+			// is not the sync target and must not be listed,
+			// compared, or (Mirror) proposed for deletion.
+			// The name comes from the source root Stat (the
+			// same name Scan seeds the file snapshot with),
+			// so this no longer waits for the source scan.
+			name := path.Base(srcRoot.Name)
+			if name == "" || name == "." || name == "/" {
+				name = path.Base(strings.Trim(job.SrcRef, "/"))
+			}
+			snap, err = sync.ScanTargetForFile(ctx, dst, dstRef, name)
+		} else {
+			var hook sync.ScanProgress
+			if progress != nil {
+				hook = func(dirs, files int) { progress("scanning-dst", dirs, files) }
+			}
+			snap, err = sync.ScanWithProgress(ctx, dst, dstRef, hook)
+		}
+		dstCh <- scanResult{snap, err}
+	}()
+	srcRes, dstRes := <-srcCh, <-dstCh
+	srcSnap, dstSnap := srcRes.snap, dstRes.snap
+	if srcRes.err != nil {
+		return nil, fmt.Errorf("app: preview scan source: %w", srcRes.err)
+	}
+	if dstRes.err != nil {
+		return nil, fmt.Errorf("app: preview scan target: %w", dstRes.err)
+	}
 	if len(srcSnap.Nodes) == 0 && srcIsFile {
 		// Scan seeds a file root whenever Stat sees it, so an
 		// empty snapshot for a file root means the scan itself
 		// could not read it — never silently plan zero items.
 		return nil, fmt.Errorf("app: preview: source %q is a single file but the scan found nothing under it — it may have been deleted, or the drive could not read it; no plan was built", job.SrcRef)
-	}
-	if dstIsFile && !srcIsFile {
-		// A whole folder cannot sync into one file.
-		return nil, fmt.Errorf("app: preview: target %q is a single file but the source is a folder — pick a folder as the target, or a single file as the source", dstRef)
-	}
-	var dstSnap *sync.Snapshot
-	if srcIsFile && !dstIsFile {
-		// Single file into a folder: the only target path that
-		// can ever matter is DstRef/<source file name>. One Stat
-		// answers it; the rest of the target folder — however
-		// many files it holds — is not the sync target and must
-		// not be listed, compared, or (Mirror) proposed for
-		// deletion.
-		dstSnap, err = sync.ScanTargetForFile(ctx, dst, dstRef, singleFileSnapName(srcSnap, job.SrcRef))
-		if err != nil {
-			return nil, fmt.Errorf("app: preview scan target: %w", err)
-		}
-	} else {
-		dstSnap, err = sync.Scan(ctx, dst, dstRef)
-		if err != nil {
-			return nil, fmt.Errorf("app: preview scan target: %w", err)
-		}
 	}
 	if srcIsFile && dstIsFile {
 		// File-to-file: the target file receives the source file's
@@ -143,6 +188,9 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 			}
 		}
 	}
+	if progress != nil {
+		progress("comparing", 0, 0)
+	}
 	switch job.Direction {
 	case domain.DirectionBidirectional:
 		srcChanges := sync.Compare(srcSnap, dstSnap, job.Compare, job.Exclude)
@@ -156,21 +204,6 @@ func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, 
 		plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(dstSnap))
 		return plan, nil
 	}
-}
-
-// singleFileSnapName returns the basename of the one file in a
-// file-root snapshot — the key Scan seeded it with, "/"+name.
-// Falls back to the source ref's basename when the snapshot does
-// not carry exactly one key (defensive; Scan guarantees one, and
-// the empty-snapshot guard above already rejected a file root
-// that scanned to nothing).
-func singleFileSnapName(snap *sync.Snapshot, srcRef string) string {
-	for k := range snap.Nodes {
-		if name := strings.TrimPrefix(k, "/"); name != "" {
-			return name
-		}
-	}
-	return path.Base(strings.Trim(srcRef, "/"))
 }
 
 // countFiles counts the files (not directories) in a snapshot —
@@ -308,6 +341,21 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		runner.OnItemStart = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "start", path) }
 		runner.OnItemDone = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "done", path) }
 		runner.OnBytesCopied = func(runID string, n int64) { a.recordLocalBytes(job.ID, n) }
+		// Per-file log lines for the task card (v0.72.33).
+		runner.OnItemResult = func(runID string, item sync.PlanItem, err error) {
+			action := map[domain.RunItemAction]string{
+				domain.ActionUpload: "上传", domain.ActionUpdate: "更新",
+				domain.ActionDelete: "删除", domain.ActionConflict: "冲突处理",
+			}[item.Action]
+			if action == "" {
+				action = string(item.Action)
+			}
+			if err != nil {
+				a.appendRunLog(job.ID, fmt.Sprintf("%s失败 %s：%v", action, item.Path, err))
+			} else {
+				a.appendRunLog(job.ID, fmt.Sprintf("%s完成 %s", action, item.Path))
+			}
+		}
 	}
 	// The policy is resolved here, at execution time — not taken
 	// from the plan — so a plan built before the switch was turned
