@@ -13,6 +13,13 @@ import (
 // (migrations); V0.1 shipped the table but no code ever wrote to it, so
 // saved jobs could not survive a restart. This closes that gap: the
 // sidebar "已保存的任务" list reads from here.
+//
+// v0.72.41: the upsert itself refuses to erase a real name or the
+// last-run stamp with an empty/placeholder one. v0.72.40 guarded
+// only the desktop SaveSyncJob path; the Agent's storeJob and
+// bundle import write through here directly, so an old client
+// pushing an unnamed job could still wipe the name on the Agent.
+// Guarding at this layer covers every writer atomically.
 func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 	excludeJSON, err := json.Marshal(j.Exclude)
 	if err != nil {
@@ -43,13 +50,19 @@ func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 		 delete_enabled)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			name=excluded.name, src_mount=excluded.src_mount,
+			name=CASE WHEN (trim(excluded.name)='' OR excluded.name='未命名同步任务')
+				AND trim(sync_jobs.name)<>'' AND sync_jobs.name<>'未命名同步任务'
+				THEN sync_jobs.name ELSE excluded.name END,
+			src_mount=excluded.src_mount,
 			src_ref=excluded.src_ref, dst_mount=excluded.dst_mount,
 			dst_ref=excluded.dst_ref, direction=excluded.direction,
 			compare=excluded.compare, exclude_json=excluded.exclude_json,
 			schedule=excluded.schedule, run_on=excluded.run_on,
 			agent_id=excluded.agent_id, enabled=excluded.enabled,
-			last_run_at=excluded.last_run_at, last_run_ok=excluded.last_run_ok,
+			last_run_at=CASE WHEN excluded.last_run_at IS NULL
+				THEN sync_jobs.last_run_at ELSE excluded.last_run_at END,
+			last_run_ok=CASE WHEN excluded.last_run_at IS NULL
+				THEN sync_jobs.last_run_ok ELSE excluded.last_run_ok END,
 			next_run_at=excluded.next_run_at, updated_at=excluded.updated_at,
 			delete_enabled=excluded.delete_enabled`,
 		j.ID, j.Name, j.SrcMount, j.SrcRef, j.DstMount, j.DstRef,

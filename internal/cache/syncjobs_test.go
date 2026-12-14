@@ -132,3 +132,48 @@ func TestUpdateSyncJobIfExistsNeverResurrects(t *testing.T) {
 		t.Fatal("conditional update resurrected a deleted job")
 	}
 }
+
+// TestSaveSyncJobUpsertPreservesNameAndLastRun (v0.72.41): a
+// writer that bypasses the desktop SaveSyncJob guard (Agent
+// storeJob, bundle import) must not erase a real name or the
+// last-run stamp by upserting an empty/placeholder job.
+func TestSaveSyncJobUpsertPreservesNameAndLastRun(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("cache.Open: %v", err)
+	}
+	defer db.Close()
+	ran := time.Date(2026, 12, 14, 6, 0, 0, 0, time.UTC)
+	j := &domain.SyncJob{ID: "job-1", Name: "AiGo2OD", SrcMount: "m1",
+		DstMount: "m2", Direction: domain.DirectionCopy,
+		Compare: domain.CompareSizeTime, RunOn: domain.RunOnAgent,
+		Enabled: true, LastRunAt: &ran, LastRunOK: true}
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	for _, name := range []string{"", "  ", "未命名同步任务"} {
+		stale := *j
+		stale.Name = name
+		stale.LastRunAt = nil
+		stale.LastRunOK = false
+		if err := db.SaveSyncJob(&stale); err != nil {
+			t.Fatalf("SaveSyncJob(%q): %v", name, err)
+		}
+		got, err := db.GetSyncJob("job-1")
+		if err != nil {
+			t.Fatalf("GetSyncJob: %v", err)
+		}
+		if got.Name != "AiGo2OD" || got.LastRunAt == nil || !got.LastRunOK {
+			t.Fatalf("upsert with name %q erased fields: %+v", name, got)
+		}
+	}
+	// A real rename still sticks.
+	j.Name = "AiGo2OD 新名"
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatalf("SaveSyncJob rename: %v", err)
+	}
+	got, _ := db.GetSyncJob("job-1")
+	if got.Name != "AiGo2OD 新名" {
+		t.Fatalf("rename did not stick: %+v", got)
+	}
+}
