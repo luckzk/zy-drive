@@ -1265,7 +1265,11 @@ function RunTaskPanel({
   onControl,
   onRetry,
   retryBusy,
+  view = 'overview',
 }: {
+  // v0.72.44 层级重排：详情三页签，概览/日志分开渲染，
+  // 同一份 progress 数据、同一面板语义，只拆展示层。
+  view?: 'overview' | 'log'
   progress?: JobProgress
   job: SyncJob
   mounts: Mount[]
@@ -1276,20 +1280,14 @@ function RunTaskPanel({
   retryBusy?: boolean
 }) {
   const logRef = useRef<HTMLDivElement>(null)
-  const [logOpen, setLogOpen] = useState<boolean | null>(null)
   const [logFilter, setLogFilter] = useState<'all' | 'fail' | 'phase'>('all')
   const [confirmCancel, setConfirmCancel] = useState(false)
-  // 面板关闭/收起（v0.72.38）：按 runId 记，结束后关掉卡片
-  // 恢复简洁，运行中收起只留一行进度；新一轮 runId 不同，
-  // 面板自动重新展开，不会被上一轮的关闭状态吞掉。
-  const [collapsedRun, setCollapsedRun] = useState<string | null>(null)
   const logLen = progress?.log?.length ?? 0
   const running = progress?.running ?? false
   useEffect(() => {
     const el = logRef.current
     if (el && running) el.scrollTop = el.scrollHeight
   }, [logLen, running])
-  const runKey = progress?.runId || progress?.startedAt || ''
   // 连不上 Agent（v0.72.43 数据分工）：Agent 是执行真相，桌面
   // 不拿旧副本冒充实时——unavailable 时明确标注，以下字段至多
   // 是本次会话上次看到的状态（observedAt），不是实时进度。
@@ -1444,22 +1442,6 @@ function RunTaskPanel({
     : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|等待)/.test(text) ? 'run-log-phase'
     : /完成/.test(text) ? 'run-log-ok'
     : ''
-  if (!unavailable && progress.running && collapsedRun === runKey && phase !== 'waiting-confirm') {
-    return (
-      <div className="run-panel run-panel-collapsed">
-        <span className="run-phase-badge">
-          <span className="run-live-dot" />
-          {phaseText}
-        </span>
-        <span className="run-collapsed-summary">
-          {showBar ? `文件 ${progress.done}/${progress.total} · ${percent}%` : `已扫描源端 ${progress.srcFiles ?? 0} · 目标端 ${progress.dstFiles ?? 0} 个文件`}
-          {speed ? ` · ${speed}` : ''}
-          {progress.current ? ` · ${truncateRunPath(progress.current)}` : ''}
-        </span>
-        <button className="btn btn-sm" onClick={() => setCollapsedRun(null)}>展开</button>
-      </div>
-    )
-  }
   return (
     <div className="run-panel">
       <div className="run-panel-head">
@@ -1485,12 +1467,11 @@ function RunTaskPanel({
               )}
             </>
           )}
-          {!unavailable && progress.running && phase !== 'waiting-confirm' && (
-            <button className="btn btn-sm" onClick={() => setCollapsedRun(runKey)}>收起</button>
-          )}
           {showBar && <span className="run-percent">{percent}%</span>}
         </span>
       </div>
+      {view === 'overview' && (
+      <>
       <div className="run-route">
         <span className="run-route-side">
           {srcSide.mount && <BrandLogo provider={srcSide.mount.provider} endpointHost={srcSide.mount.endpointHost} size={18} />}
@@ -1503,6 +1484,8 @@ function RunTaskPanel({
         </span>
       </div>
       <div className="run-settings">{settingsSummary}</div>
+      </>
+      )}
       {unavailable && (
         <div className="error-box" style={{ marginTop: 8 }}>
           {progress.unavailableReason || '连不上 Agent，拿不到实时状态。'}
@@ -1511,7 +1494,7 @@ function RunTaskPanel({
             : '本次打开还没拿到过它的状态；Agent 上的任务不受桌面影响，连上后自动刷新。'}
         </div>
       )}
-      {oldAgent ? (
+      {view === 'overview' && (oldAgent ? (
         <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
           Agent 版本较旧，没有阶段与日志信息；更新服务器上的 Agent 后这里会显示完整进度。
         </p>
@@ -1602,8 +1585,8 @@ function RunTaskPanel({
             </div>
           )}
         </>
-      )}
-      {!progress.running && progress.phase && (
+      ))}
+      {view === 'overview' && !progress.running && progress.phase && (
         <div className="run-summary">
           <div className="run-stat-label">本次汇总</div>
           <div className="run-summary-grid">
@@ -1637,7 +1620,7 @@ function RunTaskPanel({
           )}
         </div>
       )}
-      {progress.lastError && (
+      {view === 'overview' && progress.lastError && (
         <p className="run-last-error">
           最近错误：{friendlyErrorOrNull(progress.lastError) ?? progress.lastError}
         </p>
@@ -1656,15 +1639,11 @@ function RunTaskPanel({
           </div>
         </div>
       )}
-      {log.length > 0 && (
-        <details
-          className="run-log-details"
-          open={logOpen ?? progress.running}
-          onToggle={(e) => setLogOpen((e.target as HTMLDetailsElement).open)}
-        >
-          <summary>
+      {view === 'log' && (log.length > 0 ? (
+        <div className="run-log-details">
+          <div className="run-stat-label">
             任务日志（{log.length} 条{(progress.logTruncated ?? 0) > 0 ? `，更早的 ${progress.logTruncated} 条已省略` : ''}）
-          </summary>
+          </div>
           <div className="run-log-tools">
             {(['all', 'fail', 'phase'] as const).map((f) => (
               <button
@@ -1678,7 +1657,7 @@ function RunTaskPanel({
             <span style={{ flex: 1 }} />
             <button className="btn btn-sm" onClick={exportLog}>导出日志</button>
           </div>
-          <div ref={logRef} className="run-log">
+          <div ref={logRef} className="run-log run-log-tall">
             {filteredLog.length === 0 && <div className="muted">没有符合筛选的日志。</div>}
             {filteredLog.slice(-200).map((e, i) => (
               <div key={i} className={`run-log-line ${logClass(e.text)}`}>
@@ -1687,8 +1666,10 @@ function RunTaskPanel({
               </div>
             ))}
           </div>
-        </details>
-      )}
+        </div>
+      ) : (
+        <p className="muted" style={{ fontSize: 13, margin: '8px 0 0' }}>这次运行还没有日志。</p>
+      ))}
     </div>
   )
 }
@@ -2081,7 +2062,8 @@ export default function SyncJobsPage({
     try {
       if (job.runOn !== 'local') {
         await api.triggerAgentJob(job.id)
-        setPanelOpenByJob((prev) => ({ ...prev, [job.id]: true }))
+        setSelectedJobId(job.id)
+        setTabByJob((prev) => ({ ...prev, [job.id]: 'overview' }))
         setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))
         onToast?.(`已在 Agent 上开始同步“${job.name}”。`)
         await refreshAgentProgress()
@@ -2091,8 +2073,9 @@ export default function SyncJobsPage({
         return
       }
       await api.startSync(job, null, false)
-      onToast?.(`同步任务“${job.name}”已开始，进度和日志见卡片。`)
-      setPanelOpenByJob((prev) => ({ ...prev, [job.id]: true }))
+      onToast?.(`同步任务“${job.name}”已开始，进度和日志见右侧详情面板。`)
+      setSelectedJobId(job.id)
+        setTabByJob((prev) => ({ ...prev, [job.id]: 'overview' }))
       setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))
       await refreshAgentProgress()
       onRan()
@@ -2130,34 +2113,26 @@ export default function SyncJobsPage({
     }
   }
 
-  // 每任务常驻面板（v0.72.39）：一个任务一个面板，展开状态/
-  // 选中记录/历史详情都按 jobId 各记各的，不全局共用。
-  const [panelOpenByJob, setPanelOpenByJob] = useState<Record<string, boolean>>(() => {
-    try { return JSON.parse(localStorage.getItem('zydrive.syncPanelOpen') ?? '{}') as Record<string, boolean> } catch { return {} }
+  // 一任务一面板（v0.72.39）+ 层级重排（v0.72.44）：
+  // 左侧紧凑任务列表点选，右侧详情面板只展示选中任务，
+  // 页签（概览/日志/运行记录）按 jobId 各记各的。
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(() => {
+    try { return localStorage.getItem('zydrive.syncSelectedJob') } catch { return null }
   })
   useEffect(() => {
-    try { localStorage.setItem('zydrive.syncPanelOpen', JSON.stringify(panelOpenByJob)) } catch { /* ignore */ }
-  }, [panelOpenByJob])
+    try {
+      if (selectedJobId) localStorage.setItem('zydrive.syncSelectedJob', selectedJobId)
+    } catch { /* ignore */ }
+  }, [selectedJobId])
+  const selectedJobRef = useRef<string | null>(null)
+  selectedJobRef.current = selectedJobId
+  const [tabByJob, setTabByJob] = useState<Record<string, 'overview' | 'log' | 'runs'>>({})
+  const [deletedOpen, setDeletedOpen] = useState(false)
   const [selectedRunByJob, setSelectedRunByJob] = useState<Record<string, string | null>>({})
   const [detailByKey, setDetailByKey] = useState<Record<string, JobProgress | null>>({})
-  const panelOpenRef = useRef<Record<string, boolean>>({})
-  panelOpenRef.current = panelOpenByJob
-  const togglePanel = (job: SyncJob) => {
-    const open = !panelOpenByJob[job.id]
-    setPanelOpenByJob((prev) => ({ ...prev, [job.id]: open }))
-    if (open) void loadRuns(job.id)
-  }
-  const selectRun = async (job: SyncJob, r: RunResponse) => {
-    setSelectedRunByJob((prev) => ({ ...prev, [job.id]: r.run.id }))
-    const key = `${job.id}/${r.run.id}`
-    // 每次打开都重新拉（v0.72.43）：Agent 任务详情以 Agent 为准，
-    // 不用前端缓存的旧详情冒充当前状态。
-    try {
-      const detail = await api.getJobRunDetail(job.id, r.run.id)
-      setDetailByKey((prev) => ({ ...prev, [key]: detail }))
-    } catch {
-      setDetailByKey((prev) => ({ ...prev, [key]: null }))
-    }
+  const selectJob = (job: SyncJob) => {
+    setSelectedJobId(job.id)
+    void loadRuns(job.id)
   }
   const [runsByJob, setRunsByJob] = useState<Record<string, RunResponse[]>>({})
   const [runsLoadingId, setRunsLoadingId] = useState<string | null>(null)
@@ -2193,16 +2168,32 @@ export default function SyncJobsPage({
     }
   }, [])
 
-  const restoredPanelRef = useRef<Set<string>>(new Set())
+  const selectRun = async (job: SyncJob, r: RunResponse) => {
+    setSelectedRunByJob((prev) => ({ ...prev, [job.id]: r.run.id }))
+    const key = `${job.id}/${r.run.id}`
+    // 每次打开都重新拉（v0.72.43）：Agent 任务详情以 Agent 为准，
+    // 不用前端缓存的旧详情冒充当前状态。
+    try {
+      const detail = await api.getJobRunDetail(job.id, r.run.id)
+      setDetailByKey((prev) => ({ ...prev, [key]: detail }))
+    } catch {
+      setDetailByKey((prev) => ({ ...prev, [key]: null }))
+    }
+    // 点记录切回概览看那次运行（v0.72.44）。
+    setTabByJob((prev) => ({ ...prev, [job.id]: 'overview' }))
+  }
+
+  // 选中任务（或默认第一个）打开即拉运行记录，详情面板
+  // 默认展示最近一次运行。
+  const loadedRunsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
-    for (const job of jobs) {
-      if (panelOpenByJob[job.id] && !restoredPanelRef.current.has(job.id)) {
-        restoredPanelRef.current.add(job.id)
-        void loadRuns(job.id)
-      }
+    const target = jobs.find((j) => j.id === selectedJobId) ?? jobs[0]
+    if (target && !loadedRunsRef.current.has(target.id)) {
+      loadedRunsRef.current.add(target.id)
+      void loadRuns(target.id)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobs])
+  }, [jobs, selectedJobId])
 
   // Quiet reload for job.done / job.failed events (v0.22.0):
   // same listing, no page skeleton — a background completion
@@ -2236,21 +2227,16 @@ export default function SyncJobsPage({
       const prev = agentProgressRef.current
       agentProgressRef.current = next
       setAgentProgress(next)
-      // 运行中/刚结束的任务面板保持展开（常驻面板不消失）。
+      // 还没选任务时，默认选中正在跑的那个（不抢用户已选的）。
       const runningIds = list.filter((p) => p.running && !p.unavailable).map((p) => p.jobId)
-      if (runningIds.length > 0) {
-        setPanelOpenByJob((cur) => {
-          const nextOpen = { ...cur }
-          let changed = false
-          for (const id of runningIds) if (!nextOpen[id]) { nextOpen[id] = true; changed = true }
-          return changed ? nextOpen : cur
-        })
+      if (runningIds.length > 0 && !selectedJobRef.current) {
+        setSelectedJobId(runningIds[0])
       }
       let ended = false
       for (const id of Object.keys(prev)) {
         if (prev[id]?.running && !prev[id]?.unavailable && next[id] && !next[id].running && !next[id].unavailable) {
           ended = true
-          if (panelOpenRef.current[id]) void loadRuns(id)
+          if (selectedJobRef.current === id) void loadRuns(id)
         }
       }
       if (ended) {
@@ -2305,12 +2291,12 @@ export default function SyncJobsPage({
         const job = jobs.find((j) => j.id === ev.jobId)
         if (!job || runningId === job.id) return
         void loadQuiet()
-        if (panelOpenRef.current[job.id]) void loadRuns(job.id)
+        if (selectedJobRef.current === job.id) void loadRuns(job.id)
         onRan()
         onToast?.(
           ev.type === 'job.done'
             ? `同步任务“${job.name}”已完成。`
-            : `同步任务“${job.name}”失败了，原因见下方运行记录。`,
+            : `同步任务“${job.name}”失败了，原因见详情面板的运行记录。`,
           ev.type === 'job.failed' ? 'error' : undefined,
         )
       })
@@ -2444,9 +2430,10 @@ export default function SyncJobsPage({
           <p>点右上角“创建同步任务”，左右各选一个文件夹，就能开始同步。也能指定 Agent 跑，桌面关掉也跑。</p>
         </div>
       ) : (
-        jobs.map((job, ji) => {
+        (() => {
+          const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0]
           const live = agentProgress[job.id]
-          const panelOpen = panelOpenByJob[job.id] || live?.running === true
+          const tab = tabByJob[job.id] ?? 'overview'
           const selectedRunId = selectedRunByJob[job.id] ?? null
           const selectedRun = selectedRunId ? (runsByJob[job.id] ?? []).find((r) => r.run.id === selectedRunId) : undefined
           const selectedDetail = selectedRunId ? detailByKey[`${job.id}/${selectedRunId}`] : undefined
@@ -2460,163 +2447,237 @@ export default function SyncJobsPage({
                 ? live
                 : (latestDetail ?? (latestRun ? synthesizeDetail(job, latestRun) : live))
           const hasPanelData = !!panelProgress && (!!panelProgress.phase || (panelProgress.log?.length ?? 0) > 0 || panelProgress.running || panelProgress.unavailable === true)
+          const runningCount = jobs.filter((j) => isJobRunning(j)).length
           return (
-          <div
-            key={job.id}
-            ref={(el) => {
-              highlightRef.current[job.id] = el
-            }}
-            className={`job-card stagger-item${highlightId === job.id ? ' highlight' : ''}`}
-            style={staggerStyle(ji)}
-          >
-            <div className="job-title" style={{ cursor: 'pointer' }} title="点开本任务面板" onClick={() => togglePanel(job)}>
-              {job.name}{' '}
-              {/* v0.53.0：运行状态 pill（Demo v8 卡片同款）。 */}
-              {job.enabled === false ? (
-                <span className="badge badge-amber">已暂停</span>
-              ) : (
-                <span className="badge badge-green">运行正常</span>
-              )}
-            </div>
-            <div className="job-meta">
-              {srcLabel(job)} → {dstLabel(job)}
-              {' · '}定时：{scheduleLabel(job.schedule)}
-              {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
-              {/* v0.72.10: 下次运行（后端调度器已算好，有才显示；
-                  暂停的任务不显示，避免误导）。 */}
-              {job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
-            </div>
-            {/* v0.53.0：实时进度移到卡片层（本地运行也走同一条
-                ListJobProgress 通道）；不运行时 LiveProgressLine
-                返回 null，不重复。 */}
-            {panelOpen && (
-              <>
-                {selectedRunId && !live?.running && (
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '8px 0 0' }}>
-                    <span className="muted" style={{ fontSize: 12 }}>正在看历史运行{selectedRun ? `（${formatTime(selectedRun.run.startedAt)}）` : ''}</span>
-                    <button className="btn btn-sm" onClick={() => setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))}>
-                      回到最近一次
-                    </button>
+          <div className="sync-layout">
+            {/* 第一层：紧凑任务列表，只留名称/源→目标/状态/主操作 */}
+            <div className="sync-list">
+              <div className="sync-list-head">
+                <span>全部任务 {jobs.length}</span>
+                {runningCount > 0 && <span className="badge badge-green">{runningCount} 个运行中</span>}
+              </div>
+              {jobs.map((j, ji) => {
+                const p = agentProgress[j.id]
+                const pct =
+                  p && p.total > 0 ? Math.min(100, Math.floor((p.done / p.total) * 100)) : null
+                return (
+                  <div
+                    key={j.id}
+                    ref={(el) => {
+                      highlightRef.current[j.id] = el
+                    }}
+                    className={`sync-list-item stagger-item${j.id === job.id ? ' selected' : ''}${highlightId === j.id ? ' highlight' : ''}`}
+                    style={staggerStyle(ji)}
+                    onClick={() => selectJob(j)}
+                    title="点开本任务详情"
+                  >
+                    <div className="sync-list-title">
+                      <span className="sync-list-name">{j.name}</span>
+                      {j.enabled === false ? (
+                        <span className="badge badge-amber">已暂停</span>
+                      ) : isJobRunning(j) ? (
+                        <span className="badge badge-green">运行中</span>
+                      ) : (
+                        <span className="badge badge-green">运行正常</span>
+                      )}
+                    </div>
+                    <div className="sync-list-route">
+                      {srcLabel(j)} → {dstLabel(j)}
+                    </div>
+                    <div className="sync-list-meta">
+                      定时：{scheduleLabel(j.schedule)}
+                      {j.lastRunAt ? ` · 上次 ${formatTime(j.lastRunAt)}${j.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
+                    </div>
+                    {isJobRunning(j) && pct != null && (
+                      <div className="run-bar run-bar-sm">
+                        <div className="run-bar-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                    )}
+                    <div className="sync-list-actions">
+                      <button
+                        className="btn-primary btn-sm"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void runNow(j)
+                        }}
+                        disabled={isJobRunning(j) || j.enabled === false}
+                        title={j.enabled === false ? '任务已暂停，恢复后才能同步' : undefined}
+                      >
+                        {isJobRunning(j) ? '运行中…' : '立即同步'}
+                      </button>
+                    </div>
                   </div>
-                )}
-                {hasPanelData ? (
-                  <RunTaskPanel
-                    progress={panelProgress}
-                    job={job}
+                )
+              })}
+            </div>
+
+            {/* 第二层：选中任务的详情面板（一任务一面板） */}
+            <div className="sync-detail">
+              <div className="sync-detail-head">
+                <div style={{ minWidth: 0 }}>
+                  <div className="job-title">
+                    {job.name}{' '}
+                    {job.enabled === false ? (
+                      <span className="badge badge-amber">已暂停</span>
+                    ) : (
+                      <span className="badge badge-green">运行正常</span>
+                    )}
+                  </div>
+                  <div className="job-meta">
+                    {srcLabel(job)} → {dstLabel(job)}
+                    {' · '}定时：{scheduleLabel(job.schedule)}
+                    {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
+                    {job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
+                  </div>
+                </div>
+                <span style={{ flex: 1 }} />
+                <div className="job-actions" style={{ marginTop: 0 }}>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => setExpandedId(expandedId === job.id ? null : job.id)}
+                  >
+                    {expandedId === job.id ? '收起双栏' : '在双栏中打开'}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={togglingId === job.id}
+                    onClick={() => void toggleEnabled(job)}
+                  >
+                    {togglingId === job.id ? '保存中…' : job.enabled === false ? '恢复' : '暂停'}
+                  </button>
+                  <button
+                    className="btn-primary btn-sm"
+                    onClick={() => void runNow(job)}
+                    disabled={isJobRunning(job) || job.enabled === false}
+                    title={job.enabled === false ? '任务已暂停，恢复后才能同步' : undefined}
+                  >
+                    {isJobRunning(job) ? '运行中…' : '立即同步'}
+                  </button>
+                  {deletingId === job.id ? (
+                    <>
+                      {job.runOn !== 'local' && (
+                        <span style={{ fontSize: 12, color: 'var(--danger)' }}>
+                          注意：删了本机这条，Agent 上还会继续定时跑。
+                        </span>
+                      )}
+                      <button className="btn-danger btn-sm" onClick={() => void deleteJob(job)}>
+                        确认删除？
+                      </button>
+                      <button className="btn btn-sm" onClick={() => setDeletingId(null)}>
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button className="icon-btn" title="删除" aria-label="删除" onClick={() => setDeletingId(job.id)}>
+                      <IconTrash size={18} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <Accordion open={expandedId === job.id}>
+                <div className="accordion">
+                  <SyncJobEditor
+                    key={job.id}
+                    initial={job}
                     mounts={mounts}
                     agents={agents}
-                    onResolve={(j, c) => void resolveConfirm(j, c)}
-                    onControl={(j, a) => void controlJob(j, a)}
+                    defaultCompare={defaultCompare}
+                    globalDeleteDefault={globalDeleteDefault}
+                    onSaved={afterSaved}
+                    onBatchSaved={afterBatchSaved}
+                    onCancel={() => setExpandedId(null)}
+                    onRan={onRan}
+                    onToast={onToast}
+                  />
+                </div>
+              </Accordion>
+
+              {/* 第三层：概览 / 日志 / 运行记录三页签 */}
+              <div className="sync-tabs" role="tablist">
+                {(
+                  [
+                    ['overview', '概览'],
+                    ['log', '日志'],
+                    ['runs', '运行记录'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    role="tab"
+                    aria-selected={tab === key}
+                    className={`sync-tab${tab === key ? ' on' : ''}`}
+                    onClick={() => {
+                      setTabByJob((prev) => ({ ...prev, [job.id]: key }))
+                      if (key === 'runs') void loadRuns(job.id)
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {selectedRunId && !live?.running && tab !== 'runs' && (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '10px 0 0' }}>
+                  <span className="muted" style={{ fontSize: 12 }}>正在看历史运行{selectedRun ? `（${formatTime(selectedRun.run.startedAt)}）` : ''}</span>
+                  <button className="btn btn-sm" onClick={() => setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))}>
+                    回到最近一次
+                  </button>
+                </div>
+              )}
+
+              {tab === 'runs' ? (
+                <div>
+                  <p className="muted" style={{ fontSize: 12, margin: '10px 0 0' }}>
+                    {job.runOn === 'local' ? '本机运行记录。' : 'Agent 上的运行记录。'}点某条切到概览查看那次运行。
+                  </p>
+                  <RunHistory
+                    runs={runsByJob[job.id] ?? []}
+                    loading={runsLoadingId === job.id}
+                    error={runsError[job.id] ?? null}
                     onRetry={() => void runNow(job)}
                     retryBusy={isJobRunning(job)}
+                    selectedRunId={selectedRunId}
+                    onSelect={(r) => void selectRun(job, r)}
                   />
-                ) : (
-                  <div className="run-panel">
-                    <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>
-                      {runsLoadingId === job.id ? '正在拉最近一次运行…' : '这个任务还没跑过，跑起来后这里会显示扫描、比对、传输进度和完整日志。'}
-                    </p>
-                    <button className="btn-primary btn-sm" disabled={isJobRunning(job) || job.enabled === false} onClick={() => void runNow(job)}>
-                      立即同步
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-            <div className="job-actions">
-              <button
-                className="btn btn-sm"
-                onClick={() => setExpandedId(expandedId === job.id ? null : job.id)}
-              >
-                {expandedId === job.id ? '收起双栏' : '在双栏中打开'}
-              </button>
-              {/* v0.54.0：删“预览差异”——它与“在双栏中打开”只是展
-                  开同一个编辑器，编辑器已展开时点它毫无可见变化，
-                  像死按钮（清单漏网项，现补进本批）。 */}
-              {/* v0.53.0：暂停/恢复按钮。已暂停时“立即同步”禁
-                  用（title 说清原因）。 */}
-              <button
-                className="btn btn-sm"
-                disabled={togglingId === job.id}
-                onClick={() => void toggleEnabled(job)}
-              >
-                {togglingId === job.id ? '保存中…' : job.enabled === false ? '恢复' : '暂停'}
-              </button>
-              <button
-                className="btn-primary btn-sm"
-                onClick={() => void runNow(job)}
-                disabled={isJobRunning(job) || job.enabled === false}
-                title={job.enabled === false ? '任务已暂停，恢复后才能同步' : undefined}
-              >
-                {isJobRunning(job) ? '运行中…' : '立即同步'}
-              </button>
-              <button className="btn btn-sm" onClick={() => togglePanel(job)}>
-                {panelOpen ? '收起面板' : '任务面板'}
-              </button>
-              {deletingId === job.id ? (
-                <>
-                  {/* v0.53.0：删除确认态先写清 Agent 上的后果，
-                      Toast 只作重复提醒（见 deleteJob）。 */}
-                  {job.runOn !== 'local' && (
-                    <span style={{ fontSize: 12, color: 'var(--danger)' }}>
-                      注意：删了本机这条，Agent 上还会继续定时跑。
-                    </span>
-                  )}
-                  <button className="btn-danger btn-sm" onClick={() => void deleteJob(job)}>
-                    确认删除？
-                  </button>
-                  <button className="btn btn-sm" onClick={() => setDeletingId(null)}>
-                    取消
-                  </button>
-                </>
-              ) : (
-                <button className="icon-btn" title="删除" aria-label="删除" onClick={() => setDeletingId(job.id)}>
-                  <IconTrash size={18} />
-                </button>
-              )}
-            </div>
-            <Accordion open={expandedId === job.id}>
-              <div className="accordion">
-                <SyncJobEditor
-                  key={job.id}
-                  initial={job}
+                </div>
+              ) : hasPanelData ? (
+                <RunTaskPanel
+                  progress={panelProgress}
+                  job={job}
                   mounts={mounts}
                   agents={agents}
-                  defaultCompare={defaultCompare}
-                  globalDeleteDefault={globalDeleteDefault}
-                  onSaved={afterSaved}
-                  onBatchSaved={afterBatchSaved}
-                  onCancel={() => setExpandedId(null)}
-                  onRan={onRan}
-                  onToast={onToast}
-                />
-              </div>
-            </Accordion>
-            <Accordion open={panelOpen}>
-              <div className="accordion">
-                <h3 style={{ margin: '4px 0 0' }}>运行记录</h3>
-                <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
-                  {job.runOn === 'local' ? '本机运行记录。' : 'Agent 上的运行记录。'}点某条在本任务面板查看那次运行。
-                </p>
-                <RunHistory
-                  runs={runsByJob[job.id] ?? []}
-                  loading={runsLoadingId === job.id}
-                  error={runsError[job.id] ?? null}
+                  view={tab}
+                  onResolve={(j, c) => void resolveConfirm(j, c)}
+                  onControl={(j, a) => void controlJob(j, a)}
                   onRetry={() => void runNow(job)}
                   retryBusy={isJobRunning(job)}
-                  selectedRunId={selectedRunId}
-                  onSelect={(r) => void selectRun(job, r)}
                 />
-              </div>
-            </Accordion>
+              ) : (
+                <div className="run-panel">
+                  <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>
+                    {runsLoadingId === job.id ? '正在拉最近一次运行…' : '这个任务还没跑过，跑起来后这里会显示扫描、比对、传输进度和完整日志。'}
+                  </p>
+                  <button className="btn-primary btn-sm" disabled={isJobRunning(job) || job.enabled === false} onClick={() => void runNow(job)}>
+                    立即同步
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
           )
-        })
+        })()
       )}
 
       {deletedAgentJobs.length > 0 && (
-        <div style={{ marginTop: 24 }}>
-          <h2 style={{ fontSize: 15, margin: '0 0 4px' }}>已删除的 Agent 任务</h2>
-          <p className="muted" style={{ fontSize: 12, margin: '0 0 8px' }}>
+        <div className="sync-deleted">
+          <button className="sync-deleted-head" onClick={() => setDeletedOpen((v) => !v)} aria-expanded={deletedOpen}>
+            <span>{deletedOpen ? '▾' : '▸'} 已删除的 Agent 任务（{deletedAgentJobs.length}）</span>
+            <span className="muted" style={{ fontSize: 12 }}>本机已删、Agent 上还在跑，点开看清理命令</span>
+          </button>
+          {deletedOpen && (
+          <>
+          <p className="muted" style={{ fontSize: 12, margin: '8px 0' }}>
             下面这些任务已从本机删除，但桌面还没有远程删除通道，它们在 Agent 上还会继续定时跑、继续写运行记录。
             去服务器上跑对应的删除命令才能停掉；清掉后点“已清理”从这里移除。
           </p>
@@ -2637,6 +2698,8 @@ export default function SyncJobsPage({
               </div>
             </div>
           ))}
+          </>
+          )}
         </div>
       )}
 

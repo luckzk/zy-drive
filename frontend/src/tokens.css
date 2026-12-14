@@ -2235,3 +2235,69 @@ button.music-cover-mini { cursor: pointer; }
   .run-live-dot, .run-bar.indeterminate .run-bar-fill { animation: none; }
   .run-bar-fill { transition: none; }
 }
+
+/* ---- 同步任务页层级重排（v0.72.44，bento/dashboard 式）----
+   第一层紧凑任务列表（左）+ 第二层选中任务详情（右）+
+   第三层概览/日志/运行记录页签；窄屏上下堆叠。
+   已删除 Agent 任务收进底部折叠区。 */
+.sync-layout {
+  display: grid; gap: 16px; align-items: start;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+}
+@media (max-width: 980px) {
+  .sync-layout { grid-template-columns: minmax(0, 1fr); }
+}
+.sync-list { display: grid; gap: 10px; }
+.sync-list-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 13px; color: var(--ink-secondary); padding: 2px 2px 0;
+}
+.sync-list-item {
+  border: 1px solid var(--border); border-radius: 16px;
+  padding: 14px; background: var(--paper); cursor: pointer;
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
+}
+.sync-list-item:hover { border-color: var(--brand); }
+.sync-list-item.selected {
+  border-color: var(--brand); background: var(--selected);
+  box-shadow: 0 0 0 1px var(--brand);
+}
+.sync-list-item.highlight { box-shadow: 0 0 0 2px var(--brand); }
+.sync-list-title { display: flex; align-items: center; gap: 8px; }
+.sync-list-name {
+  font-size: 15px; color: var(--ink); flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sync-list-route {
+  margin-top: 6px; font-size: 13px; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sync-list-meta { margin-top: 3px; font-size: 12px; color: var(--ink-secondary); }
+.sync-list-item .run-bar { margin-top: 10px; }
+.sync-list-actions { display: flex; gap: 8px; margin-top: 10px; }
+.sync-detail {
+  border: 1px solid var(--border); border-radius: 16px;
+  padding: 16px; background: var(--paper); min-width: 0;
+}
+.sync-detail-head { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.sync-detail .job-title { font-size: 17px; color: var(--ink); }
+.sync-detail .job-meta { font-size: 13px; color: var(--ink-secondary); margin-top: 4px; }
+.sync-tabs {
+  display: flex; gap: 4px; margin-top: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.sync-tab {
+  border: none; background: transparent; cursor: pointer;
+  padding: 8px 16px; font-size: 14px; color: var(--ink-secondary);
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.sync-tab:hover { color: var(--ink); }
+.sync-tab.on { color: var(--ink); border-bottom-color: var(--brand); }
+.run-log-tall { max-height: 520px; }
+.sync-deleted { margin-top: 24px; }
+.sync-deleted-head {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 10px 14px; background: var(--card); cursor: pointer;
+  font-size: 14px; color: var(--ink); text-align: left;
+}
