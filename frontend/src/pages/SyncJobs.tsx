@@ -2046,6 +2046,8 @@ export default function SyncJobsPage({
     try {
       if (job.runOn !== 'local') {
         await api.triggerAgentJob(job.id)
+        setPanelOpenByJob((prev) => ({ ...prev, [job.id]: true }))
+        setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))
         onToast?.(`已在 Agent 上开始同步“${job.name}”。`)
         await refreshAgentProgress()
         armAgentGrace(job)
@@ -2095,7 +2097,12 @@ export default function SyncJobsPage({
 
   // 每任务常驻面板（v0.72.39）：一个任务一个面板，展开状态/
   // 选中记录/历史详情都按 jobId 各记各的，不全局共用。
-  const [panelOpenByJob, setPanelOpenByJob] = useState<Record<string, boolean>>({})
+  const [panelOpenByJob, setPanelOpenByJob] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem('zydrive.syncPanelOpen') ?? '{}') as Record<string, boolean> } catch { return {} }
+  })
+  useEffect(() => {
+    try { localStorage.setItem('zydrive.syncPanelOpen', JSON.stringify(panelOpenByJob)) } catch { /* ignore */ }
+  }, [panelOpenByJob])
   const [selectedRunByJob, setSelectedRunByJob] = useState<Record<string, string | null>>({})
   const [detailByKey, setDetailByKey] = useState<Record<string, JobProgress | null>>({})
   const panelOpenRef = useRef<Record<string, boolean>>({})
@@ -2103,7 +2110,7 @@ export default function SyncJobsPage({
   const togglePanel = (job: SyncJob) => {
     const open = !panelOpenByJob[job.id]
     setPanelOpenByJob((prev) => ({ ...prev, [job.id]: open }))
-    if (open && !runsByJob[job.id]) void loadRuns(job.id)
+    if (open) void loadRuns(job.id)
   }
   const selectRun = async (job: SyncJob, r: RunResponse) => {
     setSelectedRunByJob((prev) => ({ ...prev, [job.id]: r.run.id }))
@@ -2124,6 +2131,21 @@ export default function SyncJobsPage({
     try {
       const runs = await api.listJobRuns(jobId)
       setRunsByJob((prev) => ({ ...prev, [jobId]: runs }))
+      // v0.72.40: 打开面板默认看最近一次运行——live 详情缺失
+      // （旧运行/重启后）时拉最近一次的持久化详情，没有就由
+      // 渲染层用运行记录合成，不再误报「还没跑过」。
+      const latest = runs[0]
+      if (latest) {
+        const key = `${jobId}/${latest.run.id}`
+        setDetailByKey((prev) => {
+          if (key in prev) return prev
+          void api.getJobRunDetail(jobId, latest.run.id)
+            .then((detail) => setDetailByKey((cur) => ({ ...cur, [key]: detail })))
+            .catch(() => setDetailByKey((cur) => ({ ...cur, [key]: null })))
+          return prev
+        })
+      }
+      return runs
       setRunsError((prev) => {
         const next = { ...prev }
         delete next[jobId]
@@ -2131,10 +2153,22 @@ export default function SyncJobsPage({
       })
     } catch (e) {
       setRunsError((prev) => ({ ...prev, [jobId]: friendlyError(e) }))
+      return []
     } finally {
       setRunsLoadingId(null)
     }
   }, [])
+
+  const restoredPanelRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    for (const job of jobs) {
+      if (panelOpenByJob[job.id] && !restoredPanelRef.current.has(job.id)) {
+        restoredPanelRef.current.add(job.id)
+        void loadRuns(job.id)
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobs])
 
   // Quiet reload for job.done / job.failed events (v0.22.0):
   // same listing, no page skeleton — a background completion
@@ -2373,10 +2407,15 @@ export default function SyncJobsPage({
           const selectedRunId = selectedRunByJob[job.id] ?? null
           const selectedRun = selectedRunId ? (runsByJob[job.id] ?? []).find((r) => r.run.id === selectedRunId) : undefined
           const selectedDetail = selectedRunId ? detailByKey[`${job.id}/${selectedRunId}`] : undefined
+          const latestRun = (runsByJob[job.id] ?? [])[0]
+          const latestDetail = latestRun ? detailByKey[`${job.id}/${latestRun.run.id}`] : undefined
+          const liveHasData = !!live && (!!live.phase || (live.log?.length ?? 0) > 0 || live.running)
           const panelProgress =
             selectedRunId && !live?.running
               ? (selectedDetail ?? (selectedRun ? synthesizeDetail(job, selectedRun) : undefined))
-              : live
+              : liveHasData
+                ? live
+                : (latestDetail ?? (latestRun ? synthesizeDetail(job, latestRun) : live))
           const hasPanelData = !!panelProgress && (!!panelProgress.phase || (panelProgress.log?.length ?? 0) > 0 || panelProgress.running)
           return (
           <div
@@ -2431,7 +2470,7 @@ export default function SyncJobsPage({
                 ) : (
                   <div className="run-panel">
                     <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>
-                      这个任务还没跑过，跑起来后这里会显示扫描、比对、传输进度和完整日志。
+                      {runsLoadingId === job.id ? '正在拉最近一次运行…' : '这个任务还没跑过，跑起来后这里会显示扫描、比对、传输进度和完整日志。'}
                     </p>
                     <button className="btn-primary btn-sm" disabled={isJobRunning(job) || job.enabled === false} onClick={() => void runNow(job)}>
                       立即同步

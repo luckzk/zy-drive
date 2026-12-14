@@ -587,6 +587,23 @@ func (a *App) SaveSyncJob(job *domain.SyncJob) (*domain.SyncJob, error) {
 		job.CreatedAt = now
 	}
 	job.UpdatedAt = now
+	// v0.72.40: 保存不许把已有任务名/上次运行抹掉——编辑器
+	// 或旧客户端带着空名/未命名/空 lastRun 保存时，保留库里
+	// 的原值（用户实测 AiGo2OD 变「未命名同步任务」）。
+	if a.DB != nil && job.ID != "" {
+		if existing, err := a.DB.GetSyncJob(job.ID); err == nil && existing != nil {
+			if (strings.TrimSpace(job.Name) == "" || job.Name == "未命名同步任务") && existing.Name != "" && existing.Name != "未命名同步任务" {
+				job.Name = existing.Name
+			}
+			if job.LastRunAt == nil && existing.LastRunAt != nil {
+				job.LastRunAt = existing.LastRunAt
+				job.LastRunOK = existing.LastRunOK
+			}
+			if job.CreatedAt.IsZero() {
+				job.CreatedAt = existing.CreatedAt
+			}
+		}
+	}
 	if job.Compare == "" {
 		job.Compare = domain.CompareSizeTime
 	}
