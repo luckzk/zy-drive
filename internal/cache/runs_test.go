@@ -79,3 +79,62 @@ func TestRunsRoundTrip(t *testing.T) {
 		t.Fatalf("items after delete = %d, %v, want 0", len(items), err)
 	}
 }
+
+// TestMarkInterruptedRuns (v0.72.38): startup cleanup rewrites
+// stock running/pending rows (left by a restarted Agent) to
+// interrupted with the human reason, and leaves finished rows —
+// including their error — untouched. Idempotent: a second call
+// corrects nothing.
+func TestMarkInterruptedRuns(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "runs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	ended := now.Add(-time.Hour)
+	seed := []*domain.Run{
+		{ID: "stuck-running", JobID: "job-1", Status: domain.RunRunning, StartedAt: now.Add(-2 * time.Hour)},
+		{ID: "stuck-pending", JobID: "job-1", Status: domain.RunPending, StartedAt: now.Add(-90 * time.Minute)},
+		{ID: "done", JobID: "job-1", Status: domain.RunCompleted, StartedAt: now.Add(-3 * time.Hour), EndedAt: &ended},
+		{ID: "failed", JobID: "job-1", Status: domain.RunFailed, StartedAt: now.Add(-4 * time.Hour), EndedAt: &ended, Error: "boom"},
+	}
+	for _, r := range seed {
+		if err := db.SaveRun(r); err != nil {
+			t.Fatalf("SaveRun(%s): %v", r.ID, err)
+		}
+	}
+	n, err := db.MarkInterruptedRuns("Agent 重启中断：测试原因。", now)
+	if err != nil {
+		t.Fatalf("MarkInterruptedRuns: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("corrected = %d, want 2", n)
+	}
+	runs, err := db.ListRuns("job-1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]*domain.Run{}
+	for _, r := range runs {
+		byID[r.ID] = r
+	}
+	for _, id := range []string{"stuck-running", "stuck-pending"} {
+		r := byID[id]
+		if r.Status != domain.RunInterrupted {
+			t.Errorf("%s status = %q, want interrupted", id, r.Status)
+		}
+		if r.Error != "Agent 重启中断：测试原因。" {
+			t.Errorf("%s error = %q, want the human reason", id, r.Error)
+		}
+		if r.EndedAt == nil || !r.EndedAt.Equal(now) {
+			t.Errorf("%s EndedAt = %v, want %v", id, r.EndedAt, now)
+		}
+	}
+	if byID["done"].Status != domain.RunCompleted || byID["failed"].Status != domain.RunFailed || byID["failed"].Error != "boom" {
+		t.Errorf("finished rows touched: done=%+v failed=%+v", byID["done"], byID["failed"])
+	}
+	if n, err := db.MarkInterruptedRuns("again", now); err != nil || n != 0 {
+		t.Errorf("second call = %d, %v; want 0, nil", n, err)
+	}
+}

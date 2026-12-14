@@ -16,9 +16,36 @@ import (
 // desktop reads it back — a run record is the proof a scheduled job
 // actually ran, and it survives restarts on both sides.
 
+// MarkInterruptedRuns rewrites every leftover running/pending
+// run to interrupted (v0.72.38). Called once at process startup
+// (Agent server / desktop main — never from CLI subcommands,
+// which may run beside a live server): at that point no run of
+// this process is in flight yet, so any row still saying
+// "running" belongs to a previous life that died or was
+// restarted mid-run (the 2026-12-14 Agent binary swap left two
+// records stuck at 运行中 forever). Covers stock rows from
+// before this fix too, since it matches on status alone.
+// ended_at is stamped with the discovery time; an existing
+// error is kept, otherwise reason (human words) fills it.
+// Returns how many rows were corrected.
+func (db *DB) MarkInterruptedRuns(reason string, now time.Time) (int64, error) {
+	res, err := db.SQL.Exec(`UPDATE runs
+		SET status = ?, ended_at = COALESCE(ended_at, ?),
+			error = CASE WHEN error = '' THEN ? ELSE error END
+		WHERE status IN (?, ?)`,
+		string(domain.RunInterrupted), now.UTC().Format(time.RFC3339), reason,
+		string(domain.RunRunning), string(domain.RunPending))
+	if err != nil {
+		return 0, fmt.Errorf("cache: mark interrupted runs: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // SaveRun upserts one run row. The runner calls it when a run
-// starts (status running) and again when it ends (completed/failed),
-// so a crashed run stays visible as "running" with its start time.
+// starts (status running) and again when it ends (completed/failed);
+// a crashed run stays "running" only until the next startup's
+// MarkInterruptedRuns rewrites it to interrupted.
 func (db *DB) SaveRun(r *domain.Run) error {
 	planJSON := "{}"
 	if r.Plan != nil {
