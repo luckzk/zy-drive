@@ -26,7 +26,8 @@ import { isMyGo } from 'mygo-runtime'
 import type { Mount, Node } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { formatSize } from '../lib/format'
-import { Skeleton, staggerStyle } from './motion'
+import { Skeleton, staggerStyle, useClosing } from './motion'
+import { nameRuleHint, validateName } from '../lib/nameRules'
 import { FileTypeIcon, OpenedFolderIcon } from './icons'
 import SearchableSelect from './SearchableSelect'
 
@@ -100,6 +101,13 @@ export default function DualPane({
   const [nodes, setNodes] = useState<Node[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // 新建文件夹（v0.72.31）：在当前浏览目录下建，弹窗与
+  // FileBrowser 同款；建好刷新本栏并选中新文件夹。
+  const [newFolderOpen, setNewFolderOpen] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+  const [newFolderError, setNewFolderError] = useState<string | null>(null)
+  const [newFolderBusy, setNewFolderBusy] = useState(false)
+  const [newFolderClosing, requestNewFolderClose, resetNewFolderClose] = useClosing(() => setNewFolderOpen(false))
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
 
@@ -123,14 +131,17 @@ export default function DualPane({
         ? `本地 ${selectedRef.replace(/^local:\/\//, '')}`
         : `${browsedPath} / ${selectedName}`
 
-  const load = useCallback(async (mountId: string, ref: string) => {
+  const load = useCallback(async (mountId: string, ref: string): Promise<Node[]> => {
     setLoading(true)
     setError(null)
     try {
-      setNodes(await api.browse(mountId, ref))
+      const list = await api.browse(mountId, ref)
+      setNodes(list)
+      return list
     } catch (e) {
       setNodes([])
       setError(friendlyError(e))
+      return []
     } finally {
       setLoading(false)
     }
@@ -306,6 +317,45 @@ export default function DualPane({
     }
   }
 
+  // 新建文件夹（v0.72.31）：名字拼到当前目录 ref 上调
+  // api.mkdir，与 FileBrowser/UploadTargetDialog 同一拼法；
+  // 本地栏走 'local' 伪挂载，ref 是 local:// 绝对路径。
+  // 建好刷新本栏，并按名字找到新行直接选中作同步根目录
+  // （id 型网盘刷新后的行 ref 与拼出的路径不同，按名找）。
+  const handleNewFolderConfirm = async () => {
+    if (newFolderBusy) return
+    const name = newFolderName.trim().replace(/^\/+|\/+$/g, '')
+    const nameErr = validateName(name, mount?.caps)
+    if (nameErr) {
+      setNewFolderError(nameErr)
+      return
+    }
+    const target =
+      endpoint === 'local'
+        ? `local://${localAbs === '/' ? `/${name}` : `${localAbs}/${name}`}`
+        : currentRef
+          ? `${currentRef}/${name}`
+          : name
+    setNewFolderBusy(true)
+    setNewFolderError(null)
+    try {
+      await api.mkdir(endpoint, target)
+      requestNewFolderClose()
+      setNewFolderName('')
+      const list = await load(endpoint, currentRef)
+      const created = list.find((n) => n.isDir && n.name === name)
+      if (created) {
+        setSelectedRef(rowRefOf(created))
+        setMulti([])
+        lastAnchorRef.current = rowRefOf(created)
+      }
+    } catch (e) {
+      setNewFolderError(friendlyError(e))
+    } finally {
+      setNewFolderBusy(false)
+    }
+  }
+
   const parentAbs = localAbs === '/' ? null : localAbs.slice(0, localAbs.lastIndexOf('/')) || '/'
 
   return (
@@ -399,6 +449,16 @@ export default function DualPane({
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
         <button className="btn btn-sm" disabled={nodes.length === 0} onClick={toggleAllPage} aria-pressed={allPageSelected}>
           {allPageSelected ? '取消全选' : '全选本页'}
+        </button>
+        <button
+          className="btn btn-sm"
+          onClick={() => {
+            resetNewFolderClose()
+            setNewFolderError(null)
+            setNewFolderOpen(true)
+          }}
+        >
+          新建文件夹
         </button>
         <span className="muted" style={{ fontSize: 12 }}>
           单击选中一行，按住 Ctrl 或 Cmd 点多选，Shift 连选；文件夹包含其下全部内容
@@ -502,6 +562,39 @@ export default function DualPane({
           用当前文件夹
         </button>
       </div>
+
+      {newFolderOpen && (
+        <div className={`dialog-backdrop${newFolderClosing ? ' closing' : ''}`} onClick={requestNewFolderClose}>
+          <div className={`dialog${newFolderClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+            <h1>新建文件夹</h1>
+            <p className="muted" style={{ margin: '0 0 12px', wordBreak: 'break-all' }}>
+              在{browsedPath}里新建，建好自动选中它。
+            </p>
+            <input
+              autoFocus
+              className="input"
+              value={newFolderName}
+              onChange={(e) => {
+                setNewFolderName(e.target.value)
+                setNewFolderError(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleNewFolderConfirm()
+              }}
+              placeholder="文件夹名（不能含 /）"
+              aria-label="文件夹名"
+            />
+            {nameRuleHint(mount?.caps) && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>{nameRuleHint(mount?.caps)}</p>}
+            {newFolderError && <div className="error-box" style={{ marginTop: 8 }}>{newFolderError}</div>}
+            <div className="dialog-actions">
+              <button className="btn" onClick={requestNewFolderClose}>取消</button>
+              <button className="btn-primary" disabled={newFolderBusy || newFolderName.trim().length === 0} onClick={() => void handleNewFolderConfirm()}>
+                {newFolderBusy ? '新建中…' : '确定'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
