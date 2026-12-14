@@ -113,7 +113,7 @@ type JobProgress struct {
 	// contains scan → compare → transfer, and the card shows
 	// where it is. Phase is one of scanning / comparing /
 	// waiting-confirm / transferring / done / failed /
-	// cancelled ("" from older Agents). Src/Dst counts fill in
+	// cancelled / interrupted ("" from older Agents). Src/Dst counts fill in
 	// during the scan; To* counts land when the compare
 	// finishes. GateTriggered/GateReason/HasDeletes describe a
 	// waiting-confirm pause the UI must resolve.
@@ -163,6 +163,52 @@ type JobProgress struct {
 	// skipped as already-identical / excluded / deferred.
 	FailedItems []FailedItem `json:"failedItems,omitempty"`
 	Skipped     int          `json:"skipped,omitempty"`
+}
+
+// ReconcileWithRun makes a persisted progress detail agree with
+// its run record (v0.72.42). Detail JSON is written while a run
+// is in flight (phase "scanning", Running=true, EndedAt zero);
+// when the process dies mid-run, startup cleanup marks the run
+// interrupted but the stored detail still reads as a live scan
+// with a zero end time — the panel showed 正在扫描 / 已用时 0 秒 /
+// 结束 1-01-01 for a run that had already ended. The run record
+// is the source of truth for how a run ended: a terminal status
+// forces Running/Paused/gate off, maps Phase to the terminal
+// phase, and fills EndedAt (and LastError) from the record.
+// A still-running record leaves the detail untouched.
+func (p *JobProgress) ReconcileWithRun(run *domain.Run) {
+	if p == nil || run == nil {
+		return
+	}
+	var phase string
+	switch run.Status {
+	case domain.RunCompleted:
+		phase = "done"
+	case domain.RunFailed:
+		phase = "failed"
+	case domain.RunCancelled:
+		phase = "cancelled"
+	case domain.RunInterrupted:
+		phase = "interrupted"
+	default:
+		return // pending/running: live detail stands
+	}
+	p.Running = false
+	p.Paused = false
+	p.GateTriggered = false
+	p.Phase = phase
+	if p.StartedAt.IsZero() {
+		p.StartedAt = run.StartedAt
+	}
+	if run.EndedAt != nil && !run.EndedAt.IsZero() {
+		p.EndedAt = *run.EndedAt
+	}
+	if p.LastError == "" && run.Error != "" {
+		p.LastError = run.Error
+	}
+	if p.SpeedBps == 0 && p.BytesDone > 0 && !p.EndedAt.IsZero() {
+		p.SpeedBps = AverageSpeedBps(p.BytesDone, p.EndedAt.Sub(p.StartedAt))
+	}
 }
 
 // AverageSpeedBps is the average transfer speed over an elapsed

@@ -434,6 +434,18 @@ func (s *Server) handleJobSub(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "run detail not found"})
 			return
 		}
+		// Reconcile against the run record (v0.72.42): a detail
+		// persisted mid-run must not replay as still scanning
+		// after the run ended/interrupted.
+		var prog JobProgress
+		if json.Unmarshal([]byte(raw), &prog) == nil {
+			prog.Running = false
+			if run, ok, err := db.GetRun(runID); err == nil && ok {
+				prog.ReconcileWithRun(run)
+			}
+			writeJSON(w, http.StatusOK, prog)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(raw))
 		return

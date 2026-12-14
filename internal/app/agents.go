@@ -606,6 +606,10 @@ func (a *App) latestPersistedDetail(jobID string) (agentapi.JobProgress, bool) {
 		return agentapi.JobProgress{}, false
 	}
 	p.Running = false
+	// Run record wins over a mid-run detail (v0.72.42).
+	if run, ok, err := a.DB.GetRun(p.RunID); err == nil && ok {
+		p.ReconcileWithRun(run)
+	}
 	return p, true
 }
 
@@ -637,6 +641,9 @@ func (a *App) GetJobRunDetail(ctx context.Context, jobID, runID string) (*agenta
 			return nil, err
 		}
 		p.Running = false
+		if run, ok, err := a.DB.GetRun(runID); err == nil && ok {
+			p.ReconcileWithRun(run)
+		}
 		return &p, nil
 	}
 	ag, err := a.AgentForJob(job)

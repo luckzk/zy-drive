@@ -1300,46 +1300,63 @@ function RunTaskPanel({
     progress.running && totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
       ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / (progress.speedBps as number)))
       : ''
-  const startedMs = progress.startedAt ? Date.parse(progress.startedAt) : NaN
-  const endedMs = progress.endedAt ? Date.parse(progress.endedAt) : NaN
-  const elapsed = Number.isFinite(startedMs)
+  // 终态以最新运行记录为准（v0.72.42）：详情是运行中落盘的，
+  // Agent 重启中断后旧详情还写着 scanning + endedAt 零值
+  // （0001-01-01），面板曾显示「正在扫描 / 已用时 0 秒 / 结束
+  // 1-01-01」。后端已按运行记录对账；这里再守一层：不 running
+  // 的进行中阶段一律按已中断展示，零值日期不当真实时间。
+  const validMs = (v?: string) => {
+    const ms = v ? Date.parse(v) : NaN
+    return Number.isFinite(ms) && new Date(ms).getFullYear() > 2000 ? ms : NaN
+  }
+  const startedMs = validMs(progress.startedAt)
+  const endedMs = validMs(progress.endedAt)
+  const staleLivePhase =
+    !progress.running &&
+    (progress.phase === 'scanning' || progress.phase === 'comparing' ||
+      progress.phase === 'transferring' || progress.phase === 'waiting-confirm')
+  const phase = staleLivePhase ? 'interrupted' : progress.phase
+  const elapsed = Number.isFinite(startedMs) && (progress.running || Number.isFinite(endedMs))
     ? formatDurationSecs(Math.max(0, ((Number.isFinite(endedMs) ? endedMs : Date.now()) - startedMs) / 1000))
     : ''
-  const phaseText = progress.paused
+  const phaseText = progress.paused && progress.running
     ? '已暂停'
-    : progress.phase === 'scanning'
+    : phase === 'scanning'
       ? '正在扫描'
-      : progress.phase === 'comparing'
+      : phase === 'comparing'
         ? '正在比对差异…'
-        : progress.phase === 'waiting-confirm'
+        : phase === 'waiting-confirm'
           ? '已暂停，等待删除确认'
-          : progress.phase === 'transferring'
+          : phase === 'transferring'
             ? '正在传输'
-            : progress.phase === 'done'
+            : phase === 'done'
               ? '同步完成'
-              : progress.phase === 'failed'
+              : phase === 'failed'
                 ? '同步失败'
-                : progress.phase === 'cancelled'
+                : phase === 'cancelled'
                   ? '已取消'
-                  : progress.total > 0
-                    ? '正在同步'
-                    : '正在生成同步计划…'
+                  : phase === 'interrupted'
+                    ? '已中断'
+                    : progress.total > 0
+                      ? '正在同步'
+                      : '正在生成同步计划…'
   const oldAgent = !progress.phase && !(progress.log && progress.log.length > 0)
   const hasCompare =
-    progress.phase !== undefined &&
-    progress.phase !== 'scanning' &&
-    progress.phase !== 'comparing'
+    phase !== undefined &&
+    phase !== 'scanning' &&
+    phase !== 'comparing' &&
+    (phase !== 'interrupted' || progress.total > 0)
   // 阶段步进（v0.72.36）：扫描→比对→传输→完成。waiting-confirm
   // 停在传输步前（琥珀色暂停）；failed/cancelled 不点亮步进，
   // 由顶部状态徽标说明。
   const stepIndex =
-    progress.phase === 'scanning' ? 0
-    : progress.phase === 'comparing' ? 1
-    : progress.phase === 'waiting-confirm' || progress.phase === 'transferring' ? 2
-    : progress.phase === 'done' ? 3
+    phase === 'scanning' ? 0
+    : phase === 'comparing' ? 1
+    : phase === 'waiting-confirm' || phase === 'transferring' ? 2
+    : phase === 'done' ? 3
     : -1
   const steps = ['扫描', '比对', '传输', '完成']
-  const showBar = progress.total > 0 || progress.phase === 'transferring' || progress.phase === 'done'
+  const showBar = progress.total > 0 || phase === 'transferring' || phase === 'done'
   const indeterminate = progress.running && !showBar && !oldAgent
   type Stat = { label: string; value: string; sub?: string; tone?: 'ok' | 'bad' | 'warn' }
   const stats: Stat[] = [
@@ -1401,7 +1418,7 @@ function RunTaskPanel({
   ].join(' · ')
   const prev = progress.prevRun
   const filteredLog = log.filter((e) =>
-    logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|删除安全闸|已暂停|已恢复|等待|正在取消)/.test(e.text),
+    logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|已恢复|等待|正在取消)/.test(e.text),
   )
   const exportLog = () => {
     const text = log.map((e) => `${new Date(e.at).toLocaleString()} ${e.text}`).join('\n')
@@ -1414,10 +1431,10 @@ function RunTaskPanel({
   }
   const logClass = (text: string) =>
     /失败|错误/.test(text) ? 'run-log-fail'
-    : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|删除安全闸|已暂停|等待)/.test(text) ? 'run-log-phase'
+    : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|等待)/.test(text) ? 'run-log-phase'
     : /完成/.test(text) ? 'run-log-ok'
     : ''
-  if (progress.running && collapsedRun === runKey && progress.phase !== 'waiting-confirm') {
+  if (progress.running && collapsedRun === runKey && phase !== 'waiting-confirm') {
     return (
       <div className="run-panel run-panel-collapsed">
         <span className="run-phase-badge">
@@ -1436,12 +1453,12 @@ function RunTaskPanel({
   return (
     <div className="run-panel">
       <div className="run-panel-head">
-        <span className={`run-phase-badge${progress.phase === 'failed' ? ' bad' : progress.phase === 'waiting-confirm' ? ' warn' : ''}`}>
+        <span className={`run-phase-badge${phase === 'failed' || phase === 'interrupted' ? ' bad' : phase === 'waiting-confirm' ? ' warn' : ''}`}>
           {progress.running && <span className="run-live-dot" />}
           {phaseText}
         </span>
         <span className="run-head-right">
-          {progress.running && progress.phase !== 'waiting-confirm' && (
+          {progress.running && phase !== 'waiting-confirm' && (
             <>
               <button className="btn btn-sm" onClick={() => onControl(job, progress.paused ? 'resume' : 'pause')}>
                 {progress.paused ? '恢复' : '暂停'}
@@ -1458,7 +1475,7 @@ function RunTaskPanel({
               )}
             </>
           )}
-          {progress.running && progress.phase !== 'waiting-confirm' && (
+          {progress.running && phase !== 'waiting-confirm' && (
             <button className="btn btn-sm" onClick={() => setCollapsedRun(runKey)}>收起</button>
           )}
           {showBar && <span className="run-percent">{percent}%</span>}
@@ -1486,9 +1503,9 @@ function RunTaskPanel({
             {steps.map((label, i) => (
               <li
                 key={label}
-                className={`run-step${i < stepIndex || progress.phase === 'done' ? ' done' : ''}${i === stepIndex && progress.phase !== 'done' ? ' current' : ''}${i === stepIndex && progress.phase === 'waiting-confirm' ? ' paused' : ''}`}
+                className={`run-step${i < stepIndex || phase === 'done' ? ' done' : ''}${i === stepIndex && phase !== 'done' ? ' current' : ''}${i === stepIndex && phase === 'waiting-confirm' ? ' paused' : ''}`}
               >
-                <span className="run-step-dot">{i < stepIndex || progress.phase === 'done' ? '✓' : i + 1}</span>
+                <span className="run-step-dot">{i < stepIndex || phase === 'done' ? '✓' : i + 1}</span>
                 <span className="run-step-label">{label}</span>
               </li>
             ))}
@@ -1501,7 +1518,7 @@ function RunTaskPanel({
               <div className="run-bar-sub">
                 {showBar
                   ? `文件 ${progress.done}/${progress.total}${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''}`
-                  : progress.phase === 'comparing' ? '正在比对两边差异…' : '正在扫描文件夹…'}
+                  : phase === 'comparing' ? '正在比对两边差异…' : '正在扫描文件夹…'}
               </div>
             </div>
           )}
@@ -1573,8 +1590,8 @@ function RunTaskPanel({
           <div className="run-stat-label">本次汇总</div>
           <div className="run-summary-grid">
             <span>结果：{phaseText}</span>
-            <span>开始：{progress.startedAt ? formatTime(progress.startedAt) : '—'}</span>
-            <span>结束：{progress.endedAt ? formatTime(progress.endedAt) : '—'}</span>
+            <span>开始：{Number.isFinite(startedMs) ? formatTime(progress.startedAt as string) : '—'}</span>
+            <span>结束：{Number.isFinite(endedMs) ? formatTime(progress.endedAt as string) : '—'}</span>
             <span>总用时：{elapsed || '—'}</span>
             <span>扫描：源端 {progress.srcFiles ?? 0} 个文件 / {progress.srcDirs ?? 0} 个文件夹 · 目标端 {progress.dstFiles ?? 0} 个文件 / {progress.dstDirs ?? 0} 个文件夹</span>
             <span>比对：上传 {progress.toUpload ?? 0} · 更新 {progress.toUpdate ?? 0} · 删除 {progress.toDelete ?? 0} · 相同 {progress.sameCount ?? 0} · 排除 {progress.filteredOut ?? 0}</span>
@@ -1607,7 +1624,7 @@ function RunTaskPanel({
           最近错误：{friendlyErrorOrNull(progress.lastError) ?? progress.lastError}
         </p>
       )}
-      {progress.phase === 'waiting-confirm' && (
+      {phase === 'waiting-confirm' && (
         <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 10 }}>
           <p style={{ margin: '0 0 8px', fontSize: 13 }}>
             {progress.gateTriggered
@@ -1738,7 +1755,7 @@ function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
     total: items.length,
     bytesDone: run.status === 'completed' ? transferred : 0,
     totalBytes: transferred,
-    phase: run.status === 'completed' ? 'done' : run.status === 'cancelled' || run.status === 'interrupted' ? 'cancelled' : 'failed',
+    phase: run.status === 'completed' ? 'done' : run.status === 'cancelled' ? 'cancelled' : run.status === 'interrupted' ? 'interrupted' : 'failed',
     toUpload: run.plan?.toUpload ?? 0,
     toUpdate: run.plan?.toUpdate ?? 0,
     toDelete: run.plan?.toDelete ?? 0,
