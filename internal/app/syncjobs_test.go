@@ -923,3 +923,36 @@ func TestListSyncJobsNextRunAt(t *testing.T) {
 		t.Fatalf("job-paused NextRunAt = %v, want nil", j.NextRunAt)
 	}
 }
+
+// TestSaveSyncJobPreservesNameAndLastRun (v0.72.40): saving an
+// existing job with an empty/placeholder name and no lastRun
+// (editor or old client) must not wipe the stored name or
+// last-run state.
+func TestSaveSyncJobPreservesNameAndLastRun(t *testing.T) {
+	a := newTestApp(t)
+	last := time.Now().UTC().Add(-time.Hour)
+	job := &domain.SyncJob{
+		ID: "job-keep", Name: "AiGo2OD",
+		SrcMount: domain.LocalMountID, SrcRef: "local:///tmp/src",
+		DstMount: domain.LocalMountID, DstRef: "local:///tmp/dst",
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal, LastRunAt: &last, LastRunOK: true,
+	}
+	if _, err := a.SaveSyncJob(job); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	again := *job
+	again.Name = "未命名同步任务"
+	again.LastRunAt = nil
+	again.LastRunOK = false
+	saved, err := a.SaveSyncJob(&again)
+	if err != nil {
+		t.Fatalf("SaveSyncJob again: %v", err)
+	}
+	if saved.Name != "AiGo2OD" {
+		t.Fatalf("name = %q, want preserved AiGo2OD", saved.Name)
+	}
+	if saved.LastRunAt == nil || !saved.LastRunOK {
+		t.Fatalf("lastRun wiped: %+v", saved)
+	}
+}
