@@ -13,13 +13,13 @@
 //
 // Jobs are persisted in SQLite via listSyncJobs/saveSyncJob. There is
 // no demo data: an empty list is an honest empty state.
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ConflictChoice, ConflictDetail, Agent, JobProgress, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, friendlyErrorOrNull, type SideSel } from '../api/client'
-import { compareLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, newId } from '../lib/format'
+import { compareLabel, directionLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, newId, runOnLabel } from '../lib/format'
 import { Accordion, Skeleton, staggerStyle } from '../components/motion'
-import { IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
+import { BrandLogo, IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
 import SearchableSelect from '../components/SearchableSelect'
 import Segmented from '../components/Segmented'
@@ -1249,7 +1249,8 @@ function SyncJobEditor({
 // the source of truth for runs that happened while the desktop
 // was off. ----
 
-// 任务信息面板（v0.72.33 MultCloud 式，v0.72.35 做全）：
+// 任务信息面板（v0.72.33 MultCloud 式，v0.72.35 做全，
+// v0.72.36 层级重做：阶段步进+大进度条+统计卡片网格）：
 // 当前阶段、扫描计数、比对结果（待传/更新/删除/相同/排除）、
 // 传输进度（文件 x/y、字节、百分比、平均速度、已用时、预计
 // 剩余）、当前文件+大小、成功/失败计数、最近错误 + 时间戳
@@ -1258,13 +1259,22 @@ function SyncJobEditor({
 function RunTaskPanel({
   progress,
   job,
+  mounts,
+  agents,
   onResolve,
+  onControl,
 }: {
   progress?: JobProgress
   job: SyncJob
+  mounts: Mount[]
+  agents: Agent[]
   onResolve: (job: SyncJob, choice: string) => void
+  onControl: (job: SyncJob, action: string) => void
 }) {
   const logRef = useRef<HTMLDivElement>(null)
+  const [logOpen, setLogOpen] = useState<boolean | null>(null)
+  const [logFilter, setLogFilter] = useState<'all' | 'fail' | 'phase'>('all')
+  const [confirmCancel, setConfirmCancel] = useState(false)
   const logLen = progress?.log?.length ?? 0
   const running = progress?.running ?? false
   useEffect(() => {
@@ -1286,8 +1296,9 @@ function RunTaskPanel({
   const elapsed = Number.isFinite(startedMs)
     ? formatDurationSecs(Math.max(0, ((Number.isFinite(endedMs) ? endedMs : Date.now()) - startedMs) / 1000))
     : ''
-  const phaseText =
-    progress.phase === 'scanning'
+  const phaseText = progress.paused
+    ? '已暂停'
+    : progress.phase === 'scanning'
       ? '正在扫描'
       : progress.phase === 'comparing'
         ? '正在比对差异…'
@@ -1309,71 +1320,233 @@ function RunTaskPanel({
     progress.phase !== undefined &&
     progress.phase !== 'scanning' &&
     progress.phase !== 'comparing'
-  const rows: Array<[string, string]> = []
-  rows.push([
-    '已扫描',
-    `源端 ${progress.srcDirs ?? 0} 个文件夹 / ${progress.srcFiles ?? 0} 个文件 · 目标端 ${progress.dstDirs ?? 0} 个文件夹 / ${progress.dstFiles ?? 0} 个文件`,
-  ])
+  // 阶段步进（v0.72.36）：扫描→比对→传输→完成。waiting-confirm
+  // 停在传输步前（琥珀色暂停）；failed/cancelled 不点亮步进，
+  // 由顶部状态徽标说明。
+  const stepIndex =
+    progress.phase === 'scanning' ? 0
+    : progress.phase === 'comparing' ? 1
+    : progress.phase === 'waiting-confirm' || progress.phase === 'transferring' ? 2
+    : progress.phase === 'done' ? 3
+    : -1
+  const steps = ['扫描', '比对', '传输', '完成']
+  const showBar = progress.total > 0 || progress.phase === 'transferring' || progress.phase === 'done'
+  const indeterminate = progress.running && !showBar && !oldAgent
+  type Stat = { label: string; value: string; sub?: string; tone?: 'ok' | 'bad' | 'warn' }
+  const stats: Stat[] = [
+    { label: '已扫描 · 源端', value: `${progress.srcFiles ?? 0}`, sub: `个文件 · ${progress.srcDirs ?? 0} 个文件夹` },
+    { label: '已扫描 · 目标端', value: `${progress.dstFiles ?? 0}`, sub: `个文件 · ${progress.dstDirs ?? 0} 个文件夹` },
+  ]
   if (hasCompare) {
-    rows.push([
-      '比对结果',
-      `待上传 ${progress.toUpload ?? 0} · 待更新 ${progress.toUpdate ?? 0} · 待删除 ${progress.toDelete ?? 0} · 相同 ${progress.sameCount ?? 0} · 已排除 ${progress.filteredOut ?? 0}`,
-    ])
+    stats.push(
+      { label: '待上传', value: `${progress.toUpload ?? 0}`, sub: '个文件' },
+      { label: '待更新', value: `${progress.toUpdate ?? 0}`, sub: '个文件' },
+      { label: '待删除', value: `${progress.toDelete ?? 0}`, sub: '个文件', tone: (progress.toDelete ?? 0) > 0 ? 'warn' : undefined },
+      { label: '相同 / 已排除', value: `${progress.sameCount ?? 0}`, sub: `相同 · 排除 ${progress.filteredOut ?? 0}` },
+    )
   }
-  if (progress.total > 0 || progress.phase === 'transferring' || progress.phase === 'done') {
-    rows.push([
-      '传输进度',
-      `文件 ${progress.done}/${progress.total}${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''} · ${percent}%`,
-    ])
-  }
-  if (speed || elapsed || eta) {
-    rows.push([
-      '速度与时间',
-      [speed ? `平均 ${speed}` : '', elapsed ? `已用时 ${elapsed}` : '', eta ? `预计还剩约 ${eta}` : '']
-        .filter(Boolean)
-        .join(' · '),
-    ])
-  }
-  if (progress.current && progress.running) {
-    rows.push([
-      '当前文件',
-      `${progress.current}${(progress.currentSize ?? 0) > 0 ? `（${formatSize(progress.currentSize as number)}）` : ''}`,
-    ])
-  }
-  if ((progress.succeeded ?? 0) > 0 || (progress.failed ?? 0) > 0) {
-    rows.push(['成功 / 失败', `成功 ${progress.succeeded ?? 0} · 失败 ${progress.failed ?? 0}`])
-  }
+  stats.push(
+    { label: '成功', value: `${progress.succeeded ?? 0}`, sub: '个文件', tone: 'ok' },
+    { label: '失败', value: `${progress.failed ?? 0}`, sub: '个文件', tone: (progress.failed ?? 0) > 0 ? 'bad' : undefined },
+    { label: '平均速度', value: speed || '—' },
+    { label: '已用时', value: elapsed || '—', sub: eta ? `预计还剩约 ${eta}` : undefined },
+  )
   const log = progress.log ?? []
+  // v0.72.37 面板加全：速度曲线 / 当前文件% / 待传队列 /
+  // 源→目标行 / 和上次对比。旧 Agent 无这些字段时整块隐藏。
+  const samples = progress.speedSamples ?? []
+  const peakBps = samples.reduce((m, x) => Math.max(m, x.bps), 0)
+  const sparkPoints =
+    samples.length >= 2 && peakBps > 0
+      ? samples.map((x, i) => `${(i / (samples.length - 1)) * 100},${34 - (x.bps / peakBps) * 30}`).join(' ')
+      : ''
+  const currentPct =
+    (progress.currentSize ?? 0) > 0
+      ? Math.min(100, Math.floor(((progress.currentBytes ?? 0) / (progress.currentSize as number)) * 100))
+      : null
+  const queue = progress.queue ?? []
+  const actionLabel = (a: string) =>
+    a === 'upload' ? '上传' : a === 'update' ? '更新' : a === 'delete' ? '删除' : a === 'conflict' ? '冲突' : a
+  const sideOf = (mountId: string, ref: string) => {
+    const m = mounts.find((x) => x.id === mountId)
+    const path = ref.startsWith('local://')
+      ? ref.replace(/^local:\/\//, '')
+      : ref.startsWith('/')
+        ? ref
+        : ''
+    return {
+      mount: m,
+      name: mountId === 'local' ? '本地' : (m?.displayName ?? mountId),
+      path: path === '/' ? '根目录' : path,
+    }
+  }
+  const srcSide = sideOf(job.srcMount, job.srcRef)
+  const dstSide = sideOf(job.dstMount, job.dstRef || job.dstCurrentRef || '')
+  const settingsSummary = [
+    directionLabel(job.direction),
+    `比较：${compareLabel(job.compare)}`,
+    `定时：${scheduleLabel(job.schedule)}`,
+    `执行：${runOnLabel(job, agents)}`,
+    job.deleteEnabled == null ? '删除：跟随全局' : job.deleteEnabled ? '删除：本任务允许' : '删除：本任务不删',
+    `排除规则 ${(job.exclude ?? []).length} 条`,
+  ].join(' · ')
+  const prev = progress.prevRun
+  const filteredLog = log.filter((e) =>
+    logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|删除安全闸|已暂停|已恢复|等待|正在取消)/.test(e.text),
+  )
+  const exportLog = () => {
+    const text = log.map((e) => `${new Date(e.at).toLocaleString()} ${e.text}`).join('\n')
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${job.name}-同步日志.log`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+  const logClass = (text: string) =>
+    /失败|错误/.test(text) ? 'run-log-fail'
+    : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|删除安全闸|已暂停|等待)/.test(text) ? 'run-log-phase'
+    : /完成/.test(text) ? 'run-log-ok'
+    : ''
   return (
-    <div style={{ marginTop: 8 }}>
-      <p style={{ fontSize: 13, margin: 0, color: progress.phase === 'failed' ? 'var(--danger, #c0392b)' : 'var(--brand)' }}>{phaseText}</p>
-      {oldAgent && (
-        <p className="muted" style={{ fontSize: 12, margin: '2px 0 0' }}>
+    <div className="run-panel">
+      <div className="run-panel-head">
+        <span className={`run-phase-badge${progress.phase === 'failed' ? ' bad' : progress.phase === 'waiting-confirm' ? ' warn' : ''}`}>
+          {progress.running && <span className="run-live-dot" />}
+          {phaseText}
+        </span>
+        <span className="run-head-right">
+          {progress.running && progress.phase !== 'waiting-confirm' && (
+            <>
+              <button className="btn btn-sm" onClick={() => onControl(job, progress.paused ? 'resume' : 'pause')}>
+                {progress.paused ? '恢复' : '暂停'}
+              </button>
+              {confirmCancel ? (
+                <>
+                  <button className="btn-danger btn-sm" onClick={() => { setConfirmCancel(false); onControl(job, 'cancel') }}>
+                    确认取消？
+                  </button>
+                  <button className="btn btn-sm" onClick={() => setConfirmCancel(false)}>不取消</button>
+                </>
+              ) : (
+                <button className="btn btn-sm" onClick={() => setConfirmCancel(true)}>取消任务</button>
+              )}
+            </>
+          )}
+          {showBar && <span className="run-percent">{percent}%</span>}
+        </span>
+      </div>
+      <div className="run-route">
+        <span className="run-route-side">
+          {srcSide.mount && <BrandLogo provider={srcSide.mount.provider} endpointHost={srcSide.mount.endpointHost} size={18} />}
+          <span>{srcSide.name}{srcSide.path ? ` ${srcSide.path}` : ''}</span>
+        </span>
+        <span className="run-route-arrow">→</span>
+        <span className="run-route-side">
+          {dstSide.mount && <BrandLogo provider={dstSide.mount.provider} endpointHost={dstSide.mount.endpointHost} size={18} />}
+          <span>{dstSide.name}{dstSide.path ? ` ${dstSide.path}` : ''}</span>
+        </span>
+      </div>
+      <div className="run-settings">{settingsSummary}</div>
+      {oldAgent ? (
+        <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
           Agent 版本较旧，没有阶段与日志信息；更新服务器上的 Agent 后这里会显示完整进度。
         </p>
-      )}
-      {!oldAgent && (
-        <div style={{ marginTop: 6, display: 'grid', gridTemplateColumns: 'auto 1fr', columnGap: 12, rowGap: 2, fontSize: 12 }}>
-          {rows.map(([k, v]) => (
-            <Fragment key={k}>
-              <span className="muted">{k}</span>
-              <span style={{ wordBreak: 'break-all' }}>{v}</span>
-            </Fragment>
-          ))}
-        </div>
-      )}
-      {progress.total > 0 && (
-        <div style={{ marginTop: 8, height: 6, borderRadius: 3, background: 'var(--surface-muted, rgba(0,0,0,0.08))', overflow: 'hidden' }}>
-          <div style={{ height: '100%', width: `${percent}%`, background: 'var(--brand)', transition: 'width 0.4s' }} />
-        </div>
+      ) : (
+        <>
+          <ol className="run-steps">
+            {steps.map((label, i) => (
+              <li
+                key={label}
+                className={`run-step${i < stepIndex || progress.phase === 'done' ? ' done' : ''}${i === stepIndex && progress.phase !== 'done' ? ' current' : ''}${i === stepIndex && progress.phase === 'waiting-confirm' ? ' paused' : ''}`}
+              >
+                <span className="run-step-dot">{i < stepIndex || progress.phase === 'done' ? '✓' : i + 1}</span>
+                <span className="run-step-label">{label}</span>
+              </li>
+            ))}
+          </ol>
+          {(showBar || indeterminate) && (
+            <div className="run-bar-wrap">
+              <div className={`run-bar${indeterminate ? ' indeterminate' : ''}`}>
+                <div className="run-bar-fill" style={indeterminate ? undefined : { width: `${percent}%` }} />
+              </div>
+              <div className="run-bar-sub">
+                {showBar
+                  ? `文件 ${progress.done}/${progress.total}${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''}`
+                  : progress.phase === 'comparing' ? '正在比对两边差异…' : '正在扫描文件夹…'}
+              </div>
+            </div>
+          )}
+          {sparkPoints && (
+            <div className="run-speed">
+              <div className="run-speed-head">
+                <span className="run-stat-label">最近速度（约 3 分钟）</span>
+                <span className="run-stat-sub">
+                  当前 {formatSpeed(samples[samples.length - 1].bps)} · 峰值 {formatSpeed(peakBps)}
+                </span>
+              </div>
+              <svg className="run-spark" viewBox="0 0 100 36" preserveAspectRatio="none" aria-hidden="true">
+                <polyline points={sparkPoints} fill="none" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+              </svg>
+            </div>
+          )}
+          <div className="run-stats">
+            {stats.map((st) => (
+              <div key={st.label} className="run-stat">
+                <div className="run-stat-label">{st.label}</div>
+                <div className={`run-stat-value${st.tone ? ` ${st.tone}` : ''}`}>{st.value}</div>
+                {st.sub && <div className="run-stat-sub">{st.sub}</div>}
+              </div>
+            ))}
+          </div>
+          {progress.current && progress.running && (
+            <div className="run-current-wrap">
+              <div className="run-current">
+                <span className="run-stat-label">当前文件</span>
+                <span className="run-current-path">{progress.current}</span>
+                {(progress.currentSize ?? 0) > 0 && (
+                  <span className="run-stat-sub">
+                    {formatSize(progress.currentBytes ?? 0)} / {formatSize(progress.currentSize as number)}
+                    {currentPct != null ? ` · ${currentPct}%` : ''}
+                  </span>
+                )}
+              </div>
+              {currentPct != null && (
+                <div className="run-bar run-bar-sm">
+                  <div className="run-bar-fill" style={{ width: `${currentPct}%` }} />
+                </div>
+              )}
+            </div>
+          )}
+          {progress.running && queue.length > 0 && (
+            <div className="run-queue">
+              <div className="run-stat-label">接下来要传（还剩 {progress.queueRemaining ?? queue.length} 项）</div>
+              {queue.map((q, i) => (
+                <div key={i} className="run-queue-row">
+                  <span className={`run-queue-action${q.action === 'delete' ? ' warn' : ''}`}>{actionLabel(q.action)}</span>
+                  <span className="run-current-path">{q.path}</span>
+                  {(q.size ?? 0) > 0 && <span className="run-stat-sub">{formatSize(q.size as number)}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+          {prev && (
+            <div className="run-prev">
+              和上次对比：上次 {formatTime(prev.startedAt)} {prev.status === 'completed' ? '完成' : '失败'}，用时{' '}
+              {formatDurationSecs(prev.durationSecs)}
+              {(prev.bytes ?? 0) > 0 ? `，共传 ${formatSize(prev.bytes as number)}` : ''}；本次已用时 {elapsed || '—'}
+              {bytesDone > 0 ? `，已传 ${formatSize(bytesDone)}` : ''}。
+            </div>
+          )}
+        </>
       )}
       {progress.lastError && (
-        <p style={{ fontSize: 12, margin: '6px 0 0', color: 'var(--danger, #c0392b)', wordBreak: 'break-all' }}>
+        <p className="run-last-error">
           最近错误：{friendlyErrorOrNull(progress.lastError) ?? progress.lastError}
         </p>
       )}
       {progress.phase === 'waiting-confirm' && (
-        <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 8 }}>
+        <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 10 }}>
           <p style={{ margin: '0 0 8px', fontSize: 13 }}>
             {progress.gateTriggered
               ? `删除安全闸已触发：本次要删除 ${progress.toDelete ?? 0} 个文件。${progress.gateReason || ''}`
@@ -1387,21 +1560,33 @@ function RunTaskPanel({
         </div>
       )}
       {log.length > 0 && (
-        <details open={progress.running} style={{ marginTop: 8 }}>
-          <summary className="muted" style={{ fontSize: 12, cursor: 'pointer' }}>
+        <details
+          className="run-log-details"
+          open={logOpen ?? progress.running}
+          onToggle={(e) => setLogOpen((e.target as HTMLDetailsElement).open)}
+        >
+          <summary>
             任务日志（{log.length} 条{(progress.logTruncated ?? 0) > 0 ? `，更早的 ${progress.logTruncated} 条已省略` : ''}）
           </summary>
-          <div
-            ref={logRef}
-            style={{
-              marginTop: 6, maxHeight: 220, overflowY: 'auto', fontSize: 12, lineHeight: 1.7,
-              background: 'var(--surface-muted, rgba(0,0,0,0.04))', borderRadius: 8, padding: '8px 10px',
-              fontFamily: 'ui-monospace, monospace', wordBreak: 'break-all',
-            }}
-          >
-            {log.slice(-200).map((e, i) => (
-              <div key={i}>
-                <span className="muted">{formatTime(e.at)}</span> {e.text}
+          <div className="run-log-tools">
+            {(['all', 'fail', 'phase'] as const).map((f) => (
+              <button
+                key={f}
+                className={`btn btn-sm${logFilter === f ? ' run-chip-on' : ''}`}
+                onClick={() => setLogFilter(f)}
+              >
+                {f === 'all' ? '全部' : f === 'fail' ? '只看失败' : '只看阶段'}
+              </button>
+            ))}
+            <span style={{ flex: 1 }} />
+            <button className="btn btn-sm" onClick={exportLog}>导出日志</button>
+          </div>
+          <div ref={logRef} className="run-log">
+            {filteredLog.length === 0 && <div className="muted">没有符合筛选的日志。</div>}
+            {filteredLog.slice(-200).map((e, i) => (
+              <div key={i} className={`run-log-line ${logClass(e.text)}`}>
+                <span className="run-log-time">{formatTime(e.at)}</span>
+                <span>{e.text}</span>
               </div>
             ))}
           </div>
@@ -1728,6 +1913,23 @@ export default function SyncJobsPage({
     }
   }
 
+  // 面板内暂停/恢复/取消（v0.72.37）。
+  const controlJob = async (job: SyncJob, action: string) => {
+    try {
+      await api.controlSyncJob(job.id, action)
+      onToast?.(
+        action === 'pause'
+          ? `任务“${job.name}”已暂停。`
+          : action === 'resume'
+            ? `任务“${job.name}”已恢复。`
+            : `任务“${job.name}”正在取消。`,
+      )
+      await refreshAgentProgress()
+    } catch (e) {
+      setError(friendlyError(e))
+    }
+  }
+
   // 任务内暂停确认（删除闸/未确认删除）：三选一答给后台任务。
   const resolveConfirm = async (job: SyncJob, choice: string) => {
     try {
@@ -2010,7 +2212,7 @@ export default function SyncJobsPage({
             {/* v0.53.0：实时进度移到卡片层（本地运行也走同一条
                 ListJobProgress 通道）；不运行时 LiveProgressLine
                 返回 null，不重复。 */}
-            <RunTaskPanel progress={agentProgress[job.id]} job={job} onResolve={(j, c) => void resolveConfirm(j, c)} />
+            <RunTaskPanel progress={agentProgress[job.id]} job={job} mounts={mounts} agents={agents} onResolve={(j, c) => void resolveConfirm(j, c)} onControl={(j, a) => void controlJob(j, a)} />
             <div className="job-actions">
               <button
                 className="btn btn-sm"

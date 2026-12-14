@@ -95,6 +95,12 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 	// is built on the server.
 	src = a.withSearchIndex(job.SrcMount, src)
 	dst = a.withSearchIndex(job.DstMount, dst)
+	// Panel pause (v0.72.37): when this preview runs inside a
+	// controlled task, holding pause also holds the scan.
+	if gate := a.jobGate(job.ID); gate != nil {
+		src = gatedProvider{Provider: src, gate: gate}
+		dst = gatedProvider{Provider: dst, gate: gate}
+	}
 	// Root kinds decide the file-root semantics. A Stat error means
 	// "not provably a file": folder behaviour is kept, exactly as
 	// Scan does, so a driver that cannot Stat a root changes
@@ -282,6 +288,11 @@ func (a *App) RunJobAsAgent(ctx context.Context, job *domain.SyncJob, plan *sync
 }
 
 func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, persist bool) (*domain.Run, error) {
+	// Panel pause/cancel (v0.72.37): reuse the task wrapper's
+	// control when there is one, otherwise register our own so
+	// even a direct run can be held/stopped from the panel.
+	ctx, gate, cleanupControl := a.ensureJobControl(ctx, job.ID)
+	defer cleanupControl()
 	a.markJobRunning(job.ID, true)
 	defer a.markJobRunning(job.ID, false)
 	src, err := a.ProviderFor(job.SrcMount)
@@ -306,6 +317,7 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// never the mount root the empty DstRef alone would mean.
 	dst = sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	runner := sync.NewRunner(a.Queue, conc, lim)
+	runner.Gate = gate
 	// Daily-stats ledger (see transfer_stats.go): every sync copy
 	// that completes records its bytes, classified by the job's
 	// sides. One wiring point covers desktop local runs and
@@ -376,6 +388,10 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 			hook(job.ID, "start", path, itemSize[path])
 		}
 		runner.OnItemDone = func(runID, path string) { hook(job.ID, "done", path, itemSize[path]) }
+		if a.SyncItemBytesHook != nil {
+			ihook := a.SyncItemBytesHook
+			runner.OnItemBytes = func(runID, path string, n int64) { ihook(job.ID, path, n) }
+		}
 		if a.SyncBytesHook != nil {
 			bhook := a.SyncBytesHook
 			runner.OnBytesCopied = func(runID string, n int64) { bhook(job.ID, n) }
@@ -394,6 +410,10 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 			e.toUpload, e.toUpdate, e.toDelete = sum.ToUpload, sum.ToUpdate, sum.ToDelete
 			e.sameCount, e.filteredOut = plan.SameCount, plan.FilteredOut
 			e.hasDeletes = plan.HasDeletes
+			e.queue.Set(queueItemsFromPlan(plan))
+			if e.prevRun == nil {
+				e.prevRun = a.prevRunSummary(job.ID)
+			}
 		}
 		a.runningMu.Unlock()
 		defer a.clearLocalProgress(job.ID)
@@ -403,6 +423,7 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		}
 		runner.OnItemDone = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "done", path, itemSize[path]) }
 		runner.OnBytesCopied = func(runID string, n int64) { a.recordLocalBytes(job.ID, n) }
+		runner.OnItemBytes = func(runID, path string, n int64) { a.recordLocalItemBytes(job.ID, path, n) }
 	}
 	// The policy is resolved here, at execution time — not taken
 	// from the plan — so a plan built before the switch was turned

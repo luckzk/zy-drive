@@ -86,6 +86,12 @@ func (c *Client) ListRuns(ctx context.Context, jobID string) ([]RunResponse, err
 // (GET /api/jobs/:id/progress, v0.44.0). An Agent that predates the
 // endpoint answers 404 — the caller treats that as "no live
 // progress" instead of failing the whole page.
+// ControlJob sends a panel control action (pause/resume/
+// cancel, v0.72.37) to a running job on the Agent.
+func (c *Client) ControlJob(ctx context.Context, jobID, action string) error {
+	return c.do(ctx, http.MethodPost, "/api/jobs/"+jobID+"/control", map[string]string{"action": action}, nil)
+}
+
 func (c *Client) Progress(ctx context.Context, jobID string) (JobProgress, error) {
 	var out JobProgress
 	err := c.do(ctx, http.MethodGet, "/api/jobs/"+jobID+"/progress", nil, &out)

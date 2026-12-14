@@ -439,6 +439,40 @@ func (a *App) TriggerAgentJob(ctx context.Context, jobID string) error {
 // local DB; Agent jobs ask the Agent (its DB is the source of truth
 // for its runs — the desktop never guesses whether a scheduled run
 // happened).
+// ControlSyncJob applies a panel control action (pause/
+// resume/cancel, v0.72.37): local runs flip their in-process
+// gate/context, Agent runs get the action over the Agent API.
+func (a *App) ControlSyncJob(ctx context.Context, jobID, action string) error {
+	var job *domain.SyncJob
+	for _, j := range a.ListSyncJobs() {
+		if j.ID == jobID {
+			job = j
+			break
+		}
+	}
+	if job == nil {
+		return fmt.Errorf("app: unknown job %q", jobID)
+	}
+	if job.RunOn == domain.RunOnLocal {
+		return a.ControlLocalJob(jobID, action)
+	}
+	ag, err := a.AgentForJob(job)
+	if err != nil {
+		return err
+	}
+	if ag == nil {
+		return fmt.Errorf("app: 任务 %q 没有指定 Agent", job.Name)
+	}
+	c, err := a.agentClient(ctx, ag)
+	if err != nil {
+		return err
+	}
+	if err := c.ControlJob(ctx, jobID, action); err != nil {
+		return fmt.Errorf("app: 在 Agent %q 上控制任务失败：%w", ag.Name, err)
+	}
+	return nil
+}
+
 func (a *App) ListJobRuns(ctx context.Context, jobID string) ([]agentapi.RunResponse, error) {
 	var job *domain.SyncJob
 	for _, j := range a.ListSyncJobs() {

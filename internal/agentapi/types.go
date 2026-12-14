@@ -135,6 +135,21 @@ type JobProgress struct {
 	GateReason    string        `json:"gateReason,omitempty"`
 	Log           []RunLogEntry `json:"log,omitempty"`
 	LogTruncated  int           `json:"logTruncated,omitempty"`
+	// Panel extras (v0.72.37): Paused is the user-held pause
+	// (the run waits in place, resumable — distinct from the
+	// waiting-confirm delete pause); CurrentBytes is how much
+	// of Current has moved, for its own percentage;
+	// SpeedSamples is the recent-speed curve; Queue previews
+	// the next not-yet-started items (QueueRemaining counts
+	// all of them); PrevRun is the previous finished run for
+	// comparison. Older Agents leave all of these empty and
+	// the panel hides those blocks.
+	Paused         bool            `json:"paused,omitempty"`
+	CurrentBytes   int64           `json:"currentBytes,omitempty"`
+	SpeedSamples   []SpeedSample   `json:"speedSamples,omitempty"`
+	Queue          []QueueItem     `json:"queue,omitempty"`
+	QueueRemaining int             `json:"queueRemaining,omitempty"`
+	PrevRun        *PrevRunSummary `json:"prevRun,omitempty"`
 }
 
 // AverageSpeedBps is the average transfer speed over an elapsed

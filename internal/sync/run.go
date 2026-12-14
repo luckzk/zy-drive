@@ -66,6 +66,16 @@ type Runner struct {
 	// receiver must be goroutine-safe — copies run in parallel.
 	// A nil hook is never called.
 	OnBytesCopied func(runID string, n int64)
+	// OnItemBytes (v0.72.37) is OnBytesCopied split by item:
+	// the bytes just moved for one file, so the panel can show
+	// the current file's own percentage even when copies run
+	// in parallel. Same goroutine-safety rule.
+	OnItemBytes func(runID, path string, n int64)
+	// Gate (v0.72.37), when set, is the panel's pause switch:
+	// checked before each item/delete and inside the counting
+	// readers, so pausing holds the run in place mid-file.
+	// Nil = never paused (existing callers unchanged).
+	Gate *PauseGate
 	// OnCopyCompleted is called once per file a copyFile call
 	// finishes successfully, with the file's size. The app layer
 	// wires it to the daily-stats ledger (see
@@ -199,6 +209,13 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 		return strings.Count(deletes[i].Path, "/") > strings.Count(deletes[j].Path, "/")
 	})
 	for _, item := range deletes {
+		if r.Gate != nil {
+			if err := r.Gate.Wait(ctx); err != nil {
+				run.Status = domain.RunFailed
+				run.Error = err.Error()
+				return run, err
+			}
+		}
 		if r.OnItemStart != nil {
 			r.OnItemStart(run.ID, item.Path)
 		}
@@ -375,6 +392,11 @@ func (r *Runner) executeCopies(ctx context.Context, plan *Plan, items []PlanItem
 }
 
 func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src, dst storage.Provider, srcMount, dstMount string, run *domain.Run) error {
+	if r.Gate != nil {
+		if err := r.Gate.Wait(ctx); err != nil {
+			return err
+		}
+	}
 	if r.OnItemStart != nil {
 		r.OnItemStart(run.ID, item.Path)
 	}
@@ -402,9 +424,18 @@ func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src
 type countingReader struct {
 	r      io.Reader
 	onRead func(n int64)
+	// ctx/gate (v0.72.37): pause holds the read in place;
+	// cancel fails it. Nil gate = plain counting.
+	ctx  context.Context
+	gate *PauseGate
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
+	if c.gate != nil && c.ctx != nil {
+		if err := c.gate.Wait(c.ctx); err != nil {
+			return 0, err
+		}
+	}
 	n, err := c.r.Read(p)
 	if n > 0 && c.onRead != nil {
 		c.onRead(int64(n))
@@ -469,9 +500,12 @@ func (r *Runner) copyFilePipe(ctx context.Context, srcPath, dstPath string, size
 		// (v0.48.0) so live progress can show bytes and speed;
 		// it sits inside the limiter so throttled reads are
 		// what gets counted, not the raw source rate.
-		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, onRead: func(n int64) {
+		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, ctx: ctx, gate: r.Gate, onRead: func(n int64) {
 			if r.OnBytesCopied != nil {
 				r.OnBytesCopied(run.ID, n)
+			}
+			if r.OnItemBytes != nil {
+				r.OnItemBytes(run.ID, srcPath, n)
 			}
 		}}, r.limiter))
 		_ = pw.CloseWithError(err)
@@ -597,6 +631,9 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 // driver: the driver would fail on part reads with EOF, and a
 // clear error here says what actually happened.
 func (r *Runner) downloadSpool(ctx context.Context, rc io.Reader, spoolPath string, size int64) (err error) {
+	if r.Gate != nil {
+		rc = &countingReader{r: rc, ctx: ctx, gate: r.Gate}
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(spoolPath), ".spool-*")
 	if err != nil {
 		return err
@@ -640,17 +677,27 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 	// re-read after a session rebuild are not counted twice.
 	// Best-effort: a ResumeState failure just seeds zero.
 	done, _ := ru.ResumeState(ctx, dstPath, size)
-	if done > 0 && done <= size && r.OnBytesCopied != nil {
-		r.OnBytesCopied(run.ID, done)
+	if done > 0 && done <= size {
+		if r.OnBytesCopied != nil {
+			r.OnBytesCopied(run.ID, done)
+		}
+		if r.OnItemBytes != nil {
+			r.OnItemBytes(run.ID, srcPath, done)
+		}
 	}
 	cs := &countingSeekableSource{
 		rs:      rs,
 		counted: done,
 		limiter: r.limiter,
 		modTime: srcModTime,
+		ctx:     ctx,
+		gate:    r.Gate,
 		onRead: func(n int64) {
 			if r.OnBytesCopied != nil {
 				r.OnBytesCopied(run.ID, n)
+			}
+			if r.OnItemBytes != nil {
+				r.OnItemBytes(run.ID, srcPath, n)
 			}
 		},
 	}

@@ -252,6 +252,12 @@ func (s *DesktopService) ResolveSyncConfirm(jobID, choice string) error {
 	return s.app.ResolveSyncConfirm(jobID, choice)
 }
 
+// ControlSyncJob applies a panel control action to a running
+// sync task (v0.72.37): "pause" / "resume" / "cancel".
+func (s *DesktopService) ControlSyncJob(ctx context.Context, jobID, action string) error {
+	return s.app.ControlSyncJob(ctx, jobID, action)
+}
+
 // Transfers lists transfers for the bottom queue panel.
 func (s *DesktopService) Transfers() []*domain.Transfer { return s.app.Transfers() }
 

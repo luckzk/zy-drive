@@ -258,6 +258,8 @@ export const api = {
   startSync: (job: SyncJob, plan: Plan | null, requireDeleteConfirm: boolean) =>
     DesktopService.startSync(job, plan, requireDeleteConfirm),
   resolveSyncConfirm: (jobId: string, choice: string) => DesktopService.resolveSyncConfirm(jobId, choice),
+  // v0.72.37: 面板内暂停/恢复/取消正在跑的同步任务。
+  controlSyncJob: (jobId: string, action: string) => DesktopService.controlSyncJob(jobId, action),
   // v0.20.0: the effective delete policy for a job (per-job
   // override + global default + gate thresholds), read live for
   // the safety-gate dialog — the frontend never recomputes it.

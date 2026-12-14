@@ -97,6 +97,13 @@ type ProgressReporter interface {
 	Progress(ctx context.Context, jobID string) (JobProgress, error)
 }
 
+// JobController is the optional panel-control path (v0.72.37):
+// pause/resume/cancel a running job. Older Agents answer 503
+// and the desktop tells the user to update the Agent.
+type JobController interface {
+	ControlJob(jobID, action string) error
+}
+
 // NewServer returns a Server. An empty token disables auth only when
 // explicitly allowed by the caller (local dev); production must pass one.
 func NewServer(apiToken string) *Server {
@@ -464,6 +471,31 @@ func (s *Server) handleJobSub(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, p)
+	case "control":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.mu.RLock()
+		exec := s.executor
+		s.mu.RUnlock()
+		ctl, ok := exec.(JobController)
+		if !ok || exec == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Agent 版本较旧，不支持暂停/取消，请更新服务器上的 Agent"})
+			return
+		}
+		var req struct {
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := ctl.ControlJob(id, req.Action); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "jobId": id, "action": req.Action})
 	case "events":
 		// SSE progress stream. If the client disconnects it re-syncs
 		// via /runs, so no state is lost.

@@ -784,6 +784,23 @@ export interface JobProgress {
   gateReason?: string;
   log?: RunLogEntry[];
   logTruncated?: number;
+  /**
+   * Panel extras (v0.72.37): Paused is the user-held pause
+   * (the run waits in place, resumable — distinct from the
+   * waiting-confirm delete pause); CurrentBytes is how much
+   * of Current has moved, for its own percentage;
+   * SpeedSamples is the recent-speed curve; Queue previews
+   * the next not-yet-started items (QueueRemaining counts
+   * all of them); PrevRun is the previous finished run for
+   * comparison. Older Agents leave all of these empty and
+   * the panel hides those blocks.
+   */
+  paused?: boolean;
+  currentBytes?: number;
+  speedSamples?: SpeedSample[];
+  queue?: QueueItem[];
+  queueRemaining?: number;
+  prevRun?: PrevRunSummary;
 }
 
 /**
@@ -1465,6 +1482,20 @@ export interface PresignedLink {
 }
 
 /**
+ * PrevRunSummary is the previous finished run of the same job
+ * (v0.72.37), for the panel's "和上次对比" line: how long it
+ * took and how much it moved. Bytes is the copy items' total
+ * size and is only set for a completed run — a failed run's
+ * actual moved bytes are unknown, never guessed.
+ */
+export interface PrevRunSummary {
+  startedAt: string;
+  durationSecs: number;
+  bytes?: number;
+  status: string;
+}
+
+/**
  * PreviewCacheCleared is the single return value of
  * ClearPreviewCache: how much "清理缓存" freed.
  */
@@ -1528,6 +1559,17 @@ export interface ProxyEntry {
 export interface ProxyTestResult {
   ok: boolean;
   detail: string;
+}
+
+/**
+ * QueueItem is one not-yet-started plan item in the panel's
+ * upcoming-queue preview (v0.72.37), in execution order
+ * (copies first, deletes last — the runner's order).
+ */
+export interface QueueItem {
+  path: string;
+  action: string;
+  size?: number;
 }
 
 /**
@@ -1874,6 +1916,18 @@ export interface SharedFile {
    * pCloud's list API has no password field at all.
    */
   hasPassword?: boolean;
+}
+
+/**
+ * SpeedSample is one point of a run's recent-speed curve
+ * (v0.72.37): the transfer rate over the sampling window that
+ * ended at At. The desktop draws the tail as a sparkline so a
+ * stalled run is visible at a glance, which the since-start
+ * average (SpeedBps) hides.
+ */
+export interface SpeedSample {
+  at: string;
+  bps: number;
 }
 
 /**
@@ -2351,6 +2405,11 @@ export const DesktopService = {
    * OnBeforeQuit again.
    */
   confirmExit: bind<[boolean], void>("DesktopService.ConfirmExit", (quit: boolean) => [quit]),
+  /**
+   * ControlSyncJob applies a panel control action to a running
+   * sync task (v0.72.37): "pause" / "resume" / "cancel".
+   */
+  controlSyncJob: bind<[string, string], void>("DesktopService.ControlSyncJob", (jobID: string, action: string) => [jobID, action]),
   /**
    * CreateVault creates a vault in a new or empty folder and
    * returns it plus the one-time recovery code.

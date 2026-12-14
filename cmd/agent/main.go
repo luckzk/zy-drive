@@ -408,6 +408,7 @@ func runServer(args []string) {
 	// card shows phase/counts/log like a local one.
 	application.SyncLogHook = runner.RecordSyncLog
 	application.SyncResultHook = runner.RecordSyncResult
+	application.SyncItemBytesHook = runner.RecordSyncItemBytes
 	// Startup: read-only bundle reconcile (warnings only — a
 	// damaged bundle file never stops a runnable job) + retry
 	// bundle deletions promised by earlier job deletes.

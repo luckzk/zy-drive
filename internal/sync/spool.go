@@ -153,6 +153,10 @@ type countingSeekableSource struct {
 	// delegate Stat to the underlying source (a local file
 	// reports its real mtime).
 	modTime time.Time
+
+	// ctx/gate (v0.72.37): pause holds ReadAt in place.
+	ctx  context.Context
+	gate *PauseGate
 }
 
 func (c *countingSeekableSource) Read(b []byte) (int, error) {
@@ -164,6 +168,11 @@ func (c *countingSeekableSource) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (c *countingSeekableSource) ReadAt(b []byte, off int64) (int, error) {
+	if c.gate != nil && c.ctx != nil {
+		if err := c.gate.Wait(c.ctx); err != nil {
+			return 0, err
+		}
+	}
 	n, err := c.rs.ReadAt(b, off)
 	if n > 0 {
 		if c.limiter != nil {

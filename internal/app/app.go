@@ -84,6 +84,14 @@ type App struct {
 	// and keep the most recent error for the card. The desktop
 	// leaves it nil — local runs count into localProgress.
 	SyncResultHook func(jobID string, err error)
+	// SyncItemBytesHook, when set (Agent process only,
+	// v0.72.37), receives per-file moved bytes for the panel's
+	// current-file percentage. Desktop nil — localProgress.
+	SyncItemBytesHook func(jobID, path string, n int64)
+	// controls holds pause/cancel switches of live runs
+	// (v0.72.37, synccontrol.go), keyed by job ID.
+	controls  map[string]*jobControl
+	controlMu sync.Mutex
 	// runningJobs tracks jobs with a run in flight on this
 	// process (v0.44.0): the sync page reads it so "立即同步"
 	// stays disabled while a run executes even after navigating
@@ -324,6 +332,15 @@ type localLiveProgress struct {
 	log           []agentapi.RunLogEntry
 	logTruncated  int
 	confirmCh     chan string
+	// v0.72.37 panel extras: per-file moved bytes (current
+	// file %), recent-speed sampler, upcoming queue, previous
+	// run summary. Paused is read off the job's gate at
+	// snapshot time, not stored here.
+	currentBytes int64
+	itemBytes    map[string]int64
+	sampler      agentapi.SpeedSampler
+	queue        agentapi.QueueTracker
+	prevRun      *agentapi.PrevRunSummary
 }
 
 // initLocalProgress creates the live entry for a desktop run
@@ -366,11 +383,37 @@ func (a *App) recordLocalProgress(jobID, runID, phase, path string, size int64) 
 	if phase == "start" {
 		p.current = path
 		p.currentSize = size
+		p.queue.MarkStarted(path)
+		if p.itemBytes == nil {
+			p.itemBytes = map[string]int64{}
+		}
+		p.itemBytes[path] = 0
+		p.currentBytes = 0
 		return
 	}
 	p.done++
 	p.current = path
 	p.currentSize = size
+	p.currentBytes = p.itemBytes[path]
+}
+
+// recordLocalItemBytes adds moved bytes for one file
+// (v0.72.37) and mirrors them into currentBytes when that file
+// is the one the panel is showing.
+func (a *App) recordLocalItemBytes(jobID, path string, n int64) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	p, ok := a.localProgress[jobID]
+	if !ok {
+		return
+	}
+	if p.itemBytes == nil {
+		p.itemBytes = map[string]int64{}
+	}
+	p.itemBytes[path] += n
+	if p.current == path {
+		p.currentBytes = p.itemBytes[path]
+	}
 }
 
 // recordLocalBytes adds chunk bytes to a desktop run's live
@@ -383,6 +426,7 @@ func (a *App) recordLocalBytes(jobID string, n int64) {
 		return
 	}
 	p.bytesDone += n
+	p.sampler.Record(time.Now(), p.bytesDone)
 }
 
 // recordLocalResult counts one finished item into a desktop
@@ -435,30 +479,41 @@ func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
 	}
 	logCopy := make([]agentapi.RunLogEntry, len(p.log))
 	copy(logCopy, p.log)
+	queue, queueRemaining := p.queue.Upcoming(5)
+	paused := false
+	if g := a.jobGate(jobID); g != nil {
+		paused = g.Paused()
+	}
 	return agentapi.JobProgress{
 		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
-		SpeedBps:      agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
-		Phase:         p.phase,
-		SrcDirs:       p.srcDirs,
-		SrcFiles:      p.srcFiles,
-		DstDirs:       p.dstDirs,
-		DstFiles:      p.dstFiles,
-		ToUpload:      p.toUpload,
-		ToUpdate:      p.toUpdate,
-		ToDelete:      p.toDelete,
-		SameCount:     p.sameCount,
-		FilteredOut:   p.filteredOut,
-		Succeeded:     p.succeeded,
-		Failed:        p.failed,
-		LastError:     p.lastError,
-		CurrentSize:   p.currentSize,
-		HasDeletes:    p.hasDeletes,
-		GateTriggered: p.gateTriggered,
-		GateReason:    p.gateReason,
-		Log:           logCopy,
-		LogTruncated:  p.logTruncated,
+		SpeedBps:       agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		Phase:          p.phase,
+		SrcDirs:        p.srcDirs,
+		SrcFiles:       p.srcFiles,
+		DstDirs:        p.dstDirs,
+		DstFiles:       p.dstFiles,
+		ToUpload:       p.toUpload,
+		ToUpdate:       p.toUpdate,
+		ToDelete:       p.toDelete,
+		SameCount:      p.sameCount,
+		FilteredOut:    p.filteredOut,
+		Succeeded:      p.succeeded,
+		Failed:         p.failed,
+		LastError:      p.lastError,
+		CurrentSize:    p.currentSize,
+		HasDeletes:     p.hasDeletes,
+		GateTriggered:  p.gateTriggered,
+		GateReason:     p.gateReason,
+		Log:            logCopy,
+		LogTruncated:   p.logTruncated,
+		Paused:         paused && !p.finished,
+		CurrentBytes:   p.currentBytes,
+		SpeedSamples:   p.sampler.Samples(),
+		Queue:          queue,
+		QueueRemaining: queueRemaining,
+		PrevRun:        p.prevRun,
 	}, true
 }
 
