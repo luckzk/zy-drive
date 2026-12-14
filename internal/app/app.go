@@ -107,6 +107,17 @@ type App struct {
 	// runJob starts and dropped when it ends.
 	localProgress map[string]*localLiveProgress
 	runningMu     sync.Mutex
+	// agentProgressSeen is this desktop session's last
+	// successfully fetched progress per Agent job (v0.72.43),
+	// memory only — never persisted. It exists solely so an
+	// unreachable Agent can be reported honestly: "连不上
+	// Agent，以下是上次看到的状态（ObservedAt）", instead of
+	// the job silently vanishing from the poll and the panel
+	// replaying a stale copy as if it were live. The Agent
+	// remains the source of truth; this cache is display-only
+	// and dies with the process. Guarded by agentProgressMu.
+	agentProgressSeen map[string]agentapi.JobProgress
+	agentProgressMu   sync.Mutex
 	// secrets encrypts mount credentials at rest (AES-256-GCM, key
 	// from the config dir's master.key). Nil until SetSecrets is
 	// called at startup; cloud mounts cannot be added without it.
@@ -259,13 +270,14 @@ type MountHandle struct {
 // New returns an App. The transfer worker is started by the caller.
 func New(db *cache.DB, registry *storage.Registry, queue *transfer.Queue) *App {
 	return &App{
-		DB:            db,
-		Registry:      registry,
-		Queue:         queue,
-		mounts:        map[string]MountHandle{},
-		agents:        map[string]*domain.Agent{},
-		runningJobs:   map[string]bool{},
-		localProgress: map[string]*localLiveProgress{},
+		DB:                db,
+		Registry:          registry,
+		Queue:             queue,
+		mounts:            map[string]MountHandle{},
+		agents:            map[string]*domain.Agent{},
+		runningJobs:       map[string]bool{},
+		localProgress:     map[string]*localLiveProgress{},
+		agentProgressSeen: map[string]agentapi.JobProgress{},
 		// Cross-mount search state (v0.21.0, §21): maps are
 		// created here so SearchAll never touches a nil map;
 		// the semaphore is created lazily on first use.

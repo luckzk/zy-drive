@@ -163,6 +163,19 @@ type JobProgress struct {
 	// skipped as already-identical / excluded / deferred.
 	FailedItems []FailedItem `json:"failedItems,omitempty"`
 	Skipped     int          `json:"skipped,omitempty"`
+	// Unavailable / ObservedAt (v0.72.43): desktop-side fetch
+	// metadata for Agent jobs. The Agent is the source of truth
+	// for execution state; when it cannot be reached the desktop
+	// must say so instead of replaying its last copy as live.
+	// Unavailable=true marks "this entry is NOT live": either no
+	// state could be fetched at all, or the fields are the last
+	// state this desktop session successfully observed at
+	// ObservedAt. A successful fetch stamps ObservedAt=now and
+	// leaves Unavailable false. The Agent itself never sets
+	// these — only the desktop client wrapper does.
+	Unavailable       bool      `json:"unavailable,omitempty"`
+	UnavailableReason string    `json:"unavailableReason,omitempty"`
+	ObservedAt        time.Time `json:"observedAt,omitempty"`
 }
 
 // ReconcileWithRun makes a persisted progress detail agree with

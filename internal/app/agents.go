@@ -517,14 +517,21 @@ func (a *App) ListJobRuns(ctx context.Context, jobID string) ([]agentapi.RunResp
 }
 
 // ListJobProgress returns the live progress of every sync job
-// (v0.44.0), one entry per job, for the sync page's 10s poll —
+// (v0.44.0), one entry per job, for the sync page's poll —
 // the source of truth for the "立即同步" button's running state
-// and for the live progress line under a running record.
-// Local jobs report the in-flight state tracked on this process
-// (runJob marks it); Agent jobs ask their Agent's /progress
-// endpoint. A job whose Agent cannot be reached, or whose Agent
-// predates the endpoint (404), is simply skipped — the page
-// keeps its last known state instead of failing the whole poll.
+// and for the resident task panel.
+//
+// Data split (v0.72.43, docs/agent-desktop-data-split.md): the
+// Agent is the source of truth for an Agent job's execution
+// state (progress/log/summary/records/snapshot/resume), so
+// every poll fetches it from the Agent; the desktop persists
+// no copy to replay. When the Agent cannot be reached the job
+// still gets an entry, marked Unavailable: with this session's
+// last successfully observed state + ObservedAt when there is
+// one (explicitly stale, never presented as live), or empty
+// when nothing was ever fetched. Local jobs are the desktop's
+// own truth: live in-process progress, falling back to the
+// persisted last-run detail after an app restart.
 func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, error) {
 	jobs := a.ListSyncJobs()
 	out := make([]agentapi.JobProgress, 0, len(jobs))
@@ -540,6 +547,8 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 			} else if p, ok := a.latestPersistedDetail(job.ID); ok {
 				// Resident panel (v0.72.39): after an app
 				// restart the last run's detail still shows.
+				// Local jobs only — Agent jobs never replay a
+				// desktop-side copy (v0.72.43).
 				out = append(out, p)
 			} else {
 				out = append(out, agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)})
@@ -548,23 +557,66 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 		}
 		ag, err := a.AgentForJob(job)
 		if err != nil || ag == nil {
+			out = append(out, a.unavailableAgentProgress(job.ID,
+				"这个任务没有指定可用的 Agent，拿不到它的运行状态。"))
 			continue
 		}
 		c, err := a.agentClient(ctx, ag)
 		if err != nil {
 			log.Printf("app: list job progress: agent %q unreachable: %v", ag.Name, err)
+			out = append(out, a.unavailableAgentProgress(job.ID,
+				fmt.Sprintf("连不上 Agent「%s」，拿不到实时状态。", ag.Name)))
 			continue
 		}
 		p, err := c.Progress(ctx, job.ID)
 		if err != nil {
-			// An Agent that predates /progress answers 404; a
-			// live state is then unavailable, not an error.
+			// An Agent that predates /progress answers 404:
+			// say so plainly instead of dropping the job.
 			log.Printf("app: list job progress: job %q: %v", job.Name, err)
+			out = append(out, a.unavailableAgentProgress(job.ID,
+				fmt.Sprintf("Agent「%s」版本较旧，没有进度接口，请更新服务器上的 Agent。", ag.Name)))
 			continue
 		}
+		p.JobID = job.ID
+		p.Unavailable = false
+		p.UnavailableReason = ""
+		p.ObservedAt = time.Now().UTC()
+		a.rememberAgentProgress(p)
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// rememberAgentProgress keeps this session's last successfully
+// fetched Agent progress (memory only, v0.72.43) so a later
+// unreachable poll can label it stale with its ObservedAt.
+func (a *App) rememberAgentProgress(p agentapi.JobProgress) {
+	a.agentProgressMu.Lock()
+	defer a.agentProgressMu.Unlock()
+	if a.agentProgressSeen == nil {
+		a.agentProgressSeen = map[string]agentapi.JobProgress{}
+	}
+	a.agentProgressSeen[p.JobID] = p
+}
+
+// unavailableAgentProgress builds the honest "cannot reach the
+// Agent" entry: last observed state when this session has one
+// (marked Unavailable, ObservedAt preserved), else empty.
+func (a *App) unavailableAgentProgress(jobID, reason string) agentapi.JobProgress {
+	a.agentProgressMu.Lock()
+	p, ok := a.agentProgressSeen[jobID]
+	a.agentProgressMu.Unlock()
+	if !ok {
+		p = agentapi.JobProgress{JobID: jobID}
+	}
+	p.JobID = jobID
+	p.Unavailable = true
+	p.UnavailableReason = reason
+	// A stale entry must not offer live controls (pause/cancel/
+	// delete-confirm) the desktop cannot deliver.
+	p.Paused = false
+	p.GateTriggered = false
+	return p
 }
 
 func (a *App) AgentForJob(job *domain.SyncJob) (*domain.Agent, error) {
@@ -614,9 +666,12 @@ func (a *App) latestPersistedDetail(jobID string) (agentapi.JobProgress, bool) {
 }
 
 // GetJobRunDetail returns one historical run's persisted panel
-// detail (v0.72.39) — local DB or the Agent's, mirroring
-// ListJobRuns. Nil (no error) when that run predates detail
-// persistence; the panel then falls back to the run record.
+// detail (v0.72.39). Local jobs read the desktop DB; Agent jobs
+// always fetch from the Agent (v0.72.43 data split) — the
+// desktop keeps no copy, so an unreachable Agent is an error
+// the panel must show, not a stale replay. Nil (no error) when
+// that run predates detail persistence; the panel then falls
+// back to the run record fetched in the same breath.
 func (a *App) GetJobRunDetail(ctx context.Context, jobID, runID string) (*agentapi.JobProgress, error) {
 	var job *domain.SyncJob
 	for _, j := range a.ListSyncJobs() {

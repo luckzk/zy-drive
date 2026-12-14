@@ -759,7 +759,7 @@ export interface JobProgress {
    * contains scan → compare → transfer, and the card shows
    * where it is. Phase is one of scanning / comparing /
    * waiting-confirm / transferring / done / failed /
-   * cancelled ("" from older Agents). Src/Dst counts fill in
+   * cancelled / interrupted ("" from older Agents). Src/Dst counts fill in
    * during the scan; To* counts land when the compare
    * finishes. GateTriggered/GateReason/HasDeletes describe a
    * waiting-confirm pause the UI must resolve.
@@ -818,6 +818,21 @@ export interface JobProgress {
    */
   failedItems?: FailedItem[];
   skipped?: number;
+  /**
+   * Unavailable / ObservedAt (v0.72.43): desktop-side fetch
+   * metadata for Agent jobs. The Agent is the source of truth
+   * for execution state; when it cannot be reached the desktop
+   * must say so instead of replaying its last copy as live.
+   * Unavailable=true marks "this entry is NOT live": either no
+   * state could be fetched at all, or the fields are the last
+   * state this desktop session successfully observed at
+   * ObservedAt. A successful fetch stamps ObservedAt=now and
+   * leaves Unavailable false. The Agent itself never sets
+   * these — only the desktop client wrapper does.
+   */
+  unavailable?: boolean;
+  unavailableReason?: string;
+  observedAt?: string;
 }
 
 /**

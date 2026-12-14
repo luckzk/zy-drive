@@ -1290,14 +1290,18 @@ function RunTaskPanel({
     if (el && running) el.scrollTop = el.scrollHeight
   }, [logLen, running])
   const runKey = progress?.runId || progress?.startedAt || ''
-  if (!progress || (!progress.running && !progress.phase && !(progress.log && progress.log.length > 0))) return null
+  // 连不上 Agent（v0.72.43 数据分工）：Agent 是执行真相，桌面
+  // 不拿旧副本冒充实时——unavailable 时明确标注，以下字段至多
+  // 是本次会话上次看到的状态（observedAt），不是实时进度。
+  const unavailable = progress?.unavailable === true
+  if (!progress || (!unavailable && !progress.running && !progress.phase && !(progress.log && progress.log.length > 0))) return null
   const bytesDone = progress.bytesDone ?? 0
   const totalBytes = progress.totalBytes ?? 0
   const speed = formatSpeed(progress.speedBps ?? 0)
   const percent =
     totalBytes > 0 ? Math.min(100, Math.floor((bytesDone / totalBytes) * 100)) : progress.total > 0 ? Math.floor((progress.done / progress.total) * 100) : 0
   const eta =
-    progress.running && totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
+    !unavailable && progress.running && totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
       ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / (progress.speedBps as number)))
       : ''
   // 终态以最新运行记录为准（v0.72.42）：详情是运行中落盘的，
@@ -1311,15 +1315,21 @@ function RunTaskPanel({
   }
   const startedMs = validMs(progress.startedAt)
   const endedMs = validMs(progress.endedAt)
+  const observedMs = validMs(progress.observedAt)
   const staleLivePhase =
     !progress.running &&
     (progress.phase === 'scanning' || progress.phase === 'comparing' ||
       progress.phase === 'transferring' || progress.phase === 'waiting-confirm')
   const phase = staleLivePhase ? 'interrupted' : progress.phase
+  // 已用时：连不上时冻结在上次看到的时刻，不随桌面时钟假装
+  // 还在实时推进。
+  const elapsedEndMs = Number.isFinite(endedMs) ? endedMs : unavailable && Number.isFinite(observedMs) ? observedMs : Date.now()
   const elapsed = Number.isFinite(startedMs) && (progress.running || Number.isFinite(endedMs))
-    ? formatDurationSecs(Math.max(0, ((Number.isFinite(endedMs) ? endedMs : Date.now()) - startedMs) / 1000))
+    ? formatDurationSecs(Math.max(0, (elapsedEndMs - startedMs) / 1000))
     : ''
-  const phaseText = progress.paused && progress.running
+  const phaseText = unavailable
+    ? '连不上 Agent'
+    : progress.paused && progress.running
     ? '已暂停'
     : phase === 'scanning'
       ? '正在扫描'
@@ -1340,7 +1350,7 @@ function RunTaskPanel({
                     : progress.total > 0
                       ? '正在同步'
                       : '正在生成同步计划…'
-  const oldAgent = !progress.phase && !(progress.log && progress.log.length > 0)
+  const oldAgent = !unavailable && !progress.phase && !(progress.log && progress.log.length > 0)
   const hasCompare =
     phase !== undefined &&
     phase !== 'scanning' &&
@@ -1357,7 +1367,7 @@ function RunTaskPanel({
     : -1
   const steps = ['扫描', '比对', '传输', '完成']
   const showBar = progress.total > 0 || phase === 'transferring' || phase === 'done'
-  const indeterminate = progress.running && !showBar && !oldAgent
+  const indeterminate = !unavailable && progress.running && !showBar && !oldAgent
   type Stat = { label: string; value: string; sub?: string; tone?: 'ok' | 'bad' | 'warn' }
   const stats: Stat[] = [
     { label: '已扫描 · 源端', value: `${progress.srcFiles ?? 0}`, sub: `个文件 · ${progress.srcDirs ?? 0} 个文件夹` },
@@ -1434,7 +1444,7 @@ function RunTaskPanel({
     : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|等待)/.test(text) ? 'run-log-phase'
     : /完成/.test(text) ? 'run-log-ok'
     : ''
-  if (progress.running && collapsedRun === runKey && phase !== 'waiting-confirm') {
+  if (!unavailable && progress.running && collapsedRun === runKey && phase !== 'waiting-confirm') {
     return (
       <div className="run-panel run-panel-collapsed">
         <span className="run-phase-badge">
@@ -1453,12 +1463,12 @@ function RunTaskPanel({
   return (
     <div className="run-panel">
       <div className="run-panel-head">
-        <span className={`run-phase-badge${phase === 'failed' || phase === 'interrupted' ? ' bad' : phase === 'waiting-confirm' ? ' warn' : ''}`}>
-          {progress.running && <span className="run-live-dot" />}
+        <span className={`run-phase-badge${unavailable || phase === 'failed' || phase === 'interrupted' ? ' bad' : phase === 'waiting-confirm' ? ' warn' : ''}`}>
+          {!unavailable && progress.running && <span className="run-live-dot" />}
           {phaseText}
         </span>
         <span className="run-head-right">
-          {progress.running && phase !== 'waiting-confirm' && (
+          {!unavailable && progress.running && phase !== 'waiting-confirm' && (
             <>
               <button className="btn btn-sm" onClick={() => onControl(job, progress.paused ? 'resume' : 'pause')}>
                 {progress.paused ? '恢复' : '暂停'}
@@ -1475,7 +1485,7 @@ function RunTaskPanel({
               )}
             </>
           )}
-          {progress.running && phase !== 'waiting-confirm' && (
+          {!unavailable && progress.running && phase !== 'waiting-confirm' && (
             <button className="btn btn-sm" onClick={() => setCollapsedRun(runKey)}>收起</button>
           )}
           {showBar && <span className="run-percent">{percent}%</span>}
@@ -1493,6 +1503,14 @@ function RunTaskPanel({
         </span>
       </div>
       <div className="run-settings">{settingsSummary}</div>
+      {unavailable && (
+        <div className="error-box" style={{ marginTop: 8 }}>
+          {progress.unavailableReason || '连不上 Agent，拿不到实时状态。'}
+          {Number.isFinite(observedMs)
+            ? `以下为上次看到的状态（${formatTime(progress.observedAt as string)}），不是实时进度；Agent 上的任务不受桌面影响，连上后自动刷新。`
+            : '本次打开还没拿到过它的状态；Agent 上的任务不受桌面影响，连上后自动刷新。'}
+        </div>
+      )}
       {oldAgent ? (
         <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>
           Agent 版本较旧，没有阶段与日志信息；更新服务器上的 Agent 后这里会显示完整进度。
@@ -1544,7 +1562,7 @@ function RunTaskPanel({
               </div>
             ))}
           </div>
-          {progress.current && progress.running && (
+          {!unavailable && progress.current && progress.running && (
             <div className="run-current-wrap">
               <div className="run-current">
                 <span className="run-stat-label">当前文件</span>
@@ -1563,7 +1581,7 @@ function RunTaskPanel({
               )}
             </div>
           )}
-          {progress.running && queue.length > 0 && (
+          {!unavailable && progress.running && queue.length > 0 && (
             <div className="run-queue">
               <div className="run-stat-label">接下来要传（还剩 {progress.queueRemaining ?? queue.length} 项）</div>
               {queue.map((q, i) => (
@@ -1624,7 +1642,7 @@ function RunTaskPanel({
           最近错误：{friendlyErrorOrNull(progress.lastError) ?? progress.lastError}
         </p>
       )}
-      {phase === 'waiting-confirm' && (
+      {!unavailable && phase === 'waiting-confirm' && (
         <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 10 }}>
           <p style={{ margin: '0 0 8px', fontSize: 13 }}>
             {progress.gateTriggered
@@ -2132,7 +2150,8 @@ export default function SyncJobsPage({
   const selectRun = async (job: SyncJob, r: RunResponse) => {
     setSelectedRunByJob((prev) => ({ ...prev, [job.id]: r.run.id }))
     const key = `${job.id}/${r.run.id}`
-    if (key in detailByKey) return
+    // 每次打开都重新拉（v0.72.43）：Agent 任务详情以 Agent 为准，
+    // 不用前端缓存的旧详情冒充当前状态。
     try {
       const detail = await api.getJobRunDetail(job.id, r.run.id)
       setDetailByKey((prev) => ({ ...prev, [key]: detail }))
@@ -2154,20 +2173,18 @@ export default function SyncJobsPage({
       const latest = runs[0]
       if (latest) {
         const key = `${jobId}/${latest.run.id}`
-        setDetailByKey((prev) => {
-          if (key in prev) return prev
-          void api.getJobRunDetail(jobId, latest.run.id)
-            .then((detail) => setDetailByKey((cur) => ({ ...cur, [key]: detail })))
-            .catch(() => setDetailByKey((cur) => ({ ...cur, [key]: null })))
-          return prev
-        })
+        // 每次拉记录都重新拉最近一次详情（v0.72.43 数据分工）：
+        // Agent 任务以 Agent 上的详情为准，不回放前端旧缓存。
+        void api.getJobRunDetail(jobId, latest.run.id)
+          .then((detail) => setDetailByKey((cur) => ({ ...cur, [key]: detail })))
+          .catch(() => setDetailByKey((cur) => ({ ...cur, [key]: null })))
       }
-      return runs
       setRunsError((prev) => {
         const next = { ...prev }
         delete next[jobId]
         return next
       })
+      return runs
     } catch (e) {
       setRunsError((prev) => ({ ...prev, [jobId]: friendlyError(e) }))
       return []
@@ -2220,7 +2237,7 @@ export default function SyncJobsPage({
       agentProgressRef.current = next
       setAgentProgress(next)
       // 运行中/刚结束的任务面板保持展开（常驻面板不消失）。
-      const runningIds = list.filter((p) => p.running).map((p) => p.jobId)
+      const runningIds = list.filter((p) => p.running && !p.unavailable).map((p) => p.jobId)
       if (runningIds.length > 0) {
         setPanelOpenByJob((cur) => {
           const nextOpen = { ...cur }
@@ -2231,7 +2248,7 @@ export default function SyncJobsPage({
       }
       let ended = false
       for (const id of Object.keys(prev)) {
-        if (prev[id]?.running && next[id] && !next[id].running) {
+        if (prev[id]?.running && !prev[id]?.unavailable && next[id] && !next[id].running && !next[id].unavailable) {
           ended = true
           if (panelOpenRef.current[id]) void loadRuns(id)
         }
@@ -2241,7 +2258,16 @@ export default function SyncJobsPage({
         onRan()
       }
     } catch {
-      // Best-effort poll: keep the last known state.
+      // 轮询本身失败（v0.72.43）：已有状态一律标为连不上+
+      // 上次看到时间，不继续冒充实时。
+      setAgentProgress((cur) => {
+        const next: Record<string, JobProgress> = {}
+        for (const [id, p] of Object.entries(cur)) {
+          next[id] = p.unavailable ? p : { ...p, unavailable: true, unavailableReason: '连不上 Agent，拿不到实时状态。' }
+        }
+        agentProgressRef.current = next
+        return next
+      })
     }
   }, [loadRuns, loadQuiet, onRan])
 
@@ -2426,14 +2452,14 @@ export default function SyncJobsPage({
           const selectedDetail = selectedRunId ? detailByKey[`${job.id}/${selectedRunId}`] : undefined
           const latestRun = (runsByJob[job.id] ?? [])[0]
           const latestDetail = latestRun ? detailByKey[`${job.id}/${latestRun.run.id}`] : undefined
-          const liveHasData = !!live && (!!live.phase || (live.log?.length ?? 0) > 0 || live.running)
+          const liveHasData = !!live && (!!live.phase || (live.log?.length ?? 0) > 0 || live.running || live.unavailable === true)
           const panelProgress =
             selectedRunId && !live?.running
               ? (selectedDetail ?? (selectedRun ? synthesizeDetail(job, selectedRun) : undefined))
               : liveHasData
                 ? live
                 : (latestDetail ?? (latestRun ? synthesizeDetail(job, latestRun) : live))
-          const hasPanelData = !!panelProgress && (!!panelProgress.phase || (panelProgress.log?.length ?? 0) > 0 || panelProgress.running)
+          const hasPanelData = !!panelProgress && (!!panelProgress.phase || (panelProgress.log?.length ?? 0) > 0 || panelProgress.running || panelProgress.unavailable === true)
           return (
           <div
             key={job.id}
