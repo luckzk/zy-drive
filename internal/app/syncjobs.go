@@ -110,10 +110,13 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 	// source-then-target walk doubled the preview wait on
 	// nested trees, and an empty target still waited for the
 	// whole source tree before its single List even started.
-	// Each Scan bounds its own List concurrency; the two sides
-	// are usually different drives, and same-drive jobs stay
-	// within the same per-scan bound the serial walk's
-	// replacement already accepts.
+	// The two sides share one List limiter (v0.72.34), so the
+	// total in flight stays at the scan bound even on
+	// same-drive jobs — 8 per side risked provider 429s.
+	if st, err := a.GetSettings(); err == nil {
+		sync.SetScanConcurrency(st.SyncScanConcurrency)
+	}
+	limiter := sync.NewScanLimiter()
 	type scanResult struct {
 		snap *sync.Snapshot
 		err  error
@@ -125,7 +128,7 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 		if progress != nil {
 			hook = func(dirs, files int) { progress("scanning-src", dirs, files) }
 		}
-		snap, err := sync.ScanWithProgress(ctx, src, job.SrcRef, hook)
+		snap, err := sync.ScanWithSharedLimiter(ctx, src, job.SrcRef, hook, limiter)
 		srcCh <- scanResult{snap, err}
 	}()
 	go func() {
@@ -151,7 +154,7 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 			if progress != nil {
 				hook = func(dirs, files int) { progress("scanning-dst", dirs, files) }
 			}
-			snap, err = sync.ScanWithProgress(ctx, dst, dstRef, hook)
+			snap, err = sync.ScanWithSharedLimiter(ctx, dst, dstRef, hook, limiter)
 		}
 		dstCh <- scanResult{snap, err}
 	}()

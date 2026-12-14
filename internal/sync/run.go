@@ -303,7 +303,7 @@ func (r *Runner) ensureParentDirs(ctx context.Context, copies []PlanItem, dst st
 		for end < len(ordered) && strings.Count(ordered[end], "/") == depth {
 			end++
 		}
-		sem := make(chan struct{}, scanConcurrency)
+		sem := make(chan struct{}, ScanConcurrency())
 		var wg sync.WaitGroup
 		for _, dir := range ordered[start:end] {
 			wg.Add(1)

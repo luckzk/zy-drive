@@ -34,7 +34,7 @@ func TestSettingsRoundTripAcrossRestart(t *testing.T) {
 	want := Settings{
 		Theme: "dark", Language: "en", DownloadDir: downloadDir,
 		SyncCompare: "checksum", SyncConcurrency: 8,
-		SyncSpeedLimitKBps: 1024, SyncConflict: "keep-both",
+		SyncSpeedLimitKBps: 1024, SyncConflict: "keep-both", SyncScanConcurrency: 3,
 		ProxyMode: "manual", ProxyHTTP: "http://127.0.0.1:18080", ProxySOCKS5: "",
 		// Preview cache (v0.9.1): non-default values, so the
 		// round-trip actually covers them. (A limit of 0 is not a

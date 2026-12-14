@@ -46,6 +46,12 @@ type Settings struct {
 	SyncDeleteDefault        bool `json:"syncDeleteDefault"`        // global delete switch, default false
 	SyncDeleteGateMaxCount   int  `json:"syncDeleteGateMaxCount"`   // > this many deletes trips the gate, default 20
 	SyncDeleteGateMaxPercent int  `json:"syncDeleteGateMaxPercent"` // > this % of target files trips the gate, default 10
+	// SyncScanConcurrency (v0.72.34): how many folder List
+	// calls a sync scan (both sides together) and the
+	// parent-dir creation run at once, 1–8, default 1.
+	// Parallel listing speeds nested trees but can trip
+	// provider 429s, so the user owns the trade-off.
+	SyncScanConcurrency int `json:"syncScanConcurrency"`
 	// Proxy (Settings -> Network, 2026-11-25): where outbound
 	// traffic goes. system (default) = macOS system proxy when
 	// detected, else HTTP(S)_PROXY env vars; manual = the two
@@ -107,6 +113,7 @@ func DefaultSettings() Settings {
 		SyncDeleteDefault:        false,
 		SyncDeleteGateMaxCount:   sync.DefaultDeleteGateMaxCount,
 		SyncDeleteGateMaxPercent: sync.DefaultDeleteGateMaxPercent,
+		SyncScanConcurrency:      1,
 		ProxyMode:                string(netproxy.ModeSystem),
 		ProxyHTTP:                "",
 		ProxySOCKS5:              "",
@@ -178,6 +185,11 @@ func (a *App) GetSettings() (Settings, error) {
 	if v, ok := a.getSetting("sync.delete_gate_max_percent"); ok {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 100 {
 			s.SyncDeleteGateMaxPercent = n
+		}
+	}
+	if v, ok := a.getSetting("sync.scan_concurrency"); ok {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 8 {
+			s.SyncScanConcurrency = n
 		}
 	}
 	if v, ok := a.getSetting("proxy.mode"); ok {
@@ -280,6 +292,13 @@ func (a *App) SaveSettings(s Settings) error {
 	if s.SyncDeleteGateMaxPercent < 1 || s.SyncDeleteGateMaxPercent > 100 {
 		return fmt.Errorf("app: 删除安全闸比例上限要在 1–100%% 之间")
 	}
+	// Zero (old clients) is the default 1, not an error.
+	if s.SyncScanConcurrency == 0 {
+		s.SyncScanConcurrency = 1
+	}
+	if s.SyncScanConcurrency < 1 || s.SyncScanConcurrency > 8 {
+		return fmt.Errorf("app: 扫描并行数要在 1–8 之间")
+	}
 	switch s.PreviewCacheLimitMB {
 	case 0:
 		// An empty value (old clients, hand-built structs) is the
@@ -346,6 +365,7 @@ func (a *App) SaveSettings(s Settings) error {
 		}(),
 		"sync.delete_gate_max_count":   strconv.Itoa(s.SyncDeleteGateMaxCount),
 		"sync.delete_gate_max_percent": strconv.Itoa(s.SyncDeleteGateMaxPercent),
+		"sync.scan_concurrency":        strconv.Itoa(s.SyncScanConcurrency),
 		"proxy.mode":                   s.ProxyMode,
 		"proxy.http":                   s.ProxyHTTP,
 		"proxy.socks5":                 s.ProxySOCKS5,
@@ -386,6 +406,7 @@ func (a *App) SaveSettings(s Settings) error {
 	// And the transfer engine: concurrency + speed limit take
 	// effect for the next transfer / sync run, no restart.
 	a.ApplyTransferSettings()
+	sync.SetScanConcurrency(s.SyncScanConcurrency)
 	// And the preview cache: shrinking the limit trims to the new
 	// cap right away (a cache failure here is best-effort — the
 	// settings themselves are already saved, and the next cache
@@ -445,6 +466,9 @@ func (a *App) ApplyTransferSettings() {
 	if err != nil {
 		return
 	}
+	// Scan parallelism rides along (v0.72.34): applied at
+	// startup and on every settings save.
+	sync.SetScanConcurrency(s.SyncScanConcurrency)
 	conc := s.SyncConcurrency
 	if conc < 1 {
 		conc = 1

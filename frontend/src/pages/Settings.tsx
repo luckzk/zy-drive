@@ -336,7 +336,7 @@ export default function SettingsPage({
   // 一套范围校验：Number('') = 0、非法字符 = NaN，都会被
   // saveFields 里的 validateSettings 用同一句人话拦下（error
   // Toast），saved 没变；失败时把输入框写回已保存值。
-  const commitNumber = (field: 'syncConcurrency' | 'syncSpeedLimitKBps' | 'syncDeleteGateMaxCount' | 'syncDeleteGateMaxPercent', raw: string, el: HTMLInputElement) => {
+  const commitNumber = (field: 'syncConcurrency' | 'syncScanConcurrency' | 'syncSpeedLimitKBps' | 'syncDeleteGateMaxCount' | 'syncDeleteGateMaxPercent', raw: string, el: HTMLInputElement) => {
     const cur = savedRef.current
     if (!cur) return
     const n = Number(raw)
@@ -625,6 +625,7 @@ export default function SettingsPage({
         syncDeleteDefault: s.syncDeleteDefault ?? false,
         syncDeleteGateMaxCount: s.syncDeleteGateMaxCount ?? 20,
         syncDeleteGateMaxPercent: s.syncDeleteGateMaxPercent ?? 10,
+        syncScanConcurrency: s.syncScanConcurrency ?? 1,
         // v0.60.0 player fields: same stale-backend fallback —
         // an old backend that omits them reads as "auto mpv +
         // ZyDrive OSC", which is the shipped default.
@@ -703,6 +704,9 @@ export default function SettingsPage({
     // 属性只影响微调按钮，不拦键盘输入）。拒绝保存并给人话原因。
     if (!Number.isInteger(next.syncConcurrency) || next.syncConcurrency < 1 || next.syncConcurrency > 16) {
       return '默认并发数请填 1–16 之间的整数。'
+    }
+    if (!Number.isInteger(next.syncScanConcurrency) || next.syncScanConcurrency < 1 || next.syncScanConcurrency > 8) {
+      return '扫描并行数请填 1–8 之间的整数。'
     }
     if (!Number.isInteger(next.syncSpeedLimitKBps) || next.syncSpeedLimitKBps < 0) {
       return '限速请填大于等于 0 的整数（0 = 不限速）。'
@@ -2068,6 +2072,22 @@ export default function SettingsPage({
                   key={`sync-concurrency-${saved.syncConcurrency}`}
                   defaultValue={saved.syncConcurrency}
                   onBlur={(e) => commitNumber('syncConcurrency', e.target.value, e.target)}
+                />
+              }
+            />
+            <Row
+              title="扫描并行数（1–8）"
+              desc="同步前扫描文件夹时同时列几个目录（默认 1，最稳）。调大嵌套文件夹扫得快，但可能触发网盘限流（429）；源和目标两边合计不超过这个数，建文件夹也一样。"
+              control={
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={8}
+                  style={{ width: 120 }}
+                  key={`sync-scan-concurrency-${saved.syncScanConcurrency}`}
+                  defaultValue={saved.syncScanConcurrency}
+                  onBlur={(e) => commitNumber('syncScanConcurrency', e.target.value, e.target)}
                 />
               }
             />

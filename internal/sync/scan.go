@@ -10,6 +10,8 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -62,6 +64,25 @@ func Scan(ctx context.Context, p storage.Provider, rootRef string) (*Snapshot, e
 }
 
 func ScanWithProgress(ctx context.Context, p storage.Provider, rootRef string, progress ScanProgress) (*Snapshot, error) {
+	return scanWithLimiter(ctx, p, rootRef, progress, nil)
+}
+
+// ScanLimiter is a shared List-concurrency budget: pass the same
+// limiter to the source and target scans of one job so the two
+// sides together never exceed ScanConcurrency() List calls in
+// flight (v0.72.34 — 8 per side, 16 total, was enough to trip
+// provider 429s on same-drive jobs).
+type ScanLimiter chan struct{}
+
+func NewScanLimiter() ScanLimiter { return make(ScanLimiter, ScanConcurrency()) }
+
+// ScanWithSharedLimiter is ScanWithProgress drawing List slots
+// from a limiter shared with another scan.
+func ScanWithSharedLimiter(ctx context.Context, p storage.Provider, rootRef string, progress ScanProgress, limiter ScanLimiter) (*Snapshot, error) {
+	return scanWithLimiter(ctx, p, rootRef, progress, limiter)
+}
+
+func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, progress ScanProgress, limiter ScanLimiter) (*Snapshot, error) {
 	snap := &Snapshot{Nodes: map[string]domain.Node{}}
 	root := strings.TrimPrefix(rootRef, "local://")
 	root = strings.TrimPrefix(root, "local:")
@@ -83,42 +104,73 @@ func ScanWithProgress(ctx context.Context, p storage.Provider, rootRef string, p
 		}
 		return snap, nil
 	}
-	if err := scanIntoProgress(ctx, p, rootRef, root, snap, 0, progress); err != nil {
+	if err := scanIntoProgress(ctx, p, rootRef, root, snap, 0, progress, limiter); err != nil {
 		return nil, err
 	}
 	return snap, nil
 }
 
-// scanConcurrency bounds how many folder List calls one scan
-// runs at once (v0.72.33). The old walk was serial depth-first:
-// a tree nested many folders deep paid one round-trip per folder
-// in sequence, so the preview of a Copy job into an EMPTY target
-// still crawled — all of the time was the source tree, listed
-// one folder at a time. 8 is deliberately conservative: enough
-// to hide per-folder latency, low enough to stay clear of the
-// providers' rate limits (a 429 mid-scan fails the whole
-// preview, which is worse than a slower scan).
-const scanConcurrency = 8
+// scanConcurrency bounds how many folder List calls run at
+// once across BOTH sides of a job (they share one limiter).
+// The old walk was serial depth-first; v0.72.33 parallelised
+// it at 8 per side, which the user judged too aggressive for
+// provider rate limits. Since v0.72.34 it is a user setting
+// (Settings → 同步默认 → 扫描并行数， 1–8) defaulting to 1 —
+// fully serial, the safest against 429s; raise it only on
+// drives that tolerate it. The parent-dir creation in run.go
+// uses the same bound. The Agent has no settings UI and keeps
+// the default 1.
+var scanConcurrency atomic.Int32
+
+func init() { scanConcurrency.Store(1) }
+
+// ScanConcurrency is the current List/parent-dir parallelism.
+func ScanConcurrency() int {
+	n := int(scanConcurrency.Load())
+	if n < 1 {
+		return 1
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
+// SetScanConcurrency applies the user's setting (clamped 1–8).
+// Takes effect for the next scan / parent-dir batch.
+func SetScanConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > 8 {
+		n = 8
+	}
+	scanConcurrency.Store(int32(n))
+}
 
 // scanInto walks ref into snap. Folder listings run
-// concurrently (bounded by scanConcurrency); the snapshot
+// concurrently (bounded by ScanConcurrency()); the snapshot
 // contents and the levels semantics are exactly the serial
 // walk's. The first List error cancels the rest and is the
 // error returned — a partial snapshot is never handed back as
 // complete (Scan drops it on error, as before).
 func scanInto(ctx context.Context, p storage.Provider, ref, root string, snap *Snapshot, levels int) error {
-	return scanIntoProgress(ctx, p, ref, root, snap, levels, nil)
+	return scanIntoProgress(ctx, p, ref, root, snap, levels, nil, nil)
 }
 
-func scanIntoProgress(ctx context.Context, p storage.Provider, ref, root string, snap *Snapshot, levels int, progress ScanProgress) error {
+func scanIntoProgress(ctx context.Context, p storage.Provider, ref, root string, snap *Snapshot, levels int, progress ScanProgress, limiter ScanLimiter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	sem := limiter
+	if sem == nil {
+		sem = make(ScanLimiter, ScanConcurrency())
+	}
 	s := &scanner{
 		progress: progress,
 		p:        p,
 		root:     root,
 		snap:     snap,
-		sem:      make(chan struct{}, scanConcurrency),
+		sem:      sem,
 		cancel:   cancel,
 	}
 	s.walk(ctx, ref, levels)
@@ -139,7 +191,7 @@ type scanner struct {
 	p        storage.Provider
 	root     string
 	snap     *Snapshot
-	sem      chan struct{}
+	sem      ScanLimiter
 	cancel   context.CancelFunc
 
 	wg  sync.WaitGroup
@@ -153,15 +205,11 @@ type scanner struct {
 // the pool: parents release their slot before their children
 // need one.
 func (s *scanner) walk(ctx context.Context, ref string, levels int) {
-	select {
-	case s.sem <- struct{}{}:
-	case <-ctx.Done():
-		return
-	}
-	children, err := s.p.List(ctx, ref)
-	<-s.sem
+	children, err := s.listWithRetry(ctx, ref)
 	if err != nil {
-		s.fail(err)
+		if ctx.Err() == nil {
+			s.fail(err)
+		}
 		return
 	}
 	for _, n := range children {
@@ -199,6 +247,53 @@ func (s *scanner) walk(ctx context.Context, ref string, levels int) {
 				s.walk(ctx, ref, levels)
 			}(n.Ref, next)
 		}
+	}
+}
+
+// scanRetryBackoff is the first wait before retrying a
+// rate-limited List; it doubles per retry (v0.72.34). A var so
+// tests can shrink it.
+var scanRetryBackoff = 2 * time.Second
+
+// isRateLimitError spots provider throttling in a List error.
+// Drivers surface it as text ("http: rate limited (429)…",
+// "too many requests", Graph's throttling wording); there is no
+// typed error to match on.
+func isRateLimitError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "429") ||
+		strings.Contains(msg, "rate limit") ||
+		strings.Contains(msg, "rate-limited") ||
+		strings.Contains(msg, "too many requests") ||
+		strings.Contains(msg, "throttl")
+}
+
+// listWithRetry lists one folder, retrying rate-limit errors
+// with exponential backoff (up to 3 retries) before giving up.
+// The semaphore slot is released while waiting so a throttled
+// folder does not block the rest of the scan.
+func (s *scanner) listWithRetry(ctx context.Context, ref string) ([]domain.Node, error) {
+	backoff := scanRetryBackoff
+	for attempt := 0; ; attempt++ {
+		select {
+		case s.sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		children, err := s.p.List(ctx, ref)
+		<-s.sem
+		if err == nil {
+			return children, nil
+		}
+		if attempt >= 3 || !isRateLimitError(err) {
+			return nil, err
+		}
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		backoff *= 2
 	}
 }
 

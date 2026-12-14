@@ -1741,6 +1741,14 @@ export interface Settings {
   /** > this % of target files trips the gate, default 10 */
   syncDeleteGateMaxPercent: number;
   /**
+   * SyncScanConcurrency (v0.72.34): how many folder List
+   * calls a sync scan (both sides together) and the
+   * parent-dir creation run at once, 1–8, default 1.
+   * Parallel listing speeds nested trees but can trip
+   * provider 429s, so the user owns the trade-off.
+   */
+  syncScanConcurrency: number;
+  /**
    * Proxy (Settings -> Network, 2026-11-25): where outbound
    * traffic goes. system (default) = macOS system proxy when
    * detected, else HTTP(S)_PROXY env vars; manual = the two
