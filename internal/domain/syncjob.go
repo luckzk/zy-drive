@@ -121,6 +121,12 @@ const (
 	RunCompleted RunStatus = "completed"
 	RunFailed    RunStatus = "failed"
 	RunCancelled RunStatus = "cancelled"
+	// RunInterrupted is a run that never finished because the
+	// process died or restarted under it (v0.72.38). Startup
+	// cleanup (cache.MarkInterruptedRuns) rewrites leftover
+	// running/pending rows to this — a crashed run must not
+	// read "运行中" forever.
+	RunInterrupted RunStatus = "interrupted"
 )
 
 // Run is one actual execution of a SyncJob: plan, progress, result.

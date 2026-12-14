@@ -88,11 +88,27 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   // 给人话，别把 OpenPGP 的英文原样糊到对话框里。
   if (/bad passphrase|incorrect passphrase|passphrase.*(wrong|incorrect|invalid)|密码(错误|不对)/i.test(m)) return '私钥密码不对，请重新输入。'
   if (/no secret key|secret key not found|no private key/i.test(m)) return '没有找到对应的私钥：先在设置 → GPG 私钥里导入，再回来解密。'
+  // 重启中断（v0.72.38）：后端启动清理写的就是人话，原样显示，
+  // 别落到“同步失败。+原始错误”那条路。
+  if (/重启中断/.test(m)) return m
   if (/unknown mount/i.test(m)) return '找不到这个网盘，它可能已被移除。'
   if (/unknown agent/i.test(m)) return '找不到这个 Agent，它可能已被删除。'
   if (/connection refused/i.test(m)) return '连接被拒绝：对方服务没在运行，或地址/端口不对。'
-  if (/i\/o timeout|timeout/i.test(m)) return '连接超时：网络不通或对方没有响应。'
+  if (/i\/o timeout|timeout|deadline exceeded/i.test(m)) return '连接超时：网络不通或对方没有响应。'
   if (/no such host/i.test(m)) return '找不到这个主机：检查地址是否写对。'
+  // 同步失败具体化（v0.72.38）：运行记录只写“同步失败”太笼统，
+  // 常见引擎/网盘错误在这里翻成人话具体原因。后端已是中文人话
+  // 的（删除开关/安全闸/冲突选择）原样透传。
+  if (/删除未开启|删除安全闸|不能选“保留较新的”/.test(m)) return m
+  if (/context canceled|cancelled by user/i.test(m)) return '已取消（已传完的文件保留，下次同步接着来）。'
+  if (/429|rate.?limit|too many requests|throttl/i.test(m)) return '被网盘限流了（429）：请求太频繁，等一会儿再同步，或把设置里的扫描并行数调小。'
+  if (/quota|storage full|insufficient.*(space|storage)|no space left|disk full/i.test(m)) return '空间不够：目标盘配额已满或本地磁盘没空间了，清理后再同步。'
+  if (/too large|file size.*exceed|exceeds.*(limit|size)|413/i.test(m)) return '文件超过这个网盘的单文件大小上限，传不上去。'
+  if (/invalid.*name|illegal.*name|name.*not allowed|invalid character/i.test(m)) return '文件名不被目标盘接受（有它不允许的字符或太长），改名后再同步。'
+  if (/403|forbidden|permission denied|access denied/i.test(m)) return '没权限（403）：账号对这个文件夹没有写入/删除权限，或分享链接是只读的。'
+  if (/already exists|name conflict/i.test(m)) return '目标端已有同名文件/文件夹，冲突了。'
+  if (/connection reset|broken pipe|unexpected eof/i.test(m)) return '连接中途断了：网络不稳或对方提前关了连接，重试一次通常能接着传。'
+  if (/404|not found|no such file/i.test(m)) return '找不到文件或文件夹（404）：它可能已被删除或移走，刷新后重新同步。'
   return null
 }
 

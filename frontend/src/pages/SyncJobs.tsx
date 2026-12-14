@@ -1275,13 +1275,20 @@ function RunTaskPanel({
   const [logOpen, setLogOpen] = useState<boolean | null>(null)
   const [logFilter, setLogFilter] = useState<'all' | 'fail' | 'phase'>('all')
   const [confirmCancel, setConfirmCancel] = useState(false)
+  // 面板关闭/收起（v0.72.38）：按 runId 记，结束后关掉卡片
+  // 恢复简洁，运行中收起只留一行进度；新一轮 runId 不同，
+  // 面板自动重新展开，不会被上一轮的关闭状态吞掉。
+  const [dismissedRun, setDismissedRun] = useState<string | null>(null)
+  const [collapsedRun, setCollapsedRun] = useState<string | null>(null)
   const logLen = progress?.log?.length ?? 0
   const running = progress?.running ?? false
   useEffect(() => {
     const el = logRef.current
     if (el && running) el.scrollTop = el.scrollHeight
   }, [logLen, running])
+  const runKey = progress?.runId || progress?.startedAt || ''
   if (!progress || (!progress.running && !(progress.log && progress.log.length > 0))) return null
+  if (!progress.running && dismissedRun === runKey) return null
   const bytesDone = progress.bytesDone ?? 0
   const totalBytes = progress.totalBytes ?? 0
   const speed = formatSpeed(progress.speedBps ?? 0)
@@ -1309,7 +1316,7 @@ function RunTaskPanel({
             : progress.phase === 'done'
               ? '同步完成'
               : progress.phase === 'failed'
-                ? '同步失败，原因见最近错误与日志'
+                ? '同步失败'
                 : progress.phase === 'cancelled'
                   ? '已取消'
                   : progress.total > 0
@@ -1408,6 +1415,22 @@ function RunTaskPanel({
     : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|删除安全闸|已暂停|等待)/.test(text) ? 'run-log-phase'
     : /完成/.test(text) ? 'run-log-ok'
     : ''
+  if (progress.running && collapsedRun === runKey && progress.phase !== 'waiting-confirm') {
+    return (
+      <div className="run-panel run-panel-collapsed">
+        <span className="run-phase-badge">
+          <span className="run-live-dot" />
+          {phaseText}
+        </span>
+        <span className="run-collapsed-summary">
+          {showBar ? `文件 ${progress.done}/${progress.total} · ${percent}%` : `已扫描源端 ${progress.srcFiles ?? 0} · 目标端 ${progress.dstFiles ?? 0} 个文件`}
+          {speed ? ` · ${speed}` : ''}
+          {progress.current ? ` · ${truncateRunPath(progress.current)}` : ''}
+        </span>
+        <button className="btn btn-sm" onClick={() => setCollapsedRun(null)}>展开</button>
+      </div>
+    )
+  }
   return (
     <div className="run-panel">
       <div className="run-panel-head">
@@ -1432,6 +1455,12 @@ function RunTaskPanel({
                 <button className="btn btn-sm" onClick={() => setConfirmCancel(true)}>取消任务</button>
               )}
             </>
+          )}
+          {progress.running && progress.phase !== 'waiting-confirm' && (
+            <button className="btn btn-sm" onClick={() => setCollapsedRun(runKey)}>收起</button>
+          )}
+          {!progress.running && (
+            <button className="btn btn-sm" onClick={() => setDismissedRun(runKey)}>关闭</button>
           )}
           {showBar && <span className="run-percent">{percent}%</span>}
         </span>
@@ -1532,7 +1561,7 @@ function RunTaskPanel({
           )}
           {prev && (
             <div className="run-prev">
-              和上次对比：上次 {formatTime(prev.startedAt)} {prev.status === 'completed' ? '完成' : '失败'}，用时{' '}
+              和上次对比：上次 {formatTime(prev.startedAt)} {prev.status === 'completed' ? '完成' : prev.status === 'interrupted' ? '已中断' : prev.status === 'cancelled' ? '已取消' : '失败'}，用时{' '}
               {formatDurationSecs(prev.durationSecs)}
               {(prev.bytes ?? 0) > 0 ? `，共传 ${formatSize(prev.bytes as number)}` : ''}；本次已用时 {elapsed || '—'}
               {bytesDone > 0 ? `，已传 ${formatSize(bytesDone)}` : ''}。
@@ -1609,9 +1638,26 @@ function RunError({ error, onRetry, retryBusy }: { error: string; onRetry?: () =
   if (friendly !== null) {
     return <div style={{ fontSize: 12, color: 'var(--danger, #c0392b)', marginTop: 4 }}>{friendly}</div>
   }
+  // 具体化（v0.72.38）：引擎错误带动作+路径+原因
+  // （sync: copy /path: <cause> / app: preview scan source:
+  // <cause>），拆出来说清哪一步、哪个文件、什么原因，
+  // 不再只写一句“同步失败”。
+  const causeText = (cause: string) => {
+    const f = friendlyErrorOrNull(cause)
+    if (f !== null) return f
+    const chars = Array.from(cause.trim())
+    return chars.length > 160 ? `${chars.slice(0, 160).join('')}…` : cause.trim()
+  }
+  const scanMatch = error.match(/preview scan (source|target):\s*(.+)$/s)
+  const itemMatch = error.match(/sync: (copy|read|delete|conflict) (.+?):\s*(.+)$/s)
+  const specific = scanMatch
+    ? `扫描${scanMatch[1] === 'source' ? '源端' : '目标端'}时失败：${causeText(scanMatch[2])}`
+    : itemMatch
+      ? `${{ copy: '复制', read: '读取', delete: '删除', conflict: '处理冲突' }[itemMatch[1] as 'copy' | 'read' | 'delete' | 'conflict']} ${truncateRunPath(itemMatch[2])} 时失败：${causeText(itemMatch[3])}`
+      : null
   return (
     <div style={{ fontSize: 12, marginTop: 4 }}>
-      <span style={{ color: 'var(--danger, #c0392b)' }}>同步失败。</span>
+      <span style={{ color: 'var(--danger, #c0392b)', wordBreak: 'break-all' }}>{specific ?? '同步失败。'}</span>
       {onRetry && (
         <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={retryBusy} onClick={onRetry}>
           {retryBusy ? '运行中…' : '重新同步'}
@@ -1627,6 +1673,16 @@ function RunError({ error, onRetry, retryBusy }: { error: string; onRetry?: () =
       )}
     </div>
   )
+}
+
+// truncateRunPath caps one plan path in the run-history summary
+// (v0.72.38): keep the head (folder) and tail (file name), elide
+// the middle — a single very long file name must not dump the
+// whole card.
+function truncateRunPath(path: string): string {
+  const chars = Array.from(path)
+  if (chars.length <= 48) return path
+  return `${chars.slice(0, 24).join('')}…${chars.slice(-20).join('')}`
 }
 
 function RunHistory({
@@ -1675,7 +1731,7 @@ function RunHistory({
             ? transferred / durSecs
             : 0
         const statsLine =
-          durSecs == null
+          durSecs == null || run.status === 'interrupted'
             ? ''
             : run.status === 'completed' && transferred > 0 && avgSpeed > 0
               ? `共传 ${formatSize(transferred)} · 用时 ${formatDurationSecs(durSecs)} · 平均 ${formatSpeed(avgSpeed)}`
@@ -1686,7 +1742,17 @@ function RunHistory({
           <div key={run.id} className="plan-row" style={{ display: 'block' }}>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <span className={run.status === 'completed' ? 'badge badge-green' : run.status === 'failed' ? 'badge badge-red' : 'badge badge-amber'}>
-                {run.status === 'completed' ? '完成' : run.status === 'failed' ? '失败' : '运行中'}
+                {run.status === 'completed'
+                  ? '完成'
+                  : run.status === 'failed'
+                    ? '失败'
+                    : run.status === 'interrupted'
+                      ? '已中断'
+                      : run.status === 'cancelled'
+                        ? '已取消'
+                        : run.status === 'pending'
+                          ? '等待中'
+                          : '运行中'}
               </span>
               <span style={{ fontSize: 13 }}>{formatTime(run.startedAt)}</span>
               {run.endedAt && <span className="muted" style={{ fontSize: 12 }}>→ {formatTime(run.endedAt)}</span>}
@@ -1710,9 +1776,19 @@ function RunHistory({
             )}
             {run.error && <RunError error={run.error} onRetry={onRetry} retryBusy={retryBusy} />}
             {r.items && r.items.length > 0 && (
-              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                {r.items.slice(0, 10).map((it) => `${it.action === 'upload' ? '上传' : it.action === 'update' ? '更新' : it.action === 'delete' ? '删除' : it.action === 'conflict' ? '冲突' : it.action}${it.path}`).join(' · ')}
-                {r.items.length > 10 && ` · …还有 ${r.items.length - 10} 项`}
+              <div className="muted" style={{ fontSize: 12, marginTop: 4, wordBreak: 'break-all' }}>
+                {/* 摘要只给计数 + 前 3 项示例，单条路径也截断：
+                    一万项计划里前 10 条长文件名就能糊满整卡
+                    （2026-12-14 截图）。 */}
+                {`共 ${r.items.length} 项：`}
+                {r.items
+                  .slice(0, 3)
+                  .map(
+                    (it) =>
+                      `${it.action === 'upload' ? '上传' : it.action === 'update' ? '更新' : it.action === 'delete' ? '删除' : it.action === 'conflict' ? '冲突' : it.action} ${truncateRunPath(it.path)}`,
+                  )
+                  .join(' · ')}
+                {r.items.length > 3 && ` · …还有 ${r.items.length - 3} 项`}
               </div>
             )}
           </div>

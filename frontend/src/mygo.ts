@@ -1707,7 +1707,7 @@ export interface RunResponse {
 }
 
 /** RunStatus classifies one execution of a SyncJob. */
-export type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+export type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 
 /**
  * SearchAllResult is the single return value of

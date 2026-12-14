@@ -368,6 +368,18 @@ func runServer(args []string) {
 	}
 	defer db.Close()
 
+	// Startup cleanup (v0.72.38): runs left "running" by a
+	// previous Agent life (binary swap, crash, kill) are
+	// interrupted, not still running — rewrite them before the
+	// scheduler or API can serve the stale status. Server path
+	// only: CLI subcommands may run beside a live Agent and
+	// must not touch its in-flight run.
+	if n, err := db.MarkInterruptedRuns("Agent 重启中断：上次运行还没结束 Agent 就停了，已传完的文件保留，下次同步接着来。", time.Now()); err != nil {
+		log.Printf("mark interrupted runs: %v", err)
+	} else if n > 0 {
+		log.Printf("%d interrupted run(s) from a previous Agent life marked 已中断", n)
+	}
+
 	// Transfer worker: queued moves (batch copies the Agent itself
 	// enqueues, e.g. sync plan items go through the sync runner,
 	// not this queue — the worker is for ad-hoc transfers) run with
