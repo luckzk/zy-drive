@@ -598,6 +598,7 @@ func TestRunnerProgressDetail(t *testing.T) {
 	a.SyncBytesHook = r.RecordSyncBytes
 	a.SyncLogHook = r.RecordSyncLog
 	a.SyncResultHook = r.RecordSyncResult
+	a.SyncItemBytesHook = r.RecordSyncItemBytes
 	if _, err := r.RunNow(context.Background(), job.ID); err != nil {
 		t.Fatalf("RunNow: %v", err)
 	}
@@ -616,6 +617,9 @@ func TestRunnerProgressDetail(t *testing.T) {
 		for _, e := range pr.Log {
 			b.WriteString(e.Text)
 			b.WriteByte('\n')
+		}
+		if pr.Phase == "done" && (pr.CurrentBytes != 2 || pr.QueueRemaining != 0) {
+			t.Fatalf("panel extras currentBytes=%d queueRemaining=%d, want 2/0", pr.CurrentBytes, pr.QueueRemaining)
 		}
 		if pr.SrcFiles != 2 || pr.ToUpload != 1 {
 			t.Fatalf("counts srcFiles=%d toUpload=%d, want 2/1; log:\n%s", pr.SrcFiles, pr.ToUpload, b.String())

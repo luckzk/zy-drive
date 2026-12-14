@@ -2,6 +2,7 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,5 +119,75 @@ func TestStartSyncJobAsyncGatePauses(t *testing.T) {
 	entries, _ := os.ReadDir(dstDir)
 	if len(entries) != 25 {
 		t.Fatalf("dst files = %d, want 25 untouched", len(entries))
+	}
+}
+
+// TestSyncJobPauseResumeCancel (v0.72.37): panel pause holds
+// the task in place (scan included), resume lets it finish,
+// and cancel while paused ends it as cancelled, not failed.
+func TestSyncJobPauseResumeCancel(t *testing.T) {
+	a := newTestApp(t)
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "f.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	job := &domain.SyncJob{
+		ID: "j-async-pause", Name: "pause copy",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "local://" + dstDir,
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal,
+	}
+	// Pre-register a held gate so the pause is deterministic:
+	// StartSyncJobAsync reuses this control.
+	ctx, gate, cleanup := a.ensureJobControl(context.Background(), job.ID)
+	_ = ctx
+	defer cleanup()
+	gate.SetPaused(true)
+	if err := a.StartSyncJobAsync(job, nil, false); err != nil {
+		t.Fatalf("StartSyncJobAsync: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	p, ok := a.localProgressSnapshot(job.ID)
+	if !ok || !p.Running || !p.Paused {
+		t.Fatalf("paused snapshot running=%v paused=%v phase=%q", p.Running, p.Paused, p.Phase)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "f.txt")); !os.IsNotExist(err) {
+		t.Fatalf("file copied while paused (stat err=%v)", err)
+	}
+	if err := a.ControlLocalJob(job.ID, "resume"); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	p = waitPhase(t, a, job.ID, "done", "failed", "cancelled")
+	if p.Phase != "done" {
+		t.Fatalf("phase=%q log:\n%s", p.Phase, logText(p))
+	}
+	if p.CurrentBytes != 2 || p.QueueRemaining != 0 {
+		t.Fatalf("currentBytes=%d queueRemaining=%d, want 2/0", p.CurrentBytes, p.QueueRemaining)
+	}
+
+	// Second run: cancel while paused. PrevRun must now report
+	// the first completed run.
+	ctx2, gate2, cleanup2 := a.ensureJobControl(context.Background(), job.ID)
+	_ = ctx2
+	defer cleanup2()
+	gate2.SetPaused(true)
+	if err := os.WriteFile(filepath.Join(srcDir, "g.txt"), []byte("yo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartSyncJobAsync(job, nil, false); err != nil {
+		t.Fatalf("StartSyncJobAsync 2: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	p, _ = a.localProgressSnapshot(job.ID)
+	if p.PrevRun == nil || p.PrevRun.Status != "completed" || p.PrevRun.Bytes != 2 {
+		t.Fatalf("prevRun = %+v, want completed/2 bytes", p.PrevRun)
+	}
+	if err := a.ControlLocalJob(job.ID, "cancel"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	p = waitPhase(t, a, job.ID, "cancelled", "done", "failed")
+	if p.Phase != "cancelled" {
+		t.Fatalf("phase=%q log:\n%s", p.Phase, logText(p))
 	}
 }

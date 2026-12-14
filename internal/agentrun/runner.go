@@ -18,6 +18,7 @@ package agentrun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -127,6 +128,14 @@ type liveProgress struct {
 	gateReason    string
 	log           []agentapi.RunLogEntry
 	logTruncated  int
+	// v0.72.37 panel extras, mirroring localLiveProgress.
+	currentBytes int64
+	itemBytes    map[string]int64
+	sampler      agentapi.SpeedSampler
+	queue        agentapi.QueueTracker
+	prevRun      *agentapi.PrevRunSummary
+	gate         *syncengine.PauseGate
+	cancel       context.CancelFunc
 }
 
 const runLogCap = 1000
@@ -263,11 +272,69 @@ func (r *Runner) RecordSyncProgress(jobID, phase, path string, size int64) {
 	if phase == "start" {
 		p.current = path
 		p.currentSize = size
+		p.queue.MarkStarted(path)
+		if p.itemBytes == nil {
+			p.itemBytes = map[string]int64{}
+		}
+		p.itemBytes[path] = 0
+		p.currentBytes = 0
 		return
 	}
 	p.done++
 	p.current = path
 	p.currentSize = size
+	p.currentBytes = p.itemBytes[path]
+}
+
+// RecordSyncItemBytes is the App.SyncItemBytesHook (v0.72.37):
+// per-file moved bytes for the current file's percentage.
+func (r *Runner) RecordSyncItemBytes(jobID, path string, n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return
+	}
+	if p.itemBytes == nil {
+		p.itemBytes = map[string]int64{}
+	}
+	p.itemBytes[path] += n
+	if p.current == path {
+		p.currentBytes = p.itemBytes[path]
+	}
+}
+
+// ControlJob applies a panel control action (pause/resume/
+// cancel, v0.72.37) to a running Agent job.
+func (r *Runner) ControlJob(jobID, action string) error {
+	r.mu.Lock()
+	p, ok := r.progress[jobID]
+	var gate *syncengine.PauseGate
+	var cancel context.CancelFunc
+	if ok && !p.finished {
+		gate, cancel = p.gate, p.cancel
+	}
+	r.mu.Unlock()
+	if gate == nil {
+		return fmt.Errorf("agentrun: 任务没有在运行，无法%s", map[string]string{"pause": "暂停", "resume": "恢复", "cancel": "取消"}[action])
+	}
+	switch action {
+	case "pause":
+		gate.SetPaused(true)
+		r.appendLog(jobID, "已暂停（点恢复继续）")
+	case "resume":
+		gate.SetPaused(false)
+		r.appendLog(jobID, "已恢复运行")
+	case "cancel":
+		if cancel != nil {
+			cancel()
+		}
+		gate.SetPaused(false)
+		r.appendLog(jobID, "正在取消…")
+	default:
+		return fmt.Errorf("agentrun: unknown control action %q", action)
+	}
+	return nil
 }
 
 // RecordSyncLog is the App.SyncLogHook (wired in cmd/agent,
@@ -332,6 +399,7 @@ func (r *Runner) RecordSyncBytes(jobID string, n int64) {
 		return
 	}
 	p.bytesDone += n
+	p.sampler.Record(time.Now(), p.bytesDone)
 }
 
 // Progress reports a job's live progress for GET
@@ -353,30 +421,38 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 	}
 	logCopy := make([]agentapi.RunLogEntry, len(p.log))
 	copy(logCopy, p.log)
+	queue, queueRemaining := p.queue.Upcoming(5)
+	paused := p.gate != nil && p.gate.Paused() && !p.finished
 	return agentapi.JobProgress{
 		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
-		SpeedBps:      agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
-		Phase:         p.phase,
-		SrcDirs:       p.srcDirs,
-		SrcFiles:      p.srcFiles,
-		DstDirs:       p.dstDirs,
-		DstFiles:      p.dstFiles,
-		ToUpload:      p.toUpload,
-		ToUpdate:      p.toUpdate,
-		ToDelete:      p.toDelete,
-		SameCount:     p.sameCount,
-		FilteredOut:   p.filteredOut,
-		Succeeded:     p.succeeded,
-		Failed:        p.failed,
-		LastError:     p.lastError,
-		CurrentSize:   p.currentSize,
-		HasDeletes:    p.hasDeletes,
-		GateTriggered: p.gateTriggered,
-		GateReason:    p.gateReason,
-		Log:           logCopy,
-		LogTruncated:  p.logTruncated,
+		SpeedBps:       agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		Phase:          p.phase,
+		SrcDirs:        p.srcDirs,
+		SrcFiles:       p.srcFiles,
+		DstDirs:        p.dstDirs,
+		DstFiles:       p.dstFiles,
+		ToUpload:       p.toUpload,
+		ToUpdate:       p.toUpdate,
+		ToDelete:       p.toDelete,
+		SameCount:      p.sameCount,
+		FilteredOut:    p.filteredOut,
+		Succeeded:      p.succeeded,
+		Failed:         p.failed,
+		LastError:      p.lastError,
+		CurrentSize:    p.currentSize,
+		HasDeletes:     p.hasDeletes,
+		GateTriggered:  p.gateTriggered,
+		GateReason:     p.gateReason,
+		Log:            logCopy,
+		LogTruncated:   p.logTruncated,
+		Paused:         paused,
+		CurrentBytes:   p.currentBytes,
+		SpeedSamples:   p.sampler.Samples(),
+		Queue:          queue,
+		QueueRemaining: queueRemaining,
+		PrevRun:        p.prevRun,
 	}, nil
 }
 
@@ -469,6 +545,15 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		r.mu.Unlock()
 	}()
 
+	// Panel pause/cancel (v0.72.37): the task context + gate
+	// are registered with the App so scan gating and the
+	// engine share the switch the control endpoint flips.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	gate := syncengine.NewPauseGate()
+	unregister := r.app.RegisterJobControl(ctx, job.ID, gate, cancel)
+	defer unregister()
+
 	if runID == "" {
 		runID = fmt.Sprintf("run-%d", time.Now().UnixNano())
 	}
@@ -484,7 +569,7 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	// the run ends until the next run replaces it, like the
 	// desktop's local entry.
 	r.mu.Lock()
-	r.progress[job.ID] = &liveProgress{runID: runID, startedAt: run.StartedAt, phase: "scanning"}
+	r.progress[job.ID] = &liveProgress{runID: runID, startedAt: run.StartedAt, phase: "scanning", prevRun: r.app.PrevRunSummary(job.ID), gate: gate, cancel: cancel}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -499,13 +584,23 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	_ = r.db.SaveRun(run)
 	r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: "开始执行"})
 	fail := func(err error, retryable bool) {
+		cancelled := errors.Is(err, context.Canceled) || ctx.Err() != nil
 		r.mu.Lock()
 		if p, ok := r.progress[job.ID]; ok {
-			p.phase = "failed"
-			p.lastError = err.Error()
+			if cancelled {
+				p.phase = "cancelled"
+			} else {
+				p.phase = "failed"
+				p.lastError = err.Error()
+			}
 		}
 		r.mu.Unlock()
-		r.appendLog(job.ID, fmt.Sprintf("同步失败：%v", err))
+		if cancelled {
+			r.appendLog(job.ID, "已取消（已传完的文件保留，下次同步接着来）")
+			retryable = false
+		} else {
+			r.appendLog(job.ID, fmt.Sprintf("同步失败：%v", err))
+		}
 		// The job was deleted while this run was in flight (#9):
 		// DeleteJob already removed (or is about to remove) the
 		// run records, so writing a failure record here would
@@ -626,6 +721,7 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	if p, ok := r.progress[job.ID]; ok {
 		p.total = len(items)
 		p.totalBytes = plan.TotalCopyBytes()
+		p.queue.Set(app.QueueItemsFromPlan(plan))
 	}
 	r.mu.Unlock()
 	_ = r.db.SaveRunItems(runID, items)

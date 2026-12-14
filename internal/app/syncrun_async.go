@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -48,10 +49,17 @@ func (a *App) StartSyncJobAsync(job *domain.SyncJob, plan *sync.Plan, requireDel
 		startedAt: time.Now().UTC(),
 		phase:     "scanning",
 		confirmCh: make(chan string, 1),
+		prevRun:   a.prevRunSummary(job.ID),
 	}
 	a.runningMu.Unlock()
 	a.markJobRunning(job.ID, true)
-	go a.runSyncTask(job, plan, requireDeleteConfirm)
+	// Panel pause/cancel control (v0.72.37) for the whole task
+	// lifetime — scan, confirm wait and transfer alike.
+	ctx, _, cleanup := a.ensureJobControl(context.Background(), job.ID)
+	go func() {
+		defer cleanup()
+		a.runSyncTask(ctx, job, plan, requireDeleteConfirm)
+	}()
 	return nil
 }
 
@@ -78,9 +86,8 @@ func (a *App) ResolveSyncConfirm(jobID, choice string) error {
 	}
 }
 
-func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm bool) {
+func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm bool) {
 	defer a.markJobRunning(job.ID, false)
-	ctx := context.Background()
 	a.appendRunLog(job.ID, fmt.Sprintf("任务开始：%s", job.Name))
 
 	if plan != nil {
@@ -122,6 +129,11 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 			}
 		})
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				a.appendRunLog(job.ID, "已取消")
+				a.finishRunTask(job.ID, "cancelled")
+				return
+			}
 			a.setRunLastError(job.ID, err)
 			a.appendRunLog(job.ID, fmt.Sprintf("扫描/比对失败：%v", err))
 			a.finishRunTask(job.ID, "failed")
@@ -141,6 +153,7 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 		e.gateReason = plan.GateReason
 		e.total = len(plan.Items)
 		e.totalBytes = plan.TotalCopyBytes()
+		e.queue.Set(queueItemsFromPlan(plan))
 	}
 	a.runningMu.Unlock()
 	a.appendRunLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 相同 %d · 已排除 %d · 暂挂删除 %d",
@@ -164,13 +177,26 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 		a.runningMu.Lock()
 		ch := a.localProgress[job.ID].confirmCh
 		a.runningMu.Unlock()
-		switch <-ch {
+		choice := ""
+		select {
+		case choice = <-ch:
+		case <-ctx.Done():
+			choice = "cancel"
+		}
+		switch choice {
 		case "cancel":
 			a.appendRunLog(job.ID, "已取消，什么都没有执行")
 			a.finishRunTask(job.ID, "cancelled")
 			return
 		case "non-deletes":
 			plan = plan.WithoutDeletes()
+			a.runningMu.Lock()
+			if e, ok := a.localProgress[job.ID]; ok {
+				e.queue.Set(queueItemsFromPlan(plan))
+				e.total = len(plan.Items)
+				e.totalBytes = plan.TotalCopyBytes()
+			}
+			a.runningMu.Unlock()
 			a.appendRunLog(job.ID, fmt.Sprintf("只同步非删除部分（%d 个删除暂挂）", plan.DeferredDeleteCount))
 			if len(plan.Items) == 0 {
 				a.finishRunTask(job.ID, "done")
@@ -187,6 +213,11 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 	a.appendRunLog(job.ID, fmt.Sprintf("开始传输：共 %d 项", len(plan.Items)))
 	run, err := a.runJob(ctx, job, plan, true)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			a.appendRunLog(job.ID, "已取消（已传完的文件保留，下次同步接着来）")
+			a.finishRunTask(job.ID, "cancelled")
+			return
+		}
 		a.setRunLastError(job.ID, err)
 		a.appendRunLog(job.ID, fmt.Sprintf("同步失败：%v", err))
 		a.finishRunTask(job.ID, "failed")
