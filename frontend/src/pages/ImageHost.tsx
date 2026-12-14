@@ -110,14 +110,28 @@ function fileToBase64(f: File): Promise<string> {
 // The embed formats, same set the hosted-image cards elsewhere
 // offer. name is the hosted file name (alt text), url the link.
 function formats(name: string, url: string): { label: string; value: string }[] {
+  // Escape per format so a file name containing ] " < etc. does
+  // not break the copied snippet. The URL itself is already a
+  // direct link (path-escaped or token form); only the few
+  // characters that would close a Markdown/BBCode wrapper are
+  // percent-encoded there.
+  const mdName = name.replace(/([\\[\]])/g, '\\$1')
+  const mdUrl = url.replace(/\(/g, '%28').replace(/\)/g, '%29')
+  const htmlName = name
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+  const bbName = name.replace(/\[/g, '&#91;').replace(/\]/g, '&#93;')
+  const bbUrl = url.replace(/\[/g, '%5B').replace(/\]/g, '%5D')
   return [
-    { label: 'MD图', value: `![${name}](${url})` },
-    { label: 'MD链', value: `[${name}](${url})` },
-    { label: 'HTML', value: `<img src="${url}" alt="${name}">` },
-    { label: 'HTML链', value: `<a href="${url}">${name}</a>` },
-    { label: 'BBCode', value: `[img]${url}[/img]` },
-    { label: 'BB链', value: `[url=${url}]${name}[/url]` },
-    { label: 'UBB', value: `[IMG]${url}[/IMG]` },
+    { label: 'MD图', value: `![${mdName}](${mdUrl})` },
+    { label: 'MD链', value: `[${mdName}](${mdUrl})` },
+    { label: 'HTML', value: `<img src="${url}" alt="${htmlName}">` },
+    { label: 'HTML链', value: `<a href="${url}">${htmlName}</a>` },
+    { label: 'BBCode', value: `[img]${bbUrl}[/img]` },
+    { label: 'BB链', value: `[url=${bbUrl}]${bbName}[/url]` },
+    { label: 'UBB', value: `[IMG]${bbUrl}[/IMG]` },
     { label: 'CSS', value: `background-image: url("${url}");` },
     { label: 'JSON', value: JSON.stringify({ name, url }) },
   ]
