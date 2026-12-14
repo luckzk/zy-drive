@@ -61,16 +61,29 @@ type App struct {
 	agents         map[string]*domain.Agent
 	// SyncProgressHook, when set (Agent process only), receives
 	// per-file progress from the sync runner: job ID, phase
-	// ("start"/"done") and item path. The desktop leaves it nil
+	// ("start"/"done"), item path and item size (v0.72.35, for
+	// the card's current-file line). The desktop leaves it nil
 	// — local runs already show their progress in the transfer
 	// queue. Guarded by nothing: set once at startup, read only
 	// while a run executes.
-	SyncProgressHook func(runID, phase, path string)
+	SyncProgressHook func(jobID, phase, path string, size int64)
 	// SyncBytesHook, when set (Agent process only), receives the
 	// bytes read from the source by the sync runner's copy pipe
 	// (v0.48.0): job ID and chunk size. Same nil-on-desktop rule
 	// as SyncProgressHook.
 	SyncBytesHook func(jobID string, n int64)
+	// SyncLogHook, when set (Agent process only, v0.72.35),
+	// receives the run log's per-step lines from runJob (item
+	// start/result, folder creation) keyed by job ID, so the
+	// Agent runner can serve them in its progress. The desktop
+	// leaves it nil — local runs log into localProgress instead.
+	SyncLogHook func(jobID, text string)
+	// SyncResultHook, when set (Agent process only, v0.72.35),
+	// receives each finished item's outcome (nil error =
+	// success) so the Agent runner can count succeeded/failed
+	// and keep the most recent error for the card. The desktop
+	// leaves it nil — local runs count into localProgress.
+	SyncResultHook func(jobID string, err error)
 	// runningJobs tracks jobs with a run in flight on this
 	// process (v0.44.0): the sync page reads it so "立即同步"
 	// stays disabled while a run executes even after navigating
@@ -280,6 +293,7 @@ func (a *App) isJobRunning(jobID string) bool {
 type localLiveProgress struct {
 	runID      string
 	startedAt  time.Time
+	endedAt    time.Time
 	done       int
 	total      int
 	current    string
@@ -298,6 +312,12 @@ type localLiveProgress struct {
 	toUpload      int
 	toUpdate      int
 	toDelete      int
+	sameCount     int
+	filteredOut   int
+	succeeded     int
+	failed        int
+	lastError     string
+	currentSize   int64
 	hasDeletes    bool
 	gateTriggered bool
 	gateReason    string
@@ -333,7 +353,7 @@ func (a *App) initLocalProgress(jobID string, total int, totalBytes int64) {
 // run ID the runner created internally (recorded on first sight
 // — runJob never learns it beforehand). A run with no live entry
 // (already ended) is ignored.
-func (a *App) recordLocalProgress(jobID, runID, phase, path string) {
+func (a *App) recordLocalProgress(jobID, runID, phase, path string, size int64) {
 	a.runningMu.Lock()
 	defer a.runningMu.Unlock()
 	p, ok := a.localProgress[jobID]
@@ -345,10 +365,12 @@ func (a *App) recordLocalProgress(jobID, runID, phase, path string) {
 	}
 	if phase == "start" {
 		p.current = path
+		p.currentSize = size
 		return
 	}
 	p.done++
 	p.current = path
+	p.currentSize = size
 }
 
 // recordLocalBytes adds chunk bytes to a desktop run's live
@@ -363,6 +385,23 @@ func (a *App) recordLocalBytes(jobID string, n int64) {
 	p.bytesDone += n
 }
 
+// recordLocalResult counts one finished item into a desktop
+// run's live entry (v0.72.35) and keeps the most recent error.
+func (a *App) recordLocalResult(jobID string, err error) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	p, ok := a.localProgress[jobID]
+	if !ok {
+		return
+	}
+	if err != nil {
+		p.failed++
+		p.lastError = err.Error()
+	} else {
+		p.succeeded++
+	}
+}
+
 // clearLocalProgress drops a desktop run's live entry when the
 // run ends; the finished record is read from /runs afterwards.
 func (a *App) clearLocalProgress(jobID string) {
@@ -374,6 +413,9 @@ func (a *App) clearLocalProgress(jobID string) {
 		// replaces it. The async wrapper sets the terminal
 		// phase; here we only stop reporting it as running.
 		p.finished = true
+		if p.endedAt.IsZero() {
+			p.endedAt = time.Now().UTC()
+		}
 		return
 	}
 	delete(a.localProgress, jobID)
@@ -394,7 +436,7 @@ func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
 	logCopy := make([]agentapi.RunLogEntry, len(p.log))
 	copy(logCopy, p.log)
 	return agentapi.JobProgress{
-		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt,
+		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
 		SpeedBps:      agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
@@ -406,6 +448,12 @@ func (a *App) localProgressSnapshot(jobID string) (agentapi.JobProgress, bool) {
 		ToUpload:      p.toUpload,
 		ToUpdate:      p.toUpdate,
 		ToDelete:      p.toDelete,
+		SameCount:     p.sameCount,
+		FilteredOut:   p.filteredOut,
+		Succeeded:     p.succeeded,
+		Failed:        p.failed,
+		LastError:     p.lastError,
+		CurrentSize:   p.currentSize,
 		HasDeletes:    p.hasDeletes,
 		GateTriggered: p.gateTriggered,
 		GateReason:    p.gateReason,

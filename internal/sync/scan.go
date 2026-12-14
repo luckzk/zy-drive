@@ -55,9 +55,13 @@ type Snapshot struct {
 // still scan to an empty snapshot, not fail.
 // ScanProgress reports cumulative counts as a scan discovers
 // nodes: directories and files seen so far (v0.72.33, the run
-// card's "扫描源端 N 个文件夹 / M 个文件"). Called from scan
+// card's "扫描源端 N 个文件夹 / M 个文件"). Folder is set only
+// on the once-per-folder event fired just before that folder is
+// listed (v0.72.35, the run log's "扫描文件夹 /a/b" lines — a
+// scan stuck on one folder must name it, not just freeze the
+// counts); count-only events leave it empty. Called from scan
 // goroutines — must be goroutine-safe and cheap.
-type ScanProgress func(dirs, files int)
+type ScanProgress func(dirs, files int, folder string)
 
 func Scan(ctx context.Context, p storage.Provider, rootRef string) (*Snapshot, error) {
 	return ScanWithProgress(ctx, p, rootRef, nil)
@@ -100,7 +104,7 @@ func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, pr
 		nn.Path = "/" + name
 		snap.Nodes[nn.Path] = nn
 		if progress != nil {
-			progress(0, 1)
+			progress(0, 1, "")
 		}
 		return snap, nil
 	}
@@ -173,7 +177,7 @@ func scanIntoProgress(ctx context.Context, p storage.Provider, ref, root string,
 		sem:      sem,
 		cancel:   cancel,
 	}
-	s.walk(ctx, ref, levels)
+	s.walk(ctx, ref, "/", levels)
 	s.wg.Wait()
 	if s.err == nil {
 		// A caller-side cancellation can leave walkers that
@@ -204,7 +208,13 @@ type scanner struct {
 // while waiting for children, so a deep tree cannot deadlock
 // the pool: parents release their slot before their children
 // need one.
-func (s *scanner) walk(ctx context.Context, ref string, levels int) {
+func (s *scanner) walk(ctx context.Context, ref, disp string, levels int) {
+	if s.progress != nil {
+		s.mu.Lock()
+		dirs, files := s.dirs, s.files
+		s.mu.Unlock()
+		s.progress(dirs, files, disp)
+	}
 	children, err := s.listWithRetry(ctx, ref)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -231,7 +241,7 @@ func (s *scanner) walk(ctx context.Context, ref string, levels int) {
 		dirs, files := s.dirs, s.files
 		s.mu.Unlock()
 		if s.progress != nil {
-			s.progress(dirs, files)
+			s.progress(dirs, files, "")
 		}
 		// levels caps how deep the walk goes below ref: 1 lists
 		// this level's children only, 2 adds one more level,
@@ -242,10 +252,10 @@ func (s *scanner) walk(ctx context.Context, ref string, levels int) {
 				next--
 			}
 			s.wg.Add(1)
-			go func(ref string, levels int) {
+			go func(ref, disp string, levels int) {
 				defer s.wg.Done()
-				s.walk(ctx, ref, levels)
-			}(n.Ref, next)
+				s.walk(ctx, ref, disp, levels)
+			}(n.Ref, disp, next)
 		}
 	}
 }

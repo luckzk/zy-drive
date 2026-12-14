@@ -65,8 +65,11 @@ func EffectiveDstRef(job *domain.SyncJob) string {
 // PreviewProgress reports scan/compare phases while a plan is
 // built inside a running task (v0.72.33): phase is
 // "scanning-src" / "scanning-dst" / "comparing", dirs/files the
-// cumulative counts for that side. Nil hook = plain preview.
-type PreviewProgress func(phase string, dirs, files int)
+// cumulative counts for that side. Folder is set only on the
+// once-per-folder event fired just before that folder is listed
+// (v0.72.35 — the run log names every folder scanned).
+// Nil hook = plain preview.
+type PreviewProgress func(phase string, dirs, files int, folder string)
 
 func (a *App) PreviewJob(ctx context.Context, job *domain.SyncJob) (*sync.Plan, error) {
 	return a.PreviewJobWithProgress(ctx, job, nil)
@@ -126,7 +129,7 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 	go func() {
 		var hook sync.ScanProgress
 		if progress != nil {
-			hook = func(dirs, files int) { progress("scanning-src", dirs, files) }
+			hook = func(dirs, files int, folder string) { progress("scanning-src", dirs, files, folder) }
 		}
 		snap, err := sync.ScanWithSharedLimiter(ctx, src, job.SrcRef, hook, limiter)
 		srcCh <- scanResult{snap, err}
@@ -152,7 +155,7 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 		} else {
 			var hook sync.ScanProgress
 			if progress != nil {
-				hook = func(dirs, files int) { progress("scanning-dst", dirs, files) }
+				hook = func(dirs, files int, folder string) { progress("scanning-dst", dirs, files, folder) }
 			}
 			snap, err = sync.ScanWithSharedLimiter(ctx, dst, dstRef, hook, limiter)
 		}
@@ -192,7 +195,7 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 		}
 	}
 	if progress != nil {
-		progress("comparing", 0, 0)
+		progress("comparing", 0, 0, "")
 	}
 	switch job.Direction {
 	case domain.DirectionBidirectional:
@@ -324,10 +327,55 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// shows in the transfer queue). The hook is keyed by job ID,
 	// not run ID: runJob creates its own run internally, so the
 	// runner's run ID is not the one the Agent runner knows.
+	// Per-step run log (v0.72.33 local, v0.72.35 Agent too):
+	// every item start/result and every folder created lands in
+	// the task card's log stream — on the Agent via SyncLogHook,
+	// on the desktop into localProgress. One wiring point, so
+	// the two can never drift into different detail levels.
+	logLine := func(text string) {
+		if a.SyncLogHook != nil {
+			a.SyncLogHook(job.ID, text)
+		} else {
+			a.appendRunLog(job.ID, text)
+		}
+	}
+	runner.OnItemResult = func(runID string, item sync.PlanItem, err error) {
+		action := map[domain.RunItemAction]string{
+			domain.ActionUpload: "上传", domain.ActionUpdate: "更新",
+			domain.ActionDelete: "删除", domain.ActionConflict: "冲突处理",
+		}[item.Action]
+		if action == "" {
+			action = string(item.Action)
+		}
+		if a.SyncResultHook != nil {
+			a.SyncResultHook(job.ID, err)
+		} else {
+			a.recordLocalResult(job.ID, err)
+		}
+		if err != nil {
+			logLine(fmt.Sprintf("%s失败 %s：%v", action, item.Path, err))
+		} else {
+			logLine(fmt.Sprintf("%s完成 %s", action, item.Path))
+		}
+	}
+	runner.OnMkdir = func(dir string, err error) {
+		if err != nil {
+			logLine(fmt.Sprintf("创建文件夹失败 %s：%v（继续，上传时再报）", dir, err))
+		} else {
+			logLine(fmt.Sprintf("创建文件夹 %s", dir))
+		}
+	}
+	itemSize := make(map[string]int64, len(plan.Items))
+	for _, it := range plan.Items {
+		itemSize[it.Path] = it.Size
+	}
 	if a.SyncProgressHook != nil {
 		hook := a.SyncProgressHook
-		runner.OnItemStart = func(runID, path string) { hook(job.ID, "start", path) }
-		runner.OnItemDone = func(runID, path string) { hook(job.ID, "done", path) }
+		runner.OnItemStart = func(runID, path string) {
+			logLine(fmt.Sprintf("开始处理 %s", path))
+			hook(job.ID, "start", path, itemSize[path])
+		}
+		runner.OnItemDone = func(runID, path string) { hook(job.ID, "done", path, itemSize[path]) }
 		if a.SyncBytesHook != nil {
 			bhook := a.SyncBytesHook
 			runner.OnBytesCopied = func(runID string, n int64) { bhook(job.ID, n) }
@@ -340,25 +388,21 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		// entry is dropped when the run ends and the finished
 		// record takes over in /runs.
 		a.initLocalProgress(job.ID, len(plan.Items), plan.TotalCopyBytes())
-		defer a.clearLocalProgress(job.ID)
-		runner.OnItemStart = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "start", path) }
-		runner.OnItemDone = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "done", path) }
-		runner.OnBytesCopied = func(runID string, n int64) { a.recordLocalBytes(job.ID, n) }
-		// Per-file log lines for the task card (v0.72.33).
-		runner.OnItemResult = func(runID string, item sync.PlanItem, err error) {
-			action := map[domain.RunItemAction]string{
-				domain.ActionUpload: "上传", domain.ActionUpdate: "更新",
-				domain.ActionDelete: "删除", domain.ActionConflict: "冲突处理",
-			}[item.Action]
-			if action == "" {
-				action = string(item.Action)
-			}
-			if err != nil {
-				a.appendRunLog(job.ID, fmt.Sprintf("%s失败 %s：%v", action, item.Path, err))
-			} else {
-				a.appendRunLog(job.ID, fmt.Sprintf("%s完成 %s", action, item.Path))
-			}
+		a.runningMu.Lock()
+		if e, ok := a.localProgress[job.ID]; ok {
+			sum := plan.Summary()
+			e.toUpload, e.toUpdate, e.toDelete = sum.ToUpload, sum.ToUpdate, sum.ToDelete
+			e.sameCount, e.filteredOut = plan.SameCount, plan.FilteredOut
+			e.hasDeletes = plan.HasDeletes
 		}
+		a.runningMu.Unlock()
+		defer a.clearLocalProgress(job.ID)
+		runner.OnItemStart = func(runID, path string) {
+			logLine(fmt.Sprintf("开始处理 %s", path))
+			a.recordLocalProgress(job.ID, runID, "start", path, itemSize[path])
+		}
+		runner.OnItemDone = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "done", path, itemSize[path]) }
+		runner.OnBytesCopied = func(runID string, n int64) { a.recordLocalBytes(job.ID, n) }
 	}
 	// The policy is resolved here, at execution time — not taken
 	// from the plan — so a plan built before the switch was turned

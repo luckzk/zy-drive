@@ -13,7 +13,7 @@
 //
 // Jobs are persisted in SQLite via listSyncJobs/saveSyncJob. There is
 // no demo data: an empty list is an honest empty state.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ConflictChoice, ConflictDetail, Agent, JobProgress, Mount, Plan, PlanItem, RunResponse, SyncJob } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, friendlyErrorOrNull, type SideSel } from '../api/client'
@@ -1249,9 +1249,12 @@ function SyncJobEditor({
 // the source of truth for runs that happened while the desktop
 // was off. ----
 
-// 任务进度面板（v0.72.33，MultCloud 式）：阶段（扫描源/目标
-// 计数 → 比对结果 → 传输进度速度）+ 时间戳日志流 + 删除闸
-// 暂停时的三选一。旧 Agent 无 phase/log 时退回一行进度。
+// 任务信息面板（v0.72.33 MultCloud 式，v0.72.35 做全）：
+// 当前阶段、扫描计数、比对结果（待传/更新/删除/相同/排除）、
+// 传输进度（文件 x/y、字节、百分比、平均速度、已用时、预计
+// 剩余）、当前文件+大小、成功/失败计数、最近错误 + 时间戳
+// 日志流 + 删除闸暂停时的三选一。本地与 Agent 同一面板；
+// 旧 Agent 无 phase/log 时退回一行进度并提示更新 Agent。
 function RunTaskPanel({
   progress,
   job,
@@ -1261,42 +1264,113 @@ function RunTaskPanel({
   job: SyncJob
   onResolve: (job: SyncJob, choice: string) => void
 }) {
+  const logRef = useRef<HTMLDivElement>(null)
+  const logLen = progress?.log?.length ?? 0
+  const running = progress?.running ?? false
+  useEffect(() => {
+    const el = logRef.current
+    if (el && running) el.scrollTop = el.scrollHeight
+  }, [logLen, running])
   if (!progress || (!progress.running && !(progress.log && progress.log.length > 0))) return null
   const bytesDone = progress.bytesDone ?? 0
   const totalBytes = progress.totalBytes ?? 0
   const speed = formatSpeed(progress.speedBps ?? 0)
+  const percent =
+    totalBytes > 0 ? Math.min(100, Math.floor((bytesDone / totalBytes) * 100)) : progress.total > 0 ? Math.floor((progress.done / progress.total) * 100) : 0
   const eta =
-    totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
+    progress.running && totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
       ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / (progress.speedBps as number)))
       : ''
+  const startedMs = progress.startedAt ? Date.parse(progress.startedAt) : NaN
+  const endedMs = progress.endedAt ? Date.parse(progress.endedAt) : NaN
+  const elapsed = Number.isFinite(startedMs)
+    ? formatDurationSecs(Math.max(0, ((Number.isFinite(endedMs) ? endedMs : Date.now()) - startedMs) / 1000))
+    : ''
   const phaseText =
     progress.phase === 'scanning'
-      ? `正在扫描：源端 ${progress.srcDirs ?? 0} 个文件夹 / ${progress.srcFiles ?? 0} 个文件 · 目标端 ${progress.dstDirs ?? 0} 个文件夹 / ${progress.dstFiles ?? 0} 个文件`
+      ? '正在扫描'
       : progress.phase === 'comparing'
         ? '正在比对差异…'
         : progress.phase === 'waiting-confirm'
           ? '已暂停，等待删除确认'
           : progress.phase === 'transferring'
-            ? `正在传输：已完成 ${progress.done}/${progress.total} 个${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''}${speed ? ` · 平均 ${speed}` : ''}${eta ? ` · 还剩约 ${eta}` : ''}${progress.current ? `，当前：${progress.current}` : ''}`
+            ? '正在传输'
             : progress.phase === 'done'
               ? '同步完成'
               : progress.phase === 'failed'
-                ? '同步失败，原因见日志'
+                ? '同步失败，原因见最近错误与日志'
                 : progress.phase === 'cancelled'
                   ? '已取消'
                   : progress.total > 0
-                    ? `正在同步：已完成 ${progress.done}/${progress.total} 个${progress.current ? `，当前：${progress.current}` : ''}`
+                    ? '正在同步'
                     : '正在生成同步计划…'
-  const compareLine =
-    (progress.toUpload ?? 0) + (progress.toUpdate ?? 0) + (progress.toDelete ?? 0) > 0
-      ? `比对结果：待上传 ${progress.toUpload ?? 0} · 待更新 ${progress.toUpdate ?? 0} · 待删除 ${progress.toDelete ?? 0}`
-      : ''
+  const oldAgent = !progress.phase && !(progress.log && progress.log.length > 0)
+  const hasCompare =
+    progress.phase !== undefined &&
+    progress.phase !== 'scanning' &&
+    progress.phase !== 'comparing'
+  const rows: Array<[string, string]> = []
+  rows.push([
+    '已扫描',
+    `源端 ${progress.srcDirs ?? 0} 个文件夹 / ${progress.srcFiles ?? 0} 个文件 · 目标端 ${progress.dstDirs ?? 0} 个文件夹 / ${progress.dstFiles ?? 0} 个文件`,
+  ])
+  if (hasCompare) {
+    rows.push([
+      '比对结果',
+      `待上传 ${progress.toUpload ?? 0} · 待更新 ${progress.toUpdate ?? 0} · 待删除 ${progress.toDelete ?? 0} · 相同 ${progress.sameCount ?? 0} · 已排除 ${progress.filteredOut ?? 0}`,
+    ])
+  }
+  if (progress.total > 0 || progress.phase === 'transferring' || progress.phase === 'done') {
+    rows.push([
+      '传输进度',
+      `文件 ${progress.done}/${progress.total}${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''} · ${percent}%`,
+    ])
+  }
+  if (speed || elapsed || eta) {
+    rows.push([
+      '速度与时间',
+      [speed ? `平均 ${speed}` : '', elapsed ? `已用时 ${elapsed}` : '', eta ? `预计还剩约 ${eta}` : '']
+        .filter(Boolean)
+        .join(' · '),
+    ])
+  }
+  if (progress.current && progress.running) {
+    rows.push([
+      '当前文件',
+      `${progress.current}${(progress.currentSize ?? 0) > 0 ? `（${formatSize(progress.currentSize as number)}）` : ''}`,
+    ])
+  }
+  if ((progress.succeeded ?? 0) > 0 || (progress.failed ?? 0) > 0) {
+    rows.push(['成功 / 失败', `成功 ${progress.succeeded ?? 0} · 失败 ${progress.failed ?? 0}`])
+  }
   const log = progress.log ?? []
   return (
     <div style={{ marginTop: 8 }}>
       <p style={{ fontSize: 13, margin: 0, color: progress.phase === 'failed' ? 'var(--danger, #c0392b)' : 'var(--brand)' }}>{phaseText}</p>
-      {compareLine && progress.phase !== 'scanning' && progress.phase !== 'comparing' && (
-        <p className="muted" style={{ fontSize: 12, margin: '2px 0 0' }}>{compareLine}</p>
+      {oldAgent && (
+        <p className="muted" style={{ fontSize: 12, margin: '2px 0 0' }}>
+          Agent 版本较旧，没有阶段与日志信息；更新服务器上的 Agent 后这里会显示完整进度。
+        </p>
+      )}
+      {!oldAgent && (
+        <div style={{ marginTop: 6, display: 'grid', gridTemplateColumns: 'auto 1fr', columnGap: 12, rowGap: 2, fontSize: 12 }}>
+          {rows.map(([k, v]) => (
+            <Fragment key={k}>
+              <span className="muted">{k}</span>
+              <span style={{ wordBreak: 'break-all' }}>{v}</span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+      {progress.total > 0 && (
+        <div style={{ marginTop: 8, height: 6, borderRadius: 3, background: 'var(--surface-muted, rgba(0,0,0,0.08))', overflow: 'hidden' }}>
+          <div style={{ height: '100%', width: `${percent}%`, background: 'var(--brand)', transition: 'width 0.4s' }} />
+        </div>
+      )}
+      {progress.lastError && (
+        <p style={{ fontSize: 12, margin: '6px 0 0', color: 'var(--danger, #c0392b)', wordBreak: 'break-all' }}>
+          最近错误：{friendlyErrorOrNull(progress.lastError) ?? progress.lastError}
+        </p>
       )}
       {progress.phase === 'waiting-confirm' && (
         <div className="notice-box" style={{ borderColor: 'var(--brand)', marginTop: 8 }}>
@@ -1318,6 +1392,7 @@ function RunTaskPanel({
             任务日志（{log.length} 条{(progress.logTruncated ?? 0) > 0 ? `，更早的 ${progress.logTruncated} 条已省略` : ''}）
           </summary>
           <div
+            ref={logRef}
             style={{
               marginTop: 6, maxHeight: 220, overflowY: 'auto', fontSize: 12, lineHeight: 1.7,
               background: 'var(--surface-muted, rgba(0,0,0,0.04))', borderRadius: 8, padding: '8px 10px',

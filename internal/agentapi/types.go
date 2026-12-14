@@ -63,8 +63,9 @@ type RunResponse struct {
 // the runner tracks while a run executes — Done counts finished plan
 // items, Total is the plan size (0 while the plan is still being
 // generated), Current is the most recently started file. When
-// nothing is running, Running is false and the rest is empty: the
-// caller reads finished runs from /runs instead. A run row left
+// nothing is running, Running is false; a just-finished run's
+// entry (phase/log/counts, v0.72.35) stays readable until the
+// next run replaces it, and durable history is /runs. A run row left
 // behind by a crashed Agent still says "running" in the history
 // (by design — see cache.SaveRun), but it never shows up here,
 // because this endpoint only reports runs live in this process.
@@ -93,6 +94,7 @@ type JobProgress struct {
 	Running    bool      `json:"running"`
 	RunID      string    `json:"runId,omitempty"`
 	StartedAt  time.Time `json:"startedAt,omitempty"`
+	EndedAt    time.Time `json:"endedAt,omitempty"` // v0.72.35: set when the run finishes, freezes 已用时
 	Done       int       `json:"done"`
 	Total      int       `json:"total"`
 	Current    string    `json:"current,omitempty"`
@@ -107,14 +109,27 @@ type JobProgress struct {
 	// during the scan; To* counts land when the compare
 	// finishes. GateTriggered/GateReason/HasDeletes describe a
 	// waiting-confirm pause the UI must resolve.
-	Phase         string        `json:"phase,omitempty"`
-	SrcDirs       int           `json:"srcDirs,omitempty"`
-	SrcFiles      int           `json:"srcFiles,omitempty"`
-	DstDirs       int           `json:"dstDirs,omitempty"`
-	DstFiles      int           `json:"dstFiles,omitempty"`
-	ToUpload      int           `json:"toUpload,omitempty"`
-	ToUpdate      int           `json:"toUpdate,omitempty"`
-	ToDelete      int           `json:"toDelete,omitempty"`
+	Phase    string `json:"phase,omitempty"`
+	SrcDirs  int    `json:"srcDirs,omitempty"`
+	SrcFiles int    `json:"srcFiles,omitempty"`
+	DstDirs  int    `json:"dstDirs,omitempty"`
+	DstFiles int    `json:"dstFiles,omitempty"`
+	ToUpload int    `json:"toUpload,omitempty"`
+	ToUpdate int    `json:"toUpdate,omitempty"`
+	ToDelete int    `json:"toDelete,omitempty"`
+	// SameCount / FilteredOut (v0.72.35): compare outcome beyond
+	// the actionable items — identical files and rule-excluded
+	// files, for the card's full compare line.
+	SameCount   int `json:"sameCount,omitempty"`
+	FilteredOut int `json:"filteredOut,omitempty"`
+	// Succeeded / Failed / LastError / CurrentSize (v0.72.35):
+	// per-item outcomes so far, the most recent failure in
+	// human-readable form, and the size of the file currently
+	// transferring (0 when none / a delete).
+	Succeeded     int           `json:"succeeded,omitempty"`
+	Failed        int           `json:"failed,omitempty"`
+	LastError     string        `json:"lastError,omitempty"`
+	CurrentSize   int64         `json:"currentSize,omitempty"`
 	HasDeletes    bool          `json:"hasDeletes,omitempty"`
 	GateTriggered bool          `json:"gateTriggered,omitempty"`
 	GateReason    string        `json:"gateReason,omitempty"`

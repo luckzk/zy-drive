@@ -736,6 +736,8 @@ export interface JobProgress {
   running: boolean;
   runId?: string;
   startedAt?: string;
+  /** v0.72.35: set when the run finishes, freezes 已用时 */
+  endedAt?: string;
   done: number;
   total: number;
   current?: string;
@@ -760,6 +762,23 @@ export interface JobProgress {
   toUpload?: number;
   toUpdate?: number;
   toDelete?: number;
+  /**
+   * SameCount / FilteredOut (v0.72.35): compare outcome beyond
+   * the actionable items — identical files and rule-excluded
+   * files, for the card's full compare line.
+   */
+  sameCount?: number;
+  filteredOut?: number;
+  /**
+   * Succeeded / Failed / LastError / CurrentSize (v0.72.35):
+   * per-item outcomes so far, the most recent failure in
+   * human-readable form, and the size of the file currently
+   * transferring (0 when none / a delete).
+   */
+  succeeded?: number;
+  failed?: number;
+  lastError?: string;
+  currentSize?: number;
   hasDeletes?: boolean;
   gateTriggered?: boolean;
   gateReason?: string;
@@ -1609,8 +1628,9 @@ export type RunItemAction = "upload" | "update" | "delete" | "conflict" | "skip"
  * the runner tracks while a run executes — Done counts finished plan
  * items, Total is the plan size (0 while the plan is still being
  * generated), Current is the most recently started file. When
- * nothing is running, Running is false and the rest is empty: the
- * caller reads finished runs from /runs instead. A run row left
+ * nothing is running, Running is false; a just-finished run's
+ * entry (phase/log/counts, v0.72.35) stays readable until the
+ * next run replaces it, and durable history is /runs. A run row left
  * behind by a crashed Agent still says "running" in the history
  * (by design — see cache.SaveRun), but it never shows up here,
  * because this endpoint only reports runs live in this process.

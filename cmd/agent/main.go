@@ -403,6 +403,11 @@ func runServer(args []string) {
 	// from the source, so the poll shows speed, not just counts.
 	application.SyncProgressHook = runner.RecordSyncProgress
 	application.SyncBytesHook = runner.RecordSyncBytes
+	// Task detail (v0.72.35): per-step log lines + per-item
+	// outcomes feed the same progress entry, so an Agent task
+	// card shows phase/counts/log like a local one.
+	application.SyncLogHook = runner.RecordSyncLog
+	application.SyncResultHook = runner.RecordSyncResult
 	// Startup: read-only bundle reconcile (warnings only — a
 	// damaged bundle file never stops a runnable job) + retry
 	// bundle deletions promised by earlier job deletes.

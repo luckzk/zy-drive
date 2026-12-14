@@ -54,6 +54,12 @@ type Runner struct {
 	// success): the run log's per-file lines. Goroutine-safe
 	// receiver required, like OnBytesCopied.
 	OnItemResult func(runID string, item PlanItem, err error)
+	// OnMkdir (v0.72.35) fires once per destination folder the
+	// run actually creates (ensureParentDirs), with its error
+	// (nil on success): the run log's "创建文件夹" lines.
+	// Folders that already exist do not fire. Goroutine-safe
+	// receiver required — same-depth creations run in parallel.
+	OnMkdir func(dir string, err error)
 	// OnBytesCopied is the byte counter (v0.48.0): called from
 	// the copy writer goroutine with the bytes just read from
 	// the source, chunk by chunk (io.Copy's 32 KiB reads). The
@@ -315,10 +321,17 @@ func (r *Runner) ensureParentDirs(ctx context.Context, copies []PlanItem, dst st
 					return
 				} else if !storage.IsNotFound(err) {
 					log.Printf("sync: parent check %s: %v (continuing; Upload will report)", dir, err)
+					if r.OnMkdir != nil {
+						r.OnMkdir(dir, err)
+					}
 					return
 				}
-				if err := dst.Mkdir(ctx, dir); err != nil {
+				err := dst.Mkdir(ctx, dir)
+				if err != nil {
 					log.Printf("sync: create parent dir %s: %v (continuing; Upload will report)", dir, err)
+				}
+				if r.OnMkdir != nil {
+					r.OnMkdir(dir, err)
 				}
 			}(dir)
 		}
