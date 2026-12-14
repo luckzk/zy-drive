@@ -23,12 +23,12 @@
 // 用户会按错误预期创建任务。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { isMyGo } from 'mygo-runtime'
-import type { Mount, Node } from '../mygo'
+import { events, type Mount, type Node } from '../mygo'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { formatSize } from '../lib/format'
 import { Skeleton, staggerStyle, useClosing } from './motion'
 import { nameRuleHint, validateName } from '../lib/nameRules'
-import { FileTypeIcon, OpenedFolderIcon } from './icons'
+import { FileTypeIcon, IconDownload, IconUpload, OpenedFolderIcon } from './icons'
 import SearchableSelect from './SearchableSelect'
 
 interface Crumb {
@@ -131,19 +131,19 @@ export default function DualPane({
         ? `本地 ${selectedRef.replace(/^local:\/\//, '')}`
         : `${browsedPath} / ${selectedName}`
 
-  const load = useCallback(async (mountId: string, ref: string): Promise<Node[]> => {
-    setLoading(true)
+  const load = useCallback(async (mountId: string, ref: string, quiet = false): Promise<Node[]> => {
+    if (!quiet) setLoading(true)
     setError(null)
     try {
       const list = await api.browse(mountId, ref)
       setNodes(list)
       return list
     } catch (e) {
-      setNodes([])
+      if (!quiet) setNodes([])
       setError(friendlyError(e))
       return []
     } finally {
-      setLoading(false)
+      if (!quiet) setLoading(false)
     }
   }, [])
 
@@ -152,6 +152,60 @@ export default function DualPane({
     void load(endpoint, currentRef)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [endpoint, currentRef, load])
+
+  // Browse 暖缓存立即返回旧列表、后台刷新完发
+  // browse.refreshed（v0.22.0 机制，FileBrowser 一直在听）；
+  // DualPane 以前没听，所以新建文件夹后 load 拿到的是建
+  // 之前缓存的列表，新文件夹不出现（v0.72.32 修）。事件
+  // 到达后读已刷新的缓存静默换列表；若正等新建的文件夹
+  // 出现（pendingNewFolderRef），找到就选中它。
+  const pendingNewFolderRef = useRef<{ mountId: string; ref: string; name: string } | null>(null)
+  const endpointRef = useRef(endpoint)
+  endpointRef.current = endpoint
+  const currentRefRef = useRef(currentRef)
+  currentRefRef.current = currentRef
+  const localAbsRef = useRef(localAbs)
+  localAbsRef.current = localAbs
+  useEffect(() => {
+    let off: (() => void) | undefined
+    try {
+      off = events.zydriveAppEvent.on((ev) => {
+        if (ev.type !== 'browse.refreshed') return
+        const evMountId = ev.mountId ?? ''
+        const evRef = ev.ref ?? ''
+        if (evMountId !== endpointRef.current || evRef !== currentRefRef.current) return
+        void (async () => {
+          try {
+            const fresh = await api.browseCached(evMountId, evRef)
+            if (evMountId !== endpointRef.current || evRef !== currentRefRef.current) return
+            setNodes(fresh)
+            setError(null)
+            const pending = pendingNewFolderRef.current
+            if (pending && pending.mountId === evMountId && pending.ref === evRef) {
+              const created = fresh.find((n) => n.isDir && n.name === pending.name)
+              if (created) {
+                pendingNewFolderRef.current = null
+                const r =
+                  evMountId === 'local'
+                    ? `local://${localAbsRef.current === '/' ? `/${created.name}` : `${localAbsRef.current}/${created.name}`}`
+                    : refOf(created)
+                setSelectedRef(r)
+                setMulti([])
+                lastAnchorRef.current = r
+              }
+            }
+          } catch {
+            // 缓存读失败就保留旧列表，下次导航/刷新再说。
+          }
+        })()
+      })
+    } catch {
+      // 非 mygo 窗口没有事件源；新建后的轮询兜底仍在。
+    }
+    return () => {
+      off?.()
+    }
+  }, [])
 
   // Report the effective sync root whenever it changes: the
   // selected row, or the folder being browsed when nothing is
@@ -342,12 +396,37 @@ export default function DualPane({
       await api.mkdir(endpoint, target)
       requestNewFolderClose()
       setNewFolderName('')
-      const list = await load(endpoint, currentRef)
+      // Browse 暖缓存先给旧列表、后台刷新后发事件（见上
+      // browse.refreshed 监听）：先记下等谁出现，事件到达
+      // 时选中；同时轮询兜底——建之前已在飞的后台刷新可
+      // 能列的是建之前的目录、且 load 撞上在飞刷新不会再
+      // 触发新的，靠间隔重试 load 把刷新重新触发起来。
+      pendingNewFolderRef.current = { mountId: endpoint, ref: currentRef, name }
+      const list = await load(endpoint, currentRef, true)
       const created = list.find((n) => n.isDir && n.name === name)
       if (created) {
+        pendingNewFolderRef.current = null
         setSelectedRef(rowRefOf(created))
         setMulti([])
         lastAnchorRef.current = rowRefOf(created)
+      } else {
+        for (let i = 0; i < 8 && pendingNewFolderRef.current; i++) {
+          await new Promise((r) => setTimeout(r, 800))
+          if (!pendingNewFolderRef.current) break
+          if (endpointRef.current !== endpoint || currentRefRef.current !== currentRef) {
+            pendingNewFolderRef.current = null
+            break
+          }
+          const fresh = await load(endpoint, currentRef, true)
+          const found = fresh.find((n) => n.isDir && n.name === name)
+          if (found) {
+            pendingNewFolderRef.current = null
+            setSelectedRef(rowRefOf(found))
+            setMulti([])
+            lastAnchorRef.current = rowRefOf(found)
+          }
+        }
+        pendingNewFolderRef.current = null
       }
     } catch (e) {
       setNewFolderError(friendlyError(e))
@@ -360,8 +439,11 @@ export default function DualPane({
 
   return (
     <div className="pane">
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <strong>{label}</strong>
+      <div className="pane-head">
+        <span className="pane-head-label">
+          {label === '源' ? <IconUpload size={17} /> : <IconDownload size={17} />}
+          {label}
+        </span>
         {/* 端点选择框（v0.50.0）：Drime 样式的 SearchableSelect
             （输入框 + 自定义下拉卡片），不再用原生 <select>——
             原生下拉弹出的列表是浏览器默认样式，改不掉。showLabel：
@@ -428,7 +510,7 @@ export default function DualPane({
         </div>
       )}
 
-      <p className="muted" style={{ fontSize: 12, margin: '8px 0 0', wordBreak: 'break-all' }}>
+      <p className="pane-selected-path">
         已选同步根目录：{displayPath}
         {selectedRef == null && multi.length === 0 && '（当前文件夹）'}
         {endpoint === 'local' && '（本地端只能在本机执行）'}

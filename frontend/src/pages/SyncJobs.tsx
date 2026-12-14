@@ -658,6 +658,12 @@ function SyncJobEditor({
   // Default-rules notes are folded by default: nine lines of
   // commentary used to sit open under the filter textarea.
   const [showDefaultRules, setShowDefaultRules] = useState(false)
+  // 过滤规则区块可折叠（v0.72.32 层级重排）：默认收起只露
+  // 摘要（几条规则/全部同步）；编辑已有任务且规则非默认时
+  // 展开，免得改过的规则被藏起来看不见。
+  const [showFilters, setShowFilters] = useState(
+    () => initial != null && (initial.exclude ?? []).join('\n') !== DEFAULT_EXCLUDE_RULES.join('\n'),
+  )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -1023,47 +1029,95 @@ function SyncJobEditor({
 
   return (
     <div className="dual-box">
-      <div className="field">
-        <label>任务名称</label>
-        <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：照片备份到 R2" />
-      </div>
-
-      <div className="dual-panes">
-        <DualPane key={`src-${initial?.id ?? 'new'}`} label="源" value={src} onChange={setSrc} mounts={mounts} />
-        <DualPane key={`dst-${initial?.id ?? 'new'}`} label="目标" value={dst} onChange={setDst} mounts={mounts} />
-      </div>
-      {/* 多选批量时只留批量后缀那半句：两条完整路径双栏里
-          各自已经显示，编辑器不再重复回显。 */}
-      {isBatch && (
-        <p className="sync-sel-echo" style={{ fontSize: 13, margin: '8px 0 0', wordBreak: 'break-all' }}>
-          多选批量：将创建 {batchCount} 个任务（源 {srcMulti.length > 0 ? `${srcMulti.length} 项` : '根目录'} × 目标 {dstMulti.length > 0 ? `${dstMulti.length} 项` : '根目录'}）
-        </p>
-      )}
-      {dstIsRoot && (
-        <div className="error-box" role="alert" style={{ marginTop: 12 }}>
-          目标没有选择文件夹，请新建一个文件夹并选择它，再创建同步任务
+      {/* 层级重排（v0.72.32）：四区块卡片 1 任务名称 /
+          2 选择源和目标 / 3 同步方式 / 4 过滤规则（可折
+          叠），区块标题+说明小字，不再全平铺。 */}
+      <section className="sync-section">
+        <div className="sync-section-head">
+          <span className="sync-step">1</span>
+          <div>
+            <h2>任务名称</h2>
+            <p className="sync-section-desc">给这个任务起个好认的名字，列表里靠它区分。</p>
+          </div>
         </div>
-      )}
+        <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：照片备份到 R2" aria-label="任务名称" />
+      </section>
 
-      <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', marginTop: 16 }}>
-        <div>
-          <div style={{ fontSize: 13, fontWeight: 400, marginBottom: 4 }}>方向</div>
+      <section className="sync-section">
+        <div className="sync-section-head">
+          <span className="sync-step">2</span>
+          <div>
+            <h2>选择源和目标</h2>
+            <p className="sync-section-desc">左右各选一个文件夹：单击选中一行作同步根目录，双击进入文件夹；没选行时用当前打开的文件夹。</p>
+          </div>
+        </div>
+        <div className="dual-panes">
+          <DualPane key={`src-${initial?.id ?? 'new'}`} label="源" value={src} onChange={setSrc} mounts={mounts} />
+          <div className="dual-arrow" aria-hidden>→</div>
+          <DualPane key={`dst-${initial?.id ?? 'new'}`} label="目标" value={dst} onChange={setDst} mounts={mounts} />
+        </div>
+        {isBatch && (
+          <p className="sync-sel-echo" style={{ fontSize: 13, margin: '10px 0 0', wordBreak: 'break-all' }}>
+            多选批量：将创建 {batchCount} 个任务（源 {srcMulti.length > 0 ? `${srcMulti.length} 项` : '根目录'} × 目标 {dstMulti.length > 0 ? `${dstMulti.length} 项` : '根目录'}）
+          </p>
+        )}
+        {dstIsRoot && (
+          <div className="error-box" role="alert" style={{ marginTop: 12 }}>
+            目标没有选择文件夹，请新建一个文件夹并选择它，再创建同步任务
+          </div>
+        )}
+      </section>
+
+      <section className="sync-section">
+        <div className="sync-section-head">
+          <span className="sync-step">3</span>
+          <div>
+            <h2>同步方式</h2>
+            <p className="sync-section-desc">决定文件往哪边走、会不会删。拿不准就选单向复制，只加不删。</p>
+          </div>
+        </div>
+        <div className="direction-cards" role="radiogroup" aria-label="同步方向">
           {(
             [
-              ['copy', '单向复制：只加不删，最安全'],
-              ['mirror', '单向镜像：目标与源完全一致，多出来的会删'],
-              ['bidirectional', '双向同步：两边互相补齐，冲突各留一份'],
+              ['copy', '单向复制', '源 → 目标，只加不删，最安全'],
+              ['mirror', '单向镜像', '目标与源完全一致，多出来的会删'],
+              ['bidirectional', '双向同步', '两边互相补齐，冲突各留一份'],
             ] as const
-          ).map(([v, label]) => (
-            <label key={v} className="radio-row">
-              <input type="radio" name={`dir-${jobId}`} checked={direction === v} onChange={() => setDirection(v)} />
-              <span>{label}</span>
-            </label>
+          ).map(([v, title, desc]) => (
+            <button
+              key={v}
+              type="button"
+              role="radio"
+              aria-checked={direction === v}
+              className={`direction-card${direction === v ? ' selected' : ''}`}
+              onClick={() => setDirection(v)}
+            >
+              <span className="direction-card-title">
+                {title}
+                {direction === v && <IconCheck size={15} />}
+              </span>
+              <span className="direction-card-desc">{desc}</span>
+            </button>
           ))}
         </div>
-        <div style={{ flex: 1, minWidth: 220 }}>
-          <div className="field">
-            <label>过滤规则（排除规则，一行一个，留空 = 全部同步）</label>
+      </section>
+
+      <section className="sync-section">
+        <div className="sync-section-head">
+          <span className="sync-step">4</span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <h2>过滤规则</h2>
+            <p className="sync-section-desc">
+              {exclude.length === 0 ? '全部同步，没有排除任何文件。' : `排除 ${exclude.length} 条规则匹配的文件，不参与同步。`}
+            </p>
+          </div>
+          <button type="button" className="btn btn-sm" aria-expanded={showFilters} onClick={() => setShowFilters((v) => !v)}>
+            {showFilters ? '收起' : '展开编辑'}
+          </button>
+        </div>
+        {showFilters && (
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>排除规则（一行一个，留空 = 全部同步）</label>
             <textarea
               className="textarea"
               value={excludeText}
@@ -1077,21 +1131,15 @@ function SyncJobEditor({
               <button className="btn btn-sm" onClick={() => setExcludeText('')}>
                 清空（全部同步）
               </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-expanded={showDefaultRules}
+                onClick={() => setShowDefaultRules((v) => !v)}
+              >
+                {showDefaultRules ? '▾ 默认规则说明' : '▸ 默认规则说明'}
+              </button>
             </div>
-            {/* Plain-language notes for the default rules, so the
-                field is not just a string of symbols. The list
-                documents the defaults; the textarea above is what
-                actually runs (edit / delete freely). Folded by
-                default — a plain button toggles it, no triangle. */}
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ marginTop: 6 }}
-              aria-expanded={showDefaultRules}
-              onClick={() => setShowDefaultRules((v) => !v)}
-            >
-              {showDefaultRules ? '▾ 默认规则说明' : '▸ 默认规则说明'}
-            </button>
             {showDefaultRules && (
               <ul style={{ margin: '8px 0 0', paddingLeft: 16, fontSize: 12 }} className="muted">
                 {DEFAULT_EXCLUDE_RULES.map((r) => (
@@ -1102,8 +1150,8 @@ function SyncJobEditor({
               </ul>
             )}
           </div>
-        </div>
-      </div>
+        )}
+      </section>
 
       {/* 高级选项（v0.53.0）：比较方式、删除、执行位置/Agent、
           定时收进折叠区，默认收起；摘要行写清当前值。首屏只留
