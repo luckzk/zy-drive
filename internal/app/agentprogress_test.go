@@ -46,8 +46,10 @@ func fakeProgressAgent(t *testing.T) *httptest.Server {
 }
 
 // TestListJobProgress: the bulk binding (v0.44.0) reports a live
-// Agent run, an idle local job, and skips a job whose Agent
-// predates /progress (404) instead of failing the whole poll.
+// Agent run and an idle local job. A job whose Agent predates
+// /progress (404) is no longer silently skipped (v0.72.43 data
+// split): it gets an Unavailable entry saying so, so the panel
+// never replays a stale desktop copy as live.
 func TestListJobProgress(t *testing.T) {
 	a := newTestApp(t)
 	srv := fakeProgressAgent(t)
@@ -85,8 +87,9 @@ func TestListJobProgress(t *testing.T) {
 	for _, p := range out {
 		byID[p.JobID] = p
 	}
-	if _, ok := byID["job-old"]; ok {
-		t.Fatalf("progress = %+v, want job-old skipped (its Agent 404s /progress)", out)
+	old, ok := byID["job-old"]
+	if !ok || !old.Unavailable || old.UnavailableReason == "" || !old.ObservedAt.IsZero() {
+		t.Fatalf("job-old progress = %+v, want unavailable entry with reason, never observed", old)
 	}
 	agent, ok := byID["job-agent"]
 	if !ok {
@@ -95,11 +98,50 @@ func TestListJobProgress(t *testing.T) {
 	if !agent.Running || agent.RunID != "run-1" || agent.Done != 3 || agent.Total != 39 || agent.Current != "a.txt" {
 		t.Fatalf("job-agent progress = %+v, want running run-1 3/39 current a.txt", agent)
 	}
+	if agent.Unavailable || agent.ObservedAt.IsZero() {
+		t.Fatalf("job-agent progress = %+v, want available with ObservedAt stamped", agent)
+	}
 	local, ok := byID["job-local"]
 	if !ok {
 		t.Fatalf("progress = %+v, want an entry for job-local", out)
 	}
 	if !local.Running {
 		t.Fatalf("job-local progress = %+v, want running (marked in flight)", local)
+	}
+}
+
+// TestListJobProgressAgentUnreachable (v0.72.43): after a
+// successful fetch, an Agent that goes away yields the last
+// observed state explicitly marked Unavailable with its
+// ObservedAt — stale, labelled, never presented as live.
+func TestListJobProgressAgentUnreachable(t *testing.T) {
+	a := newTestApp(t)
+	srv := fakeProgressAgent(t)
+	if err := a.AddAgent(&domain.Agent{ID: "ag-1", Name: "fake", Address: srv.URL}); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	if _, err := a.SaveSyncJob(&domain.SyncJob{
+		ID: "job-agent", Name: "job-agent", SrcMount: "mnt-1",
+		DstMount: "mnt-2", Direction: domain.DirectionCopy,
+		RunOn: domain.RunOnAgent, AgentID: "ag-1", Enabled: true,
+	}); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	out, err := a.ListJobProgress(context.Background())
+	if err != nil || len(out) != 1 || out[0].Unavailable {
+		t.Fatalf("first poll = %+v, %v; want one live entry", out, err)
+	}
+	seenAt := out[0].ObservedAt
+	srv.Close()
+	out, err = a.ListJobProgress(context.Background())
+	if err != nil || len(out) != 1 {
+		t.Fatalf("second poll = %+v, %v; want one entry", out, err)
+	}
+	p := out[0]
+	if !p.Unavailable || p.UnavailableReason == "" {
+		t.Fatalf("unreachable progress = %+v, want Unavailable with reason", p)
+	}
+	if !p.ObservedAt.Equal(seenAt) || p.RunID != "run-1" || p.Done != 3 {
+		t.Fatalf("unreachable progress = %+v, want last observed run-1 3/39 at %v", p, seenAt)
 	}
 }
