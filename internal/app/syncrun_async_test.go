@@ -68,7 +68,10 @@ func TestStartSyncJobAsyncEmptyTarget(t *testing.T) {
 	if p.SrcFiles != 1 || p.ToUpload != 1 {
 		t.Fatalf("counts srcFiles=%d toUpload=%d, want 1/1", p.SrcFiles, p.ToUpload)
 	}
-	for _, want := range []string{"任务开始", "扫描", "比对完成", "上传完成", "同步完成"} {
+	if p.Succeeded != 1 || p.Failed != 0 || p.EndedAt.IsZero() {
+		t.Fatalf("succeeded=%d failed=%d endedAt=%v, want 1/0/set", p.Succeeded, p.Failed, p.EndedAt)
+	}
+	for _, want := range []string{"任务开始", "扫描源端文件夹", "扫描完成", "比对完成", "创建文件夹", "开始处理", "上传完成", "同步完成"} {
 		if !strings.Contains(logText(p), want) {
 			t.Errorf("log missing %q:\n%s", want, logText(p))
 		}

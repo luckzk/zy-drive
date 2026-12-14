@@ -88,7 +88,7 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 	} else {
 		a.appendRunLog(job.ID, "开始扫描源端和目标端…")
 		comparingLogged := false
-		p, err := a.PreviewJobWithProgress(ctx, job, func(phase string, dirs, files int) {
+		p, err := a.PreviewJobWithProgress(ctx, job, func(phase string, dirs, files int, folder string) {
 			a.runningMu.Lock()
 			if e, ok := a.localProgress[job.ID]; ok {
 				switch phase {
@@ -103,12 +103,26 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 				}
 			}
 			a.runningMu.Unlock()
+			if folder != "" {
+				side := "源端"
+				if phase == "scanning-dst" {
+					side = "目标端"
+				}
+				a.appendRunLog(job.ID, fmt.Sprintf("扫描%s文件夹 %s", side, folder))
+			}
 			if phase == "comparing" && !comparingLogged {
 				comparingLogged = true
-				a.appendRunLog(job.ID, "扫描完成，开始比对…")
+				a.runningMu.Lock()
+				var sd, sf, dd, df int
+				if e, ok := a.localProgress[job.ID]; ok {
+					sd, sf, dd, df = e.srcDirs, e.srcFiles, e.dstDirs, e.dstFiles
+				}
+				a.runningMu.Unlock()
+				a.appendRunLog(job.ID, fmt.Sprintf("扫描完成：源端 %d 个文件夹 / %d 个文件 · 目标端 %d 个文件夹 / %d 个文件，开始比对…", sd, sf, dd, df))
 			}
 		})
 		if err != nil {
+			a.setRunLastError(job.ID, err)
 			a.appendRunLog(job.ID, fmt.Sprintf("扫描/比对失败：%v", err))
 			a.finishRunTask(job.ID, "failed")
 			a.Events().Publish(Event{Type: EventJobFailed, JobID: job.ID, Message: err.Error()})
@@ -121,6 +135,7 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 	a.runningMu.Lock()
 	if e, ok := a.localProgress[job.ID]; ok {
 		e.toUpload, e.toUpdate, e.toDelete = sum.ToUpload, sum.ToUpdate, sum.ToDelete
+		e.sameCount, e.filteredOut = plan.SameCount, plan.FilteredOut
 		e.hasDeletes = plan.HasDeletes
 		e.gateTriggered = plan.GateTriggered
 		e.gateReason = plan.GateReason
@@ -128,8 +143,8 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 		e.totalBytes = plan.TotalCopyBytes()
 	}
 	a.runningMu.Unlock()
-	a.appendRunLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 暂挂删除 %d",
-		sum.ToUpload, sum.ToUpdate, sum.ToDelete, sum.Conflicts, plan.DeferredDeleteCount))
+	a.appendRunLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 相同 %d · 已排除 %d · 暂挂删除 %d",
+		sum.ToUpload, sum.ToUpdate, sum.ToDelete, sum.Conflicts, plan.SameCount, plan.FilteredOut, plan.DeferredDeleteCount))
 
 	if len(plan.Items) == 0 {
 		a.appendRunLog(job.ID, "两边已经一致，没有要同步的内容")
@@ -172,6 +187,7 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 	a.appendRunLog(job.ID, fmt.Sprintf("开始传输：共 %d 项", len(plan.Items)))
 	run, err := a.runJob(ctx, job, plan, true)
 	if err != nil {
+		a.setRunLastError(job.ID, err)
 		a.appendRunLog(job.ID, fmt.Sprintf("同步失败：%v", err))
 		a.finishRunTask(job.ID, "failed")
 		return
@@ -179,6 +195,14 @@ func (a *App) runSyncTask(job *domain.SyncJob, plan *sync.Plan, requireDeleteCon
 	_ = run
 	a.appendRunLog(job.ID, "同步完成")
 	a.finishRunTask(job.ID, "done")
+}
+
+func (a *App) setRunLastError(jobID string, err error) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	if e, ok := a.localProgress[jobID]; ok && err != nil {
+		e.lastError = err.Error()
+	}
 }
 
 func (a *App) setRunPhase(jobID, phase string) {
@@ -195,6 +219,7 @@ func (a *App) finishRunTask(jobID, phase string) {
 	if e, ok := a.localProgress[jobID]; ok {
 		e.phase = phase
 		e.finished = true
+		e.endedAt = time.Now().UTC()
 		e.gateTriggered = false
 	}
 }

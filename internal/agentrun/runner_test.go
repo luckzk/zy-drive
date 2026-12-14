@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -457,8 +458,8 @@ func TestRunnerProgressLive(t *testing.T) {
 
 	started := make(chan string, 1)
 	release := make(chan struct{})
-	a.SyncProgressHook = func(jobID, phase, path string) {
-		r.RecordSyncProgress(jobID, phase, path)
+	a.SyncProgressHook = func(jobID, phase, path string, size int64) {
+		r.RecordSyncProgress(jobID, phase, path, size)
 		if phase == "start" {
 			started <- path
 			<-release
@@ -574,5 +575,69 @@ func TestRunnerProgressNoRunSpeedZero(t *testing.T) {
 	}
 	if p.Running || p.BytesDone != 0 || p.TotalBytes != 0 || p.SpeedBps != 0 {
 		t.Errorf("idle progress = %+v, want not-running, all zero", p)
+	}
+}
+
+// TestRunnerProgressDetail (v0.72.35): an Agent run reports the
+// full task detail the desktop card shows — phase, scan counts,
+// compare counts, succeeded count and a per-step log naming
+// scanned folders, created folders and synced files — and the
+// finished entry stays readable (Running=false) after the run.
+func TestRunnerProgressDetail(t *testing.T) {
+	a, db, srcDir, dstDir := newRunnerApp(t)
+	writeFile(t, filepath.Join(srcDir, "a", "b", "f.txt"), "hi")
+	writeFile(t, filepath.Join(dstDir, "same.txt"), "same")
+	writeFile(t, filepath.Join(srcDir, "same.txt"), "same")
+	mt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(filepath.Join(dstDir, "same.txt"), mt, mt)
+	_ = os.Chtimes(filepath.Join(srcDir, "same.txt"), mt, mt)
+	srcID, dstID := mountIDs(t, a)
+	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionCopy, "")
+	r := New(a, db, scheduler.New())
+	a.SyncProgressHook = r.RecordSyncProgress
+	a.SyncBytesHook = r.RecordSyncBytes
+	a.SyncLogHook = r.RecordSyncLog
+	a.SyncResultHook = r.RecordSyncResult
+	if _, err := r.RunNow(context.Background(), job.ID); err != nil {
+		t.Fatalf("RunNow: %v", err)
+	}
+	run := waitRun(t, db, job.ID, 10*time.Second)
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v (%q), want completed", run.Status, run.Error)
+	}
+	// The finished entry is kept; poll until the defer marks it.
+	deadline := time.Now().Add(5 * time.Second)
+	var prog = func() (phase string, running bool, log string, succeeded, same int) {
+		pr, err := r.Progress(context.Background(), job.ID)
+		if err != nil {
+			t.Fatalf("Progress: %v", err)
+		}
+		var b strings.Builder
+		for _, e := range pr.Log {
+			b.WriteString(e.Text)
+			b.WriteByte('\n')
+		}
+		if pr.SrcFiles != 2 || pr.ToUpload != 1 {
+			t.Fatalf("counts srcFiles=%d toUpload=%d, want 2/1; log:\n%s", pr.SrcFiles, pr.ToUpload, b.String())
+		}
+		return pr.Phase, pr.Running, b.String(), pr.Succeeded, pr.SameCount
+	}
+	for {
+		phase, running, log, succeeded, same := prog()
+		if phase == "done" && !running {
+			if succeeded != 1 || same != 1 {
+				t.Fatalf("succeeded=%d same=%d, want 1/1; log:\n%s", succeeded, same, log)
+			}
+			for _, want := range []string{"任务开始", "扫描源端文件夹", "扫描完成", "比对完成", "创建文件夹", "开始处理", "上传完成", "同步已完成"} {
+				if !strings.Contains(log, want) {
+					t.Errorf("log missing %q:\n%s", want, log)
+				}
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("progress never finished: phase=%q running=%v log:\n%s", phase, running, log)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

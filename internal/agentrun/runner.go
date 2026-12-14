@@ -95,12 +95,41 @@ type Runner struct {
 type liveProgress struct {
 	runID      string
 	startedAt  time.Time
+	endedAt    time.Time
 	done       int
 	total      int
 	current    string
 	bytesDone  int64
 	totalBytes int64
+	// v0.72.35 task detail, mirroring the desktop's
+	// localLiveProgress: phase + scan/compare counts +
+	// per-item outcomes + the timestamped log stream (tail
+	// runLogCap lines). finished keeps the entry readable
+	// after the run ends until the next run replaces it;
+	// Progress reports Running = !finished.
+	phase         string
+	finished      bool
+	srcDirs       int
+	srcFiles      int
+	dstDirs       int
+	dstFiles      int
+	toUpload      int
+	toUpdate      int
+	toDelete      int
+	sameCount     int
+	filteredOut   int
+	succeeded     int
+	failed        int
+	lastError     string
+	currentSize   int64
+	hasDeletes    bool
+	gateTriggered bool
+	gateReason    string
+	log           []agentapi.RunLogEntry
+	logTruncated  int
 }
+
+const runLogCap = 1000
 
 // New returns a Runner. The scheduler must already be started by
 // the caller (cmd/agent); RegisterJobs wires the stored jobs into it.
@@ -224,7 +253,7 @@ func (r *Runner) isRunning(jobID string) bool {
 // with the job ID, the phase ("start"/"done") and the item path.
 // A job with no live progress entry (its run already ended) is
 // ignored.
-func (r *Runner) RecordSyncProgress(jobID, phase, path string) {
+func (r *Runner) RecordSyncProgress(jobID, phase, path string, size int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p, ok := r.progress[jobID]
@@ -233,10 +262,62 @@ func (r *Runner) RecordSyncProgress(jobID, phase, path string) {
 	}
 	if phase == "start" {
 		p.current = path
+		p.currentSize = size
 		return
 	}
 	p.done++
 	p.current = path
+	p.currentSize = size
+}
+
+// RecordSyncLog is the App.SyncLogHook (wired in cmd/agent,
+// v0.72.35): one per-step log line from runJob (item
+// start/result, folder creation). Same ignore rule as
+// RecordSyncProgress.
+func (r *Runner) RecordSyncLog(jobID, text string) {
+	r.appendLog(jobID, text)
+}
+
+// RecordSyncResult is the App.SyncResultHook (v0.72.35): counts
+// succeeded/failed items and keeps the most recent error.
+func (r *Runner) RecordSyncResult(jobID string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return
+	}
+	if err != nil {
+		p.failed++
+		p.lastError = err.Error()
+	} else {
+		p.succeeded++
+	}
+}
+
+// appendLog adds one timestamped line, keeping the tail
+// runLogCap lines; the dropped count is reported, not hidden.
+func (r *Runner) appendLog(jobID, text string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return
+	}
+	p.log = append(p.log, agentapi.RunLogEntry{At: time.Now().UTC(), Text: text})
+	if len(p.log) > runLogCap {
+		drop := len(p.log) - runLogCap
+		p.log = append([]agentapi.RunLogEntry(nil), p.log[drop:]...)
+		p.logTruncated += drop
+	}
+}
+
+func (r *Runner) setPhase(jobID, phase string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p, ok := r.progress[jobID]; ok {
+		p.phase = phase
+	}
 }
 
 // RecordSyncBytes is the App.SyncBytesHook (wired in cmd/agent):
@@ -254,9 +335,11 @@ func (r *Runner) RecordSyncBytes(jobID string, n int64) {
 }
 
 // Progress reports a job's live progress for GET
-// /api/jobs/:id/progress (v0.44.0). When nothing is running in
-// this process it reports Running=false with everything else
-// empty — the desktop reads finished runs from /runs instead.
+// /api/jobs/:id/progress (v0.44.0). With no entry it reports
+// Running=false and everything else empty; a just-finished
+// run's entry stays (Running=false, phase/log/counts intact,
+// v0.72.35) until the next run replaces it — durable history
+// is /runs.
 // A run row left behind by a crashed Agent still says "running"
 // in the history (by design — see cache.SaveRun), but it never
 // shows up here, so a dead run can never wedge the desktop's
@@ -268,11 +351,32 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 	if !ok {
 		return agentapi.JobProgress{JobID: jobID}, nil
 	}
+	logCopy := make([]agentapi.RunLogEntry, len(p.log))
+	copy(logCopy, p.log)
 	return agentapi.JobProgress{
-		JobID: jobID, Running: true, RunID: p.runID, StartedAt: p.startedAt,
+		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
-		SpeedBps: agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		SpeedBps:      agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		Phase:         p.phase,
+		SrcDirs:       p.srcDirs,
+		SrcFiles:      p.srcFiles,
+		DstDirs:       p.dstDirs,
+		DstFiles:      p.dstFiles,
+		ToUpload:      p.toUpload,
+		ToUpdate:      p.toUpdate,
+		ToDelete:      p.toDelete,
+		SameCount:     p.sameCount,
+		FilteredOut:   p.filteredOut,
+		Succeeded:     p.succeeded,
+		Failed:        p.failed,
+		LastError:     p.lastError,
+		CurrentSize:   p.currentSize,
+		HasDeletes:    p.hasDeletes,
+		GateTriggered: p.gateTriggered,
+		GateReason:    p.gateReason,
+		Log:           logCopy,
+		LogTruncated:  p.logTruncated,
 	}, nil
 }
 
@@ -375,18 +479,33 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	// Live progress (v0.44.0): created before the run row is
 	// saved, so the desktop's progress poll sees the run from
 	// the very start — including the plan-generation window,
-	// when Total is still 0. Dropped when the run ends.
+	// when Total is still 0. Since v0.72.35 the entry carries
+	// the phase/counts/log detail and is kept (finished) after
+	// the run ends until the next run replaces it, like the
+	// desktop's local entry.
 	r.mu.Lock()
-	r.progress[job.ID] = &liveProgress{runID: runID, startedAt: run.StartedAt}
+	r.progress[job.ID] = &liveProgress{runID: runID, startedAt: run.StartedAt, phase: "scanning"}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
-		delete(r.progress, job.ID)
+		if p, ok := r.progress[job.ID]; ok && p.runID == runID {
+			p.finished = true
+			p.gateTriggered = false
+		}
 		r.mu.Unlock()
 	}()
+	r.appendLog(job.ID, fmt.Sprintf("任务开始：%s（Agent）", job.Name))
+	r.appendLog(job.ID, "开始扫描源端和目标端…")
 	_ = r.db.SaveRun(run)
 	r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: "开始执行"})
 	fail := func(err error, retryable bool) {
+		r.mu.Lock()
+		if p, ok := r.progress[job.ID]; ok {
+			p.phase = "failed"
+			p.lastError = err.Error()
+		}
+		r.mu.Unlock()
+		r.appendLog(job.ID, fmt.Sprintf("同步失败：%v", err))
 		// The job was deleted while this run was in flight (#9):
 		// DeleteJob already removed (or is about to remove) the
 		// run records, so writing a failure record here would
@@ -408,13 +527,57 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 			r.scheduleRetry(job)
 		}
 	}
-	plan, err := r.app.PreviewJob(ctx, &job)
+	comparingLogged := false
+	plan, err := r.app.PreviewJobWithProgress(ctx, &job, func(phase string, dirs, files int, folder string) {
+		r.mu.Lock()
+		if p, ok := r.progress[job.ID]; ok {
+			switch phase {
+			case "scanning-src":
+				p.phase = "scanning"
+				p.srcDirs, p.srcFiles = dirs, files
+			case "scanning-dst":
+				p.phase = "scanning"
+				p.dstDirs, p.dstFiles = dirs, files
+			case "comparing":
+				p.phase = "comparing"
+			}
+		}
+		r.mu.Unlock()
+		if folder != "" {
+			side := "源端"
+			if phase == "scanning-dst" {
+				side = "目标端"
+			}
+			r.appendLog(job.ID, fmt.Sprintf("扫描%s文件夹 %s", side, folder))
+		}
+		if phase == "comparing" && !comparingLogged {
+			comparingLogged = true
+			r.mu.Lock()
+			var sd, sf, dd, df int
+			if p, ok := r.progress[job.ID]; ok {
+				sd, sf, dd, df = p.srcDirs, p.srcFiles, p.dstDirs, p.dstFiles
+			}
+			r.mu.Unlock()
+			r.appendLog(job.ID, fmt.Sprintf("扫描完成：源端 %d 个文件夹 / %d 个文件 · 目标端 %d 个文件夹 / %d 个文件，开始比对…", sd, sf, dd, df))
+		}
+	})
 	if err != nil {
 		fail(fmt.Errorf("生成同步计划失败：%w", err), true)
 		return
 	}
 	summary := plan.Summary()
 	run.Plan = &summary
+	r.mu.Lock()
+	if p, ok := r.progress[job.ID]; ok {
+		p.toUpload, p.toUpdate, p.toDelete = summary.ToUpload, summary.ToUpdate, summary.ToDelete
+		p.sameCount, p.filteredOut = plan.SameCount, plan.FilteredOut
+		p.hasDeletes = plan.HasDeletes
+		p.gateTriggered = plan.GateTriggered
+		p.gateReason = plan.GateReason
+	}
+	r.mu.Unlock()
+	r.appendLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 相同 %d · 已排除 %d · 暂挂删除 %d",
+		summary.ToUpload, summary.ToUpdate, summary.ToDelete, summary.Conflicts, plan.SameCount, plan.FilteredOut, plan.DeferredDeleteCount))
 	// Delete handling for unattended runs (§20/§22, changed in
 	// v0.20.0 — the old code failed the whole run here):
 	//   - Switch off: PreviewJob already stripped the deletes
@@ -442,6 +605,7 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	if plan.HasDeletes && plan.GateTriggered {
 		deferred += plan.DeleteCount
 		plan = plan.WithoutDeletes()
+		r.appendLog(job.ID, fmt.Sprintf("删除安全闸触发（%s），%d 个删除已暂挂等确认，本次只同步非删除部分", plan.GateReason, plan.DeferredDeleteCount))
 		r.logf("agentrun: job %q: %s — 删除已暂挂，等确认，本次只同步非删除部分", job.Name, plan.GateReason)
 		r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: fmt.Sprintf("删除安全闸已触发（%s），删除已暂挂，等确认", plan.GateReason)})
 	}
@@ -452,6 +616,12 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	}
 	items := planItems(runID, plan)
 	// The plan is ready: the total is now known.
+	r.setPhase(job.ID, "transferring")
+	if len(items) == 0 {
+		r.appendLog(job.ID, "两边已经一致，没有要同步的内容")
+	} else {
+		r.appendLog(job.ID, fmt.Sprintf("开始传输：共 %d 项", len(items)))
+	}
 	r.mu.Lock()
 	if p, ok := r.progress[job.ID]; ok {
 		p.total = len(items)
@@ -491,6 +661,8 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 	if deferred > 0 {
 		doneMsg = fmt.Sprintf("已完成（%d 个删除已暂挂，等确认）", deferred)
 	}
+	r.setPhase(job.ID, "done")
+	r.appendLog(job.ID, "同步"+doneMsg)
 	r.emit(job.ID, agentapi.Event{Type: "done", RunID: runID, Message: doneMsg, Total: int64(len(items))})
 	r.logf("agentrun: job %q completed (%d items, %d deletes deferred)", job.Name, len(items), deferred)
 }
