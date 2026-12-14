@@ -46,6 +46,7 @@ func (a *App) StartSyncJobAsync(job *domain.SyncJob, plan *sync.Plan, requireDel
 		return fmt.Errorf("app: job %q is already running", job.Name)
 	}
 	a.localProgress[job.ID] = &localLiveProgress{
+		runID:     fmt.Sprintf("run-%d", time.Now().UnixNano()),
 		startedAt: time.Now().UTC(),
 		phase:     "scanning",
 		confirmCh: make(chan string, 1),
@@ -93,9 +94,8 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 	if plan != nil {
 		a.appendRunLog(job.ID, "复用刚预览的差异结果，跳过扫描比对")
 	} else {
-		a.appendRunLog(job.ID, "开始扫描源端和目标端…")
 		comparingLogged := false
-		p, err := a.PreviewJobWithProgress(ctx, job, func(phase string, dirs, files int, folder string) {
+		p, err := a.PlanForRun(ctx, job, func(phase string, dirs, files int, folder string) {
 			a.runningMu.Lock()
 			if e, ok := a.localProgress[job.ID]; ok {
 				switch phase {
@@ -127,7 +127,7 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 				a.runningMu.Unlock()
 				a.appendRunLog(job.ID, fmt.Sprintf("扫描完成：源端 %d 个文件夹 / %d 个文件 · 目标端 %d 个文件夹 / %d 个文件，开始比对…", sd, sf, dd, df))
 			}
-		})
+		}, func(text string) { a.appendRunLog(job.ID, text) })
 		if err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				a.appendRunLog(job.ID, "已取消")
@@ -246,12 +246,24 @@ func (a *App) setRunPhase(jobID, phase string) {
 
 func (a *App) finishRunTask(jobID, phase string) {
 	a.runningMu.Lock()
-	defer a.runningMu.Unlock()
 	if e, ok := a.localProgress[jobID]; ok {
 		e.phase = phase
 		e.finished = true
 		e.endedAt = time.Now().UTC()
 		e.gateTriggered = false
+	}
+	a.runningMu.Unlock()
+	// Persist the final detail + snapshot outcome (v0.72.39):
+	// the resident panel reads this after restarts, and a
+	// completed outcome blocks snapshot reuse next start.
+	a.persistLocalDetail(jobID, true)
+	switch phase {
+	case "done":
+		a.SetSnapshotOutcome(jobID, "completed")
+	case "cancelled":
+		a.SetSnapshotOutcome(jobID, "cancelled")
+	case "failed":
+		a.SetSnapshotOutcome(jobID, "failed")
 	}
 }
 
@@ -260,9 +272,9 @@ func (a *App) finishRunTask(jobID, phase string) {
 // grow without bound; the dropped count is reported, not hidden).
 func (a *App) appendRunLog(jobID, text string) {
 	a.runningMu.Lock()
-	defer a.runningMu.Unlock()
 	e, ok := a.localProgress[jobID]
 	if !ok {
+		a.runningMu.Unlock()
 		return
 	}
 	e.log = append(e.log, agentapi.RunLogEntry{At: time.Now().UTC(), Text: text})
@@ -271,4 +283,6 @@ func (a *App) appendRunLog(jobID, text string) {
 		e.log = append([]agentapi.RunLogEntry(nil), e.log[drop:]...)
 		e.logTruncated += drop
 	}
+	a.runningMu.Unlock()
+	a.persistLocalDetail(jobID, false)
 }

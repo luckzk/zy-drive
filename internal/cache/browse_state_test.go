@@ -15,8 +15,8 @@ func TestBrowseStateRoundTrip(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 68 {
-		t.Fatalf("schema version = %d, err = %v, want 68", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 71 {
+		t.Fatalf("schema version = %d, err = %v, want 71", v, err)
 	}
 
 	// No row yet: open at the root.

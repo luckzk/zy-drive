@@ -18,6 +18,7 @@ package agentrun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -130,6 +131,8 @@ type liveProgress struct {
 	logTruncated  int
 	// v0.72.37 panel extras, mirroring localLiveProgress.
 	currentBytes int64
+	failedItems  []agentapi.FailedItem
+	lastPersist  time.Time
 	itemBytes    map[string]int64
 	sampler      agentapi.SpeedSampler
 	queue        agentapi.QueueTracker
@@ -347,7 +350,7 @@ func (r *Runner) RecordSyncLog(jobID, text string) {
 
 // RecordSyncResult is the App.SyncResultHook (v0.72.35): counts
 // succeeded/failed items and keeps the most recent error.
-func (r *Runner) RecordSyncResult(jobID string, err error) {
+func (r *Runner) RecordSyncResult(jobID string, item syncengine.PlanItem, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p, ok := r.progress[jobID]
@@ -357,6 +360,10 @@ func (r *Runner) RecordSyncResult(jobID string, err error) {
 	if err != nil {
 		p.failed++
 		p.lastError = err.Error()
+		p.failedItems = append(p.failedItems, agentapi.FailedItem{Path: item.Path, Action: string(item.Action), Error: err.Error()})
+		if len(p.failedItems) > 200 {
+			p.failedItems = append([]agentapi.FailedItem(nil), p.failedItems[len(p.failedItems)-200:]...)
+		}
 	} else {
 		p.succeeded++
 	}
@@ -366,9 +373,9 @@ func (r *Runner) RecordSyncResult(jobID string, err error) {
 // runLogCap lines; the dropped count is reported, not hidden.
 func (r *Runner) appendLog(jobID, text string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	p, ok := r.progress[jobID]
 	if !ok {
+		r.mu.Unlock()
 		return
 	}
 	p.log = append(p.log, agentapi.RunLogEntry{At: time.Now().UTC(), Text: text})
@@ -376,6 +383,32 @@ func (r *Runner) appendLog(jobID, text string) {
 		drop := len(p.log) - runLogCap
 		p.log = append([]agentapi.RunLogEntry(nil), p.log[drop:]...)
 		p.logTruncated += drop
+	}
+	r.mu.Unlock()
+	r.persistDetail(jobID, false)
+}
+
+// persistDetail writes the run's panel detail to the Agent DB
+// (v0.72.39), throttled unless force — same rule as desktop.
+func (r *Runner) persistDetail(jobID string, force bool) {
+	if r.db == nil {
+		return
+	}
+	r.mu.Lock()
+	p, ok := r.progress[jobID]
+	if !ok || p.runID == "" {
+		r.mu.Unlock()
+		return
+	}
+	if !force && time.Since(p.lastPersist) < 2*time.Second {
+		r.mu.Unlock()
+		return
+	}
+	p.lastPersist = time.Now()
+	snap, _ := r.progressSnapshotLocked(jobID)
+	r.mu.Unlock()
+	if b, err := json.Marshal(snap); err == nil {
+		_ = r.db.SaveRunDetail(snap.RunID, jobID, string(b))
 	}
 }
 
@@ -415,9 +448,28 @@ func (r *Runner) RecordSyncBytes(jobID string, n int64) {
 func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgress, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if p, ok := r.progressSnapshotLocked(jobID); ok {
+		return p, nil
+	}
+	// No live entry (Agent restarted / never ran this life):
+	// serve the persisted last-run detail so the resident
+	// panel still shows it (v0.72.39).
+	if r.db != nil {
+		if raw, found, err := r.db.LatestRunDetail(jobID); err == nil && found {
+			var p agentapi.JobProgress
+			if json.Unmarshal([]byte(raw), &p) == nil {
+				p.Running = false
+				return p, nil
+			}
+		}
+	}
+	return agentapi.JobProgress{JobID: jobID}, nil
+}
+
+func (r *Runner) progressSnapshotLocked(jobID string) (agentapi.JobProgress, bool) {
 	p, ok := r.progress[jobID]
 	if !ok {
-		return agentapi.JobProgress{JobID: jobID}, nil
+		return agentapi.JobProgress{}, false
 	}
 	logCopy := make([]agentapi.RunLogEntry, len(p.log))
 	copy(logCopy, p.log)
@@ -427,7 +479,12 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
-		SpeedBps:       agentapi.AverageSpeedBps(p.bytesDone, time.Since(p.startedAt)),
+		SpeedBps: agentapi.AverageSpeedBps(p.bytesDone, func() time.Duration {
+			if !p.endedAt.IsZero() {
+				return p.endedAt.Sub(p.startedAt)
+			}
+			return time.Since(p.startedAt)
+		}()),
 		Phase:          p.phase,
 		SrcDirs:        p.srcDirs,
 		SrcFiles:       p.srcFiles,
@@ -453,7 +510,9 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 		Queue:          queue,
 		QueueRemaining: queueRemaining,
 		PrevRun:        p.prevRun,
-	}, nil
+		FailedItems:    append([]agentapi.FailedItem(nil), p.failedItems...),
+		Skipped:        p.sameCount + p.filteredOut,
+	}, true
 }
 
 // jobGone reports whether the job row is already gone from the
@@ -575,12 +634,15 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		r.mu.Lock()
 		if p, ok := r.progress[job.ID]; ok && p.runID == runID {
 			p.finished = true
+			if p.endedAt.IsZero() {
+				p.endedAt = time.Now().UTC()
+			}
 			p.gateTriggered = false
 		}
 		r.mu.Unlock()
+		r.persistDetail(job.ID, true)
 	}()
 	r.appendLog(job.ID, fmt.Sprintf("任务开始：%s（Agent）", job.Name))
-	r.appendLog(job.ID, "开始扫描源端和目标端…")
 	_ = r.db.SaveRun(run)
 	r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: "开始执行"})
 	fail := func(err error, retryable bool) {
@@ -597,9 +659,11 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		r.mu.Unlock()
 		if cancelled {
 			r.appendLog(job.ID, "已取消（已传完的文件保留，下次同步接着来）")
+			r.app.SetSnapshotOutcome(job.ID, "cancelled")
 			retryable = false
 		} else {
 			r.appendLog(job.ID, fmt.Sprintf("同步失败：%v", err))
+			r.app.SetSnapshotOutcome(job.ID, "failed")
 		}
 		// The job was deleted while this run was in flight (#9):
 		// DeleteJob already removed (or is about to remove) the
@@ -623,7 +687,7 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 		}
 	}
 	comparingLogged := false
-	plan, err := r.app.PreviewJobWithProgress(ctx, &job, func(phase string, dirs, files int, folder string) {
+	plan, err := r.app.PlanForRun(ctx, &job, func(phase string, dirs, files int, folder string) {
 		r.mu.Lock()
 		if p, ok := r.progress[job.ID]; ok {
 			switch phase {
@@ -655,7 +719,7 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 			r.mu.Unlock()
 			r.appendLog(job.ID, fmt.Sprintf("扫描完成：源端 %d 个文件夹 / %d 个文件 · 目标端 %d 个文件夹 / %d 个文件，开始比对…", sd, sf, dd, df))
 		}
-	})
+	}, func(text string) { r.appendLog(job.ID, text) })
 	if err != nil {
 		fail(fmt.Errorf("生成同步计划失败：%w", err), true)
 		return
