@@ -70,6 +70,75 @@ function rootSel(m: Mount): SideSel {
   return { mountId: m.id, ref: m.rootRef, label: m.displayName }
 }
 
+// jobSideDisplay 把任务一侧的 (mountId, ref) 变成可读的
+// 「网盘名 + 文件夹路径」。多数网盘的 ref 就是相对路径
+// （"照片/2024"，不带前导斜杠——旧展示只认 "/…" 开头，
+// 路径全被丢掉，只剩网盘到网盘）；Google Drive / Box 的
+// ref 是文件 ID，解析不出路径，只显示网盘名，悬停里带 ID
+// 作为已有信息。空 ref / 根 ref 显示「根目录」。
+type JobSideDisplay = {
+  mount?: Mount
+  name: string
+  path: string
+  full: string
+}
+
+function jobSideDisplay(mounts: Mount[], mountId: string, ref: string): JobSideDisplay {
+  const raw = (ref ?? '').trim()
+  if (mountId === 'local' || raw.startsWith('local://')) {
+    const abs = raw.replace(/^local:\/\//, '') || '/'
+    return { name: '本地', path: abs, full: `本地 ${abs}` }
+  }
+  const mount = mounts.find((m) => m.id === mountId)
+  const name = mount?.displayName ?? mountId
+  const trimmed = raw.replace(/^\/+|\/+$/g, '')
+  if (trimmed === '' || (mount && raw === mount.rootRef)) {
+    return { mount, name, path: '根目录', full: `${name} 根目录` }
+  }
+  if (mount && (mount.provider === 'drive' || mount.provider === 'box')) {
+    return { mount, name, path: '', full: `${name}（文件夹 ID：${trimmed}）` }
+  }
+  const path = `/${trimmed}`
+  return { mount, name, path, full: `${name} ${path}` }
+}
+
+// JobRoute 源→目标一行：图标 + 网盘名 + 文件夹路径，过长
+// 省略号截断、悬停看完整。compact（左侧任务卡片）上下两行
+// 小字，源一行、目标一行。
+function JobRoute({ mounts, job, compact = false }: { mounts: Mount[]; job: SyncJob; compact?: boolean }) {
+  const src = jobSideDisplay(mounts, job.srcMount, job.srcRef)
+  const dst = jobSideDisplay(mounts, job.dstMount, job.dstRef || job.dstCurrentRef || '')
+  const side = (s: JobSideDisplay) => (
+    <span className="job-route-side" title={s.full}>
+      {s.mount ? (
+        <BrandLogo provider={s.mount.provider} endpointHost={s.mount.endpointHost} size={compact ? 15 : 18} />
+      ) : (
+        <BrandLogo provider="local" size={compact ? 15 : 18} />
+      )}
+      <span className="job-route-text">
+        <span className="job-route-name">{s.name}</span>
+        {s.path && <span className="job-route-path"> {s.path}</span>}
+      </span>
+    </span>
+  )
+  if (compact) {
+    return (
+      <div className="job-route job-route-compact">
+        {side(src)}
+        <span className="job-route-arrow" aria-hidden>↓</span>
+        {side(dst)}
+      </div>
+    )
+  }
+  return (
+    <div className="job-route">
+      {side(src)}
+      <span className="job-route-arrow" aria-hidden>→</span>
+      {side(dst)}
+    </div>
+  )
+}
+
 // isRootTarget: the target selection is the mount root — no folder
 // picked. Cloud mounts address their root as "" (rootRef); local
 // mounts as "local://<abs path>" against rootRef <abs path>; the
@@ -495,8 +564,13 @@ function SyncJobEditor({
   onCancel,
   onRan,
   onToast,
+  locked = false,
 }: {
   initial: SyncJob | null
+  // 任务运行中锁定编辑（v0.72.47）：已打开编辑器时任务开始
+  // 跑，源/目标/方式改了会与正在跑的计划冲突，整表锁住，
+  // 结束或取消后自动解锁。
+  locked?: boolean
   mounts: Mount[]
   agents: Agent[]
   // New jobs start from the Settings → 同步默认 comparison; existing
@@ -516,6 +590,18 @@ function SyncJobEditor({
 }) {
   const [jobId] = useState(initial?.id ?? newId('job'))
   const [name, setName] = useState(initial?.name ?? '')
+  // 头部双击改名同步（v0.72.47）：编辑器开着时在详情头部
+  // 改名，initial.name 会变成新名，但上面 name 只在挂载时
+  // 取一次——不同步的话名称框还显示旧名，点保存还会把旧名
+  // 写回覆盖刚改的新名。外部名字一变就同步进名称框（渲染期
+  // 调整状态，与本文件 planFilter 同款写法，绘制/点击保存前
+  // 就已是新名）；用户随后在框里再改，保存以框里为准。
+  const externalName = initial?.name
+  const [syncedExternalName, setSyncedExternalName] = useState(externalName)
+  if (externalName !== undefined && externalName !== syncedExternalName) {
+    setSyncedExternalName(externalName)
+    setName(externalName)
+  }
   const [src, setSrc] = useState<SideSel>(
     initial ? { mountId: initial.srcMount, ref: initial.srcRef, label: '' } : mounts[0] ? rootSel(mounts[0]) : LOCAL_ROOT,
   )
@@ -688,6 +774,10 @@ function SyncJobEditor({
   }
 
   const handleSave = async () => {
+    if (locked) {
+      onToast?.('任务运行中，结束或取消后再修改。')
+      return
+    }
     if (guardBlocked()) return
     setBusy(true)
     setError(null)
@@ -707,6 +797,10 @@ function SyncJobEditor({
   // 确认（卡片上三选一），语义不变。Agent 任务直接触发，
   // 它本来就在 Agent 上异步跑、闸门删除由 Agent 暂挂。
   const handleRun = async () => {
+    if (locked) {
+      onToast?.('任务运行中，结束或取消后再修改。')
+      return
+    }
     if (guardBlocked()) return
     setBusy(true)
     setError(null)
@@ -788,6 +882,10 @@ function SyncJobEditor({
   }
 
   const handleBatchCreate = async () => {
+    if (locked) {
+      onToast?.('任务运行中，结束或取消后再修改。')
+      return
+    }
     if (guardBlocked()) return
     setBusy(true)
     setError(null)
@@ -868,6 +966,15 @@ function SyncJobEditor({
 
   return (
     <div className="dual-box">
+      {locked && (
+        <div className="error-box" role="alert" style={{ marginBottom: 12 }}>
+          任务运行中，结束或取消后再修改。下面是当前任务的设置，只能看不能改。
+        </div>
+      )}
+      <div
+        aria-disabled={locked || undefined}
+        style={locked ? { pointerEvents: 'none', opacity: 0.55 } : undefined}
+      >
       {/* 层级重排（v0.72.32）：四区块卡片 1 任务名称 /
           2 选择源和目标 / 3 同步方式 / 4 过滤规则（可折
           叠），区块标题+说明小字，不再全平铺。 */}
@@ -1219,6 +1326,8 @@ function SyncJobEditor({
         </>
       )}
 
+      </div>
+
       {error && <div className="error-box">{error}</div>}
 
       <div className="dialog-actions">
@@ -1226,15 +1335,15 @@ function SyncJobEditor({
           取消
         </button>
         {isBatch ? (
-          <button className="btn-primary" disabled={busy} title={blockedReason ?? undefined} onClick={() => void handleBatchCreate()}>
+          <button className="btn-primary" disabled={busy || locked} title={locked ? '任务运行中，结束或取消后再修改' : (blockedReason ?? undefined)} onClick={() => void handleBatchCreate()}>
             {busy ? '创建中…' : `创建 ${batchCount} 个任务`}
           </button>
         ) : (
           <>
-            <button className="btn" disabled={busy} title={blockedReason ?? undefined} onClick={() => void handleSave()}>
+            <button className="btn" disabled={busy || locked} title={locked ? '任务运行中，结束或取消后再修改' : (blockedReason ?? undefined)} onClick={() => void handleSave()}>
               {busy ? '保存中…' : '保存任务'}
             </button>
-            <button className="btn-primary" disabled={busy} title={blockedReason ?? undefined} onClick={() => void handleRun()}>
+            <button className="btn-primary" disabled={busy || locked} title={locked ? '任务运行中，结束或取消后再修改' : (blockedReason ?? undefined)} onClick={() => void handleRun()}>
               {busy ? '正在创建任务…' : initial ? '保存并开始同步' : '创建并开始同步'}
             </button>
           </>
@@ -1402,21 +1511,6 @@ function RunTaskPanel({
   const queue = progress.queue ?? []
   const actionLabel = (a: string) =>
     a === 'upload' ? '上传' : a === 'update' ? '更新' : a === 'delete' ? '删除' : a === 'conflict' ? '冲突' : a
-  const sideOf = (mountId: string, ref: string) => {
-    const m = mounts.find((x) => x.id === mountId)
-    const path = ref.startsWith('local://')
-      ? ref.replace(/^local:\/\//, '')
-      : ref.startsWith('/')
-        ? ref
-        : ''
-    return {
-      mount: m,
-      name: mountId === 'local' ? '本地' : (m?.displayName ?? mountId),
-      path: path === '/' ? '根目录' : path,
-    }
-  }
-  const srcSide = sideOf(job.srcMount, job.srcRef)
-  const dstSide = sideOf(job.dstMount, job.dstRef || job.dstCurrentRef || '')
   const settingsSummary = [
     directionLabel(job.direction),
     `比较：${compareLabel(job.compare)}`,
@@ -1474,15 +1568,7 @@ function RunTaskPanel({
       {view === 'overview' && (
       <>
       <div className="run-route">
-        <span className="run-route-side">
-          {srcSide.mount && <BrandLogo provider={srcSide.mount.provider} endpointHost={srcSide.mount.endpointHost} size={18} />}
-          <span>{srcSide.name}{srcSide.path ? ` ${srcSide.path}` : ''}</span>
-        </span>
-        <span className="run-route-arrow">→</span>
-        <span className="run-route-side">
-          {dstSide.mount && <BrandLogo provider={dstSide.mount.provider} endpointHost={dstSide.mount.endpointHost} size={18} />}
-          <span>{dstSide.name}{dstSide.path ? ` ${dstSide.path}` : ''}</span>
-        </span>
+        <JobRoute mounts={mounts} job={job} />
       </div>
       <div className="run-settings">{settingsSummary}</div>
       </>
@@ -1949,6 +2035,10 @@ export default function SyncJobsPage({
   const [deletingId, setDeletingId] = useState<string | null>(null)
   // 暂停/恢复进行中的任务（v0.53.0）：按钮在保存+推送期间禁用。
   const [togglingId, setTogglingId] = useState<string | null>(null)
+  // 详情面板双击名称重命名（v0.72.47）。
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameText, setRenameText] = useState('')
+  const renameSavingRef = useRef(false)
   // Deleted Agent jobs (B11, v0.25.0): deleting a job here only
   // deletes it on the desktop — there is no remote channel yet,
   // so the Agent keeps running it at 02:00 until someone runs
@@ -2363,6 +2453,41 @@ export default function SyncJobsPage({
     }
   }
 
+  // 双击重命名保存：走现有保存接口，Agent 任务连带推送，
+  // 与暂停/恢复同一条路。空名拦截并留在编辑状态。
+  const commitRename = async (job: SyncJob) => {
+    if (renameSavingRef.current) return
+    const name = renameText.trim()
+    if (!name) {
+      onToast?.('任务名称不能为空，起个名字再保存。', 'error')
+      return
+    }
+    if (name === job.name) {
+      setRenamingId(null)
+      return
+    }
+    renameSavingRef.current = true
+    try {
+      const saved = await api.saveSyncJob({ ...job, name, updatedAt: new Date().toISOString() })
+      if (!saved) throw new Error('保存任务失败')
+      setJobs((prev) => prev.map((j) => (j.id === job.id ? saved : j)))
+      setRenamingId(null)
+      if (job.runOn !== 'local') {
+        try {
+          await api.pushJobToAgent(job.id)
+        } catch (e) {
+          onToast?.(`任务已改名为“${name}”，但推送到 Agent 失败（${friendlyError(e)}），Agent 上还是旧名字，请稍后在设置页重试推送。`, 'error')
+          return
+        }
+      }
+      onToast?.(`任务已改名为“${name}”。`)
+    } catch (e) {
+      onToast?.(`改名失败：${friendlyError(e)}`, 'error')
+    } finally {
+      renameSavingRef.current = false
+    }
+  }
+
   const deleteJob = async (job: SyncJob) => {
     try {
       await api.deleteSyncJob(job.id)
@@ -2399,15 +2524,6 @@ export default function SyncJobsPage({
   // the local state alone used to re-enable the button while the
   // run was still going (2026-12-01 screenshot).
   const isJobRunning = (job: SyncJob) => runningId === job.id || agentProgress[job.id]?.running === true
-
-  const srcLabel = (job: SyncJob) => {
-    if (job.srcMount === 'local') return `本地 ${job.srcRef.replace(/^local:\/\//, '')}`
-    return mounts.find((m) => m.id === job.srcMount)?.displayName ?? job.srcMount
-  }
-  const dstLabel = (job: SyncJob) => {
-    if (job.dstMount === 'local') return `本地 ${job.dstRef.replace(/^local:\/\//, '')}`
-    return mounts.find((m) => m.id === job.dstMount)?.displayName ?? job.dstMount
-  }
 
   return (
     <div>
@@ -2512,7 +2628,7 @@ export default function SyncJobsPage({
                       )}
                     </div>
                     <div className="sync-list-route">
-                      {srcLabel(j)} → {dstLabel(j)}
+                      <JobRoute mounts={mounts} job={j} compact />
                     </div>
                     <div className="sync-list-meta">
                       定时：{scheduleLabel(j.schedule)}
@@ -2546,16 +2662,49 @@ export default function SyncJobsPage({
               <div className="sync-detail-head">
                 <div style={{ minWidth: 0 }}>
                   <div className="job-title">
-                    {job.name}{' '}
+                    {renamingId === job.id ? (
+                      <input
+                        className="input"
+                        style={{ width: 260, maxWidth: '70%', display: 'inline-block', verticalAlign: 'middle' }}
+                        value={renameText}
+                        autoFocus
+                        aria-label="任务名称"
+                        onFocus={(e) => e.target.select()}
+                        onChange={(e) => setRenameText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void commitRename(job)
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            setRenamingId(null)
+                          }
+                        }}
+                        onBlur={() => void commitRename(job)}
+                      />
+                    ) : (
+                      <span
+                        title="双击重命名"
+                        style={{ cursor: 'text' }}
+                        onDoubleClick={() => {
+                          setRenameText(job.name)
+                          setRenamingId(job.id)
+                        }}
+                      >
+                        {job.name}
+                      </span>
+                    )}{' '}
                     {job.enabled === false ? (
                       <span className="badge badge-amber">已暂停</span>
                     ) : (
                       <span className="badge badge-green">运行正常</span>
                     )}
                   </div>
+                  <div className="job-route-head">
+                    <JobRoute mounts={mounts} job={job} />
+                  </div>
                   <div className="job-meta">
-                    {srcLabel(job)} → {dstLabel(job)}
-                    {' · '}定时：{scheduleLabel(job.schedule)}
+                    定时：{scheduleLabel(job.schedule)}
                     {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
                     {job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
                   </div>
@@ -2564,6 +2713,8 @@ export default function SyncJobsPage({
                 <div className="job-actions" style={{ marginTop: 0 }}>
                   <button
                     className="btn btn-sm"
+                    disabled={isJobRunning(job) && expandedId !== job.id}
+                    title={isJobRunning(job) && expandedId !== job.id ? '任务运行中，结束或取消后再修改' : undefined}
                     onClick={() => setExpandedId(expandedId === job.id ? null : job.id)}
                   >
                     {expandedId === job.id ? '收起双栏' : '在双栏中打开'}
@@ -2609,6 +2760,7 @@ export default function SyncJobsPage({
                 <div className="accordion">
                   <SyncJobEditor
                     key={job.id}
+                    locked={isJobRunning(job)}
                     initial={job}
                     mounts={mounts}
                     agents={agents}

@@ -374,10 +374,11 @@ func runServer(args []string) {
 	// scheduler or API can serve the stale status. Server path
 	// only: CLI subcommands may run beside a live Agent and
 	// must not touch its in-flight run.
-	if n, err := db.MarkInterruptedRuns("Agent 重启中断：上次运行还没结束 Agent 就停了，已传完的文件保留，重启后自动接着同步。", time.Now()); err != nil {
+	interruptedJobIDs, err := db.MarkInterruptedRuns("Agent 重启中断：上次运行还没结束 Agent 就停了，已传完的文件保留，重启后自动接着同步。", time.Now())
+	if err != nil {
 		log.Printf("mark interrupted runs: %v", err)
-	} else if n > 0 {
-		log.Printf("%d interrupted run(s) from a previous Agent life marked 已中断", n)
+	} else if len(interruptedJobIDs) > 0 {
+		log.Printf("interrupted run(s) for %d job(s) from a previous Agent life marked 已中断", len(interruptedJobIDs))
 	}
 
 	// Transfer worker: queued moves (batch copies the Agent itself
@@ -440,7 +441,7 @@ func runServer(args []string) {
 	// interrupted continue on their own (snapshot reuse inside
 	// PlanForRun) — no manual 立即同步 after an Agent update.
 	// Manually cancelled / paused jobs are not resumed.
-	if n := runner.ResumeInterruptedJobs(); n > 0 {
+	if n := runner.ResumeInterruptedJobs(interruptedJobIDs); n > 0 {
 		log.Printf("%d interrupted job(s) auto-resumed after restart", n)
 	}
 

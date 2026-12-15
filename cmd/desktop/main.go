@@ -70,10 +70,10 @@ func main() {
 	// Startup cleanup (v0.72.38), same as the Agent: a local
 	// run left "running" by a previous desktop life (quit or
 	// crash mid-run) reads 已中断, never 运行中 forever.
-	if n, err := db.MarkInterruptedRuns("应用重启中断：上次运行还没结束应用就关了，已传完的文件保留，下次同步接着来。", time.Now()); err != nil {
+	if jobIDs, err := db.MarkInterruptedRuns("应用重启中断：上次运行还没结束应用就关了，已传完的文件保留，下次同步接着来。", time.Now()); err != nil {
 		log.Printf("desktop: mark interrupted runs: %v", err)
-	} else if n > 0 {
-		log.Printf("desktop: %d interrupted run(s) from a previous life marked 已中断", n)
+	} else if len(jobIDs) > 0 {
+		log.Printf("desktop: interrupted run(s) for %d job(s) from a previous life marked 已中断", len(jobIDs))
 	}
 
 	// Master key for encrypted credential storage: generated once

@@ -2207,6 +2207,17 @@ button.music-cover-mini { cursor: pointer; }
 }
 .run-route-side { display: inline-flex; align-items: center; gap: 7px; min-width: 0; word-break: break-all; }
 .run-route-arrow { color: var(--brand); font-weight: 700; }
+/* 源→目标具体路径（图标+网盘名+文件夹路径）：过长截断，
+   悬停 title 看完整；左侧卡片 compact 上下两行小字。 */
+.job-route { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.job-route-side { display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%; flex: 0 1 auto; }
+.job-route-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.job-route-name { color: var(--ink); }
+.job-route-path { color: var(--ink-secondary); }
+.job-route-arrow { color: var(--brand); font-weight: 700; flex: none; }
+.job-route-head { margin-top: 6px; font-size: 14px; }
+.job-route-compact { flex-direction: column; align-items: stretch; gap: 2px; font-size: 12px; }
+.job-route-compact .job-route-arrow { font-size: 11px; line-height: 1; padding-left: 3px; }
 .run-settings { margin-top: 4px; font-size: 12px; color: var(--ink-secondary); }
 .run-speed { margin-top: 14px; }
 .run-speed-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
@@ -2269,8 +2280,7 @@ button.music-cover-mini { cursor: pointer; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .sync-list-route {
-  margin-top: 6px; font-size: 13px; color: var(--ink);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  margin-top: 6px; font-size: 13px; color: var(--ink); min-width: 0;
 }
 .sync-list-meta { margin-top: 3px; font-size: 12px; color: var(--ink-secondary); }
 .sync-list-item .run-bar { margin-top: 10px; }
