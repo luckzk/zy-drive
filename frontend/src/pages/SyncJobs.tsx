@@ -1403,11 +1403,21 @@ function RunTaskPanel({
   // 是本次会话上次看到的状态（observedAt），不是实时进度。
   const unavailable = progress?.unavailable === true
   if (!progress || (!unavailable && !progress.running && !progress.phase && !(progress.log && progress.log.length > 0))) return null
-  const bytesDone = progress.bytesDone ?? 0
-  const totalBytes = progress.totalBytes ?? 0
+  // 续跑累计口径（v0.72.49）：复用快照续跑时 succeeded/
+  // bytesDone/done/total 只算本次这一段，之前段已完成的在
+  // prior* 里。面板主数字显示累计，拆分写在小字里，不再
+  // 看起来像从零重来。
+  const priorSucceeded = progress.priorSucceeded ?? 0
+  const priorBytes = progress.priorBytesDone ?? 0
+  const priorElapsedSecs = progress.priorElapsedSecs ?? 0
+  const isResume = progress.resumed === true || priorSucceeded > 0 || (progress.snapshotAgeMinutes ?? 0) > 0
+  const bytesDone = (progress.bytesDone ?? 0) + priorBytes
+  const totalBytes = (progress.totalBytes ?? 0) + priorBytes
+  const cumDone = progress.done + priorSucceeded
+  const cumTotal = progress.total + priorSucceeded
   const speed = formatSpeed(progress.speedBps ?? 0)
   const percent =
-    totalBytes > 0 ? Math.min(100, Math.floor((bytesDone / totalBytes) * 100)) : progress.total > 0 ? Math.floor((progress.done / progress.total) * 100) : 0
+    totalBytes > 0 ? Math.min(100, Math.floor((bytesDone / totalBytes) * 100)) : cumTotal > 0 ? Math.floor((cumDone / cumTotal) * 100) : 0
   const eta =
     !unavailable && progress.running && totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
       ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / (progress.speedBps as number)))
@@ -1432,8 +1442,11 @@ function RunTaskPanel({
   // 已用时：连不上时冻结在上次看到的时刻，不随桌面时钟假装
   // 还在实时推进。
   const elapsedEndMs = Number.isFinite(endedMs) ? endedMs : unavailable && Number.isFinite(observedMs) ? observedMs : Date.now()
-  const elapsed = Number.isFinite(startedMs) && (progress.running || Number.isFinite(endedMs))
-    ? formatDurationSecs(Math.max(0, (elapsedEndMs - startedMs) / 1000))
+  const segmentElapsedSecs = Number.isFinite(startedMs) && (progress.running || Number.isFinite(endedMs))
+    ? Math.max(0, (elapsedEndMs - startedMs) / 1000)
+    : NaN
+  const elapsed = Number.isFinite(segmentElapsedSecs)
+    ? formatDurationSecs(segmentElapsedSecs + priorElapsedSecs)
     : ''
   const phaseText = unavailable
     ? '连不上 Agent'
@@ -1477,9 +1490,11 @@ function RunTaskPanel({
   const showBar = progress.total > 0 || phase === 'transferring' || phase === 'done'
   const indeterminate = !unavailable && progress.running && !showBar && !oldAgent
   type Stat = { label: string; value: string; sub?: string; tone?: 'ok' | 'bad' | 'warn' }
+  const scanSub = (dirs?: number) =>
+    `个文件 · ${dirs ?? 0} 个文件夹${isResume && (progress.snapshotAgeMinutes ?? 0) >= 0 && progress.resumeNote?.includes('未重新扫描') ? ' · 复用快照' : ''}`
   const stats: Stat[] = [
-    { label: '已扫描 · 源端', value: `${progress.srcFiles ?? 0}`, sub: `个文件 · ${progress.srcDirs ?? 0} 个文件夹` },
-    { label: '已扫描 · 目标端', value: `${progress.dstFiles ?? 0}`, sub: `个文件 · ${progress.dstDirs ?? 0} 个文件夹` },
+    { label: '已扫描 · 源端', value: `${progress.srcFiles ?? 0}`, sub: scanSub(progress.srcDirs) },
+    { label: '已扫描 · 目标端', value: `${progress.dstFiles ?? 0}`, sub: scanSub(progress.dstDirs) },
   ]
   if (hasCompare) {
     stats.push(
@@ -1490,10 +1505,24 @@ function RunTaskPanel({
     )
   }
   stats.push(
-    { label: '成功', value: `${progress.succeeded ?? 0}`, sub: '个文件', tone: 'ok' },
+    {
+      label: priorSucceeded > 0 ? '成功 · 累计' : '成功',
+      value: `${(progress.succeeded ?? 0) + priorSucceeded}`,
+      sub: priorSucceeded > 0 ? `本次 ${progress.succeeded ?? 0} · 之前已完成 ${priorSucceeded}` : '个文件',
+      tone: 'ok',
+    },
     { label: '失败', value: `${progress.failed ?? 0}`, sub: '个文件', tone: (progress.failed ?? 0) > 0 ? 'bad' : undefined },
     { label: '平均速度', value: speed || '—' },
-    { label: '已用时', value: elapsed || '—', sub: eta ? `预计还剩约 ${eta}` : undefined },
+    {
+      label: priorElapsedSecs > 0 ? '已用时 · 累计' : '已用时',
+      value: elapsed || '—',
+      sub: [
+        priorElapsedSecs > 0 && Number.isFinite(segmentElapsedSecs)
+          ? `本次 ${formatDurationSecs(segmentElapsedSecs)} · 中断前 ${formatDurationSecs(priorElapsedSecs)}`
+          : '',
+        eta ? `预计还剩约 ${eta}` : '',
+      ].filter(Boolean).join(' · ') || undefined,
+    },
   )
   const log = progress.log ?? []
   // v0.72.37 面板加全：速度曲线 / 当前文件% / 待传队列 /
@@ -1521,7 +1550,7 @@ function RunTaskPanel({
   ].join(' · ')
   const prev = progress.prevRun
   const filteredLog = log.filter((e) =>
-    logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|已恢复|等待|正在取消)/.test(e.text),
+    logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|已恢复|等待|正在取消|复用|自动续跑|续跑|上次扫描快照已过期|任务设置已变|上次同步已完成)/.test(e.text),
   )
   const exportLog = () => {
     const text = log.map((e) => `${new Date(e.at).toLocaleString()} ${e.text}`).join('\n')
@@ -1571,6 +1600,7 @@ function RunTaskPanel({
         <JobRoute mounts={mounts} job={job} />
       </div>
       <div className="run-settings">{settingsSummary}</div>
+      {progress.resumeNote && <div className="run-resume-note">{progress.resumeNote}</div>}
       </>
       )}
       {unavailable && (
@@ -1601,7 +1631,7 @@ function RunTaskPanel({
                       : phase === 'comparing'
                         ? '正在比对两边差异…'
                         : progress.total > 0
-                          ? `文件 ${progress.done}/${progress.total}${speed ? ` · 平均 ${speed}` : ''}`
+                          ? `文件 ${cumDone}/${cumTotal}${speed ? ` · 平均 ${speed}` : ''}`
                           : '正在生成同步计划…'}
             </div>
           </div>
@@ -1631,7 +1661,7 @@ function RunTaskPanel({
               </div>
               <div className="run-bar-sub">
                 {showBar
-                  ? `文件 ${progress.done}/${progress.total}${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''}`
+                  ? `文件 ${cumDone}/${cumTotal}${priorSucceeded > 0 ? `（含之前已完成 ${priorSucceeded}）` : ''}${totalBytes > 0 ? ` · 已传 ${formatSize(bytesDone)} / 共 ${formatSize(totalBytes)}` : ''}`
                   : phase === 'comparing' ? '正在比对两边差异…' : '正在扫描文件夹…'}
               </div>
             </div>
@@ -1706,10 +1736,10 @@ function RunTaskPanel({
             <span>结果：{phaseText}</span>
             <span>开始：{Number.isFinite(startedMs) ? formatTime(progress.startedAt as string) : '—'}</span>
             <span>结束：{Number.isFinite(endedMs) ? formatTime(progress.endedAt as string) : '—'}</span>
-            <span>总用时：{elapsed || '—'}</span>
+            <span>总用时：{elapsed || '—'}{priorElapsedSecs > 0 ? `（含中断前 ${formatDurationSecs(priorElapsedSecs)}）` : ''}</span>
             <span>扫描：源端 {progress.srcFiles ?? 0} 个文件 / {progress.srcDirs ?? 0} 个文件夹 · 目标端 {progress.dstFiles ?? 0} 个文件 / {progress.dstDirs ?? 0} 个文件夹</span>
             <span>比对：上传 {progress.toUpload ?? 0} · 更新 {progress.toUpdate ?? 0} · 删除 {progress.toDelete ?? 0} · 相同 {progress.sameCount ?? 0} · 排除 {progress.filteredOut ?? 0}</span>
-            <span>成功 {progress.succeeded ?? 0} · 失败 {progress.failed ?? 0} · 跳过 {progress.skipped ?? ((progress.sameCount ?? 0) + (progress.filteredOut ?? 0))}</span>
+            <span>成功 {(progress.succeeded ?? 0) + priorSucceeded}{priorSucceeded > 0 ? `（本次 ${progress.succeeded ?? 0} · 之前已完成 ${priorSucceeded}）` : ''} · 失败 {progress.failed ?? 0} · 跳过 {progress.skipped ?? ((progress.sameCount ?? 0) + (progress.filteredOut ?? 0))}</span>
             <span>传输：{formatSize(bytesDone)}{totalBytes > 0 ? ` / 共 ${formatSize(totalBytes)}` : ''} · 平均 {speed || '—'}</span>
           </div>
           {(progress.failedItems?.length ?? 0) > 0 && (

@@ -86,6 +86,33 @@ type Plan struct {
 	// per-item choice ("" = default keep-both). Empty when the
 	// plan has no conflicts.
 	Conflicts []ConflictDetail `json:"conflicts,omitempty"`
+	// Resume (v0.72.49) is set when this plan came from reusing
+	// a stored scan snapshot instead of rescanning: the panel
+	// shows the snapshot's scan counts and the already-done
+	// work as cumulative figures, so a resumed run does not
+	// read as "scanned 0, succeeded 0, starting over".
+	Resume *ResumeInfo `json:"resume,omitempty"`
+	// RescanNote (v0.72.49) says why a fresh scan ran instead
+	// of reusing the snapshot (expired / settings changed /
+	// previous run completed / none stored), for the panel
+	// overview — the log already carried it, the overview
+	// did not, so an expired-snapshot rescan looked unexplained.
+	RescanNote string `json:"rescanNote,omitempty"`
+}
+
+// ResumeInfo carries the snapshot-reuse facts a resumed run's
+// panel needs: how old the reused scan is, what it counted,
+// and how much work earlier segments already finished (items,
+// bytes, elapsed seconds across the interrupted segments).
+type ResumeInfo struct {
+	SnapshotAgeMinutes int   `json:"snapshotAgeMinutes"`
+	SrcDirs            int   `json:"srcDirs"`
+	SrcFiles           int   `json:"srcFiles"`
+	DstDirs            int   `json:"dstDirs"`
+	DstFiles           int   `json:"dstFiles"`
+	PriorDone          int   `json:"priorDone"`
+	PriorBytes         int64 `json:"priorBytes,omitempty"`
+	PriorElapsedSecs   int64 `json:"priorElapsedSecs,omitempty"`
 }
 
 // CountDeletes recounts the delete items actually in the plan.

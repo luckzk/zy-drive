@@ -829,7 +829,27 @@ export interface JobProgress {
    * ObservedAt. A successful fetch stamps ObservedAt=now and
    * leaves Unavailable false. The Agent itself never sets
    * these — only the desktop client wrapper does.
+   * Resume accounting (v0.72.49): when a run reuses the
+   * stored scan snapshot (Agent-restart auto-resume or a
+   * manual restart inside the reuse window), the scan
+   * counts above come from that snapshot and Succeeded /
+   * BytesDone / elapsed count only THIS segment. The
+   * Prior* fields carry what earlier segments finished so
+   * the panel can show cumulative figures with the split,
+   * instead of "已扫描 0 · 成功 0 · 已用时从头算" reading as
+   * a restart from zero. ResumeNote is the human sentence
+   * for the overview （自动续跑，复用 X 分钟前扫描，未重新
+   * 扫描，已完成 N 项跳过 / 快照过期已重新扫描…); it is
+   * also set on a rescan-after-interruption so the reason
+   * is visible outside the log. Older Agents leave these
+   * empty and the panel shows segment-only figures.
    */
+  resumed?: boolean;
+  resumeNote?: string;
+  snapshotAgeMinutes?: number;
+  priorSucceeded?: number;
+  priorBytesDone?: number;
+  priorElapsedSecs?: number;
   unavailable?: boolean;
   unavailableReason?: string;
   observedAt?: string;
@@ -1313,6 +1333,22 @@ export interface Plan {
    * plan has no conflicts.
    */
   conflicts?: ConflictDetail[];
+  /**
+   * Resume (v0.72.49) is set when this plan came from reusing
+   * a stored scan snapshot instead of rescanning: the panel
+   * shows the snapshot's scan counts and the already-done
+   * work as cumulative figures, so a resumed run does not
+   * read as "scanned 0, succeeded 0, starting over".
+   */
+  resume?: ResumeInfo;
+  /**
+   * RescanNote (v0.72.49) says why a fresh scan ran instead
+   * of reusing the snapshot (expired / settings changed /
+   * previous run completed / none stored), for the panel
+   * overview — the log already carried it, the overview
+   * did not, so an expired-snapshot rescan looked unexplained.
+   */
+  rescanNote?: string;
 }
 
 /** PlanItem is one line of a plan: what will happen to one file. */
@@ -1654,6 +1690,23 @@ export interface RecentItem {
  */
 export interface RestoreResult {
   restoredToRoot: boolean;
+}
+
+/**
+ * ResumeInfo carries the snapshot-reuse facts a resumed run's
+ * panel needs: how old the reused scan is, what it counted,
+ * and how much work earlier segments already finished (items,
+ * bytes, elapsed seconds across the interrupted segments).
+ */
+export interface ResumeInfo {
+  snapshotAgeMinutes: number;
+  srcDirs: number;
+  srcFiles: number;
+  dstDirs: number;
+  dstFiles: number;
+  priorDone: number;
+  priorBytes?: number;
+  priorElapsedSecs?: number;
 }
 
 /**

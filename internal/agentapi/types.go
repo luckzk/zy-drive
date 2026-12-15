@@ -173,9 +173,29 @@ type JobProgress struct {
 	// ObservedAt. A successful fetch stamps ObservedAt=now and
 	// leaves Unavailable false. The Agent itself never sets
 	// these — only the desktop client wrapper does.
-	Unavailable       bool      `json:"unavailable,omitempty"`
-	UnavailableReason string    `json:"unavailableReason,omitempty"`
-	ObservedAt        time.Time `json:"observedAt,omitempty"`
+	// Resume accounting (v0.72.49): when a run reuses the
+	// stored scan snapshot (Agent-restart auto-resume or a
+	// manual restart inside the reuse window), the scan
+	// counts above come from that snapshot and Succeeded /
+	// BytesDone / elapsed count only THIS segment. The
+	// Prior* fields carry what earlier segments finished so
+	// the panel can show cumulative figures with the split,
+	// instead of "已扫描 0 · 成功 0 · 已用时从头算" reading as
+	// a restart from zero. ResumeNote is the human sentence
+	// for the overview （自动续跑，复用 X 分钟前扫描，未重新
+	// 扫描，已完成 N 项跳过 / 快照过期已重新扫描…); it is
+	// also set on a rescan-after-interruption so the reason
+	// is visible outside the log. Older Agents leave these
+	// empty and the panel shows segment-only figures.
+	Resumed            bool      `json:"resumed,omitempty"`
+	ResumeNote         string    `json:"resumeNote,omitempty"`
+	SnapshotAgeMinutes int       `json:"snapshotAgeMinutes,omitempty"`
+	PriorSucceeded     int       `json:"priorSucceeded,omitempty"`
+	PriorBytesDone     int64     `json:"priorBytesDone,omitempty"`
+	PriorElapsedSecs   int64     `json:"priorElapsedSecs,omitempty"`
+	Unavailable        bool      `json:"unavailable,omitempty"`
+	UnavailableReason  string    `json:"unavailableReason,omitempty"`
+	ObservedAt         time.Time `json:"observedAt,omitempty"`
 }
 
 // ReconcileWithRun makes a persisted progress detail agree with

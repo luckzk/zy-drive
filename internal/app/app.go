@@ -357,6 +357,13 @@ type localLiveProgress struct {
 	sampler      agentapi.SpeedSampler
 	queue        agentapi.QueueTracker
 	prevRun      *agentapi.PrevRunSummary
+	// v0.72.49 resume accounting, mirroring JobProgress.
+	resumed            bool
+	resumeNote         string
+	snapshotAgeMinutes int
+	priorSucceeded     int
+	priorBytesDone     int64
+	priorElapsedSecs   int64
 }
 
 // initLocalProgress creates the live entry for a desktop run
@@ -547,6 +554,10 @@ func (a *App) localProgressSnapshotLocked(jobID string) (agentapi.JobProgress, b
 		PrevRun:        p.prevRun,
 		FailedItems:    append([]agentapi.FailedItem(nil), p.failedItems...),
 		Skipped:        p.sameCount + p.filteredOut,
+		Resumed:        p.resumed, ResumeNote: p.resumeNote,
+		SnapshotAgeMinutes: p.snapshotAgeMinutes,
+		PriorSucceeded:     p.priorSucceeded, PriorBytesDone: p.priorBytesDone,
+		PriorElapsedSecs: p.priorElapsedSecs,
 	}, true
 }
 
