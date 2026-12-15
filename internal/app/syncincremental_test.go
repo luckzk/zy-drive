@@ -345,3 +345,58 @@ func TestIncrementalDeleteSwitchOffKeepsPending(t *testing.T) {
 		t.Fatalf("switch-off pending file was deleted: %v", err)
 	}
 }
+
+// TestIncrementalSameSizeEditUnderSizeOnly (v0.72.55): the
+// incremental diff is source vs its own baseline (same side),
+// so a same-size edit must be caught even when the job's
+// cross-side compare is size-only — and the target check must
+// not skip it just because the target's upload stamp is newer
+// than the source edit. Skipping either way would promote the
+// edited listing to the baseline and forget the edit forever.
+func TestIncrementalSameSizeEditUnderSizeOnly(t *testing.T) {
+	a := newTestApp(t)
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	for _, name := range []string{"a.txt", "keep.txt"} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), []byte("12345"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job := &domain.SyncJob{
+		ID: "j-inc-samesize", Name: "inc same-size copy",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "local://" + dstDir,
+		Direction: domain.DirectionCopy, Compare: domain.CompareSize,
+		RunOn: domain.RunOnLocal, Enabled: true,
+	}
+	if _, err := a.SaveSyncJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartSyncJobAsync(job, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, a, job.ID, "done")
+	// Same-size edit on the source; target keeps the old bytes
+	// with a LATER mtime (cross-disk upload stamp).
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("ABCDE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcInfo, err := os.Stat(filepath.Join(srcDir, "a.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := srcInfo.ModTime().Add(2 * 60 * 60 * 1e9)
+	if err := os.Chtimes(filepath.Join(dstDir, "a.txt"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := a.PlanForRunMode(context.Background(), job, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]domain.RunItemAction{}
+	for _, it := range plan.Items {
+		got[it.Path] = it.Action
+	}
+	if len(got) != 1 || got["/a.txt"] != domain.ActionUpdate {
+		t.Fatalf("incremental items = %v, want only /a.txt update", got)
+	}
+}

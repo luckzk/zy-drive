@@ -193,7 +193,15 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 	// read exactly right here: new = appeared since the round,
 	// modified = changed since, deleted = baseline had it and
 	// the source no longer does.
-	changes := sync.Compare(srcSnap, &baseSrc, job.Compare, job.Exclude)
+	// This diff is SAME-side (source vs its own baseline), so
+	// modtimes and hashes are comparable even when the job's
+	// cross-side compare is size-only (the cross-disk default,
+	// v0.72.53): using job.Compare here would miss a same-size
+	// edit forever, because completing the incremental round
+	// promotes the new source listing to the baseline.
+	// CompareChecksum uses same-kind hashes when present and
+	// falls back to size+time otherwise.
+	changes := sync.Compare(srcSnap, &baseSrc, domain.CompareChecksum, job.Exclude)
 	dstRooted := sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	plan := &sync.Plan{JobID: job.ID, Direction: job.Direction, Incremental: true}
 	skippedSame, skippedDelete := 0, 0
@@ -263,7 +271,15 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 				}
 			case node.IsDir:
 				item.Action = domain.ActionUpdate
-			case node.Size == ch.Src.Size && (job.Compare == domain.CompareSize || node.ModTime.Equal(ch.Src.ModTime) || node.ModTime.After(ch.Src.ModTime)):
+			case node.Size == ch.Src.Size && ((node.Hash != "" && ch.Src.Hash != "" && node.HashKind != "" && node.HashKind == ch.Src.HashKind && node.Hash == ch.Src.Hash) || node.ModTime.Equal(ch.Src.ModTime)):
+				// Already identical on the target — proven by a
+				// comparable hash or exact size+mtime. Size alone
+				// (or a later target mtime, which cross-disk is
+				// just the old version's upload stamp) does NOT
+				// prove it for an item the baseline diff already
+				// flagged as changed: skipping on that basis
+				// would drop a same-size edit and the promoted
+				// baseline would forget it.
 				skippedSame++
 				plan.SameCount++
 				continue
