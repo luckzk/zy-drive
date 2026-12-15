@@ -32,6 +32,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -259,6 +260,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsPresignedURL:    false,
 		SupportsMount:           true, // v0.19.0, FUSE P0
 		SupportsPreserveModTime: true, // v0.72.56: metadata modifiedTime on create/update/resumable-session; node() already reads modifiedTime as ModTime
+		SupportsRecursiveList:   true, // v0.72.62: files.list global pagination + parent chain (ListRecursive)
 		IDBased:                 true,
 		MaxFileSize:             5 << 40, // 5 TB
 		MinPartSize:             chunkSize,
@@ -546,6 +548,148 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 	}
 	return out, nil
 }
+
+// ListRecursive implements storage.RecursiveLister (v0.72.62):
+// the whole subtree under ref from one global files.list
+// pagination (q="trashed = false", pageSize=1000 — the API
+// maximum) instead of one listChildren round-trip per folder.
+// Paths are rebuilt by walking the parent chain down from the
+// scan root over the in-memory children map, so a deep tree
+// costs tens of pages, not thousands of folder listings.
+//
+// Trade-off, stated plainly: the global listing pages the
+// WHOLE account even when ref is a small subfolder, so syncing
+// a tiny folder of a huge Drive can be slower than the
+// per-folder walk. The scan falls back to that walk on any
+// error from here, but it cannot know the account size in
+// advance; deep trees (the case this exists for) win by orders
+// of magnitude.
+//
+// Safety: the result is treated by the scan as the complete
+// tree, so anything that could make it silently partial is an
+// error instead — a non-folder root, a parent cycle, or a
+// direct child the per-folder listing can see but the global
+// listing missed (a subtree outside the global listing's
+// scope, e.g. a shared drive: files.list here keeps the same
+// default corpus listChildren uses, so the two normally agree;
+// when they do not, the scan must walk, not trust this).
+func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
+	rootID, err := p.resolve(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	// Canonicalise the root: resolve("/") returns the "root"
+	// alias (or a configured rootId), but children name the
+	// real folder ID in parents — the chain walk must start
+	// from that ID or it finds nothing. getFile also rejects
+	// a trashed root.
+	rootFile, err := p.getFile(ctx, "ListRecursive", rootID)
+	if err != nil {
+		return nil, err
+	}
+	if rootFile.MimeType != folderMime {
+		return nil, p.wrap("ListRecursive", fmt.Errorf("drive: %q is not a folder", ref))
+	}
+	rootID = rootFile.ID
+
+	var all []driveFile
+	pageToken := ""
+	for {
+		u := p.apiBase + "/drive/v3/files?q=" + url.QueryEscape("trashed = false") +
+			"&fields=" + url.QueryEscape("nextPageToken,files("+fileFields+")") +
+			"&pageSize=1000"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		var resp struct {
+			NextPageToken string      `json:"nextPageToken"`
+			Files         []driveFile `json:"files"`
+		}
+		if err := p.getJSON(ctx, "ListRecursive", u, &resp); err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Files...)
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+
+	children := map[string][]driveFile{}
+	for _, f := range all {
+		if f.Trashed {
+			continue // q already filters; never trust it alone
+		}
+		for _, parent := range f.Parents {
+			children[parent] = append(children[parent], f)
+		}
+	}
+	for parent := range children {
+		kids := children[parent]
+		sort.Slice(kids, func(i, j int) bool {
+			if kids[i].Name != kids[j].Name {
+				return kids[i].Name < kids[j].Name
+			}
+			return kids[i].ID < kids[j].ID
+		})
+		children[parent] = kids
+	}
+
+	// Cross-check the root's direct children against the
+	// per-folder listing (one extra round-trip): if the
+	// global listing missed any of them its scope does not
+	// cover this subtree and the result would be a partial
+	// tree presented as complete.
+	direct, err := p.listChildren(ctx, rootID)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, f := range children[rootID] {
+		seen[f.ID] = true
+	}
+	for _, f := range direct {
+		if !seen[f.ID] {
+			return nil, p.wrap("ListRecursive", fmt.Errorf("drive: global listing missed child %q of %q; falling back to per-folder scan", f.Name, ref))
+		}
+	}
+
+	base := cleanRef(ref)
+	var out []domain.Node
+	var walkErr error
+	var walk func(parentID, parentPath string, ancestors map[string]bool)
+	walk = func(parentID, parentPath string, ancestors map[string]bool) {
+		for _, f := range children[parentID] {
+			if walkErr != nil {
+				return
+			}
+			childPath := parentPath + "/" + f.Name
+			if parentPath == "/" {
+				childPath = "/" + f.Name
+			}
+			out = append(out, f.node(childPath))
+			p.mu.Lock()
+			p.idMap[childPath] = f.ID
+			p.mu.Unlock()
+			if f.MimeType == folderMime {
+				if ancestors[f.ID] {
+					walkErr = p.wrap("ListRecursive", fmt.Errorf("drive: folder cycle at %q", childPath))
+					return
+				}
+				ancestors[f.ID] = true
+				walk(f.ID, childPath, ancestors)
+				delete(ancestors, f.ID)
+			}
+		}
+	}
+	walk(rootID, base, map[string]bool{rootID: true})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	return out, nil
+}
+
+var _ storage.RecursiveLister = (*Provider)(nil)
 
 // Stat returns metadata for one node.
 func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {

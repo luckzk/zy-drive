@@ -194,6 +194,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsPresignedURL:    false,   // Dropbox uses temporary links instead
 		SupportsMount:           true,    // v0.19.0, FUSE P0
 		SupportsPreserveModTime: true,    // v0.72.56: client_modified on upload / session-finish commit; node() reads it back as ModTime
+		SupportsRecursiveList:   true,    // v0.72.62: list_folder recursive=true (ListRecursive)
 		IDBased:                 false,   // path-based
 		MaxFileSize:             2 << 40, // 2 TiB per upload session: Dropbox raised the API session limit from 350 GiB to 2 TiB (staff announcement 2025-12-22); the API spec docstrings still say 350 GB, the 2 TiB figure is the newer word
 		MinPartSize:             chunkSize,
@@ -433,25 +434,50 @@ func (p *Provider) wrap(op string, err error) error {
 
 // List returns direct children of ref. Pagination is consumed inside.
 func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) {
+	return p.listFolder(ctx, "List", ref, false)
+}
+
+// ListRecursive implements storage.RecursiveLister (v0.72.62):
+// list_folder with recursive=true returns the whole subtree
+// under ref (folders and files, each with its full
+// path_display) in cursor pages of up to 2000 — a deep tree
+// costs tens of pages instead of one round-trip per folder.
+// A file ref errors (path/not_folder) and the scan falls back
+// to the per-folder walk, exactly as the interface promises.
+func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
+	return p.listFolder(ctx, "ListRecursive", ref, true)
+}
+
+var _ storage.RecursiveLister = (*Provider)(nil)
+
+// listFolder is List / ListRecursive's shared pagination:
+// list_folder then list_folder/continue until has_more is
+// false. limit=2000 is the API maximum page size; without it
+// Dropbox pages at its own smaller default and a deep tree
+// pays more round-trips than it has to.
+func (p *Provider) listFolder(ctx context.Context, op, ref string, recursive bool) ([]domain.Node, error) {
 	var out []domain.Node
 	var resp listResp
-	if err := p.rpc(ctx, "List", "/2/files/list_folder",
-		map[string]any{"path": normRef(ref), "recursive": false, "include_deleted": false}, &resp); err != nil {
+	if err := p.rpc(ctx, op, "/2/files/list_folder",
+		map[string]any{"path": normRef(ref), "recursive": recursive, "include_deleted": false, "limit": 2000}, &resp); err != nil {
 		return nil, err
 	}
-	for _, e := range resp.Entries {
-		out = append(out, e.node())
-	}
-	for resp.HasMore {
+	for {
+		for _, e := range resp.Entries {
+			if e.Tag == "deleted" {
+				continue // include_deleted=false already; never trust it alone
+			}
+			out = append(out, e.node())
+		}
+		if !resp.HasMore {
+			break
+		}
 		var next listResp
-		if err := p.rpc(ctx, "List", "/2/files/list_folder/continue",
+		if err := p.rpc(ctx, op, "/2/files/list_folder/continue",
 			map[string]any{"cursor": resp.Cursor}, &next); err != nil {
 			return nil, err
 		}
 		resp = next
-		for _, e := range resp.Entries {
-			out = append(out, e.node())
-		}
 	}
 	return out, nil
 }

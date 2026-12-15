@@ -301,7 +301,28 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "path/not_found/")
 			return
 		}
-		writeJSON(w, map[string]any{"entries": m.list(pth), "cursor": "cur-" + pth, "has_more": false})
+		entries := m.list(pth)
+		if recursive, _ := arg["recursive"].(bool); recursive {
+			// v0.72.62: recursive=true returns the whole
+			// subtree, like the real API — a mock that
+			// ignored it would make ListRecursive look
+			// like it only ever sees direct children.
+			entries = nil
+			for d := range m.dirs {
+				if d != "" && d != pth && (pth == "" || strings.HasPrefix(d, pth+"/")) {
+					entries = append(entries, m.entryJSON(d))
+				}
+			}
+			for f := range m.files {
+				if pth == "" || strings.HasPrefix(f, pth+"/") {
+					entries = append(entries, m.entryJSON(f))
+				}
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i]["path_display"].(string) < entries[j]["path_display"].(string)
+			})
+		}
+		writeJSON(w, map[string]any{"entries": entries, "cursor": "cur-" + pth, "has_more": false})
 	case "/2/files/list_folder/continue":
 		writeJSON(w, map[string]any{"entries": []any{}, "cursor": arg["cursor"], "has_more": false})
 	case "/2/files/list_folder/get_latest_cursor":

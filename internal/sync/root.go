@@ -85,8 +85,24 @@ func (p *prefixedProvider) UploadResumable(ctx context.Context, ref string, rs s
 	return p.inner.Upload(ctx, p.join(ref), rs, size)
 }
 
+// ListRecursive forwards the recursive-listing interface
+// (v0.72.62) under the joined root, like ResumeState above:
+// without it the wrapper would hide the inner driver's
+// RecursiveLister from a type assertion. Returned paths are
+// full display paths including the root prefix, matching
+// what List through this wrapper returns. When the inner
+// driver has no recursive listing it reports
+// ErrNotImplemented and the scan falls back to the walk.
+func (p *prefixedProvider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
+	if rl, ok := p.inner.(storage.RecursiveLister); ok {
+		return rl.ListRecursive(ctx, p.join(ref))
+	}
+	return nil, storage.ErrNotImplemented
+}
+
 var _ storage.Provider = (*prefixedProvider)(nil)
 var _ storage.ResumableUploader = (*prefixedProvider)(nil)
+var _ storage.RecursiveLister = (*prefixedProvider)(nil)
 
 // FileRootProvider wraps a provider whose sync root is a single
 // file. Plan item paths are relative to the sync root; for a file

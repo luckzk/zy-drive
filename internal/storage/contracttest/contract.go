@@ -126,6 +126,10 @@ func Run(t *testing.T, newProvider func() (storage.Provider, error)) {
 // v0.32.0 adds SupportsTrashList / storage.TrashLister the same
 // way: only Google Drive and OneDrive had a list-trash call
 // then; Box, pCloud and MEGA joined in v0.68.0.
+// v0.72.62 adds SupportsRecursiveList / storage.RecursiveLister:
+// only Google Drive and Dropbox have a server-side recursive
+// listing; a driver claiming it without the method would make
+// the sync scan trust a listing that does not exist.
 func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	t.Helper()
 	caps := p.Caps()
@@ -160,5 +164,9 @@ func AssertCapsMatchInterfaces(t *testing.T, p storage.Provider) {
 	if _, ok := any(p).(storage.ResumableUploader); ok != caps.SupportsResumableUpload {
 		t.Fatalf("contract: %T Caps.SupportsResumableUpload=%v but ResumableUploader implemented=%v",
 			p, caps.SupportsResumableUpload, ok)
+	}
+	if _, ok := any(p).(storage.RecursiveLister); ok != caps.SupportsRecursiveList {
+		t.Fatalf("contract: %T Caps.SupportsRecursiveList=%v but RecursiveLister implemented=%v",
+			p, caps.SupportsRecursiveList, ok)
 	}
 }

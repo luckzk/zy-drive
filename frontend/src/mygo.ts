@@ -344,6 +344,17 @@ export interface Caps {
    * size only. Evidence per provider: docs/sync-modes.md.
    */
   supportsPreserveModTime: boolean;
+  /**
+   * SupportsRecursiveList (v0.72.62): the driver implements
+   * storage.RecursiveLister — one server-side recursive
+   * listing of a whole subtree (Google Drive files.list
+   * global pagination + parent chain, Dropbox list_folder
+   * recursive) instead of one List round-trip per folder.
+   * The sync scan prefers it and falls back to the
+   * per-folder walk on error. Only Google Drive and
+   * Dropbox report true for now.
+   */
+  supportsRecursiveList: boolean;
   /** true for Drive / OneDrive */
   idBased: boolean;
   /** Limits, all explicit per driver — no global constants. */

@@ -138,6 +138,30 @@ type Provider interface {
 	Caps() domain.Caps
 }
 
+// RecursiveLister is the optional server-side recursive-listing
+// interface (v0.72.62): every descendant of ref in a handful of
+// paginated calls instead of one List round-trip per folder —
+// Google Drive pages files.list globally and rebuilds paths
+// from the parent chain, Dropbox calls list_folder with
+// recursive=true. The sync scan prefers it for a full-tree scan
+// and falls back to the per-folder walk on any error, so a
+// driver may fail this call for a root it cannot serve
+// recursively (a file root, a shared-drive subtree the global
+// listing cannot see) and the scan still completes the old way.
+//
+// Semantics mirror List: ref itself is NOT included, trashed /
+// deleted entries are excluded, pagination is consumed inside
+// the driver, and each Node.Path is the full display path
+// ("/photos/sub/a.txt" for a descendant of "/photos"), exactly
+// what List returns for that node's parent folder. An error
+// must mean "no usable listing" — a partial result is never
+// returned as complete, because the scan treats the result as
+// the whole tree (Mirror would propose deleting whatever is
+// missing).
+type RecursiveLister interface {
+	ListRecursive(ctx context.Context, ref string) ([]domain.Node, error)
+}
+
 // Searcher is the optional server-side search interface.
 type Searcher interface {
 	Search(ctx context.Context, query string) ([]domain.Node, error)

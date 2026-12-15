@@ -108,10 +108,95 @@ func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, pr
 		}
 		return snap, nil
 	}
+	// Server-side recursive listing first (v0.72.62): drivers
+	// that can return the whole subtree in paginated calls
+	// (Google Drive files.list global pagination, Dropbox
+	// list_folder recursive) skip the one-List-per-folder
+	// walk — a deep tree drops from thousands of round-trips
+	// to tens of pages. Any error falls back to the walk
+	// below, so a root the recursive call cannot serve (file
+	// root Stat could not prove, shared-drive subtree, a
+	// provider hiccup) still scans exactly as before. The
+	// one exception is caller cancellation: falling back
+	// would only re-fail slower and mask the cancel.
+	if rl, ok := p.(storage.RecursiveLister); ok {
+		if progress != nil {
+			// Name the root in the run log before the paginated
+			// call starts: a recursive listing stuck paging
+			// must be as identifiable as a stuck folder List
+			// (v0.72.35). Counts follow when it returns.
+			progress(0, 0, "/")
+		}
+		nodes, err := listRecursiveWithRetry(ctx, rl, rootRef, limiter)
+		if err == nil {
+			dirs, files := 0, 0
+			for _, n := range nodes {
+				disp := n.Path
+				if root != "" {
+					rel := strings.Trim(strings.TrimPrefix(strings.Trim(n.Path, "/"), root+"/"), "/")
+					disp = "/" + rel
+				}
+				nn := n
+				nn.Path = disp
+				snap.Nodes[disp] = nn
+				if n.IsDir {
+					dirs++
+				} else {
+					files++
+				}
+				if progress != nil {
+					progress(dirs, files, "")
+				}
+			}
+			return snap, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Fall through to the per-folder walk.
+	}
 	if err := scanIntoProgress(ctx, p, rootRef, root, snap, 0, progress, limiter); err != nil {
 		return nil, err
 	}
 	return snap, nil
+}
+
+// listRecursiveWithRetry runs one recursive listing under the
+// shared scan limiter (one slot for the whole paginated call:
+// the pages are serial inside the driver, so it is one request
+// stream, and the other side keeps the remaining slots).
+// Rate-limit errors retry with the same exponential backoff as
+// the per-folder List (v0.72.34) before the caller falls back
+// to the walk — falling back into thousands of folder Listings
+// the moment the provider throttles would make the throttling
+// worse, not better. The slot is released while waiting.
+func listRecursiveWithRetry(ctx context.Context, rl storage.RecursiveLister, rootRef string, limiter ScanLimiter) ([]domain.Node, error) {
+	sem := limiter
+	if sem == nil {
+		sem = make(ScanLimiter, ScanConcurrency())
+	}
+	backoff := scanRetryBackoff
+	for attempt := 0; ; attempt++ {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		nodes, err := rl.ListRecursive(ctx, rootRef)
+		<-sem
+		if err == nil {
+			return nodes, nil
+		}
+		if attempt >= 3 || !isRateLimitError(err) {
+			return nil, err
+		}
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		backoff *= 2
+	}
 }
 
 // scanConcurrency bounds how many folder List calls run at
