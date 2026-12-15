@@ -9,7 +9,7 @@ pCloud, MEGA, China Telecom Cloud (天翼云盘) and local folders from a single
 desktop app — browse, transfer, sync and play without juggling web pages and
 separate clients.
 
-[![Version](https://img.shields.io/badge/version-v0.72.54-brightgreen)](https://github.com/luckzk/zy-drive)
+[![Version](https://img.shields.io/badge/version-v0.72.55-brightgreen)](https://github.com/luckzk/zy-drive)
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-zydrive.tool.mba-green)](https://zydrive.tool.mba)
