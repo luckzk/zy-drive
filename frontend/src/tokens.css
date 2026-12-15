@@ -906,6 +906,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   border-radius: var(--radius); border: 1px solid var(--border);
 }
 .dialog-wide { width: 860px; }
+.dialog-xwide { width: 1120px; height: 92vh; }
 /* .dialog-flex (AddMountDialog): the title and the footer are
    fixed flex children; only .dialog-body scrolls. Before v0.8.3
    the whole dialog scrolled with a sticky footer, and at 800px

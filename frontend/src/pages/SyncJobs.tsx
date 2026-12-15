@@ -2163,6 +2163,7 @@ export default function SyncJobsPage({
     })
     setCreating(false)
     setExpandedId(null)
+    setSelectedJobId(saved.id)
     setHighlightId(saved.id)
     setTimeout(() => {
       highlightRef.current[saved.id]?.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -2179,6 +2180,7 @@ export default function SyncJobsPage({
     setExpandedId(null)
     onToast?.(`已创建 ${created.length} 个任务，只创建、没有运行，请在列表里逐个确认后再开始同步。`)
     if (created.length > 0) {
+      setSelectedJobId(created[0].id)
       setHighlightId(created[0].id)
       setTimeout(() => {
         highlightRef.current[created[0].id]?.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -2595,20 +2597,39 @@ export default function SyncJobsPage({
 
       {error && <div className="error-box">{error}</div>}
 
-      <Accordion open={creating}>
-        <SyncJobEditor
-          initial={null}
-          mounts={mounts}
-          agents={agents}
-          defaultCompare={defaultCompare}
-          globalDeleteDefault={globalDeleteDefault}
-          onSaved={afterSaved}
-          onBatchSaved={afterBatchSaved}
-          onCancel={() => setCreating(false)}
-          onRan={onRan}
-          onToast={onToast}
-        />
-      </Accordion>
+      {creating && (
+        <div className="dialog-backdrop" onClick={() => setCreating(false)}>
+          <div
+            className="dialog dialog-xwide dialog-flex"
+            role="dialog"
+            aria-modal="true"
+            aria-label="创建同步任务"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <h1 style={{ margin: 0, fontSize: 20 }}>创建同步任务</h1>
+              <span style={{ flex: 1 }} />
+              <button className="btn-ghost" onClick={() => setCreating(false)} aria-label="关闭">
+                ✕
+              </button>
+            </div>
+            <div className="dialog-body">
+              <SyncJobEditor
+                initial={null}
+                mounts={mounts}
+                agents={agents}
+                defaultCompare={defaultCompare}
+                globalDeleteDefault={globalDeleteDefault}
+                onSaved={afterSaved}
+                onBatchSaved={afterBatchSaved}
+                onCancel={() => setCreating(false)}
+                onRan={onRan}
+                onToast={onToast}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载同步任务">
@@ -2625,7 +2646,7 @@ export default function SyncJobsPage({
             </div>
           ))}
         </div>
-      ) : jobs.length === 0 && !creating ? (
+      ) : jobs.length === 0 ? (
         <div className="empty">
           <div className="sync-empty-anim">
             <SyncCloudAnimation size={320} />
