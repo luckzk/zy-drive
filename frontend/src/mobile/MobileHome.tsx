@@ -391,11 +391,11 @@ function SyncView() {
             <div className="mhome-row-card" role="listitem" key={j.id}>
               <div className="mhome-row-title">{j.name}</div>
               <div className="mhome-row-sub">
-                {j.schedule ? `定时 ${j.schedule}` : '仅手动'} · {runOnLabel(j.runOn)} · {j.enabled ? '已启用' : '已停用'}
+                {j.continuous ? '持续同步' : j.schedule ? `定时 ${j.schedule}` : '仅手动'} · {runOnLabel(j.runOn)} · {j.enabled ? '已启用' : '已停用'}
               </div>
               <div className="mhome-row-sub">
                 {j.lastRunAt ? `上次 ${formatTime(j.lastRunAt)} · ${j.lastRunOk ? '成功' : '失败'}` : '尚未运行'}
-                {j.nextRunAt ? ` · 下次 ${formatTime(j.nextRunAt)}` : ''}
+                {!j.continuous && j.nextRunAt ? ` · 下次 ${formatTime(j.nextRunAt)}` : ''}
               </div>
             </div>
           ))}
