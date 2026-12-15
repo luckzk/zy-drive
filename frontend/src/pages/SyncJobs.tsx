@@ -1550,7 +1550,7 @@ function RunTaskPanel({
   ].join(' · ')
   const prev = progress.prevRun
   const filteredLog = log.filter((e) =>
-    logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|已恢复|等待|正在取消|复用|自动续跑|续跑|上次扫描快照已过期|任务设置已变|上次同步已完成)/.test(e.text),
+    logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|已恢复|等待|正在取消|复用|自动续跑|续跑|跳过删除|任务设置已变|上次同步已完成)/.test(e.text),
   )
   const exportLog = () => {
     const text = log.map((e) => `${new Date(e.at).toLocaleString()} ${e.text}`).join('\n')
@@ -2233,6 +2233,34 @@ export default function SyncJobsPage({
     }
   }
 
+  // 增量同步（v0.72.51）：上一轮完成之后，只传源端新变化；
+  // 没有基线时后端人话报错，提示先完整同步一次。
+  const runIncremental = async (job: SyncJob) => {
+    if (runningId === job.id) return
+    setError(null)
+    setRunningId(job.id)
+    try {
+      if (job.runOn !== 'local') {
+        await api.triggerAgentJobIncremental(job.id)
+        onToast?.(`已在 Agent 上开始增量同步“${job.name}”。`)
+        armAgentGrace(job)
+      } else {
+        await api.startSyncIncremental(job)
+        onToast?.(`增量同步“${job.name}”已开始，进度和日志见右侧详情面板。`)
+      }
+      setSelectedJobId(job.id)
+      setTabByJob((prev) => ({ ...prev, [job.id]: 'overview' }))
+      setSelectedRunByJob((prev) => ({ ...prev, [job.id]: null }))
+      await refreshAgentProgress()
+      if (job.runOn !== 'local') await loadRuns(job.id)
+      onRan()
+    } catch (e) {
+      setError(friendlyError(e))
+    } finally {
+      if (!graceTimersRef.current[job.id]) setRunningId(null)
+    }
+  }
+
   // 面板内暂停/恢复/取消（v0.72.37）。
   const controlJob = async (job: SyncJob, action: string) => {
     try {
@@ -2764,6 +2792,16 @@ export default function SyncJobsPage({
                   >
                     {isJobRunning(job) ? '运行中…' : '立即同步'}
                   </button>
+                  {job.lastRunOk && !isJobRunning(job) && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => void runIncremental(job)}
+                      disabled={job.enabled === false}
+                      title="只同步上一轮完成之后源端新增/改动的文件，目标端不全扫"
+                    >
+                      增量同步
+                    </button>
+                  )}
                   {deletingId === job.id ? (
                     <>
                       {job.runOn !== 'local' && (

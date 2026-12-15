@@ -375,6 +375,7 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 			logLine(fmt.Sprintf("%s完成 %s", action, item.Path))
 		}
 	}
+	runner.OnLog = logLine
 	runner.OnMkdir = func(dir string, err error) {
 		if err != nil {
 			logLine(fmt.Sprintf("创建文件夹失败 %s：%v（继续，上传时再报）", dir, err))

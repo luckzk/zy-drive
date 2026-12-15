@@ -245,6 +245,11 @@ func (s *DesktopService) StartSync(job *domain.SyncJob, plan *sync.Plan, require
 	return s.app.StartSyncJobAsync(job, plan, requireDeleteConfirm)
 }
 
+// StartSyncIncremental starts a local 增量同步 task (v0.72.51).
+func (s *DesktopService) StartSyncIncremental(job *domain.SyncJob) error {
+	return s.app.StartSyncJobAsyncMode(job, nil, false, true)
+}
+
 // ResolveSyncConfirm answers a task's waiting-confirm pause
 // (delete gate / unconfirmed deletes): "confirm" /
 // "non-deletes" / "cancel".
@@ -965,6 +970,11 @@ func (s *DesktopService) PushTaskBundleToAgent(ctx context.Context, jobID string
 // included) and starts it there immediately.
 func (s *DesktopService) TriggerAgentJob(ctx context.Context, jobID string) error {
 	return s.app.TriggerAgentJob(ctx, jobID)
+}
+
+// TriggerAgentJobIncremental starts 增量同步 on the job's Agent.
+func (s *DesktopService) TriggerAgentJobIncremental(ctx context.Context, jobID string) error {
+	return s.app.TriggerAgentJobMode(ctx, jobID, true)
 }
 
 // ListJobProgress returns the live progress of every sync job

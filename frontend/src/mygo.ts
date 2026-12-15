@@ -1343,12 +1343,25 @@ export interface Plan {
   resume?: ResumeInfo;
   /**
    * RescanNote (v0.72.49) says why a fresh scan ran instead
-   * of reusing the snapshot (expired / settings changed /
-   * previous run completed / none stored), for the panel
-   * overview — the log already carried it, the overview
-   * did not, so an expired-snapshot rescan looked unexplained.
+   * of reusing the snapshot (settings changed / previous
+   * round completed / none stored), for the panel overview —
+   * the log already carried it, the overview did not, so a
+   * rescan looked unexplained.
    */
   rescanNote?: string;
+  /**
+   * Incremental (v0.72.51): this plan came from 增量同步 —
+   * only the source was rescanned and diffed against the
+   * last completed round's baseline; the target was checked
+   * per plan item, never fully scanned. Delete items still
+   * get the pre-delete recheck (their baseline may be old).
+   */
+  incremental?: boolean;
+  /**
+   * IncrementalNote is the panel/log sentence for an
+   * incremental plan (baseline age, changed counts).
+   */
+  incrementalNote?: string;
 }
 
 /** PlanItem is one line of a plan: what will happen to one file. */
@@ -3162,6 +3175,8 @@ export const DesktopService = {
    * itself) or a just-previewed plan to reuse.
    */
   startSync: bind<[SyncJob | null, Plan | null, boolean], void>("DesktopService.StartSync", (job: SyncJob | null, plan: Plan | null, requireDeleteConfirm: boolean) => [job, plan, requireDeleteConfirm]),
+  /** StartSyncIncremental starts a local 增量同步 task (v0.72.51). */
+  startSyncIncremental: bind<[SyncJob | null], void>("DesktopService.StartSyncIncremental", (job: SyncJob | null) => [job]),
   /**
    * SubmitCloud189SMSCode completes a -133 189 password login with
    * the SMS code. On success the session is held under the loginID
@@ -3222,6 +3237,8 @@ export const DesktopService = {
    * included) and starts it there immediately.
    */
   triggerAgentJob: bind<[string], void>("DesktopService.TriggerAgentJob", (jobID: string) => [jobID]),
+  /** TriggerAgentJobIncremental starts 增量同步 on the job's Agent. */
+  triggerAgentJobIncremental: bind<[string], void>("DesktopService.TriggerAgentJobIncremental", (jobID: string) => [jobID]),
   /**
    * Unfavorite removes one star (v0.32.0). ref is the display
    * path; it still clears the row when the file is already gone.

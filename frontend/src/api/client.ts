@@ -438,6 +438,8 @@ export const api = {
   // 由 friendlyError 把内层 {"error": ...} 剥出来显示。
   pushTaskBundleToAgent: (jobID: string) => DesktopService.pushTaskBundleToAgent(jobID),
   triggerAgentJob: (jobID: string) => DesktopService.triggerAgentJob(jobID),
+  triggerAgentJobIncremental: (jobID: string) => DesktopService.triggerAgentJobIncremental(jobID),
+  startSyncIncremental: (job: SyncJob) => DesktopService.startSyncIncremental(job),
   listJobRuns: async (jobID: string) => nonNull(await DesktopService.listJobRuns(jobID)),
   getJobRunDetail: (jobID: string, runID: string) => DesktopService.getJobRunDetail(jobID, runID),
   // v0.44.0: live progress of every sync job, one call — the

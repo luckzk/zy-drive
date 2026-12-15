@@ -565,7 +565,8 @@ var migrations = []string{
 	)`,
 	// v70 (v0.72.39 扫描快照复用): last scan snapshot + plan per
 	// job with fingerprint + outcome, so restarting a stopped
-	// task within 30 minutes skips the full rescan.
+	// task skips the full rescan (v0.72.50: unfinished rounds
+	// never expire; completion deletes the row).
 	`CREATE TABLE IF NOT EXISTS sync_snapshots (
 		job_id TEXT PRIMARY KEY,
 		fingerprint TEXT NOT NULL,
@@ -583,6 +584,18 @@ var migrations = []string{
 		action TEXT NOT NULL,
 		size INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (job_id, path, action, size)
+	)`,
+	// v72 (v0.72.51 增量同步): baseline of the last COMPLETED
+	// round (source listing + post-round target listing), kept
+	// apart from sync_snapshots so a preview or an unfinished
+	// round never advances it. 增量同步 rescans only the source
+	// and diffs against this baseline.
+	`CREATE TABLE IF NOT EXISTS sync_incremental_baselines (
+		job_id TEXT PRIMARY KEY,
+		fingerprint TEXT NOT NULL,
+		src_json TEXT NOT NULL DEFAULT '',
+		dst_json TEXT NOT NULL DEFAULT '',
+		scanned_at TEXT NOT NULL
 	)`,
 }
 

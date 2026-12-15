@@ -64,6 +64,12 @@ type Runner struct {
 	// Folders that already exist do not fire. Goroutine-safe
 	// receiver required — same-depth creations run in parallel.
 	OnMkdir func(dir string, err error)
+	// OnLog (v0.72.50) receives human-word run-log lines that
+	// are neither an item result nor a mkdir — currently the
+	// pre-delete recheck skipping a file the target side
+	// changed since the scan. Nil = lines dropped (the skip
+	// itself still happens).
+	OnLog func(text string)
 	// OnBytesCopied is the byte counter (v0.48.0): called from
 	// the copy writer goroutine with the bytes just read from
 	// the source, chunk by chunk (io.Copy's 32 KiB reads). The
@@ -227,6 +233,26 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 		if r.OnItemStart != nil {
 			r.OnItemStart(run.ID, item.Path)
 		}
+		// Pre-delete recheck (v0.72.50): a plan resumed from
+		// an old snapshot deletes based on a scan that may be
+		// hours or days old. If the target file changed since
+		// that scan, it is no longer the file the plan meant
+		// to delete — skip it and say so in the log; the next
+		// round's fresh scan re-decides. Fresh plans skip the
+		// recheck (their scan just ran). A skipped delete is
+		// neither success nor failure: no OnItemResult, so it
+		// is not counted and not marked done.
+		if plan.Resume != nil || plan.Incremental {
+			if reason := r.deleteRecheck(ctx, dst, item); reason != "" {
+				if r.OnLog != nil {
+					r.OnLog(fmt.Sprintf("跳过删除 %s：%s", item.Path, reason))
+				}
+				if r.OnItemDone != nil {
+					r.OnItemDone(run.ID, item.Path)
+				}
+				continue
+			}
+		}
 		if err := dst.Delete(ctx, item.Path); err != nil {
 			run.Status = domain.RunFailed
 			run.Error = err.Error()
@@ -246,6 +272,45 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 	now := transfer.Now()
 	run.EndedAt = &now
 	return run, nil
+}
+
+// deleteRecheck reports why a resumed plan's delete item must
+// not execute ("" = safe to delete): the target node is gone
+// already, its size/modtime no longer matches the scan, or it
+// is a directory that still holds entries the plan did not
+// delete (new files arrived since the scan — a recursive
+// delete would take them too). A Stat failure other than
+// not-found also blocks the delete: when in doubt, keep the
+// file and let the next scan decide.
+func (r *Runner) deleteRecheck(ctx context.Context, dst storage.Provider, item PlanItem) string {
+	node, err := dst.Stat(ctx, item.Path)
+	if err != nil {
+		if storage.IsNotFound(err) {
+			return "目标端已不存在，无需删除"
+		}
+		return fmt.Sprintf("删除前复核失败（%v），先保留，下一轮重新扫描再决定", err)
+	}
+	if node.IsDir {
+		children, err := dst.List(ctx, item.Path)
+		if err != nil {
+			return fmt.Sprintf("删除前复核失败（%v），先保留，下一轮重新扫描再决定", err)
+		}
+		if len(children) > 0 {
+			return "文件夹里有扫描之后新增的文件，先保留，下一轮重新扫描再决定"
+		}
+		return ""
+	}
+	if node.Size != item.Size {
+		return "目标端文件在扫描之后被改过（大小变了），先保留，下一轮重新扫描再决定"
+	}
+	if item.DstModTime != "" && !node.ModTime.IsZero() {
+		if scanned, err := time.Parse(time.RFC3339, item.DstModTime); err == nil {
+			if d := node.ModTime.Sub(scanned); d > time.Second || d < -time.Second {
+				return "目标端文件在扫描之后被改过（修改时间变了），先保留，下一轮重新扫描再决定"
+			}
+		}
+	}
+	return ""
 }
 
 // sweepIncompleteUploads aborts the destination's abandoned

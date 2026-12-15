@@ -104,6 +104,11 @@ type JobController interface {
 	ControlJob(jobID, action string) error
 }
 
+// IncrementalRunner is the optional 增量同步 path (v0.72.51).
+type IncrementalRunner interface {
+	RunNowIncremental(ctx context.Context, jobID string) (string, error)
+}
+
 // NewServer returns a Server. An empty token disables auth only when
 // explicitly allowed by the caller (local dev); production must pass one.
 func NewServer(apiToken string) *Server {
@@ -451,7 +456,7 @@ func (s *Server) handleJobSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
-	case "run":
+	case "run", "run-incremental":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -468,7 +473,18 @@ func (s *Server) handleJobSub(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "agent runner is not configured"})
 			return
 		}
-		runID, err := exec.RunNow(r.Context(), id)
+		var runID string
+		var err error
+		if action == "run-incremental" {
+			inc, ok := exec.(IncrementalRunner)
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "Agent 版本较旧，不支持增量同步，请更新服务器上的 Agent"})
+				return
+			}
+			runID, err = inc.RunNowIncremental(r.Context(), id)
+		} else {
+			runID, err = exec.RunNow(r.Context(), id)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return

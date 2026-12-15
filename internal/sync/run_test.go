@@ -487,3 +487,47 @@ func TestRunnerOnCopyCompleted(t *testing.T) {
 		t.Fatalf("OnCopyCompleted sizes after failure = %v, want none", sizes2)
 	}
 }
+
+// TestRunnerResumedDeleteRecheck (v0.72.50): a plan resumed from
+// an old snapshot rechecks each delete against the live target —
+// a file edited since the scan is kept (logged, not counted as
+// success/failure), an unchanged one still deletes.
+func TestRunnerResumedDeleteRecheck(t *testing.T) {
+	src := newMockProvider(map[string][]byte{}, 0)
+	dst := newMockProvider(map[string][]byte{
+		"changed.txt":   []byte("edited meanwhile, longer"),
+		"unchanged.txt": []byte("old"),
+	}, 0)
+	r := NewRunner(nil, 1, nil)
+	var logs []string
+	var results []string
+	r.OnLog = func(text string) { logs = append(logs, text) }
+	r.OnItemResult = func(runID string, item PlanItem, err error) {
+		results = append(results, item.Path)
+	}
+	plan := &Plan{JobID: "j1", Direction: domain.DirectionMirror,
+		Resume: &ResumeInfo{SnapshotAgeMinutes: 60 * 30},
+		Items: []PlanItem{
+			{Path: "changed.txt", Action: domain.ActionDelete, Size: 3, DstSize: 3},
+			{Path: "unchanged.txt", Action: domain.ActionDelete, Size: 3, DstSize: 3},
+		}}
+	run, err := r.Execute(context.Background(), plan, src, dst, "src", "dst")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v, want completed", run.Status)
+	}
+	if _, ok := dst.files["changed.txt"]; !ok {
+		t.Fatal("changed.txt was deleted despite target-side edit")
+	}
+	if _, ok := dst.files["unchanged.txt"]; ok {
+		t.Fatal("unchanged.txt was not deleted")
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "跳过删除 changed.txt") {
+		t.Fatalf("logs = %v, want one 跳过删除 line", logs)
+	}
+	if len(results) != 1 || results[0] != "unchanged.txt" {
+		t.Fatalf("results = %v, want only unchanged.txt counted", results)
+	}
+}

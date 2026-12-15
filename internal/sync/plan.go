@@ -93,11 +93,20 @@ type Plan struct {
 	// read as "scanned 0, succeeded 0, starting over".
 	Resume *ResumeInfo `json:"resume,omitempty"`
 	// RescanNote (v0.72.49) says why a fresh scan ran instead
-	// of reusing the snapshot (expired / settings changed /
-	// previous run completed / none stored), for the panel
-	// overview — the log already carried it, the overview
-	// did not, so an expired-snapshot rescan looked unexplained.
+	// of reusing the snapshot (settings changed / previous
+	// round completed / none stored), for the panel overview —
+	// the log already carried it, the overview did not, so a
+	// rescan looked unexplained.
 	RescanNote string `json:"rescanNote,omitempty"`
+	// Incremental (v0.72.51): this plan came from 增量同步 —
+	// only the source was rescanned and diffed against the
+	// last completed round's baseline; the target was checked
+	// per plan item, never fully scanned. Delete items still
+	// get the pre-delete recheck (their baseline may be old).
+	Incremental bool `json:"incremental,omitempty"`
+	// IncrementalNote is the panel/log sentence for an
+	// incremental plan (baseline age, changed counts).
+	IncrementalNote string `json:"incrementalNote,omitempty"`
 }
 
 // ResumeInfo carries the snapshot-reuse facts a resumed run's
@@ -295,7 +304,15 @@ func BuildPlan(jobID string, dir domain.SyncDirection, changes []Change) *Plan {
 			case ChangeModified:
 				p.Items = append(p.Items, updateItem(ch))
 			case ChangeDeleted:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionDelete, Size: ch.Dst.Size, Note: "target only — will be deleted to match source", Side: PlanItemTarget})
+				// Carry the target's size/modtime as scanned:
+				// when this plan is resumed from an old snapshot,
+				// the runner rechecks them before deleting and
+				// skips files edited meanwhile (v0.72.50).
+				item := PlanItem{Path: ch.Path, Action: domain.ActionDelete, Size: ch.Dst.Size, DstSize: ch.Dst.Size, Note: "target only — will be deleted to match source", Side: PlanItemTarget}
+				if !ch.Dst.ModTime.IsZero() {
+					item.DstModTime = ch.Dst.ModTime.Format(time.RFC3339)
+				}
+				p.Items = append(p.Items, item)
 				p.HasDeletes = true
 			}
 		}

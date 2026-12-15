@@ -75,6 +75,17 @@ func (c *Client) RunJob(ctx context.Context, jobID string) error {
 	return c.do(ctx, http.MethodPost, "/api/jobs/"+jobID+"/run", nil, nil)
 }
 
+// RunJobIncremental triggers 增量同步 on the Agent (v0.72.51)
+// via its own endpoint, so an older Agent answers 404 instead
+// of silently running a full sync.
+func (c *Client) RunJobIncremental(ctx context.Context, jobID string) error {
+	err := c.do(ctx, http.MethodPost, "/api/jobs/"+jobID+"/run-incremental", nil, nil)
+	if err != nil && strings.Contains(err.Error(), "404") {
+		return fmt.Errorf("Agent 版本较旧，不支持增量同步，请更新服务器上的 Agent")
+	}
+	return err
+}
+
 // ListRuns returns the run history for a job, newest first, each
 // run with its items.
 func (c *Client) ListRuns(ctx context.Context, jobID string) ([]RunResponse, error) {

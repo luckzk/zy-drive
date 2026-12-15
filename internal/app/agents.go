@@ -411,6 +411,12 @@ func (a *App) PushTaskBundleToAgent(ctx context.Context, jobID string) error {
 // internal/agentrun. The run itself is async; the run record
 // appears in ListJobRuns once the Agent reports it.
 func (a *App) TriggerAgentJob(ctx context.Context, jobID string) error {
+	return a.TriggerAgentJobMode(ctx, jobID, false)
+}
+
+// TriggerAgentJobMode is TriggerAgentJob with the 增量同步
+// switch (v0.72.51).
+func (a *App) TriggerAgentJobMode(ctx context.Context, jobID string, incremental bool) error {
 	if err := a.PushTaskBundleToAgent(ctx, jobID); err != nil {
 		return err
 	}
@@ -429,7 +435,11 @@ func (a *App) TriggerAgentJob(ctx context.Context, jobID string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.RunJob(ctx, jobID); err != nil {
+	run := c.RunJob
+	if incremental {
+		run = c.RunJobIncremental
+	}
+	if err := run(ctx, jobID); err != nil {
 		return fmt.Errorf("app: 在 Agent %q 上启动任务失败：%w", ag.Name, err)
 	}
 	return nil
