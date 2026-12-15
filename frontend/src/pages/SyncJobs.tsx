@@ -1671,8 +1671,10 @@ function RunTaskPanel({
     a === 'upload' ? '上传' : a === 'update' ? '更新' : a === 'delete' ? '删除' : a === 'conflict' ? '冲突' : a
   const settingsSummary = [
     directionLabel(job.direction),
-    `比较：${compareLabel(job.compare)}${job.srcMount !== job.dstMount && job.compare === 'size+time' && !(job.dstMount === 'local' || (mounts.find((m) => m.id === job.dstMount)?.caps.supportsPreserveModTime ?? false)) ? '（目标不支持保留修改时间，易重复传，建议仅大小）' : ''}`,
-    `定时：${scheduleLabel(job.schedule)}`,
+    `比较：${compareLabel(job.compare)}${job.srcMount !== job.dstMount && job.compare === 'size+time' && (!(job.dstMount === 'local' || (mounts.find((m) => m.id === job.dstMount)?.caps.supportsPreserveModTime ?? false)) || (job.direction === 'bidirectional' && !(job.srcMount === 'local' || (mounts.find((m) => m.id === job.srcMount)?.caps.supportsPreserveModTime ?? false)))) ? '（目标不支持保留修改时间，易重复传，建议仅大小）' : job.srcMount !== job.dstMount && job.compare === 'checksum' && (job.srcMount === 'local' ? 'local' : mounts.find((m) => m.id === job.srcMount)?.provider) !== (job.dstMount === 'local' ? 'local' : mounts.find((m) => m.id === job.dstMount)?.provider) ? '（跨厂商校验算法不同，建议仅大小）' : ''}`,
+    // 持续同步与定时互斥（v0.72.59）：持续开着时各处都不再
+    // 报定时，免得编辑器藏了、列表/详情/面板还写着定时。
+    job.continuous ? '持续同步开（定时不生效）' : `定时：${scheduleLabel(job.schedule)}`,
     `执行：${runOnLabel(job, agents)}`,
     job.deleteEnabled == null ? '删除：跟随全局' : job.deleteEnabled ? '删除：本任务允许' : '删除：本任务不删',
     `排除规则 ${(job.exclude ?? []).length} 条`,
@@ -2865,7 +2867,7 @@ export default function SyncJobsPage({
                       <JobRoute mounts={mounts} job={j} compact />
                     </div>
                     <div className="sync-list-meta">
-                      定时：{scheduleLabel(j.schedule)}
+                      {j.continuous ? '持续同步' : `定时：${scheduleLabel(j.schedule)}`}
                       {j.lastRunAt ? ` · 上次 ${formatTime(j.lastRunAt)}${j.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
                     </div>
                     {isJobRunning(j) && pct != null && (
@@ -2938,9 +2940,9 @@ export default function SyncJobsPage({
                     <JobRoute mounts={mounts} job={job} />
                   </div>
                   <div className="job-meta">
-                    定时：{scheduleLabel(job.schedule)}
+                    {job.continuous ? '持续同步' : `定时：${scheduleLabel(job.schedule)}`}
                     {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
-                    {job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
+                    {!job.continuous && job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
                   </div>
                   {job.continuous && (
                     <div className="job-meta">
