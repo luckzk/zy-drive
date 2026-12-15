@@ -63,6 +63,7 @@ export function vaultMount(vault: VaultInfo): Mount {
       supportsStorageClass: false,
       supportsPresignedUrl: false,
       supportsMount: false,
+    supportsPreserveModTime: false,
       idBased: false,
       maxFileSize: 0,
       minPartSize: 0,

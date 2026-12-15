@@ -254,6 +254,9 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 		case sync.ChangeNew, sync.ChangeModified:
 			item := sync.PlanItem{Path: ch.Path, Size: ch.Src.Size, Side: sync.PlanItemSource,
 				Note: "增量：源端在上次完成之后新增/改动"}
+			if !ch.Src.ModTime.IsZero() {
+				item.SrcModTime = ch.Src.ModTime.Format(time.RFC3339)
+			}
 			// Per-item target check (no target scan): already
 			// identical there → nothing to move; missing →
 			// upload; present but different → update.

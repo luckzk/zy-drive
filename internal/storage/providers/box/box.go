@@ -207,6 +207,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false, // Box uses temporary download links instead
+		SupportsPreserveModTime: true,  // v0.72.56: attributes.content_modified_at on upload/commit; node ModTime reads it back first
 		IDBased:                 true,
 		MaxFileSize:             50 << 30,           // 50 GiB via upload sessions (Box limit)
 		MinPartSize:             boxTypicalPartSize, // Box picks the part size per session (8 MiB in practice); the session's real part_size governs
@@ -222,8 +223,14 @@ type boxItem struct {
 	Name       string `json:"name"`
 	Size       int64  `json:"size"`
 	ModifiedAt string `json:"modified_at"`
-	CreatedAt  string `json:"created_at"`
-	SHA1       string `json:"sha1"`
+	// ContentModifiedAt is the client-declared content mtime
+	// (v0.72.56, set from the source file at upload); null/""
+	// when the uploader never declared one. It is the file's
+	// real ModTime — modified_at is when Box last touched the
+	// item (upload/rename/share), so node() prefers this.
+	ContentModifiedAt string `json:"content_modified_at"`
+	CreatedAt         string `json:"created_at"`
+	SHA1              string `json:"sha1"`
 	// TrashedAt is the time the item was put in the trash
 	// (trash items only; null otherwise). Box is the one
 	// provider that reports a real deletion timestamp — no
@@ -269,7 +276,9 @@ func (e boxItem) node(ref string) domain.Node {
 			n.HashKind = "sha1"
 		}
 	}
-	if t, err := time.Parse(time.RFC3339, e.ModifiedAt); err == nil {
+	if t, err := time.Parse(time.RFC3339, e.ContentModifiedAt); err == nil {
+		n.ModTime = t
+	} else if t, err := time.Parse(time.RFC3339, e.ModifiedAt); err == nil {
 		n.ModTime = t
 	}
 	if t, err := time.Parse(time.RFC3339, e.CreatedAt); err == nil {
@@ -456,7 +465,7 @@ func (p *Provider) listChildren(ctx context.Context, parentID string) ([]boxItem
 	var out []boxItem
 	offset := 0
 	for {
-		u := fmt.Sprintf("%s/folders/%s/items?limit=%d&offset=%d&fields=id,type,name,size,modified_at,created_at,sha1,shared_link",
+		u := fmt.Sprintf("%s/folders/%s/items?limit=%d&offset=%d&fields=id,type,name,size,modified_at,content_modified_at,created_at,sha1,shared_link",
 			p.apiBase, url.PathEscape(parentID), listLimit, offset)
 		var resp struct {
 			TotalCount int       `json:"total_count"`
@@ -518,7 +527,7 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 		kind = "folders"
 	}
 	var item boxItem
-	u := fmt.Sprintf("%s/%s/%s?fields=id,type,name,size,modified_at,created_at,sha1,shared_link", p.apiBase, kind, url.PathEscape(id))
+	u := fmt.Sprintf("%s/%s/%s?fields=id,type,name,size,modified_at,content_modified_at,created_at,sha1,shared_link", p.apiBase, kind, url.PathEscape(id))
 	if err := p.doJSON(ctx, "Stat", http.MethodGet, u, nil, &item); err != nil {
 		return domain.Node{}, err
 	}
@@ -729,7 +738,7 @@ func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
 	var out []storage.TrashItem
 	offset := 0
 	for {
-		u := fmt.Sprintf("%s/folders/trash/items?limit=%d&offset=%d&fields=id,type,name,size,modified_at,created_at,trashed_at,parent,path_collection",
+		u := fmt.Sprintf("%s/folders/trash/items?limit=%d&offset=%d&fields=id,type,name,size,modified_at,content_modified_at,created_at,trashed_at,parent,path_collection",
 			p.apiBase, listLimit, offset)
 		var resp struct {
 			TotalCount int       `json:"total_count"`
@@ -783,14 +792,14 @@ func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
 func (p *Provider) trashedItem(ctx context.Context, op, ref string) (boxItem, string, error) {
 	var item boxItem
 	if err := p.doJSON(ctx, op, http.MethodGet,
-		p.apiBase+"/files/"+url.PathEscape(ref)+"/trash?fields=id,type,name,size,modified_at,created_at,trashed_at,parent,path_collection",
+		p.apiBase+"/files/"+url.PathEscape(ref)+"/trash?fields=id,type,name,size,modified_at,content_modified_at,created_at,trashed_at,parent,path_collection",
 		nil, &item); err == nil {
 		return item, "files", nil
 	} else if !strings.Contains(err.Error(), "404") {
 		return boxItem{}, "", err
 	}
 	if err := p.doJSON(ctx, op, http.MethodGet,
-		p.apiBase+"/folders/"+url.PathEscape(ref)+"/trash?fields=id,type,name,size,modified_at,created_at,trashed_at,parent,path_collection",
+		p.apiBase+"/folders/"+url.PathEscape(ref)+"/trash?fields=id,type,name,size,modified_at,content_modified_at,created_at,trashed_at,parent,path_collection",
 		nil, &item); err != nil {
 		if strings.Contains(err.Error(), "404") {
 			return boxItem{}, "", p.wrap(op, fmt.Errorf("box: no such trashed item: %q: %w", ref, storage.ErrNotFound))
@@ -867,7 +876,7 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 	if query == "" {
 		return nil, nil
 	}
-	u := fmt.Sprintf("%s/search?query=%s&type=file&limit=100&offset=0&fields=id,type,name,size,modified_at,created_at,sha1,shared_link",
+	u := fmt.Sprintf("%s/search?query=%s&type=file&limit=100&offset=0&fields=id,type,name,size,modified_at,content_modified_at,created_at,sha1,shared_link",
 		p.apiBase, url.QueryEscape(query))
 	var resp struct {
 		TotalCount int `json:"total_count"`
@@ -1085,7 +1094,13 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 func (p *Provider) directUpload(ctx context.Context, ref, name, parentID string, data []byte) (domain.Node, error) {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
-	attrs, _ := json.Marshal(map[string]any{"name": name, "parent": map[string]any{"id": parentID}})
+	attrMap := map[string]any{"name": name, "parent": map[string]any{"id": parentID}}
+	// v0.72.56: preserve the source mtime when the caller set
+	// one; without it the request is byte-identical to before.
+	if t, ok := storage.UploadModTime(ctx); ok {
+		attrMap["content_modified_at"] = t.UTC().Format(time.RFC3339)
+	}
+	attrs, _ := json.Marshal(attrMap)
 	if err := w.WriteField("attributes", string(attrs)); err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
 	}

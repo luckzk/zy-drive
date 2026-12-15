@@ -34,7 +34,10 @@ type mockEntry struct {
 	size       int64
 	content    []byte
 	modifiedAt string
-	sha1       string
+	// contentModifiedAt is the client-declared mtime from the
+	// upload attributes (v0.72.56); "" = never declared.
+	contentModifiedAt string
+	sha1              string
 	// trashed models Box's recycle bin: Delete marks the entry
 	// (and, for a folder, its descendants) instead of removing
 	// it, so ListTrash / RestoreTrash / DeleteTrashForever can
@@ -125,8 +128,13 @@ func (m *mockBox) addEntry(name, typ, parentID string, content []byte) *mockEntr
 }
 
 func (m *mockBox) itemJSON(e *mockEntry) map[string]any {
+	var contentModifiedAt any
+	if e.contentModifiedAt != "" {
+		contentModifiedAt = e.contentModifiedAt
+	}
 	return map[string]any{
-		"id": e.id, "type": e.typ, "name": e.name, "size": e.size,
+		"content_modified_at": contentModifiedAt,
+		"id":                  e.id, "type": e.typ, "name": e.name, "size": e.size,
 		"modified_at": e.modifiedAt, "created_at": "2026-11-20T00:00:00Z", "sha1": e.sha1,
 		// v0.22.0: a shared link on every mock entry, so List
 		// carries Shared.
@@ -448,8 +456,9 @@ func (m *mockBox) handleDirectUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var attrs struct {
-		Name   string `json:"name"`
-		Parent struct {
+		Name              string `json:"name"`
+		ContentModifiedAt string `json:"content_modified_at"`
+		Parent            struct {
 			ID string `json:"id"`
 		} `json:"parent"`
 	}
@@ -477,6 +486,7 @@ func (m *mockBox) handleDirectUpload(w http.ResponseWriter, r *http.Request) {
 		attrs.Name = name
 	}
 	e := m.addEntry(attrs.Name, "file", attrs.Parent.ID, content)
+	e.contentModifiedAt = attrs.ContentModifiedAt
 	m.writeJSON(w, http.StatusCreated, map[string]any{
 		"total_count": 1, "entries": []map[string]any{m.itemJSON(e)},
 	})
@@ -656,6 +666,9 @@ func (m *mockBox) handleCommit(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Unlock()
 	var body struct {
+		Attributes *struct {
+			ContentModifiedAt string `json:"content_modified_at"`
+		} `json:"attributes"`
 		Parts []struct {
 			PartID string `json:"part_id"`
 			Offset int64  `json:"offset"`
@@ -692,6 +705,9 @@ func (m *mockBox) handleCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := m.addEntry(s.fileName, "file", s.folderID, buf.Bytes())
+	if body.Attributes != nil {
+		e.contentModifiedAt = body.Attributes.ContentModifiedAt
+	}
 	m.writeJSON(w, http.StatusCreated, m.itemJSON(e))
 }
 
@@ -1482,5 +1498,59 @@ func TestBoxShareWithoutLinkInPUTResponse(t *testing.T) {
 	}
 	if info.URL != "https://box.test/s/1" {
 		t.Fatalf("Share: got %q, want https://box.test/s/1", info.URL)
+	}
+}
+
+// TestBoxUploadPreservesModTime (v0.72.56): a source mtime in
+// the context rides attributes.content_modified_at on BOTH the
+// direct upload and the chunked commit, and node ModTime reads
+// content_modified_at back ahead of modified_at (the mock's
+// modified_at stays at its fixed upload-time value, so an equal
+// ModTime can only come from the declared content time). No
+// mtime in context = no attribute, ModTime = modified_at.
+func TestBoxUploadPreservesModTime(t *testing.T) {
+	mock := newMockBox()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	if !p.Caps().SupportsPreserveModTime {
+		t.Fatal("Caps must claim SupportsPreserveModTime")
+	}
+	// Non-UTC source time: the wire value must be the same
+	// instant (driver formats UTC RFC 3339).
+	src := time.Date(2020, 1, 2, 11, 4, 5, 0, time.FixedZone("CST", 8*3600))
+	ctx := storage.WithUploadModTime(t.Context(), src)
+	node, err := p.Upload(ctx, "old.txt", strings.NewReader("hello"), 5)
+	if err != nil {
+		t.Fatalf("Upload direct: %v", err)
+	}
+	if !node.ModTime.Equal(src) {
+		t.Fatalf("direct node.ModTime: got %v, want %v", node.ModTime, src)
+	}
+	if st, err := p.Stat(t.Context(), "old.txt"); err != nil || !st.ModTime.Equal(src) {
+		t.Fatalf("Stat ModTime: got %v (err %v), want %v", st.ModTime, err, src)
+	}
+	nodes, err := p.List(t.Context(), "")
+	if err != nil || len(nodes) != 1 || !nodes[0].ModTime.Equal(src) {
+		t.Fatalf("List ModTime: got %+v (err %v), want %v", nodes, err, src)
+	}
+	// Chunked path (exactly the 20 MiB session minimum): the
+	// commit attributes carry the same field.
+	size := int64(chunkedMinSize)
+	node, err = p.Upload(ctx, "big.bin", bytes.NewReader(make([]byte, size)), size)
+	if err != nil {
+		t.Fatalf("Upload chunked: %v", err)
+	}
+	if !node.ModTime.Equal(src) {
+		t.Fatalf("chunked node.ModTime: got %v, want %v", node.ModTime, src)
+	}
+	// Without a source mtime nothing is declared: ModTime falls
+	// back to the mock's modified_at.
+	node, err = p.Upload(t.Context(), "plain.txt", strings.NewReader("x"), 1)
+	if err != nil {
+		t.Fatalf("Upload plain: %v", err)
+	}
+	want := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if !node.ModTime.Equal(want) {
+		t.Fatalf("plain node.ModTime: got %v, want modified_at %v", node.ModTime, want)
 	}
 }

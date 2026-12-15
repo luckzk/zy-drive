@@ -421,6 +421,12 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
 		SupportsMount:           false,
+		// SupportsPreserveModTime stays false (v0.72.56): the PC
+		// protocol's upload init/commit params carry no
+		// client-specified time field, and lastOpTime (reported
+		// as ModTime) is server-assigned — so an uploaded file's
+		// ModTime is its upload time.
+		SupportsPreserveModTime: false,
 
 		IDBased: true,
 

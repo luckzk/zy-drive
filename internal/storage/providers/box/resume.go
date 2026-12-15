@@ -338,7 +338,17 @@ func parseRetryAfter(v string) time.Duration {
 // so the next attempt retries the commit without re-uploading.
 func (p *Provider) commitBoxSession(ctx context.Context, sessionID string, parts []boxCommittedPart, onProcessing func(time.Duration)) (boxItem, error) {
 	var item boxItem
-	bodyBytes, err := json.Marshal(map[string]any{"parts": parts})
+	commitBody := map[string]any{"parts": parts}
+	// v0.72.56: the commit attributes carry the source mtime
+	// (same field as direct upload); absent = unchanged body.
+	// This one place covers both the plain chunked Upload and
+	// UploadResumable, which share commitBoxSession.
+	if t, ok := storage.UploadModTime(ctx); ok {
+		commitBody["attributes"] = map[string]any{
+			"content_modified_at": t.UTC().Format(time.RFC3339),
+		}
+	}
+	bodyBytes, err := json.Marshal(commitBody)
 	if err != nil {
 		return item, p.wrap("Upload", err)
 	}

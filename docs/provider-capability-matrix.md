@@ -90,6 +90,7 @@ v0.61.0）10 家全接：预览代理的 Range 请求与 mpv 播放器拖进度�
 | 下载 OpenRead | ✓ | ✓（流式；原生文档走 `files.export`，见 quirks） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓（直链现取，302 Location；不带会话头） | ✓ os.Open |
 | 范围下载 OpenReadRange（`RangedReader`，Phase 3，v0.61.0） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待 Phase 6） | ✓（真实临时目录） |
 | 上传 Upload | ✓ 单段 / 会话分片 | ✓ 单段 / 可续传上传 | ✓ 单段 / 会话 | ✓ 单段 / multipart | ✓ 单段 / multipart | ✓ 单段 / 会话分片 | ✓ 单段 | ✓ 分片（go-mega 内部分片） | ✓ CAS 秒传 + 分片（10/20/50+ MiB 按文件大小；并发 3，每片 3 次重试） | ✓ 直写 |
+| 上传保留源修改时间（v0.72.56，`SupportsPreserveModTime`） | ✓ `fileSystemInfo.lastModifiedDateTime` | ✓ metadata `modifiedTime` | ✓ `client_modified` | ✗ Last-Modified 是系统字段不可改 | ✓ `lastModified`（毫秒，上传或 metadata 接口） | ✓ `content_modified_at` | ✓ `mtime` 参数（unix 秒） | ✗ go-mega 无 mtime 入口 | ✗ PC 协议无指定时间字段 | ✓ Chtimes |
 | 分片大小（MinPartSize） | 5 MiB | 8 MiB | 4 MiB | 5 MiB | 5 MiB | 会话定（实测 8 MiB） | 0（无分片） | 0（go-mega 内部分片） | 10 MiB（CAS 切片下限；同步引擎只把大于一片的文件走续传） | 0 |
 | 新建文件夹 Mkdir | ✓ | ✓ | ✓ | ✓ 零字节占位对象 + `/` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 重命名 / 同盘移动 Rename | ✓ PATCH | ✓ PATCH | ✓ move_v2 | △ CopyObject + DeleteObject（**非原子**） | ✓ POST 改名 | ✓ | ✓ | ✓ | ✓ 批量任务 MOVE（mock 已验：改名取响应 id 更新 idMap，移动保留原 id；真账号待 Phase 6） | ✓ 本地 rename |
@@ -254,6 +255,15 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
   未接入原因；`CreatedAt` 没有就空着，绝不拿 mtime 冒充创建时间
   （Dropbox 的先例）；`Shared` 不能确定的留 false，UI 按“未知”处理；
   `StableID` 有服务端 ID 就填，没有就空（路径即身份）。
+- [ ] **上传保留源修改时间核查（v0.72.56，用户定：新盘必查）**：
+  查官方 API 上传/更新时能否指定源文件修改时间（字段名、单位
+  秒/毫秒、单段与分片/续传两条路径是否都带、读回时 List/Stat
+  的 ModTime 是否就是该字段）。支持：Upload/UploadResumable 读
+  `storage.UploadModTime(ctx)` 写进官方字段，Caps
+  `SupportsPreserveModTime=true`，mock 测试断言请求带时间且读回
+  一致。不支持：Caps 保持 false，Caps() 附近注释写明原因与证据，
+  跨盘比对自动仅大小。结论写进表 B「上传保留源修改时间」行，
+  同步官网功能表与 docs/sync-modes.md。
 - [ ] **校验值方言登记**：算法名 + 是否内容哈希 + 能否跨云比较
   （写进 `HashKind`；`Node.Hash` 跨云比较的前提是算法相同，
   `internal/domain/node.go` 的注释即规则）。
@@ -319,6 +329,7 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | 服务端复制（同盘） | `Copier.Copy`（不删源；移动自己删） | `SupportsServerSideCopy` | 传输 worker 同盘复制分支（`transfers.go:750`）；跨盘仍走流式 |
 | 历史版本 | `Versioner.Versions` / `Restore` | `SupportsVersions` | Inspector 历史版本入口 |
 | 缩略图 | `Thumber.Thumbnail` | `SupportsThumbnail` | Inspector + 文件浏览缩略图 |
+| 上传保留源修改时间 | 无新接口：`storage.UploadModTime(ctx)` 读源时间写官方字段 | `SupportsPreserveModTime` | 同步比较方式：目标支持才可用大小+时间，不支持跨盘自动仅大小 |
 | 断点续传 | `ResumableUploader.ResumeState` / `UploadResumable`（会话持久化进 `upload_sessions` 表；`Config.ResumeStore` 为 nil 时退化为普通上传） | `SupportsResumableUpload` | 传输坞续传显示；仅本地文件作源时走此路径 |
 | 容量 | `QuotaSource.Quota`（total ≤ 0 表示无总量，别编） | （无 Caps 键，直接断言） | 侧栏容量展示；无此接口时 UI 显示“不限量” |
 | 预览直链 | `DirectURLer.DirectURL`（免额外 header、短命、每次现取） | （无 Caps 键，直接断言） | 预览（图片/视频/PDF）；无此接口时走回环预览代理 |
