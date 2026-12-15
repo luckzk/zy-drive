@@ -612,6 +612,25 @@ function SyncJobEditor({
   })
   const [direction, setDirection] = useState<SyncJob['direction']>(initial?.direction ?? 'copy')
   const [compare, setCompare] = useState<SyncJob['compare']>(initial?.compare ?? defaultCompare)
+  // 跨盘比较（v0.72.53）：源和目标是不同网盘时，各盘的修改
+  // 时间是各自的上传时间，永远对不上——「大小 + 修改时间」
+  // 会把已传好的文件全判成待更新、每轮重复传（用户实测一轮
+  // 3971 个假待更新）。新建任务跨盘自动用「仅大小」，用户
+  // 手动选过就尊重手动选择；已有任务不擅自改，只在高级
+  // 选项里提醒并给一键改。校验值同厂商算法一致可用，跨
+  // 厂商算法不同会回退大小+时间，同样提醒。
+  const [compareTouched, setCompareTouched] = useState(false)
+  const crossMount = src.mountId !== dst.mountId
+  const providerOf = (mountId: string) =>
+    mountId === 'local' ? 'local' : mounts.find((m) => m.id === mountId)?.provider
+  const crossProvider = crossMount && providerOf(src.mountId) !== providerOf(dst.mountId)
+  const compareRisky =
+    crossMount && (compare === 'size+time' || (compare === 'checksum' && crossProvider))
+  useEffect(() => {
+    if (initial == null && !compareTouched) {
+      setCompare(crossMount ? 'size' : defaultCompare)
+    }
+  }, [initial, compareTouched, crossMount, defaultCompare])
   // Per-job delete switch (v0.20.0, §20): null = follow the global
   // default, true/false override it for this job alone.
   const [deleteEnabled, setDeleteEnabled] = useState<boolean | null>(initial?.deleteEnabled ?? null)
@@ -655,7 +674,7 @@ function SyncJobEditor({
   // 定时默认收起；摘要行写清当前值，首屏只留名称、双栏、
   // 方向、过滤规则。
   const [showAdvanced, setShowAdvanced] = useState(false)
-  const advancedSummary = `比较：${compareLabel(compare)} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'} · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`
+  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'} · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`
 
   const buildJob = useCallback((): SyncJob => {
     return jobFromEditor({
@@ -1105,22 +1124,28 @@ function SyncJobEditor({
       <div style={{ marginTop: 16 }}>
         <button
           type="button"
-          className="btn btn-sm"
+          className="advanced-toggle"
           aria-expanded={showAdvanced}
           onClick={() => setShowAdvanced((v) => !v)}
         >
-          {showAdvanced ? '▾ 高级选项' : '▸ 高级选项'}
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          高级选项
+          <span className="advanced-summary">{advancedSummary}</span>
+          <span className="advanced-chevron" aria-hidden="true">▾</span>
         </button>
-        <span className="muted" style={{ fontSize: 12, marginLeft: 8 }}>
-          {advancedSummary}
-        </span>
         {showAdvanced && (
           <div style={{ marginTop: 12 }}>
           <div className="field" style={{ marginBottom: 8 }}>
             <label>比较方式</label>
             <SearchableSelect
               value={compare}
-              onChange={(v) => setCompare(v as SyncJob['compare'])}
+              onChange={(v) => {
+                setCompareTouched(true)
+                setCompare(v as SyncJob['compare'])
+              }}
               ariaLabel="比较方式"
               showLabel
               options={(['size+time', 'size', 'checksum'] as const).map((v) => ({
@@ -1128,6 +1153,29 @@ function SyncJobEditor({
                 label: `${compareLabel(v)}${defaultCompare === v ? '（默认）' : ''}`,
               }))}
             />
+            {compareRisky && (
+              <div className="hint" style={{ marginTop: 6 }}>
+                源和目标是不同网盘：各盘的修改时间是各自的上传时间，永远对不上
+                {compare === 'checksum' ? '，校验值算法也不同、会回退到大小 + 修改时间' : ''}
+                ，已传好的文件会被判成「待更新」每轮重复传。跨盘建议用「仅大小」。
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ marginLeft: 8 }}
+                  onClick={() => {
+                    setCompareTouched(true)
+                    setCompare('size')
+                  }}
+                >
+                  改成仅大小
+                </button>
+              </div>
+            )}
+            {!compareRisky && crossMount && compare === 'size' && initial == null && !compareTouched && (
+              <div className="hint" style={{ marginTop: 6 }}>
+                源和目标是不同网盘，已自动用「仅大小」：各盘修改时间是各自的上传时间，用大小 + 修改时间会把已传文件判成待更新重复传。
+              </div>
+            )}
           </div>
           <div className="field" style={{ marginBottom: 8 }}>
             <label>删除目标端文件</label>
@@ -1542,7 +1590,7 @@ function RunTaskPanel({
     a === 'upload' ? '上传' : a === 'update' ? '更新' : a === 'delete' ? '删除' : a === 'conflict' ? '冲突' : a
   const settingsSummary = [
     directionLabel(job.direction),
-    `比较：${compareLabel(job.compare)}`,
+    `比较：${compareLabel(job.compare)}${job.srcMount !== job.dstMount && job.compare === 'size+time' ? '（跨盘易重复传，建议仅大小）' : ''}`,
     `定时：${scheduleLabel(job.schedule)}`,
     `执行：${runOnLabel(job, agents)}`,
     job.deleteEnabled == null ? '删除：跟随全局' : job.deleteEnabled ? '删除：本任务允许' : '删除：本任务不删',

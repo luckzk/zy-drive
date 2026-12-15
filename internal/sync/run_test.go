@@ -530,4 +530,49 @@ func TestRunnerResumedDeleteRecheck(t *testing.T) {
 	if len(results) != 1 || results[0] != "unchanged.txt" {
 		t.Fatalf("results = %v, want only unchanged.txt counted", results)
 	}
+	// The skipped delete is reported as held back (v0.72.53):
+	// count on the run, path on the runner, so the incremental
+	// baseline keeps changed.txt pending instead of forgetting
+	// it was meant to go.
+	if run.DeferredDeletes != 1 {
+		t.Fatalf("run DeferredDeletes = %d, want 1 (recheck skip)", run.DeferredDeletes)
+	}
+	if len(r.SkippedDeletePaths) != 1 || r.SkippedDeletePaths[0] != "changed.txt" {
+		t.Fatalf("SkippedDeletePaths = %v, want [changed.txt]", r.SkippedDeletePaths)
+	}
+}
+
+// notFoundStatProvider makes Stat answer a provable not-found
+// for paths the mock does not hold (the mock's plain error is
+// not ErrNotFound, which the recheck rightly treats as "keep").
+type notFoundStatProvider struct{ *mockProvider }
+
+func (p notFoundStatProvider) Stat(ctx context.Context, ref string) (domain.Node, error) {
+	node, err := p.mockProvider.Stat(ctx, ref)
+	if err != nil {
+		return domain.Node{}, storage.ErrNotFound
+	}
+	return node, nil
+}
+
+// TestRunnerRecheckGoneIsResolved (v0.72.53): a delete whose
+// target is already gone is resolved, not held back — it must
+// not count as deferred or land in SkippedDeletePaths, or the
+// baseline would keep proposing a file that no longer exists.
+func TestRunnerRecheckGoneIsResolved(t *testing.T) {
+	src := newMockProvider(map[string][]byte{}, 0)
+	dst := notFoundStatProvider{newMockProvider(map[string][]byte{}, 0)}
+	r := NewRunner(nil, 1, nil)
+	plan := &Plan{JobID: "j1", Direction: domain.DirectionMirror, Incremental: true,
+		Items: []PlanItem{
+			{Path: "gone.txt", Action: domain.ActionDelete, Size: 3, DstSize: 3},
+		}}
+	run, err := r.Execute(context.Background(), plan, src, dst, "src", "dst")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if run.DeferredDeletes != 0 || len(r.SkippedDeletePaths) != 0 {
+		t.Fatalf("gone target counted as held back: deferred=%d skipped=%v",
+			run.DeferredDeletes, r.SkippedDeletePaths)
+	}
 }

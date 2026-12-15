@@ -81,7 +81,7 @@ func (c *Client) RunJob(ctx context.Context, jobID string) error {
 func (c *Client) RunJobIncremental(ctx context.Context, jobID string) error {
 	err := c.do(ctx, http.MethodPost, "/api/jobs/"+jobID+"/run-incremental", nil, nil)
 	if err != nil && strings.Contains(err.Error(), "404") {
-		return fmt.Errorf("Agent 版本较旧，不支持增量同步，请更新服务器上的 Agent")
+		return fmt.Errorf("服务器上的 Agent 版本较旧，不支持增量同步，请更新")
 	}
 	return err
 }

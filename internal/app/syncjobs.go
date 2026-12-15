@@ -442,7 +442,10 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	run, err := runner.ExecuteWithPolicy(ctx, plan, a.DeletePolicyFor(job), src, dst, job.SrcMount, job.DstMount)
 	switch {
 	case err == nil:
-		a.SetSnapshotOutcome(job.ID, "completed")
+		// plan is what really ran (gate-stripped copy included);
+		// the recheck-skipped deletes ride along so the
+		// baseline keeps those files pending (v0.72.53).
+		a.completeSnapshot(job.ID, plan, runner.SkippedDeletePaths)
 	case ctx.Err() != nil:
 		a.SetSnapshotOutcome(job.ID, "cancelled")
 	default:
@@ -469,11 +472,15 @@ func (a *App) recordRun(job *domain.SyncJob, plan *sync.Plan, run *domain.Run) {
 		return
 	}
 	summary := plan.Summary()
-	run.Plan = &summary
 	// The deferred-delete count survives in the run record both
 	// as Run.DeferredDeletes and inside the plan summary
 	// (plan_json), so the history page can show "删除已暂挂".
-	run.DeferredDeletes = plan.DeferredDeleteCount
+	// The engine already counted its recheck-skipped deletes
+	// into run.DeferredDeletes (v0.72.53); the plan's stripped
+	// deletes are disjoint from those, so add, never overwrite.
+	run.DeferredDeletes += plan.DeferredDeleteCount
+	summary.DeferredDeletes = run.DeferredDeletes
+	run.Plan = &summary
 	_ = a.DB.SaveRun(run)
 	items := make([]domain.RunItem, 0, len(plan.Items))
 	for _, it := range plan.Items {

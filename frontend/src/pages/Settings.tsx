@@ -2030,6 +2030,7 @@ export default function SettingsPage({
           <>
             <Row
               title="默认比较方式"
+              desc="新建任务源和目标是不同网盘时自动用「仅大小」：各盘修改时间是各自的上传时间，用大小 + 修改时间会把已传文件判成待更新重复传。任务里可手动改回。"
               control={
                 <Segmented
                   ariaLabel="默认比较方式"

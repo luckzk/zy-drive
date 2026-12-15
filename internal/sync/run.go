@@ -96,6 +96,15 @@ type Runner struct {
 	// target → source); the receiver classifies the direction.
 	// A nil hook is never called.
 	OnCopyCompleted func(size int64)
+	// SkippedDeletePaths (v0.72.53) collects the delete items
+	// the pre-delete recheck skipped while the target file is
+	// still there (edited since the scan, recheck failed, or a
+	// folder gained new files): those deletes did NOT happen,
+	// so the caller must keep the files in the incremental
+	// baseline's target listing or the pending delete is
+	// forgotten. A target already gone is resolved and never
+	// lands here. Reset at the start of every Execute.
+	SkippedDeletePaths []string
 	// SpoolDir is where large sync copies stage the source file
 	// before a resumable upload (v0.49.0, see copyFileResumable
 	// and spool.go). "" disables spooling: every copy takes the
@@ -147,6 +156,7 @@ func (r *Runner) Execute(ctx context.Context, plan *Plan, src, dst storage.Provi
 // anything executes — no file is copied or deleted.
 func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy DeletePolicy, src, dst storage.Provider, srcMount, dstMount string) (*domain.Run, error) {
 	policy = policy.Normalize()
+	r.SkippedDeletePaths = nil
 	runID := r.RunID
 	if runID == "" {
 		runID = fmt.Sprintf("run-%d", transfer.NowUnixNano())
@@ -243,7 +253,16 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 		// neither success nor failure: no OnItemResult, so it
 		// is not counted and not marked done.
 		if plan.Resume != nil || plan.Incremental {
-			if reason := r.deleteRecheck(ctx, dst, item); reason != "" {
+			if reason, resolved := r.deleteRecheck(ctx, dst, item); reason != "" {
+				if !resolved {
+					// The file is still on the target: report
+					// the held-back delete (count + path) so
+					// the run record and the incremental
+					// baseline do not pretend it happened
+					// (v0.72.53).
+					r.SkippedDeletePaths = append(r.SkippedDeletePaths, item.Path)
+					run.DeferredDeletes++
+				}
 				if r.OnLog != nil {
 					r.OnLog(fmt.Sprintf("跳过删除 %s：%s", item.Path, reason))
 				}
@@ -281,36 +300,39 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 // delete (new files arrived since the scan — a recursive
 // delete would take them too). A Stat failure other than
 // not-found also blocks the delete: when in doubt, keep the
-// file and let the next scan decide.
-func (r *Runner) deleteRecheck(ctx context.Context, dst storage.Provider, item PlanItem) string {
+// file and let the next scan decide. The second result is
+// true only for the already-gone case: that delete is
+// resolved (nothing left to hold back), every other skip
+// leaves the file on the target as a pending delete.
+func (r *Runner) deleteRecheck(ctx context.Context, dst storage.Provider, item PlanItem) (string, bool) {
 	node, err := dst.Stat(ctx, item.Path)
 	if err != nil {
 		if storage.IsNotFound(err) {
-			return "目标端已不存在，无需删除"
+			return "目标端已不存在，无需删除", true
 		}
-		return fmt.Sprintf("删除前复核失败（%v），先保留，下一轮重新扫描再决定", err)
+		return fmt.Sprintf("删除前复核失败（%v），先保留，下一轮重新扫描再决定", err), false
 	}
 	if node.IsDir {
 		children, err := dst.List(ctx, item.Path)
 		if err != nil {
-			return fmt.Sprintf("删除前复核失败（%v），先保留，下一轮重新扫描再决定", err)
+			return fmt.Sprintf("删除前复核失败（%v），先保留，下一轮重新扫描再决定", err), false
 		}
 		if len(children) > 0 {
-			return "文件夹里有扫描之后新增的文件，先保留，下一轮重新扫描再决定"
+			return "文件夹里有扫描之后新增的文件，先保留，下一轮重新扫描再决定", false
 		}
-		return ""
+		return "", false
 	}
 	if node.Size != item.Size {
-		return "目标端文件在扫描之后被改过（大小变了），先保留，下一轮重新扫描再决定"
+		return "目标端文件在扫描之后被改过（大小变了），先保留，下一轮重新扫描再决定", false
 	}
 	if item.DstModTime != "" && !node.ModTime.IsZero() {
 		if scanned, err := time.Parse(time.RFC3339, item.DstModTime); err == nil {
 			if d := node.ModTime.Sub(scanned); d > time.Second || d < -time.Second {
-				return "目标端文件在扫描之后被改过（修改时间变了），先保留，下一轮重新扫描再决定"
+				return "目标端文件在扫描之后被改过（修改时间变了），先保留，下一轮重新扫描再决定", false
 			}
 		}
 	}
-	return ""
+	return "", false
 }
 
 // sweepIncompleteUploads aborts the destination's abandoned

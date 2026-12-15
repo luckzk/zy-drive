@@ -140,6 +140,25 @@ button {
   cursor: pointer;
 }
 .btn-sm { padding: 4px 8px; font-size: 13px; }
+/* v0.72.53: 同步任务编辑器高级选项全宽条——之前是小按钮加灰字
+   摘要，用户反馈太小不明显。整条可点：齿轮图标+大字标题+摘要
+   +右侧展开箭头，边框底色与普通卡片区分。 */
+.advanced-toggle {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 14px 16px; border: 1px solid var(--border);
+  border-radius: 12px; background: var(--card); color: var(--ink);
+  font-size: 16px; font-weight: 600; cursor: pointer; text-align: left;
+}
+.advanced-toggle:hover { border-color: var(--brand); }
+.advanced-toggle .advanced-summary {
+  font-size: 13px; font-weight: 400; color: var(--ink-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.advanced-toggle .advanced-chevron {
+  margin-left: auto; flex-shrink: 0; font-size: 18px;
+  color: var(--ink-secondary); transition: transform 200ms var(--ease);
+}
+.advanced-toggle[aria-expanded='true'] .advanced-chevron { transform: rotate(180deg); }
 .input, .textarea {
   font-family: var(--font-sans);
   font-size: 14px;
