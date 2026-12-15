@@ -232,6 +232,9 @@ func (db *DB) DeleteRunsForJob(jobID string) error {
 	if _, err := tx.Exec(`DELETE FROM sync_snapshot_done WHERE job_id = ?`, jobID); err != nil {
 		return fmt.Errorf("cache: delete runs: %w", err)
 	}
+	if _, err := tx.Exec(`DELETE FROM sync_incremental_baselines WHERE job_id = ?`, jobID); err != nil {
+		return fmt.Errorf("cache: delete runs: %w", err)
+	}
 	if _, err := tx.Exec(`DELETE FROM runs WHERE job_id = ?`, jobID); err != nil {
 		return fmt.Errorf("cache: delete runs: %w", err)
 	}

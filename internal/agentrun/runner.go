@@ -598,7 +598,25 @@ func (r *Runner) loadJob(jobID string) (domain.SyncJob, error) {
 }
 
 func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID string, isRetry bool) {
-	r.executeJobMode(ctx, job, runID, isRetry, false)
+	r.executeJobMode(ctx, job, runID, isRetry, false, false)
+}
+
+// RunNowIncremental starts 增量同步 (v0.72.51): only what
+// changed on the source since the last completed round.
+func (r *Runner) RunNowIncremental(ctx context.Context, jobID string) (string, error) {
+	job, err := r.loadJob(jobID)
+	if err != nil {
+		return "", err
+	}
+	r.mu.Lock()
+	if r.running[jobID] {
+		r.mu.Unlock()
+		return "", fmt.Errorf("agentrun: 任务 %q 正在运行，请等它跑完", job.Name)
+	}
+	r.mu.Unlock()
+	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	go r.executeJobMode(context.Background(), job, runID, false, false, true)
+	return runID, nil
 }
 
 // ResumeInterruptedJobs auto-resumes, once at Agent startup,
@@ -641,7 +659,7 @@ func (r *Runner) ResumeInterruptedJobs(onlyJobIDs []string) int {
 		r.logf("agentrun: job %q was interrupted by the Agent restart, resuming automatically", j.Name)
 		resumed++
 		job := *j
-		go r.executeJobMode(context.Background(), job, "", false, true)
+		go r.executeJobMode(context.Background(), job, "", false, true, false)
 	}
 	return resumed
 }
@@ -651,7 +669,7 @@ func (r *Runner) ResumeInterruptedJobs(onlyJobIDs []string) int {
 // (scheduled runs). isRetry suppresses the automatic retry (one
 // retry only). resumed marks an auto-resume after an Agent
 // restart (log line only; execution is identical).
-func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID string, isRetry, resumed bool) {
+func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID string, isRetry, resumed, incremental bool) {
 	// Re-load: the stored job may have changed since scheduling.
 	fresh, err := r.loadJob(job.ID)
 	if err != nil {
@@ -711,7 +729,9 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 		r.mu.Unlock()
 		r.persistDetail(job.ID, true)
 	}()
-	if resumed {
+	if incremental {
+		r.appendLog(job.ID, fmt.Sprintf("增量同步开始：%s（只同步上一轮完成之后源端的新变化）", job.Name))
+	} else if resumed {
 		r.appendLog(job.ID, fmt.Sprintf("任务开始：%s（Agent 重启后自动恢复上次中断的同步）", job.Name))
 	} else {
 		r.appendLog(job.ID, fmt.Sprintf("任务开始：%s（Agent）", job.Name))
@@ -766,7 +786,7 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 		}
 	}
 	comparingLogged := false
-	plan, err := r.app.PlanForRun(ctx, &job, func(phase string, dirs, files int, folder string) {
+	plan, err := r.app.PlanForRunMode(ctx, &job, func(phase string, dirs, files int, folder string) {
 		r.mu.Lock()
 		if p, ok := r.progress[job.ID]; ok {
 			switch phase {
@@ -798,7 +818,7 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 			r.mu.Unlock()
 			r.appendLog(job.ID, fmt.Sprintf("扫描完成：源端 %d 个文件夹 / %d 个文件 · 目标端 %d 个文件夹 / %d 个文件，开始比对…", sd, sf, dd, df))
 		}
-	}, func(text string) { r.appendLog(job.ID, text) })
+	}, func(text string) { r.appendLog(job.ID, text) }, incremental)
 	if err != nil {
 		fail(fmt.Errorf("生成同步计划失败：%w", err), true)
 		return
@@ -826,6 +846,9 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 			p.priorElapsedSecs = plan.Resume.PriorElapsedSecs
 		}
 		p.resumeNote = app.ResumeNoteFor(plan, resumed)
+		if plan.IncrementalNote != "" {
+			p.resumeNote = plan.IncrementalNote
+		}
 	}
 	r.mu.Unlock()
 	r.appendLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 相同 %d · 已排除 %d · 暂挂删除 %d",

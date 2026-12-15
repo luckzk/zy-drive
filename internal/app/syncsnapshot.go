@@ -16,18 +16,21 @@ import (
 	"github.com/luckzk/zy-drive/internal/sync"
 )
 
-// Scan snapshot reuse (v0.72.39): stopping a task used to throw
-// the whole scan+compare away — restarting a nested tree meant
-// minutes of rescanning before the first byte moved. Every
-// PreviewJob now persists its snapshots+plan with a settings
-// fingerprint; a run that starts within snapshotReuseWindow,
-// with unchanged settings and a previous run that did not
-// complete, reuses the stored plan (completed items filtered
-// out, resumable uploads continue from their sessions) and
-// logs why. A completed previous run, changed settings, or an
-// old snapshot forces a rescan — also logged, never silent.
-
-const snapshotReuseWindow = 30 * time.Minute
+// Scan snapshot reuse (v0.72.39, policy revised v0.72.50):
+// stopping a task used to throw the whole scan+compare away —
+// restarting a nested tree meant minutes of rescanning before
+// the first byte moved. Every PreviewJob persists its
+// snapshots+plan with a settings fingerprint. The snapshot is
+// this round's fixed work list: while the round is unfinished
+// it NEVER expires (a 50-minute scan feeding a 24-hour
+// transfer must not be redone because a restart came hours
+// later), and source changes mid-round wait for the next
+// round. Completing the round invalidates the snapshot
+// (deleted, see SetSnapshotOutcome) so the next start rescans;
+// changed settings also force a rescan. Every reuse/rescan
+// logs why, never silent. For bidirectional jobs the snapshot
+// doubles as the round's baseline and is likewise only
+// replaced after the round completes.
 
 // jobFingerprint hashes everything that changes what a scan
 // would produce: both roots, direction, compare mode, exclude
@@ -66,24 +69,46 @@ func (a *App) saveSnapshot(job *domain.SyncJob, srcSnap, dstSnap *sync.Snapshot,
 }
 
 // SetSnapshotOutcome records a run's ending against the stored
-// snapshot (Agent runner + local task wrapper).
+// snapshot (Agent runner + local task wrapper). A completed
+// round invalidates the snapshot outright (v0.72.50): the row
+// and its done-marks are deleted, so the next start rescans
+// and sees whatever changed during the transfer.
 func (a *App) SetSnapshotOutcome(jobID, outcome string) {
 	if a.DB == nil || jobID == "" {
+		return
+	}
+	if outcome == "completed" {
+		// The completed round becomes the 增量同步 baseline
+		// (v0.72.51) before its snapshot is invalidated.
+		a.promoteBaseline(jobID)
+		_ = a.DB.DeleteSyncSnapshot(jobID)
 		return
 	}
 	_ = a.DB.SetSnapshotOutcome(jobID, outcome)
 }
 
 // PlanForRun returns the plan a run should execute: the stored
-// snapshot's plan when it is fresh, settings-identical and the
-// last run did not complete; otherwise a fresh scan+compare.
+// snapshot's plan when settings are identical and the round
+// did not complete (however old the snapshot is); otherwise a
+// fresh scan+compare.
 // logf receives the reuse/rescan reason in human words.
 func (a *App) PlanForRun(ctx context.Context, job *domain.SyncJob, progress PreviewProgress, logf func(string)) (*sync.Plan, error) {
+	return a.PlanForRunMode(ctx, job, progress, logf, false)
+}
+
+// PlanForRunMode is PlanForRun with the 增量同步 switch
+// (v0.72.51): incremental resumes an unfinished round's
+// snapshot when there is one, otherwise diffs a fresh source
+// scan against the last completed round's baseline (error in
+// human words when there is none).
+func (a *App) PlanForRunMode(ctx context.Context, job *domain.SyncJob, progress PreviewProgress, logf func(string), incremental bool) (*sync.Plan, error) {
 	if plan, reason := a.reusablePlan(job); plan != nil {
 		if logf != nil {
 			logf(reason)
 		}
 		return plan, nil
+	} else if incremental {
+		return a.incrementalPlan(ctx, job, progress, logf)
 	} else {
 		if logf != nil {
 			logf(reason)
@@ -155,16 +180,16 @@ func (a *App) reusablePlan(job *domain.SyncJob) (*sync.Plan, string) {
 	}
 	row, ok, err := a.DB.GetSyncSnapshot(job.ID)
 	if err != nil || !ok {
-		return nil, "开始扫描源端和目标端…（没有可复用的扫描快照）"
+		return nil, "重新扫描源端和目标端…（没有未完成轮次的扫描快照）"
 	}
 	if row.Fingerprint != a.jobFingerprint(job) {
 		return nil, "任务设置已变，重新扫描源端和目标端…"
 	}
 	age := time.Since(row.ScannedAt)
-	if age > snapshotReuseWindow {
-		return nil, fmt.Sprintf("上次扫描快照已过期（%s 前，超过 %d 分钟），重新扫描源端和目标端…",
-			formatSnapshotAge(age), int(snapshotReuseWindow/time.Minute))
-	}
+	// No age limit (v0.72.50): an unfinished round's snapshot
+	// stays valid until the round completes or settings
+	// change. The completed check below only covers rows
+	// written before completion started deleting the snapshot.
 	if row.Outcome == "completed" {
 		return nil, "上次同步已完成，重新扫描确认有没有新变化…"
 	}
@@ -187,6 +212,23 @@ func (a *App) reusablePlan(job *domain.SyncJob) (*sync.Plan, string) {
 		kept = append(kept, it)
 	}
 	plan.Items = kept
+	// Delete items from snapshots written before v0.72.50
+	// carry no target modtime; backfill it from the stored
+	// target snapshot so the runner's pre-delete recheck can
+	// tell "unchanged since scan" from "edited meanwhile".
+	var dstSnap sync.Snapshot
+	if json.Unmarshal([]byte(row.DstJSON), &dstSnap) == nil {
+		for i := range plan.Items {
+			it := &plan.Items[i]
+			if it.Action != domain.ActionDelete || it.DstModTime != "" {
+				continue
+			}
+			if n, ok := dstSnap.Nodes[it.Path]; ok && !n.ModTime.IsZero() {
+				it.DstModTime = n.ModTime.Format(time.RFC3339)
+				it.DstSize = n.Size
+			}
+		}
+	}
 	// Already-done items are NOT folded into SameCount any
 	// more (v0.72.49): they are prior successes, shown
 	// cumulatively by the panel via Resume.PriorDone.
@@ -208,17 +250,23 @@ func (a *App) reusablePlan(job *domain.SyncJob) (*sync.Plan, string) {
 }
 
 func formatSnapshotAge(age time.Duration) string {
-	if age < time.Minute {
+	switch {
+	case age < time.Minute:
 		return "不到 1 分钟"
+	case age < time.Hour:
+		return fmt.Sprintf("%d 分钟", int(age/time.Minute))
+	case age < 24*time.Hour:
+		return fmt.Sprintf("%d 小时", int(age/time.Hour))
+	default:
+		return fmt.Sprintf("%d 天", int(age/(24*time.Hour)))
 	}
-	return fmt.Sprintf("%d 分钟", int(age/time.Minute))
 }
 
 // ResumeNoteFor renders the panel overview sentence for a
 // resumed run (v0.72.49). auto=true is the Agent-restart
-// auto-resume; a manual restart inside the reuse window reads
-// as a plain 续跑. A rescan (expired snapshot etc.) keeps its
-// reason, prefixed so it still reads as a resume.
+// auto-resume; a manual restart reads as a plain 续跑. A
+// rescan (settings changed etc.) keeps its reason, prefixed
+// so it still reads as a resume.
 func ResumeNoteFor(plan *sync.Plan, auto bool) string {
 	if plan == nil {
 		return ""
@@ -228,11 +276,7 @@ func ResumeNoteFor(plan *sync.Plan, auto bool) string {
 		prefix = "自动续跑："
 	}
 	if plan.Resume != nil {
-		age := plan.Resume.SnapshotAgeMinutes
-		ageText := fmt.Sprintf("%d 分钟", age)
-		if age < 1 {
-			ageText = "不到 1 分钟"
-		}
+		ageText := formatSnapshotAge(time.Duration(plan.Resume.SnapshotAgeMinutes) * time.Minute)
 		return fmt.Sprintf("%s复用 %s 前的扫描快照，未重新扫描，已完成 %d 项跳过，接着同步剩下的 %d 项",
 			prefix, ageText, plan.Resume.PriorDone, len(plan.Items))
 	}

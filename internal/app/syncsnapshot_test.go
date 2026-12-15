@@ -45,6 +45,13 @@ func TestSnapshotReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.SetSnapshotOutcome(job.ID, "cancelled")
+	// v0.72.50: an unfinished round's snapshot never expires —
+	// backdate it 3 days (a 24h transfer interrupted over a
+	// weekend) and it must still be reused, not rescanned.
+	if _, err := a.DB.SQL.Exec(`UPDATE sync_snapshots SET scanned_at = ? WHERE job_id = ?`,
+		time.Now().UTC().Add(-72*time.Hour).Format(time.RFC3339), job.ID); err != nil {
+		t.Fatal(err)
+	}
 	// An interrupted segment that ran 10 minutes: cumulative
 	// elapsed must include it.
 	ended := time.Now().UTC()
@@ -74,12 +81,20 @@ func TestSnapshotReuse(t *testing.T) {
 	if reused.Resume.SrcFiles != 2 || reused.Resume.PriorDone != 1 || reused.Resume.PriorBytes != 5 || reused.Resume.PriorElapsedSecs < 590 || reused.Resume.PriorElapsedSecs > 610 {
 		t.Fatalf("resume info = %+v, want srcFiles=2 priorDone=1 priorBytes=5 priorElapsed~600", reused.Resume)
 	}
-	if note := ResumeNoteFor(reused, true); !strings.Contains(note, "自动续跑") || !strings.Contains(note, "未重新扫描") || !strings.Contains(note, "已完成 1 项跳过") {
+	if note := ResumeNoteFor(reused, true); !strings.Contains(note, "自动续跑") || !strings.Contains(note, "未重新扫描") || !strings.Contains(note, "已完成 1 项跳过") || !strings.Contains(note, "3 天") {
 		t.Fatalf("resume note = %q", note)
 	}
-	// Completed outcome forces a rescan (fresh plan sees a.txt
-	// still missing on target, both items back).
+	// Completed outcome invalidates the snapshot outright
+	// (v0.72.50: row + done-marks deleted), forcing a rescan
+	// (fresh plan sees a.txt still missing on target, both
+	// items back).
 	a.SetSnapshotOutcome(job.ID, "completed")
+	if _, ok, err := a.DB.GetSyncSnapshot(job.ID); err != nil || ok {
+		t.Fatalf("snapshot after completion: ok=%v err=%v, want deleted", ok, err)
+	}
+	if done, err := a.DB.ListSnapshotDone(job.ID); err != nil || len(done) != 0 {
+		t.Fatalf("done marks after completion: %v err=%v, want none", done, err)
+	}
 	logs = nil
 	fresh, err := a.PlanForRun(context.Background(), job, nil, func(s string) { logs = append(logs, s) })
 	if err != nil {
@@ -108,7 +123,9 @@ func TestSnapshotReuse(t *testing.T) {
 	if err != nil || detail == nil {
 		t.Fatalf("detail = %v, err = %v", detail, err)
 	}
-	if detail.Phase != "done" || detail.Succeeded != 1 || len(detail.Log) == 0 {
+	// Both items succeed: completion cleared the done-marks,
+	// so this round's fresh scan plan runs in full.
+	if detail.Phase != "done" || detail.Succeeded != 2 || len(detail.Log) == 0 {
 		t.Fatalf("detail = %+v", detail)
 	}
 	if lp, ok := a.latestPersistedDetail(job.ID); !ok || lp.RunID != p.RunID {

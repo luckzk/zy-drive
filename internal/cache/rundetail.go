@@ -115,12 +115,26 @@ func (db *DB) GetSyncSnapshot(jobID string) (*SyncSnapshotRow, bool, error) {
 }
 
 // SetSnapshotOutcome records how the run against the stored
-// snapshot ended; a completed outcome blocks reuse (the next
-// start must rescan to see new changes).
+// snapshot ended. Completion deletes the snapshot instead
+// (DeleteSyncSnapshot); the completed value only remains on
+// rows written before v0.72.50, where it still blocks reuse.
 func (db *DB) SetSnapshotOutcome(jobID, outcome string) error {
 	_, err := db.SQL.Exec(`UPDATE sync_snapshots SET outcome = ? WHERE job_id = ?`, outcome, jobID)
 	if err != nil {
 		return fmt.Errorf("cache: set snapshot outcome: %w", err)
+	}
+	return nil
+}
+
+// DeleteSyncSnapshot removes a job's snapshot and its
+// done-marks (v0.72.50: a completed round invalidates its
+// snapshot, so the next start rescans from scratch).
+func (db *DB) DeleteSyncSnapshot(jobID string) error {
+	if _, err := db.SQL.Exec(`DELETE FROM sync_snapshots WHERE job_id = ?`, jobID); err != nil {
+		return fmt.Errorf("cache: delete snapshot: %w", err)
+	}
+	if _, err := db.SQL.Exec(`DELETE FROM sync_snapshot_done WHERE job_id = ?`, jobID); err != nil {
+		return fmt.Errorf("cache: delete snapshot done: %w", err)
 	}
 	return nil
 }
@@ -159,4 +173,49 @@ func (db *DB) ListSnapshotDone(jobID string) (map[SnapshotDoneKey]bool, error) {
 		out[k] = true
 	}
 	return out, rows.Err()
+}
+
+// SyncBaselineRow is the last completed round's baseline
+// (v0.72.51 增量同步): the source listing that round synced
+// from, plus the target listing as it stood after the round.
+// Kept apart from the unfinished-round snapshot so previews
+// and interrupted rounds never advance it.
+type SyncBaselineRow struct {
+	JobID       string
+	Fingerprint string
+	SrcJSON     string
+	DstJSON     string
+	ScannedAt   time.Time
+}
+
+// SaveSyncBaseline upserts a job's completed-round baseline.
+func (db *DB) SaveSyncBaseline(row *SyncBaselineRow) error {
+	_, err := db.SQL.Exec(`INSERT INTO sync_incremental_baselines (job_id, fingerprint, src_json, dst_json, scanned_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(job_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+			src_json=excluded.src_json, dst_json=excluded.dst_json,
+			scanned_at=excluded.scanned_at`,
+		row.JobID, row.Fingerprint, row.SrcJSON, row.DstJSON,
+		row.ScannedAt.UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("cache: save baseline: %w", err)
+	}
+	return nil
+}
+
+// GetSyncBaseline loads a job's baseline, if any.
+func (db *DB) GetSyncBaseline(jobID string) (*SyncBaselineRow, bool, error) {
+	var r SyncBaselineRow
+	var scanned string
+	err := db.SQL.QueryRow(`SELECT job_id, fingerprint, src_json, dst_json, scanned_at
+		FROM sync_incremental_baselines WHERE job_id = ?`, jobID).
+		Scan(&r.JobID, &r.Fingerprint, &r.SrcJSON, &r.DstJSON, &scanned)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("cache: get baseline: %w", err)
+	}
+	r.ScannedAt, _ = time.Parse(time.RFC3339, scanned)
+	return &r, true, nil
 }

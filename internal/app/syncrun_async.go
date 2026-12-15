@@ -34,6 +34,14 @@ const runLogCap = 1000
 // Returns as soon as the task exists; progress and logs are
 // read through ListJobProgress.
 func (a *App) StartSyncJobAsync(job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm bool) error {
+	return a.StartSyncJobAsyncMode(job, plan, requireDeleteConfirm, false)
+}
+
+// StartSyncJobAsyncMode is StartSyncJobAsync with the 增量同步
+// switch (v0.72.51): incremental diffs a fresh source scan
+// against the last completed round's baseline instead of
+// scanning both sides (plan must be nil).
+func (a *App) StartSyncJobAsyncMode(job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm, incremental bool) error {
 	if err := ValidateJob(job); err != nil {
 		return err
 	}
@@ -59,7 +67,7 @@ func (a *App) StartSyncJobAsync(job *domain.SyncJob, plan *sync.Plan, requireDel
 	ctx, _, cleanup := a.ensureJobControl(context.Background(), job.ID)
 	go func() {
 		defer cleanup()
-		a.runSyncTask(ctx, job, plan, requireDeleteConfirm)
+		a.runSyncTask(ctx, job, plan, requireDeleteConfirm, incremental)
 	}()
 	return nil
 }
@@ -87,15 +95,19 @@ func (a *App) ResolveSyncConfirm(jobID, choice string) error {
 	}
 }
 
-func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm bool) {
+func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, requireDeleteConfirm, incremental bool) {
 	defer a.markJobRunning(job.ID, false)
-	a.appendRunLog(job.ID, fmt.Sprintf("任务开始：%s", job.Name))
+	if incremental {
+		a.appendRunLog(job.ID, fmt.Sprintf("增量同步开始：%s（只同步上一轮完成之后源端的新变化）", job.Name))
+	} else {
+		a.appendRunLog(job.ID, fmt.Sprintf("任务开始：%s", job.Name))
+	}
 
 	if plan != nil {
 		a.appendRunLog(job.ID, "复用刚预览的差异结果，跳过扫描比对")
 	} else {
 		comparingLogged := false
-		p, err := a.PlanForRun(ctx, job, func(phase string, dirs, files int, folder string) {
+		p, err := a.PlanForRunMode(ctx, job, func(phase string, dirs, files int, folder string) {
 			a.runningMu.Lock()
 			if e, ok := a.localProgress[job.ID]; ok {
 				switch phase {
@@ -127,7 +139,7 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 				a.runningMu.Unlock()
 				a.appendRunLog(job.ID, fmt.Sprintf("扫描完成：源端 %d 个文件夹 / %d 个文件 · 目标端 %d 个文件夹 / %d 个文件，开始比对…", sd, sf, dd, df))
 			}
-		}, func(text string) { a.appendRunLog(job.ID, text) })
+		}, func(text string) { a.appendRunLog(job.ID, text) }, incremental)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				a.appendRunLog(job.ID, "已取消")
@@ -165,6 +177,9 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 			e.priorElapsedSecs = plan.Resume.PriorElapsedSecs
 		}
 		e.resumeNote = ResumeNoteFor(plan, false)
+		if plan.IncrementalNote != "" {
+			e.resumeNote = plan.IncrementalNote
+		}
 	}
 	a.runningMu.Unlock()
 	a.appendRunLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 相同 %d · 已排除 %d · 暂挂删除 %d",
