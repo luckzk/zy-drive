@@ -177,3 +177,50 @@ func TestSaveSyncJobUpsertPreservesNameAndLastRun(t *testing.T) {
 		t.Fatalf("rename did not stick: %+v", got)
 	}
 }
+
+// TestMarkSyncJobRunPreservesMidRunChanges (v0.72.48): stamping
+// the run outcome must not revert a rename or pause that landed
+// while the run was in flight, and must not resurrect a job
+// deleted mid-run.
+func TestMarkSyncJobRunPreservesMidRunChanges(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	j := &domain.SyncJob{ID: "job-1", Name: "旧名字", SrcMount: "mnt-a", DstMount: "mnt-b",
+		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, Enabled: true}
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatal(err)
+	}
+	// Mid-run: renamed and paused from the desktop, pushed here.
+	j.Name = "新名字"
+	j.Enabled = false
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatal(err)
+	}
+	next := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	if ok, err := db.MarkSyncJobRun("job-1", true, &next); err != nil || !ok {
+		t.Fatalf("MarkSyncJobRun = %v, %v, want true", ok, err)
+	}
+	got, err := db.GetSyncJob("job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "新名字" || got.Enabled {
+		t.Fatalf("mid-run changes reverted: name=%q enabled=%v", got.Name, got.Enabled)
+	}
+	if got.LastRunAt == nil || !got.LastRunOK || got.NextRunAt == nil || !got.NextRunAt.Equal(next) {
+		t.Fatalf("run stamp missing: %+v", got)
+	}
+	// Deleted mid-run stays deleted.
+	if err := db.DeleteSyncJob("job-1"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.MarkSyncJobRun("job-1", true, &next); err != nil || ok {
+		t.Fatalf("MarkSyncJobRun deleted = %v, %v, want false", ok, err)
+	}
+	if _, err := db.GetSyncJob("job-1"); err == nil {
+		t.Fatal("MarkSyncJobRun resurrected a deleted job")
+	}
+}

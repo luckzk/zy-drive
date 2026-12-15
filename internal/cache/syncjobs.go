@@ -125,6 +125,61 @@ func (db *DB) UpdateSyncJobIfExists(j *domain.SyncJob) (bool, error) {
 	return n > 0, nil
 }
 
+// MarkSyncJobRun stamps only the run-outcome columns
+// (last_run_at / last_run_ok / next_run_at) on an existing row
+// (v0.72.48). The runner holds a job snapshot from run start;
+// writing that whole snapshot back at run end (the old
+// UpdateSyncJobIfExists path) silently reverted anything changed
+// mid-run — a rename pushed from the desktop went back to the
+// old name, and a pause (enabled=false) flipped back to enabled,
+// so the task un-paused itself. A plain conditional UPDATE, so a
+// job deleted mid-run is still never resurrected (B5).
+func (db *DB) MarkSyncJobRun(id string, ok bool, nextRun *time.Time) (bool, error) {
+	now := time.Now().UTC()
+	var next *string
+	if nextRun != nil {
+		v := nextRun.UTC().Format(time.RFC3339)
+		next = &v
+	}
+	res, err := db.SQL.Exec(`UPDATE sync_jobs SET
+			last_run_at=?, last_run_ok=?, next_run_at=?, updated_at=?
+		WHERE id = ?`,
+		now.Format(time.RFC3339), boolToInt(ok), next,
+		now.Format(time.RFC3339), id)
+	if err != nil {
+		return false, fmt.Errorf("cache: mark sync job run: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("cache: mark sync job run: %w", err)
+	}
+	return n > 0, nil
+}
+
+// SetSyncJobNextRun updates only next_run_at on an existing row
+// (v0.72.48), for the same reason as MarkSyncJobRun: a whole-row
+// write-back can revert a rename or pause that landed after the
+// row was read.
+func (db *DB) SetSyncJobNextRun(id string, nextRun *time.Time) (bool, error) {
+	var next *string
+	if nextRun != nil {
+		v := nextRun.UTC().Format(time.RFC3339)
+		next = &v
+	}
+	res, err := db.SQL.Exec(`UPDATE sync_jobs SET
+			next_run_at=?, updated_at=?
+		WHERE id = ?`,
+		next, time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return false, fmt.Errorf("cache: set sync job next run: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("cache: set sync job next run: %w", err)
+	}
+	return n > 0, nil
+}
+
 // ListSyncJobs returns saved jobs in creation order.
 func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 	rows, err := db.SQL.Query(`SELECT id, name, src_mount, src_ref,
