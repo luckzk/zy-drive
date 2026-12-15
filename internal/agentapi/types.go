@@ -204,9 +204,16 @@ type JobProgress struct {
 	ContinuousPending   int       `json:"continuousPending,omitempty"`
 	ContinuousLastCheck time.Time `json:"continuousLastCheck,omitempty"`
 	ContinuousError     string    `json:"continuousError,omitempty"`
-	Unavailable         bool      `json:"unavailable,omitempty"`
-	UnavailableReason   string    `json:"unavailableReason,omitempty"`
-	ObservedAt          time.Time `json:"observedAt,omitempty"`
+	// LastRun*/LastSuccessAt (v0.72.61): run stamps derived
+	// from the executor's run records, so the desktop list can
+	// show 上次成功 even though its own job row never saw the
+	// Agent-side run finish. Older Agents leave them empty.
+	LastRunAt         *time.Time `json:"lastRunAt,omitempty"`
+	LastRunOK         bool       `json:"lastRunOk,omitempty"`
+	LastSuccessAt     *time.Time `json:"lastSuccessAt,omitempty"`
+	Unavailable       bool       `json:"unavailable,omitempty"`
+	UnavailableReason string     `json:"unavailableReason,omitempty"`
+	ObservedAt        time.Time  `json:"observedAt,omitempty"`
 }
 
 // ReconcileWithRun makes a persisted progress detail agree with

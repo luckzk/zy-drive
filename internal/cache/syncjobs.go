@@ -26,10 +26,14 @@ func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 		return fmt.Errorf("cache: save sync job: %w", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	var lastRun, nextRun *string
+	var lastRun, nextRun, lastSuccess *string
 	if j.LastRunAt != nil {
 		s := j.LastRunAt.UTC().Format(time.RFC3339)
 		lastRun = &s
+	}
+	if j.LastSuccessAt != nil {
+		s := j.LastSuccessAt.UTC().Format(time.RFC3339)
+		lastSuccess = &s
 	}
 	if j.NextRunAt != nil {
 		s := j.NextRunAt.UTC().Format(time.RFC3339)
@@ -47,8 +51,8 @@ func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 		(id, name, src_mount, src_ref, dst_mount, dst_ref, direction,
 		 compare, exclude_json, schedule, run_on, agent_id, enabled,
 		 last_run_at, last_run_ok, next_run_at, created_at, updated_at,
-		 delete_enabled, continuous)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 delete_enabled, continuous, last_success_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name=CASE WHEN (trim(excluded.name)='' OR excluded.name='未命名同步任务')
 				AND trim(sync_jobs.name)<>'' AND sync_jobs.name<>'未命名同步任务'
@@ -63,12 +67,14 @@ func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 				THEN sync_jobs.last_run_at ELSE excluded.last_run_at END,
 			last_run_ok=CASE WHEN excluded.last_run_at IS NULL
 				THEN sync_jobs.last_run_ok ELSE excluded.last_run_ok END,
+			last_success_at=CASE WHEN excluded.last_success_at IS NULL
+				THEN sync_jobs.last_success_at ELSE excluded.last_success_at END,
 			next_run_at=excluded.next_run_at, updated_at=excluded.updated_at,
 			delete_enabled=excluded.delete_enabled, continuous=excluded.continuous`,
 		j.ID, j.Name, j.SrcMount, j.SrcRef, j.DstMount, j.DstRef,
 		string(j.Direction), string(j.Compare), string(excludeJSON),
 		j.Schedule, string(j.RunOn), j.AgentID, boolToInt(j.Enabled),
-		lastRun, boolToInt(j.LastRunOK), nextRun, now, now, deleteEnabled, boolToInt(j.Continuous)); err != nil {
+		lastRun, boolToInt(j.LastRunOK), nextRun, now, now, deleteEnabled, boolToInt(j.Continuous), lastSuccess); err != nil {
 		return fmt.Errorf("cache: save sync job: %w", err)
 	}
 	return nil
@@ -87,10 +93,14 @@ func (db *DB) UpdateSyncJobIfExists(j *domain.SyncJob) (bool, error) {
 		return false, fmt.Errorf("cache: save sync job: %w", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	var lastRun, nextRun *string
+	var lastRun, nextRun, lastSuccess *string
 	if j.LastRunAt != nil {
 		s := j.LastRunAt.UTC().Format(time.RFC3339)
 		lastRun = &s
+	}
+	if j.LastSuccessAt != nil {
+		s := j.LastSuccessAt.UTC().Format(time.RFC3339)
+		lastSuccess = &s
 	}
 	if j.NextRunAt != nil {
 		s := j.NextRunAt.UTC().Format(time.RFC3339)
@@ -109,12 +119,12 @@ func (db *DB) UpdateSyncJobIfExists(j *domain.SyncJob) (bool, error) {
 			direction=?, compare=?, exclude_json=?, schedule=?,
 			run_on=?, agent_id=?, enabled=?, last_run_at=?,
 			last_run_ok=?, next_run_at=?, updated_at=?,
-			delete_enabled=?, continuous=?
+			delete_enabled=?, continuous=?, last_success_at=COALESCE(?, last_success_at)
 		WHERE id = ?`,
 		j.Name, j.SrcMount, j.SrcRef, j.DstMount, j.DstRef,
 		string(j.Direction), string(j.Compare), string(excludeJSON),
 		j.Schedule, string(j.RunOn), j.AgentID, boolToInt(j.Enabled),
-		lastRun, boolToInt(j.LastRunOK), nextRun, now, deleteEnabled, boolToInt(j.Continuous), j.ID)
+		lastRun, boolToInt(j.LastRunOK), nextRun, now, deleteEnabled, boolToInt(j.Continuous), lastSuccess, j.ID)
 	if err != nil {
 		return false, fmt.Errorf("cache: save sync job: %w", err)
 	}
@@ -141,10 +151,16 @@ func (db *DB) MarkSyncJobRun(id string, ok bool, nextRun *time.Time) (bool, erro
 		v := nextRun.UTC().Format(time.RFC3339)
 		next = &v
 	}
+	var success *string
+	if ok {
+		v := now.Format(time.RFC3339)
+		success = &v
+	}
 	res, err := db.SQL.Exec(`UPDATE sync_jobs SET
-			last_run_at=?, last_run_ok=?, next_run_at=?, updated_at=?
+			last_run_at=?, last_run_ok=?, next_run_at=?, updated_at=?,
+			last_success_at=COALESCE(?, last_success_at)
 		WHERE id = ?`,
-		now.Format(time.RFC3339), boolToInt(ok), next,
+		now.Format(time.RFC3339), boolToInt(ok), next, success,
 		now.Format(time.RFC3339), id)
 	if err != nil {
 		return false, fmt.Errorf("cache: mark sync job run: %w", err)
@@ -185,7 +201,7 @@ func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 	rows, err := db.SQL.Query(`SELECT id, name, src_mount, src_ref,
 		dst_mount, dst_ref, direction, compare, exclude_json, schedule,
 		run_on, agent_id, enabled, last_run_at, last_run_ok, next_run_at,
-		created_at, updated_at, delete_enabled, continuous FROM sync_jobs ORDER BY created_at ASC`)
+		created_at, updated_at, delete_enabled, continuous, last_success_at FROM sync_jobs ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("cache: list sync jobs: %w", err)
 	}
@@ -196,11 +212,11 @@ func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 		var direction, compare, runOn, excludeJSON string
 		var enabled, lastRunOK, continuous int
 		var deleteEnabled *int
-		var lastRun, nextRun, created, updated *string
+		var lastRun, nextRun, created, updated, lastSuccess *string
 		if err := rows.Scan(&j.ID, &j.Name, &j.SrcMount, &j.SrcRef,
 			&j.DstMount, &j.DstRef, &direction, &compare, &excludeJSON,
 			&j.Schedule, &runOn, &j.AgentID, &enabled, &lastRun,
-			&lastRunOK, &nextRun, &created, &updated, &deleteEnabled, &continuous); err != nil {
+			&lastRunOK, &nextRun, &created, &updated, &deleteEnabled, &continuous, &lastSuccess); err != nil {
 			return nil, err
 		}
 		if deleteEnabled != nil {
@@ -218,6 +234,10 @@ func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 		if lastRun != nil {
 			t, _ := time.Parse(time.RFC3339, *lastRun)
 			j.LastRunAt = &t
+		}
+		if lastSuccess != nil {
+			t, _ := time.Parse(time.RFC3339, *lastSuccess)
+			j.LastSuccessAt = &t
 		}
 		if nextRun != nil {
 			t, _ := time.Parse(time.RFC3339, *nextRun)

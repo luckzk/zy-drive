@@ -493,6 +493,9 @@ func (a *App) recordRun(job *domain.SyncJob, plan *sync.Plan, run *domain.Run) {
 	now := time.Now().UTC()
 	job.LastRunAt = &now
 	job.LastRunOK = run.Status == domain.RunCompleted
+	if job.LastRunOK {
+		job.LastSuccessAt = &now
+	}
 	_ = a.DB.SaveSyncJob(job)
 }
 
@@ -557,6 +560,20 @@ func (a *App) ListSyncJobs() []*domain.SyncJob {
 	// jobs get nil (the card hides the row, never invents one).
 	now := time.Now()
 	for _, j := range jobs {
+		// v0.72.61: local jobs derive 上次成功 from their run
+		// records (covers runs from before last_success_at
+		// existed); Agent jobs carry the stamp corrected from
+		// the Agent on every progress poll.
+		if j.RunOn == domain.RunOnLocal {
+			if last, ok, success, err := a.DB.RunStamps(j.ID); err == nil {
+				if last != nil {
+					j.LastRunAt, j.LastRunOK = last, ok
+				}
+				if success != nil {
+					j.LastSuccessAt = success
+				}
+			}
+		}
 		j.NextRunAt = nil
 		if j.Enabled && j.Schedule != "" && !j.Continuous {
 			if next, err := scheduler.NextRun(j.Schedule, now); err == nil && !next.IsZero() {
@@ -606,6 +623,9 @@ func (a *App) SaveSyncJob(job *domain.SyncJob) (*domain.SyncJob, error) {
 			if job.LastRunAt == nil && existing.LastRunAt != nil {
 				job.LastRunAt = existing.LastRunAt
 				job.LastRunOK = existing.LastRunOK
+			}
+			if job.LastSuccessAt == nil && existing.LastSuccessAt != nil {
+				job.LastSuccessAt = existing.LastSuccessAt
 			}
 			if job.CreatedAt.IsZero() {
 				job.CreatedAt = existing.CreatedAt

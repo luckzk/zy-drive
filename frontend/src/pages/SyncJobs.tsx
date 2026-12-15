@@ -25,6 +25,20 @@ import SyncCloudAnimation from '../components/SyncCloudAnimation'
 import SearchableSelect from '../components/SearchableSelect'
 import Segmented from '../components/Segmented'
 
+
+// lastRunLabel (v0.72.61): 列表/详情的运行戳记以执行端运行
+// 记录为准——进度轮询带回的 lastSuccessAt/lastRunAt 优先于
+// 桌面任务行（Agent 任务跑完桌面行不会自己更新，曾显示
+// 「还没跑过」）。有成功显示上次成功时间；没成功过显示
+// 上次运行；都没才还没跑过。
+function lastRunLabel(job: SyncJob, p?: JobProgress): string {
+  const success = p?.lastSuccessAt ?? job.lastSuccessAt ?? (p?.lastRunOk ? p.lastRunAt : job.lastRunOk ? job.lastRunAt : undefined)
+  if (success) return `上次成功 ${formatTime(success)}`
+  const last = p?.lastRunAt ?? job.lastRunAt
+  if (last) return `上次 ${formatTime(last)}${(p?.lastRunAt ? p.lastRunOk : job.lastRunOk) ? '成功' : '未成功'}`
+  return '还没跑过'
+}
+
 const LOCAL_ROOT: SideSel = { mountId: 'local', ref: 'local:///', label: '本地 /' }
 
 // The default exclude rules a NEW job starts with (v0.8.3): the
@@ -2868,7 +2882,7 @@ export default function SyncJobsPage({
                     </div>
                     <div className="sync-list-meta">
                       {j.continuous ? '持续同步' : `定时：${scheduleLabel(j.schedule)}`}
-                      {j.lastRunAt ? ` · 上次 ${formatTime(j.lastRunAt)}${j.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
+                      {` · ${lastRunLabel(j, p)}`}
                     </div>
                     {isJobRunning(j) && pct != null && (
                       <div className="run-bar run-bar-sm">
@@ -2941,7 +2955,7 @@ export default function SyncJobsPage({
                   </div>
                   <div className="job-meta">
                     {job.continuous ? '持续同步' : `定时：${scheduleLabel(job.schedule)}`}
-                    {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
+                    {` · ${lastRunLabel(job, agentProgress[job.id])}`}
                     {!job.continuous && job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
                   </div>
                   {job.continuous && (

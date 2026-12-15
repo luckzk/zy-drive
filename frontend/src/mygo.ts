@@ -873,6 +873,15 @@ export interface JobProgress {
   continuousPending?: number;
   continuousLastCheck?: string;
   continuousError?: string;
+  /**
+   * LastRun*\/LastSuccessAt (v0.72.61): run stamps derived
+   * from the executor's run records, so the desktop list can
+   * show 上次成功 even though its own job row never saw the
+   * Agent-side run finish. Older Agents leave them empty.
+   */
+  lastRunAt?: string;
+  lastRunOk?: boolean;
+  lastSuccessAt?: string;
   unavailable?: boolean;
   unavailableReason?: string;
   observedAt?: string;
@@ -2119,6 +2128,13 @@ export interface SyncJob {
   enabled: boolean;
   lastRunAt?: string;
   lastRunOk: boolean;
+  /**
+   * LastSuccessAt (v0.72.61): end time of the most recent
+   * completed run, for the list/detail "上次成功" stamp. The
+   * executor's run records are the truth; the desktop copy is
+   * corrected from the Agent on every progress poll.
+   */
+  lastSuccessAt?: string;
   nextRunAt?: string;
   createdAt: string;
   updatedAt: string;

@@ -99,9 +99,14 @@ type SyncJob struct {
 	Enabled    bool       `json:"enabled"`
 	LastRunAt  *time.Time `json:"lastRunAt,omitempty"`
 	LastRunOK  bool       `json:"lastRunOk"`
-	NextRunAt  *time.Time `json:"nextRunAt,omitempty"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	UpdatedAt  time.Time  `json:"updatedAt"`
+	// LastSuccessAt (v0.72.61): end time of the most recent
+	// completed run, for the list/detail "上次成功" stamp. The
+	// executor's run records are the truth; the desktop copy is
+	// corrected from the Agent on every progress poll.
+	LastSuccessAt *time.Time `json:"lastSuccessAt,omitempty"`
+	NextRunAt     *time.Time `json:"nextRunAt,omitempty"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	UpdatedAt     time.Time  `json:"updatedAt"`
 }
 
 // DeletesAllowed resolves the effective delete switch for this job:

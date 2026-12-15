@@ -611,6 +611,10 @@ var migrations = []string{
 		last_error TEXT NOT NULL DEFAULT '',
 		updated_at TEXT NOT NULL
 	)`,
+	// v75 (v0.72.61): last successful run stamp for the
+	// task list/detail ("上次成功"), corrected from the
+	// executor's run records.
+	`ALTER TABLE sync_jobs ADD COLUMN last_success_at TEXT`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

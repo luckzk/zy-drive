@@ -548,6 +548,14 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 	for _, j := range jobs {
 		job := j
 		if job.RunOn == domain.RunOnLocal {
+			fillLocalStamps := func(p *agentapi.JobProgress) {
+				if a.DB == nil {
+					return
+				}
+				if last, ok, success, err := a.DB.RunStamps(job.ID); err == nil {
+					p.LastRunAt, p.LastRunOK, p.LastSuccessAt = last, ok, success
+				}
+			}
 			// A local run in flight reports its live progress
 			// (v0.48.0: done/total/current + bytes/speed); a
 			// job with no live entry yet (plan still building
@@ -555,6 +563,7 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 			watching := a.continuous != nil && a.continuous.Watching(job.ID)
 			if p, ok := a.localProgressSnapshot(job.ID); ok {
 				a.ContinuousStatus(&p, job, watching)
+				fillLocalStamps(&p)
 				out = append(out, p)
 			} else if p, ok := a.latestPersistedDetail(job.ID); ok {
 				// Resident panel (v0.72.39): after an app
@@ -562,10 +571,12 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 				// Local jobs only — Agent jobs never replay a
 				// desktop-side copy (v0.72.43).
 				a.ContinuousStatus(&p, job, watching)
+				fillLocalStamps(&p)
 				out = append(out, p)
 			} else {
 				p := agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)}
 				a.ContinuousStatus(&p, job, watching)
+				fillLocalStamps(&p)
 				out = append(out, p)
 			}
 			continue
@@ -593,6 +604,12 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 			continue
 		}
 		p.JobID = job.ID
+		// v0.72.61: correct the desktop job row's run stamps
+		// from the Agent's records — the run finished over
+		// there, so this row otherwise says 还没跑过 forever.
+		if a.DB != nil && (p.LastRunAt != nil || p.LastSuccessAt != nil) {
+			_ = a.DB.SyncJobRunStamps(job.ID, p.LastRunAt, p.LastRunOK, p.LastSuccessAt)
+		}
 		p.Unavailable = false
 		p.UnavailableReason = ""
 		p.ObservedAt = time.Now().UTC()
