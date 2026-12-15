@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -98,12 +99,17 @@ func TestResumeAfterInterrupt(t *testing.T) {
 	// Attempt 2: no more failures. Only part 3 may be PUT.
 	mock.failPartPUTsAfter = 0
 	before := mock.partPUTCount()
-	node, err := p.UploadResumable(t.Context(), "big.bin", bytes.NewReader(content), size)
+	srcModTime := time.Date(2019, 6, 7, 8, 9, 10, 456_000_000, time.UTC)
+	node, err := p.UploadResumable(storage.WithUploadModTime(t.Context(), srcModTime), "big.bin", bytes.NewReader(content), size)
 	if err != nil {
 		t.Fatalf("UploadResumable attempt 2: %v", err)
 	}
 	if node.Size != size {
 		t.Fatalf("node.Size: got %d, want %d", node.Size, size)
+	}
+	// v0.72.56: the resumable register carries the source mtime.
+	if !node.ModTime.Equal(srcModTime) {
+		t.Fatalf("node.ModTime: got %v, want source mtime %v", node.ModTime, srcModTime)
 	}
 	if got := mock.partPUTCount() - before; got != 1 {
 		t.Fatalf("attempt 2 sent %d part PUTs, want 1 (only the missing part)", got)

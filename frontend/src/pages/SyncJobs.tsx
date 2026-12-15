@@ -624,13 +624,21 @@ function SyncJobEditor({
   const providerOf = (mountId: string) =>
     mountId === 'local' ? 'local' : mounts.find((m) => m.id === mountId)?.provider
   const crossProvider = crossMount && providerOf(src.mountId) !== providerOf(dst.mountId)
+  // v0.72.56：目标盘支持上传保留源修改时间时，跨盘大小+时间
+  // 对比成立（OneDrive/Google Drive/Dropbox/Box/pCloud/Drime/
+  // 本地）；不支持的目标（S3/R2、MEGA、天翼云盘）时间是上传
+  // 时间，跨盘自动仅大小并提醒。
+  const dstPreservesTime =
+    dst.mountId === 'local' ||
+    (mounts.find((m) => m.id === dst.mountId)?.caps.supportsPreserveModTime ?? false)
   const compareRisky =
-    crossMount && (compare === 'size+time' || (compare === 'checksum' && crossProvider))
+    crossMount &&
+    ((compare === 'size+time' && !dstPreservesTime) || (compare === 'checksum' && crossProvider))
   useEffect(() => {
     if (initial == null && !compareTouched) {
-      setCompare(crossMount ? 'size' : defaultCompare)
+      setCompare(crossMount && !dstPreservesTime ? 'size' : defaultCompare)
     }
-  }, [initial, compareTouched, crossMount, defaultCompare])
+  }, [initial, compareTouched, crossMount, dstPreservesTime, defaultCompare])
   // Per-job delete switch (v0.20.0, §20): null = follow the global
   // default, true/false override it for this job alone.
   const [deleteEnabled, setDeleteEnabled] = useState<boolean | null>(initial?.deleteEnabled ?? null)
@@ -1155,7 +1163,7 @@ function SyncJobEditor({
             />
             {compareRisky && (
               <div className="hint" style={{ marginTop: 6 }}>
-                源和目标是不同网盘：各盘的修改时间是各自的上传时间，永远对不上
+                目标网盘不支持上传保留源修改时间，它的修改时间是上传时间，和源端对不上
                 {compare === 'checksum' ? '，校验值算法也不同、会回退到大小 + 修改时间' : ''}
                 ，已传好的文件会被判成「待更新」每轮重复传。跨盘建议用「仅大小」。
                 <button
@@ -1173,7 +1181,12 @@ function SyncJobEditor({
             )}
             {!compareRisky && crossMount && compare === 'size' && initial == null && !compareTouched && (
               <div className="hint" style={{ marginTop: 6 }}>
-                源和目标是不同网盘，已自动用「仅大小」：各盘修改时间是各自的上传时间，用大小 + 修改时间会把已传文件判成待更新重复传。
+                目标网盘不支持上传保留源修改时间，已自动用「仅大小」：它的修改时间是上传时间，用大小 + 修改时间会把已传文件判成待更新重复传。
+              </div>
+            )}
+            {crossMount && dstPreservesTime && compare === 'size+time' && (
+              <div className="hint" style={{ marginTop: 6 }}>
+                目标网盘支持上传保留源修改时间，跨盘用「大小 + 修改时间」对比成立，不会重复传已传好的文件。
               </div>
             )}
           </div>
@@ -1590,7 +1603,7 @@ function RunTaskPanel({
     a === 'upload' ? '上传' : a === 'update' ? '更新' : a === 'delete' ? '删除' : a === 'conflict' ? '冲突' : a
   const settingsSummary = [
     directionLabel(job.direction),
-    `比较：${compareLabel(job.compare)}${job.srcMount !== job.dstMount && job.compare === 'size+time' ? '（跨盘易重复传，建议仅大小）' : ''}`,
+    `比较：${compareLabel(job.compare)}${job.srcMount !== job.dstMount && job.compare === 'size+time' && !(job.dstMount === 'local' || (mounts.find((m) => m.id === job.dstMount)?.caps.supportsPreserveModTime ?? false)) ? '（目标不支持保留修改时间，易重复传，建议仅大小）' : ''}`,
     `定时：${scheduleLabel(job.schedule)}`,
     `执行：${runOnLabel(job, agents)}`,
     job.deleteEnabled == null ? '删除：跟随全局' : job.deleteEnabled ? '删除：本任务允许' : '删除：本任务不删',

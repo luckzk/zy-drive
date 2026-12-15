@@ -193,6 +193,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,   // Dropbox uses temporary links instead
 		SupportsMount:           true,    // v0.19.0, FUSE P0
+		SupportsPreserveModTime: true,    // v0.72.56: client_modified on upload / session-finish commit; node() reads it back as ModTime
 		IDBased:                 false,   // path-based
 		MaxFileSize:             2 << 40, // 2 TiB per upload session: Dropbox raised the API session limit from 350 GiB to 2 TiB (staff announcement 2025-12-22); the API spec docstrings still say 350 GB, the 2 TiB figure is the newer word
 		MinPartSize:             chunkSize,
@@ -246,7 +247,15 @@ func (e dbxEntry) node() domain.Node {
 		n.Extra["dropboxId"] = e.ID
 		n.StableID = e.ID
 	}
-	for _, f := range []string{e.ServerModified, e.ClientModified} {
+	// ModTime prefers client_modified (v0.72.56): that is the
+	// source file's mtime — the value this driver now stamps
+	// on upload (storage.WithUploadModTime) and the Dropbox
+	// desktop client stamps on sync — so it is the time a
+	// size+time comparison against another mount must see.
+	// server_modified (when Dropbox last stored a change,
+	// i.e. upload time for a fresh upload) is only the
+	// fallback for entries carrying no client time.
+	for _, f := range []string{e.ClientModified, e.ServerModified} {
 		if t, err := time.Parse(time.RFC3339, f); err == nil {
 			n.ModTime = t
 			break
@@ -255,10 +264,9 @@ func (e dbxEntry) node() domain.Node {
 	// CreatedAt is deliberately NOT set from client_modified:
 	// that is the client's own mtime, not a creation time, and
 	// labelling it "创建时间" in the UI would be dishonest.
-	// Dropbox reports no creation time (server_modified is the
-	// last modification), so CreatedAt stays empty — "unknown",
-	// never invented. ModTime above already carries the best
-	// modification time available.
+	// Dropbox reports no creation time, so CreatedAt stays
+	// empty — "unknown", never invented. ModTime above
+	// already carries the source modification time.
 	if e.SharingInfo != nil {
 		n.Shared = true
 		// v0.72.10: read_only refines the share badge — a
@@ -565,6 +573,20 @@ func checkContentRange(v string, offset, length int64) error {
 	return nil
 }
 
+// uploadModTimeString formats the source mtime carried by ctx
+// (storage.WithUploadModTime) for the wire: UTC, second
+// precision — Dropbox timestamps are second-grained
+// ("%Y-%m-%dT%H:%M:%SZ") and the sync compare tolerates a
+// second. ok=false when no mtime was given — callers then
+// send exactly the request they sent before v0.72.56.
+func uploadModTimeString(ctx context.Context) (string, bool) {
+	t, ok := storage.UploadModTime(ctx)
+	if !ok {
+		return "", false
+	}
+	return t.UTC().Truncate(time.Second).Format(time.RFC3339), true
+}
+
 // Upload writes a file. Small files use one call; large or unknown-size
 // files use an upload session with 4 MiB chunks.
 func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
@@ -573,9 +595,15 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 		if err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
+		arg := map[string]any{"path": normRef(ref), "mode": "overwrite", "autorename": false}
+		// v0.72.56: client_modified stamps the source mtime;
+		// Dropbox reports it back as the entry's
+		// client_modified, which node() reads as ModTime.
+		if mt, ok := uploadModTimeString(ctx); ok {
+			arg["client_modified"] = mt
+		}
 		req, err := p.contentReq(ctx, http.MethodPost, "/2/files/upload",
-			map[string]any{"path": normRef(ref), "mode": "overwrite", "autorename": false},
-			bytes.NewReader(data))
+			arg, bytes.NewReader(data))
 		if err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
@@ -674,10 +702,21 @@ func (p *Provider) sessionFinish(ctx context.Context, ref, sessionID string, off
 	if chunk == nil {
 		chunk = []byte{}
 	}
+	commit := map[string]any{"path": normRef(ref), "mode": "overwrite", "autorename": false}
+	// v0.72.56: the commit info is where a session upload
+	// stamps client_modified — same field, same meaning as
+	// the single-call upload. This covers Upload's session
+	// path and UploadResumable alike (both finish here), and
+	// because the stamp happens at finish, even a session
+	// resumed from an earlier attempt gets the current
+	// source mtime.
+	if mt, ok := uploadModTimeString(ctx); ok {
+		commit["client_modified"] = mt
+	}
 	req, err := p.contentReq(ctx, http.MethodPost, "/2/files/upload_session/finish",
 		map[string]any{
 			"cursor": map[string]any{"session_id": sessionID, "offset": offset},
-			"commit": map[string]any{"path": normRef(ref), "mode": "overwrite", "autorename": false},
+			"commit": commit,
 		}, bytes.NewReader(chunk))
 	if err != nil {
 		return domain.Node{}, p.wrap("Upload", err)

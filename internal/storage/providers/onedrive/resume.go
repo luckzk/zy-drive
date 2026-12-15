@@ -124,7 +124,21 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 }
 
 // UploadResumable implements storage.ResumableUploader for
-// OneDrive. It uploads only the parts that are not already
+// OneDrive, stamping the source mtime from the context
+// (v0.72.56) on the finished item: a fresh session carries it
+// in the createUploadSession item, a resumed one may predate
+// it, so applyUploadModTime runs on every success (no-op when
+// the node already reads the source time back).
+func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
+	node, err := p.uploadResumable(ctx, ref, rs, size)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	return p.applyUploadModTime(ctx, node)
+}
+
+// uploadResumable is the resumable engine behind
+// UploadResumable. It uploads only the parts that are not already
 // confirmed on the server, resuming a persisted session when one
 // exists. Small files (<= 4 MiB), unknown sizes, and mounts
 // without a resume store fall back to plain Upload — resume is
@@ -134,7 +148,7 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 // up to 250 MB, but Graph's guidance draws the line at 4 MiB),
 // so it is legitimately different from the 5 MiB drivers — the
 // boundary is still "<= small" (see R8).
-func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
+func (p *Provider) uploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
 	if size < 0 || size <= simpleUploadLimit || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)
 	}

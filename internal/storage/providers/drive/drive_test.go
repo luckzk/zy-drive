@@ -80,6 +80,12 @@ type mockDrive struct {
 	// like a server that does not honour Range.
 	lastRange   string
 	ignoreRange bool
+	// v0.72.56 probes: the modifiedTime of every upload
+	// metadata (multipart part or resumable-session create,
+	// "" when absent) and of every files.update PATCH that
+	// carried one, in order.
+	uploadModified []string
+	patchModified  []string
 }
 
 func newMockDrive() *mockDrive {
@@ -346,6 +352,10 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 			if n, ok := meta["name"].(string); ok {
 				f.name = n
 			}
+			if mt, ok := meta["modifiedTime"].(string); ok {
+				f.modified = mt
+				m.patchModified = append(m.patchModified, mt)
+			}
 			if t, ok := meta["trashed"].(bool); ok {
 				f.trashed = t
 			}
@@ -384,6 +394,11 @@ func (m *mockDrive) handleUpload(w http.ResponseWriter, r *http.Request, existin
 		sid := m.nextID()
 		name, _ := meta["name"].(string)
 		f := &mockFile{id: existingID, name: name, mime: "application/octet-stream", modified: "2026-11-24T00:00:00Z"}
+		mt, _ := meta["modifiedTime"].(string)
+		m.uploadModified = append(m.uploadModified, mt)
+		if mt != "" {
+			f.modified = mt
+		}
 		if f.id == "" {
 			f.id = m.nextID()
 		}
@@ -423,6 +438,8 @@ func (m *mockDrive) handleUpload(w http.ResponseWriter, r *http.Request, existin
 		}
 	}
 	name, _ := meta["name"].(string)
+	modifiedTime, _ := meta["modifiedTime"].(string)
+	m.uploadModified = append(m.uploadModified, modifiedTime)
 	var f *mockFile
 	if existingID != "" {
 		f = m.files[existingID]
@@ -435,6 +452,9 @@ func (m *mockDrive) handleUpload(w http.ResponseWriter, r *http.Request, existin
 			f.parent, _ = parents[0].(string)
 		}
 		m.files[f.id] = f
+	}
+	if modifiedTime != "" {
+		f.modified = modifiedTime
 	}
 	writeJSON(w, m.fileJSON(f))
 }

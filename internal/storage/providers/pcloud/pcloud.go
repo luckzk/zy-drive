@@ -181,6 +181,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false, // getfilelink is the direct URL instead
+		SupportsPreserveModTime: true,  // v0.72.56: uploadfile mtime param (unix seconds); metadata.modified reads it back
 		IDBased:                 true,
 		MaxFileSize:             0, // no documented limit
 		MinPartSize:             0,
@@ -777,6 +778,11 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 		return domain.Node{}, err
 	}
 	uploadURL := fmt.Sprintf("%s/uploadfile?folderid=%d&nopartial=1", u, parentID)
+	// v0.72.56: preserve the source mtime via uploadfile's
+	// mtime param (unix seconds); absent = unchanged URL.
+	if t, ok := storage.UploadModTime(ctx); ok {
+		uploadURL += fmt.Sprintf("&mtime=%d", t.Unix())
+	}
 
 	var node domain.Node
 	if size >= 0 && size <= singleUploadLimit {

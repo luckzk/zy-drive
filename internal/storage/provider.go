@@ -17,6 +17,28 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage/upload"
 )
 
+type uploadModTimeKey struct{}
+
+// WithUploadModTime carries the source file's modification
+// time into Upload / UploadResumable (v0.72.56): drivers whose
+// Caps().SupportsPreserveModTime is true write it through the
+// provider's official field (OneDrive fileSystemInfo, Google
+// Drive modifiedTime, Dropbox client_modified, Box
+// content_modified_at, pCloud mtime, Drime lastModified,
+// local Chtimes); the rest ignore it. Zero time = unset.
+func WithUploadModTime(ctx context.Context, t time.Time) context.Context {
+	if t.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, uploadModTimeKey{}, t)
+}
+
+// UploadModTime reads the source mtime WithUploadModTime set.
+func UploadModTime(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(uploadModTimeKey{}).(time.Time)
+	return t, ok && !t.IsZero()
+}
+
 // ErrNotImplemented is returned by placeholder drivers (e.g. Dropbox in
 // V0.1) and by optional capabilities a driver does not support.
 var ErrNotImplemented = errors.New("storage: not implemented")

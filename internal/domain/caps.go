@@ -63,6 +63,14 @@ type Caps struct {
 	// Drive, Dropbox and OneDrive set it — the rest get the
 	// switch hidden, never greyed-out, per project rules).
 	SupportsMount bool `json:"supportsMount"`
+	// SupportsPreserveModTime (v0.72.56): upload can carry the
+	// source file's modification time and the provider reports
+	// it back as the file's ModTime, so size+time comparison
+	// across mounts is meaningful. False means the target's
+	// ModTime is its upload time (S3/R2, MEGA via go-mega,
+	// 天翼云盘) and cross-mount compare must fall back to
+	// size only. Evidence per provider: docs/sync-modes.md.
+	SupportsPreserveModTime bool `json:"supportsPreserveModTime"`
 
 	IDBased bool `json:"idBased"` // true for Drive / OneDrive
 

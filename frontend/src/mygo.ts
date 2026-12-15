@@ -334,6 +334,16 @@ export interface Caps {
    * switch hidden, never greyed-out, per project rules).
    */
   supportsMount: boolean;
+  /**
+   * SupportsPreserveModTime (v0.72.56): upload can carry the
+   * source file's modification time and the provider reports
+   * it back as the file's ModTime, so size+time comparison
+   * across mounts is meaningful. False means the target's
+   * ModTime is its upload time (S3/R2, MEGA via go-mega,
+   * 天翼云盘) and cross-mount compare must fall back to
+   * size only. Evidence per provider: docs/sync-modes.md.
+   */
+  supportsPreserveModTime: boolean;
   /** true for Drive / OneDrive */
   idBased: boolean;
   /** Limits, all explicit per driver — no global constants. */
@@ -1386,6 +1396,13 @@ export interface PlanItem {
    */
   dstSize?: number;
   dstModTime?: string;
+  /**
+   * SrcModTime is the flowing side's modification time
+   * (RFC3339, v0.72.56): the runner carries it into the
+   * upload so a destination that supports preserving mtime
+   * stamps the source time instead of the upload time.
+   */
+  srcModTime?: string;
 }
 
 /**

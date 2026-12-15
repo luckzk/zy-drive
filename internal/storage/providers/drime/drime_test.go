@@ -36,6 +36,9 @@ type mockEntry struct {
 	thumbURL  string
 	createdAt string
 	updatedAt string
+	// clientLastModified is the declared source mtime in ms
+	// (v0.72.56); nil = never declared.
+	clientLastModified *int64
 }
 
 type mockUpload struct {
@@ -76,6 +79,11 @@ type mockDrime struct {
 	// separate server (different host:port) so the test can prove
 	// the Bearer token does not leak onto the R2 hop.
 	redirectDownloadTo string
+	// lastSimpleLastModified / lastRegisterLastModified record
+	// the raw lastModified values the simple-upload form and
+	// the register body carried (""/nil = absent, v0.72.56).
+	lastSimpleLastModified   string
+	lastRegisterLastModified *int64
 }
 
 // partPUTCount returns how many presigned part PUTs the mock has
@@ -123,7 +131,7 @@ func (m *mockDrime) entryJSON(e *mockEntry) map[string]any {
 		"thumbnail_url":        e.thumbURL,
 		"created_at":           e.createdAt,
 		"updated_at":           e.updatedAt,
-		"client_last_modified": nil,
+		"client_last_modified": e.clientLastModified,
 	}
 }
 
@@ -427,6 +435,14 @@ func (m *mockDrime) handleSimpleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	e := m.addEntry(hdr.Filename, "file", parentID, data)
 	e.mime = mimeOf(hdr.Filename)
+	m.mu.Lock()
+	m.lastSimpleLastModified = r.FormValue("lastModified")
+	m.mu.Unlock()
+	if v := r.FormValue("lastModified"); v != "" {
+		if ms, err := strconv.ParseInt(v, 10, 64); err == nil {
+			e.clientLastModified = &ms
+		}
+	}
 	m.writeJSON(w, http.StatusCreated, map[string]any{"fileEntry": m.entryJSON(e), "status": "success"})
 }
 
@@ -621,10 +637,11 @@ func (m *mockDrime) handleUploadedParts(w http.ResponseWriter, r *http.Request) 
 
 func (m *mockDrime) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Filename   string `json:"filename"`
-		Size       int64  `json:"size"`
-		ClientName string `json:"clientName"`
-		ParentID   *int64 `json:"parentId"`
+		Filename     string `json:"filename"`
+		Size         int64  `json:"size"`
+		ClientName   string `json:"clientName"`
+		ParentID     *int64 `json:"parentId"`
+		LastModified *int64 `json:"lastModified"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		m.writeErr(w, http.StatusBadRequest, "bad body")
@@ -656,6 +673,8 @@ func (m *mockDrime) handleRegister(w http.ResponseWriter, r *http.Request) {
 	m.nextID++
 	e.id = m.nextID
 	e.mime = mimeOf(e.name)
+	e.clientLastModified = body.LastModified
+	m.lastRegisterLastModified = body.LastModified
 	m.entries[e.id] = e
 	m.writeJSON(w, http.StatusOK, map[string]any{"fileEntry": m.entryJSON(e), "status": "success"})
 }
@@ -1349,7 +1368,7 @@ func TestCaps(t *testing.T) {
 	p, srv := newTestProvider(t, mock)
 	defer srv.Close()
 	caps := p.Caps()
-	if !caps.IDBased || !caps.SupportsSearch || !caps.SupportsShare || !caps.SupportsThumbnail {
+	if !caps.IDBased || !caps.SupportsSearch || !caps.SupportsShare || !caps.SupportsThumbnail || !caps.SupportsPreserveModTime {
 		t.Fatalf("Caps missing Drime features: %+v", caps)
 	}
 	if caps.SupportsVersions || caps.SupportsDelta || caps.SupportsServerSideCopy {
@@ -1455,5 +1474,60 @@ func TestListWorkspacesBadToken(t *testing.T) {
 func TestListWorkspacesEmptyToken(t *testing.T) {
 	if _, err := ListWorkspaces(t.Context(), "", ""); err == nil {
 		t.Fatal("empty token must fail before any request")
+	}
+}
+
+// TestDrimeUploadPreservesModTime (v0.72.56): a source mtime in
+// the context rides lastModified (ms since epoch) on BOTH the
+// simple-upload form and the multipart register body, and node
+// ModTime reads client_last_modified back ahead of updated_at
+// (the mock's updated_at stays fixed, so an equal ModTime can
+// only come from the declared client time — milliseconds and
+// all). No mtime in context = no field, ModTime = updated_at.
+func TestDrimeUploadPreservesModTime(t *testing.T) {
+	mock := newMockDrime()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	if !p.Caps().SupportsPreserveModTime {
+		t.Fatal("Caps must claim SupportsPreserveModTime")
+	}
+	src := time.Date(2020, 1, 2, 3, 4, 5, 123_000_000, time.UTC)
+	ctx := storage.WithUploadModTime(t.Context(), src)
+	node, err := p.Upload(ctx, "old.txt", strings.NewReader("hello"), 5)
+	if err != nil {
+		t.Fatalf("Upload simple: %v", err)
+	}
+	if want := strconv.FormatInt(src.UnixMilli(), 10); mock.lastSimpleLastModified != want {
+		t.Fatalf("simple lastModified: got %q, want %q (ms)", mock.lastSimpleLastModified, want)
+	}
+	if !node.ModTime.Equal(src) {
+		t.Fatalf("simple node.ModTime: got %v, want %v", node.ModTime, src)
+	}
+	if st, err := p.Stat(t.Context(), "old.txt"); err != nil || !st.ModTime.Equal(src) {
+		t.Fatalf("Stat ModTime: got %v (err %v), want %v", st.ModTime, err, src)
+	}
+	// Multipart path: the register body carries the same field.
+	size := int64(singleUploadLimit) + 123
+	node, err = p.Upload(ctx, "big.bin", bytes.NewReader(make([]byte, size)), size)
+	if err != nil {
+		t.Fatalf("Upload multipart: %v", err)
+	}
+	if mock.lastRegisterLastModified == nil || *mock.lastRegisterLastModified != src.UnixMilli() {
+		t.Fatalf("register lastModified: got %v, want %d (ms)", mock.lastRegisterLastModified, src.UnixMilli())
+	}
+	if !node.ModTime.Equal(src) {
+		t.Fatalf("multipart node.ModTime: got %v, want %v", node.ModTime, src)
+	}
+	// Without a source mtime nothing is declared.
+	node, err = p.Upload(t.Context(), "plain.txt", strings.NewReader("x"), 1)
+	if err != nil {
+		t.Fatalf("Upload plain: %v", err)
+	}
+	if mock.lastSimpleLastModified != "" {
+		t.Fatalf("simple lastModified without source mtime: got %q, want absent", mock.lastSimpleLastModified)
+	}
+	want := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if !node.ModTime.Equal(want) {
+		t.Fatalf("plain node.ModTime: got %v, want updated_at %v", node.ModTime, want)
 	}
 }

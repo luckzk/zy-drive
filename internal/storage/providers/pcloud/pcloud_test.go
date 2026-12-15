@@ -74,6 +74,9 @@ type mockPcloud struct {
 	// must reject the response instead of streaming byte 0.
 	seenRange   string
 	ignoreRange bool
+	// lastUploadMtime is the mtime query param of the last
+	// /uploadfile call ("" = absent, v0.72.56).
+	lastUploadMtime string
 }
 
 func newMockPcloud() *mockPcloud {
@@ -383,6 +386,15 @@ func (m *mockPcloud) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e := m.addEntry(name, false, folderID, content)
+	m.mu.Lock()
+	m.lastUploadMtime = r.URL.Query().Get("mtime")
+	mtime := m.lastUploadMtime
+	m.mu.Unlock()
+	if mtime != "" {
+		if sec, err := strconv.ParseInt(mtime, 10, 64); err == nil {
+			e.modified = time.Unix(sec, 0).UTC().Format(time.RFC3339)
+		}
+	}
 	m.writeJSON(w, map[string]any{
 		"result":   0,
 		"metadata": []map[string]any{m.metaJSON(e)},
@@ -1388,5 +1400,44 @@ func TestParseModified(t *testing.T) {
 		if got := parseModified(c.in); !got.Equal(c.want) {
 			t.Fatalf("parseModified(%q): got %v, want %v", c.in, got, c.want)
 		}
+	}
+}
+
+// TestPcloudUploadPreservesModTime (v0.72.56): a source mtime
+// in the context rides uploadfile's mtime param (unix seconds)
+// and metadata.modified reads it back as node ModTime. No
+// mtime in context = no param, ModTime = the server's modified.
+func TestPcloudUploadPreservesModTime(t *testing.T) {
+	mock := newMockPcloud()
+	p, srv := newTestProvider(t, mock)
+	defer srv.Close()
+	if !p.Caps().SupportsPreserveModTime {
+		t.Fatal("Caps must claim SupportsPreserveModTime")
+	}
+	src := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	ctx := storage.WithUploadModTime(t.Context(), src)
+	node, err := p.Upload(ctx, "old.txt", strings.NewReader("hello"), 5)
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if want := strconv.FormatInt(src.Unix(), 10); mock.lastUploadMtime != want {
+		t.Fatalf("mtime param: got %q, want %q (unix seconds)", mock.lastUploadMtime, want)
+	}
+	if !node.ModTime.Equal(src) {
+		t.Fatalf("node.ModTime: got %v, want %v", node.ModTime, src)
+	}
+	if st, err := p.Stat(t.Context(), "old.txt"); err != nil || !st.ModTime.Equal(src) {
+		t.Fatalf("Stat ModTime: got %v (err %v), want %v", st.ModTime, err, src)
+	}
+	node, err = p.Upload(t.Context(), "plain.txt", strings.NewReader("x"), 1)
+	if err != nil {
+		t.Fatalf("Upload plain: %v", err)
+	}
+	if mock.lastUploadMtime != "" {
+		t.Fatalf("mtime param without source mtime: got %q, want absent", mock.lastUploadMtime)
+	}
+	want := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if !node.ModTime.Equal(want) {
+		t.Fatalf("plain node.ModTime: got %v, want modified %v", node.ModTime, want)
 	}
 }

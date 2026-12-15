@@ -356,6 +356,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false, // @microsoft.graph.downloadUrl is preview-internal via DirectURLer: short-lived, but Graph reports no expiry for it, so it cannot back the user-facing PresignedURL (which must show a real expiry)
 		SupportsMount:           true,  // v0.19.0, FUSE P0
+		SupportsPreserveModTime: true,  // v0.72.56: fileSystemInfo.lastModifiedDateTime (session item / PATCH after simple PUT); node() prefers it over the server lastModifiedDateTime
 		IDBased:                 true,
 		MaxFileSize:             maxFileSize,
 		MinPartSize:             chunkSize,
@@ -367,7 +368,7 @@ func (p *Provider) Caps() domain.Caps {
 
 // --- wire types ---
 
-const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,webUrl,shared"
+const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,fileSystemInfo,webUrl,shared"
 
 type driveItem struct {
 	ID   string `json:"id"`
@@ -387,11 +388,20 @@ type driveItem struct {
 		ID   string `json:"id"`
 		Path string `json:"path"`
 	} `json:"parentReference"`
-	CreatedDateTime      string    `json:"createdDateTime"`
-	LastModifiedDateTime string    `json:"lastModifiedDateTime"`
-	WebURL               string    `json:"webUrl"`
-	DownloadURL          string    `json:"@microsoft.graph.downloadUrl"`
-	Deleted              *struct{} `json:"deleted,omitempty"`
+	CreatedDateTime      string `json:"createdDateTime"`
+	LastModifiedDateTime string `json:"lastModifiedDateTime"`
+	// FileSystemInfo carries the client-side timestamps
+	// (v0.72.56): lastModifiedDateTime here is the source
+	// file's mtime the uploading client stamped, while the
+	// top-level LastModifiedDateTime is when the server last
+	// changed the item. node() prefers this one so a
+	// preserved mtime reads back as ModTime.
+	FileSystemInfo *struct {
+		LastModifiedDateTime string `json:"lastModifiedDateTime"`
+	} `json:"fileSystemInfo,omitempty"`
+	WebURL      string    `json:"webUrl"`
+	DownloadURL string    `json:"@microsoft.graph.downloadUrl"`
+	Deleted     *struct{} `json:"deleted,omitempty"`
 	// Shared is the shared facet: present only when the item is
 	// shared (its absence means "not shared", per Graph docs).
 	Shared *struct {
@@ -431,7 +441,16 @@ func (it driveItem) node(displayPath string) domain.Node {
 		}
 		n.Extra["removed"] = "true"
 	}
-	if t, err := time.Parse(time.RFC3339, it.LastModifiedDateTime); err == nil {
+	// ModTime prefers fileSystemInfo.lastModifiedDateTime
+	// (v0.72.56): that is the preserved source mtime. The
+	// top-level lastModifiedDateTime is the server's own
+	// change time (upload time for a fresh upload) and is
+	// only the fallback for items no client stamped.
+	modTime := it.LastModifiedDateTime
+	if it.FileSystemInfo != nil && it.FileSystemInfo.LastModifiedDateTime != "" {
+		modTime = it.FileSystemInfo.LastModifiedDateTime
+	}
+	if t, err := time.Parse(time.RFC3339, modTime); err == nil {
 		n.ModTime = t
 	} else if t, err := time.Parse(time.RFC3339, it.CreatedDateTime); err == nil {
 		n.ModTime = t
@@ -948,12 +967,29 @@ func checkContentRange(v string, offset, length int64) error {
 	return nil
 }
 
-// Upload writes a file. Up to 4 MiB it is one PUT /content; larger
+// Upload writes a file and then stamps the source mtime from
+// the context (storage.WithUploadModTime, v0.72.56) when the
+// upload itself did not already carry it: the session path
+// sends fileSystemInfo in the createUploadSession item, but a
+// simple PUT /content has nowhere to put metadata, and a
+// resumed or 409-recovered session may have been created
+// without it — applyUploadModTime PATCHes those, and is a
+// no-op when the returned node already reads the source time
+// back (or no mtime was given).
+func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
+	node, err := p.upload(ctx, ref, r, size)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	return p.applyUploadModTime(ctx, node)
+}
+
+// upload writes a file. Up to 4 MiB it is one PUT /content; larger
 // (or unknown-size, once spooled) it is an upload session with
 // 5 MiB chunks. Unknown size is buffered up to 4 MiB in memory;
 // beyond that it is spooled to a temp file so the session gets an
 // exact total.
-func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
+func (p *Provider) upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
 	if err := checkPath(ref); err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
 	}
@@ -1106,12 +1142,19 @@ func (p *Provider) sessionUpload(ctx context.Context, ref, parentID, name string
 // unparsable expirationDateTime is ignored (nil expiry = no
 // known expiry), never a reason to fail the create.
 func (p *Provider) createUploadSession(ctx context.Context, parentID, name string) (uploadURL string, expiresAt *time.Time, rawExpiry string, err error) {
-	body := map[string]any{
-		"item": map[string]any{
-			"@microsoft.graph.conflictBehavior": "replace",
-			"name":                              name,
-		},
+	item := map[string]any{
+		"@microsoft.graph.conflictBehavior": "replace",
+		"name":                              name,
 	}
+	// v0.72.56: stamp the source mtime on the item the session
+	// will create, so the finished file's
+	// fileSystemInfo.lastModifiedDateTime is the source time,
+	// not the upload time. Absent mtime = field absent,
+	// exactly the pre-v0.72.56 request.
+	if mt, ok := uploadModTimeString(ctx); ok {
+		item["fileSystemInfo"] = map[string]any{"lastModifiedDateTime": mt}
+	}
+	body := map[string]any{"item": item}
 	u := p.apiBase + "/me/drive/items/" + url.PathEscape(parentID) + ":/" +
 		url.PathEscape(name) + ":/createUploadSession"
 	var session struct {
@@ -1131,6 +1174,56 @@ func (p *Provider) createUploadSession(ctx context.Context, parentID, name strin
 		}
 	}
 	return session.UploadURL, expiresAt, rawExpiry, nil
+}
+
+// uploadModTimeString formats the source mtime carried by ctx
+// (storage.WithUploadModTime) for the wire: UTC, second
+// precision (the sync compare tolerates a second, and Graph
+// timestamps are second-grained in practice). ok=false when
+// no mtime was given — callers then send exactly the request
+// they sent before v0.72.56.
+func uploadModTimeString(ctx context.Context) (string, bool) {
+	t, ok := storage.UploadModTime(ctx)
+	if !ok {
+		return "", false
+	}
+	return t.UTC().Truncate(time.Second).Format(time.RFC3339), true
+}
+
+// applyUploadModTime PATCHes fileSystemInfo.lastModifiedDateTime
+// onto a just-uploaded item when the node does not already
+// read the source mtime back (v0.72.56): the simple-PUT path
+// (no metadata slot), a session created before the mtime was
+// known (resumed across the upgrade), or a 409-recovered file
+// another client uploaded. A PATCH failure fails the upload:
+// reporting success with the upload time stamped would make
+// every later size+time comparison re-upload the file
+// silently, where an error at least surfaces.
+func (p *Provider) applyUploadModTime(ctx context.Context, node domain.Node) (domain.Node, error) {
+	t, ok := storage.UploadModTime(ctx)
+	if !ok {
+		return node, nil
+	}
+	want := t.UTC().Truncate(time.Second)
+	if node.ModTime.UTC().Truncate(time.Second).Equal(want) {
+		return node, nil
+	}
+	id := node.Extra["onedriveId"]
+	if id == "" {
+		return domain.Node{}, p.wrap("Upload", fmt.Errorf("onedrive: uploaded item has no id, cannot stamp the source modification time"))
+	}
+	body := map[string]any{
+		"fileSystemInfo": map[string]any{
+			"lastModifiedDateTime": want.Format(time.RFC3339),
+		},
+	}
+	var it driveItem
+	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id)
+	if err := p.doJSON(ctx, "Upload", http.MethodPatch, u, body, &it); err != nil {
+		return domain.Node{}, err
+	}
+	node.ModTime = want
+	return node, nil
 }
 
 func (p *Provider) sessionUploadAttempt(ctx context.Context, ref, parentID, name string, r io.Reader, size int64, restarts int) (domain.Node, error) {

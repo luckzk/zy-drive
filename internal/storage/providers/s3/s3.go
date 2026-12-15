@@ -165,6 +165,13 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsStorageClass:    true,
 		SupportsPresignedURL:    true,
 		SupportsImageHost:       true, // v0.72.26: direct link = public domain + key; needs the domain filled in the mount edit (ImageHostReady says so when missing)
+		// SupportsPreserveModTime stays false (v0.72.56): S3/R2
+		// LastModified is a server-assigned system field —
+		// PutObject/CopyObject take no parameter to set it, and
+		// user metadata (x-amz-meta-*) is never reported back as
+		// ModTime — so an uploaded object's ModTime is its
+		// upload time.
+		SupportsPreserveModTime: false,
 		IDBased:                 false,
 		MaxFileSize:             maxFileSize,
 		MinPartSize:             minPartSize,

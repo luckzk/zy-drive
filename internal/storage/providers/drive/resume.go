@@ -408,14 +408,28 @@ func (p *Provider) ResumeState(ctx context.Context, ref string, size int64) (int
 	return s.DoneBytes(), nil
 }
 
-// UploadResumable implements storage.ResumableUploader for Drive.
-// It uploads only the parts that are not already confirmed on the
+// UploadResumable implements storage.ResumableUploader for
+// Drive, stamping the source mtime from the context
+// (v0.72.56): a fresh session carries modifiedTime in its
+// metadata, a resumed one may predate it, so
+// applyUploadModTime runs on every success (no-op when the
+// node already reads the source time back).
+func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
+	node, err := p.uploadResumablePersisted(ctx, ref, rs, size)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	return p.applyUploadModTime(ctx, node)
+}
+
+// uploadResumablePersisted is the persisted-session engine
+// behind UploadResumable. It uploads only the parts that are not already confirmed on the
 // server, resuming a persisted session when one exists. Small
 // files (<= 5 MiB), unknown sizes, and mounts without a resume
 // store fall back to plain Upload — resume is only meaningful for
 // large files from a seekable source with a store to remember them
 // in.
-func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
+func (p *Provider) uploadResumablePersisted(ctx context.Context, ref string, rs storage.SeekableSource, size int64) (domain.Node, error) {
 	ref = cleanRef(ref)
 	if size < 0 || size <= multipartLimit || p.store == nil || p.mountID == "" {
 		return p.Upload(ctx, ref, rs, size)

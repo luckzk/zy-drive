@@ -258,6 +258,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
 		SupportsMount:           true, // v0.19.0, FUSE P0
+		SupportsPreserveModTime: true, // v0.72.56: metadata modifiedTime on create/update/resumable-session; node() already reads modifiedTime as ModTime
 		IDBased:                 true,
 		MaxFileSize:             5 << 40, // 5 TB
 		MinPartSize:             chunkSize,
@@ -664,8 +665,23 @@ func checkContentRange(v string, offset, length int64) error {
 	return nil
 }
 
-// Upload writes a file (create or overwrite by name in the parent).
+// Upload writes a file (create or overwrite by name in the
+// parent), stamping the source mtime from the context
+// (storage.WithUploadModTime, v0.72.56) as metadata
+// modifiedTime: both the multipart and the resumable-session
+// metadata carry it, and applyUploadModTime PATCHes the rare
+// completion that did not (a session created before the mtime
+// was known). No mtime in ctx = the pre-v0.72.56 requests,
+// byte for byte.
 func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
+	node, err := p.upload(ctx, ref, r, size)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	return p.applyUploadModTime(ctx, node)
+}
+
+func (p *Provider) upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
 	ref = cleanRef(ref)
 	name := path.Base(ref)
 	parentRef := path.Dir(ref)
@@ -702,12 +718,71 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 	return f.node(ref), nil
 }
 
+// uploadModTimeString formats the source mtime carried by ctx
+// (storage.WithUploadModTime) for the wire: UTC, second
+// precision (the sync compare tolerates a second). ok=false
+// when no mtime was given — callers then send exactly the
+// request they sent before v0.72.56.
+func uploadModTimeString(ctx context.Context) (string, bool) {
+	t, ok := storage.UploadModTime(ctx)
+	if !ok {
+		return "", false
+	}
+	return t.UTC().Truncate(time.Second).Format(time.RFC3339), true
+}
+
+// applyUploadModTime PATCHes metadata modifiedTime onto a
+// just-uploaded file when the node does not already read the
+// source mtime back (v0.72.56): a resumable session created
+// before the mtime was known (resumed across the upgrade, or
+// its completion response was lost and the file was read
+// back). Fresh uploads carry modifiedTime in their metadata
+// and skip this. A PATCH failure fails the upload: reporting
+// success with the upload time stamped would make every
+// later size+time comparison re-upload the file silently,
+// where an error at least surfaces. node.Ref is the file ID
+// in this driver.
+func (p *Provider) applyUploadModTime(ctx context.Context, node domain.Node) (domain.Node, error) {
+	t, ok := storage.UploadModTime(ctx)
+	if !ok {
+		return node, nil
+	}
+	want := t.UTC().Truncate(time.Second)
+	if node.ModTime.UTC().Truncate(time.Second).Equal(want) {
+		return node, nil
+	}
+	if node.Ref == "" {
+		return domain.Node{}, p.wrap("Upload", fmt.Errorf("drive: uploaded file has no id, cannot stamp the source modification time"))
+	}
+	meta, _ := json.Marshal(map[string]any{"modifiedTime": want.Format(time.RFC3339)})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch,
+		p.apiBase+"/drive/v3/files/"+url.PathEscape(node.Ref)+"?fields="+url.QueryEscape(fileFields),
+		bytes.NewReader(meta))
+	if err != nil {
+		return domain.Node{}, p.wrap("Upload", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.do(ctx, "Upload", req)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	resp.Body.Close()
+	node.ModTime = want
+	return node, nil
+}
+
 func (p *Provider) uploadMultipart(ctx context.Context, parentID, name, existingID string, data []byte) (driveFile, error) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	meta := map[string]any{"name": name}
 	if existingID == "" {
 		meta["parents"] = []string{parentID}
+	}
+	// v0.72.56: modifiedTime is writable file metadata on
+	// both create (POST) and update (PATCH) — the finished
+	// file reads the source mtime back as ModTime.
+	if mt, ok := uploadModTimeString(ctx); ok {
+		meta["modifiedTime"] = mt
 	}
 	metaJSON, _ := json.Marshal(meta)
 	h := make(textproto.MIMEHeader)
@@ -767,6 +842,12 @@ func (p *Provider) createResumableSession(ctx context.Context, parentID, name, e
 	meta := map[string]any{"name": name}
 	if existingID == "" {
 		meta["parents"] = []string{parentID}
+	}
+	// v0.72.56: the session metadata is the file metadata the
+	// completed upload lands with — modifiedTime here stamps
+	// the source mtime on create and update alike.
+	if mt, ok := uploadModTimeString(ctx); ok {
+		meta["modifiedTime"] = mt
 	}
 	metaJSON, _ := json.Marshal(meta)
 	var u string

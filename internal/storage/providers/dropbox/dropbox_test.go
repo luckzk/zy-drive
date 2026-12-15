@@ -112,10 +112,18 @@ type mockFS struct {
 	// a server that does not honour Range.
 	lastRange   string
 	ignoreRange bool
+	// v0.72.56: clientModified is the client_modified stamped
+	// per path by an upload/finish commit (absent = the
+	// entryJSON default); uploadClientModified /
+	// finishClientModified record every such stamp in order
+	// ("" when the request carried none).
+	clientModified       map[string]string
+	uploadClientModified []string
+	finishClientModified []string
 }
 
 func newMockFS() *mockFS {
-	return &mockFS{dirs: map[string]bool{"": true}, files: map[string][]byte{}, revisions: map[string][]mockRev{}, shared: map[string]string{}, sessions: map[string]*mockSession{}}
+	return &mockFS{dirs: map[string]bool{"": true}, files: map[string][]byte{}, revisions: map[string][]mockRev{}, shared: map[string]string{}, sessions: map[string]*mockSession{}, clientModified: map[string]string{}}
 }
 
 // truncateSession cuts a server-side session's accepted bytes
@@ -181,9 +189,13 @@ func (m *mockFS) entryJSON(p string) map[string]any {
 	}
 	data := m.files[p]
 	name := p[strings.LastIndex(p, "/")+1:]
+	clientModified := m.clientModified[p]
+	if clientModified == "" {
+		clientModified = "2026-11-20T00:00:00Z"
+	}
 	return map[string]any{".tag": "file", "name": name, "path_display": p, "path_lower": strings.ToLower(p), "id": "id:" + p,
 		"size": len(data), "content_hash": contentHash(data), "server_modified": "2026-11-24T00:00:00Z",
-		"client_modified": "2026-11-20T00:00:00Z",
+		"client_modified": clientModified,
 		"sharing_info":    map[string]any{"read_only": true, "parent_shared_folder_id": "shared-folder-id"}}
 }
 
@@ -311,6 +323,8 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		if data, ok := m.files[from]; ok {
 			delete(m.files, from)
 			m.files[to] = data
+			m.clientModified[to] = m.clientModified[from]
+			delete(m.clientModified, from)
 			writeJSON(w, map[string]any{"metadata": m.entryJSON(to)})
 			return
 		}
@@ -394,6 +408,7 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		to, _ := arg["to_path"].(string)
 		if data, ok := m.files[from]; ok {
 			m.files[to] = data
+			m.clientModified[to] = m.clientModified[from]
 			m.dirs[m.parent(to)] = true
 			writeJSON(w, map[string]any{"metadata": m.entryJSON(to)})
 			return
@@ -416,8 +431,15 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "path/not_found/")
 	case "/2/files/upload":
 		data, _ := io.ReadAll(r.Body)
+		cm, _ := arg["client_modified"].(string)
+		m.uploadClientModified = append(m.uploadClientModified, cm)
 		m.pushRevision(pth)
 		m.files[pth] = data
+		if cm != "" {
+			m.clientModified[pth] = cm
+		} else {
+			delete(m.clientModified, pth)
+		}
 		m.dirs[m.parent(pth)] = true
 		writeJSON(w, m.entryJSON(pth))
 	case "/2/files/upload_session/start":
@@ -466,6 +488,15 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		m.finishCalls++
 		commit, _ := arg["commit"].(map[string]any)
 		cp, _ := commit["path"].(string)
+		cm, _ := commit["client_modified"].(string)
+		m.finishClientModified = append(m.finishClientModified, cm)
+		stampClientModified := func() {
+			if cm != "" {
+				m.clientModified[cp] = cm
+			} else {
+				delete(m.clientModified, cp)
+			}
+		}
 		cursor, _ := arg["cursor"].(map[string]any)
 		sid, _ := cursor["session_id"].(string)
 		off, _ := cursor["offset"].(float64)
@@ -487,6 +518,7 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 			data := append(append([]byte{}, s.data...), body...)
 			m.pushRevision(cp)
 			m.files[cp] = data
+			stampClientModified()
 			m.dirs[m.parent(cp)] = true
 			s.closed = true
 			w.WriteHeader(http.StatusInternalServerError)
@@ -513,6 +545,7 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		data := append(append([]byte{}, s.data...), body...)
 		m.pushRevision(cp)
 		m.files[cp] = data
+		stampClientModified()
 		m.dirs[m.parent(cp)] = true
 		s.closed = true
 		writeJSON(w, m.entryJSON(cp))
@@ -760,12 +793,14 @@ func TestDropboxSearchShareThumbnail(t *testing.T) {
 	// v0.25.0: Dropbox reports no creation time — client_modified
 	// is a client mtime, not a creation time, so CreatedAt stays
 	// empty instead of mislabelling it; sharing_info marks the
-	// file shared, and ModTime carries server_modified.
+	// file shared. ModTime carries client_modified (v0.72.56:
+	// the preserved source mtime), not server_modified (the
+	// upload time) — the mock reports 2026-11-20 / 2026-11-24.
 	if found[0].CreatedAt != "" {
 		t.Fatalf("Search node CreatedAt: got %q, want empty (Dropbox reports no creation time)", found[0].CreatedAt)
 	}
-	if found[0].ModTime.Format("2006-01-02T15:04:05Z") != "2026-11-24T00:00:00Z" {
-		t.Fatalf("Search node ModTime: got %v, want server_modified 2026-11-24T00:00:00Z", found[0].ModTime)
+	if found[0].ModTime.Format("2006-01-02T15:04:05Z") != "2026-11-20T00:00:00Z" {
+		t.Fatalf("Search node ModTime: got %v, want client_modified 2026-11-20T00:00:00Z", found[0].ModTime)
 	}
 	if !found[0].Shared {
 		t.Fatalf("Search node Shared: got false, want true")

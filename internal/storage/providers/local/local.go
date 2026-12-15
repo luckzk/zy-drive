@@ -61,6 +61,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
+		SupportsPreserveModTime: true, // v0.72.56: Upload Chtimes the written file to the source mtime from the ctx
 		IDBased:                 false,
 		MaxFileSize:             0, // filesystem limit
 		MinPartSize:             0,
@@ -205,6 +206,10 @@ func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length
 }
 
 // Upload writes a file, creating parent directories as needed.
+// When the ctx carries a source mtime (storage.WithUploadModTime,
+// v0.72.56) the written file is Chtimes'd to it, so a copy/sync
+// into a local folder keeps the source modification time instead
+// of stamping the upload time.
 func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
 	full, err := p.resolve(ref)
 	if err != nil {
@@ -223,6 +228,11 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 	}
 	if err := f.Close(); err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
+	}
+	if t, ok := storage.UploadModTime(ctx); ok {
+		if err := os.Chtimes(full, t, t); err != nil {
+			return domain.Node{}, p.wrap("Upload", err)
+		}
 	}
 	return p.Stat(ctx, ref)
 }

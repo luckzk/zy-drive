@@ -2030,7 +2030,7 @@ export default function SettingsPage({
           <>
             <Row
               title="默认比较方式"
-              desc="新建任务源和目标是不同网盘时自动用「仅大小」：各盘修改时间是各自的上传时间，用大小 + 修改时间会把已传文件判成待更新重复传。任务里可手动改回。"
+              desc="目标网盘支持上传保留源修改时间时（OneDrive/Google Drive/Dropbox/Box/pCloud/Drime/本地），跨盘大小 + 修改时间对比成立；不支持的（S3/R2、MEGA、天翼云盘）新建跨盘任务自动用「仅大小」。任务里可手动改。"
               control={
                 <Segmented
                   ariaLabel="默认比较方式"

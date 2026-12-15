@@ -4,8 +4,11 @@ package local
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/contracttest"
@@ -114,5 +117,44 @@ func TestLocalQuotaIsDiskSpace(t *testing.T) {
 	}
 	if used < 0 || used > total {
 		t.Fatalf("Quota: used=%d outside [0, total=%d]", used, total)
+	}
+}
+
+// TestLocalUploadPreservesModTime (v0.72.56): an Upload whose ctx
+// carries the source mtime lands with that mtime on disk (and in
+// the returned node); without one the file keeps its write time.
+func TestLocalUploadPreservesModTime(t *testing.T) {
+	dir := t.TempDir()
+	p, err := New(storage.Config{Extra: map[string]string{"root": dir}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !p.Caps().SupportsPreserveModTime {
+		t.Fatal("local Caps must declare SupportsPreserveModTime")
+	}
+	src := time.Date(2020, 3, 4, 5, 6, 7, 0, time.UTC)
+	ctx := storage.WithUploadModTime(context.Background(), src)
+	node, err := p.Upload(ctx, "sub/old.txt", strings.NewReader("x"), 1)
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if !node.ModTime.Equal(src) {
+		t.Fatalf("returned node ModTime = %v, want source %v", node.ModTime, src)
+	}
+	info, err := os.Stat(filepath.Join(dir, "sub", "old.txt"))
+	if err != nil {
+		t.Fatalf("Stat on disk: %v", err)
+	}
+	if !info.ModTime().Equal(src) {
+		t.Fatalf("on-disk mtime = %v, want source %v", info.ModTime(), src)
+	}
+	// No mtime in ctx: untouched, i.e. the write time (not src).
+	before := time.Now().Add(-time.Minute)
+	node, err = p.Upload(context.Background(), "fresh.txt", strings.NewReader("y"), 1)
+	if err != nil {
+		t.Fatalf("Upload without mtime: %v", err)
+	}
+	if node.ModTime.Before(before) {
+		t.Fatalf("upload without source mtime must keep write time, got %v", node.ModTime)
 	}
 }

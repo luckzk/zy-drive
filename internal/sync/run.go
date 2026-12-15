@@ -498,7 +498,7 @@ func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src
 	var err error
 	switch item.Action {
 	case domain.ActionUpload, domain.ActionUpdate:
-		err = r.copyFile(ctx, item.Path, item.Path, item.Size, src, dst, run)
+		err = r.copyFile(withItemModTime(ctx, item.SrcModTime), item.Path, item.Path, item.Size, src, dst, run)
 	case domain.ActionConflict:
 		err = r.executeConflict(ctx, plan, item, src, dst, run)
 	default:
@@ -839,13 +839,13 @@ func (r *Runner) executeConflict(ctx context.Context, plan *Plan, item PlanItem,
 		// losing source copy must be overwritten with it, or
 		// the next preview still sees two different versions
 		// and reports the same conflict again.
-		return r.copyFile(ctx, item.Path, item.Path, rightSize(d, item.Size), dst, src, run)
+		return r.copyFile(withItemModTime(ctx, rightModTime(d)), item.Path, item.Path, rightSize(d, item.Size), dst, src, run)
 	case ConflictKeepLeft:
 		size := item.Size
 		if d != nil && d.LeftSize > 0 {
 			size = d.LeftSize
 		}
-		return r.copyFile(ctx, item.Path, item.Path, size, src, dst, run)
+		return r.copyFile(withItemModTime(ctx, leftModTime(d)), item.Path, item.Path, size, src, dst, run)
 	case ConflictKeepNewer:
 		if d == nil {
 			return fmt.Errorf("sync: conflict %s: no conflict detail, cannot pick newer", item.Path)
@@ -855,13 +855,13 @@ func (r *Runner) executeConflict(ctx context.Context, plan *Plan, item PlanItem,
 		if !leftMod.IsZero() && !rightMod.IsZero() && rightMod.After(leftMod) {
 			// Target (right) is newer: same reverse copy as
 			// keep-right — the winner must reach the source.
-			return r.copyFile(ctx, item.Path, item.Path, rightSize(d, item.Size), dst, src, run)
+			return r.copyFile(withItemModTime(ctx, rightModTime(d)), item.Path, item.Path, rightSize(d, item.Size), dst, src, run)
 		}
 		size := item.Size
 		if d.LeftSize > 0 {
 			size = d.LeftSize
 		}
-		return r.copyFile(ctx, item.Path, item.Path, size, src, dst, run)
+		return r.copyFile(withItemModTime(ctx, leftModTime(d)), item.Path, item.Path, size, src, dst, run)
 	case ConflictKeepBoth:
 		fallthrough
 	default:
@@ -874,8 +874,35 @@ func (r *Runner) executeConflict(ctx context.Context, plan *Plan, item PlanItem,
 		if d != nil && d.LeftSize > 0 {
 			size = d.LeftSize
 		}
-		return r.copyFile(ctx, item.Path, copyName, size, src, dst, run)
+		return r.copyFile(withItemModTime(ctx, leftModTime(d)), item.Path, copyName, size, src, dst, run)
 	}
+}
+
+// withItemModTime carries the flowing side's mtime into the
+// upload (v0.72.56) so destinations that preserve it stamp
+// the source time, not the upload time.
+func withItemModTime(ctx context.Context, rfc3339 string) context.Context {
+	if rfc3339 == "" {
+		return ctx
+	}
+	if t, err := time.Parse(time.RFC3339, rfc3339); err == nil {
+		return storage.WithUploadModTime(ctx, t)
+	}
+	return ctx
+}
+
+func leftModTime(d *ConflictDetail) string {
+	if d == nil {
+		return ""
+	}
+	return d.LeftModTime
+}
+
+func rightModTime(d *ConflictDetail) string {
+	if d == nil {
+		return ""
+	}
+	return d.RightModTime
 }
 
 // rightSize is the byte count a reverse copy (target → source)

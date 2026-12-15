@@ -195,7 +195,7 @@ func changeToItem(c Change, side PlanItemSide) []PlanItem {
 		}
 		// Note keeps the "source: "/"target: " prefix: the runner
 		// and the run history read it, and the side field is new.
-		return []PlanItem{{Path: c.Path, Action: action, Size: size, Note: string(side) + ": " + c.Reason, Side: side}}
+		return []PlanItem{{Path: c.Path, Action: action, Size: size, Note: string(side) + ": " + c.Reason, Side: side, SrcModTime: modTimeStr(c.Src)}}
 	default:
 		return nil
 	}

@@ -35,6 +35,10 @@ type mockItem struct {
 	content  []byte
 	mime     string
 	deleted  bool
+	// fsModTime is fileSystemInfo.lastModifiedDateTime
+	// (v0.72.56): stamped by the createUploadSession item or a
+	// PATCH, reported back in itemJSON. "" = never stamped.
+	fsModTime string
 }
 
 type mockSession struct {
@@ -43,6 +47,10 @@ type mockSession struct {
 	total    int64
 	buf      []byte
 	next     int64 // contiguous bytes received from offset 0
+	// fsModTime is the createUploadSession item's
+	// fileSystemInfo.lastModifiedDateTime (v0.72.56), applied
+	// to the item the session completes into.
+	fsModTime string
 }
 
 type mockGraph struct {
@@ -105,6 +113,13 @@ type mockGraph struct {
 	lastRange     string
 	ignoreRange   bool
 	noDownloadURL bool
+	// v0.72.56 probes: every createUploadSession item's
+	// fileSystemInfo.lastModifiedDateTime ("" when absent) and
+	// every PATCHed one, in order — so tests can pin which
+	// path stamped the source mtime, and that a no-mtime
+	// upload stamps nothing.
+	sessionItemModTimes []string
+	patchModTimes       []string
 }
 
 // chunkPUTCount returns how many chunk PUTs the mock has seen.
@@ -187,6 +202,9 @@ func (m *mockGraph) itemJSON(it *mockItem) map[string]any {
 	}
 	if it.deleted {
 		out["deleted"] = map[string]any{}
+	}
+	if it.fsModTime != "" {
+		out["fileSystemInfo"] = map[string]any{"lastModifiedDateTime": it.fsModTime}
 	}
 	return out
 }
@@ -374,10 +392,10 @@ func (m *mockGraph) serveSession(w http.ResponseWriter, r *http.Request) {
 		s.next = end + 1
 	}
 	var buf []byte
-	var parentID, name string
+	var parentID, name, fsModTime string
 	if done {
 		buf = append([]byte(nil), s.buf...)
-		parentID, name = s.parentID, s.name
+		parentID, name, fsModTime = s.parentID, s.name, s.fsModTime
 		delete(m.sessions, sid)
 	}
 	final409 := done && m.chunk409Final
@@ -395,6 +413,9 @@ func (m *mockGraph) serveSession(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 	if done {
 		it := m.addItem(name, parentID, false, buf)
+		m.mu.Lock()
+		it.fsModTime = fsModTime
+		m.mu.Unlock()
 		if final409 {
 			// The file landed, but the answer is a conflict.
 			m.writeErr(w, http.StatusConflict, "resourceModified", "The resource has changed since the caller last read it; usually an eTag mismatch")
@@ -600,14 +621,27 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.HasSuffix(tail, ":/createUploadSession") && r.Method == http.MethodPost {
 			name := strings.TrimSuffix(tail, ":/createUploadSession")
+			var body struct {
+				Item struct {
+					FileSystemInfo *struct {
+						LastModifiedDateTime string `json:"lastModifiedDateTime"`
+					} `json:"fileSystemInfo"`
+				} `json:"item"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			fsModTime := ""
+			if body.Item.FileSystemInfo != nil {
+				fsModTime = body.Item.FileSystemInfo.LastModifiedDateTime
+			}
 			m.mu.Lock()
+			m.sessionItemModTimes = append(m.sessionItemModTimes, fsModTime)
 			sid := fmt.Sprintf("sess-%d", len(m.sessions)+1)
 			// Total size is unknown at create time; the session
 			// buffer is grown on first chunk (see serveSession).
 			// The driver always knows the total when it creates a
 			// session, so the mock reads it from the first chunk's
 			// Content-Range instead.
-			m.sessions[sid] = &mockSession{parentID: parentID, name: name, buf: nil}
+			m.sessions[sid] = &mockSession{parentID: parentID, name: name, buf: nil, fsModTime: fsModTime}
 			m.mu.Unlock()
 			m.writeJSON(w, http.StatusOK, map[string]any{
 				"uploadUrl":          m.base + "/session/" + sid,
@@ -780,9 +814,16 @@ func (m *mockGraph) serveGraph(w http.ResponseWriter, r *http.Request) {
 				ParentReference *struct {
 					ID string `json:"id"`
 				} `json:"parentReference"`
+				FileSystemInfo *struct {
+					LastModifiedDateTime string `json:"lastModifiedDateTime"`
+				} `json:"fileSystemInfo"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			m.mu.Lock()
+			if body.FileSystemInfo != nil {
+				it.fsModTime = body.FileSystemInfo.LastModifiedDateTime
+				m.patchModTimes = append(m.patchModTimes, it.fsModTime)
+			}
 			if body.Name != "" {
 				it.name = body.Name
 			}

@@ -85,6 +85,7 @@ func (a *App) Upload(ctx context.Context, mountID, ref, localPath string) (domai
 		log.Printf("transfer: upload mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return domain.Node{}, fmt.Errorf("app: %s", humanCloudError("上传", providerKindOf(a, mountID), err))
 	}
+	ctx = storage.WithUploadModTime(ctx, st.ModTime())
 	if ru, ok := p.(storage.ResumableUploader); ok {
 		node, err := ru.UploadResumable(ctx, ref, f, st.Size())
 		if err != nil {
@@ -857,6 +858,9 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
+	if node, serr := src.Stat(ctx, t.SrcRef); serr == nil {
+		ctx = storage.WithUploadModTime(ctx, node.ModTime)
+	}
 	rc, err := src.OpenRead(ctx, t.SrcRef)
 	if err != nil {
 		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
@@ -951,6 +955,9 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 			report(t.Size, 0)
 			return nil
 		}
+	}
+	if node, serr := src.Stat(ctx, t.SrcRef); serr == nil {
+		ctx = storage.WithUploadModTime(ctx, node.ModTime)
 	}
 	rc, err := src.OpenRead(ctx, t.SrcRef)
 	if err != nil {

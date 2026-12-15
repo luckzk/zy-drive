@@ -210,6 +210,12 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      true,  // MEGA encrypts everything client-side by design
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
+		// SupportsPreserveModTime stays false (v0.72.56): go-mega
+		// has no mtime entry point — NewUpload(parent, name, size)
+		// takes no time and node attributes are not surfaced (see
+		// nodeToDomain) — so ModTime is the server-set node
+		// creation (upload) time.
+		SupportsPreserveModTime: false,
 		IDBased:                 true,
 		MaxFileSize:             0, // no documented limit
 		MinPartSize:             0,

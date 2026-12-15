@@ -314,6 +314,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false, // no signed-URL endpoint in API v1: downloads need the Bearer <redacted> (GET /file-entries/{id}), and the entry's `url` is an API path, not a bearer-free link — so there is nothing honest to hand the user as a presigned URL
+		SupportsPreserveModTime: true,  // v0.72.56: lastModified (ms) on upload/register; node ModTime reads client_last_modified first
 		IDBased:                 true,
 		MaxFileSize:             0, // no documented limit
 		MinPartSize:             partSize,
@@ -369,7 +370,13 @@ func (e entry) node(ref string) domain.Node {
 	if e.Hash != "" {
 		n.Extra["drimeHash"] = e.Hash
 	}
-	if t, err := parseTime(e.UpdatedAt); err == nil {
+	// v0.72.56: client_last_modified is the source mtime the
+	// uploader declared (lastModified at upload, ms since
+	// epoch); updated_at is when Drime last touched the entry
+	// (upload/rename), so the client time wins when present.
+	if e.ClientLastModified != nil && *e.ClientLastModified > 0 {
+		n.ModTime = time.UnixMilli(*e.ClientLastModified).UTC()
+	} else if t, err := parseTime(e.UpdatedAt); err == nil {
 		n.ModTime = t
 	} else if t, err := parseTime(e.CreatedAt); err == nil {
 		n.ModTime = t
@@ -958,6 +965,12 @@ func (p *Provider) simpleUpload(ctx context.Context, ref, name string, parentID 
 		_ = w.WriteField("parentId", strconv.FormatInt(*parentID, 10))
 	}
 	_ = w.WriteField("workspaceId", strconv.Itoa(p.workspaceID))
+	// v0.72.56: preserve the source mtime (lastModified, ms
+	// since epoch — Drime stores it as client_last_modified);
+	// absent = unchanged form.
+	if t, ok := storage.UploadModTime(ctx); ok {
+		_ = w.WriteField("lastModified", strconv.FormatInt(t.UnixMilli(), 10))
+	}
 	if err := w.Close(); err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
 	}
@@ -1076,6 +1089,12 @@ func (p *Provider) completeAndRegister(ctx context.Context, ref, name, mime, ext
 	}
 	if parentID != nil {
 		regBody["parentId"] = *parentID
+	}
+	// v0.72.56: same lastModified (ms) on the register call —
+	// this one place covers both the plain multipart Upload
+	// and UploadResumable, which share completeAndRegister.
+	if t, ok := storage.UploadModTime(ctx); ok {
+		regBody["lastModified"] = t.UnixMilli()
 	}
 	var reg struct {
 		FileEntry entry `json:"fileEntry"`

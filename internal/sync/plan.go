@@ -38,6 +38,11 @@ type PlanItem struct {
 	// never carry these.
 	DstSize    int64  `json:"dstSize,omitempty"`
 	DstModTime string `json:"dstModTime,omitempty"`
+	// SrcModTime is the flowing side's modification time
+	// (RFC3339, v0.72.56): the runner carries it into the
+	// upload so a destination that supports preserving mtime
+	// stamps the source time instead of the upload time.
+	SrcModTime string `json:"srcModTime,omitempty"`
 }
 
 // Plan is the full, user-confirmable result of scan+compare. Mirror and
@@ -265,8 +270,15 @@ func (p *Plan) Summary() domain.PlanSummary {
 // the target side's size/time so the preview can show both sides'
 // numbers on one row (v0.35.0). ch.Dst is the live target node
 // here — BuildPlan only runs on a single live Compare.
+func modTimeStr(n *domain.Node) string {
+	if n == nil || n.ModTime.IsZero() {
+		return ""
+	}
+	return n.ModTime.Format(time.RFC3339)
+}
+
 func updateItem(ch Change) PlanItem {
-	item := PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource}
+	item := PlanItem{Path: ch.Path, Action: domain.ActionUpdate, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource, SrcModTime: modTimeStr(ch.Src)}
 	if ch.Dst != nil {
 		item.DstSize = ch.Dst.Size
 		if !ch.Dst.ModTime.IsZero() {
@@ -293,14 +305,14 @@ func BuildPlan(jobID string, dir domain.SyncDirection, changes []Change) *Plan {
 		case domain.DirectionCopy:
 			switch ch.Kind {
 			case ChangeNew:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
+				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource, SrcModTime: modTimeStr(ch.Src)})
 			case ChangeModified:
 				p.Items = append(p.Items, updateItem(ch))
 			}
 		case domain.DirectionMirror:
 			switch ch.Kind {
 			case ChangeNew:
-				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource})
+				p.Items = append(p.Items, PlanItem{Path: ch.Path, Action: domain.ActionUpload, Size: ch.Src.Size, Note: ch.Reason, Side: PlanItemSource, SrcModTime: modTimeStr(ch.Src)})
 			case ChangeModified:
 				p.Items = append(p.Items, updateItem(ch))
 			case ChangeDeleted:
