@@ -760,3 +760,52 @@ func TestResumeInterruptedJobs(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// TestRunnerGateDeferredDeletesIncremental (v0.72.53): after an
+// Agent round whose deletes the safety gate held back, the
+// promoted incremental baseline still holds those files on the
+// target side and the next incremental plan proposes them
+// again — the gate deferral must not make incremental sync
+// forget the pending deletes.
+func TestRunnerGateDeferredDeletesIncremental(t *testing.T) {
+	a, db, srcDir, dstDir := newRunnerApp(t)
+	writeFile(t, filepath.Join(srcDir, "a.txt"), "aaa")
+	for i := 0; i < 21; i++ {
+		writeFile(t, filepath.Join(dstDir, "old"+string(rune('a'+i))+".txt"), "keep-me")
+	}
+	srcID, dstID := mountIDs(t, a)
+	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionMirror, "")
+	job.DeleteEnabled = domain.BoolPtr(true)
+	if _, err := a.SaveSyncJob(job); err != nil {
+		t.Fatalf("SaveSyncJob(delete on): %v", err)
+	}
+	r := New(a, db, scheduler.New())
+	if _, err := r.RunNow(context.Background(), job.ID); err != nil {
+		t.Fatalf("RunNow: %v", err)
+	}
+	run := waitRun(t, db, job.ID, 10*time.Second)
+	if run.Status != domain.RunCompleted || run.DeferredDeletes != 21 {
+		t.Fatalf("run status=%v deferred=%d, want completed/21", run.Status, run.DeferredDeletes)
+	}
+	if !a.HasIncrementalBaseline(job) {
+		t.Fatal("no incremental baseline after gate-deferred Agent round")
+	}
+	plan, err := a.PlanForRunMode(context.Background(), job, nil, nil, true)
+	if err != nil {
+		t.Fatalf("incremental plan: %v", err)
+	}
+	dels := map[string]bool{}
+	for _, it := range plan.Items {
+		if it.Action == domain.ActionDelete {
+			dels[it.Path] = true
+		}
+	}
+	if len(dels) != 21 {
+		t.Fatalf("incremental deletes = %v, want the 21 gate-held files", dels)
+	}
+	for i := 0; i < 21; i++ {
+		if !dels["/old"+string(rune('a'+i))+".txt"] {
+			t.Fatalf("incremental plan missing held-back old%c.txt: %v", 'a'+i, dels)
+		}
+	}
+}

@@ -78,13 +78,27 @@ func (a *App) SetSnapshotOutcome(jobID, outcome string) {
 		return
 	}
 	if outcome == "completed" {
-		// The completed round becomes the 增量同步 baseline
-		// (v0.72.51) before its snapshot is invalidated.
-		a.promoteBaseline(jobID)
-		_ = a.DB.DeleteSyncSnapshot(jobID)
+		a.completeSnapshot(jobID, nil, nil)
 		return
 	}
 	_ = a.DB.SetSnapshotOutcome(jobID, outcome)
+}
+
+// completeSnapshot finishes a completed round: promote its
+// snapshot to the 增量同步 baseline (v0.72.51), then invalidate
+// the snapshot. executed is the plan that really ran — it
+// differs from the stored snapshot plan when the delete gate
+// stripped the deletes (Agent runs, local "只同步非删除部分") —
+// and skippedDeletes are the runner's recheck-skipped paths;
+// promoteBaseline uses both so held-back deletes stay pending
+// in the baseline instead of being forgotten (v0.72.53). A nil
+// executed assumes the stored plan ran as-is.
+func (a *App) completeSnapshot(jobID string, executed *sync.Plan, skippedDeletes []string) {
+	if a.DB == nil || jobID == "" {
+		return
+	}
+	a.promoteBaseline(jobID, executed, skippedDeletes)
+	_ = a.DB.DeleteSyncSnapshot(jobID)
 }
 
 // PlanForRun returns the plan a run should execute: the stored

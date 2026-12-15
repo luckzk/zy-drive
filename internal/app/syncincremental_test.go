@@ -3,13 +3,46 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/sync"
 )
+
+// baselineDstPaths reads the promoted baseline's target listing.
+func baselineDstPaths(t *testing.T, a *App, jobID string) map[string]bool {
+	t.Helper()
+	row, ok, err := a.DB.GetSyncBaseline(jobID)
+	if err != nil || !ok {
+		t.Fatalf("baseline: ok=%v err=%v", ok, err)
+	}
+	var dst sync.Snapshot
+	if err := json.Unmarshal([]byte(row.DstJSON), &dst); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for p, n := range dst.Nodes {
+		if !n.IsDir {
+			out[p] = true
+		}
+	}
+	return out
+}
+
+func deletePaths(plan *sync.Plan) map[string]bool {
+	out := map[string]bool{}
+	for _, it := range plan.Items {
+		if it.Action == domain.ActionDelete {
+			out[it.Path] = true
+		}
+	}
+	return out
+}
 
 // TestIncrementalSync (v0.72.51): completing a round promotes
 // its snapshot to the incremental baseline; 增量同步 then plans
@@ -105,5 +138,210 @@ func TestIncrementalSync(t *testing.T) {
 		if it.Action == domain.ActionDelete {
 			t.Fatalf("delete planned for target-edited file: %+v", plan2.Items)
 		}
+	}
+}
+
+// TestIncrementalGateDeferredDeletesReproposed (v0.72.53): a
+// mirror round whose deletes the safety gate held back (local
+// "只同步非删除部分", non-delete part empty — the finishRunTask
+// path that never reaches runJob) must keep those files in the
+// baseline target listing, and the next incremental plan must
+// propose them again. A file added to the target after the
+// baseline and an excluded target file are never proposed.
+func TestIncrementalGateDeferredDeletesReproposed(t *testing.T) {
+	a := newTestApp(t)
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		name := fmt.Sprintf("old%02d.txt", i)
+		if err := os.WriteFile(filepath.Join(dstDir, name), []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "excluded.tmp"), []byte("tmp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deleteOn := true
+	job := &domain.SyncJob{
+		DeleteEnabled: &deleteOn,
+		ID:            "j-inc-gate", Name: "inc gate mirror",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "local://" + dstDir,
+		Direction: domain.DirectionMirror, Compare: domain.CompareSizeTime,
+		Exclude: []string{"*.tmp"},
+		RunOn:   domain.RunOnLocal, Enabled: true,
+	}
+	if _, err := a.SaveSyncJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartSyncJobAsync(job, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, a, job.ID, "waiting-confirm")
+	if err := a.ResolveSyncConfirm(job.ID, "non-deletes"); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, a, job.ID, "done")
+	if !a.HasIncrementalBaseline(job) {
+		t.Fatal("no baseline after gate-deferred round")
+	}
+	base := baselineDstPaths(t, a, job.ID)
+	for i := 0; i < 25; i++ {
+		if !base[fmt.Sprintf("/old%02d.txt", i)] {
+			t.Fatalf("baseline target listing forgot held-back /old%02d.txt: %v", i, base)
+		}
+	}
+	// Added to the target only after the baseline: not in the
+	// baseline listing, so incremental must not propose it.
+	if err := os.WriteFile(filepath.Join(dstDir, "manual.txt"), []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := a.PlanForRunMode(context.Background(), job, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dels := deletePaths(plan)
+	if len(dels) != 25 {
+		t.Fatalf("incremental deletes = %v, want the 25 held-back files", dels)
+	}
+	for i := 0; i < 25; i++ {
+		if !dels[fmt.Sprintf("/old%02d.txt", i)] {
+			t.Fatalf("incremental plan missing held-back /old%02d.txt: %v", i, dels)
+		}
+	}
+	if dels["/manual.txt"] || dels["/excluded.tmp"] || dels["/keep.txt"] {
+		t.Fatalf("incremental proposed a protected file: %v", dels)
+	}
+}
+
+// TestIncrementalRecheckSkippedDeleteReproposed (v0.72.53): an
+// incremental delete the runner's pre-delete recheck skips
+// (target edited after the plan was built) stays in the
+// baseline target listing and is proposed again by the next
+// incremental plan once the target matches the baseline again;
+// the run record counts it as held back.
+func TestIncrementalRecheckSkippedDeleteReproposed(t *testing.T) {
+	a := newTestApp(t)
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	for _, dir := range []string{srcDir, dstDir} {
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("aaa"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("bbb"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleteOn := true
+	job := &domain.SyncJob{
+		DeleteEnabled: &deleteOn,
+		ID:            "j-inc-recheck", Name: "inc recheck mirror",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "local://" + dstDir,
+		Direction: domain.DirectionMirror, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal, Enabled: true,
+	}
+	if _, err := a.SaveSyncJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartSyncJobAsync(job, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, a, job.ID, "done")
+	if err := os.Remove(filepath.Join(srcDir, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := a.PlanForRunMode(context.Background(), job, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !deletePaths(plan)["/b.txt"] {
+		t.Fatalf("incremental plan missing /b.txt delete: %+v", plan.Items)
+	}
+	// Target edited between plan and execution: the runner's
+	// recheck must skip the delete, not execute it.
+	if err := os.WriteFile(filepath.Join(dstDir, "b.txt"), []byte("bbb-edited-longer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan.ConfirmDeletes = true // 1 of 2 target files trips the gate
+	run, err := a.RunJob(context.Background(), job, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "b.txt")); err != nil {
+		t.Fatalf("recheck-skipped file was deleted: %v", err)
+	}
+	if run.DeferredDeletes != 1 {
+		t.Fatalf("run DeferredDeletes = %d, want 1 (recheck skip)", run.DeferredDeletes)
+	}
+	if !baselineDstPaths(t, a, job.ID)["/b.txt"] {
+		t.Fatal("baseline target listing forgot the recheck-skipped /b.txt")
+	}
+	// Target back to the baseline content: the pending delete
+	// is proposed again instead of being forgotten.
+	if err := os.WriteFile(filepath.Join(dstDir, "b.txt"), []byte("bbb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan2, err := a.PlanForRunMode(context.Background(), job, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !deletePaths(plan2)["/b.txt"] {
+		t.Fatalf("next incremental plan forgot the skipped delete: %+v", plan2.Items)
+	}
+}
+
+// TestIncrementalDeleteSwitchOffKeepsPending (v0.72.53): with
+// the delete switch off the stored plan is stripped before it
+// is saved; the round still promotes a baseline (uploads can
+// go incremental) and the target-only file stays pending in
+// the baseline listing — proposed by incremental, stripped
+// again by the policy, never deleted and never forgotten.
+func TestIncrementalDeleteSwitchOffKeepsPending(t *testing.T) {
+	a := newTestApp(t)
+	srcDir, dstDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "old.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	job := &domain.SyncJob{
+		ID: "j-inc-switchoff", Name: "inc switch-off mirror",
+		SrcMount: domain.LocalMountID, SrcRef: "local://" + srcDir,
+		DstMount: domain.LocalMountID, DstRef: "local://" + dstDir,
+		Direction: domain.DirectionMirror, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnLocal, Enabled: true,
+	}
+	if _, err := a.SaveSyncJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartSyncJobAsync(job, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, a, job.ID, "done")
+	if !a.HasIncrementalBaseline(job) {
+		t.Fatal("no baseline after switch-off round")
+	}
+	if !baselineDstPaths(t, a, job.ID)["/old.txt"] {
+		t.Fatal("baseline target listing forgot the switch-off pending /old.txt")
+	}
+	plan, err := a.PlanForRunMode(context.Background(), job, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletePaths(plan)) != 0 || plan.DeferredDeleteCount != 1 {
+		t.Fatalf("switch-off incremental: deletes=%v deferred=%d, want none/1",
+			deletePaths(plan), plan.DeferredDeleteCount)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "old.txt")); err != nil {
+		t.Fatalf("switch-off pending file was deleted: %v", err)
 	}
 }

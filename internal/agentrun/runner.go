@@ -921,8 +921,17 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 	executed.ID = runID
 	executed.Status = domain.RunCompleted
 	executed.EndedAt = &now
-	executed.Plan = run.Plan
+	// The engine counted its recheck-skipped deletes into
+	// executed.DeferredDeletes (v0.72.53); the gate/switch
+	// deferrals counted here are disjoint from those, so add
+	// instead of overwriting the engine's number away.
+	deferred += executed.DeferredDeletes
 	executed.DeferredDeletes = deferred
+	if deferred > 0 {
+		summary.DeferredDeletes = deferred
+		run.Plan = &summary
+	}
+	executed.Plan = run.Plan
 	// Mark the items done BEFORE the run is saved as completed:
 	// a reader that sees "completed" must never still read
 	// Done=false items (TestRunnerImmediateRun flaked on exactly

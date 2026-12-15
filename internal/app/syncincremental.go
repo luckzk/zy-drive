@@ -25,8 +25,11 @@ import (
 // the live target with one Stat — the target tree is never
 // walked. Deletes follow the mode: copy never deletes;
 // mirror/bidirectional delete what the baseline had and the
-// source no longer has, rechecked before execution (runner)
-// and at plan time here. No baseline (never completed a round
+// source no longer has — plus pending deletes an earlier round
+// held back (gate / switch off / recheck skip), which stay in
+// the baseline target listing and are proposed again here —
+// rechecked before execution (runner) and at plan time here.
+// No baseline (never completed a round
 // with this build, or settings changed since) is a human-word
 // error telling the user to run a full sync first.
 
@@ -35,10 +38,24 @@ import (
 // round, so plan items are applied to it first (uploads/updates
 // land, deletes vanish) — the baseline target is the target as
 // the round left it, which the next incremental delete check
-// compares against. A round that deferred deletes does NOT
-// promote: those files are still on the target, and advancing
-// the baseline would forget they were meant to go.
-func (a *App) promoteBaseline(jobID string) {
+// compares against.
+//
+// Deletes that did not actually execute must stay in the
+// baseline target listing, or the pending delete is forgotten
+// (v0.72.53): the stored snapshot plan still carries delete
+// items the safety gate stripped at run time (Agent runs and
+// the local "只同步非删除部分" choice execute a WithoutDeletes
+// copy), and the runner's pre-delete recheck can skip a delete
+// whose target changed. executed is the plan that really ran
+// (nil = assume the stored plan ran as-is); skippedDeletes are
+// the recheck-skipped paths the engine reported. A stored
+// delete absent from executed and not done-marked from an
+// earlier segment was held back — keep its file. When the
+// delete switch was off the stored plan has no delete items at
+// all (DeferredDeleteCount > 0): the target listing already
+// holds those files, so promoting as-is keeps them pending
+// instead of refusing to advance the baseline.
+func (a *App) promoteBaseline(jobID string, executed *sync.Plan, skippedDeletes []string) {
 	if a.DB == nil || jobID == "" {
 		return
 	}
@@ -47,8 +64,28 @@ func (a *App) promoteBaseline(jobID string) {
 		return
 	}
 	var plan sync.Plan
-	if json.Unmarshal([]byte(row.PlanJSON), &plan) == nil && plan.DeferredDeleteCount > 0 {
-		return
+	_ = json.Unmarshal([]byte(row.PlanJSON), &plan)
+	keptDeletes := map[string]bool{}
+	for _, p := range skippedDeletes {
+		keptDeletes[p] = true
+	}
+	if executed != nil {
+		ranDeletes := map[string]bool{}
+		for _, it := range executed.Items {
+			if it.Action == domain.ActionDelete {
+				ranDeletes[it.Path] = true
+			}
+		}
+		done, _ := a.DB.ListSnapshotDone(jobID)
+		for _, it := range plan.Items {
+			if it.Action != domain.ActionDelete || ranDeletes[it.Path] {
+				continue
+			}
+			if done[cache.SnapshotDoneKey{Path: it.Path, Action: string(it.Action), Size: it.Size}] {
+				continue // deleted in an earlier segment
+			}
+			keptDeletes[it.Path] = true
+		}
 	}
 	var srcSnap, dstSnap sync.Snapshot
 	if json.Unmarshal([]byte(row.SrcJSON), &srcSnap) != nil {
@@ -65,7 +102,9 @@ func (a *App) promoteBaseline(jobID string) {
 				dstSnap.Nodes[it.Path] = n
 			}
 		case domain.ActionDelete:
-			delete(dstSnap.Nodes, it.Path)
+			if !keptDeletes[it.Path] {
+				delete(dstSnap.Nodes, it.Path)
+			}
 		}
 	}
 	dstJSON, err := json.Marshal(&dstSnap)
@@ -158,6 +197,45 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 	dstRooted := sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	plan := &sync.Plan{JobID: job.ID, Direction: job.Direction, Incremental: true}
 	skippedSame, skippedDelete := 0, 0
+	// proposeDelete Stat-rechecks one delete candidate against
+	// the live target (the runner rechecks again before
+	// deleting): gone already, or changed since the baseline
+	// round left it there → keep it, next full sync re-decides.
+	// attempted dedupes the two candidate sources below.
+	attemptedDelete := map[string]bool{}
+	proposeDelete := func(path, note string) {
+		if attemptedDelete[path] {
+			return
+		}
+		attemptedDelete[path] = true
+		want, hasWant := baseDst.Nodes[path]
+		node, serr := dstRooted.Stat(ctx, path)
+		if serr != nil {
+			skippedDelete++
+			return
+		}
+		// Size only: the baseline target listing is
+		// synthesised from the source nodes, and a cloud
+		// upload stamps its own mtime — exact modtime
+		// equality would protect every file. The runner's
+		// pre-delete recheck compares against the live
+		// modtime captured in the item below.
+		if hasWant && node.Size != want.Size {
+			skippedDelete++
+			if logf != nil {
+				logf(fmt.Sprintf("增量删除跳过 %s：目标端在上次完成之后被改过，先保留，完整同步时再决定", path))
+			}
+			return
+		}
+		item := sync.PlanItem{Path: path, Action: domain.ActionDelete,
+			Size: node.Size, DstSize: node.Size, Side: sync.PlanItemTarget,
+			Note: note}
+		if !node.ModTime.IsZero() {
+			item.DstModTime = node.ModTime.Format(time.RFC3339)
+		}
+		plan.Items = append(plan.Items, item)
+		plan.HasDeletes = true
+	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	for _, ch := range changes {
 		switch ch.Kind {
@@ -203,42 +281,37 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 			if job.Direction == domain.DirectionCopy || ch.Dst.IsDir {
 				continue
 			}
-			// Recheck against the live target now (and again in
-			// the runner before deleting): gone already, or
-			// changed since the baseline round left it there →
-			// keep it, next full sync re-decides.
-			want, hasWant := baseDst.Nodes[ch.Path]
-			node, serr := dstRooted.Stat(ctx, ch.Path)
-			if serr != nil {
-				skippedDelete++
+			proposeDelete(ch.Path, "增量：源端在上次完成之后已删除")
+		}
+	}
+	// Pending deletes from earlier rounds (v0.72.53): a file the
+	// baseline target listing holds but the source no longer
+	// has — held back by the safety gate, the delete switch, or
+	// a pre-delete recheck skip — is proposed again here, or
+	// incremental sync would forget it forever (only a full
+	// rescan would notice). Files added to the target after the
+	// baseline are not in the baseline listing, so they are
+	// never proposed; excluded paths keep their full-sync
+	// protection. Copy never deletes.
+	if job.Direction != domain.DirectionCopy {
+		var pending []string
+		for path, node := range baseDst.Nodes {
+			if node.IsDir || attemptedDelete[path] || sync.Matches(path, job.Exclude) {
 				continue
 			}
-			// Size only: the baseline target listing is
-			// synthesised from the source nodes, and a cloud
-			// upload stamps its own mtime — exact modtime
-			// equality would protect every file. The runner's
-			// pre-delete recheck compares against the live
-			// modtime captured in the item below.
-			if hasWant && node.Size != want.Size {
-				skippedDelete++
-				if logf != nil {
-					logf(fmt.Sprintf("增量删除跳过 %s：目标端在上次完成之后被改过，先保留，完整同步时再决定", ch.Path))
-				}
+			if _, onSrc := srcSnap.Nodes[path]; onSrc {
 				continue
 			}
-			item := sync.PlanItem{Path: ch.Path, Action: domain.ActionDelete,
-				Size: node.Size, DstSize: node.Size, Side: sync.PlanItemTarget,
-				Note: "增量：源端在上次完成之后已删除"}
-			if !node.ModTime.IsZero() {
-				item.DstModTime = node.ModTime.Format(time.RFC3339)
-			}
-			plan.Items = append(plan.Items, item)
-			plan.HasDeletes = true
+			pending = append(pending, path)
+		}
+		sort.Strings(pending)
+		for _, path := range pending {
+			proposeDelete(path, "增量：上一轮暂挂/跳过的删除，目标端仍有、源端没有")
 		}
 	}
 	plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(&baseDst))
 	sum := plan.Summary()
-	plan.IncrementalNote = fmt.Sprintf("增量同步：源端新增/改动 %d 项、源端已删 %d 项，未变化 %d 项（基线为 %s 前完成的那轮）",
+	plan.IncrementalNote = fmt.Sprintf("增量同步：源端新增/改动 %d 项、待删除 %d 项，未变化 %d 项（基线为 %s 前完成的那轮）",
 		sum.ToUpload+sum.ToUpdate, sum.ToDelete, plan.SameCount, formatSnapshotAge(age))
 	if logf != nil {
 		logf(plan.IncrementalNote)

@@ -187,7 +187,7 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 
 	if len(plan.Items) == 0 {
 		a.appendRunLog(job.ID, "两边已经一致，没有要同步的内容")
-		a.finishRunTask(job.ID, "done")
+		a.finishRunTaskExecuted(job.ID, "done", plan)
 		a.Events().Publish(Event{Type: EventJobDone, JobID: job.ID})
 		return
 	}
@@ -225,7 +225,11 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 			a.runningMu.Unlock()
 			a.appendRunLog(job.ID, fmt.Sprintf("只同步非删除部分（%d 个删除暂挂）", plan.DeferredDeleteCount))
 			if len(plan.Items) == 0 {
-				a.finishRunTask(job.ID, "done")
+				// No runJob on this path: hand the stripped
+				// plan to the baseline promotion directly,
+				// or the stored plan's deletes would be
+				// applied as if they ran (v0.72.53).
+				a.finishRunTaskExecuted(job.ID, "done", plan)
 				a.Events().Publish(Event{Type: EventJobDone, JobID: job.ID})
 				return
 			}
@@ -271,6 +275,16 @@ func (a *App) setRunPhase(jobID, phase string) {
 }
 
 func (a *App) finishRunTask(jobID, phase string) {
+	a.finishRunTaskExecuted(jobID, phase, nil)
+}
+
+// finishRunTaskExecuted is finishRunTask with the plan that
+// really ran, for done paths that never reach runJob (empty
+// plan, gate stripped to nothing): the baseline promotion
+// needs it to tell held-back deletes from executed ones
+// (v0.72.53). After a successful runJob the snapshot is
+// already promoted and deleted, so nil there is a no-op.
+func (a *App) finishRunTaskExecuted(jobID, phase string, executed *sync.Plan) {
 	a.runningMu.Lock()
 	if e, ok := a.localProgress[jobID]; ok {
 		e.phase = phase
@@ -285,7 +299,7 @@ func (a *App) finishRunTask(jobID, phase string) {
 	a.persistLocalDetail(jobID, true)
 	switch phase {
 	case "done":
-		a.SetSnapshotOutcome(jobID, "completed")
+		a.completeSnapshot(jobID, executed, nil)
 	case "cancelled":
 		a.SetSnapshotOutcome(jobID, "cancelled")
 	case "failed":
