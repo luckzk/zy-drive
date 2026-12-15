@@ -133,6 +133,24 @@ func (g gatedProvider) List(ctx context.Context, ref string) ([]domain.Node, err
 	return g.Provider.List(ctx, ref)
 }
 
+// ListRecursive forwards the recursive-listing interface
+// (v0.72.62) through the gate: without it the wrapper would
+// hide the inner driver's RecursiveLister from the scan's
+// type assertion and every scan would silently keep walking
+// folder by folder. The gate is waited on once, before the
+// paginated call starts; pausing mid-pagination takes effect
+// at the next gated call, like a single long List.
+func (g gatedProvider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
+	if err := g.gate.Wait(ctx); err != nil {
+		return nil, err
+	}
+	rl, ok := g.Provider.(storage.RecursiveLister)
+	if !ok {
+		return nil, storage.ErrNotImplemented
+	}
+	return rl.ListRecursive(ctx, ref)
+}
+
 func (g gatedProvider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	if err := g.gate.Wait(ctx); err != nil {
 		return domain.Node{}, err

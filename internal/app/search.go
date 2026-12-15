@@ -49,8 +49,10 @@ import (
 // no new migration. It is populated by browsing (Browse's
 // UpsertNodes, as before) and, since v0.21.0, by sync scans: the
 // desktop wraps each scan side in indexingProvider, which files
-// every List result into the same table (alist §8.3: "同步扫描时
-// 顺手更新搜索索引，零额外遍历"). The wrapper is desktop-only:
+// every List result (and, since v0.72.63, every ListRecursive
+// subtree, grouped per directory) into the same table (alist
+// §8.3: "同步扫描时顺手更新搜索索引，零额外遍历"). The wrapper
+// is desktop-only:
 // SetSearchIndexEnabled is set by cmd/desktop; the Agent runs the
 // same PreviewJob code but must not build a search index on the
 // server. Index writes are best-effort — a cache failure never
@@ -568,6 +570,95 @@ func (p indexingProvider) List(ctx context.Context, ref string) ([]domain.Node, 
 		_ = p.db.UpsertNodes(p.mountID, ref, nodes)
 	}
 	return nodes, err
+}
+
+// ListRecursive forwards the recursive-listing interface
+// (v0.72.63) through the indexing wrapper, like gatedProvider
+// does through the pause gate: without it the wrapper hides the
+// inner driver's RecursiveLister from the scan's type assertion
+// (syncjobs wraps withSearchIndex inside gatedProvider, so the
+// gate forwarding alone never reaches the driver) and every
+// desktop Drive/Dropbox scan silently falls back to the
+// per-folder walk — only the Agent, index off, got the
+// server-side listing. A non-recursive inner driver reports
+// ErrNotImplemented, which the scan treats as "fall back to
+// the walk".
+func (p indexingProvider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
+	rl, ok := p.Provider.(storage.RecursiveLister)
+	if !ok {
+		return nil, storage.ErrNotImplemented
+	}
+	nodes, err := rl.ListRecursive(ctx, ref)
+	if err == nil && p.db != nil {
+		p.indexRecursive(ref, nodes)
+	}
+	return nodes, err
+}
+
+// indexRecursive files one recursive listing (the whole subtree
+// under ref) into the search index. UpsertNodes replaces ONE
+// directory's direct children (it deletes the parentPath prefix's
+// direct-child rows, then inserts the given rows), so the subtree
+// is grouped by each node's parent path and upserted per
+// directory — feeding the whole subtree under the root alone
+// would leave stale rows for files deleted deep in the tree.
+// Every folder in the result also gets its own group even when
+// it has no children in the result (an emptied folder must clear
+// its stale child rows), and so does the scan root itself (an
+// empty result clears the root's direct children).
+//
+// Path口径: node.Path is the full display path with a leading
+// slash (Drive builds "/photos/sub/a.txt" from cleanRef,
+// Dropbox returns "/"+ref), and that is what Browse/List index
+// writes store verbatim in nodes.path. The parentPath argument
+// must therefore be a prefix of the stored paths for
+// UpsertNodes' delete to match: the group key is derived from
+// node.Path itself ("/photos/sub/a.txt" → "/photos/sub",
+// "/a.txt" → ""), NOT from a driver ref — the List wrapper above
+// passes ref verbatim (Dropbox "photos/sub", Drive a file ID),
+// which never prefix-matches the stored paths, so its clearing
+// is effectively a no-op for subfolders (pre-existing; only the
+// inserts land). The scan root ref is path-like for the
+// recursive drivers ("photos", "/photos" or "" — scan.go strips
+// it from node.Path the same way), so it is normalised into the
+// stored-path口径 ("/photos", or "" for the mount root) to key
+// the root group. Index writes stay best-effort: a cache failure
+// never fails the scan.
+func (p indexingProvider) indexRecursive(ref string, nodes []domain.Node) {
+	groups := map[string][]domain.Node{}
+	dirs := map[string]bool{}
+	root := ""
+	if trimmed := strings.Trim(ref, "/"); trimmed != "" {
+		root = "/" + trimmed
+	}
+	dirs[root] = true
+	for _, n := range nodes {
+		parent := indexParentPath(n.Path)
+		groups[parent] = append(groups[parent], n)
+		if n.IsDir {
+			dirs[strings.TrimSuffix(n.Path, "/")] = true
+		}
+	}
+	for dir := range dirs {
+		if _, ok := groups[dir]; !ok {
+			groups[dir] = nil
+		}
+	}
+	for parent, group := range groups {
+		_ = p.db.UpsertNodes(p.mountID, parent, group)
+	}
+}
+
+// indexParentPath returns the parent directory of a stored
+// display path in the same口径: "/photos/sub/a.txt" →
+// "/photos/sub", and a top-level "/a.txt" → "" (the mount root,
+// matching the parentPath Browse passes for the root listing).
+func indexParentPath(p string) string {
+	p = strings.TrimSuffix(p, "/")
+	if i := strings.LastIndex(p, "/"); i > 0 {
+		return p[:i]
+	}
+	return ""
 }
 
 // withSearchIndex wraps a scan-side provider with the indexing

@@ -833,3 +833,106 @@ func TestSearchLiveFreshMountDefaultsOn(t *testing.T) {
 		t.Fatalf("fresh mount must reload SearchLive=true, got %+v", persisted)
 	}
 }
+
+// fakeRecursiveProvider is fakeBaseProvider plus ListRecursive
+// (the Drive/Dropbox shape): it answers the whole subtree under
+// the scan root in one call, node.Path a full display path with
+// a leading slash, exactly like the real drivers.
+type fakeRecursiveProvider struct {
+	*fakeBaseProvider
+	recursive []domain.Node
+}
+
+func (f *fakeRecursiveProvider) ListRecursive(context.Context, string) ([]domain.Node, error) {
+	return f.recursive, nil
+}
+
+// TestIndexingProviderForwardsRecursiveList (v0.72.63): the
+// desktop scan chain wraps the driver in indexingProvider inside
+// gatedProvider, so the wrapper must forward RecursiveLister —
+// hiding it silently kept every desktop Drive/Dropbox scan on
+// the per-folder walk (only the Agent, index off, got the
+// server-side listing). The forwarded subtree is filed into the
+// search index grouped per directory: deep nodes land, and stale
+// rows are cleared at every level — a deleted deep file, an
+// emptied folder's children, and (empty result) the root's
+// direct children. A non-recursive inner driver reports
+// ErrNotImplemented, which the scan treats as "fall back to the
+// walk".
+func TestIndexingProviderForwardsRecursiveList(t *testing.T) {
+	a := newTestApp(t)
+	seed := func(parent string, paths ...string) {
+		t.Helper()
+		nodes := make([]domain.Node, 0, len(paths))
+		for _, p := range paths {
+			nodes = append(nodes, domain.Node{Path: p, Ref: p, Name: p[strings.LastIndex(p, "/")+1:]})
+		}
+		if err := a.DB.UpsertNodes("m1", parent, nodes); err != nil {
+			t.Fatalf("seed UpsertNodes(%q): %v", parent, err)
+		}
+	}
+	// Stale index rows from an earlier browse/scan: a root file
+	// since deleted, a deep file since deleted, and a child of a
+	// folder that has since been emptied.
+	seed("/photos", "/photos/old.txt")
+	seed("/photos/sub", "/photos/sub/stale.txt", "/photos/sub/keep.txt")
+	seed("/photos/empty", "/photos/empty/gone.txt")
+
+	fake := &fakeRecursiveProvider{
+		fakeBaseProvider: &fakeBaseProvider{},
+		recursive: []domain.Node{
+			{Path: "/photos/top.txt", Ref: "photos/top.txt", Name: "top.txt", Size: 1},
+			{Path: "/photos/sub", Ref: "photos/sub", Name: "sub", IsDir: true},
+			{Path: "/photos/sub/keep.txt", Ref: "photos/sub/keep.txt", Name: "keep.txt", Size: 2},
+			{Path: "/photos/sub/nested", Ref: "photos/sub/nested", Name: "nested", IsDir: true},
+			{Path: "/photos/sub/nested/deep.txt", Ref: "photos/sub/nested/deep.txt", Name: "deep.txt", Size: 3},
+			{Path: "/photos/empty", Ref: "photos/empty", Name: "empty", IsDir: true},
+		},
+	}
+	p := indexingProvider{Provider: fake, db: a.DB, mountID: "m1"}
+	rl, ok := storage.Provider(p).(storage.RecursiveLister)
+	if !ok {
+		t.Fatal("indexingProvider does not expose RecursiveLister; the scan would fall back to the walk")
+	}
+	nodes, err := rl.ListRecursive(context.Background(), "photos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != len(fake.recursive) {
+		t.Fatalf("nodes = %d, want the inner listing (%d)", len(nodes), len(fake.recursive))
+	}
+
+	indexed := func(query string) bool {
+		t.Helper()
+		hits, err := a.DB.SearchLocal("m1", query, 50)
+		if err != nil {
+			t.Fatalf("SearchLocal(%q): %v", query, err)
+		}
+		return len(hits) > 0
+	}
+	for _, want := range []string{"top.txt", "keep.txt", "deep.txt"} {
+		if !indexed(want) {
+			t.Errorf("%s not in the search index after the recursive scan", want)
+		}
+	}
+	for _, gone := range []string{"old.txt", "stale.txt", "gone.txt"} {
+		if indexed(gone) {
+			t.Errorf("stale %s still in the search index after the recursive scan", gone)
+		}
+	}
+
+	// An empty subtree clears the root's direct children.
+	fake.recursive = nil
+	if _, err := rl.ListRecursive(context.Background(), "/photos"); err != nil {
+		t.Fatal(err)
+	}
+	if indexed("top.txt") {
+		t.Error("top.txt still indexed after an empty recursive listing of /photos")
+	}
+
+	// A driver without ListRecursive reports ErrNotImplemented.
+	p2 := indexingProvider{Provider: &fakeBaseProvider{}, db: a.DB, mountID: "m1"}
+	if _, err := p2.ListRecursive(context.Background(), "photos"); !errors.Is(err, storage.ErrNotImplemented) {
+		t.Fatalf("err = %v, want ErrNotImplemented", err)
+	}
+}

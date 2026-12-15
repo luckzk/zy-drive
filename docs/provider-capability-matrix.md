@@ -120,6 +120,7 @@ v0.61.0）10 家全接：预览代理的 Range 请求与 mpv 播放器拖进度�
 | 断点续传（跨重启，ResumableUploader） | ✓（v0.23.0：会话持久化 `upload_sessions`） | ✓（v0.23.0，同左） | ✓（v0.23.0，同左） | ✓（v0.23.0：手写 multipart + 持久化会话） | ✓（v0.9.1 起：uploadId + 已完成片持久化 SQLite） | ✓（v0.23.0：会话 id + part_size + 过期 + 已提交片持久化） | ✗（P3 未做；中断从头传） | ✗（**已验证不可行**：go-mega 上传持每调用随机 key + 内存 MAC 链、无重建路径，且 MEGA 无 part-list 查询） | ✓（mock 已验：getUploadFileStatus 查已传字节 + SQLite 会话表；真账号待 Phase 6） | — 不需要（本地复制） |
 | 变更通知 Delta | ✓ `/me/drive/root/delta` | ✓ `changes.list` | ✓ list_folder cursor + longpoll | ✗ 全量扫描 + ETag 比对 | ✗ 全量扫描 | ✗ 全量扫描（Box Events API 能否接成 DeltaSource **待核实**） | ✗ 全量扫描 | ✗ 全量扫描（全树遍历慢） | ✗ 全量扫描（v1 不做，Phase 7） | — |
 | Delta 的实际消费方 | 仅 FUSE watcher（`internal/mount/watcher.go:93`，delta 的盘 60 秒、无 delta 的盘 5 分钟轮询已访问目录）；**同步引擎不用 Delta**，同步是全量递归扫描（`internal/sync/scan.go` 的 `scanInto`）+ 基线比对 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 |
+| 服务端递归列举 RecursiveLister（v0.72.62，同步全量扫描优先用、失败回退逐层） | ✗ 逐层列目录（delta 是变更游标、非全树列举） | ✓ `files.list` 全局分页（pageSize=1000）+ 父链建路径；全局分页扫小文件夹可能慢于逐层；直子交叉校验防漏（mock 已验，真账号待验） | ✓ `list_folder` recursive=true（limit=2000 + cursor 分页，mock 已验，真账号待验） | ✗ 逐层（ListObjectsV2 前缀分页本可全树，未接） | ✗ 逐层 | ✗ 逐层 | ✗ 逐层 | ✗ 逐层 | ✗ 逐层 | ✗ 逐层（本地 walk） |
 | 服务端搜索 Search | ✓ Graph search（`$top=100`） | ✓ files.list `q=name contains …`（pageSize=100；结果无父路径，深文件导航回退到根） | ✓ search_v2（最多翻 10 页） | ✗ 走本地文件名索引 | ✓ file-entries?query=（perPage=50；结果靠 `rebuildPath` 爬 parent_id 重建路径；429 中途会整个搜索报限流） | ✓ /search（`type=file`，limit=100；只搜文件不搜文件夹） | ✓（返回带 path 的结果） | △ 仅客户端全树遍历（`Caps.SupportsSearch=false`，大库慢；仍进本地索引） | ✗ 走本地文件名索引（v1 不做，D5；Phase 7 网页版范围搜索） | ✗ 走本地文件名索引 |
 | 容量 Quota | ✓ | ✓ | ✓ | ✗ 无桶级配额 API（UI 显示“不限量”） | ✓ 按工作区（`/user/space-usage?workspaceId=`，used + available） | ✓ | ✓ | ✓（50 GB，实测账号） | ✓ getUserSizeInfo（total/used；免费账号 2 GB/天上传上限见表 G） | ✓ 磁盘总量（`statfs`，是整个文件系统的量、非文件夹配额） |
 | 家庭云 Family Cloud（v0.67.0，**免费功能**） | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ 第二 Mount（`cloud189_cloud_type=family`）：家庭会话密钥与个人云同批下发、不重新登录；容量取 `familyCapacityInfo`；家庭云→个人云服务端转存（COPY 批量任务 + `copyType:"2"`，同名保留双方、不覆盖）；个人云→家庭云无服务端端点，走同步引擎下载再上传。mock 已验（驱动 15 测 + App 2 测），真账号待验（见 §5.2 与 `docs/189-family-cloud.md`） | — |
@@ -264,6 +265,13 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
   一致。不支持：Caps 保持 false，Caps() 附近注释写明原因与证据，
   跨盘比对自动仅大小。结论写进表 B「上传保留源修改时间」行，
   同步官网功能表与 docs/sync-modes.md。
+- [ ] **服务端递归列举核查（v0.72.62）**：查官方 API 能否一次
+  列全子树（递归参数 / 全局分页 + 父链 / 前缀分页）。能：
+  实现 `storage.RecursiveLister`，Caps
+  `SupportsRecursiveList=true`，同步全量扫描自动优先用、失败
+  回退逐层；结果必须完整（漏项要报错回退，绝不把残缺树当
+  全树——镜像会误删）。不能：Caps 保持 false，逐层扫描。
+  结论写进表 D「服务端递归列举」行。
 - [ ] **校验值方言登记**：算法名 + 是否内容哈希 + 能否跨云比较
   （写进 `HashKind`；`Node.Hash` 跨云比较的前提是算法相同，
   `internal/domain/node.go` 的注释即规则）。
