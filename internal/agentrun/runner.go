@@ -86,6 +86,9 @@ type Runner struct {
 	// internally, so the Agent runner never learns that run ID),
 	// and two runs of one job cannot overlap (see running).
 	progress map[string]*liveProgress
+	// continuous is the Agent's 持续同步 watcher set (v0.72.57),
+	// created lazily on first reconcile.
+	continuous *app.ContinuousWatcher
 }
 
 // liveProgress is one run's in-memory progress (v0.44.0). Done
@@ -201,6 +204,7 @@ func (r *Runner) RegisterJobs() error {
 // a scheduler entry; manual or disabled jobs are removed from it.
 // It also refreshes the stored NextRunAt.
 func (r *Runner) JobUpserted(job domain.SyncJob) {
+	r.reconcileContinuous()
 	if !job.Enabled || job.Schedule == "" {
 		r.sched.Remove(job.ID)
 		r.updateNextRun(job.ID, nil)
@@ -230,6 +234,7 @@ func (r *Runner) JobUpserted(job domain.SyncJob) {
 // JobDeleted removes a job from the scheduler and cancels any
 // pending retry timer for it.
 func (r *Runner) JobDeleted(jobID string) {
+	defer r.reconcileContinuous()
 	r.sched.Remove(jobID)
 	r.mu.Lock()
 	if t, ok := r.retries[jobID]; ok {
@@ -237,6 +242,36 @@ func (r *Runner) JobDeleted(jobID string) {
 		delete(r.retries, jobID)
 	}
 	r.mu.Unlock()
+}
+
+// reconcileContinuous (v0.72.57) matches the Agent's 持续同步
+// watchers to the stored jobs: continuous jobs whose source
+// exposes a change cursor get a watcher that auto-runs
+// incremental rounds in batches; turning the switch off (or
+// pausing/deleting the job) stops it — the manual stop.
+func (r *Runner) reconcileContinuous() {
+	r.mu.Lock()
+	if r.continuous == nil {
+		r.continuous = app.NewContinuousWatcher(r.app,
+			func(job *domain.SyncJob, incremental bool) error {
+				if r.isRunning(job.ID) {
+					return fmt.Errorf("agentrun: 任务 %q 正在运行", job.Name)
+				}
+				go r.executeJobMode(context.Background(), *job, "", false, false, incremental)
+				return nil
+			},
+			func(jobID string) bool { return r.isRunning(jobID) })
+	}
+	w := r.continuous
+	r.mu.Unlock()
+	if r.db == nil {
+		return
+	}
+	jobs, err := r.db.ListSyncJobs()
+	if err != nil {
+		return
+	}
+	w.Reconcile(jobs)
 }
 
 // markDeleting records that a DeleteJob is in progress for jobID;
@@ -454,10 +489,12 @@ func (r *Runner) RecordSyncBytes(jobID string, n int64) {
 // "立即同步" button into a permanent disabled state.
 func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgress, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if p, ok := r.progressSnapshotLocked(jobID); ok {
+		r.mu.Unlock()
+		r.fillContinuous(&p, jobID)
 		return p, nil
 	}
+	r.mu.Unlock()
 	// No live entry (Agent restarted / never ran this life):
 	// serve the persisted last-run detail so the resident
 	// panel still shows it (v0.72.39).
@@ -473,11 +510,30 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 				if run, ok, err := r.db.GetRun(p.RunID); err == nil && ok {
 					p.ReconcileWithRun(run)
 				}
+				r.fillContinuous(&p, jobID)
 				return p, nil
 			}
 		}
 	}
-	return agentapi.JobProgress{JobID: jobID}, nil
+	p := agentapi.JobProgress{JobID: jobID}
+	r.fillContinuous(&p, jobID)
+	return p, nil
+}
+
+// fillContinuous stamps the 持续同步 panel fields from the
+// stored job + watcher state (v0.72.57).
+func (r *Runner) fillContinuous(p *agentapi.JobProgress, jobID string) {
+	if r.db == nil {
+		return
+	}
+	job, err := r.db.GetSyncJob(jobID)
+	if err != nil || job == nil {
+		return
+	}
+	r.mu.Lock()
+	w := r.continuous
+	r.mu.Unlock()
+	r.app.ContinuousStatus(p, job, w != nil && w.Watching(jobID))
 }
 
 func (r *Runner) progressSnapshotLocked(jobID string) (agentapi.JobProgress, bool) {

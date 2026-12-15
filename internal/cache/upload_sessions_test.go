@@ -75,6 +75,11 @@ func TestUploadSessionsMigrationKeepsOldDrimeRows(t *testing.T) {
 	)`); err != nil {
 		t.Fatalf("create nodes: %v", err)
 	}
+	// Minimal sync_jobs table: the v73 migration ALTERs it
+	// (continuous column, v0.72.57), same pattern as above.
+	if _, err := raw.Exec(`CREATE TABLE sync_jobs (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create sync_jobs: %v", err)
+	}
 	if _, err := raw.Exec(`CREATE TABLE schema_migrations (
 		version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
 		t.Fatalf("create schema_migrations: %v", err)
@@ -116,8 +121,8 @@ func TestUploadSessionsMigrationKeepsOldDrimeRows(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 72 {
-		t.Fatalf("schema version = %d, err = %v, want 72", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 74 {
+		t.Fatalf("schema version = %d, err = %v, want 74", v, err)
 	}
 	// Defaults on the upgraded old row.
 	if err := db.SQL.QueryRow(`SELECT provider, session_blob, chunk_size, fingerprint, expires_at, status

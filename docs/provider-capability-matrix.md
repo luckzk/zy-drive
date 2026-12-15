@@ -319,7 +319,7 @@ UI 只读 Caps 决定显隐，执行前再类型断言接口；断言失败报
 | 想加的能力 | Go 接口 | Caps 键 | UI 触点（自动跟随） |
 |---|---|---|---|
 | 服务端搜索 | `Searcher.Search` | `SupportsSearch`（仅服务端搜索算 true；客户端遍历填 false） | 跨盘搜索实时分支 + 设置页“搜索”菜单 |
-| 增量变更 | `DeltaSource.Delta`（空 cursor = 从现在开始） | `SupportsDelta` | FUSE watcher（60 秒轮询）；同步引擎**不用**，不用为同步做 Delta |
+| 增量变更 | `DeltaSource.Delta`（空 cursor = 从现在开始）；有长轮询再接 `DeltaWaiter.WaitChanges`（Dropbox） | `SupportsDelta` | 持续同步监听（v0.72.57，源端三大盘）+ FUSE watcher；新盘接入须核查变更游标能否支撑持续同步 |
 | 分享链接 | `Sharer.Share` | `SupportsShare` | Inspector 分享入口 + 右键菜单 |
 | 撤销分享 | `ShareRevoker.RevokeShare`（幂等：无链接也报成功） | `SupportsRevokeShare` | 同上（无此接口时 UI 显示“请到官网删除”） |
 | 列出全部已分享 | `ShareLister.ListShares` | `SupportsShareList` | 分享页侧栏 |

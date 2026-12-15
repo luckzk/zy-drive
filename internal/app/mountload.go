@@ -106,6 +106,10 @@ func (a *App) LoadMountsAsync() {
 	if err := a.LoadMounts(); err != nil {
 		log.Printf("mounts: async load: %v", err)
 	}
+	// Mounts are in: start 持续同步 watchers for local jobs
+	// (v0.72.57). Before this the source providers do not
+	// exist yet, so eligibility cannot be judged.
+	a.StartContinuousWatchers()
 }
 
 // MountsLoading reports whether the startup mount load is still
