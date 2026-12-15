@@ -591,15 +591,25 @@ func (r *Runner) executeJob(ctx context.Context, job domain.SyncJob, runID strin
 }
 
 // ResumeInterruptedJobs auto-resumes, once at Agent startup,
-// every enabled job whose latest run was interrupted by the
-// previous Agent life dying/restarting (v0.72.42): the user no
-// longer has to notice and click 立即同步 after an Agent update.
+// every enabled job in onlyJobIDs — the jobs THIS restart
+// interrupted, as reported by MarkInterruptedRuns (v0.72.42,
+// scoped v0.72.46): the user no longer has to notice and click
+// 立即同步 after an Agent update, and a job interrupted long ago
+// and left alone since is never surprise-started by a later
+// restart that interrupted nothing.
 // The resumed run goes through PlanForRun like any start, so a
 // fresh scan snapshot is reused and completed items are skipped.
 // A manually cancelled run is RunCancelled, not interrupted, and
 // is never resumed; a paused (disabled) job is left alone too.
 // Returns how many jobs were resumed.
-func (r *Runner) ResumeInterruptedJobs() int {
+func (r *Runner) ResumeInterruptedJobs(onlyJobIDs []string) int {
+	if len(onlyJobIDs) == 0 {
+		return 0
+	}
+	only := make(map[string]bool, len(onlyJobIDs))
+	for _, id := range onlyJobIDs {
+		only[id] = true
+	}
 	jobs, err := r.db.ListSyncJobs()
 	if err != nil {
 		r.logf("agentrun: resume interrupted: %v", err)
@@ -607,7 +617,7 @@ func (r *Runner) ResumeInterruptedJobs() int {
 	}
 	resumed := 0
 	for _, j := range jobs {
-		if !j.Enabled {
+		if !j.Enabled || !only[j.ID] {
 			continue
 		}
 		runs, err := r.db.ListRuns(j.ID, 1)

@@ -657,6 +657,7 @@ func TestResumeInterruptedJobs(t *testing.T) {
 	srcID, dstID := mountIDs(t, a)
 	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionCopy, "")
 	cancelled := saveAgentJob(t, a, srcID, dstID, domain.DirectionCopy, "")
+	staleJob := saveAgentJob(t, a, srcID, dstID, domain.DirectionCopy, "")
 
 	started := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
 	ended := started.Add(18 * time.Minute)
@@ -678,6 +679,15 @@ func TestResumeInterruptedJobs(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Interrupted long ago and left alone: a later restart that
+	// interrupted nothing must not surprise-start it (v0.72.46).
+	oldEnded := started.Add(-72 * time.Hour)
+	if err := db.SaveRun(&domain.Run{
+		ID: "run-stale-interrupted", JobID: staleJob.ID, Status: domain.RunInterrupted,
+		StartedAt: oldEnded.Add(-time.Hour), EndedAt: &oldEnded, Error: "Agent 重启中断",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	r := New(a, db, scheduler.New())
 	prog, err := r.Progress(context.Background(), job.ID)
@@ -688,8 +698,11 @@ func TestResumeInterruptedJobs(t *testing.T) {
 		t.Fatalf("stale detail not reconciled: running=%v phase=%q endedAt=%v", prog.Running, prog.Phase, prog.EndedAt)
 	}
 
-	if n := r.ResumeInterruptedJobs(); n != 1 {
-		t.Fatalf("resumed = %d, want 1 (cancelled job must not resume)", n)
+	if n := r.ResumeInterruptedJobs([]string{job.ID}); n != 1 {
+		t.Fatalf("resumed = %d, want 1 (cancelled and stale-interrupted jobs must not resume)", n)
+	}
+	if n := r.ResumeInterruptedJobs(nil); n != 0 {
+		t.Fatalf("resumed with no interrupted jobs = %d, want 0", n)
 	}
 	// waitRun would return the old interrupted record until the
 	// resumed run saves its own row; poll for a new terminal run.
@@ -718,6 +731,13 @@ func TestResumeInterruptedJobs(t *testing.T) {
 	}
 	if len(runs) != 1 || runs[0].Status != domain.RunCancelled {
 		t.Fatalf("cancelled job runs = %+v, want only the cancelled record", runs)
+	}
+	runs, err = db.ListRuns(staleJob.ID, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].ID != "run-stale-interrupted" {
+		t.Fatalf("stale-interrupted job runs = %+v, want only its old record (not surprise-started)", runs)
 	}
 	// The resumed run's log says why it started.
 	deadline := time.Now().Add(5 * time.Second)

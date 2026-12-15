@@ -104,12 +104,12 @@ func TestMarkInterruptedRuns(t *testing.T) {
 			t.Fatalf("SaveRun(%s): %v", r.ID, err)
 		}
 	}
-	n, err := db.MarkInterruptedRuns("Agent 重启中断：测试原因。", now)
+	jobIDs, err := db.MarkInterruptedRuns("Agent 重启中断：测试原因。", now)
 	if err != nil {
 		t.Fatalf("MarkInterruptedRuns: %v", err)
 	}
-	if n != 2 {
-		t.Fatalf("corrected = %d, want 2", n)
+	if len(jobIDs) != 1 || jobIDs[0] != "job-1" {
+		t.Fatalf("corrected job ids = %v, want [job-1] (deduped)", jobIDs)
 	}
 	runs, err := db.ListRuns("job-1", 0)
 	if err != nil {
@@ -134,7 +134,7 @@ func TestMarkInterruptedRuns(t *testing.T) {
 	if byID["done"].Status != domain.RunCompleted || byID["failed"].Status != domain.RunFailed || byID["failed"].Error != "boom" {
 		t.Errorf("finished rows touched: done=%+v failed=%+v", byID["done"], byID["failed"])
 	}
-	if n, err := db.MarkInterruptedRuns("again", now); err != nil || n != 0 {
-		t.Errorf("second call = %d, %v; want 0, nil", n, err)
+	if jobIDs, err := db.MarkInterruptedRuns("again", now); err != nil || len(jobIDs) != 0 {
+		t.Errorf("second call = %v, %v; want empty, nil", jobIDs, err)
 	}
 }

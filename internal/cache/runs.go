@@ -27,19 +27,39 @@ import (
 // before this fix too, since it matches on status alone.
 // ended_at is stamped with the discovery time; an existing
 // error is kept, otherwise reason (human words) fills it.
-// Returns how many rows were corrected.
-func (db *DB) MarkInterruptedRuns(reason string, now time.Time) (int64, error) {
-	res, err := db.SQL.Exec(`UPDATE runs
+// Returns the distinct job ids corrected by THIS call
+// (v0.72.46): auto-resume must only restart jobs this restart
+// actually interrupted, never a job whose latest run was
+// interrupted days ago and deliberately left alone since.
+func (db *DB) MarkInterruptedRuns(reason string, now time.Time) ([]string, error) {
+	rows, err := db.SQL.Query(`SELECT DISTINCT job_id FROM runs WHERE status IN (?, ?)`,
+		string(domain.RunRunning), string(domain.RunPending))
+	if err != nil {
+		return nil, fmt.Errorf("cache: mark interrupted runs: %w", err)
+	}
+	var jobIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("cache: mark interrupted runs: %w", err)
+		}
+		jobIDs = append(jobIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("cache: mark interrupted runs: %w", err)
+	}
+	rows.Close()
+	if _, err := db.SQL.Exec(`UPDATE runs
 		SET status = ?, ended_at = COALESCE(ended_at, ?),
 			error = CASE WHEN error = '' THEN ? ELSE error END
 		WHERE status IN (?, ?)`,
 		string(domain.RunInterrupted), now.UTC().Format(time.RFC3339), reason,
-		string(domain.RunRunning), string(domain.RunPending))
-	if err != nil {
-		return 0, fmt.Errorf("cache: mark interrupted runs: %w", err)
+		string(domain.RunRunning), string(domain.RunPending)); err != nil {
+		return nil, fmt.Errorf("cache: mark interrupted runs: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	return jobIDs, nil
 }
 
 // SaveRun upserts one run row. The runner calls it when a run
