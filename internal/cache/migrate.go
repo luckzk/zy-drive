@@ -604,6 +604,7 @@ var migrations = []string{
 	// left off instead of replaying or missing changes.
 	`CREATE TABLE IF NOT EXISTS sync_watch_state (
 		job_id TEXT PRIMARY KEY,
+		src_mount TEXT NOT NULL DEFAULT '',
 		cursor TEXT NOT NULL DEFAULT '',
 		pending INTEGER NOT NULL DEFAULT 0,
 		last_check_at TEXT,
