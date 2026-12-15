@@ -946,27 +946,28 @@ func (r *Runner) scheduleRetry(job domain.SyncJob) {
 // cannot resurrect the row either.
 func (r *Runner) markJobRun(job domain.SyncJob, ok bool) {
 	now := time.Now().UTC()
-	job.LastRunAt = &now
-	job.LastRunOK = ok
-	if next, err := scheduler.NextRun(job.Schedule, now); err == nil && !next.IsZero() {
-		job.NextRunAt = &next
+	// Next run follows the schedule as stored NOW, not the
+	// run-start snapshot: the schedule may have been edited and
+	// pushed mid-run (v0.72.48).
+	schedule := job.Schedule
+	if cur, err := r.db.GetSyncJob(job.ID); err == nil && cur != nil {
+		schedule = cur.Schedule
 	}
-	_, _ = r.db.UpdateSyncJobIfExists(&job)
+	var nextRun *time.Time
+	if next, err := scheduler.NextRun(schedule, now); err == nil && !next.IsZero() {
+		nextRun = &next
+	}
+	// Stamp only the outcome columns. Writing the whole
+	// run-start snapshot back reverted mid-run changes: a rename
+	// pushed during the run went back to the old name, and a
+	// pause flipped back to enabled (v0.72.48).
+	_, _ = r.db.MarkSyncJobRun(job.ID, ok, nextRun)
 }
 
 func (r *Runner) updateNextRun(jobID string, next *time.Time) {
-	jobs, err := r.db.ListSyncJobs()
-	if err != nil {
-		return
-	}
-	for _, j := range jobs {
-		if j.ID == jobID {
-			j.NextRunAt = next
-			// Conditional update, same reason as markJobRun:
-			// a blind upsert here could resurrect a job
-			// deleted between the list and the write (B5).
-			_, _ = r.db.UpdateSyncJobIfExists(j)
-			return
-		}
-	}
+	// Column-only conditional update, same reason as markJobRun:
+	// a whole-row write-back can revert a rename or pause that
+	// landed after the row was read, and a blind upsert could
+	// resurrect a deleted job (B5).
+	_, _ = r.db.SetSyncJobNextRun(jobID, next)
 }
