@@ -168,6 +168,16 @@ type DeltaSource interface {
 	Delta(ctx context.Context, cursor string) (changes []domain.Node, newCursor string, err error)
 }
 
+// DeltaWaiter is the optional long-poll half of DeltaSource
+// (v0.72.57 持续同步): block up to timeout waiting for changes
+// after cursor, reporting whether any arrived. Dropbox
+// implements it via list_folder/longpoll; Google Drive and
+// OneDrive have no client long-poll, so the watcher polls
+// their Delta on an interval instead.
+type DeltaWaiter interface {
+	WaitChanges(ctx context.Context, cursor string, timeout time.Duration) (changed bool, err error)
+}
+
 // ShareInfo is the result of creating a share link: the public
 // URL and, when the provider reports one, when the link stops
 // working. ExpiresAt is zero when the provider sets no expiry —

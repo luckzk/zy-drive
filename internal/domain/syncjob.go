@@ -88,13 +88,20 @@ type SyncJob struct {
 	// AgentID names the specific Agent when RunOn is RunOnAgent (or
 	// RunOnServer with an explicit choice). Empty means the default
 	// Agent. Ignored when RunOn is RunOnLocal.
-	AgentID   string     `json:"agentId,omitempty"`
-	Enabled   bool       `json:"enabled"`
-	LastRunAt *time.Time `json:"lastRunAt,omitempty"`
-	LastRunOK bool       `json:"lastRunOk"`
-	NextRunAt *time.Time `json:"nextRunAt,omitempty"`
-	CreatedAt time.Time  `json:"createdAt"`
-	UpdatedAt time.Time  `json:"updatedAt"`
+	AgentID string `json:"agentId,omitempty"`
+	// Continuous (v0.72.57 持续同步): watch the source for
+	// changes (Google Drive changes / OneDrive delta /
+	// Dropbox longpoll) and auto-run incremental rounds in
+	// batches. Only meaningful when the source provider
+	// implements storage.DeltaSource; the executor (desktop
+	// for local jobs, Agent otherwise) owns the watcher.
+	Continuous bool       `json:"continuous,omitempty"`
+	Enabled    bool       `json:"enabled"`
+	LastRunAt  *time.Time `json:"lastRunAt,omitempty"`
+	LastRunOK  bool       `json:"lastRunOk"`
+	NextRunAt  *time.Time `json:"nextRunAt,omitempty"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
 }
 
 // DeletesAllowed resolves the effective delete switch for this job:

@@ -304,6 +304,10 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"entries": m.list(pth), "cursor": "cur-" + pth, "has_more": false})
 	case "/2/files/list_folder/continue":
 		writeJSON(w, map[string]any{"entries": []any{}, "cursor": arg["cursor"], "has_more": false})
+	case "/2/files/list_folder/get_latest_cursor":
+		writeJSON(w, map[string]any{"cursor": "latest-cur"})
+	case "/2/files/list_folder/longpoll":
+		writeJSON(w, map[string]any{"changes": true})
 	case "/2/files/get_metadata":
 		if m.dirs[pth] || m.files[pth] != nil {
 			writeJSON(w, m.entryJSON(pth))

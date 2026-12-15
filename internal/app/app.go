@@ -118,6 +118,11 @@ type App struct {
 	// and dies with the process. Guarded by agentProgressMu.
 	agentProgressSeen map[string]agentapi.JobProgress
 	agentProgressMu   sync.Mutex
+	// continuous is the desktop's 持续同步 watcher set for
+	// local jobs (v0.72.57), created lazily by
+	// StartContinuousWatchers. Guarded by continuousMu.
+	continuousMu sync.Mutex
+	continuous   *ContinuousWatcher
 	// secrets encrypts mount credentials at rest (AES-256-GCM, key
 	// from the config dir's master.key). Nil until SetSecrets is
 	// called at startup; cloud mounts cannot be added without it.

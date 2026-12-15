@@ -52,7 +52,7 @@ type Caps struct {
 	// list all read this field, never their own per-provider
 	// lists.
 	SupportsSearch          bool `json:"supportsSearch"`
-	SupportsDelta           bool `json:"supportsDelta"` // incremental cursor
+	SupportsDelta           bool `json:"supportsDelta"` // change cursor (持续同步源端监听, v0.72.57: Google Drive/OneDrive/Dropbox)
 	SupportsThumbnail       bool `json:"supportsThumbnail"`
 	SupportsResumableUpload bool `json:"supportsResumableUpload"`
 	SupportsEncryption      bool `json:"supportsEncryption"` // SSE / SSE-KMS / SSE-C (S3)

@@ -9,7 +9,7 @@ pCloud, MEGA, China Telecom Cloud (天翼云盘) and local folders from a single
 desktop app — browse, transfer, sync and play without juggling web pages and
 separate clients.
 
-[![Version](https://img.shields.io/badge/version-v0.72.56-brightgreen)](https://github.com/luckzk/zy-drive)
+[![Version](https://img.shields.io/badge/version-v0.72.57-brightgreen)](https://github.com/luckzk/zy-drive)
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-zydrive.tool.mba-green)](https://zydrive.tool.mba)
@@ -30,7 +30,9 @@ separate clients.
   the task with live progress, logs and a persisted summary. The scan snapshot
   never expires mid-run, so an interrupted 24-hour transfer resumes from the
   same list instead of rescanning; after a run completes, incremental sync
-  picks up only what changed since. Deletion is off by default, and a safety
+  picks up only what changed since; with Google Drive / OneDrive /
+  Dropbox as the source, continuous sync watches the change cursor
+  and runs incremental rounds automatically. Deletion is off by default, and a safety
   gate stops the run when too many files would be deleted. Uploads preserve
   the source modification time where the provider supports it (OneDrive,
   Google Drive, Dropbox, Box, pCloud, Drime, local), so size+time compare
@@ -127,7 +129,7 @@ Cloudflare R2、Drime、Box、pCloud、MEGA、天翼云盘与本地文件夹放�
 API 原生实现，不用 rclone。
 
 主要功能：多账号挂载与跨盘复制/搜索；单向复制、镜像、双向同步（扫描
-快照定清单、中断续跑不重扫、跑完可增量同步，删除默认关、删太多有安全
+快照定清单、中断续跑不重扫、跑完可增量同步，源端是 Google Drive/OneDrive/Dropbox 还可开持续同步自动增量，删除默认关、删太多有安全
 闸，上传保留源修改时间（支持的盘跨盘可用大小+时间比对，不支持的自动按大小比对防重复传），逻辑见 docs/sync-modes.md）；服务器 Agent 定时
 同步（桌面关机也能跑）；端到端加密保险库（内容与文件名上云前加密，口令 +
 恢复码解锁，解密永远免费）；内置视频/音乐播放器；跨盘搜索与预览；断点

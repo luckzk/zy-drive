@@ -319,7 +319,7 @@ export interface Caps {
    * lists.
    */
   supportsSearch: boolean;
-  /** incremental cursor */
+  /** change cursor (持续同步源端监听, v0.72.57: Google Drive/OneDrive/Dropbox) */
   supportsDelta: boolean;
   supportsThumbnail: boolean;
   supportsResumableUpload: boolean;
@@ -860,6 +860,19 @@ export interface JobProgress {
   priorSucceeded?: number;
   priorBytesDone?: number;
   priorElapsedSecs?: number;
+  /**
+   * Continuous* (v0.72.57 持续同步): the job watches its
+   * source (Google Drive/OneDrive/Dropbox change cursor) and
+   * auto-runs incremental rounds. ContinuousWatching is the
+   * executor's live watcher; Pending is batched changes not
+   * yet synced; LastCheck/Error from the persisted watcher
+   * state. Older Agents leave these empty.
+   */
+  continuous?: boolean;
+  continuousWatching?: boolean;
+  continuousPending?: number;
+  continuousLastCheck?: string;
+  continuousError?: string;
   unavailable?: boolean;
   unavailableReason?: string;
   observedAt?: string;
@@ -2094,6 +2107,15 @@ export interface SyncJob {
    * Agent. Ignored when RunOn is RunOnLocal.
    */
   agentId?: string;
+  /**
+   * Continuous (v0.72.57 持续同步): watch the source for
+   * changes (Google Drive changes / OneDrive delta /
+   * Dropbox longpoll) and auto-run incremental rounds in
+   * batches. Only meaningful when the source provider
+   * implements storage.DeltaSource; the executor (desktop
+   * for local jobs, Agent otherwise) owns the watcher.
+   */
+  continuous?: boolean;
   enabled: boolean;
   lastRunAt?: string;
   lastRunOk: boolean;

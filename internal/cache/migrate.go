@@ -597,6 +597,19 @@ var migrations = []string{
 		dst_json TEXT NOT NULL DEFAULT '',
 		scanned_at TEXT NOT NULL
 	)`,
+	// v73 (v0.72.57 持续同步): per-job continuous-sync switch.
+	`ALTER TABLE sync_jobs ADD COLUMN continuous INTEGER NOT NULL DEFAULT 0`,
+	// v74 (v0.72.57 持续同步): persisted change cursor + watcher
+	// status per job, so a restart resumes watching where it
+	// left off instead of replaying or missing changes.
+	`CREATE TABLE IF NOT EXISTS sync_watch_state (
+		job_id TEXT PRIMARY KEY,
+		cursor TEXT NOT NULL DEFAULT '',
+		pending INTEGER NOT NULL DEFAULT 0,
+		last_check_at TEXT,
+		last_error TEXT NOT NULL DEFAULT '',
+		updated_at TEXT NOT NULL
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

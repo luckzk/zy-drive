@@ -199,6 +199,7 @@ function jobFromEditor(o: {
   schedule: string
   runOn: SyncJob['runOn']
   agentId: string
+  continuous: boolean
   enabled: boolean
   createdAt: string
   updatedAt: string
@@ -228,6 +229,7 @@ function jobFromEditor(o: {
     schedule: o.schedule,
     runOn: o.runOn,
     agentId: o.runOn === 'local' ? '' : o.agentId || undefined,
+    continuous: o.continuous || undefined,
     enabled: o.enabled,
     lastRunAt: undefined,
     lastRunOk: false,
@@ -611,6 +613,7 @@ function SyncJobEditor({
     return second ? rootSel(second) : LOCAL_ROOT
   })
   const [direction, setDirection] = useState<SyncJob['direction']>(initial?.direction ?? 'copy')
+  const [continuous, setContinuous] = useState(initial?.continuous ?? false)
   const [compare, setCompare] = useState<SyncJob['compare']>(initial?.compare ?? defaultCompare)
   // 跨盘比较（v0.72.53）：源和目标是不同网盘时，各盘的修改
   // 时间是各自的上传时间，永远对不上——「大小 + 修改时间」
@@ -634,6 +637,9 @@ function SyncJobEditor({
   const compareRisky =
     crossMount &&
     ((compare === 'size+time' && !dstPreservesTime) || (compare === 'checksum' && crossProvider))
+  // 持续同步（v0.72.57）：源端是 Google Drive / OneDrive /
+  // Dropbox（有变更游标）才能开，执行端监听变更自动增量。
+  const srcSupportsDelta = mounts.find((mm) => mm.id === src.mountId)?.caps.supportsDelta ?? false
   useEffect(() => {
     if (initial == null && !compareTouched) {
       setCompare(crossMount && !dstPreservesTime ? 'size' : defaultCompare)
@@ -682,7 +688,7 @@ function SyncJobEditor({
   // 定时默认收起；摘要行写清当前值，首屏只留名称、双栏、
   // 方向、过滤规则。
   const [showAdvanced, setShowAdvanced] = useState(false)
-  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'} · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`
+  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'} · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}${continuous && srcSupportsDelta ? ' · 持续同步开' : ''}`
 
   const buildJob = useCallback((): SyncJob => {
     return jobFromEditor({
@@ -697,6 +703,7 @@ function SyncJobEditor({
       schedule,
       runOn: effectiveRunOn,
       agentId: effectiveRunOn === 'agent' ? agentId : '',
+      continuous: continuous && srcSupportsDelta,
       // v0.53.0：编辑已有任务时保留它原来的 enabled——之前
       // 这里写死 true，打开一个已停用的任务点保存会被静默
       // 改回启用。新建任务默认启用。
@@ -705,7 +712,7 @@ function SyncJobEditor({
       updatedAt: new Date().toISOString(),
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, name, src, dst, direction, compare, deleteEnabled, excludeText, schedule, effectiveRunOn, agentId])
+  }, [jobId, name, src, dst, direction, compare, deleteEnabled, excludeText, schedule, effectiveRunOn, agentId, continuous, srcSupportsDelta])
 
   // Per-item conflict choices (§7): kept in a ref so a fresh
   // preview (debounced re-compare) re-applies the user's picks
@@ -939,6 +946,7 @@ function SyncJobEditor({
             schedule,
             runOn: effectiveRunOn,
             agentId: effectiveRunOn === 'agent' ? agentId : '',
+      continuous: continuous && srcSupportsDelta,
             enabled: true,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
@@ -1239,6 +1247,23 @@ function SyncJobEditor({
               <div className="hint">点“立即同步”时，任务配置和用到的网盘凭证会自动一起推到 Agent（不用导文件、不用口令）；桌面关掉也跑。</div>
             </div>
           )}
+          <div className="field">
+            <label>持续同步</label>
+            <Segmented
+              ariaLabel="持续同步"
+              value={continuous && srcSupportsDelta ? 'on' : 'off'}
+              onChange={(v) => setContinuous(v === 'on')}
+              options={[
+                { value: 'off' as const, label: '关' },
+                { value: 'on' as const, label: '开：源端有变化自动同步', disabled: !srcSupportsDelta },
+              ]}
+            />
+            <div className="hint">
+              {srcSupportsDelta
+                ? '监听源端变更（Google Drive / OneDrive / Dropbox 变更游标），攒一批自动跑增量同步；删除按上面的删除开关和安全闸。先完整同步一轮建基线，之后持续接力。'
+                : '源端网盘没有变更通知接口（只有 Google Drive / OneDrive / Dropbox 支持），持续同步不可用，可用定时或增量同步。'}
+            </div>
+          </div>
           <div className="field">
             <label>定时</label>
             <SearchableSelect
@@ -2574,6 +2599,32 @@ export default function SyncJobsPage({
     }
   }
 
+  // 持续同步手动停止/开启（v0.72.57）：翻转 continuous 并
+  // 保存+推送，执行端监听随之停/启，与暂停同一条路。
+  const toggleContinuous = async (job: SyncJob) => {
+    const next: SyncJob = { ...job, continuous: !job.continuous, updatedAt: new Date().toISOString() }
+    setTogglingId(job.id)
+    try {
+      const saved = await api.saveSyncJob(next)
+      if (!saved) throw new Error('保存任务失败')
+      setJobs((prev) => prev.map((j) => (j.id === job.id ? saved : j)))
+      if (next.runOn !== 'local') {
+        try {
+          await api.pushJobToAgent(job.id)
+        } catch (e) {
+          onToast?.(`持续同步已${next.continuous ? '开启' : '停止'}，但推送到 Agent 失败（${friendlyError(e)}），Agent 上还是旧状态。`, 'error')
+          return
+        }
+      }
+      onToast?.(next.continuous ? `任务“${job.name}”持续同步已开启，源端有变化会自动增量同步。` : `任务“${job.name}”持续同步已停止。`)
+      await refreshAgentProgress()
+    } catch (e) {
+      setError(friendlyError(e))
+    } finally {
+      setTogglingId(null)
+    }
+  }
+
   // 双击重命名保存：走现有保存接口，Agent 任务连带推送，
   // 与暂停/恢复同一条路。空名拦截并留在编辑状态。
   const commitRename = async (job: SyncJob) => {
@@ -2848,6 +2899,19 @@ export default function SyncJobsPage({
                     {job.lastRunAt ? ` · 上次 ${formatTime(job.lastRunAt)}${job.lastRunOk ? '成功' : '失败'}` : ' · 还没跑过'}
                     {job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
                   </div>
+                  {job.continuous && (
+                    <div className="job-meta">
+                      持续同步：
+                      {agentProgress[job.id]?.continuousWatching ? '监听中' : job.enabled === false ? '任务已暂停' : '未监听（源端不支持或执行端未启动）'}
+                      {agentProgress[job.id]?.continuousLastCheck
+                        ? ` · 上次检查 ${formatTime(agentProgress[job.id].continuousLastCheck!)}`
+                        : ''}
+                      {(agentProgress[job.id]?.continuousPending ?? 0) > 0
+                        ? ` · 待处理变更 ${agentProgress[job.id].continuousPending} 项`
+                        : ''}
+                      {agentProgress[job.id]?.continuousError ? ` · ${agentProgress[job.id].continuousError}` : ''}
+                    </div>
+                  )}
                 </div>
                 <span style={{ flex: 1 }} />
                 <div className="job-actions" style={{ marginTop: 0 }}>
@@ -2874,6 +2938,16 @@ export default function SyncJobsPage({
                   >
                     {isJobRunning(job) ? '运行中…' : '立即同步'}
                   </button>
+                  {(job.continuous || (mounts.find((m) => m.id === job.srcMount)?.caps.supportsDelta ?? false)) && (
+                    <button
+                      className="btn btn-sm"
+                      disabled={togglingId === job.id}
+                      onClick={() => void toggleContinuous(job)}
+                      title={job.continuous ? '停止监听源端变更，不再自动增量同步' : '监听源端变更，有变化自动增量同步'}
+                    >
+                      {job.continuous ? '停止持续同步' : '开启持续同步'}
+                    </button>
+                  )}
                   {job.lastRunOk && !isJobRunning(job) && (
                     <button
                       className="btn btn-sm"

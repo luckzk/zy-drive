@@ -879,15 +879,18 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 }
 
 // Delta implements storage.DeltaSource via the list_folder cursor.
-// An empty cursor starts a fresh recursive listing and returns its
-// cursor; a non-empty cursor continues from it.
+// An empty cursor means "start from now" (get_latest_cursor, no
+// history replay — v0.72.57; the old fresh-listing form reported
+// the whole tree as changes, which a watcher would read as a
+// burst). A non-empty cursor continues from it.
 func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, string, error) {
 	var resp listResp
 	if cursor == "" {
-		if err := p.rpc(ctx, "Delta", "/2/files/list_folder",
+		if err := p.rpc(ctx, "Delta", "/2/files/list_folder/get_latest_cursor",
 			map[string]any{"path": "", "recursive": true, "include_deleted": true}, &resp); err != nil {
 			return nil, "", err
 		}
+		return nil, resp.Cursor, nil
 	} else {
 		if err := p.rpc(ctx, "Delta", "/2/files/list_folder/continue",
 			map[string]any{"cursor": cursor}, &resp); err != nil {
@@ -899,6 +902,58 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 		out = append(out, e.node())
 	}
 	return out, resp.Cursor, nil
+}
+
+// WaitChanges implements storage.DeltaWaiter via
+// list_folder/longpoll on the notify host (no auth header —
+// the cursor itself is the capability, per Dropbox docs).
+// timeout is clamped to Dropbox's 30–480s window by the
+// caller passing a sane value; a backoff hint is honoured by
+// sleeping it out before reporting.
+func (p *Provider) WaitChanges(ctx context.Context, cursor string, timeout time.Duration) (bool, error) {
+	secs := int(timeout / time.Second)
+	if secs < 30 {
+		secs = 30
+	}
+	if secs > 480 {
+		secs = 480
+	}
+	base := p.apiBase
+	if base == defaultAPIBase {
+		base = "https://notify.dropboxapi.com"
+	}
+	body, _ := json.Marshal(map[string]any{"cursor": cursor, "timeout": secs})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		base+"/2/files/list_folder/longpoll", bytes.NewReader(body))
+	if err != nil {
+		return false, p.wrap("WaitChanges", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// Long-poll outlives the API client's 120s total timeout;
+	// use the no-total-timeout download client (ctx cancels).
+	resp, err := p.downloadClient.Do(ctx, req)
+	if err != nil {
+		return false, p.wrap("WaitChanges", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, p.wrap("WaitChanges", p.readError(resp))
+	}
+	var out struct {
+		Changes bool `json:"changes"`
+		Backoff int  `json:"backoff"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false, p.wrap("WaitChanges", err)
+	}
+	if out.Backoff > 0 {
+		select {
+		case <-time.After(time.Duration(out.Backoff) * time.Second):
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	return out.Changes, nil
 }
 
 // Share implements storage.Sharer via create_shared_link_with_settings.
@@ -1135,6 +1190,7 @@ func mimeOf(name string) string {
 var (
 	_ storage.Provider          = (*Provider)(nil)
 	_ storage.DeltaSource       = (*Provider)(nil)
+	_ storage.DeltaWaiter       = (*Provider)(nil)
 	_ storage.Searcher          = (*Provider)(nil)
 	_ storage.Sharer            = (*Provider)(nil)
 	_ storage.Thumber           = (*Provider)(nil)

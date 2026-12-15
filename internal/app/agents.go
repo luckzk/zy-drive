@@ -552,16 +552,21 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 			// (v0.48.0: done/total/current + bytes/speed); a
 			// job with no live entry yet (plan still building
 			// or between runs) falls back to the running flag.
+			watching := a.continuous != nil && a.continuous.Watching(job.ID)
 			if p, ok := a.localProgressSnapshot(job.ID); ok {
+				a.ContinuousStatus(&p, job, watching)
 				out = append(out, p)
 			} else if p, ok := a.latestPersistedDetail(job.ID); ok {
 				// Resident panel (v0.72.39): after an app
 				// restart the last run's detail still shows.
 				// Local jobs only — Agent jobs never replay a
 				// desktop-side copy (v0.72.43).
+				a.ContinuousStatus(&p, job, watching)
 				out = append(out, p)
 			} else {
-				out = append(out, agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)})
+				p := agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)}
+				a.ContinuousStatus(&p, job, watching)
+				out = append(out, p)
 			}
 			continue
 		}

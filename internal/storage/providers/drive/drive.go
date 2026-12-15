@@ -1305,36 +1305,45 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 		// No history to replay from a fresh token.
 		return nil, cursor, nil
 	}
-	u := p.apiBase + "/drive/v3/changes?pageToken=" + url.QueryEscape(cursor) +
-		"&fields=" + url.QueryEscape("nextPageToken,newStartPageToken,changes(fileId,removed,file("+fileFields+"))")
-	var resp struct {
-		NextPageToken     string `json:"nextPageToken"`
-		NewStartPageToken string `json:"newStartPageToken"`
-		Changes           []struct {
-			FileID  string    `json:"fileId"`
-			Removed bool      `json:"removed"`
-			File    driveFile `json:"file"`
-		} `json:"changes"`
-	}
-	if err := p.getJSON(ctx, "Delta", u, &resp); err != nil {
-		return nil, "", err
-	}
-	out := make([]domain.Node, 0, len(resp.Changes))
-	for _, c := range resp.Changes {
-		n := c.File.node("/" + c.File.Name)
-		if c.Removed {
-			if n.Extra == nil {
-				n.Extra = map[string]string{}
-			}
-			n.Extra["removed"] = "true"
+	// Page through until newStartPageToken (v0.72.57: a burst
+	// bigger than one page must not strand the rest behind a
+	// nextPageToken the watcher would treat as the new cursor
+	// and re-read forever — it works either way, but one call
+	// returning the whole batch keeps pending counts honest).
+	var out []domain.Node
+	for {
+		u := p.apiBase + "/drive/v3/changes?pageToken=" + url.QueryEscape(cursor) +
+			"&fields=" + url.QueryEscape("nextPageToken,newStartPageToken,changes(fileId,removed,file("+fileFields+"))")
+		var resp struct {
+			NextPageToken     string `json:"nextPageToken"`
+			NewStartPageToken string `json:"newStartPageToken"`
+			Changes           []struct {
+				FileID  string    `json:"fileId"`
+				Removed bool      `json:"removed"`
+				File    driveFile `json:"file"`
+			} `json:"changes"`
 		}
-		out = append(out, n)
+		if err := p.getJSON(ctx, "Delta", u, &resp); err != nil {
+			return nil, "", err
+		}
+		for _, c := range resp.Changes {
+			n := c.File.node("/" + c.File.Name)
+			if c.Removed {
+				if n.Extra == nil {
+					n.Extra = map[string]string{}
+				}
+				n.Extra["removed"] = "true"
+			}
+			out = append(out, n)
+		}
+		if resp.NewStartPageToken != "" {
+			return out, resp.NewStartPageToken, nil
+		}
+		if resp.NextPageToken == "" {
+			return out, cursor, nil
+		}
+		cursor = resp.NextPageToken
 	}
-	next := resp.NewStartPageToken
-	if next == "" {
-		next = resp.NextPageToken
-	}
-	return out, next, nil
 }
 
 // Share implements storage.Sharer: anyone-with-link read, then the

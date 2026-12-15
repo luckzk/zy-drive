@@ -187,15 +187,26 @@ type JobProgress struct {
 	// also set on a rescan-after-interruption so the reason
 	// is visible outside the log. Older Agents leave these
 	// empty and the panel shows segment-only figures.
-	Resumed            bool      `json:"resumed,omitempty"`
-	ResumeNote         string    `json:"resumeNote,omitempty"`
-	SnapshotAgeMinutes int       `json:"snapshotAgeMinutes,omitempty"`
-	PriorSucceeded     int       `json:"priorSucceeded,omitempty"`
-	PriorBytesDone     int64     `json:"priorBytesDone,omitempty"`
-	PriorElapsedSecs   int64     `json:"priorElapsedSecs,omitempty"`
-	Unavailable        bool      `json:"unavailable,omitempty"`
-	UnavailableReason  string    `json:"unavailableReason,omitempty"`
-	ObservedAt         time.Time `json:"observedAt,omitempty"`
+	Resumed            bool   `json:"resumed,omitempty"`
+	ResumeNote         string `json:"resumeNote,omitempty"`
+	SnapshotAgeMinutes int    `json:"snapshotAgeMinutes,omitempty"`
+	PriorSucceeded     int    `json:"priorSucceeded,omitempty"`
+	PriorBytesDone     int64  `json:"priorBytesDone,omitempty"`
+	PriorElapsedSecs   int64  `json:"priorElapsedSecs,omitempty"`
+	// Continuous* (v0.72.57 持续同步): the job watches its
+	// source (Google Drive/OneDrive/Dropbox change cursor) and
+	// auto-runs incremental rounds. ContinuousWatching is the
+	// executor's live watcher; Pending is batched changes not
+	// yet synced; LastCheck/Error from the persisted watcher
+	// state. Older Agents leave these empty.
+	Continuous          bool      `json:"continuous,omitempty"`
+	ContinuousWatching  bool      `json:"continuousWatching,omitempty"`
+	ContinuousPending   int       `json:"continuousPending,omitempty"`
+	ContinuousLastCheck time.Time `json:"continuousLastCheck,omitempty"`
+	ContinuousError     string    `json:"continuousError,omitempty"`
+	Unavailable         bool      `json:"unavailable,omitempty"`
+	UnavailableReason   string    `json:"unavailableReason,omitempty"`
+	ObservedAt          time.Time `json:"observedAt,omitempty"`
 }
 
 // ReconcileWithRun makes a persisted progress detail agree with

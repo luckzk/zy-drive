@@ -620,13 +620,20 @@ func (a *App) SaveSyncJob(job *domain.SyncJob) (*domain.SyncJob, error) {
 			return nil, err
 		}
 	}
+	// 持续同步 watcher follows the saved switch (v0.72.57):
+	// turning it on starts watching, off/paused stops it.
+	a.StartContinuousWatchers()
 	return job, nil
 }
 
 // DeleteSyncJob removes a saved job. It never touches cloud data.
 func (a *App) DeleteSyncJob(id string) error {
 	if a.DB != nil {
-		return a.DB.DeleteSyncJob(id)
+		if err := a.DB.DeleteSyncJob(id); err != nil {
+			return err
+		}
+		_ = a.DB.DeleteSyncWatchState(id)
 	}
+	a.StartContinuousWatchers()
 	return nil
 }
