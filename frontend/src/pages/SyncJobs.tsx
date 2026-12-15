@@ -634,9 +634,20 @@ function SyncJobEditor({
   const dstPreservesTime =
     dst.mountId === 'local' ||
     (mounts.find((m) => m.id === dst.mountId)?.caps.supportsPreserveModTime ?? false)
+  const srcPreservesTime =
+    src.mountId === 'local' ||
+    (mounts.find((m) => m.id === src.mountId)?.caps.supportsPreserveModTime ?? false)
+  // v0.72.59：目标不支持保留源修改时间时，「大小 + 修改时间」
+  // 直接置灰不可选（用户要求默认不给选），不是选了再提醒；
+  // 双向同步两边都是目标，任一边不支持都置灰。校验值跨厂商
+  // 算法不同、会回退大小+时间，同样置灰。已有任务已选了
+  // 不可用方式时保留原值并提示改仅大小，不擅自改。
+  const timeCompareUnavailable =
+    crossMount && (!dstPreservesTime || (direction === 'bidirectional' && !srcPreservesTime))
+  const checksumUnavailable = crossProvider
   const compareRisky =
-    crossMount &&
-    ((compare === 'size+time' && !dstPreservesTime) || (compare === 'checksum' && crossProvider))
+    (compare === 'size+time' && timeCompareUnavailable) ||
+    (compare === 'checksum' && checksumUnavailable)
   // 持续同步（v0.72.57）：源端是 Google Drive / OneDrive /
   // Dropbox（有变更游标）才能开，执行端监听变更自动增量。
   const srcSupportsDelta = mounts.find((mm) => mm.id === src.mountId)?.caps.supportsDelta ?? false
@@ -645,6 +656,14 @@ function SyncJobEditor({
       setCompare(crossMount && !dstPreservesTime ? 'size' : defaultCompare)
     }
   }, [initial, compareTouched, crossMount, dstPreservesTime, defaultCompare])
+  // 新建任务换目标后当前比较方式变不可用（选项已置灰）：自动
+  // 落回仅大小，不留一个选不回去的选中值。已有任务不擅自改，
+  // 靠下方提示 + 一键改。
+  useEffect(() => {
+    if (initial == null && compareRisky) {
+      setCompare('size')
+    }
+  }, [initial, compareRisky])
   // Per-job delete switch (v0.20.0, §20): null = follow the global
   // default, true/false override it for this job alone.
   const [deleteEnabled, setDeleteEnabled] = useState<boolean | null>(initial?.deleteEnabled ?? null)
@@ -688,7 +707,11 @@ function SyncJobEditor({
   // 定时默认收起；摘要行写清当前值，首屏只留名称、双栏、
   // 方向、过滤规则。
   const [showAdvanced, setShowAdvanced] = useState(false)
-  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'} · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}${continuous && srcSupportsDelta ? ' · 持续同步开' : ''}`
+  // 持续同步与定时互斥（v0.72.59）：持续开着时定时隐藏且不
+  // 生效，摘要也不报定时；关掉持续同步恢复原定时设置（编辑器
+  // 状态和已存 schedule 都保留，只是持续期间调度不注册）。
+  const continuousOn = continuous && srcSupportsDelta
+  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'}${continuousOn ? ' · 持续同步开（定时不生效）' : ` · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`}`
 
   const buildJob = useCallback((): SyncJob => {
     return jobFromEditor({
@@ -1166,14 +1189,24 @@ function SyncJobEditor({
               showLabel
               options={(['size+time', 'size', 'checksum'] as const).map((v) => ({
                 value: v,
-                label: `${compareLabel(v)}${defaultCompare === v ? '（默认）' : ''}`,
+                label: `${compareLabel(v)}${defaultCompare === v ? '（默认）' : ''}${
+                  v === 'size+time' && timeCompareUnavailable
+                    ? '（目标不支持保留修改时间，不可用）'
+                    : v === 'checksum' && checksumUnavailable
+                      ? '（跨厂商校验算法不同，不可用）'
+                      : ''
+                }`,
+                disabled:
+                  (v === 'size+time' && timeCompareUnavailable) ||
+                  (v === 'checksum' && checksumUnavailable),
               }))}
             />
             {compareRisky && (
               <div className="hint" style={{ marginTop: 6 }}>
-                目标网盘不支持上传保留源修改时间，它的修改时间是上传时间，和源端对不上
-                {compare === 'checksum' ? '，校验值算法也不同、会回退到大小 + 修改时间' : ''}
-                ，已传好的文件会被判成「待更新」每轮重复传。跨盘建议用「仅大小」。
+                {compare === 'checksum'
+                  ? '源和目标是不同厂商，校验值算法不同、比不了，会回退到大小 + 修改时间'
+                  : '目标网盘不支持上传保留源修改时间，它的修改时间是上传时间，和源端对不上'}
+                ，已传好的文件会被判成「待更新」每轮重复传。这个任务已选的比较方式在当前源/目标下不可用，建议改成「仅大小」。
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -1185,6 +1218,14 @@ function SyncJobEditor({
                 >
                   改成仅大小
                 </button>
+              </div>
+            )}
+            {!compareRisky && (timeCompareUnavailable || checksumUnavailable) && (
+              <div className="hint" style={{ marginTop: 6 }}>
+                {timeCompareUnavailable
+                  ? '「大小 + 修改时间」已置灰：目标网盘不支持上传保留源修改时间，它的修改时间是上传时间，和源端对不上，用了会把已传文件判成待更新重复传。'
+                  : ''}
+                {checksumUnavailable ? '「校验值」已置灰：源和目标是不同厂商，校验算法不同、比不了。' : ''}
               </div>
             )}
             {!compareRisky && crossMount && compare === 'size' && initial == null && !compareTouched && (
@@ -1260,10 +1301,11 @@ function SyncJobEditor({
             />
             <div className="hint">
               {srcSupportsDelta
-                ? '监听源端变更（Google Drive / OneDrive / Dropbox 变更游标），攒一批自动跑增量同步；删除按上面的删除开关和安全闸。先完整同步一轮建基线，之后持续接力。'
+                ? `监听源端变更（Google Drive / OneDrive / Dropbox 变更游标），攒一批自动跑增量同步；删除按上面的删除开关和安全闸。先完整同步一轮建基线，之后持续接力。${continuousOn ? '持续同步与定时互斥：定时已隐藏且不生效，关掉持续同步恢复原定时设置。' : ''}`
                 : '源端网盘没有变更通知接口（只有 Google Drive / OneDrive / Dropbox 支持），持续同步不可用，可用定时或增量同步。'}
             </div>
           </div>
+          {!continuousOn && (
           <div className="field">
             <label>定时</label>
             <SearchableSelect
@@ -1295,6 +1337,7 @@ function SyncJobEditor({
               <div className="hint">{effectiveRunOn === 'agent' ? 'Agent 上每小时跑一次。' : '本机每小时跑一次（桌面要开着）。'}</div>
             )}
           </div>
+          )}
           </div>
         )}
       </div>

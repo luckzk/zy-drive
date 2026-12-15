@@ -558,7 +558,7 @@ func (a *App) ListSyncJobs() []*domain.SyncJob {
 	now := time.Now()
 	for _, j := range jobs {
 		j.NextRunAt = nil
-		if j.Enabled && j.Schedule != "" {
+		if j.Enabled && j.Schedule != "" && !j.Continuous {
 			if next, err := scheduler.NextRun(j.Schedule, now); err == nil && !next.IsZero() {
 				j.NextRunAt = &next
 			}
