@@ -205,7 +205,9 @@ func (r *Runner) RegisterJobs() error {
 // It also refreshes the stored NextRunAt.
 func (r *Runner) JobUpserted(job domain.SyncJob) {
 	r.reconcileContinuous()
-	if !job.Enabled || job.Schedule == "" {
+	// 持续同步与定时互斥（v0.72.59）：持续开着时不注册定时
+	// 调度（已存 schedule 保留，关掉持续同步后重新注册恢复）。
+	if !job.Enabled || job.Schedule == "" || job.Continuous {
 		r.sched.Remove(job.ID)
 		r.updateNextRun(job.ID, nil)
 		return
@@ -1063,8 +1065,13 @@ func (r *Runner) markJobRun(job domain.SyncJob, ok bool) {
 	// run-start snapshot: the schedule may have been edited and
 	// pushed mid-run (v0.72.48).
 	schedule := job.Schedule
+	continuous := job.Continuous
 	if cur, err := r.db.GetSyncJob(job.ID); err == nil && cur != nil {
 		schedule = cur.Schedule
+		continuous = cur.Continuous
+	}
+	if continuous {
+		schedule = "" // 持续同步与定时互斥，不报下次定时运行
 	}
 	var nextRun *time.Time
 	if next, err := scheduler.NextRun(schedule, now); err == nil && !next.IsZero() {
