@@ -32,9 +32,11 @@ func fakeProgressAgent(t *testing.T) *httptest.Server {
 			})
 		case strings.HasSuffix(r.URL.Path, "/progress"):
 			if strings.Contains(r.URL.Path, "/job-agent/") {
+				last := time.Date(2026, 12, 15, 14, 56, 0, 0, time.UTC)
 				_ = json.NewEncoder(w).Encode(agentapi.JobProgress{
 					JobID: "job-agent", Running: true, RunID: "run-1",
 					StartedAt: time.Now().UTC(), Done: 3, Total: 39, Current: "a.txt",
+					LastRunAt: &last, LastRunOK: true, LastSuccessAt: &last,
 				})
 				return
 			}
@@ -100,6 +102,16 @@ func TestListJobProgress(t *testing.T) {
 	}
 	if agent.Unavailable || agent.ObservedAt.IsZero() {
 		t.Fatalf("job-agent progress = %+v, want available with ObservedAt stamped", agent)
+	}
+	// v0.72.61: the Agent's run stamps correct the desktop
+	// job row, so the list stops saying 还没跑过.
+	if agent.LastSuccessAt == nil {
+		t.Fatalf("job-agent progress = %+v, want lastSuccessAt from Agent", agent)
+	}
+	for _, j := range a.ListSyncJobs() {
+		if j.ID == "job-agent" && (j.LastRunAt == nil || !j.LastRunOK || j.LastSuccessAt == nil) {
+			t.Fatalf("desktop job row not corrected: %+v", j)
+		}
 	}
 	local, ok := byID["job-local"]
 	if !ok {

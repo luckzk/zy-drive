@@ -489,11 +489,26 @@ func (r *Runner) RecordSyncBytes(jobID string, n int64) {
 // in the history (by design — see cache.SaveRun), but it never
 // shows up here, so a dead run can never wedge the desktop's
 // "立即同步" button into a permanent disabled state.
+// fillRunStamps stamps last-run / last-success from the run
+// records (v0.72.61), the truth behind the desktop list's
+// 上次成功 line.
+func (r *Runner) fillRunStamps(p *agentapi.JobProgress, jobID string) {
+	if r.db == nil {
+		return
+	}
+	last, ok, success, err := r.db.RunStamps(jobID)
+	if err != nil {
+		return
+	}
+	p.LastRunAt, p.LastRunOK, p.LastSuccessAt = last, ok, success
+}
+
 func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgress, error) {
 	r.mu.Lock()
 	if p, ok := r.progressSnapshotLocked(jobID); ok {
 		r.mu.Unlock()
 		r.fillContinuous(&p, jobID)
+		r.fillRunStamps(&p, jobID)
 		return p, nil
 	}
 	r.mu.Unlock()
@@ -513,12 +528,14 @@ func (r *Runner) Progress(ctx context.Context, jobID string) (agentapi.JobProgre
 					p.ReconcileWithRun(run)
 				}
 				r.fillContinuous(&p, jobID)
+				r.fillRunStamps(&p, jobID)
 				return p, nil
 			}
 		}
 	}
 	p := agentapi.JobProgress{JobID: jobID}
 	r.fillContinuous(&p, jobID)
+	r.fillRunStamps(&p, jobID)
 	return p, nil
 }
 

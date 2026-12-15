@@ -240,3 +240,68 @@ func (db *DB) DeleteRunsForJob(jobID string) error {
 	}
 	return tx.Commit()
 }
+
+// RunStamps derives the list/detail run stamps from the run
+// records themselves (v0.72.61): the most recent ENDED run and
+// the most recent completed run. Run records are the truth —
+// the job row's last_run columns are only a cache of them, and
+// on the desktop that cache went stale for Agent jobs (the run
+// happened on the Agent, nobody updated the desktop row, and
+// the list said 还没跑过 after two successful runs).
+func (db *DB) RunStamps(jobID string) (lastRunAt *time.Time, lastRunOK bool, lastSuccessAt *time.Time, err error) {
+	var ended, status sql.NullString
+	err = db.SQL.QueryRow(`SELECT ended_at, status FROM runs
+		WHERE job_id = ? AND ended_at IS NOT NULL
+		ORDER BY ended_at DESC LIMIT 1`, jobID).Scan(&ended, &status)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, false, nil, fmt.Errorf("cache: run stamps: %w", err)
+	}
+	if ended.Valid {
+		if t, perr := time.Parse(time.RFC3339, ended.String); perr == nil {
+			lastRunAt = &t
+			lastRunOK = domain.RunStatus(status.String) == domain.RunCompleted
+		}
+	}
+	var success sql.NullString
+	err = db.SQL.QueryRow(`SELECT MAX(ended_at) FROM runs
+		WHERE job_id = ? AND status = ? AND ended_at IS NOT NULL`,
+		jobID, string(domain.RunCompleted)).Scan(&success)
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("cache: run stamps: %w", err)
+	}
+	if success.Valid {
+		if t, perr := time.Parse(time.RFC3339, success.String); perr == nil {
+			lastSuccessAt = &t
+		}
+	}
+	return lastRunAt, lastRunOK, lastSuccessAt, nil
+}
+
+// SyncJobRunStamps corrects a job row's run stamps from the
+// executor's run records (v0.72.61): column-only conditional
+// UPDATE, never resurrects a deleted job, never touches
+// name/enabled/config. A nil stamp leaves the column as is.
+func (db *DB) SyncJobRunStamps(id string, lastRunAt *time.Time, lastRunOK bool, lastSuccessAt *time.Time) error {
+	var last, success *string
+	if lastRunAt != nil {
+		v := lastRunAt.UTC().Format(time.RFC3339)
+		last = &v
+	}
+	if lastSuccessAt != nil {
+		v := lastSuccessAt.UTC().Format(time.RFC3339)
+		success = &v
+	}
+	if last == nil && success == nil {
+		return nil
+	}
+	_, err := db.SQL.Exec(`UPDATE sync_jobs SET
+			last_run_at=COALESCE(?, last_run_at),
+			last_run_ok=CASE WHEN ? IS NULL THEN last_run_ok ELSE ? END,
+			last_success_at=COALESCE(?, last_success_at)
+		WHERE id = ?`,
+		last, last, boolToInt(lastRunOK), success, id)
+	if err != nil {
+		return fmt.Errorf("cache: sync job run stamps: %w", err)
+	}
+	return nil
+}

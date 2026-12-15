@@ -394,7 +394,7 @@ function SyncView() {
                 {j.continuous ? '持续同步' : j.schedule ? `定时 ${j.schedule}` : '仅手动'} · {runOnLabel(j.runOn)} · {j.enabled ? '已启用' : '已停用'}
               </div>
               <div className="mhome-row-sub">
-                {j.lastRunAt ? `上次 ${formatTime(j.lastRunAt)} · ${j.lastRunOk ? '成功' : '失败'}` : '尚未运行'}
+                {j.lastSuccessAt ? `上次成功 ${formatTime(j.lastSuccessAt)}` : j.lastRunAt ? `上次 ${formatTime(j.lastRunAt)} · ${j.lastRunOk ? '成功' : '未成功'}` : '尚未运行'}
                 {!j.continuous && j.nextRunAt ? ` · 下次 ${formatTime(j.nextRunAt)}` : ''}
               </div>
             </div>

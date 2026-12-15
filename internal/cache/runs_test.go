@@ -138,3 +138,36 @@ func TestMarkInterruptedRuns(t *testing.T) {
 		t.Errorf("second call = %v, %v; want empty, nil", jobIDs, err)
 	}
 }
+
+// TestRunStamps (v0.72.61): last-run / last-success derive from
+// run records; a later failed run does not erase last success.
+func TestRunStamps(t *testing.T) {
+	db := openTestDB(t)
+	end := func(h int) *time.Time {
+		v := time.Date(2026, 12, 15, h, 0, 0, 0, time.UTC)
+		return &v
+	}
+	for _, r := range []*domain.Run{
+		{ID: "r1", JobID: "job-1", Status: domain.RunCompleted, StartedAt: *end(13), EndedAt: end(14)},
+		{ID: "r2", JobID: "job-1", Status: domain.RunFailed, StartedAt: *end(15), EndedAt: end(16)},
+		{ID: "r3", JobID: "job-1", Status: domain.RunRunning, StartedAt: *end(17)},
+	} {
+		if err := db.SaveRun(r); err != nil {
+			t.Fatalf("SaveRun: %v", err)
+		}
+	}
+	last, ok, success, err := db.RunStamps("job-1")
+	if err != nil || last == nil || !last.Equal(*end(16)) || ok || success == nil || !success.Equal(*end(14)) {
+		t.Fatalf("RunStamps = %v %v %v %v, want 16:00 failed, success 14:00", last, ok, success, err)
+	}
+	if err := db.SaveSyncJob(&domain.SyncJob{ID: "job-1", Name: "b", Enabled: true}); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	if err := db.SyncJobRunStamps("job-1", last, ok, success); err != nil {
+		t.Fatalf("SyncJobRunStamps: %v", err)
+	}
+	j, err := db.GetSyncJob("job-1")
+	if err != nil || j.LastSuccessAt == nil || !j.LastSuccessAt.Equal(*end(14)) || j.LastRunOK {
+		t.Fatalf("corrected job = %+v, %v", j, err)
+	}
+}
