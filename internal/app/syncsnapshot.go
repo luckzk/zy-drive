@@ -84,10 +84,67 @@ func (a *App) PlanForRun(ctx context.Context, job *domain.SyncJob, progress Prev
 			logf(reason)
 		}
 		return plan, nil
-	} else if logf != nil {
-		logf(reason)
+	} else {
+		if logf != nil {
+			logf(reason)
+		}
+		plan, err := a.PreviewJobWithProgress(ctx, job, progress)
+		if err == nil && plan != nil {
+			// Surface the rescan reason on the panel overview,
+			// not only in the log (v0.72.49).
+			plan.RescanNote = reason
+		}
+		return plan, err
 	}
-	return a.PreviewJobWithProgress(ctx, job, progress)
+}
+
+// snapshotCounts counts files/dirs in a stored snapshot JSON.
+func snapshotCounts(raw string) (dirs, files int) {
+	var snap sync.Snapshot
+	if json.Unmarshal([]byte(raw), &snap) != nil {
+		return 0, 0
+	}
+	for _, n := range snap.Nodes {
+		if n.IsDir {
+			dirs++
+		} else {
+			files++
+		}
+	}
+	return dirs, files
+}
+
+// priorSegmentElapsed sums the durations of this job's
+// unfinished segments (interrupted / cancelled / failed runs
+// that started around or after the snapshot scan), so a
+// resumed panel can show cumulative elapsed including the
+// time before the interruption. A completed run is not a
+// segment of this sync and never counts.
+func (a *App) priorSegmentElapsed(jobID string, scannedAt time.Time) int64 {
+	runs, err := a.DB.ListRuns(jobID, 50)
+	if err != nil {
+		return 0
+	}
+	var secs int64
+	for _, r := range runs {
+		switch r.Status {
+		case domain.RunInterrupted, domain.RunCancelled, domain.RunFailed:
+		default:
+			continue
+		}
+		// Segment membership by END time: a segment starts
+		// before its scan finishes (scannedAt is stamped at
+		// preview end), so a long scan would push StartedAt
+		// well before scannedAt; an unrelated old run ended
+		// long before this snapshot existed.
+		if r.EndedAt == nil || r.EndedAt.Before(scannedAt.Add(-2*time.Minute)) {
+			continue
+		}
+		if d := int64(r.EndedAt.Sub(r.StartedAt).Seconds()); d > 0 {
+			secs += d
+		}
+	}
+	return secs
 }
 
 // reusablePlan loads and filters the stored plan, or returns
@@ -118,20 +175,35 @@ func (a *App) reusablePlan(job *domain.SyncJob) (*sync.Plan, string) {
 	done, _ := a.DB.ListSnapshotDone(job.ID)
 	kept := plan.Items[:0]
 	skippedDone := 0
+	var priorBytes int64
 	for _, it := range plan.Items {
 		if done[cache.SnapshotDoneKey{Path: it.Path, Action: string(it.Action), Size: it.Size}] {
 			skippedDone++
+			if it.Action == domain.ActionUpload || it.Action == domain.ActionUpdate || it.Action == domain.ActionConflict {
+				priorBytes += it.Size
+			}
 			continue
 		}
 		kept = append(kept, it)
 	}
 	plan.Items = kept
-	plan.SameCount += skippedDone
+	// Already-done items are NOT folded into SameCount any
+	// more (v0.72.49): they are prior successes, shown
+	// cumulatively by the panel via Resume.PriorDone.
+	srcDirs, srcFiles := snapshotCounts(row.SrcJSON)
+	dstDirs, dstFiles := snapshotCounts(row.DstJSON)
+	plan.Resume = &sync.ResumeInfo{
+		SnapshotAgeMinutes: int(age / time.Minute),
+		SrcDirs:            srcDirs, SrcFiles: srcFiles,
+		DstDirs: dstDirs, DstFiles: dstFiles,
+		PriorDone: skippedDone, PriorBytes: priorBytes,
+		PriorElapsedSecs: a.priorSegmentElapsed(job.ID, row.ScannedAt),
+	}
 	// Deletes must be re-confirmed on every run, reused or not.
 	plan.ConfirmDeletes = false
 	plan.DeleteCount = plan.CountDeletes()
 	plan.HasDeletes = plan.DeleteCount > 0
-	return &plan, fmt.Sprintf("复用 %s 前的扫描快照，跳过扫描比对；已完成的 %d 项跳过，剩 %d 项接着同步",
+	return &plan, fmt.Sprintf("复用 %s 前的扫描快照，未重新扫描；已完成的 %d 项跳过，剩 %d 项接着同步",
 		formatSnapshotAge(age), skippedDone, len(plan.Items))
 }
 
@@ -140,4 +212,32 @@ func formatSnapshotAge(age time.Duration) string {
 		return "不到 1 分钟"
 	}
 	return fmt.Sprintf("%d 分钟", int(age/time.Minute))
+}
+
+// ResumeNoteFor renders the panel overview sentence for a
+// resumed run (v0.72.49). auto=true is the Agent-restart
+// auto-resume; a manual restart inside the reuse window reads
+// as a plain 续跑. A rescan (expired snapshot etc.) keeps its
+// reason, prefixed so it still reads as a resume.
+func ResumeNoteFor(plan *sync.Plan, auto bool) string {
+	if plan == nil {
+		return ""
+	}
+	prefix := "续跑："
+	if auto {
+		prefix = "自动续跑："
+	}
+	if plan.Resume != nil {
+		age := plan.Resume.SnapshotAgeMinutes
+		ageText := fmt.Sprintf("%d 分钟", age)
+		if age < 1 {
+			ageText = "不到 1 分钟"
+		}
+		return fmt.Sprintf("%s复用 %s 前的扫描快照，未重新扫描，已完成 %d 项跳过，接着同步剩下的 %d 项",
+			prefix, ageText, plan.Resume.PriorDone, len(plan.Items))
+	}
+	if plan.RescanNote != "" && auto {
+		return prefix + plan.RescanNote
+	}
+	return ""
 }

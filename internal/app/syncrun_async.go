@@ -154,6 +154,17 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 		e.total = len(plan.Items)
 		e.totalBytes = plan.TotalCopyBytes()
 		e.queue.Set(queueItemsFromPlan(plan))
+		// Resume accounting (v0.72.49), same as the Agent's.
+		if plan.Resume != nil {
+			e.resumed = true
+			e.srcDirs, e.srcFiles = plan.Resume.SrcDirs, plan.Resume.SrcFiles
+			e.dstDirs, e.dstFiles = plan.Resume.DstDirs, plan.Resume.DstFiles
+			e.snapshotAgeMinutes = plan.Resume.SnapshotAgeMinutes
+			e.priorSucceeded = plan.Resume.PriorDone
+			e.priorBytesDone = plan.Resume.PriorBytes
+			e.priorElapsedSecs = plan.Resume.PriorElapsedSecs
+		}
+		e.resumeNote = ResumeNoteFor(plan, false)
 	}
 	a.runningMu.Unlock()
 	a.appendRunLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 相同 %d · 已排除 %d · 暂挂删除 %d",

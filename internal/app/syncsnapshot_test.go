@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 )
@@ -44,6 +45,15 @@ func TestSnapshotReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.SetSnapshotOutcome(job.ID, "cancelled")
+	// An interrupted segment that ran 10 minutes: cumulative
+	// elapsed must include it.
+	ended := time.Now().UTC()
+	if err := a.DB.SaveRun(&domain.Run{
+		ID: "run-interrupted", JobID: job.ID, Status: domain.RunInterrupted,
+		StartedAt: ended.Add(-10 * time.Minute), EndedAt: &ended,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var logs []string
 	reused, err := a.PlanForRun(context.Background(), job, nil, func(s string) { logs = append(logs, s) })
 	if err != nil {
@@ -52,8 +62,20 @@ func TestSnapshotReuse(t *testing.T) {
 	if len(reused.Items) != 1 || reused.Items[0].Path != "/b.txt" {
 		t.Fatalf("reused items = %+v, want only /b.txt", reused.Items)
 	}
-	if !strings.Contains(strings.Join(logs, "\n"), "复用") {
-		t.Fatalf("reuse not logged: %v", logs)
+	if !strings.Contains(strings.Join(logs, "\n"), "未重新扫描") {
+		t.Fatalf("reuse not logged as no-rescan: %v", logs)
+	}
+	// Resume accounting (v0.72.49): snapshot scan counts and
+	// prior successes ride along for the panel's cumulative
+	// figures instead of reading as scanned 0 / succeeded 0.
+	if reused.Resume == nil {
+		t.Fatal("reused plan has no Resume info")
+	}
+	if reused.Resume.SrcFiles != 2 || reused.Resume.PriorDone != 1 || reused.Resume.PriorBytes != 5 || reused.Resume.PriorElapsedSecs < 590 || reused.Resume.PriorElapsedSecs > 610 {
+		t.Fatalf("resume info = %+v, want srcFiles=2 priorDone=1 priorBytes=5 priorElapsed~600", reused.Resume)
+	}
+	if note := ResumeNoteFor(reused, true); !strings.Contains(note, "自动续跑") || !strings.Contains(note, "未重新扫描") || !strings.Contains(note, "已完成 1 项跳过") {
+		t.Fatalf("resume note = %q", note)
 	}
 	// Completed outcome forces a rescan (fresh plan sees a.txt
 	// still missing on target, both items back).
@@ -68,6 +90,9 @@ func TestSnapshotReuse(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(logs, "\n"), "重新扫描") {
 		t.Fatalf("rescan not logged: %v", logs)
+	}
+	if fresh.RescanNote == "" || !strings.Contains(ResumeNoteFor(fresh, true), "自动续跑") {
+		t.Fatalf("rescan reason not surfaced: note=%q", fresh.RescanNote)
 	}
 
 	// Run it for real; the detail must persist and be readable

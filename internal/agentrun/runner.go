@@ -137,8 +137,15 @@ type liveProgress struct {
 	sampler      agentapi.SpeedSampler
 	queue        agentapi.QueueTracker
 	prevRun      *agentapi.PrevRunSummary
-	gate         *syncengine.PauseGate
-	cancel       context.CancelFunc
+	// v0.72.49 resume accounting, mirroring JobProgress.
+	resumed            bool
+	resumeNote         string
+	snapshotAgeMinutes int
+	priorSucceeded     int
+	priorBytesDone     int64
+	priorElapsedSecs   int64
+	gate               *syncengine.PauseGate
+	cancel             context.CancelFunc
 }
 
 const runLogCap = 1000
@@ -519,6 +526,10 @@ func (r *Runner) progressSnapshotLocked(jobID string) (agentapi.JobProgress, boo
 		PrevRun:        p.prevRun,
 		FailedItems:    append([]agentapi.FailedItem(nil), p.failedItems...),
 		Skipped:        p.sameCount + p.filteredOut,
+		Resumed:        p.resumed, ResumeNote: p.resumeNote,
+		SnapshotAgeMinutes: p.snapshotAgeMinutes,
+		PriorSucceeded:     p.priorSucceeded, PriorBytesDone: p.priorBytesDone,
+		PriorElapsedSecs: p.priorElapsedSecs,
 	}, true
 }
 
@@ -686,7 +697,7 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 	// the run ends until the next run replaces it, like the
 	// desktop's local entry.
 	r.mu.Lock()
-	r.progress[job.ID] = &liveProgress{runID: runID, startedAt: run.StartedAt, phase: "scanning", prevRun: r.app.PrevRunSummary(job.ID), gate: gate, cancel: cancel}
+	r.progress[job.ID] = &liveProgress{runID: runID, startedAt: run.StartedAt, phase: "scanning", prevRun: r.app.PrevRunSummary(job.ID), gate: gate, cancel: cancel, resumed: resumed}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -801,6 +812,20 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 		p.hasDeletes = plan.HasDeletes
 		p.gateTriggered = plan.GateTriggered
 		p.gateReason = plan.GateReason
+		// Resume accounting (v0.72.49): scan counts come from
+		// the reused snapshot (no rescan ran, so the scan
+		// callbacks never fired and the counts would read 0),
+		// and prior segments' successes/bytes/elapsed ride
+		// along for the panel's cumulative figures.
+		if plan.Resume != nil {
+			p.srcDirs, p.srcFiles = plan.Resume.SrcDirs, plan.Resume.SrcFiles
+			p.dstDirs, p.dstFiles = plan.Resume.DstDirs, plan.Resume.DstFiles
+			p.snapshotAgeMinutes = plan.Resume.SnapshotAgeMinutes
+			p.priorSucceeded = plan.Resume.PriorDone
+			p.priorBytesDone = plan.Resume.PriorBytes
+			p.priorElapsedSecs = plan.Resume.PriorElapsedSecs
+		}
+		p.resumeNote = app.ResumeNoteFor(plan, resumed)
 	}
 	r.mu.Unlock()
 	r.appendLog(job.ID, fmt.Sprintf("比对完成：待上传 %d · 待更新 %d · 待删除 %d · 冲突 %d · 相同 %d · 已排除 %d · 暂挂删除 %d",
