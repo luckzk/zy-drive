@@ -12,7 +12,12 @@ import "time"
 // the same cursor instead of replaying history or missing the
 // changes that landed while it was down.
 type SyncWatchState struct {
-	JobID       string
+	JobID string
+	// SrcMount is the source mount the cursor belongs to: a
+	// cursor is only meaningful on the drive that issued it,
+	// so a job whose source mount changed must not be fed the
+	// old drive's cursor (or its pending count) after restart.
+	SrcMount    string
 	Cursor      string
 	Pending     int
 	LastCheckAt *time.Time
@@ -28,13 +33,14 @@ func (db *DB) SaveSyncWatchState(s *SyncWatchState) error {
 		lastCheck = &v
 	}
 	_, err := db.SQL.Exec(`INSERT INTO sync_watch_state
-		(job_id, cursor, pending, last_check_at, last_error, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		(job_id, src_mount, cursor, pending, last_check_at, last_error, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(job_id) DO UPDATE SET
-			cursor=excluded.cursor, pending=excluded.pending,
+			src_mount=excluded.src_mount, cursor=excluded.cursor,
+			pending=excluded.pending,
 			last_check_at=excluded.last_check_at,
 			last_error=excluded.last_error, updated_at=excluded.updated_at`,
-		s.JobID, s.Cursor, s.Pending, lastCheck, s.LastError,
+		s.JobID, s.SrcMount, s.Cursor, s.Pending, lastCheck, s.LastError,
 		time.Now().UTC().Format(time.RFC3339))
 	return err
 }
@@ -44,9 +50,9 @@ func (db *DB) GetSyncWatchState(jobID string) (*SyncWatchState, bool, error) {
 	var s SyncWatchState
 	var lastCheck *string
 	var updated string
-	err := db.SQL.QueryRow(`SELECT job_id, cursor, pending, last_check_at, last_error, updated_at
+	err := db.SQL.QueryRow(`SELECT job_id, src_mount, cursor, pending, last_check_at, last_error, updated_at
 		FROM sync_watch_state WHERE job_id = ?`, jobID).
-		Scan(&s.JobID, &s.Cursor, &s.Pending, &lastCheck, &s.LastError, &updated)
+		Scan(&s.JobID, &s.SrcMount, &s.Cursor, &s.Pending, &lastCheck, &s.LastError, &updated)
 	if err != nil {
 		return nil, false, nil // no row (or unreadable): start fresh
 	}

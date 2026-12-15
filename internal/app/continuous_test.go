@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,39 @@ type fakeDeltaProvider struct {
 	batches [][]domain.Node
 	errs    []error
 	calls   int
+	// prefix distinguishes one drive's cursors from another's
+	// (source-mount-change test); seen records every cursor
+	// this drive was fed.
+	prefix string
+	seen   []string
+}
+
+func (f *fakeDeltaProvider) cursorPrefix() string {
+	if f.prefix != "" {
+		return f.prefix
+	}
+	return "cursor"
+}
+
+func (f *fakeDeltaProvider) snapshot() (int, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls, append([]string(nil), f.seen...)
+}
+
+// fakeWaitDeltaProvider adds a Dropbox-style long-poll that
+// never reports changes: it only returns on timeout/cancel.
+type fakeWaitDeltaProvider struct {
+	*fakeDeltaProvider
+}
+
+func (f fakeWaitDeltaProvider) WaitChanges(ctx context.Context, cursor string, timeout time.Duration) (bool, error) {
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-time.After(timeout):
+		return false, nil
+	}
 }
 
 func (f *fakeDeltaProvider) Caps() domain.Caps {
@@ -31,8 +65,9 @@ func (f *fakeDeltaProvider) Delta(ctx context.Context, cursor string) ([]domain.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.seen = append(f.seen, cursor)
 	if cursor == "" {
-		return nil, "cursor-1", nil
+		return nil, f.cursorPrefix() + "-1", nil
 	}
 	if len(f.errs) > 0 {
 		err := f.errs[0]
@@ -46,7 +81,7 @@ func (f *fakeDeltaProvider) Delta(ctx context.Context, cursor string) ([]domain.
 	}
 	b := f.batches[0]
 	f.batches = f.batches[1:]
-	return b, fmt.Sprintf("cursor-%d", f.calls), nil
+	return b, fmt.Sprintf("%s-%d", f.cursorPrefix(), f.calls), nil
 }
 
 func shrinkContinuousTimers(t *testing.T) {
@@ -60,7 +95,7 @@ func shrinkContinuousTimers(t *testing.T) {
 	})
 }
 
-func installFakeDelta(t *testing.T, a *App, fake *fakeDeltaProvider) *domain.SyncJob {
+func installFakeDelta(t *testing.T, a *App, fake storage.Provider) *domain.SyncJob {
 	t.Helper()
 	a.setHandle("m-src", MountHandle{
 		Mount:    &domain.Mount{ID: "m-src", Provider: domain.ProviderDrive, Status: domain.MountOK},
@@ -78,6 +113,35 @@ func installFakeDelta(t *testing.T, a *App, fake *fakeDeltaProvider) *domain.Syn
 	return job
 }
 
+// seedBaseline gives the job a usable incremental baseline
+// under its current settings, as a completed round would.
+func seedBaseline(t *testing.T, a *App, job *domain.SyncJob) {
+	t.Helper()
+	if err := a.DB.SaveSyncBaseline(&cache.SyncBaselineRow{
+		JobID: job.ID, Fingerprint: a.jobFingerprint(job),
+		SrcJSON: "{}", DstJSON: "{}", ScannedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitTriggers(t *testing.T, mu *sync.Mutex, triggers *[]bool, n int) []bool {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		got := append([]bool(nil), (*triggers)...)
+		mu.Unlock()
+		if len(got) >= n {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("triggers = %v, want at least %d", got, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestContinuousWatcherBatches (v0.72.57): changes arriving on
 // the cursor are batched into one incremental trigger, the
 // cursor + pending state persist, and stopping the switch
@@ -89,6 +153,7 @@ func TestContinuousWatcherBatches(t *testing.T) {
 		{{Name: "a.txt"}, {Name: "b.txt"}},
 	}}
 	job := installFakeDelta(t, a, fake)
+	seedBaseline(t, a, job)
 	var mu sync.Mutex
 	var triggers []bool
 	w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
@@ -142,7 +207,7 @@ func TestContinuousWatcherCursorInvalid(t *testing.T) {
 	// Pre-seed a persisted cursor so the first Delta is the
 	// failing one (restart resume path).
 	job := installFakeDelta(t, a, fake)
-	if err := a.DB.SaveSyncWatchState(&cache.SyncWatchState{JobID: job.ID, Cursor: "stale-cursor"}); err != nil {
+	if err := a.DB.SaveSyncWatchState(&cache.SyncWatchState{JobID: job.ID, SrcMount: job.SrcMount, Cursor: "stale-cursor"}); err != nil {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
@@ -172,5 +237,261 @@ func TestContinuousWatcherCursorInvalid(t *testing.T) {
 	defer mu.Unlock()
 	if triggers[0] {
 		t.Fatalf("triggers = %v, want full round (incremental=false) first", triggers)
+	}
+}
+
+// TestContinuousWatcherNoBaselineRunsFull (v0.72.57 复查):
+// with no usable baseline the first batch must trigger a FULL
+// round. Both executors start rounds asynchronously, so an
+// incremental trigger would "succeed" here and fail inside
+// the task — the watcher has to pre-check the baseline
+// instead of expecting the error back. Covers both no
+// baseline at all and a fingerprint mismatch after a settings
+// change.
+func TestContinuousWatcherNoBaselineRunsFull(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seed func(t *testing.T, a *App, job *domain.SyncJob)
+	}{
+		{"no baseline", func(t *testing.T, a *App, job *domain.SyncJob) {}},
+		{"settings changed", func(t *testing.T, a *App, job *domain.SyncJob) {
+			other := *job
+			other.SrcRef = "somewhere-else"
+			seedBaseline(t, a, &other) // baseline under old settings
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shrinkContinuousTimers(t)
+			a := newTestApp(t)
+			fake := &fakeDeltaProvider{batches: [][]domain.Node{{{Name: "a.txt"}}}}
+			job := installFakeDelta(t, a, fake)
+			tc.seed(t, a, job)
+			var mu sync.Mutex
+			var triggers []bool
+			w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
+				mu.Lock()
+				triggers = append(triggers, incremental)
+				mu.Unlock()
+				return nil // async start: success here, error would be inside the task
+			}, func(string) bool { return false })
+			defer w.StopAll()
+			w.Reconcile([]*domain.SyncJob{job})
+			got := waitTriggers(t, &mu, &triggers, 1)
+			if got[0] {
+				t.Fatalf("triggers = %v, want full round (incremental=false) without a usable baseline", got)
+			}
+		})
+	}
+}
+
+// TestContinuousWatcherSourceMountChange (v0.72.57 复查):
+// changing the job's source to another delta drive restarts
+// the watcher on the new drive; the old drive's cursor is
+// never fed to it, the persisted state is re-owned by the
+// new mount, and a first (full, fingerprint changed) round
+// runs instead of waiting for the next change.
+func TestContinuousWatcherSourceMountChange(t *testing.T) {
+	shrinkContinuousTimers(t)
+	a := newTestApp(t)
+	oldFake := &fakeDeltaProvider{prefix: "old"}
+	job := installFakeDelta(t, a, oldFake)
+	seedBaseline(t, a, job)
+	var mu sync.Mutex
+	var triggers []bool
+	w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
+		mu.Lock()
+		triggers = append(triggers, incremental)
+		mu.Unlock()
+		return nil
+	}, func(string) bool { return false })
+	defer w.StopAll()
+	w.Reconcile([]*domain.SyncJob{job})
+	// Wait until the old watcher persisted its cursor.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if s, ok, _ := a.DB.GetSyncWatchState(job.ID); ok && strings.HasPrefix(s.Cursor, "old-") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("old watcher never persisted a cursor")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Switch the source to another delta drive.
+	newFake := &fakeDeltaProvider{prefix: "new"}
+	a.setHandle("m-src2", MountHandle{
+		Mount:    &domain.Mount{ID: "m-src2", Provider: domain.ProviderDropbox, Status: domain.MountOK},
+		Provider: newFake,
+	})
+	job2 := *job
+	job2.SrcMount = "m-src2"
+	if err := a.DB.SaveSyncJob(&job2); err != nil {
+		t.Fatal(err)
+	}
+	w.Reconcile([]*domain.SyncJob{&job2})
+	got := waitTriggers(t, &mu, &triggers, 1)
+	if got[0] {
+		t.Fatalf("triggers = %v, want full round after source change", got)
+	}
+	// Persisted state now belongs to the new mount with its
+	// own cursor, and the new drive never saw an old cursor.
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		s, ok, _ := a.DB.GetSyncWatchState(job.ID)
+		if ok && s.SrcMount == "m-src2" && strings.HasPrefix(s.Cursor, "new-") && s.Pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("watch state after source change = %+v ok=%v", s, ok)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, seen := newFake.snapshot()
+	for _, c := range seen {
+		if strings.HasPrefix(c, "old-") {
+			t.Fatalf("new drive was fed old cursor %q (seen %v)", c, seen)
+		}
+	}
+	// The old watcher is really stopped.
+	calls, _ := oldFake.snapshot()
+	time.Sleep(120 * time.Millisecond)
+	if after, _ := oldFake.snapshot(); after != calls {
+		t.Fatalf("old drive still polled after source change: %d -> %d calls", calls, after)
+	}
+}
+
+// TestContinuousWatcherRestartSourceMismatch (v0.72.57 复查):
+// after a restart, a persisted cursor owned by a different
+// source mount than the job's current one is discarded, not
+// fed to the new drive, and a first round runs.
+func TestContinuousWatcherRestartSourceMismatch(t *testing.T) {
+	shrinkContinuousTimers(t)
+	a := newTestApp(t)
+	fake := &fakeDeltaProvider{prefix: "new"}
+	job := installFakeDelta(t, a, fake)
+	if err := a.DB.SaveSyncWatchState(&cache.SyncWatchState{
+		JobID: job.ID, SrcMount: "m-other-drive", Cursor: "old-99", Pending: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var triggers []bool
+	w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
+		mu.Lock()
+		triggers = append(triggers, incremental)
+		mu.Unlock()
+		return nil
+	}, func(string) bool { return false })
+	defer w.StopAll()
+	w.Reconcile([]*domain.SyncJob{job})
+	got := waitTriggers(t, &mu, &triggers, 1)
+	if got[0] {
+		t.Fatalf("triggers = %v, want full round (no baseline under current settings)", got)
+	}
+	_, seen := fake.snapshot()
+	for _, c := range seen {
+		if c == "old-99" {
+			t.Fatalf("persisted cursor from another drive was fed to the new drive (seen %v)", seen)
+		}
+	}
+	s, ok, _ := a.DB.GetSyncWatchState(job.ID)
+	if !ok || s.SrcMount != job.SrcMount || s.Pending != 0 {
+		t.Fatalf("watch state = %+v ok=%v, want re-owned by %q with pending cleared", s, ok, job.SrcMount)
+	}
+}
+
+// TestContinuousWatcherPendingOnRestart (v0.72.57 复查): a
+// batch persisted before shutdown runs at startup even when
+// the drive reports no new changes — with a Dropbox-style
+// long-poll that would otherwise wait indefinitely, since
+// the cursor already advanced past those changes.
+func TestContinuousWatcherPendingOnRestart(t *testing.T) {
+	shrinkContinuousTimers(t)
+	a := newTestApp(t)
+	fake := &fakeDeltaProvider{prefix: "dbx"}
+	job := installFakeDelta(t, a, fakeWaitDeltaProvider{fake})
+	seedBaseline(t, a, job)
+	if err := a.DB.SaveSyncWatchState(&cache.SyncWatchState{
+		JobID: job.ID, SrcMount: job.SrcMount, Cursor: "dbx-9", Pending: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var triggers []bool
+	w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
+		mu.Lock()
+		triggers = append(triggers, incremental)
+		mu.Unlock()
+		return nil
+	}, func(string) bool { return false })
+	defer w.StopAll()
+	w.Reconcile([]*domain.SyncJob{job})
+	got := waitTriggers(t, &mu, &triggers, 1)
+	if !got[0] {
+		t.Fatalf("triggers = %v, want incremental for the persisted batch", got)
+	}
+	s, ok, _ := a.DB.GetSyncWatchState(job.ID)
+	if !ok || s.Pending != 0 {
+		t.Fatalf("watch state = %+v ok=%v, want pending cleared after trigger", s, ok)
+	}
+}
+
+// TestContinuousWatcherTriggerFailureRetries (v0.72.57 复查):
+// a trigger error keeps the batch pending (visible in the
+// persisted state the panel reads) and retries after the
+// backoff instead of dropping changes the cursor has already
+// advanced past.
+func TestContinuousWatcherTriggerFailureRetries(t *testing.T) {
+	shrinkContinuousTimers(t)
+	a := newTestApp(t)
+	fake := &fakeDeltaProvider{batches: [][]domain.Node{{{Name: "a.txt"}, {Name: "b.txt"}}}}
+	job := installFakeDelta(t, a, fake)
+	seedBaseline(t, a, job)
+	var mu sync.Mutex
+	var triggers []bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
+		mu.Lock()
+		triggers = append(triggers, incremental)
+		n := len(triggers)
+		mu.Unlock()
+		if n == 1 {
+			return fmt.Errorf("boom: executor busy")
+		}
+		close(entered)
+		<-release
+		return nil
+	}, func(string) bool { return false })
+	defer w.StopAll()
+	w.Reconcile([]*domain.SyncJob{job})
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("trigger was not retried after failure")
+	}
+	// While the retry is in flight the batch is still pending
+	// and the error is where the panel reads it.
+	s, ok, _ := a.DB.GetSyncWatchState(job.ID)
+	if !ok || s.Pending != 2 || !strings.Contains(s.LastError, "boom") {
+		t.Fatalf("watch state during retry = %+v ok=%v, want pending=2 and the trigger error", s, ok)
+	}
+	once.Do(func() { close(release) })
+	got := waitTriggers(t, &mu, &triggers, 2)
+	if !got[0] || !got[1] {
+		t.Fatalf("triggers = %v, want two incremental attempts", got)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s, ok, _ := a.DB.GetSyncWatchState(job.ID)
+		if ok && s.Pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending not cleared after successful retry: %+v", s)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

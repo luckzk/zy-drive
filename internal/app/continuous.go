@@ -56,6 +56,15 @@ var (
 // watcher then keeps the batch pending and retries.
 type ContinuousTrigger func(job *domain.SyncJob, incremental bool) error
 
+// watchEntry is one live watcher goroutine's identity: the
+// job plus the source mount it watches. A job whose source
+// mount changed is a different watcher — the old drive's
+// cursor and pending batch must not carry over.
+type watchEntry struct {
+	cancel   context.CancelFunc
+	srcMount string
+}
+
 // ContinuousWatcher owns one watch goroutine per continuous
 // job on this executor.
 type ContinuousWatcher struct {
@@ -65,7 +74,12 @@ type ContinuousWatcher struct {
 	logf    func(format string, args ...any)
 
 	mu      sync.Mutex
-	watches map[string]context.CancelFunc
+	watches map[string]*watchEntry
+	// wg tracks every watcher goroutine ever started,
+	// including ones Reconcile already replaced/removed, so
+	// StopAll can wait for all of them to actually exit.
+	wg      sync.WaitGroup
+	stopped bool
 }
 
 // NewContinuousWatcher builds a watcher. trigger/running are
@@ -75,7 +89,7 @@ func NewContinuousWatcher(a *App, trigger ContinuousTrigger, running func(jobID 
 	return &ContinuousWatcher{
 		app: a, trigger: trigger, running: running,
 		logf:    log.Printf,
-		watches: map[string]context.CancelFunc{},
+		watches: map[string]*watchEntry{},
 	}
 }
 
@@ -106,9 +120,20 @@ func (w *ContinuousWatcher) Reconcile(jobs []*domain.SyncJob) {
 		}
 	}
 	w.mu.Lock()
-	for id, cancel := range w.watches {
-		if _, ok := want[id]; !ok {
-			cancel()
+	if w.stopped {
+		w.mu.Unlock()
+		return
+	}
+	for id, e := range w.watches {
+		// Stop watchers for jobs no longer eligible, and for
+		// jobs whose source mount changed: the running
+		// goroutine watches the old drive, and its persisted
+		// cursor belongs to that drive. The replacement
+		// watcher sees the src_mount mismatch on load,
+		// discards cursor/pending, and runs a first round
+		// (full, via the baseline pre-check) on the new drive.
+		if job, ok := want[id]; !ok || job.SrcMount != e.srcMount {
+			e.cancel()
 			delete(w.watches, id)
 		}
 	}
@@ -117,21 +142,27 @@ func (w *ContinuousWatcher) Reconcile(jobs []*domain.SyncJob) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		w.watches[id] = cancel
+		e := &watchEntry{cancel: cancel, srcMount: job.SrcMount}
+		w.watches[id] = e
 		j := *job
-		go w.watch(ctx, &j)
+		w.wg.Add(1)
+		go w.watch(ctx, &j, e)
 	}
 	w.mu.Unlock()
 }
 
-// StopAll ends every watcher (process shutdown / tests).
+// StopAll ends every watcher and waits for the goroutines
+// to exit (process shutdown / tests), so no watcher writes
+// state after StopAll returns.
 func (w *ContinuousWatcher) StopAll() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	for id, cancel := range w.watches {
-		cancel()
+	w.stopped = true
+	for id, e := range w.watches {
+		e.cancel()
 		delete(w.watches, id)
 	}
+	w.mu.Unlock()
+	w.wg.Wait()
 }
 
 // Watching reports whether a job currently has a live watcher
@@ -143,27 +174,88 @@ func (w *ContinuousWatcher) Watching(jobID string) bool {
 	return ok
 }
 
-func (w *ContinuousWatcher) saveState(s *cache.SyncWatchState) {
+// saveState persists watcher state, but only from the
+// goroutine that is still the job's current watcher: after a
+// source-mount change replaces a watcher, the old goroutine
+// may still be unwinding, and its late write must not
+// resurrect the old drive's cursor over the new watcher's
+// state. The identity check and the write hold w.mu together
+// so Reconcile's swap cannot interleave between them.
+func (w *ContinuousWatcher) saveState(s *cache.SyncWatchState, e *watchEntry) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.watches[s.JobID] != e {
+		return
+	}
 	if w.app.DB != nil {
 		_ = w.app.DB.SaveSyncWatchState(s)
 	}
 }
 
-func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob) {
-	state := &cache.SyncWatchState{JobID: job.ID}
+func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *watchEntry) {
+	defer w.wg.Done()
+	state := &cache.SyncWatchState{JobID: job.ID, SrcMount: job.SrcMount}
+	runFirst := false
 	if w.app.DB != nil {
 		if s, ok, _ := w.app.DB.GetSyncWatchState(job.ID); ok {
-			state = s
+			if s.SrcMount == job.SrcMount {
+				state = s
+			} else {
+				// The persisted cursor/pending belong to a
+				// different source drive (or to an unknown one:
+				// rows written before src_mount existed).
+				// Feeding that cursor to this drive would
+				// watch the wrong thing, so discard both and
+				// run one round now — the settings fingerprint
+				// changed with the source, so the baseline
+				// pre-check turns it into a full round that
+				// covers whatever the discarded batch held.
+				runFirst = s.SrcMount != "" || s.Cursor != "" || s.Pending > 0
+				w.logf("continuous: job %q source mount changed (%q -> %q), discarding old cursor/pending", job.Name, s.SrcMount, job.SrcMount)
+			}
 		}
 	}
 	pending := state.Pending
+	// A batch persisted before a restart (or left by a source
+	// change) runs now, before waiting on the cursor: the
+	// cursor has already advanced past those changes, so
+	// waiting for the next change (Dropbox long-poll may wait
+	// indefinitely) would strand them.
+	if runFirst || pending > 0 {
+		batch := pending
+		if batch < 1 {
+			batch = 1
+		}
+		// Establish a fresh cursor before triggering when
+		// there is none (source change discarded the old one):
+		// the round rescans the source as of its start, the
+		// cursor catches everything after this moment, so no
+		// change can fall between the two. Best-effort — if
+		// the drive is unreachable the batch still runs and
+		// the loop below retries establishment.
+		if state.Cursor == "" {
+			if p, err := w.app.ProviderFor(job.SrcMount); err == nil {
+				if ds, ok := p.(storage.DeltaSource); ok {
+					if _, cursor, err := ds.Delta(ctx, ""); err == nil {
+						state.Cursor = cursor
+						w.noteCheck(state, e, batch, "")
+					}
+				}
+			}
+		}
+		if !w.runBatch(ctx, job, e, state, batch, true) {
+			return
+		}
+		pending = 0
+		w.noteCheck(state, e, pending, "")
+	}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		p, err := w.app.ProviderFor(job.SrcMount)
 		if err != nil {
-			w.noteError(state, pending, err)
+			w.noteError(state, e, pending, err)
 			if !sleepCtx(ctx, continuousRetryDelay) {
 				return
 			}
@@ -182,14 +274,14 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob) {
 				if ctx.Err() != nil {
 					return
 				}
-				w.noteError(state, pending, err)
+				w.noteError(state, e, pending, err)
 				if !sleepCtx(ctx, continuousRetryDelay) {
 					return
 				}
 				continue
 			}
 			state.Cursor = cursor
-			w.noteCheck(state, pending, "")
+			w.noteCheck(state, e, pending, "")
 		}
 		// Wait for changes: Dropbox long-polls, the other two
 		// are polled on an interval.
@@ -203,14 +295,14 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob) {
 				// fall through to Delta, which errors the same
 				// way and takes the invalid-cursor path below.
 				if !isCursorInvalid(err) {
-					w.noteError(state, pending, err)
+					w.noteError(state, e, pending, err)
 					if !sleepCtx(ctx, continuousRetryDelay) {
 						return
 					}
 					continue
 				}
 			} else if !changed {
-				w.noteCheck(state, pending, "")
+				w.noteCheck(state, e, pending, "")
 				continue
 			}
 		} else {
@@ -231,14 +323,18 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob) {
 				// watching from a dead token.
 				w.logf("continuous: job %q change cursor invalid (%v), falling back to a full round", job.Name, err)
 				state.Cursor = ""
-				pending = 0
-				w.noteCheck(state, pending, "变更令牌失效，已回退完整同步重建")
-				if !w.runBatch(ctx, job, false) {
+				if pending < 1 {
+					pending = 1 // the fallback round itself is the batch; keep it pending until triggered
+				}
+				w.noteCheck(state, e, pending, "变更令牌失效，已回退完整同步重建")
+				if !w.runBatch(ctx, job, e, state, pending, false) {
 					return
 				}
+				pending = 0
+				w.noteCheck(state, e, pending, "变更令牌失效，已回退完整同步重建")
 				continue
 			}
-			w.noteError(state, pending, err)
+			w.noteError(state, e, pending, err)
 			if !sleepCtx(ctx, continuousRetryDelay) {
 				return
 			}
@@ -248,7 +344,7 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob) {
 			state.Cursor = cursor
 		}
 		pending += len(changes)
-		w.noteCheck(state, pending, "")
+		w.noteCheck(state, e, pending, "")
 		if pending == 0 {
 			continue
 		}
@@ -272,71 +368,96 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob) {
 				state.Cursor = cursor
 			}
 			pending += len(more)
-			w.noteCheck(state, pending, "")
+			w.noteCheck(state, e, pending, "")
 		}
-		if !w.runBatch(ctx, job, true) {
+		if !w.runBatch(ctx, job, e, state, pending, true) {
 			return
 		}
 		pending = 0
-		w.noteCheck(state, pending, "")
+		w.noteCheck(state, e, pending, "")
 	}
 }
 
-// runBatch triggers one round, waiting out a round already in
-// flight (manual click, schedule, previous batch) instead of
-// dropping the batch. Returns false when the watcher stopped.
-func (w *ContinuousWatcher) runBatch(ctx context.Context, job *domain.SyncJob, incremental bool) bool {
+// runBatch triggers one round for a pending batch, waiting
+// out a round already in flight (manual click, schedule,
+// previous batch) instead of dropping the batch. A trigger
+// error keeps the batch: the cursor has already advanced
+// past these changes, so returning and letting the caller
+// clear pending would lose them — instead the error is
+// recorded where the panel shows it and the trigger retries
+// after continuousRetryDelay until it succeeds or the watcher
+// stops (switch off / source change cancels ctx via
+// Reconcile). Returns false when the watcher stopped.
+func (w *ContinuousWatcher) runBatch(ctx context.Context, job *domain.SyncJob, e *watchEntry, state *cache.SyncWatchState, pending int, incremental bool) bool {
 	for {
 		if ctx.Err() != nil {
 			return false
 		}
-		if w.running == nil || !w.running(job.ID) {
-			break
+		if w.running != nil && w.running(job.ID) {
+			if !sleepCtx(ctx, 2*time.Second) {
+				return false
+			}
+			continue
 		}
-		if !sleepCtx(ctx, 2*time.Second) {
+		// Re-load the job: settings may have changed since the
+		// watcher started; the round must run the stored config.
+		fresh := job
+		if w.app.DB != nil {
+			if j, err := w.app.DB.GetSyncJob(job.ID); err == nil && j != nil {
+				fresh = j
+			}
+		}
+		if !fresh.Continuous || !fresh.Enabled {
+			return true // turned off meanwhile; Reconcile stops us
+		}
+		if fresh.SrcMount != job.SrcMount {
+			// Source changed under us: Reconcile replaces this
+			// watcher with one on the new drive, which runs its
+			// own first round. Triggering here would run the
+			// new config under the old watcher's identity.
+			return true
+		}
+		// No usable baseline (never completed a round, or
+		// settings changed since): run a full round to build
+		// it. This must be decided BEFORE triggering — both
+		// executors start rounds asynchronously, so an
+		// incremental round's missing-baseline error surfaces
+		// inside the task, never back here, and the batch
+		// would fail with the cursor already advanced.
+		mode := incremental
+		if mode && !w.app.HasIncrementalBaseline(fresh) {
+			w.logf("continuous: job %q has no usable incremental baseline, running a full round first", job.Name)
+			mode = false
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		err := w.trigger(fresh, mode)
+		if err == nil {
+			return true
+		}
+		w.logf("continuous: job %q trigger: %v (batch kept pending, retrying)", job.Name, err)
+		w.noteError(state, e, pending, err)
+		if !sleepCtx(ctx, continuousRetryDelay) {
 			return false
 		}
 	}
-	// Re-load the job: settings may have changed since the
-	// watcher started; the round must run the stored config.
-	fresh := job
-	if w.app.DB != nil {
-		if j, err := w.app.DB.GetSyncJob(job.ID); err == nil && j != nil {
-			fresh = j
-		}
-	}
-	if !fresh.Continuous || !fresh.Enabled {
-		return true // turned off meanwhile; Reconcile stops us
-	}
-	if err := w.trigger(fresh, incremental); err != nil {
-		// No baseline yet (never completed a round): the
-		// incremental trigger refuses — run one full round to
-		// build it, continuous takes over from there.
-		if incremental && strings.Contains(err.Error(), "增量基线") {
-			if err := w.trigger(fresh, false); err != nil {
-				w.logf("continuous: job %q full-round fallback: %v", job.Name, err)
-			}
-			return true
-		}
-		w.logf("continuous: job %q trigger: %v", job.Name, err)
-	}
-	return true
 }
 
-func (w *ContinuousWatcher) noteCheck(state *cache.SyncWatchState, pending int, note string) {
+func (w *ContinuousWatcher) noteCheck(state *cache.SyncWatchState, e *watchEntry, pending int, note string) {
 	now := time.Now().UTC()
 	state.Pending = pending
 	state.LastCheckAt = &now
 	state.LastError = note
-	w.saveState(state)
+	w.saveState(state, e)
 }
 
-func (w *ContinuousWatcher) noteError(state *cache.SyncWatchState, pending int, err error) {
+func (w *ContinuousWatcher) noteError(state *cache.SyncWatchState, e *watchEntry, pending int, err error) {
 	now := time.Now().UTC()
 	state.Pending = pending
 	state.LastCheckAt = &now
 	state.LastError = err.Error()
-	w.saveState(state)
+	w.saveState(state, e)
 }
 
 // isCursorInvalid recognises the providers' dead-cursor
