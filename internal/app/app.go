@@ -330,27 +330,32 @@ type localLiveProgress struct {
 	// stream + waiting-confirm state. finished keeps the entry
 	// (and its log) readable after the run ends until the next
 	// start replaces it; Running reports !finished.
-	phase         string
-	finished      bool
-	srcDirs       int
-	srcFiles      int
-	dstDirs       int
-	dstFiles      int
-	toUpload      int
-	toUpdate      int
-	toDelete      int
-	sameCount     int
-	filteredOut   int
-	succeeded     int
-	failed        int
-	lastError     string
-	currentSize   int64
-	hasDeletes    bool
-	gateTriggered bool
-	gateReason    string
-	log           []agentapi.RunLogEntry
-	logTruncated  int
-	confirmCh     chan string
+	phase       string
+	finished    bool
+	srcDirs     int
+	srcFiles    int
+	dstDirs     int
+	dstFiles    int
+	toUpload    int
+	toUpdate    int
+	toDelete    int
+	sameCount   int
+	filteredOut int
+	succeeded   int
+	// Per-action successes (v0.72.64), mirroring
+	// JobProgress.Upload/Update/DeleteSucceeded.
+	uploadSucceeded int
+	updateSucceeded int
+	deleteSucceeded int
+	failed          int
+	lastError       string
+	currentSize     int64
+	hasDeletes      bool
+	gateTriggered   bool
+	gateReason      string
+	log             []agentapi.RunLogEntry
+	logTruncated    int
+	confirmCh       chan string
 	// v0.72.37 panel extras: per-file moved bytes (current
 	// file %), recent-speed sampler, upcoming queue, previous
 	// run summary. Paused is read off the job's gate at
@@ -475,6 +480,14 @@ func (a *App) recordLocalResult(jobID string, item syncengine.PlanItem, err erro
 		}
 	} else {
 		p.succeeded++
+		switch item.Action {
+		case domain.ActionUpload:
+			p.uploadSucceeded++
+		case domain.ActionUpdate:
+			p.updateSucceeded++
+		case domain.ActionDelete:
+			p.deleteSucceeded++
+		}
 	}
 }
 
@@ -532,34 +545,37 @@ func (a *App) localProgressSnapshotLocked(jobID string) (agentapi.JobProgress, b
 			}
 			return time.Since(p.startedAt)
 		}()),
-		Phase:          p.phase,
-		SrcDirs:        p.srcDirs,
-		SrcFiles:       p.srcFiles,
-		DstDirs:        p.dstDirs,
-		DstFiles:       p.dstFiles,
-		ToUpload:       p.toUpload,
-		ToUpdate:       p.toUpdate,
-		ToDelete:       p.toDelete,
-		SameCount:      p.sameCount,
-		FilteredOut:    p.filteredOut,
-		Succeeded:      p.succeeded,
-		Failed:         p.failed,
-		LastError:      p.lastError,
-		CurrentSize:    p.currentSize,
-		HasDeletes:     p.hasDeletes,
-		GateTriggered:  p.gateTriggered,
-		GateReason:     p.gateReason,
-		Log:            logCopy,
-		LogTruncated:   p.logTruncated,
-		Paused:         paused && !p.finished,
-		CurrentBytes:   p.currentBytes,
-		SpeedSamples:   p.sampler.Samples(),
-		Queue:          queue,
-		QueueRemaining: queueRemaining,
-		PrevRun:        p.prevRun,
-		FailedItems:    append([]agentapi.FailedItem(nil), p.failedItems...),
-		Skipped:        p.sameCount + p.filteredOut,
-		Resumed:        p.resumed, ResumeNote: p.resumeNote,
+		Phase:           p.phase,
+		SrcDirs:         p.srcDirs,
+		SrcFiles:        p.srcFiles,
+		DstDirs:         p.dstDirs,
+		DstFiles:        p.dstFiles,
+		ToUpload:        p.toUpload,
+		ToUpdate:        p.toUpdate,
+		ToDelete:        p.toDelete,
+		UploadSucceeded: p.uploadSucceeded,
+		UpdateSucceeded: p.updateSucceeded,
+		DeleteSucceeded: p.deleteSucceeded,
+		SameCount:       p.sameCount,
+		FilteredOut:     p.filteredOut,
+		Succeeded:       p.succeeded,
+		Failed:          p.failed,
+		LastError:       p.lastError,
+		CurrentSize:     p.currentSize,
+		HasDeletes:      p.hasDeletes,
+		GateTriggered:   p.gateTriggered,
+		GateReason:      p.gateReason,
+		Log:             logCopy,
+		LogTruncated:    p.logTruncated,
+		Paused:          paused && !p.finished,
+		CurrentBytes:    p.currentBytes,
+		SpeedSamples:    p.sampler.Samples(),
+		Queue:           queue,
+		QueueRemaining:  queueRemaining,
+		PrevRun:         p.prevRun,
+		FailedItems:     append([]agentapi.FailedItem(nil), p.failedItems...),
+		Skipped:         p.sameCount + p.filteredOut,
+		Resumed:         p.resumed, ResumeNote: p.resumeNote,
 		SnapshotAgeMinutes: p.snapshotAgeMinutes,
 		PriorSucceeded:     p.priorSucceeded, PriorBytesDone: p.priorBytesDone,
 		PriorElapsedSecs: p.priorElapsedSecs,

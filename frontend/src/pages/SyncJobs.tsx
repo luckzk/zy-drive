@@ -18,6 +18,7 @@ import type { ConflictChoice, ConflictDetail, Agent, JobProgress, Mount, Plan, P
 import { events } from '../mygo'
 import { api, friendlyError, friendlyErrorOrNull, type SideSel } from '../api/client'
 import { compareLabel, directionLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, newId, runOnLabel } from '../lib/format'
+import { cumulativePercent, remainingCounts } from '../lib/syncRemaining'
 import { Accordion, Skeleton, staggerStyle } from '../components/motion'
 import { BrandLogo, IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../components/icons'
 import DualPane from '../components/DualPane'
@@ -1640,10 +1641,14 @@ function RunTaskPanel({
     { label: '已扫描 · 目标端', value: `${progress.dstFiles ?? 0}`, sub: scanSub(progress.dstDirs) },
   ]
   if (hasCompare) {
+    // 待* 是剩余口径（v0.72.64）：计划总数减本段已成功，
+    // 不再传了两千多个还显示待上传一万多。计划总数仍在
+    // 汇总「比对」行和删除确认里用。
+    const remaining = remainingCounts(progress)
     stats.push(
-      { label: '待上传', value: `${progress.toUpload ?? 0}`, sub: '个文件' },
-      { label: '待更新', value: `${progress.toUpdate ?? 0}`, sub: '个文件' },
-      { label: '待删除', value: `${progress.toDelete ?? 0}`, sub: '个文件', tone: (progress.toDelete ?? 0) > 0 ? 'warn' : undefined },
+      { label: '待上传', value: `${remaining.upload}`, sub: '个文件' },
+      { label: '待更新', value: `${remaining.update}`, sub: '个文件' },
+      { label: '待删除', value: `${remaining.delete}`, sub: '个文件', tone: remaining.delete > 0 ? 'warn' : undefined },
       { label: '相同 / 已排除', value: `${progress.sameCount ?? 0}`, sub: `相同 · 排除 ${progress.filteredOut ?? 0}` },
     )
   }
@@ -2047,6 +2052,9 @@ function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
     toUpdate: run.plan?.toUpdate ?? 0,
     toDelete: run.plan?.toDelete ?? 0,
     succeeded: items.filter((it) => it.done).length,
+    uploadSucceeded: items.filter((it) => it.done && it.action === 'upload').length,
+    updateSucceeded: items.filter((it) => it.done && it.action === 'update').length,
+    deleteSucceeded: items.filter((it) => it.done && it.action === 'delete').length,
     failed: items.filter((it) => it.error).length,
     lastError: run.error || undefined,
     failedItems: items.filter((it) => it.error).map((it) => ({ path: it.path, action: it.action, error: it.error as string })),
@@ -2854,8 +2862,10 @@ export default function SyncJobsPage({
               </div>
               {jobs.map((j, ji) => {
                 const p = agentProgress[j.id]
-                const pct =
-                  p && p.total > 0 ? Math.min(100, Math.floor((p.done / p.total) * 100)) : null
+                // 累计口径（v0.72.64）：续跑时 done/total 只算本段，
+                // 裸比值会让列表进度条在 Agent 重启后掉回接近 0，
+                // 与详情面板的累计数字对不上。
+                const pct = p ? cumulativePercent(p) : null
                 return (
                   <div
                     key={j.id}

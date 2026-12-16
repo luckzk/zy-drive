@@ -794,6 +794,25 @@ export interface JobProgress {
   toUpdate?: number;
   toDelete?: number;
   /**
+   * Upload/Update/DeleteSucceeded (v0.72.64): per-action
+   * successes THIS segment, so the panel's 待上传/待更新/待删除
+   * cards read as remaining (plan total − succeeded) instead
+   * of the plan total forever — a run 2283/10362 done still
+   * showed 待上传 10362. To* stay plan totals: the finished
+   * summary's 比对 line, the delete-confirm prompt and run
+   * history all want the total. On a resumed run the plan
+   * already excludes prior segments' done items, so
+   * total − this segment's successes is the true remaining
+   * and lines up with the cumulative 成功 figure. Failed /
+   * deferred / recheck-skipped items are not successes, so
+   * they stay counted as 待处理. Older Agents leave these
+   * empty; the panel then only derives remaining when the
+   * plan has a single action category (unambiguous).
+   */
+  uploadSucceeded?: number;
+  updateSucceeded?: number;
+  deleteSucceeded?: number;
+  /**
    * SameCount / FilteredOut (v0.72.35): compare outcome beyond
    * the actionable items — identical files and rule-excluded
    * files, for the card's full compare line.
