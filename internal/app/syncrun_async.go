@@ -159,6 +159,7 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 	a.runningMu.Lock()
 	if e, ok := a.localProgress[job.ID]; ok {
 		e.toUpload, e.toUpdate, e.toDelete = sum.ToUpload, sum.ToUpdate, sum.ToDelete
+		e.deferredDeletes, e.conflicts = sum.DeferredDeletes, sum.Conflicts
 		e.sameCount, e.filteredOut = plan.SameCount, plan.FilteredOut
 		e.hasDeletes = plan.HasDeletes
 		e.gateTriggered = plan.GateTriggered
@@ -219,6 +220,12 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 			a.runningMu.Lock()
 			if e, ok := a.localProgress[job.ID]; ok {
 				e.queue.Set(queueItemsFromPlan(plan))
+				// Held deletes are 暂挂, not 待删除 (v0.72.65):
+				// without this an all-deletes plan finished
+				// still showing 待删除 N.
+				e.toDelete = 0
+				e.deferredDeletes = plan.DeferredDeleteCount
+				e.hasDeletes = false
 				e.total = len(plan.Items)
 				e.totalBytes = plan.TotalCopyBytes()
 			}

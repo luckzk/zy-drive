@@ -129,6 +129,10 @@ type liveProgress struct {
 	uploadSucceeded int
 	updateSucceeded int
 	deleteSucceeded int
+	// Deferred deletes / conflicts (v0.72.65), mirroring
+	// JobProgress.DeferredDeletes / Conflicts.
+	deferredDeletes int
+	conflicts       int
 	failed          int
 	lastError       string
 	currentSize     int64
@@ -598,6 +602,8 @@ func (r *Runner) progressSnapshotLocked(jobID string) (agentapi.JobProgress, boo
 		UploadSucceeded: p.uploadSucceeded,
 		UpdateSucceeded: p.updateSucceeded,
 		DeleteSucceeded: p.deleteSucceeded,
+		DeferredDeletes: p.deferredDeletes,
+		Conflicts:       p.conflicts,
 		SameCount:       p.sameCount,
 		FilteredOut:     p.filteredOut,
 		Succeeded:       p.succeeded,
@@ -919,6 +925,7 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 	r.mu.Lock()
 	if p, ok := r.progress[job.ID]; ok {
 		p.toUpload, p.toUpdate, p.toDelete = summary.ToUpload, summary.ToUpdate, summary.ToDelete
+		p.deferredDeletes, p.conflicts = summary.DeferredDeletes, summary.Conflicts
 		p.sameCount, p.filteredOut = plan.SameCount, plan.FilteredOut
 		p.hasDeletes = plan.HasDeletes
 		p.gateTriggered = plan.GateTriggered
@@ -971,6 +978,16 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 	if plan.HasDeletes && plan.GateTriggered {
 		deferred += plan.DeleteCount
 		plan = plan.WithoutDeletes()
+		// Held deletes are 暂挂, not 待删除 (v0.72.65): the
+		// panel kept counting them as pending through the
+		// finished run because toDelete was set pre-strip.
+		r.mu.Lock()
+		if p, ok := r.progress[job.ID]; ok {
+			p.toDelete = 0
+			p.deferredDeletes = plan.DeferredDeleteCount
+			p.hasDeletes = false
+		}
+		r.mu.Unlock()
 		r.appendLog(job.ID, fmt.Sprintf("删除安全闸触发（%s），%d 个删除已暂挂等确认，本次只同步非删除部分", plan.GateReason, plan.DeferredDeleteCount))
 		r.logf("agentrun: job %q: %s — 删除已暂挂，等确认，本次只同步非删除部分", job.Name, plan.GateReason)
 		r.emit(job.ID, agentapi.Event{Type: "plan", RunID: runID, Message: fmt.Sprintf("删除安全闸已触发（%s），删除已暂挂，等确认", plan.GateReason)})

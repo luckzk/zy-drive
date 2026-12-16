@@ -198,6 +198,11 @@ func TestRunnerDeleteSuspendedByDefault(t *testing.T) {
 	if run.DeferredDeletes != 1 {
 		t.Fatalf("run DeferredDeletes = %d, want 1", run.DeferredDeletes)
 	}
+	// Panel counts (v0.72.65): held deletes read as 暂挂, never
+	// as 待删除 0 with no hint (switch-off path).
+	if pr, err := r.Progress(context.Background(), job.ID); err != nil || pr.ToDelete != 0 || pr.DeferredDeletes != 1 {
+		t.Fatalf("progress toDelete=%d deferred=%d err=%v, want 0/1", pr.ToDelete, pr.DeferredDeletes, err)
+	}
 	if _, err := os.Stat(filepath.Join(dstDir, "old.txt")); err != nil {
 		t.Fatalf("the suspended file was deleted: %v", err)
 	}
@@ -238,6 +243,11 @@ func TestRunnerDeleteGateSuspended(t *testing.T) {
 	}
 	if run.DeferredDeletes != 21 {
 		t.Fatalf("run DeferredDeletes = %d, want 21", run.DeferredDeletes)
+	}
+	// Panel counts (v0.72.65): gate-held deletes must not stay
+	// 待删除 21 through the finished run.
+	if pr, err := r.Progress(context.Background(), job.ID); err != nil || pr.ToDelete != 0 || pr.DeferredDeletes != 21 {
+		t.Fatalf("progress toDelete=%d deferred=%d err=%v, want 0/21", pr.ToDelete, pr.DeferredDeletes, err)
 	}
 	if _, err := os.Stat(filepath.Join(dstDir, "a.txt")); err != nil {
 		t.Fatalf("non-delete part must run: %v", err)
