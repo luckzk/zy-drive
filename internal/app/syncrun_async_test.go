@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/luckzk/zy-drive/internal/agentapi"
 	"github.com/luckzk/zy-drive/internal/domain"
+	syncengine "github.com/luckzk/zy-drive/internal/sync"
 )
 
 func waitPhase(t *testing.T, a *App, jobID string, phases ...string) agentapi.JobProgress {
@@ -66,8 +68,8 @@ func TestStartSyncJobAsyncEmptyTarget(t *testing.T) {
 	if p.Phase != "done" || p.Running {
 		t.Fatalf("phase=%q running=%v log:\n%s", p.Phase, p.Running, logText(p))
 	}
-	if p.SrcFiles != 1 || p.ToUpload != 1 {
-		t.Fatalf("counts srcFiles=%d toUpload=%d, want 1/1", p.SrcFiles, p.ToUpload)
+	if p.SrcFiles != 1 || p.ToUpload != 1 || p.UploadSucceeded != 1 {
+		t.Fatalf("counts srcFiles=%d toUpload=%d uploadSucceeded=%d, want 1/1/1 (total stays, remaining derives to 0)", p.SrcFiles, p.ToUpload, p.UploadSucceeded)
 	}
 	if p.Succeeded != 1 || p.Failed != 0 || p.EndedAt.IsZero() {
 		t.Fatalf("succeeded=%d failed=%d endedAt=%v, want 1/0/set", p.Succeeded, p.Failed, p.EndedAt)
@@ -189,5 +191,35 @@ func TestSyncJobPauseResumeCancel(t *testing.T) {
 	p = waitPhase(t, a, job.ID, "cancelled", "done", "failed")
 	if p.Phase != "cancelled" {
 		t.Fatalf("phase=%q log:\n%s", p.Phase, logText(p))
+	}
+}
+
+// TestRecordLocalResultPerAction (v0.72.64): per-action success
+// counts feed the panel's remaining 待上传/待更新/待删除 cards.
+// Failures and conflicts must not decrement any of the three.
+func TestRecordLocalResultPerAction(t *testing.T) {
+	a := newTestApp(t)
+	a.localProgress["j"] = &localLiveProgress{toUpload: 10, toUpdate: 4, toDelete: 3}
+	ok := func(action domain.RunItemAction) {
+		a.recordLocalResult("j", syncengine.PlanItem{Path: "f", Action: action}, nil)
+	}
+	ok(domain.ActionUpload)
+	ok(domain.ActionUpload)
+	ok(domain.ActionUpdate)
+	ok(domain.ActionDelete)
+	ok(domain.ActionConflict)
+	a.recordLocalResult("j", syncengine.PlanItem{Path: "bad", Action: domain.ActionUpdate}, errors.New("boom"))
+	p, found := a.localProgressSnapshot("j")
+	if !found {
+		t.Fatal("no snapshot")
+	}
+	if p.UploadSucceeded != 2 || p.UpdateSucceeded != 1 || p.DeleteSucceeded != 1 {
+		t.Fatalf("per-action succeeded = %d/%d/%d, want 2/1/1", p.UploadSucceeded, p.UpdateSucceeded, p.DeleteSucceeded)
+	}
+	if p.Succeeded != 5 || p.Failed != 1 {
+		t.Fatalf("succeeded=%d failed=%d, want 5/1", p.Succeeded, p.Failed)
+	}
+	if p.ToUpload != 10 || p.ToUpdate != 4 || p.ToDelete != 3 {
+		t.Fatalf("plan totals changed: %d/%d/%d, want 10/4/3", p.ToUpload, p.ToUpdate, p.ToDelete)
 	}
 }

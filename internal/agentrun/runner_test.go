@@ -3,6 +3,7 @@ package agentrun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/platform/scheduler"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/providers/local"
+	syncengine "github.com/luckzk/zy-drive/internal/sync"
 	"github.com/luckzk/zy-drive/internal/transfer"
 )
 
@@ -621,8 +623,8 @@ func TestRunnerProgressDetail(t *testing.T) {
 		if pr.Phase == "done" && (pr.CurrentBytes != 2 || pr.QueueRemaining != 0) {
 			t.Fatalf("panel extras currentBytes=%d queueRemaining=%d, want 2/0", pr.CurrentBytes, pr.QueueRemaining)
 		}
-		if pr.SrcFiles != 2 || pr.ToUpload != 1 {
-			t.Fatalf("counts srcFiles=%d toUpload=%d, want 2/1; log:\n%s", pr.SrcFiles, pr.ToUpload, b.String())
+		if pr.SrcFiles != 2 || pr.ToUpload != 1 || (pr.Phase == "done" && pr.UploadSucceeded != 1) {
+			t.Fatalf("counts srcFiles=%d toUpload=%d uploadSucceeded=%d phase=%s, want 2/1/1 when done; log:\n%s", pr.SrcFiles, pr.ToUpload, pr.UploadSucceeded, pr.Phase, b.String())
 		}
 		return pr.Phase, pr.Running, b.String(), pr.Succeeded, pr.SameCount
 	}
@@ -807,5 +809,28 @@ func TestRunnerGateDeferredDeletesIncremental(t *testing.T) {
 		if !dels["/old"+string(rune('a'+i))+".txt"] {
 			t.Fatalf("incremental plan missing held-back old%c.txt: %v", 'a'+i, dels)
 		}
+	}
+}
+
+// TestRecordSyncResultPerAction (v0.72.64): Agent-side mirror of
+// the desktop per-action success counts (remaining 待* cards).
+func TestRecordSyncResultPerAction(t *testing.T) {
+	r := &Runner{progress: map[string]*liveProgress{
+		"j": {toUpload: 10362, toUpdate: 2, toDelete: 1},
+	}}
+	for i := 0; i < 3; i++ {
+		r.RecordSyncResult("j", syncengine.PlanItem{Path: "f", Action: domain.ActionUpload}, nil)
+	}
+	r.RecordSyncResult("j", syncengine.PlanItem{Path: "d", Action: domain.ActionDelete}, nil)
+	r.RecordSyncResult("j", syncengine.PlanItem{Path: "bad", Action: domain.ActionUpdate}, errors.New("boom"))
+	p, err := r.Progress(context.Background(), "j")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.UploadSucceeded != 3 || p.UpdateSucceeded != 0 || p.DeleteSucceeded != 1 {
+		t.Fatalf("per-action succeeded = %d/%d/%d, want 3/0/1", p.UploadSucceeded, p.UpdateSucceeded, p.DeleteSucceeded)
+	}
+	if p.ToUpload != 10362 || p.Succeeded != 4 || p.Failed != 1 {
+		t.Fatalf("toUpload=%d succeeded=%d failed=%d, want 10362/4/1", p.ToUpload, p.Succeeded, p.Failed)
 	}
 }
