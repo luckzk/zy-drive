@@ -813,6 +813,14 @@ export interface JobProgress {
   updateSucceeded?: number;
   deleteSucceeded?: number;
   /**
+   * DeferredDeletes / Conflicts (v0.72.65): deletes held back
+   * this run and bidirectional conflict items, so the panel
+   * can say 暂挂 instead of silently reading 待删除 0 (or
+   * counting held deletes as pending). Older Agents omit.
+   */
+  deferredDeletes?: number;
+  conflicts?: number;
+  /**
    * SameCount / FilteredOut (v0.72.35): compare outcome beyond
    * the actionable items — identical files and rule-excluded
    * files, for the card's full compare line.

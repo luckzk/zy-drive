@@ -414,6 +414,7 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		if e, ok := a.localProgress[job.ID]; ok {
 			sum := plan.Summary()
 			e.toUpload, e.toUpdate, e.toDelete = sum.ToUpload, sum.ToUpdate, sum.ToDelete
+			e.deferredDeletes, e.conflicts = sum.DeferredDeletes, sum.Conflicts
 			e.sameCount, e.filteredOut = plan.SameCount, plan.FilteredOut
 			e.hasDeletes = plan.HasDeletes
 			e.queue.Set(queueItemsFromPlan(plan))

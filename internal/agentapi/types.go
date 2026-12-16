@@ -142,6 +142,18 @@ type JobProgress struct {
 	UploadSucceeded int `json:"uploadSucceeded,omitempty"`
 	UpdateSucceeded int `json:"updateSucceeded,omitempty"`
 	DeleteSucceeded int `json:"deleteSucceeded,omitempty"`
+	// DeferredDeletes / Conflicts (v0.72.65): deletes held back
+	// this run (delete switch off, gate tripped unattended, or
+	// the user chose 只同步非删除部分) and bidirectional
+	// conflict items. ToDelete counts only deletes that will
+	// actually run, so without DeferredDeletes the panel read
+	// 待删除 0 with no hint anything was held — or, on the
+	// Agent gate path, kept showing the held deletes as 待删除
+	// through a finished run. Conflicts ride along so the
+	// summary's 比对 line sums with the plan total (history
+	// already showed both). Older Agents leave them empty.
+	DeferredDeletes int `json:"deferredDeletes,omitempty"`
+	Conflicts       int `json:"conflicts,omitempty"`
 	// SameCount / FilteredOut (v0.72.35): compare outcome beyond
 	// the actionable items — identical files and rule-excluded
 	// files, for the card's full compare line.

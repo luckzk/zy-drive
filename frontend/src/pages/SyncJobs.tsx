@@ -1648,7 +1648,7 @@ function RunTaskPanel({
     stats.push(
       { label: '待上传', value: `${remaining.upload}`, sub: '个文件' },
       { label: '待更新', value: `${remaining.update}`, sub: '个文件' },
-      { label: '待删除', value: `${remaining.delete}`, sub: '个文件', tone: remaining.delete > 0 ? 'warn' : undefined },
+      { label: '待删除', value: `${remaining.delete}`, sub: (progress.deferredDeletes ?? 0) > 0 ? `个文件 · 暂挂 ${progress.deferredDeletes} 个（本次不删）` : '个文件', tone: remaining.delete > 0 || (progress.deferredDeletes ?? 0) > 0 ? 'warn' : undefined },
       { label: '相同 / 已排除', value: `${progress.sameCount ?? 0}`, sub: `相同 · 排除 ${progress.filteredOut ?? 0}` },
     )
   }
@@ -1888,7 +1888,7 @@ function RunTaskPanel({
             <span>结束：{Number.isFinite(endedMs) ? formatTime(progress.endedAt as string) : '—'}</span>
             <span>总用时：{elapsed || '—'}{priorElapsedSecs > 0 ? `（含中断前 ${formatDurationSecs(priorElapsedSecs)}）` : ''}</span>
             <span>扫描：源端 {progress.srcFiles ?? 0} 个文件 / {progress.srcDirs ?? 0} 个文件夹 · 目标端 {progress.dstFiles ?? 0} 个文件 / {progress.dstDirs ?? 0} 个文件夹</span>
-            <span>比对：上传 {progress.toUpload ?? 0} · 更新 {progress.toUpdate ?? 0} · 删除 {progress.toDelete ?? 0} · 相同 {progress.sameCount ?? 0} · 排除 {progress.filteredOut ?? 0}</span>
+            <span>比对：上传 {progress.toUpload ?? 0} · 更新 {progress.toUpdate ?? 0} · 删除 {progress.toDelete ?? 0}{(progress.deferredDeletes ?? 0) > 0 ? ` · 暂挂删除 ${progress.deferredDeletes}（本次没删）` : ''}{(progress.conflicts ?? 0) > 0 ? ` · 冲突 ${progress.conflicts}` : ''} · 相同 {progress.sameCount ?? 0} · 排除 {progress.filteredOut ?? 0}</span>
             <span>成功 {(progress.succeeded ?? 0) + priorSucceeded}{priorSucceeded > 0 ? `（本次 ${progress.succeeded ?? 0} · 之前已完成 ${priorSucceeded}）` : ''} · 失败 {progress.failed ?? 0} · 跳过 {progress.skipped ?? ((progress.sameCount ?? 0) + (progress.filteredOut ?? 0))}</span>
             <span>传输：{formatSize(bytesDone)}{totalBytes > 0 ? ` / 共 ${formatSize(totalBytes)}` : ''} · 平均 {speed || '—'}</span>
           </div>
@@ -2055,6 +2055,8 @@ function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
     uploadSucceeded: items.filter((it) => it.done && it.action === 'upload').length,
     updateSucceeded: items.filter((it) => it.done && it.action === 'update').length,
     deleteSucceeded: items.filter((it) => it.done && it.action === 'delete').length,
+    deferredDeletes: run.plan?.deferredDeletes ?? run.deferredDeletes ?? 0,
+    conflicts: run.plan?.conflicts ?? 0,
     failed: items.filter((it) => it.error).length,
     lastError: run.error || undefined,
     failedItems: items.filter((it) => it.error).map((it) => ({ path: it.path, action: it.action, error: it.error as string })),

@@ -347,6 +347,10 @@ type localLiveProgress struct {
 	uploadSucceeded int
 	updateSucceeded int
 	deleteSucceeded int
+	// Deferred deletes / conflicts (v0.72.65), mirroring
+	// JobProgress.DeferredDeletes / Conflicts.
+	deferredDeletes int
+	conflicts       int
 	failed          int
 	lastError       string
 	currentSize     int64
@@ -556,6 +560,8 @@ func (a *App) localProgressSnapshotLocked(jobID string) (agentapi.JobProgress, b
 		UploadSucceeded: p.uploadSucceeded,
 		UpdateSucceeded: p.updateSucceeded,
 		DeleteSucceeded: p.deleteSucceeded,
+		DeferredDeletes: p.deferredDeletes,
+		Conflicts:       p.conflicts,
 		SameCount:       p.sameCount,
 		FilteredOut:     p.filteredOut,
 		Succeeded:       p.succeeded,
