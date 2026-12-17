@@ -36,6 +36,7 @@ import CommandPalette, { type PaletteResult } from './components/CommandPalette'
 import AddMountDialog from './components/AddMountDialog'
 import ExitDialog from './components/ExitDialog'
 import SyncJobsPage from './pages/SyncJobs'
+import AgentDashboardPage from './pages/AgentDashboard'
 import SharesPage from './pages/Shares'
 import TrashPage from './pages/Trash'
 import ImageHostPage from './pages/ImageHost'
@@ -1019,6 +1020,11 @@ export default function App() {
             {page === 'sync' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
                 <SyncJobsPage mounts={mounts} agents={agents} onRan={() => void loadTransfers()} onToast={pushToast} />
+              </div>
+            )}
+            {page === 'agents' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+                <AgentDashboardPage onToast={pushToast} onManageAgents={() => openSettingsTab('agent')} />
               </div>
             )}
             {page === 'shares' && (

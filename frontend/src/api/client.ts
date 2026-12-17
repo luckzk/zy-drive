@@ -11,9 +11,9 @@ import { DesktopService } from '../mygo'
 import type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo } from '../lib/vault'
 
 export type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo }
-import type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentCard, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
 
-export type { AddMountInput, Agent, AgentStatus, AgentTestResult, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
+export type { AddMountInput, Agent, AgentCard, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -336,6 +336,17 @@ export const api = {
   removeAgent: (id: string) => DesktopService.removeAgent(id),
   setDefaultAgent: (id: string) => DesktopService.setDefaultAgent(id),
   testAgent: (id: string) => DesktopService.testAgent(id),
+  // v0.72.70 Agent Dashboard
+  agentDashboardCards: async () => nonNull(await DesktopService.agentDashboardCards()),
+  agentSystem: async (id: string) => nonNullOne(await DesktopService.agentSystem(id)),
+  agentJobs: async (id: string) => nonNull(await DesktopService.agentJobs(id)),
+  agentJobRun: (id: string, jobID: string) => DesktopService.agentJobRun(id, jobID),
+  agentJobStop: (id: string, jobID: string) => DesktopService.agentJobStop(id, jobID),
+  agentJobDelete: (id: string, jobID: string) => DesktopService.agentJobDelete(id, jobID),
+  agentSpeedTest: async (id: string) => nonNullOne(await DesktopService.agentSpeedTest(id)),
+  agentUpdate: async (id: string, binaryPath: string, version: string) =>
+    nonNullOne(await DesktopService.agentUpdate(id, binaryPath, version)),
+  agentRollback: async (id: string) => nonNullOne(await DesktopService.agentRollback(id)),
   updateMountGroup: (id: string, group: string) => DesktopService.updateMountGroup(id, group),
   updateMountMeta: (id: string, displayName: string, group: string) => DesktopService.updateMountMeta(id, displayName, group),
   moveMount: (id: string, group: string, index: number) => DesktopService.moveMount(id, group, index),

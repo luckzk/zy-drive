@@ -44,6 +44,12 @@ type Server struct {
 
 	executor Executor
 
+	// Dashboard runtime info (v0.72.70): process start for
+	// uptime, config/spool dirs for /api/system + /api/update.
+	startedAt time.Time
+	configDir string
+	spoolDir  string
+
 	subMu sync.Mutex
 	subs  map[string][]chan Event
 }
@@ -112,7 +118,7 @@ type IncrementalRunner interface {
 // NewServer returns a Server. An empty token disables auth only when
 // explicitly allowed by the caller (local dev); production must pass one.
 func NewServer(apiToken string) *Server {
-	return &Server{jobs: map[string]domain.SyncJob{}, token: apiToken, subs: map[string][]chan Event{}}
+	return &Server{jobs: map[string]domain.SyncJob{}, token: apiToken, subs: map[string][]chan Event{}, startedAt: time.Now()}
 }
 
 // SetStore attaches the Agent database and loads persisted jobs
@@ -162,6 +168,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/bundles", s.auth(s.handleBundles))
 	mux.HandleFunc("/api/jobs", s.auth(s.handleJobs))
 	mux.HandleFunc("/api/jobs/", s.auth(s.handleJobSub))
+	mux.HandleFunc("/api/system", s.auth(s.handleSystem))
+	mux.HandleFunc("/api/speedtest/download", s.auth(s.handleSpeedDownload))
+	mux.HandleFunc("/api/speedtest/upload", s.auth(s.handleSpeedUpload))
+	mux.HandleFunc("/api/speedtest/internet", s.auth(s.handleSpeedInternet))
+	mux.HandleFunc("/api/update", s.auth(s.handleUpdate))
+	mux.HandleFunc("/api/update/rollback", s.auth(s.handleRollback))
 	return mux
 }
 
@@ -280,9 +292,12 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
 		out := make([]JobResponse, 0, len(s.jobs))
 		for _, j := range s.jobs {
-			out = append(out, JobResponse{Job: j, LastRunAt: j.LastRunAt, NextRunAt: j.NextRunAt})
+			out = append(out, JobResponse{Job: j, LastRunAt: j.LastRunAt, NextRunAt: j.NextRunAt, LastRunOK: j.LastRunOK})
 		}
 		s.mu.RUnlock()
+		for i := range out {
+			out[i].Running = s.jobRunning(out[i].Job.ID)
+		}
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
 		var req JobRequest

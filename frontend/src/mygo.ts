@@ -169,6 +169,41 @@ export interface Agent {
   updatedAt: string;
 }
 
+/**
+ * AgentCard is one Dashboard card: the stored Agent plus a
+ * live health probe (online / version / latency). An
+ * unreachable Agent reports Online=false with the reason —
+ * never the last stored state dressed as live.
+ */
+export interface AgentCard {
+  agent: Agent | null;
+  online: boolean;
+  version?: string;
+  latencyMs?: number;
+  /**
+   * RunningCount/JobsKnown come from /api/system when the
+   * Agent is new enough; JobsKnown=false hides the count
+   * instead of showing a fabricated 0.
+   */
+  runningCount: number;
+  jobsKnown: boolean;
+  error?: string;
+}
+
+/**
+ * AgentSpeedTestResult bundles the four legs; a failed leg
+ * carries its human error and leaves the others usable.
+ */
+export interface AgentSpeedTestResult {
+  latencyMs: number;
+  download?: SpeedTestResult;
+  downloadError?: string;
+  upload?: SpeedTestResult;
+  uploadError?: string;
+  internet?: SpeedTestResult;
+  internetError?: string;
+}
+
 /** AgentStatus is the sidebar summary: how many Agents are up. */
 export interface AgentStatus {
   total: number;
@@ -929,6 +964,20 @@ export interface JobProgress {
   unavailable?: boolean;
   unavailableReason?: string;
   observedAt?: string;
+}
+
+/** JobResponse is the stored job as the Agent sees it. */
+export interface JobResponse {
+  job: SyncJob;
+  lastRunAt?: string;
+  nextRunAt?: string;
+  /**
+   * Running / LastRunOK (v0.72.70 Dashboard): live running
+   * state from the executor and the last run's outcome, so
+   * the Dashboard job list needs no per-job progress calls.
+   */
+  running?: boolean;
+  lastRunOk?: boolean;
 }
 
 /**
@@ -2114,6 +2163,20 @@ export interface SpeedSample {
 }
 
 /**
+ * SpeedTestResult is one measured leg of a speed test
+ * (v0.72.70): POST /api/speedtest/upload and
+ * POST /api/speedtest/internet return it; the desktop computes
+ * the download leg itself from GET /api/speedtest/download.
+ */
+export interface SpeedTestResult {
+  bytes: number;
+  millis: number;
+  mbps: number;
+  /** internet leg: where the bytes came from */
+  source?: string;
+}
+
+/**
  * SyncDirection is the semantics of a sync job. They are written down
  * and frozen — "mirror" must never silently become "copy".
  */
@@ -2194,6 +2257,41 @@ export interface SyncJob {
   nextRunAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * SystemInfo is GET /api/system (v0.72.70 Dashboard): one
+ * snapshot of the Agent host for the desktop Dashboard.
+ * Memory/disk fields are 0 (with the matching *Known flag
+ * false) when the platform cannot report them — the UI shows
+ * 未知 instead of a fabricated number.
+ */
+export interface SystemInfo {
+  agentVersion: string;
+  protocolVersion: string;
+  os: string;
+  arch: string;
+  hostname: string;
+  /** this Agent process, not the host */
+  uptimeSecs: number;
+  cpuCores: number;
+  memTotalBytes: number;
+  memUsedBytes: number;
+  memKnown: boolean;
+  /** filesystem holding the config dir */
+  diskTotalBytes: number;
+  diskFreeBytes: number;
+  diskKnown: boolean;
+  spoolBytes: number;
+  jobCount: number;
+  runningCount: number;
+  /**
+   * Update state (v0.72.70): version of the binary the
+   * updates/current pointer names ("" = running the base
+   * install), and the rollback target version ("" = none).
+   */
+  updateVersion?: string;
+  rollbackVersion?: string;
 }
 
 /** SystemProxyInfo is what GetSystemProxy returns for display. */
@@ -2356,6 +2454,17 @@ export interface TrashItem {
 }
 
 /**
+ * UpdateResponse is POST /api/update and /api/update/rollback:
+ * the version the Agent is switching to. The switch itself is
+ * a process exec right after the response flushes, so the
+ * desktop re-polls /api/health to confirm the new version.
+ */
+export interface UpdateResponse {
+  version: string;
+  message: string;
+}
+
+/**
  * UploadResult is the single return value of UploadFiles: mygo.Bind
  * allows at most one value plus an error, so the transfers and the
  * skipped list travel together. Transfers are queued, not finished:
@@ -2473,8 +2582,38 @@ export const DesktopService = {
    * mount is saved unverified and re-tested later from Settings.
    */
   addMount: bind<[AddMountInput], Mount | null>("DesktopService.AddMount", (in_: AddMountInput) => [in_]),
+  /**
+   * AgentDashboardCards probes every Agent for the Dashboard
+   * page (v0.72.70): online/version/latency/running count.
+   */
+  agentDashboardCards: bind<[], AgentCard[]>("DesktopService.AgentDashboardCards", () => []),
+  /** AgentJobDelete removes a job from the Agent (Dashboard). */
+  agentJobDelete: bind<[string, string], void>("DesktopService.AgentJobDelete", (id: string, jobID: string) => [id, jobID]),
+  /** AgentJobRun triggers a job already on the Agent (Dashboard). */
+  agentJobRun: bind<[string, string], void>("DesktopService.AgentJobRun", (id: string, jobID: string) => [id, jobID]),
+  /** AgentJobStop cancels a running job on the Agent (Dashboard). */
+  agentJobStop: bind<[string, string], void>("DesktopService.AgentJobStop", (id: string, jobID: string) => [id, jobID]),
+  /** AgentJobs lists the jobs stored on one Agent (Dashboard). */
+  agentJobs: bind<[string], JobResponse[]>("DesktopService.AgentJobs", (id: string) => [id]),
+  /**
+   * AgentRollback switches the Agent to its previous version
+   * (Dashboard).
+   */
+  agentRollback: bind<[string], UpdateResponse | null>("DesktopService.AgentRollback", (id: string) => [id]),
+  /**
+   * AgentSpeedTest measures latency + desktop↔Agent up/down +
+   * Agent public download (Dashboard).
+   */
+  agentSpeedTest: bind<[string], AgentSpeedTestResult | null>("DesktopService.AgentSpeedTest", (id: string) => [id]),
   /** AgentStatus summarises the Agent list for the sidebar card. */
   agentStatus: bind<[], AgentStatus>("DesktopService.AgentStatus", () => []),
+  /** AgentSystem returns one Agent's host snapshot (Dashboard). */
+  agentSystem: bind<[string], SystemInfo | null>("DesktopService.AgentSystem", (id: string) => [id]),
+  /**
+   * AgentUpdate uploads a local Agent binary for remote update
+   * (Dashboard).
+   */
+  agentUpdate: bind<[string, string, string], UpdateResponse | null>("DesktopService.AgentUpdate", (id: string, binaryPath: string, version: string) => [id, binaryPath, version]),
   /**
    * AudioCover returns the embedded album art of an audio file as
    * a data URL ("" when none). Head-read only, cached in memory;

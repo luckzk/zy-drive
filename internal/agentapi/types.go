@@ -41,6 +41,11 @@ type JobResponse struct {
 	Job       domain.SyncJob `json:"job"`
 	LastRunAt *time.Time     `json:"lastRunAt,omitempty"`
 	NextRunAt *time.Time     `json:"nextRunAt,omitempty"`
+	// Running / LastRunOK (v0.72.70 Dashboard): live running
+	// state from the executor and the last run's outcome, so
+	// the Dashboard job list needs no per-job progress calls.
+	Running   bool `json:"running,omitempty"`
+	LastRunOK bool `json:"lastRunOk,omitempty"`
 }
 
 // BundlePushResponse is POST /api/bundles: the task the push
@@ -315,4 +320,53 @@ type Event struct {
 	Message string `json:"message,omitempty"`
 	Done    int64  `json:"done,omitempty"`
 	Total   int64  `json:"total,omitempty"`
+}
+
+// SystemInfo is GET /api/system (v0.72.70 Dashboard): one
+// snapshot of the Agent host for the desktop Dashboard.
+// Memory/disk fields are 0 (with the matching *Known flag
+// false) when the platform cannot report them — the UI shows
+// 未知 instead of a fabricated number.
+type SystemInfo struct {
+	AgentVersion    string `json:"agentVersion"`
+	ProtocolVersion string `json:"protocolVersion"`
+	OS              string `json:"os"`
+	Arch            string `json:"arch"`
+	Hostname        string `json:"hostname"`
+	UptimeSecs      int64  `json:"uptimeSecs"` // this Agent process, not the host
+	CPUCores        int    `json:"cpuCores"`
+	MemTotalBytes   int64  `json:"memTotalBytes"`
+	MemUsedBytes    int64  `json:"memUsedBytes"`
+	MemKnown        bool   `json:"memKnown"`
+	DiskTotalBytes  int64  `json:"diskTotalBytes"` // filesystem holding the config dir
+	DiskFreeBytes   int64  `json:"diskFreeBytes"`
+	DiskKnown       bool   `json:"diskKnown"`
+	SpoolBytes      int64  `json:"spoolBytes"`
+	JobCount        int    `json:"jobCount"`
+	RunningCount    int    `json:"runningCount"`
+	// Update state (v0.72.70): version of the binary the
+	// updates/current pointer names ("" = running the base
+	// install), and the rollback target version ("" = none).
+	UpdateVersion   string `json:"updateVersion,omitempty"`
+	RollbackVersion string `json:"rollbackVersion,omitempty"`
+}
+
+// SpeedTestResult is one measured leg of a speed test
+// (v0.72.70): POST /api/speedtest/upload and
+// POST /api/speedtest/internet return it; the desktop computes
+// the download leg itself from GET /api/speedtest/download.
+type SpeedTestResult struct {
+	Bytes  int64   `json:"bytes"`
+	Millis int64   `json:"millis"`
+	Mbps   float64 `json:"mbps"`
+	Source string  `json:"source,omitempty"` // internet leg: where the bytes came from
+}
+
+// UpdateResponse is POST /api/update and /api/update/rollback:
+// the version the Agent is switching to. The switch itself is
+// a process exec right after the response flushes, so the
+// desktop re-polls /api/health to confirm the new version.
+type UpdateResponse struct {
+	Version string `json:"version"`
+	Message string `json:"message"`
 }

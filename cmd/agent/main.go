@@ -195,6 +195,12 @@ func runImport(args []string) {
 		}
 	}
 	dir := configDir(*dirFlag)
+	// Update trampoline (v0.72.70): if a remote update left a
+	// newer binary in <config-dir>/updates, exec into it
+	// before serving — systemd restarts land on the new
+	// version even though the unit still points at the base
+	// install. No-op when there is nothing newer.
+	agentapi.MaybeExecUpdatedBinary(dir)
 	application, db, err := buildAgentApp(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -247,6 +253,12 @@ func runList(args []string) {
 	dirFlag := fs.String("config-dir", "", "configuration directory (default ~/.config/zy-drive-agent)")
 	_ = fs.Parse(args)
 	dir := configDir(*dirFlag)
+	// Update trampoline (v0.72.70): if a remote update left a
+	// newer binary in <config-dir>/updates, exec into it
+	// before serving — systemd restarts land on the new
+	// version even though the unit still points at the base
+	// install. No-op when there is nothing newer.
+	agentapi.MaybeExecUpdatedBinary(dir)
 	application, db, err := buildAgentApp(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -295,6 +307,12 @@ func runListMounts(args []string) {
 	dirFlag := fs.String("config-dir", "", "configuration directory (default ~/.config/zy-drive-agent)")
 	_ = fs.Parse(args)
 	dir := configDir(*dirFlag)
+	// Update trampoline (v0.72.70): if a remote update left a
+	// newer binary in <config-dir>/updates, exec into it
+	// before serving — systemd restarts land on the new
+	// version even though the unit still points at the base
+	// install. No-op when there is nothing newer.
+	agentapi.MaybeExecUpdatedBinary(dir)
 	application, db, err := buildAgentApp(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -329,6 +347,12 @@ func runDelete(args []string) {
 		log.Fatal("delete: 需要 --task <任务 ID>")
 	}
 	dir := configDir(*dirFlag)
+	// Update trampoline (v0.72.70): if a remote update left a
+	// newer binary in <config-dir>/updates, exec into it
+	// before serving — systemd restarts land on the new
+	// version even though the unit still points at the base
+	// install. No-op when there is nothing newer.
+	agentapi.MaybeExecUpdatedBinary(dir)
 	application, db, err := buildAgentApp(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -369,6 +393,12 @@ func runServer(args []string) {
 	}
 
 	dir := configDir(*dirFlag)
+	// Update trampoline (v0.72.70): if a remote update left a
+	// newer binary in <config-dir>/updates, exec into it
+	// before serving — systemd restarts land on the new
+	// version even though the unit still points at the base
+	// install. No-op when there is nothing newer.
+	agentapi.MaybeExecUpdatedBinary(dir)
 	application, db, err := buildAgentApp(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -439,6 +469,7 @@ func runServer(args []string) {
 		log.Fatalf("load jobs: %v", err)
 	}
 	srv.SetExecutor(runner)
+	srv.SetRuntimeInfo(dir, filepath.Join(dir, "sync-spool"))
 	runner.SetPublish(srv.Publish)
 	if err := runner.RegisterJobs(); err != nil {
 		log.Fatalf("register jobs: %v", err)

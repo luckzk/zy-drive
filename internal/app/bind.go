@@ -321,6 +321,55 @@ type AgentTestResult struct {
 	Message         string `json:"message"`
 }
 
+// AgentDashboardCards probes every Agent for the Dashboard
+// page (v0.72.70): online/version/latency/running count.
+func (s *DesktopService) AgentDashboardCards(ctx context.Context) []AgentCard {
+	return s.app.AgentDashboardCards(ctx)
+}
+
+// AgentSystem returns one Agent's host snapshot (Dashboard).
+func (s *DesktopService) AgentSystem(ctx context.Context, id string) (*agentapi.SystemInfo, error) {
+	return s.app.AgentSystem(ctx, id)
+}
+
+// AgentJobs lists the jobs stored on one Agent (Dashboard).
+func (s *DesktopService) AgentJobs(ctx context.Context, id string) ([]agentapi.JobResponse, error) {
+	return s.app.AgentJobs(ctx, id)
+}
+
+// AgentJobRun triggers a job already on the Agent (Dashboard).
+func (s *DesktopService) AgentJobRun(ctx context.Context, id, jobID string) error {
+	return s.app.AgentJobRun(ctx, id, jobID)
+}
+
+// AgentJobStop cancels a running job on the Agent (Dashboard).
+func (s *DesktopService) AgentJobStop(ctx context.Context, id, jobID string) error {
+	return s.app.AgentJobStop(ctx, id, jobID)
+}
+
+// AgentJobDelete removes a job from the Agent (Dashboard).
+func (s *DesktopService) AgentJobDelete(ctx context.Context, id, jobID string) error {
+	return s.app.AgentJobDelete(ctx, id, jobID)
+}
+
+// AgentSpeedTest measures latency + desktop↔Agent up/down +
+// Agent public download (Dashboard).
+func (s *DesktopService) AgentSpeedTest(ctx context.Context, id string) (*AgentSpeedTestResult, error) {
+	return s.app.AgentSpeedTest(ctx, id)
+}
+
+// AgentUpdate uploads a local Agent binary for remote update
+// (Dashboard).
+func (s *DesktopService) AgentUpdate(ctx context.Context, id, binaryPath, version string) (*agentapi.UpdateResponse, error) {
+	return s.app.AgentUpdate(ctx, id, binaryPath, version)
+}
+
+// AgentRollback switches the Agent to its previous version
+// (Dashboard).
+func (s *DesktopService) AgentRollback(ctx context.Context, id string) (*agentapi.UpdateResponse, error) {
+	return s.app.AgentRollback(ctx, id)
+}
+
 // TestAgent calls the Agent's unauthenticated /api/health and reports
 // whether it answers and which versions it runs. It never sends any
 // credential: health needs no token.

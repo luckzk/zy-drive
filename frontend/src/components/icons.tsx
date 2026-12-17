@@ -584,7 +584,7 @@ export function IconChevronDown({ size = 14, open = false }: { size?: number; op
   )
 }
 
-export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash' | 'imagehost'; size?: number }) {
+export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'agents' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash' | 'imagehost'; size?: number }) {
   if (page === 'shares') return <IconShare size={size} />
   if (page === 'favorites') return <IconStarLine size={size} />
   if (page === 'recents') return <IconClock size={size} />
