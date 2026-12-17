@@ -268,3 +268,43 @@ func TestSyncJobsNoSpoolRoundTrip(t *testing.T) {
 		t.Fatalf("NoSpool via UpdateSyncJobIfExists not preserved: %+v", jobs)
 	}
 }
+
+// TestListSyncJobsNewestFirst (v0.72.69): the task list is
+// newest-first. Jobs saved back-to-back share a created_at
+// second, so rowid must break the tie by insertion order —
+// last saved on top.
+func TestListSyncJobsNewestFirst(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("cache.Open: %v", err)
+	}
+	defer db.Close()
+	for _, id := range []string{"job-old", "job-mid", "job-new"} {
+		j := &domain.SyncJob{
+			ID: id, Name: id, SrcMount: "m1", DstMount: "m2",
+			Direction: domain.DirectionCopy, Compare: domain.CompareSize,
+			RunOn: domain.RunOnLocal, Enabled: true,
+		}
+		if err := db.SaveSyncJob(j); err != nil {
+			t.Fatalf("SaveSyncJob %s: %v", id, err)
+		}
+	}
+	// Age job-old explicitly so created_at ordering is also
+	// exercised, not only the rowid tie-break.
+	if _, err := db.SQL.Exec(`UPDATE sync_jobs SET created_at='2026-01-01T00:00:00Z' WHERE id='job-old'`); err != nil {
+		t.Fatalf("age job-old: %v", err)
+	}
+	jobs, err := db.ListSyncJobs()
+	if err != nil {
+		t.Fatalf("ListSyncJobs: %v", err)
+	}
+	want := []string{"job-new", "job-mid", "job-old"}
+	if len(jobs) != len(want) {
+		t.Fatalf("got %d jobs, want %d", len(jobs), len(want))
+	}
+	for i, id := range want {
+		if jobs[i].ID != id {
+			t.Fatalf("jobs[%d] = %s, want %s (full order %v)", i, jobs[i].ID, id, []string{jobs[0].ID, jobs[1].ID, jobs[2].ID})
+		}
+	}
+}

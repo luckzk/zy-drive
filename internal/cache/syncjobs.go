@@ -197,12 +197,15 @@ func (db *DB) SetSyncJobNextRun(id string, nextRun *time.Time) (bool, error) {
 	return n > 0, nil
 }
 
-// ListSyncJobs returns saved jobs in creation order.
+// ListSyncJobs returns saved jobs newest first (v0.72.69: the
+// task list reads top-down, latest job on top). created_at is
+// second-precision, so rowid breaks same-second ties by
+// insertion order.
 func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 	rows, err := db.SQL.Query(`SELECT id, name, src_mount, src_ref,
 		dst_mount, dst_ref, direction, compare, exclude_json, schedule,
 		run_on, agent_id, enabled, last_run_at, last_run_ok, next_run_at,
-		created_at, updated_at, delete_enabled, continuous, last_success_at, no_spool FROM sync_jobs ORDER BY created_at ASC`)
+		created_at, updated_at, delete_enabled, continuous, last_success_at, no_spool FROM sync_jobs ORDER BY created_at DESC, rowid DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("cache: list sync jobs: %w", err)
 	}

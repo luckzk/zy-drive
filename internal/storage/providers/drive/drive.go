@@ -437,21 +437,60 @@ func (p *Provider) resolve(ctx context.Context, ref string) (string, error) {
 }
 
 // findChild finds one child of parentID by exact name.
+//
+// The name query rides Drive's search index, which is eventually
+// consistent: a folder created moments ago (web UI, or before a
+// restart emptied idMap) can be missing from `name = 'X'`
+// results while a plain children listing already shows it —
+// opening it then failed with「找不到这个位置」(v0.72.69). On a
+// name-query miss, fall back to listing the parent's children
+// and matching the name exactly. Only on a miss, so the common
+// path stays one small query. When a file and a folder share
+// the name, the folder wins: path resolution overwhelmingly
+// navigates into folders, and a same-name file must not shadow
+// the folder (the old pageSize=1 query took whichever came
+// first).
 func (p *Provider) findChild(ctx context.Context, parentID, name string) (string, error) {
 	q := fmt.Sprintf("name = '%s' and '%s' in parents and trashed = false",
 		strings.ReplaceAll(name, "'", "\\'"), parentID)
 	u := p.apiBase + "/drive/v3/files?q=" + url.QueryEscape(q) +
-		"&fields=" + url.QueryEscape("files(id,mimeType)") + "&pageSize=1"
+		"&fields=" + url.QueryEscape("files(id,mimeType)") + "&pageSize=10"
 	var resp struct {
 		Files []driveFile `json:"files"`
 	}
 	if err := p.getJSON(ctx, "Stat", u, &resp); err != nil {
 		return "", err
 	}
-	if len(resp.Files) == 0 {
-		return "", p.wrap("Stat", fmt.Errorf("drive: no such file or folder: %s: %w", name, storage.ErrNotFound))
+	if id := pickChild(resp.Files, name, false); id != "" {
+		return id, nil
 	}
-	return resp.Files[0].ID, nil
+	children, err := p.listChildren(ctx, parentID)
+	if err != nil {
+		return "", err
+	}
+	if id := pickChild(children, name, true); id != "" {
+		return id, nil
+	}
+	return "", p.wrap("Stat", fmt.Errorf("drive: no such file or folder: %s: %w", name, storage.ErrNotFound))
+}
+
+// pickChild chooses among same-name candidates: exact name match
+// (when checkName), folder mime first, else the first match.
+// Returns "" when nothing matches.
+func pickChild(files []driveFile, name string, checkName bool) string {
+	first := ""
+	for _, f := range files {
+		if checkName && f.Name != name {
+			continue
+		}
+		if f.MimeType == folderMime {
+			return f.ID
+		}
+		if first == "" {
+			first = f.ID
+		}
+	}
+	return first
 }
 
 func (p *Provider) invalidate(paths ...string) {

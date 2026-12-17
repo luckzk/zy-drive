@@ -580,7 +580,7 @@ func ValidateJob(job *domain.SyncJob) error {
 	return nil
 }
 
-// ListSyncJobs returns saved jobs from SQLite (creation order). Empty
+// ListSyncJobs returns saved jobs from SQLite (newest first). Empty
 // when nothing was ever saved — never demo jobs.
 func (a *App) ListSyncJobs() []*domain.SyncJob {
 	if a.DB == nil {
