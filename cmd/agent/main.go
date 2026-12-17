@@ -141,6 +141,13 @@ func buildAgentApp(dir string) (*app.App, *cache.DB, error) {
 	registry.Register(domain.ProviderLocal, local.New)
 	a := app.New(db, registry, transfer.NewQueue(db))
 	a.SetSecrets(secrets)
+	// Sync spool under the config dir (v0.72.67): the service
+	// user's home may not exist, so the desktop's ~/.cache
+	// default can never be created here — resumable upload
+	// silently never engaged and every large file restarted
+	// from zero after a drop. The config dir is the Agent's
+	// state directory, writable by construction.
+	a.SyncSpoolDir = filepath.Join(dir, "sync-spool")
 	if err := a.LoadMounts(); err != nil {
 		log.Printf("restore mounts: %v", err)
 	}

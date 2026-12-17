@@ -90,6 +90,17 @@ type App struct {
 	// v0.72.37), receives per-file moved bytes for the panel's
 	// current-file percentage. Desktop nil — localProgress.
 	SyncItemBytesHook func(jobID, path string, n int64)
+	// SyncSpoolDir, when set (Agent process only, v0.72.67), is
+	// where large sync copies stage source files for resumable
+	// upload: a subdirectory of the Agent's config dir
+	// (<config-dir>/sync-spool, i.e. /var/lib/zy-drive-agent/
+	// sync-spool under systemd). The desktop leaves it empty
+	// and runJob falls back to the cache-dir default. The Agent
+	// must not use that default: its service user's home may
+	// not exist at all, so ~/.cache spooling failed per file
+	// and resumable upload silently never engaged on the Agent.
+	// Set once at startup, like the hooks above.
+	SyncSpoolDir string
 	// controls holds pause/cancel switches of live runs
 	// (v0.72.37, synccontrol.go), keyed by job ID.
 	controls  map[string]*jobControl

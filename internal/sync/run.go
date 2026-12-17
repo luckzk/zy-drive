@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -108,10 +111,27 @@ type Runner struct {
 	// SpoolDir is where large sync copies stage the source file
 	// before a resumable upload (v0.49.0, see copyFileResumable
 	// and spool.go). "" disables spooling: every copy takes the
-	// old pipe path exactly as before. The app sets it from
-	// DefaultSpoolDir at runJob time (desktop and Agent alike);
-	// tests that never set it keep the old behaviour.
+	// old pipe path exactly as before. The app sets it at runJob
+	// time — DefaultSpoolDir (cache dir) on the desktop, a
+	// subdirectory of the Agent's config dir on the Agent
+	// (v0.72.67: the Agent service user's home may not exist, so
+	// ~/.cache spooling silently never worked there); tests that
+	// never set it keep the old behaviour.
 	SpoolDir string
+	// spoolMu guards the once-per-run spool probe (v0.72.67):
+	// the first resumable candidate creates SpoolDir and sweeps
+	// old spools; if that fails, spooling is disabled for the
+	// whole run and the failure is logged once — before, every
+	// large file retried MkdirAll and logged its own
+	// permission-denied line (15705 of them in three days on
+	// the Agent). Reset at the start of every Execute.
+	spoolMu      sync.Mutex
+	spoolChecked bool
+	spoolOK      bool
+	// retryWait overrides the per-item transient-error backoff
+	// (v0.72.67); nil = itemRetryWait's defaults. Tests set it
+	// to keep retry cases fast.
+	retryWait func(attempt int, err error) time.Duration
 }
 
 // NewRunner returns a Runner backed by the given transfer queue.
@@ -144,9 +164,15 @@ func (r *Runner) Execute(ctx context.Context, plan *Plan, src, dst storage.Provi
 // policy, streaming file contents through io.Pipe so cross-cloud
 // copies never touch local disk. Copies run in parallel up to the
 // concurrency cap; deletions are applied last and sequentially so
-// a failure mid-run leaves the target recoverable. The first copy
-// error cancels the remaining copies and fails the run; items
-// already finished stay finished (copies are idempotent).
+// a failure mid-run leaves the target recoverable. A single item
+// failure no longer cancels the rest (v0.72.67): transient errors
+// retry per item, a file that still fails is recorded and the
+// remaining items run to completion, and only then does the run
+// report failure (with the failure count) so the snapshot keeps
+// the failed items for the next round. Only the caller's ctx
+// (user cancel) stops the run early. Deletes still run only when
+// every copy succeeded — a partially-failed copy phase must not
+// delete target files on top of an incomplete sync.
 //
 // The delete re-check (this is the check run.go used to only claim):
 // the delete count is recomputed from the plan items, not read
@@ -157,6 +183,9 @@ func (r *Runner) Execute(ctx context.Context, plan *Plan, src, dst storage.Provi
 func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy DeletePolicy, src, dst storage.Provider, srcMount, dstMount string) (*domain.Run, error) {
 	policy = policy.Normalize()
 	r.SkippedDeletePaths = nil
+	r.spoolMu.Lock()
+	r.spoolChecked, r.spoolOK = false, false
+	r.spoolMu.Unlock()
 	runID := r.RunID
 	if runID == "" {
 		runID = fmt.Sprintf("run-%d", transfer.NowUnixNano())
@@ -232,6 +261,11 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 	sort.SliceStable(deletes, func(i, j int) bool {
 		return strings.Count(deletes[i].Path, "/") > strings.Count(deletes[j].Path, "/")
 	})
+	// One failed delete does not stop the rest either
+	// (v0.72.67, same rule as copies): record it, keep deleting,
+	// report the count at the end. A user cancel still stops
+	// immediately via the gate / ctx checks.
+	var deleteErrs []error
 	for _, item := range deletes {
 		if r.Gate != nil {
 			if err := r.Gate.Wait(ctx); err != nil {
@@ -273,12 +307,16 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 			}
 		}
 		if err := dst.Delete(ctx, item.Path); err != nil {
-			run.Status = domain.RunFailed
-			run.Error = err.Error()
+			if ctx.Err() != nil {
+				run.Status = domain.RunFailed
+				run.Error = ctx.Err().Error()
+				return run, ctx.Err()
+			}
 			if r.OnItemResult != nil {
 				r.OnItemResult(run.ID, item, err)
 			}
-			return run, fmt.Errorf("sync: delete %s: %w", item.Path, err)
+			deleteErrs = append(deleteErrs, fmt.Errorf("sync: delete %s: %w", item.Path, err))
+			continue
 		}
 		if r.OnItemDone != nil {
 			r.OnItemDone(run.ID, item.Path)
@@ -286,6 +324,12 @@ func (r *Runner) ExecuteWithPolicy(ctx context.Context, plan *Plan, policy Delet
 		if r.OnItemResult != nil {
 			r.OnItemResult(run.ID, item, nil)
 		}
+	}
+	if len(deleteErrs) > 0 {
+		err := aggregateItemErrors(deleteErrs, "删除")
+		run.Status = domain.RunFailed
+		run.Error = err.Error()
+		return run, err
 	}
 	run.Status = domain.RunCompleted
 	now := transfer.Now()
@@ -452,39 +496,70 @@ func (r *Runner) ensureParentDirs(ctx context.Context, copies []PlanItem, dst st
 	}
 }
 
+// aggregateItemErrors folds per-item failures into the run's
+// error: the count first, then the first failure in plan order
+// (wrapped, so errors.Is still works). Reporting only the first
+// file's error used to read as if that one file was the whole
+// run's story (v0.72.67).
+func aggregateItemErrors(errs []error, what string) error {
+	var first error
+	n := 0
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if first == nil {
+			first = err
+		}
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return fmt.Errorf("sync: 1 个文件%s失败：%w", what, first)
+	}
+	return fmt.Errorf("sync: %d 个文件%s失败，首个错误：%w", n, what, first)
+}
+
 // executeCopies runs the copy items in parallel up to the
-// concurrency cap and returns the first error, if any.
+// concurrency cap. One item's failure is recorded against that
+// item only — the rest keep running (v0.72.67; before, the first
+// error cancelled the whole context, so one dropped connection
+// left 933 files unattempted and the in-flight ones marked
+// 已取消). The only early stop is the caller's ctx: a user
+// cancel makes pending items return without being recorded as
+// failures, and the ctx error is what the run reports.
 func (r *Runner) executeCopies(ctx context.Context, plan *Plan, items []PlanItem, src, dst storage.Provider, srcMount, dstMount string, run *domain.Run) error {
 	if len(items) == 0 {
 		return nil
 	}
-	cctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	sem := transfer.NewSemaphore(r.concurrency)
+	errs := make([]error, len(items))
 	var wg sync.WaitGroup
-	errCh := make(chan error, len(items))
-	for _, item := range items {
-		item := item
+	for i, item := range items {
 		wg.Add(1)
-		go func() {
+		go func(i int, item PlanItem) {
 			defer wg.Done()
-			if !sem.Acquire(cctx) {
+			if !sem.Acquire(ctx) {
 				return
 			}
 			defer sem.Release()
-			if err := r.executeItem(cctx, plan, item, src, dst, srcMount, dstMount, run); err != nil {
-				errCh <- err
-				cancel()
-			}
-		}()
+			errs[i] = r.executeItem(ctx, plan, item, src, dst, srcMount, dstMount, run)
+		}(i, item)
 	}
 	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		return err
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return nil
+	return aggregateItemErrors(errs, "同步")
 }
+
+// maxItemAttempts caps the per-item transient-error retry
+// (v0.72.67): the first try plus two retries. A file that keeps
+// dropping is recorded as failed and left for the next round's
+// snapshot resume instead of holding a concurrency slot.
+const maxItemAttempts = 3
 
 func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src, dst storage.Provider, srcMount, dstMount string, run *domain.Run) error {
 	if r.Gate != nil {
@@ -495,14 +570,34 @@ func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src
 	if r.OnItemStart != nil {
 		r.OnItemStart(run.ID, item.Path)
 	}
+	// Byte progress is tracked per item across attempts
+	// (itemByteTracker): a retry re-reads the file from the
+	// start (pipe) or re-seeds the already-uploaded bytes
+	// (resumable), and without the high-water mark the panel
+	// counters would count those bytes twice and overshoot
+	// the total.
+	tracker := &itemByteTracker{}
+	ctx = withItemByteTracker(ctx, tracker)
 	var err error
-	switch item.Action {
-	case domain.ActionUpload, domain.ActionUpdate:
-		err = r.copyFile(withItemModTime(ctx, item.SrcModTime), item.Path, item.Path, item.Size, src, dst, run)
-	case domain.ActionConflict:
-		err = r.executeConflict(ctx, plan, item, src, dst, run)
-	default:
-		err = fmt.Errorf("sync: unknown plan action %q for %s", item.Action, item.Path)
+	for attempt := 1; ; attempt++ {
+		tracker.beginAttempt()
+		switch item.Action {
+		case domain.ActionUpload, domain.ActionUpdate:
+			err = r.copyFile(withItemModTime(ctx, item.SrcModTime), item.Path, item.Path, item.Size, src, dst, run)
+		case domain.ActionConflict:
+			err = r.executeConflict(ctx, plan, item, src, dst, run)
+		default:
+			err = fmt.Errorf("sync: unknown plan action %q for %s", item.Action, item.Path)
+		}
+		if err == nil || attempt >= maxItemAttempts || ctx.Err() != nil || !isTransientSyncError(err) {
+			break
+		}
+		wait := r.itemRetryWait(attempt, err)
+		log.Printf("sync: %s 第 %d 次尝试失败（%v），%s 后重试", item.Path, attempt, err, wait)
+		if werr := r.waitItemRetry(ctx, wait); werr != nil {
+			err = werr
+			break
+		}
 	}
 	if err == nil && r.OnItemDone != nil {
 		r.OnItemDone(run.ID, item.Path)
@@ -511,6 +606,163 @@ func (r *Runner) executeItem(ctx context.Context, plan *Plan, item PlanItem, src
 		r.OnItemResult(run.ID, item, err)
 	}
 	return err
+}
+
+// waitItemRetry sleeps out a retry backoff, honouring user
+// cancel (ctx) and the pause gate: a paused run holds the retry
+// in place instead of firing it under the pause.
+func (r *Runner) waitItemRetry(ctx context.Context, wait time.Duration) error {
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	if r.Gate != nil {
+		return r.Gate.Wait(ctx)
+	}
+	return ctx.Err()
+}
+
+// itemRetryWait is the backoff before the next attempt: a few
+// seconds for ordinary transient drops, longer for rate limits
+// (the drivers' HTTP layer already waited out its own 429
+// backoff before surfacing the error — piling straight back in
+// only extends the penalty).
+func (r *Runner) itemRetryWait(attempt int, err error) time.Duration {
+	if r.retryWait != nil {
+		return r.retryWait(attempt, err)
+	}
+	if isRateLimitError(err) {
+		return time.Duration(15<<uint(attempt-1)) * time.Second
+	}
+	if attempt <= 1 {
+		return 2 * time.Second
+	}
+	return 6 * time.Second
+}
+
+// transientStatusRE matches the HTTP statuses worth a per-item
+// retry. Word boundaries keep a path like /4299/ep.mp4 from
+// matching; a directory literally named 503 still can, which
+// only costs a harmless retry of a non-transient error.
+var transientStatusRE = regexp.MustCompile(`\b(429|500|502|503|504)\b`)
+
+// isTransientSyncError reports whether a failed item is worth
+// retrying in place (v0.72.67): dropped/reset connections,
+// truncated streams (unexpected EOF — the Agent's Aigo→OneDrive
+// run died on exactly this), timeouts, and 429/5xx responses.
+// The drivers surface most of these as wrapped fmt errors, so
+// string matching backs up the typed checks. Permanent errors
+// (permission, not-found, 409 nameAlreadyExists, quota) return
+// false — retrying them in place only delays the rest of the
+// run. The caller checks the parent ctx first, so a
+// DeadlineExceeded here is a per-request timeout, not a user
+// cancel.
+func isTransientSyncError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.EOF) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	for _, errno := range []syscall.Errno{
+		syscall.ECONNRESET, syscall.ECONNABORTED, syscall.ECONNREFUSED,
+		syscall.EPIPE, syscall.ETIMEDOUT, syscall.EHOSTUNREACH, syscall.ENETUNREACH,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	s := strings.ToLower(err.Error())
+	for _, hint := range []string{
+		"connection reset", "connection aborted", "connection refused",
+		"broken pipe", "unexpected eof", "i/o timeout", "timed out",
+		"timeout", "too many requests", "rate limit", "ratelimit",
+		"internal server error", "bad gateway", "service unavailable",
+		"gateway timeout", "temporary failure", "try again",
+		"server closed", "connection closed", "reset by peer",
+	} {
+		if strings.Contains(s, hint) {
+			return true
+		}
+	}
+	return transientStatusRE.MatchString(s)
+}
+
+// itemByteTracker is the per-item byte-progress high-water mark
+// across retry attempts (v0.72.67). cum is what the current
+// attempt has reported so far; high is the furthest any attempt
+// got. Only bytes past high are forwarded to the progress hooks,
+// so a retry re-reading from zero (or a resumable upload
+// re-seeding its already-confirmed bytes) never double-counts
+// and the counters never overshoot or go backwards. This
+// mirrors countingSeekableSource's within-attempt rule, one
+// level up.
+type itemByteTracker struct {
+	mu   sync.Mutex
+	high int64
+	cum  int64
+}
+
+func (t *itemByteTracker) beginAttempt() {
+	t.mu.Lock()
+	t.cum = 0
+	t.mu.Unlock()
+}
+
+// add records n newly-reported bytes for the current attempt and
+// returns how many of them are past the high-water mark (the
+// part the progress hooks have not seen yet).
+func (t *itemByteTracker) add(n int64) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cum += n
+	if t.cum <= t.high {
+		return 0
+	}
+	fresh := t.cum - t.high
+	t.high = t.cum
+	return fresh
+}
+
+type itemByteTrackerKey struct{}
+
+func withItemByteTracker(ctx context.Context, t *itemByteTracker) context.Context {
+	return context.WithValue(ctx, itemByteTrackerKey{}, t)
+}
+
+// reportBytes forwards copy progress to the byte hooks through
+// the item's high-water tracker when one is in ctx (executeItem
+// installs it; direct copyFile callers keep the raw behaviour).
+func (r *Runner) reportBytes(ctx context.Context, runID, path string, n int64) {
+	if n <= 0 {
+		return
+	}
+	if t, ok := ctx.Value(itemByteTrackerKey{}).(*itemByteTracker); ok && t != nil {
+		n = t.add(n)
+		if n <= 0 {
+			return
+		}
+	}
+	if r.OnBytesCopied != nil {
+		r.OnBytesCopied(runID, n)
+	}
+	if r.OnItemBytes != nil {
+		r.OnItemBytes(runID, path, n)
+	}
 }
 
 // countingReader reports every Read's byte count to onRead.
@@ -556,16 +808,19 @@ func (r *Runner) copyFile(ctx context.Context, srcPath, dstPath string, size int
 }
 
 // useResumable reports whether this copy should go through the
-// resumable-upload path: the destination driver supports it, the
-// file is bigger than one part (a single-part file has nothing
-// to resume — a failed part is re-sent whole either way), and a
-// spool directory is configured. Caps is the gate, not just the
-// type assertion: the RootedProvider wrappers always implement
-// ResumableUploader (forwarding to plain Upload when the inner
-// driver has none), so the assertion alone cannot tell a
-// resumable destination from a plain one.
+// resumable-upload path: the destination driver supports it and
+// the file is bigger than one part (a single-part file has
+// nothing to resume — a failed part is re-sent whole either
+// way). Caps is the gate, not just the type assertion: the
+// RootedProvider wrappers always implement ResumableUploader
+// (forwarding to plain Upload when the inner driver has none),
+// so the assertion alone cannot tell a resumable destination
+// from a plain one. The spool directory is deliberately not
+// probed here (v0.72.67): a seekable local source needs no
+// spool at all, and copyFileResumable probes once per run only
+// when a cloud source actually has to be staged.
 func (r *Runner) useResumable(dst storage.Provider, size int64) bool {
-	if r.SpoolDir == "" || size <= 0 {
+	if size <= 0 {
 		return false
 	}
 	caps := dst.Caps()
@@ -574,6 +829,32 @@ func (r *Runner) useResumable(dst storage.Provider, size int64) bool {
 	}
 	_, ok := dst.(storage.ResumableUploader)
 	return ok
+}
+
+// prepareSpool probes the spool directory once per run
+// (v0.72.67): the first cloud source that needs staging creates
+// it and sweeps spools older than 7 days; a failure disables
+// spooling for the whole run (every copy takes the pipe path)
+// and is logged exactly once, instead of once per large file.
+// The probe is lazy — a run with nothing to stage never touches
+// the directory. Safe for concurrent copies.
+func (r *Runner) prepareSpool() bool {
+	if r.SpoolDir == "" {
+		return false
+	}
+	r.spoolMu.Lock()
+	defer r.spoolMu.Unlock()
+	if r.spoolChecked {
+		return r.spoolOK
+	}
+	r.spoolChecked = true
+	if err := os.MkdirAll(r.SpoolDir, 0o755); err != nil {
+		log.Printf("sync: spool dir %s: %v（本轮禁用断点续传落盘，改普通复制）", r.SpoolDir, err)
+		return false
+	}
+	sweepOldSpools(r.SpoolDir, 7*24*time.Hour)
+	r.spoolOK = true
+	return true
 }
 
 // copyFilePipe streams one file from src to dst through io.Pipe,
@@ -596,12 +877,7 @@ func (r *Runner) copyFilePipe(ctx context.Context, srcPath, dstPath string, size
 		// it sits inside the limiter so throttled reads are
 		// what gets counted, not the raw source rate.
 		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, ctx: ctx, gate: r.Gate, onRead: func(n int64) {
-			if r.OnBytesCopied != nil {
-				r.OnBytesCopied(run.ID, n)
-			}
-			if r.OnItemBytes != nil {
-				r.OnItemBytes(run.ID, srcPath, n)
-			}
+			r.reportBytes(ctx, run.ID, srcPath, n)
 		}}, r.limiter))
 		_ = pw.CloseWithError(err)
 		errCh <- err
@@ -684,13 +960,14 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 	if rs, ok := rc.(storage.SeekableSource); ok {
 		return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, rs, srcModTime, run, "")
 	}
-	// Cloud source: spool it, then upload from the spool.
-	if err := os.MkdirAll(r.SpoolDir, 0o755); err != nil {
-		log.Printf("sync: spool dir %s: %v (falling back to plain copy)", r.SpoolDir, err)
+	// Cloud source: spool it, then upload from the spool. The
+	// directory was probed once for the whole run in
+	// prepareSpool (via useResumable); re-checking here is free
+	// and covers direct copyFileResumable callers.
+	if !r.prepareSpool() {
 		_ = rc.Close()
 		return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
 	}
-	sweepOldSpools(r.SpoolDir, 7*24*time.Hour)
 	spoolPath := filepath.Join(r.SpoolDir, spoolName(run.JobID, srcPath, size, srcModTime))
 	reuse := false
 	if fi, err := os.Stat(spoolPath); err == nil && fi.Size() == size {
@@ -773,12 +1050,7 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 	// Best-effort: a ResumeState failure just seeds zero.
 	done, _ := ru.ResumeState(ctx, dstPath, size)
 	if done > 0 && done <= size {
-		if r.OnBytesCopied != nil {
-			r.OnBytesCopied(run.ID, done)
-		}
-		if r.OnItemBytes != nil {
-			r.OnItemBytes(run.ID, srcPath, done)
-		}
+		r.reportBytes(ctx, run.ID, srcPath, done)
 	}
 	cs := &countingSeekableSource{
 		rs:      rs,
@@ -788,12 +1060,7 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 		ctx:     ctx,
 		gate:    r.Gate,
 		onRead: func(n int64) {
-			if r.OnBytesCopied != nil {
-				r.OnBytesCopied(run.ID, n)
-			}
-			if r.OnItemBytes != nil {
-				r.OnItemBytes(run.ID, srcPath, n)
-			}
+			r.reportBytes(ctx, run.ID, srcPath, n)
 		},
 	}
 	if _, err := ru.UploadResumable(ctx, dstPath, cs, size); err != nil {

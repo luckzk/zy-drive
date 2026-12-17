@@ -279,6 +279,24 @@ func (a *App) RunJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan) 
 // it, and the Agent has no access to the desktop's disk anyway).
 // The runner (internal/agentrun) persists the run record itself,
 // so persist=false here — one writer per run, no duplicate rows.
+// syncSpoolDir resolves where this process stages large sync
+// copies for resumable upload (v0.72.67). The Agent sets
+// SyncSpoolDir to a subdirectory of its config dir at startup —
+// the one place it is guaranteed to be able to write. The
+// desktop leaves it empty and gets the cache-dir default, as
+// before. ok=false means no spool dir could be determined;
+// runJob then leaves spooling off and copies take the pipe path.
+func (a *App) syncSpoolDir() (string, bool) {
+	if a.SyncSpoolDir != "" {
+		return a.SyncSpoolDir, true
+	}
+	dir, err := sync.DefaultSpoolDir()
+	if err != nil || dir == "" {
+		return "", false
+	}
+	return dir, true
+}
+
 func (a *App) RunJobAsAgent(ctx context.Context, job *domain.SyncJob, plan *sync.Plan) (*domain.Run, error) {
 	if err := ValidateJob(job); err != nil {
 		return nil, err
@@ -327,12 +345,13 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	copyKind := a.syncCopyKind(job)
 	runner.OnCopyCompleted = func(size int64) { a.RecordTransferBytes(copyKind, size) }
 	// Resumable sync copies (v0.49.0): large files spool to a
-	// local cache dir so the destination driver can resume them
-	// part by part across restarts. A missing/unusable spool dir
-	// only disables spooling — the pipe path still runs. One
-	// wiring point covers desktop local runs and Agent runs
-	// alike: both go through runJob.
-	if dir, err := sync.DefaultSpoolDir(); err == nil {
+	// local dir so the destination driver can resume them part
+	// by part across restarts. A missing/unusable spool dir only
+	// disables spooling for the run — the pipe path still runs.
+	// One wiring point covers desktop local runs and Agent runs
+	// alike: both go through runJob; syncSpoolDir picks the
+	// Agent's config-dir spool vs the desktop cache default.
+	if dir, ok := a.syncSpoolDir(); ok {
 		runner.SpoolDir = dir
 	}
 	// Per-file progress (v0.44.0): the Agent process installs
