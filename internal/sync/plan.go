@@ -244,7 +244,7 @@ func (p *Plan) WithoutDeletes() *Plan {
 
 // Summary returns the user-visible counts for the plan.
 func (p *Plan) Summary() domain.PlanSummary {
-	s := domain.PlanSummary{FilteredOut: p.FilteredOut, DeferredDeletes: p.DeferredDeleteCount}
+	s := domain.PlanSummary{FilteredOut: p.FilteredOut, SameCount: p.SameCount, DeferredDeletes: p.DeferredDeleteCount}
 	for _, it := range p.Items {
 		switch it.Action {
 		case domain.ActionUpload:

@@ -1485,6 +1485,8 @@ export interface PlanSummary {
   toDelete: number;
   conflicts: number;
   filteredOut: number;
+  /** identical files (v0.72.66: history synthesis read 相同 0 without it) */
+  sameCount?: number;
   /** deletes held back in this plan/run (§20/§22) */
   deferredDeletes?: number;
 }

@@ -168,6 +168,7 @@ type PlanSummary struct {
 	ToDelete        int `json:"toDelete"`
 	Conflicts       int `json:"conflicts"`
 	FilteredOut     int `json:"filteredOut"`
+	SameCount       int `json:"sameCount,omitempty"`       // identical files (v0.72.66: history synthesis read 相同 0 without it)
 	DeferredDeletes int `json:"deferredDeletes,omitempty"` // deletes held back in this plan/run (§20/§22)
 }
 

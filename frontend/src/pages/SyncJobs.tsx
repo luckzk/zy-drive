@@ -1889,13 +1889,13 @@ function RunTaskPanel({
             <span>总用时：{elapsed || '—'}{priorElapsedSecs > 0 ? `（含中断前 ${formatDurationSecs(priorElapsedSecs)}）` : ''}</span>
             <span>扫描：源端 {progress.srcFiles ?? 0} 个文件 / {progress.srcDirs ?? 0} 个文件夹 · 目标端 {progress.dstFiles ?? 0} 个文件 / {progress.dstDirs ?? 0} 个文件夹</span>
             <span>比对：上传 {progress.toUpload ?? 0} · 更新 {progress.toUpdate ?? 0} · 删除 {progress.toDelete ?? 0}{(progress.deferredDeletes ?? 0) > 0 ? ` · 暂挂删除 ${progress.deferredDeletes}（本次没删）` : ''}{(progress.conflicts ?? 0) > 0 ? ` · 冲突 ${progress.conflicts}` : ''} · 相同 {progress.sameCount ?? 0} · 排除 {progress.filteredOut ?? 0}</span>
-            <span>成功 {(progress.succeeded ?? 0) + priorSucceeded}{priorSucceeded > 0 ? `（本次 ${progress.succeeded ?? 0} · 之前已完成 ${priorSucceeded}）` : ''} · 失败 {progress.failed ?? 0} · 跳过 {progress.skipped ?? ((progress.sameCount ?? 0) + (progress.filteredOut ?? 0))}</span>
+            <span>成功 {(progress.succeeded ?? 0) + priorSucceeded}{priorSucceeded > 0 ? `（本次 ${progress.succeeded ?? 0} · 之前已完成 ${priorSucceeded}）` : ''} · 失败 {progress.failed ?? 0} · 跳过 {progress.skipped ?? ((progress.sameCount ?? 0) + (progress.filteredOut ?? 0) + (progress.deferredDeletes ?? 0))}</span>
             <span>传输：{formatSize(bytesDone)}{totalBytes > 0 ? ` / 共 ${formatSize(totalBytes)}` : ''} · 平均 {speed || '—'}</span>
           </div>
           {(progress.failedItems?.length ?? 0) > 0 && (
             <div className="run-failed-list">
               <div className="run-stat-label">
-                失败清单（{progress.failedItems!.length} 项）
+                失败清单（共 {Math.max(progress.failed ?? 0, progress.failedItems!.length)} 项）
                 {onRetry && (
                   <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={retryBusy} onClick={onRetry}>
                     {retryBusy ? '运行中…' : '重试同步'}
@@ -1908,7 +1908,7 @@ function RunTaskPanel({
                   <span className="muted">{friendlyErrorOrNull(f.error) ?? f.error}</span>
                 </div>
               ))}
-              {progress.failedItems!.length > 50 && <div className="muted">…还有 {progress.failedItems!.length - 50} 项，见日志。</div>}
+              {Math.max(progress.failed ?? 0, progress.failedItems!.length) > 50 && <div className="muted">…还有 {Math.max(progress.failed ?? 0, progress.failedItems!.length) - 50} 项，见日志。</div>}
             </div>
           )}
         </div>
@@ -2057,6 +2057,11 @@ function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
     deleteSucceeded: items.filter((it) => it.done && it.action === 'delete').length,
     deferredDeletes: run.plan?.deferredDeletes ?? run.deferredDeletes ?? 0,
     conflicts: run.plan?.conflicts ?? 0,
+    // v0.72.66: plan summary carries same/filtered; without
+    // these the synthesized summary read 相同 0 · 排除 0 · 跳过 0.
+    sameCount: run.plan?.sameCount ?? 0,
+    filteredOut: run.plan?.filteredOut ?? 0,
+    skipped: (run.plan?.sameCount ?? 0) + (run.plan?.filteredOut ?? 0) + (run.plan?.deferredDeletes ?? run.deferredDeletes ?? 0),
     failed: items.filter((it) => it.error).length,
     lastError: run.error || undefined,
     failedItems: items.filter((it) => it.error).map((it) => ({ path: it.path, action: it.action, error: it.error as string })),

@@ -580,7 +580,7 @@ func (a *App) localProgressSnapshotLocked(jobID string) (agentapi.JobProgress, b
 		QueueRemaining:  queueRemaining,
 		PrevRun:         p.prevRun,
 		FailedItems:     append([]agentapi.FailedItem(nil), p.failedItems...),
-		Skipped:         p.sameCount + p.filteredOut,
+		Skipped:         p.sameCount + p.filteredOut + p.deferredDeletes, // v0.72.66: deferred deletes are skipped items too
 		Resumed:         p.resumed, ResumeNote: p.resumeNote,
 		SnapshotAgeMinutes: p.snapshotAgeMinutes,
 		PriorSucceeded:     p.priorSucceeded, PriorBytesDone: p.priorBytesDone,
