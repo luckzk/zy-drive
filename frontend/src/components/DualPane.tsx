@@ -40,6 +40,12 @@ function refOf(n: Node): string {
   return n.ref || n.path
 }
 
+// Drive refs are bare file IDs (node.Ref = f.ID): a ref segment
+// with this shape is an ID, never a display name — summaries and
+// crumbs must show the row/crumb name instead (v0.72.71: the
+// selected-root line showed the raw ID「1gthQM8…」).
+const looksLikeDriveID = (s: string) => /^[A-Za-z0-9_-]{16,}$/.test(s)
+
 // Split an initial value ref into the crumbs to browse to and the
 // row to select: the last segment is the selected row, the rest are
 // the crumbs to its parent. A root ref ("") selects nothing — the
@@ -119,11 +125,24 @@ export default function DualPane({
   // rule, now visible instead of implicit — the user always sees
   // which path the task will use).
   const effectiveRef = selectedRef ?? currentRef
-  const selectedName = selectedRef ? selectedRef.replace(/\/+$/, '').split('/').pop() ?? '' : ''
+  // The full ref of a row, for selection identity: local rows are
+  // absolute 'local://' paths, cloud rows are driver refs.
+  const rowRefOf = (n: Node): string =>
+    endpoint === 'local' ? `local://${localAbs === '/' ? `/${n.name}` : `${localAbs}/${n.name}`}` : refOf(n)
+  // Selected-root summary shows NAMES, never the ref: for Drive
+  // the ref is a bare file ID. The name comes from the selected
+  // row itself; before the listing loads (editing a saved ID-ref
+  // job) fall back to the ref's last segment unless that segment
+  // is ID-shaped, in which case say so generically rather than
+  // printing the ID.
+  const selectedNode = selectedRef ? nodes.find((n) => rowRefOf(n) === selectedRef) : undefined
+  const selectedSeg = selectedRef ? selectedRef.replace(/\/+$/, '').split('/').pop() ?? '' : ''
+  const selectedName = selectedNode?.name ?? (looksLikeDriveID(selectedSeg) ? '已选项目' : selectedSeg)
+  const crumbName = (c: Crumb) => (looksLikeDriveID(c.name) ? '…' : c.name)
   const browsedPath =
     endpoint === 'local'
       ? `本地 ${localAbs}`
-      : `${mount?.displayName ?? ''}${crumbs.length > 0 ? ' / ' + crumbs.map((c) => c.name).join(' / ') : ''}`
+      : `${mount?.displayName ?? ''}${crumbs.length > 0 ? ' / ' + crumbs.map(crumbName).join(' / ') : ''}`
   const displayPath =
     selectedRef == null
       ? browsedPath
@@ -152,6 +171,29 @@ export default function DualPane({
     void load(endpoint, currentRef)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [endpoint, currentRef, load])
+
+  // Editing a saved job whose ref is ID-rooted ("<ID>/sub")
+  // splits into a crumb named by the raw ID. Resolve its real
+  // name once from the mount-root listing (the row whose ref is
+  // that ID) so crumbs/summary never print the ID. Best-effort:
+  // on failure the crumb shows '…' via crumbName.
+  const crumbNameFixedRef = useRef(false)
+  useEffect(() => {
+    if (crumbNameFixedRef.current || endpoint === 'local') return
+    const first = crumbs[0]
+    if (!first || !looksLikeDriveID(first.name)) return
+    crumbNameFixedRef.current = true
+    void (async () => {
+      try {
+        const rootList = await api.browse(endpoint, mount?.rootRef ?? '')
+        const row = rootList.find((n) => refOf(n) === first.ref)
+        if (row) setCrumbs((prev) => prev.map((c, i) => (i === 0 ? { ...c, name: row.name } : c)))
+      } catch {
+        // 保持 '…' 占位，不打扰。
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [endpoint])
 
   // Browse 暖缓存立即返回旧列表、后台刷新完发
   // browse.refreshed（v0.22.0 机制，FileBrowser 一直在听）；
@@ -309,11 +351,6 @@ export default function DualPane({
     }
     selectSingle(n)
   }
-
-  // The full ref of a row, for multi-select identity: local rows
-  // are absolute 'local://' paths, cloud rows are driver refs.
-  const rowRefOf = (n: Node): string =>
-    endpoint === 'local' ? `local://${localAbs === '/' ? `/${n.name}` : `${localAbs}/${n.name}`}` : refOf(n)
 
   // Multi-select toggle (v0.50.0: Ctrl/Cmd+click a row toggles
   // just that row; Shift+click adds the range — the checkbox is
@@ -503,7 +540,7 @@ export default function DualPane({
                   setSelectedRef(null)
                 }}
               >
-                {c.name}
+                {crumbName(c)}
               </button>
             </span>
           ))}

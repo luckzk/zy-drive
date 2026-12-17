@@ -54,7 +54,6 @@ import fullTrashIcon from '@iconify-icons/flat-color-icons/full-trash'
 import checkmarkIcon from '@iconify-icons/flat-color-icons/checkmark'
 import refreshIcon from '@iconify-icons/flat-color-icons/refresh'
 import searchIcon from '@iconify-icons/flat-color-icons/search'
-import servicesIcon from '@iconify-icons/flat-color-icons/services'
 import infoIcon from '@iconify-icons/flat-color-icons/info'
 import uploadIcon from '@iconify-icons/flat-color-icons/upload'
 import downloadIcon from '@iconify-icons/flat-color-icons/download'
@@ -110,10 +109,29 @@ export function IconAlert({ size = 16 }: { size?: number }) {
   )
 }
 
+// IconAgentServer — the Agent server-rack glyph, copied verbatim
+// (geometry and colours) from the official site homepage
+// (zydrive-site/index.html, the Agent drive-grid tile) so the
+// desktop and the site show the same Agent icon (v0.72.71).
+// Do not redraw: update both places together.
+export function IconAgentServer({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <rect x="5" y="5" width="22" height="9" rx="2.5" fill="#1f2937" />
+      <rect x="5" y="18" width="22" height="9" rx="2.5" fill="#374151" />
+      <circle cx="10" cy="9.5" r="1.8" fill="#22c55e" />
+      <circle cx="10" cy="22.5" r="1.8" fill="#22c55e" />
+      <rect x="15" y="8.3" width="8" height="2.4" rx="1.2" fill="#9ca3af" />
+      <rect x="15" y="21.3" width="8" height="2.4" rx="1.2" fill="#9ca3af" />
+    </svg>
+  )
+}
+
 // SectionIcon — one flat-color-icons glyph per Settings section
 // (same icon family as the file manager, kept consistent):
 // general → settings, drives → folder, sync defaults →
-// synchronize, search → search, Agent → services, about → info.
+// synchronize, search → search, Agent → IconAgentServer (the
+// official-site rack glyph), about → info.
 // Network has no globe/wifi in the installed flat-color-icons set,
 // so it uses the neutral line globe (IconGlobe) below; cache
 // likewise uses a neutral line database cylinder (IconDatabase),
@@ -126,6 +144,7 @@ export function SectionIcon({ section, size = 20 }: { section: 'general' | 'driv
   if (section === 'proxy') return <IconProxy size={size} />
   if (section === 'player') return <IconPlay size={size} />
   if (section === 'gpg') return <IconKey size={size} />
+  if (section === 'agent') return <IconAgentServer size={size} />
   const data =
     section === 'general'
       ? settingsIcon
@@ -133,11 +152,9 @@ export function SectionIcon({ section, size = 20 }: { section: 'general' | 'driv
         ? folderIcon
         : section === 'sync'
           ? synchronizeIcon
-          : section === 'agent'
-            ? servicesIcon
-            : section === 'search'
-              ? searchIcon
-              : infoIcon
+          : section === 'search'
+            ? searchIcon
+            : infoIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
 }
 
@@ -590,6 +607,7 @@ export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'agents
   if (page === 'recents') return <IconClock size={size} />
   if (page === 'trash') return <IconTrash size={size} />
   if (page === 'imagehost') return <IconImageLine size={size} />
+  if (page === 'agents') return <IconAgentServer size={size} />
   const data = page === 'browse' ? folderIcon : page === 'sync' ? synchronizeIcon : settingsIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
 }

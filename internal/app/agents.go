@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,12 +22,29 @@ import (
 // memory, exactly like mounts. Secrets are referenced by TokenRef
 // only; the API token itself is never held here in plaintext.
 
-// ListAgents returns the configured Agents in creation order.
+// ListAgents returns the configured Agents in a stable order:
+// the default Agent first, the rest by creation time (the order
+// they were added), ties broken by name then ID. The registry is
+// a map, whose iteration order is random in Go — without this
+// sort the Dashboard cards, the Settings list and the sync-job
+// executor dropdown reshuffled on every poll (v0.72.71).
 func (a *App) ListAgents() []*domain.Agent {
 	out := make([]*domain.Agent, 0, len(a.agents))
 	for _, ag := range a.agents {
 		out = append(out, ag)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Default != out[j].Default {
+			return out[i].Default
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 

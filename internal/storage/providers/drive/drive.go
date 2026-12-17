@@ -399,23 +399,101 @@ func (p *Provider) wrap(op string, err error) error {
 
 func cleanRef(ref string) string { return "/" + strings.Trim(ref, "/") }
 
-// resolve returns the file ID for a display path, walking from the
-// root with name queries. "" and "/" resolve to the root folder ID.
+// resolve returns the file ID for a ref. "" and "/" resolve to
+// the root folder ID.
 func (p *Provider) resolve(ctx context.Context, ref string) (string, error) {
+	id, _, err := p.resolveDisplay(ctx, ref)
+	return id, err
+}
+
+// looksLikeDriveID reports whether s has the shape of a Drive
+// file ID (long, [A-Za-z0-9_-] only), so resolve only spends a
+// getFile probe on refs that could be IDs — an ordinary folder
+// name with spaces, dots or CJK never probes. A long plain name
+// can still pass the gate; the probe then 404s and resolution
+// falls back to the name walk, so the cost is one request, never
+// a wrong answer.
+func looksLikeDriveID(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveDisplay resolves a ref to (file ID, display path).
+//
+// Two ref shapes reach here (v0.72.71): display paths
+// ("/Aptest/sub", built by the sync engine joining names onto a
+// root, and by older saved jobs) and ID-rooted refs — node()
+// sets Ref=f.ID, so the picker hands back a bare Drive ID, and
+// the sync engine joins child names onto it ("<ID>/sub").
+// Before this, resolve only understood paths: an ID first
+// segment was looked up as a folder NAME, never found, and
+// opening any picked Drive folder failed with「找不到这个位置」
+// (the v0.72.69 index-lag fallback was a secondary issue).
+//
+// Order: exact idMap path hit first; then a first segment that
+// is a known ID (idMap value) or probes as one via getFile
+// becomes the root and the remaining segments walk by name; a
+// probe 404 falls back to the plain name walk, so a folder
+// whose name merely looks like an ID still resolves by name.
+// The display path is rebuilt alongside (idMap reverse hit, or
+// the parent chain for a probed ID) so callers never surface
+// "/<ID>/name" as a path, and every resolved display path is
+// written back to idMap.
+func (p *Provider) resolveDisplay(ctx context.Context, ref string) (string, string, error) {
 	ref = cleanRef(ref)
 	if ref == "/" {
-		return p.rootID, nil
+		return p.rootID, "/", nil
 	}
 	p.mu.Lock()
 	if id, ok := p.idMap[ref]; ok {
 		p.mu.Unlock()
-		return id, nil
+		return id, ref, nil
 	}
 	p.mu.Unlock()
 	segments := strings.Split(strings.Trim(ref, "/"), "/")
 	parent := p.rootID
 	cur := ""
-	for _, seg := range segments {
+	rest := segments
+	if first := segments[0]; first == p.rootID {
+		// "root" alias (Stat hands it back as the root Ref):
+		// the root folder itself, remaining segments by name.
+		cur = ""
+		rest = segments[1:]
+	} else if display, known := p.displayPathForID(first); known {
+		parent, cur, rest = first, display, segments[1:]
+	} else if looksLikeDriveID(first) {
+		f, err := p.getFile(ctx, "Stat", first)
+		switch {
+		case err == nil:
+			display := "/" + f.Name
+			if len(f.Parents) > 0 {
+				parentPath, perr := p.parentDisplayPath(ctx, f.Parents[0], map[string]string{})
+				if perr != nil {
+					return "", "", perr
+				}
+				if parentPath != "" && parentPath != "/" {
+					display = parentPath + "/" + f.Name
+				}
+			}
+			p.mu.Lock()
+			p.idMap[display] = f.ID
+			p.mu.Unlock()
+			parent, cur, rest = f.ID, display, segments[1:]
+		case strings.Contains(err.Error(), "404"):
+			// Not an ID after all: fall through to the name
+			// walk below with all segments intact.
+		default:
+			return "", "", err
+		}
+	}
+	for _, seg := range rest {
 		cur += "/" + seg
 		p.mu.Lock()
 		if id, ok := p.idMap[cur]; ok {
@@ -426,14 +504,36 @@ func (p *Provider) resolve(ctx context.Context, ref string) (string, error) {
 		p.mu.Unlock()
 		id, err := p.findChild(ctx, parent, seg)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		p.mu.Lock()
 		p.idMap[cur] = id
 		p.mu.Unlock()
 		parent = id
 	}
-	return parent, nil
+	if cur == "" {
+		cur = "/"
+	}
+	return parent, cur, nil
+}
+
+// displayPathForID reverse-looks-up an ID in idMap. When several
+// display paths point at the same ID (same folder reached via
+// two parents), the shortest wins — deterministic, and the
+// closest to the root.
+func (p *Provider) displayPathForID(id string) (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	best := ""
+	for display, mapped := range p.idMap {
+		if mapped != id {
+			continue
+		}
+		if best == "" || len(display) < len(best) || len(display) == len(best) && display < best {
+			best = display
+		}
+	}
+	return best, best != ""
 }
 
 // findChild finds one child of parentID by exact name.
@@ -565,7 +665,7 @@ func (p *Provider) getFileRaw(ctx context.Context, op, id string) (driveFile, er
 
 // List returns direct children of ref.
 func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) {
-	id, err := p.resolve(ctx, ref)
+	id, base, err := p.resolveDisplay(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +673,6 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 	if err != nil {
 		return nil, err
 	}
-	base := cleanRef(ref)
 	out := make([]domain.Node, 0, len(children))
 	for _, f := range children {
 		childPath := path.Join(base, f.Name)
@@ -613,7 +712,7 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 // default corpus listChildren uses, so the two normally agree;
 // when they do not, the scan must walk, not trust this).
 func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
-	rootID, err := p.resolve(ctx, ref)
+	rootID, base, err := p.resolveDisplay(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +792,6 @@ func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node
 		}
 	}
 
-	base := cleanRef(ref)
 	var out []domain.Node
 	var walkErr error
 	var walk func(parentID, parentPath string, ancestors map[string]bool)
@@ -735,7 +833,7 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	if strings.Trim(ref, "/") == "" {
 		return domain.Node{Ref: p.rootID, Path: "/", IsDir: true, Size: -1, Mime: folderMime}, nil
 	}
-	id, err := p.resolve(ctx, ref)
+	id, display, err := p.resolveDisplay(ctx, ref)
 	if err != nil {
 		return domain.Node{}, err
 	}
@@ -743,7 +841,7 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	if err != nil {
 		return domain.Node{}, err
 	}
-	return f.node(cleanRef(ref)), nil
+	return f.node(display), nil
 }
 
 // OpenRead streams a file. Google-native files are exported to the
@@ -871,9 +969,15 @@ func (p *Provider) upload(ctx context.Context, ref string, r io.Reader, size int
 	if parentRef == "." {
 		parentRef = "/"
 	}
-	parentID, err := p.resolve(ctx, parentRef)
+	parentID, parentDisplay, err := p.resolveDisplay(ctx, parentRef)
 	if err != nil {
 		return domain.Node{}, err
+	}
+	// The ref may be ID-rooted ("<ID>/name" from a picked sync
+	// root): cache and report the display path, never "/<ID>/name".
+	displayRef := "/" + name
+	if parentDisplay != "/" {
+		displayRef = parentDisplay + "/" + name
 	}
 	// Overwrite when a file of the same name already exists.
 	existingID, _ := p.findChild(ctx, parentID, name)
@@ -887,18 +991,18 @@ func (p *Provider) upload(ctx context.Context, ref string, r io.Reader, size int
 			return domain.Node{}, err
 		}
 		p.mu.Lock()
-		p.idMap[ref] = f.ID
+		p.idMap[displayRef] = f.ID
 		p.mu.Unlock()
-		return f.node(ref), nil
+		return f.node(displayRef), nil
 	}
 	f, err := p.uploadResumable(ctx, parentID, name, existingID, r, size)
 	if err != nil {
 		return domain.Node{}, err
 	}
 	p.mu.Lock()
-	p.idMap[ref] = f.ID
+	p.idMap[displayRef] = f.ID
 	p.mu.Unlock()
-	return f.node(ref), nil
+	return f.node(displayRef), nil
 }
 
 // uploadModTimeString formats the source mtime carried by ctx
@@ -1176,14 +1280,18 @@ func (p *Provider) Mkdir(ctx context.Context, ref string) error {
 	if parentRef == "." {
 		parentRef = "/"
 	}
-	parentID, err := p.resolve(ctx, parentRef)
+	parentID, parentDisplay, err := p.resolveDisplay(ctx, parentRef)
 	if err != nil {
 		return err
+	}
+	displayRef := "/" + name
+	if parentDisplay != "/" {
+		displayRef = parentDisplay + "/" + name
 	}
 	if id, err := p.findChild(ctx, parentID, name); err == nil {
 		// Already exists: idempotent mkdir.
 		p.mu.Lock()
-		p.idMap[ref] = id
+		p.idMap[displayRef] = id
 		p.mu.Unlock()
 		return nil
 	}
@@ -1206,7 +1314,7 @@ func (p *Provider) Mkdir(ctx context.Context, ref string) error {
 		return p.wrap("Mkdir", err)
 	}
 	p.mu.Lock()
-	p.idMap[ref] = f.ID
+	p.idMap[displayRef] = f.ID
 	p.mu.Unlock()
 	return nil
 }
@@ -1643,7 +1751,7 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 // Extra (see provider-capabilities.md §三.6). Revisions come
 // back oldest first; the list is returned in that order.
 func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, error) {
-	id, err := p.resolve(ctx, ref)
+	id, display, err := p.resolveDisplay(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1671,8 +1779,8 @@ func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, err
 		for _, r := range resp.Revisions {
 			n := domain.Node{
 				Ref:   id,
-				Path:  cleanRef(ref),
-				Name:  path.Base(cleanRef(ref)),
+				Path:  display,
+				Name:  path.Base(display),
 				Size:  r.Size,
 				Extra: map[string]string{"versionId": r.ID},
 			}

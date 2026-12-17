@@ -74,6 +74,11 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   if (/mygo\s*:\s*runtime|runtime not found|not in a mygo|mygo runtime|bind|WebView|ipc/i.test(msg) || /Failed to fetch|NetworkError|Load failed/i.test(msg)) {
     return '未能连接到桌面后端。请在 ZyDrive 桌面窗口中打开，不要用浏览器直接访问。'
   }
+  // Backend already-humanized Agent token errors (v0.72.71):
+  // "Agent「x」拒绝了请求：令牌不对，去设置里核对" is a complete
+  // sentence — never let the generic 401 branch below relabel
+  // it as an expired cloud-drive OAuth session.
+  if (/令牌不对/.test(m)) return m
   if (/auth_expired|unauthorized|401|token expired|session expired|reauthor/i.test(m)) return '授权已过期，请重新授权后再试。'
   // 189 天翼云盘（Phase 5，G7）：驱动直接出中文人话错误（源头
   // 翻译），这里只认它的中文形态——额度错与会话过期都只有 189
