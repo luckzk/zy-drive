@@ -622,7 +622,7 @@ func (r *Runner) progressSnapshotLocked(jobID string) (agentapi.JobProgress, boo
 		QueueRemaining:  queueRemaining,
 		PrevRun:         p.prevRun,
 		FailedItems:     append([]agentapi.FailedItem(nil), p.failedItems...),
-		Skipped:         p.sameCount + p.filteredOut,
+		Skipped:         p.sameCount + p.filteredOut + p.deferredDeletes, // v0.72.66: deferred deletes are skipped items too
 		Resumed:         p.resumed, ResumeNote: p.resumeNote,
 		SnapshotAgeMinutes: p.snapshotAgeMinutes,
 		PriorSucceeded:     p.priorSucceeded, PriorBytesDone: p.priorBytesDone,
@@ -1035,6 +1035,14 @@ func (r *Runner) executeJobMode(ctx context.Context, job domain.SyncJob, runID s
 	// instead of overwriting the engine's number away.
 	deferred += executed.DeferredDeletes
 	executed.DeferredDeletes = deferred
+	// Panel deferred count follows the run record (v0.72.66):
+	// recheck-skipped deletes only existed in the record, so the
+	// finished panel under-reported 暂挂 vs history.
+	r.mu.Lock()
+	if p, ok := r.progress[job.ID]; ok {
+		p.deferredDeletes = deferred
+	}
+	r.mu.Unlock()
 	if deferred > 0 {
 		summary.DeferredDeletes = deferred
 		run.Plan = &summary

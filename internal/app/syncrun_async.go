@@ -260,7 +260,15 @@ func (a *App) runSyncTask(ctx context.Context, job *domain.SyncJob, plan *sync.P
 		a.finishRunTask(job.ID, "failed")
 		return
 	}
-	_ = run
+	// Panel deferred count follows the run record (v0.72.66):
+	// recheck-skipped deletes are in run.DeferredDeletes only.
+	if run != nil {
+		a.runningMu.Lock()
+		if e, ok := a.localProgress[job.ID]; ok {
+			e.deferredDeletes = run.DeferredDeletes
+		}
+		a.runningMu.Unlock()
+	}
 	a.appendRunLog(job.ID, "同步完成")
 	a.finishRunTask(job.ID, "done")
 }
