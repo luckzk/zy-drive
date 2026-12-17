@@ -617,6 +617,20 @@ var migrations = []string{
 	`ALTER TABLE sync_jobs ADD COLUMN last_success_at TEXT`,
 	// v76 (v0.72.68 不落盘流式传输): per-job no-spool switch.
 	`ALTER TABLE sync_jobs ADD COLUMN no_spool INTEGER NOT NULL DEFAULT 0`,
+	// v77 (v0.72.73 三大盘免重扫增量): the source change cursor
+	// captured BEFORE this round's source scan, carried on the
+	// snapshot so completing the round can bind it to the
+	// baseline it promotes. Empty = no cursor (non-Delta source
+	// or capture failed) — incremental falls back to rescanning
+	// the source and captures one then.
+	`ALTER TABLE sync_snapshots ADD COLUMN delta_cursor TEXT NOT NULL DEFAULT ''`,
+	// v78 (v0.72.73): the baseline's change cursor — the single
+	// cursor both manual 增量同步 and the continuous watcher
+	// read from. Only an incremental/full round completing
+	// advances it (via the snapshot it promotes), so a change
+	// can never be consumed by the watcher before a plan has
+	// actually covered it.
+	`ALTER TABLE sync_incremental_baselines ADD COLUMN delta_cursor TEXT NOT NULL DEFAULT ''`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

@@ -1661,6 +1661,19 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 }
 
 // Delta implements storage.DeltaSource via changes.list.
+// Changed nodes carry their full display path (rebuilt from
+// the parents chain, memoised per call) so the app layer can
+// place them under a sync root without rescanning (v0.72.73
+// 免重扫增量); before this they carried "/"+Name only, which
+// is why the watcher could count changes but never plan from
+// them. Removed/trashed changes carry Extra["removed"] and
+// the fileId as StableID with an empty Path — a removed file
+// has no place in the tree, and the consumer matches it
+// against its baseline by ID. A live file whose parent chain
+// is gone (parent trashed/deleted) is marked
+// Extra["pathUnknown"] instead of being silently placed at
+// the root: the consumer falls back to a rescan rather than
+// guess where it lives.
 func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, string, error) {
 	if cursor == "" {
 		var start struct {
@@ -1679,6 +1692,7 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 	// and re-read forever — it works either way, but one call
 	// returning the whole batch keeps pending counts honest).
 	var out []domain.Node
+	parentCache := map[string]string{}
 	for {
 		u := p.apiBase + "/drive/v3/changes?pageToken=" + url.QueryEscape(cursor) +
 			"&fields=" + url.QueryEscape("nextPageToken,newStartPageToken,changes(fileId,removed,file("+fileFields+"))")
@@ -1695,12 +1709,43 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 			return nil, "", err
 		}
 		for _, c := range resp.Changes {
-			n := c.File.node("/" + c.File.Name)
-			if c.Removed {
+			if c.Removed || c.File.Trashed {
+				n := c.File.node("")
+				if n.StableID == "" {
+					n.StableID = c.FileID
+					n.Ref = c.FileID
+				}
 				if n.Extra == nil {
 					n.Extra = map[string]string{}
 				}
 				n.Extra["removed"] = "true"
+				out = append(out, n)
+				continue
+			}
+			display := "/" + c.File.Name
+			pathUnknown := false
+			if len(c.File.Parents) > 0 {
+				parent, err := p.parentDisplayPath(ctx, c.File.Parents[0], parentCache)
+				if err != nil {
+					return nil, "", err
+				}
+				switch {
+				case parent == "":
+					pathUnknown = true
+				case parent != "/":
+					display = parent + "/" + c.File.Name
+				}
+			}
+			n := c.File.node(display)
+			if pathUnknown {
+				if n.Extra == nil {
+					n.Extra = map[string]string{}
+				}
+				n.Extra["pathUnknown"] = "true"
+			} else {
+				p.mu.Lock()
+				p.idMap[display] = c.File.ID
+				p.mu.Unlock()
 			}
 			out = append(out, n)
 		}

@@ -120,6 +120,9 @@ type mockFS struct {
 	clientModified       map[string]string
 	uploadClientModified []string
 	finishClientModified []string
+	// deltaPages scripts list_folder/continue answers by
+	// cursor (v0.72.73 Delta drain test).
+	deltaPages map[string]map[string]any
 }
 
 func newMockFS() *mockFS {
@@ -324,6 +327,10 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"entries": entries, "cursor": "cur-" + pth, "has_more": false})
 	case "/2/files/list_folder/continue":
+		if page, ok := m.deltaPages[arg["cursor"].(string)]; ok {
+			writeJSON(w, page)
+			return
+		}
 		writeJSON(w, map[string]any{"entries": []any{}, "cursor": arg["cursor"], "has_more": false})
 	case "/2/files/list_folder/get_latest_cursor":
 		writeJSON(w, map[string]any{"cursor": "latest-cur"})
@@ -1475,5 +1482,49 @@ func TestDropboxNodeNotDownloadable(t *testing.T) {
 		if got := c.entry.node().NotDownloadable; got != c.want {
 			t.Errorf("%s: NotDownloadable=%v, want %v", c.entry.Name, got, c.want)
 		}
+	}
+}
+
+// TestDeltaDrainsPagesAndMarksDeleted (v0.72.73): Delta
+// follows has_more to the end of the batch (a cursor advanced
+// past unread pages would lose changes) and marks deleted
+// entries with Extra["removed"], path intact.
+func TestDeltaDrainsPagesAndMarksDeleted(t *testing.T) {
+	fs := newMockFS()
+	fs.deltaPages = map[string]map[string]any{
+		"cur-1": {
+			"entries": []any{map[string]any{
+				".tag": "file", "name": "a.txt", "id": "id:a",
+				"path_display": "/photos/a.txt", "path_lower": "/photos/a.txt",
+				"size": 3, "server_modified": "2026-12-17T00:00:00Z",
+			}},
+			"cursor": "cur-2", "has_more": true,
+		},
+		"cur-2": {
+			"entries": []any{map[string]any{
+				".tag": "deleted", "name": "b.txt", "id": "id:b",
+				"path_display": "/photos/b.txt", "path_lower": "/photos/b.txt",
+			}},
+			"cursor": "cur-3", "has_more": false,
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, cursor, err := p.Delta(t.Context(), "cur-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor != "cur-3" || len(changes) != 2 {
+		t.Fatalf("cursor=%q changes=%d, want cur-3/2 (both pages drained)", cursor, len(changes))
+	}
+	if changes[0].Path != "/photos/a.txt" || changes[0].Extra["removed"] == "true" {
+		t.Fatalf("live change = %+v", changes[0])
+	}
+	if changes[1].Extra["removed"] != "true" || changes[1].Path != "/photos/b.txt" {
+		t.Fatalf("deleted change = %+v, want removed marker + path", changes[1])
 	}
 }

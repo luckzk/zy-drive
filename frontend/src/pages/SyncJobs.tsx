@@ -49,6 +49,50 @@ function lastRunLabel(job: SyncJob, p?: JobProgress): string {
   return '还没跑过'
 }
 
+// lastRunTone: 上次运行胶囊的色调——成功绿、未成功红、没跑过中性。
+function lastRunTone(job: SyncJob, p?: JobProgress): MetaTone {
+  if (mergedSuccessAt(job, p)) return 'green'
+  if (p?.lastRunAt ?? job.lastRunAt) return 'red'
+  return undefined
+}
+
+// defaultJobName (v0.72.73): 创建时没起名不再都叫「未命名同步
+// 任务」分不清谁是谁，带上创建时间戳（精确到秒，同分钟连建
+// 也不重名）。存量任务名不改。
+function defaultJobName(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `未命名同步任务 ${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
+}
+
+// MetaPills (v0.72.73): 任务卡片/详情的 meta 不再是一串点分隔
+// 小字（不明显、扫不出重点），逐项做成胶囊标签，关键状态带色。
+type MetaTone = 'green' | 'red' | 'amber' | 'brand' | undefined
+type MetaItem = { text: string; tone?: MetaTone }
+
+function MetaPills({ items, className }: { items: MetaItem[]; className?: string }) {
+  return (
+    <div className={`meta-pills${className ? ` ${className}` : ''}`}>
+      {items.map((it, i) => (
+        <span key={`${i}-${it.text}`} className={`meta-pill${it.tone ? ` meta-pill-${it.tone}` : ''}`}>
+          {it.text}
+        </span>
+      ))}
+    </div>
+  )
+}
+
+// jobMetaItems: 卡片与详情头共用的 meta 胶囊（定时/持续、不落盘、
+// 上次运行），两处同一口径不再分叉。
+function jobMetaItems(job: SyncJob, p?: JobProgress): MetaItem[] {
+  return [
+    job.continuous
+      ? { text: '持续同步', tone: 'brand' as MetaTone }
+      : { text: `定时：${scheduleLabel(job.schedule)}` },
+    ...(job.noSpool ? [{ text: '不落盘', tone: 'brand' as MetaTone }] : []),
+    { text: lastRunLabel(job, p), tone: lastRunTone(job, p) },
+  ]
+}
+
 const LOCAL_ROOT: SideSel = { mountId: 'local', ref: 'local:///', label: '本地 /' }
 
 // The default exclude rules a NEW job starts with (v0.8.3): the
@@ -231,7 +275,7 @@ function jobFromEditor(o: {
 }): SyncJob {
   return {
     id: o.id,
-    name: o.name.trim() || '未命名同步任务',
+    name: o.name.trim() || defaultJobName(),
     srcMount: o.src.mountId,
     srcRef: o.src.ref,
     dstMount: o.dst.mountId,
@@ -743,7 +787,10 @@ function SyncJobEditor({
   const buildJob = useCallback((): SyncJob => {
     return jobFromEditor({
       id: jobId,
-      name,
+      // 编辑已有任务时把名字清空不算改名：保留原名（后端防抹名
+      // 只认旧哨兵「未命名同步任务」，带时间戳的新默认名会绕过
+      // 它直接覆盖）。新建留空才走 defaultJobName 时间戳命名。
+      name: name.trim() ? name : (initial?.name ?? ''),
       src,
       dst,
       direction,
@@ -975,7 +1022,7 @@ function SyncJobEditor({
     setBusy(true)
     setError(null)
     try {
-      const base = name.trim() || '未命名同步任务'
+      const base = name.trim() || initial?.name || defaultJobName()
       const created: SyncJob[] = []
       for (const s of batchSources) {
         for (const d of batchTargets) {
@@ -1717,17 +1764,29 @@ function RunTaskPanel({
   const queue = progress.queue ?? []
   const actionLabel = (a: string) =>
     a === 'upload' ? '上传' : a === 'update' ? '更新' : a === 'delete' ? '删除' : a === 'conflict' ? '冲突' : a
-  const settingsSummary = [
-    directionLabel(job.direction),
-    `比较：${compareLabel(job.compare)}${job.srcMount !== job.dstMount && job.compare === 'size+time' && (!(job.dstMount === 'local' || (mounts.find((m) => m.id === job.dstMount)?.caps.supportsPreserveModTime ?? false)) || (job.direction === 'bidirectional' && !(job.srcMount === 'local' || (mounts.find((m) => m.id === job.srcMount)?.caps.supportsPreserveModTime ?? false)))) ? '（目标不支持保留修改时间，易重复传，建议仅大小）' : job.srcMount !== job.dstMount && job.compare === 'checksum' && (job.srcMount === 'local' ? 'local' : mounts.find((m) => m.id === job.srcMount)?.provider) !== (job.dstMount === 'local' ? 'local' : mounts.find((m) => m.id === job.dstMount)?.provider) ? '（跨厂商校验算法不同，建议仅大小）' : ''}`,
+  // 详情设置摘要胶囊化（v0.72.73）：逐项标签，删除允许/比较
+  // 有风险带警示色、不落盘/持续带品牌色，一眼扫得出关键项。
+  const compareRiskNote =
+    job.srcMount !== job.dstMount && job.compare === 'size+time' && (!(job.dstMount === 'local' || (mounts.find((m) => m.id === job.dstMount)?.caps.supportsPreserveModTime ?? false)) || (job.direction === 'bidirectional' && !(job.srcMount === 'local' || (mounts.find((m) => m.id === job.srcMount)?.caps.supportsPreserveModTime ?? false))))
+      ? '（目标不支持保留修改时间，易重复传，建议仅大小）'
+      : job.srcMount !== job.dstMount && job.compare === 'checksum' && (job.srcMount === 'local' ? 'local' : mounts.find((m) => m.id === job.srcMount)?.provider) !== (job.dstMount === 'local' ? 'local' : mounts.find((m) => m.id === job.dstMount)?.provider)
+        ? '（跨厂商校验算法不同，建议仅大小）'
+        : ''
+  const settingsItems: MetaItem[] = [
+    { text: directionLabel(job.direction) },
+    { text: `比较：${compareLabel(job.compare)}${compareRiskNote}`, tone: compareRiskNote ? 'amber' : undefined },
     // 持续同步与定时互斥（v0.72.59）：持续开着时各处都不再
     // 报定时，免得编辑器藏了、列表/详情/面板还写着定时。
-    job.continuous ? '持续同步开（定时不生效）' : `定时：${scheduleLabel(job.schedule)}`,
-    `执行：${runOnLabel(job, agents)}`,
-    job.deleteEnabled == null ? '删除：跟随全局' : job.deleteEnabled ? '删除：本任务允许' : '删除：本任务不删',
-    `排除规则 ${(job.exclude ?? []).length} 条`,
-    ...(job.noSpool ? ['不落盘流式传输'] : []),
-  ].join(' · ')
+    job.continuous ? { text: '持续同步开（定时不生效）', tone: 'brand' } : { text: `定时：${scheduleLabel(job.schedule)}` },
+    { text: `执行：${runOnLabel(job, agents)}` },
+    job.deleteEnabled == null
+      ? { text: '删除：跟随全局' }
+      : job.deleteEnabled
+        ? { text: '删除：本任务允许', tone: 'amber' }
+        : { text: '删除：本任务不删', tone: 'green' },
+    { text: `排除规则 ${(job.exclude ?? []).length} 条` },
+    ...(job.noSpool ? [{ text: '不落盘流式传输', tone: 'brand' as MetaTone }] : []),
+  ]
   const prev = progress.prevRun
   const filteredLog = log.filter((e) =>
     logFilter === 'all' ? true : logFilter === 'fail' ? /失败|错误/.test(e.text) : /^(任务开始|扫描完成|比对完成|开始传输|同步完成|同步失败|已取消|已中断|删除安全闸|已暂停|已恢复|等待|正在取消|复用|自动续跑|续跑|跳过删除|任务设置已变|上次同步已完成)/.test(e.text),
@@ -1779,7 +1838,7 @@ function RunTaskPanel({
       <div className="run-route">
         <JobRoute mounts={mounts} job={job} />
       </div>
-      <div className="run-settings">{settingsSummary}</div>
+      <MetaPills className="run-settings" items={settingsItems} />
       {progress.resumeNote && <div className="run-resume-note">{progress.resumeNote}</div>}
       </>
       )}
@@ -2933,11 +2992,7 @@ export default function SyncJobsPage({
                     <div className="sync-list-route">
                       <JobRoute mounts={mounts} job={j} compact />
                     </div>
-                    <div className="sync-list-meta">
-                      {j.continuous ? '持续同步' : `定时：${scheduleLabel(j.schedule)}`}
-                      {j.noSpool ? ' · 不落盘' : ''}
-                      {` · ${lastRunLabel(j, p)}`}
-                    </div>
+                    <MetaPills className="sync-list-meta" items={jobMetaItems(j, p)} />
                     {isJobRunning(j) && pct != null && (
                       <div className="run-bar run-bar-sm">
                         <div className="run-bar-fill" style={{ width: `${pct}%` }} />
@@ -3007,24 +3062,34 @@ export default function SyncJobsPage({
                   <div className="job-route-head">
                     <JobRoute mounts={mounts} job={job} />
                   </div>
-                  <div className="job-meta">
-                    {job.continuous ? '持续同步' : `定时：${scheduleLabel(job.schedule)}`}
-                    {job.noSpool ? ' · 不落盘' : ''}
-                    {` · ${lastRunLabel(job, agentProgress[job.id])}`}
-                    {!job.continuous && job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
-                  </div>
+                  <MetaPills
+                    className="job-meta"
+                    items={[
+                      ...jobMetaItems(job, agentProgress[job.id]),
+                      ...(!job.continuous && job.enabled !== false && job.nextRunAt
+                        ? [{ text: `下次 ${formatTime(job.nextRunAt)}` }]
+                        : []),
+                    ]}
+                  />
                   {job.continuous && (
-                    <div className="job-meta">
-                      持续同步：
-                      {agentProgress[job.id]?.continuousWatching ? '监听中' : job.enabled === false ? '任务已暂停' : '未监听（源端不支持或执行端未启动）'}
-                      {agentProgress[job.id]?.continuousLastCheck
-                        ? ` · 上次检查 ${formatTime(agentProgress[job.id].continuousLastCheck!)}`
-                        : ''}
-                      {(agentProgress[job.id]?.continuousPending ?? 0) > 0
-                        ? ` · 待处理变更 ${agentProgress[job.id].continuousPending} 项`
-                        : ''}
-                      {agentProgress[job.id]?.continuousError ? ` · ${agentProgress[job.id].continuousError}` : ''}
-                    </div>
+                    <MetaPills
+                      className="job-meta"
+                      items={[
+                        {
+                          text: `持续同步：${agentProgress[job.id]?.continuousWatching ? '监听中' : job.enabled === false ? '任务已暂停' : '未监听（源端不支持或执行端未启动）'}`,
+                          tone: agentProgress[job.id]?.continuousWatching ? 'green' : 'amber',
+                        },
+                        ...(agentProgress[job.id]?.continuousLastCheck
+                          ? [{ text: `上次检查 ${formatTime(agentProgress[job.id].continuousLastCheck!)}` }]
+                          : []),
+                        ...((agentProgress[job.id]?.continuousPending ?? 0) > 0
+                          ? [{ text: `待处理变更 ${agentProgress[job.id].continuousPending} 项`, tone: 'amber' as MetaTone }]
+                          : []),
+                        ...(agentProgress[job.id]?.continuousError
+                          ? [{ text: agentProgress[job.id].continuousError!, tone: 'red' as MetaTone }]
+                          : []),
+                      ]}
+                    />
                   )}
                 </div>
                 <span style={{ flex: 1 }} />

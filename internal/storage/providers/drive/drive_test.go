@@ -86,6 +86,9 @@ type mockDrive struct {
 	// carried one, in order.
 	uploadModified []string
 	patchModified  []string
+	// changes is the changes.list answer (v0.72.73 Delta
+	// tests); nil keeps the empty feed.
+	changes []any
 }
 
 func newMockDrive() *mockDrive {
@@ -228,7 +231,11 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 	case p == "/drive/v3/about":
 		writeJSON(w, map[string]any{"storageQuota": map[string]any{"limit": "1099511627776", "usage": "999999999999", "usageInDrive": "123456789"}, "user": map[string]any{"emailAddress": "hub@example.com"}})
 	case p == "/drive/v3/changes":
-		writeJSON(w, map[string]any{"newStartPageToken": "tok-2", "changes": []any{}})
+		changes := m.changes
+		if changes == nil {
+			changes = []any{}
+		}
+		writeJSON(w, map[string]any{"newStartPageToken": "tok-2", "changes": changes})
 	case p == "/drive/v3/files" && r.Method == http.MethodGet:
 		matched := m.matchQuery(r.URL.Query().Get("q"))
 		var arr []map[string]any
@@ -1674,5 +1681,47 @@ func TestDriveRefreshFailureIsSessionExpired(t *testing.T) {
 	}
 	if !errors.Is(err, storage.ErrSessionExpired) {
 		t.Fatalf("Quota error: %v — want it to wrap storage.ErrSessionExpired (dead refresh token = re-authorise)", err)
+	}
+}
+
+// TestDeltaPathsAndRemoved (v0.72.73): Delta rebuilds the full
+// display path from the parents chain (the incremental
+// planner keys changes by path), marks removed/trashed with
+// Extra["removed"] and no path, and keeps the file ID on a
+// removed change whose file body is gone.
+func TestDeltaPathsAndRemoved(t *testing.T) {
+	m := newMockDrive()
+	m.files["folder1"] = &mockFile{id: "folder1", name: "photos", mime: folderMime, parent: "root", modified: "2026-12-17T00:00:00Z"}
+	m.files["file1"] = &mockFile{id: "file1", name: "a.txt", mime: "text/plain", parent: "folder1", content: []byte("abc"), modified: "2026-12-17T00:00:00Z"}
+	m.changes = []any{
+		map[string]any{"fileId": "file1", "file": m.fileJSON(m.files["file1"])},
+		map[string]any{"fileId": "gone1", "removed": true},
+		map[string]any{"fileId": "trash1", "file": map[string]any{
+			"id": "trash1", "name": "t.txt", "mimeType": "text/plain",
+			"size": "1", "modifiedTime": "2026-12-17T00:00:00Z",
+			"trashed": true, "parents": []string{"root"},
+		}},
+	}
+	srv2 := httptest.NewServer(http.HandlerFunc(m.handler))
+	defer srv2.Close()
+	prov, err := newWithBases(storage.Config{Token: "test"}, srv2.URL, srv2.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, cursor, err := prov.Delta(t.Context(), "tok-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor != "tok-2" || len(changes) != 3 {
+		t.Fatalf("cursor=%q changes=%d, want tok-2/3", cursor, len(changes))
+	}
+	if changes[0].Path != "/photos/a.txt" || changes[0].StableID != "file1" {
+		t.Fatalf("live change = %+v, want path /photos/a.txt", changes[0])
+	}
+	if changes[1].Extra["removed"] != "true" || changes[1].StableID != "gone1" || changes[1].Path != "" {
+		t.Fatalf("removed change = %+v, want removed marker + ID, no path", changes[1])
+	}
+	if changes[2].Extra["removed"] != "true" || changes[2].StableID != "trash1" {
+		t.Fatalf("trashed change = %+v, want removed marker", changes[2])
 	}
 }

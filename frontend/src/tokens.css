@@ -229,11 +229,20 @@ button {
   animation: rise-sm 300ms var(--ease) backwards;
 }
 .combo-item {
-  display: block; width: 100%; text-align: left;
+  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
   border: none; background: none; cursor: pointer;
   padding: 8px 12px; border-radius: 8px;
   font-size: 14px; font-weight: 400; color: var(--ink);
 }
+/* 选项图标（v0.72.73，双栏选网盘品牌图标）：下拉行图标 +
+   输入框左侧当前选中图标，文字相应右移。 */
+.combo-item-icon { display: inline-flex; flex: none; align-items: center; }
+.combo-item-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.combo-leading-icon {
+  position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; pointer-events: none; z-index: 1;
+}
+.combo > .input.combo-input-icon { padding-left: 36px; }
 .combo-item:hover { background: var(--card); }
 .combo-item.active { background: var(--selected); }
 .combo-item:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -453,6 +462,24 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .badge-green { background: #dcfce7; color: #15803d; }
 .badge-red { background: #fee2e2; color: #b91c1c; }
 .badge-amber { background: #fef3c7; color: #92400e; }
+/* meta 胶囊（v0.72.73）：任务卡片/详情的点分隔小字改逐项胶囊
+   标签，超宽换行不撑爆卡片；色调与 badge 同一套配色。 */
+.meta-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+.meta-pill {
+  display: inline-flex; align-items: center;
+  font-size: 12px; line-height: 18px; font-weight: 400;
+  padding: 1px 8px; border-radius: 999px;
+  background: var(--card); color: var(--ink-secondary);
+  border: 1px solid var(--border);
+  max-width: 100%; overflow-wrap: anywhere;
+}
+.meta-pill-green { background: #dcfce7; color: #15803d; border-color: transparent; }
+.meta-pill-red { background: #fee2e2; color: #b91c1c; border-color: transparent; }
+.meta-pill-amber { background: #fef3c7; color: #92400e; border-color: transparent; }
+.meta-pill-brand { background: var(--selected); color: var(--ink); border-color: var(--brand); }
+[data-theme='dark'] .meta-pill-green { background: #1e3a26; color: #7ee2a0; }
+[data-theme='dark'] .meta-pill-red { background: #3a1d1d; color: #fca5a5; }
+[data-theme='dark'] .meta-pill-amber { background: #3a2c14; color: #fcd34d; }
 /* S3 存储类型徽标（v0.72.10）：小一号、不收缩，文件名先截断。 */
 .storage-badge { flex: none; font-size: 10px; line-height: 15px; padding: 0 6px; }
 .row-shared { flex: none; display: inline-flex; color: var(--ink-secondary); }
@@ -2543,6 +2570,9 @@ button.music-cover-mini { cursor: pointer; }
   font-size: 26px; font-weight: 600; line-height: 34px; font-variant-numeric: tabular-nums;
 }
 .agent-dash-metric-unit { font-size: 13px; font-weight: 400; color: var(--ink-secondary); }
+/* 版本号是长文本不是纯数字指标：比大数字指标降一档字号/字重，
+   行高与指标行保持一致，四个指标块不跳高。 */
+.agent-dash-metric-value.version { font-size: 20px; font-weight: 500; }
 .agent-dash-diskbar {
   margin-top: 8px; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden;
 }
@@ -2625,3 +2655,6 @@ button.music-cover-mini { cursor: pointer; }
 }
 .agent-dash-speed-fail { font-size: 13px; font-weight: 400; color: var(--danger); word-break: break-all; }
 .agent-dash-update-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+/* 测速/更新等低频动作按钮自适应内容宽度、左对齐，不拉满整行；
+   折叠标题条（.agent-dash-fold-head）保持全宽可点。 */
+.agent-dash-action-btn { width: fit-content; flex: 0 0 auto; align-self: flex-start; }

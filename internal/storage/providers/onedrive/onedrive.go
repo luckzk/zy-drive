@@ -1925,7 +1925,24 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 			if it.ParentReference == nil && it.Folder != nil && it.Name == "root" {
 				continue
 			}
-			out = append(out, it.node(displayPathOf(it)))
+			n := it.node(displayPathOf(it))
+			// A live item with no parentReference cannot be
+			// placed in the tree (displayPathOf degrades to the
+			// bare name, which would silently mean "root").
+			// Mark it so the incremental planner falls back to
+			// a rescan instead of guessing (v0.72.73). Deleted
+			// items need no path — consumers match by StableID.
+			if it.ParentReference == nil && it.Deleted == nil {
+				if n.Extra == nil {
+					n.Extra = map[string]string{}
+				}
+				n.Extra["pathUnknown"] = "true"
+			} else if it.Deleted == nil {
+				p.mu.Lock()
+				p.idMap[cleanRef(displayPathOf(it))] = it.ID
+				p.mu.Unlock()
+			}
+			out = append(out, n)
 		}
 		if resp.DeltaLink != "" {
 			return out, resp.DeltaLink, nil

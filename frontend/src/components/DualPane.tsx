@@ -28,7 +28,7 @@ import { api, friendlyError, type SideSel } from '../api/client'
 import { formatSize } from '../lib/format'
 import { Skeleton, staggerStyle, useClosing } from './motion'
 import { nameRuleHint, validateName } from '../lib/nameRules'
-import { FileTypeIcon, IconDownload, IconHelp, IconUpload, OpenedFolderIcon } from './icons'
+import { BrandLogo, FileTypeIcon, IconDownload, IconHelp, IconUpload, OpenedFolderIcon } from './icons'
 import { providerNotes } from '../lib/providerNotes'
 import SearchableSelect from './SearchableSelect'
 
@@ -495,8 +495,13 @@ export default function DualPane({
             value={endpoint}
             onChange={commitEndpoint}
             options={[
-              ...mounts.map((m) => ({ value: m.id, label: `${m.displayName}（${m.provider}）`, keywords: m.provider })),
-              { value: 'local', label: '本地文件夹', keywords: 'local 本地' },
+              ...mounts.map((m) => ({
+                value: m.id,
+                label: `${m.displayName}（${m.provider}）`,
+                keywords: m.provider,
+                icon: <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />,
+              })),
+              { value: 'local', label: '本地文件夹', keywords: 'local 本地', icon: <BrandLogo provider="local" size={18} /> },
             ]}
             placeholder="选择网盘，输字可筛"
             showLabel

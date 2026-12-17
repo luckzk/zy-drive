@@ -87,6 +87,15 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 	// The target folder for every check below: the picked folder,
 	// or the Copy-mode default (the right pane's current folder).
 	dstRef := EffectiveDstRef(job)
+	// Capture the source change cursor BEFORE the scan
+	// (v0.72.73 免重扫增量): completing this round binds it to
+	// the baseline, and the next incremental replays changes
+	// from it instead of rescanning the source tree. Taken
+	// from the raw provider — the wrappers below hide the
+	// DeltaSource interface. Best-effort: no cursor just means
+	// the next incremental rescans the source (and captures
+	// one then).
+	deltaCursor := captureDeltaCursor(ctx, src)
 	// Scan-side index population (§21, v0.21.0): on the desktop
 	// each List during the scan files its results into the local
 	// search index (same table Browse writes) — zero extra
@@ -209,13 +218,13 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 		dstChanges := sync.Compare(dstSnap, srcSnap, job.Compare, job.Exclude)
 		plan := sync.BuildBidirectionalPlanWithLocal(job.ID, srcChanges, dstChanges, a.jobInvolvesLocal(job))
 		plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(dstSnap))
-		a.saveSnapshot(job, srcSnap, dstSnap, plan)
+		a.saveSnapshotCursor(job, srcSnap, dstSnap, plan, deltaCursor)
 		return plan, nil
 	default:
 		changes := sync.Compare(srcSnap, dstSnap, job.Compare, job.Exclude)
 		plan := sync.BuildPlan(job.ID, job.Direction, changes)
 		plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(dstSnap))
-		a.saveSnapshot(job, srcSnap, dstSnap, plan)
+		a.saveSnapshotCursor(job, srcSnap, dstSnap, plan, deltaCursor)
 		return plan, nil
 	}
 }

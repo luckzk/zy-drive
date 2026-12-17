@@ -1502,6 +1502,10 @@ func TestSearchDeltaShareVersionsThumbnail(t *testing.T) {
 	for _, n := range changes {
 		if n.Extra["removed"] == "true" {
 			removed++
+		} else if n.Path != "/quarterly-report.docx" {
+			// v0.72.73: a live delta change carries its full
+			// display path for the incremental planner.
+			t.Fatalf("Delta live change path = %q, want /quarterly-report.docx", n.Path)
 		}
 	}
 	if removed != 1 {

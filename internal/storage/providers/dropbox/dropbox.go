@@ -248,6 +248,12 @@ func (e dbxEntry) node() domain.Node {
 		n.Extra["dropboxId"] = e.ID
 		n.StableID = e.ID
 	}
+	// Deleted entries (list_folder with include_deleted, the
+	// Delta feed) carry the same removed marker Drive/OneDrive
+	// set, so change consumers need one spelling (v0.72.73).
+	if e.Tag == "deleted" {
+		n.Extra["removed"] = "true"
+	}
 	// ModTime prefers client_modified (v0.72.56): that is the
 	// source file's mtime — the value this driver now stamps
 	// on upload (storage.WithUploadModTime) and the Dropbox
@@ -926,6 +932,22 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 	out := make([]domain.Node, 0, len(resp.Entries))
 	for _, e := range resp.Entries {
 		out = append(out, e.node())
+	}
+	// Drain has_more pages in one call (v0.72.73): the
+	// incremental planner treats one Delta answer as the whole
+	// change batch since the cursor; stranding the tail behind
+	// an intermediate cursor would split one burst across
+	// rounds for no reason.
+	for resp.HasMore && resp.Cursor != "" {
+		var next listResp
+		if err := p.rpc(ctx, "Delta", "/2/files/list_folder/continue",
+			map[string]any{"cursor": resp.Cursor}, &next); err != nil {
+			return nil, "", err
+		}
+		for _, e := range next.Entries {
+			out = append(out, e.node())
+		}
+		resp = next
 	}
 	return out, resp.Cursor, nil
 }
