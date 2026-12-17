@@ -91,7 +91,7 @@ v0.61.0）10 家全接：预览代理的 Range 请求与 mpv 播放器拖进度�
 | 范围下载 OpenReadRange（`RangedReader`，Phase 3，v0.61.0） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待验） | ✓（mock 已验，真账号待 Phase 6） | ✓（真实临时目录） |
 | 上传 Upload | ✓ 单段 / 会话分片 | ✓ 单段 / 可续传上传 | ✓ 单段 / 会话 | ✓ 单段 / multipart | ✓ 单段 / multipart | ✓ 单段 / 会话分片 | ✓ 单段 | ✓ 分片（go-mega 内部分片） | ✓ CAS 秒传 + 分片（10/20/50+ MiB 按文件大小；并发 3，每片 3 次重试） | ✓ 直写 |
 | 上传保留源修改时间（v0.72.56，`SupportsPreserveModTime`） | ✓ `fileSystemInfo.lastModifiedDateTime` | ✓ metadata `modifiedTime` | ✓ `client_modified` | ✗ Last-Modified 是系统字段不可改 | ✓ `lastModified`（毫秒，上传或 metadata 接口） | ✓ `content_modified_at` | ✓ `mtime` 参数（unix 秒） | ✗ go-mega 无 mtime 入口 | ✗ PC 协议无指定时间字段 | ✓ Chtimes |
-| 分片大小（MinPartSize） | 5 MiB | 8 MiB | 4 MiB | 5 MiB | 5 MiB | 会话定（实测 8 MiB） | 0（无分片） | 0（go-mega 内部分片） | 10 MiB（CAS 切片下限；同步引擎只把大于一片的文件走续传） | 0 |
+| 分片大小（MinPartSize） | 5 MiB | 32 MiB | 4 MiB | 5 MiB | 5 MiB | 会话定（实测 8 MiB） | 0（无分片） | 0（go-mega 内部分片） | 10 MiB（CAS 切片下限；同步引擎只把大于一片的文件走续传） | 0 |
 | 新建文件夹 Mkdir | ✓ | ✓ | ✓ | ✓ 零字节占位对象 + `/` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 重命名 / 同盘移动 Rename | ✓ PATCH | ✓ PATCH | ✓ move_v2 | △ CopyObject + DeleteObject（**非原子**） | ✓ POST 改名 | ✓ | ✓ | ✓ | ✓ 批量任务 MOVE（mock 已验：改名取响应 id 更新 idMap，移动保留原 id；真账号待 Phase 6） | ✓ 本地 rename |
 | 删除 Delete | ✓ 进回收站 | ✓ 移入回收站（`trashed=true`） | ✓ delete_v2，进回收站 | ✗ 永久删除（无回收站；文件夹按前缀批量删，v0.68.0 已修，mock 已验） | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站 | ✓ 进回收站（批量任务 DELETE；文件夹服务端递归 mock 已验；真账号待 Phase 6） | ✗ 永久删除（`os.RemoveAll` 递归） |

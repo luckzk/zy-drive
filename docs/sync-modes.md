@@ -45,7 +45,7 @@
 3. **传输**：照计划逐项传。大文件先落盘（spool）再分片上传，
    支持断点续传；上传成功立刻删 spool，失败保留供续传，
    7 天自动清扫。大文件阈值按网盘：S3/Drime/OneDrive >5MB、
-   Google Drive/Box >8MB、Dropbox >4MB；MEGA/pCloud/本地流式。
+   Google Drive >32MB、Box >8MB、Dropbox >4MB；MEGA/pCloud/本地流式。
 
 ## 扫描快照
 

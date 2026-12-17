@@ -258,3 +258,29 @@ func TestListAgentsStableOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestNormalizeAgentToken (v0.72.72): pasting the whole env-file
+// line, a quoted value, or the bare value must all store the bare
+// token — the s22871 401 came from "ZY_DRIVE_AGENT_TOKEN=<value>"
+// saved verbatim.
+func TestNormalizeAgentToken(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"abc123", "abc123"},
+		{"  abc123  ", "abc123"},
+		{"ZY_DRIVE_AGENT_TOKEN=abc123", "abc123"},
+		{"  ZY_DRIVE_AGENT_TOKEN=abc123\n", "abc123"},
+		{"MCM_AGENT_TOKEN=abc123", "abc123"},
+		{`ZY_DRIVE_AGENT_TOKEN="abc123"`, "abc123"},
+		{"ZY_DRIVE_AGENT_TOKEN='abc123'", "abc123"},
+		{`"abc123"`, "abc123"},
+		{"'abc123'", "abc123"},
+		{"", ""},
+		{"   ", ""},
+		{"ZY_DRIVE_AGENT_TOKEN=", ""},
+	}
+	for _, c := range cases {
+		if got := normalizeAgentToken(c.in); got != c.want {
+			t.Errorf("normalizeAgentToken(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

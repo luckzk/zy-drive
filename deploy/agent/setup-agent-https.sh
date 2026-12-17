@@ -334,9 +334,9 @@ echo "================ 部署完成 ================"
 echo "配对地址：https://$DOMAIN"
 if [ -n "$fresh_token" ]; then
   echo
-  echo "  ★ API 令牌（这次安装新生成的，只在这里显示一次）："
-  echo "    $fresh_token"
-  echo "    现在就存进密码管理器，不要贴进聊天、不要写进别的任何文件。"
+  echo "  ★ API 令牌（这次安装新生成的，只在这里显示一次；下一行就是令牌值，整行复制）："
+  echo "$fresh_token"
+  echo "    现在就存进密码管理器，不要贴进聊天、不要写进别的任何文件。桌面里只填值，不要带 ZY_DRIVE_AGENT_TOKEN=。"
   echo "    桌面配对时就填这把；丢了要去服务器上 /etc/zy-drive-agent.env 里看（root 可读）。"
 else
   echo "  API 令牌：已存在，未重新生成——用你之前存进密码管理器的那把。"

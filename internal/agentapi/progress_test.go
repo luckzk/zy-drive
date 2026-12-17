@@ -78,4 +78,20 @@ func TestReconcileWithRun(t *testing.T) {
 	if !live.Running || live.Phase != "transferring" {
 		t.Fatalf("live detail changed: %+v", live)
 	}
+	// Just-started run (v0.72.72): detail callers force
+	// Running=false before reconciling; a running record must
+	// restore it, or the panel reads running=false + scanning
+	// and shows 已中断 until the next live poll.
+	justStarted := JobProgress{Running: false, Phase: "scanning", StartedAt: started}
+	justStarted.ReconcileWithRun(&domain.Run{Status: domain.RunRunning, StartedAt: started})
+	if !justStarted.Running || justStarted.Phase != "scanning" {
+		t.Fatalf("just-started detail = %+v, want running scanning", justStarted)
+	}
+	// Pending with no live phase yet reads as scanning, and
+	// StartedAt fills from the record.
+	pending := JobProgress{Running: false}
+	pending.ReconcileWithRun(&domain.Run{Status: domain.RunPending, StartedAt: started})
+	if !pending.Running || pending.Phase != "scanning" || !pending.StartedAt.Equal(started) {
+		t.Fatalf("pending detail = %+v, want running scanning from record start", pending)
+	}
 }

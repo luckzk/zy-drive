@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AgentCard, AgentSpeedTestResult, JobResponse, SystemInfo } from '../api/client'
 import { api, friendlyError } from '../api/client'
+import { IconAgentServer } from '../components/icons'
 import { formatSize, formatTime } from '../lib/format'
 import { FRONTEND_VERSION } from '../version'
 
@@ -50,6 +51,9 @@ export default function AgentDashboardPage({
   const [updateVersion, setUpdateVersion] = useState('')
   const [updateBusy, setUpdateBusy] = useState(false)
   const [confirmDeleteJob, setConfirmDeleteJob] = useState<string | null>(null)
+  // 测速/更新是低频操作，默认折叠降为次级区（v0.72.72 层级优化）。
+  const [speedOpen, setSpeedOpen] = useState(false)
+  const [updateOpen, setUpdateOpen] = useState(false)
   const selectedRef = useRef<string | null>(null)
   selectedRef.current = selectedId
 
@@ -181,10 +185,18 @@ export default function AgentDashboardPage({
     }
   }
 
+  const sortedJobs = [...jobs].sort((a, b) => Number(b.running) - Number(a.running))
+  const selectedOutdated =
+    !!selected?.online && !!selected.version && compareVersion(selected.version, FRONTEND_VERSION) < 0
+  const diskPct =
+    system?.diskKnown && system.diskTotalBytes > 0
+      ? Math.min(100, Math.max(0, (system.diskFreeBytes / system.diskTotalBytes) * 100))
+      : null
+
   return (
-    <div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-        <h1 style={{ margin: 0, fontSize: 20 }}>Agent 管理</h1>
+    <div className="agent-dash">
+      <div className="agent-dash-head">
+        <h1>Agent 管理</h1>
         <span className="muted">桌面版本 {FRONTEND_VERSION}</span>
         <span style={{ flex: 1 }} />
         <button className="btn" onClick={() => void loadCards()}>
@@ -205,48 +217,35 @@ export default function AgentDashboardPage({
         </section>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 12, marginBottom: 20 }}>
+      {/* Agent 选择器：只负责切换，信息分主次，选中态与未选中拉开。 */}
+      <div className="agent-dash-cards">
         {cards.map((card) => {
           const outdated = card.online && card.version && compareVersion(card.version, FRONTEND_VERSION) < 0
           const isSel = card.agent!.id === selectedId
+          const dot = !card.online ? 'off' : card.error ? 'warn' : 'on'
           return (
             <section
               key={card.agent!.id}
-              className="settings-card"
-              style={{ marginBottom: 0, cursor: 'pointer', outline: isSel ? '2px solid var(--brand)' : undefined }}
+              className={`agent-dash-card${isSel ? ' selected' : ''}`}
               onClick={() => setSelectedId(card.agent!.id)}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span
-                  style={{
-                    width: 9,
-                    height: 9,
-                    borderRadius: '50%',
-                    // 在线但带错误（如令牌不对，health 不需令牌
-                    // 所以探活照样绿）用橙点，别装一切正常。
-                    background: !card.online ? '#c0392b' : card.error ? '#e67e22' : '#2fbf71',
-                    flexShrink: 0,
-                  }}
-                />
-                <strong>{card.agent!.name}</strong>
-                {card.agent!.default && <span className="muted">默认</span>}
+              <div className="agent-dash-card-top">
+                <span className={`agent-dash-dot ${dot}`} />
+                <span className="agent-dash-card-name">{card.agent!.name}</span>
+                {card.agent!.default && <span className="agent-dash-tag">默认</span>}
                 <span style={{ flex: 1 }} />
-                {outdated && <span style={{ color: '#e67e22' }}>可更新</span>}
+                {outdated && <span className="agent-dash-tag warn">可更新</span>}
               </div>
-              <p className="muted" style={{ margin: '6px 0 0', wordBreak: 'break-all' }}>
-                {card.agent!.address}
-              </p>
+              <div className="agent-dash-card-addr">{card.agent!.address}</div>
               {card.online ? (
-                <>
-                  <p style={{ margin: '6px 0 0' }}>
-                    版本 {card.version || '未知'} · 延迟 {card.latencyMs} ms
-                    {card.jobsKnown && ` · 运行中任务 ${card.runningCount}`}
-                  </p>
-                  {card.error && <p style={{ margin: '6px 0 0', color: '#c0392b' }}>{card.error}</p>}
-                </>
+                <div className="agent-dash-card-meta">
+                  v{card.version || '未知'} · {card.latencyMs} ms
+                  {card.jobsKnown && ` · 运行中 ${card.runningCount}`}
+                </div>
               ) : (
-                <p style={{ margin: '6px 0 0', color: '#c0392b' }}>{card.error || '离线'}</p>
+                <div className="agent-dash-card-meta bad">离线</div>
               )}
+              {card.error && <div className={`agent-dash-card-error ${card.online ? 'warn' : 'bad'}`}>{card.error}</div>}
             </section>
           )
         })}
@@ -254,155 +253,303 @@ export default function AgentDashboardPage({
 
       {selected && (
         <>
-          <section className="settings-card">
-            <div className="settings-card-head">
-              <div className="settings-card-title">{selected.agent!.name} · 系统</div>
+          {/* 主角区：选中 Agent 的状态总览，指标数字突出，系统细节降为小字。 */}
+          <section className="agent-dash-hero">
+            <div className="agent-dash-hero-id">
+              <IconAgentServer size={44} />
+              <div className="agent-dash-hero-names">
+                <div className="agent-dash-hero-name">
+                  {selected.agent!.name}
+                  {selected.agent!.default && <span className="agent-dash-tag">默认</span>}
+                </div>
+                <div className="agent-dash-hero-addr">{selected.agent!.address}</div>
+              </div>
+              <span style={{ flex: 1 }} />
+              <span
+                className={`agent-dash-status ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`}
+              >
+                <span className={`agent-dash-dot ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`} />
+                {!selected.online ? '离线' : selected.error ? '在线 · 有异常' : '在线'}
+              </span>
             </div>
-            {!selected.online && <p style={{ color: '#c0392b' }}>{selected.error || 'Agent 离线，连上后再看系统信息。'}</p>}
-            {selected.online && systemError && <p style={{ color: '#c0392b' }}>{systemError}</p>}
+
+            {selected.error && (
+              <div className={`agent-dash-banner ${selected.online ? 'warn' : 'bad'}`}>{selected.error}</div>
+            )}
+            {selected.online && systemError && <div className="agent-dash-banner bad">{systemError}</div>}
+
+            <div className="agent-dash-metrics">
+              <div className="agent-dash-metric">
+                <div className="agent-dash-metric-label">版本</div>
+                <div className="agent-dash-metric-value">
+                  {selected.version || system?.agentVersion || '未知'}
+                  {selectedOutdated && <span className="agent-dash-tag warn">可更新</span>}
+                </div>
+              </div>
+              <div className="agent-dash-metric">
+                <div className="agent-dash-metric-label">延迟</div>
+                <div className="agent-dash-metric-value">
+                  {selected.online ? (
+                    <>
+                      {selected.latencyMs}
+                      <span className="agent-dash-metric-unit">ms</span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
+                </div>
+              </div>
+              <div className="agent-dash-metric">
+                <div className="agent-dash-metric-label">运行中任务</div>
+                <div className="agent-dash-metric-value">
+                  {system ? system.runningCount : selected.jobsKnown ? selected.runningCount : '—'}
+                  {system && <span className="agent-dash-metric-unit">/ 共 {system.jobCount}</span>}
+                </div>
+              </div>
+              <div className="agent-dash-metric">
+                <div className="agent-dash-metric-label">磁盘剩余</div>
+                <div className="agent-dash-metric-value">
+                  {system?.diskKnown ? formatSize(system.diskFreeBytes) : '—'}
+                </div>
+                {diskPct !== null && (
+                  <div className="agent-dash-diskbar" title={`共 ${formatSize(system!.diskTotalBytes)}`}>
+                    <span style={{ width: `${diskPct}%` }} className={diskPct < 10 ? 'low' : undefined} />
+                  </div>
+                )}
+              </div>
+            </div>
+
             {selected.online && system && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 8 }}>
-                <div>主机名：{system.hostname || '未知'}</div>
+              <div className="agent-dash-sysgrid">
                 <div>
-                  系统：{system.os}/{system.arch}
-                </div>
-                <div>Agent 版本：{system.agentVersion}</div>
-                <div>已运行：{formatUptime(system.uptimeSecs)}</div>
-                <div>CPU：{system.cpuCores} 核</div>
-                <div>
-                  内存：
-                  {system.memKnown ? `${formatSize(system.memUsedBytes)} / ${formatSize(system.memTotalBytes)}` : '未知'}
+                  <span>主机名</span>
+                  {system.hostname || '未知'}
                 </div>
                 <div>
-                  磁盘剩余：
-                  {system.diskKnown ? `${formatSize(system.diskFreeBytes)} / ${formatSize(system.diskTotalBytes)}` : '未知'}
+                  <span>系统</span>
+                  {system.os}/{system.arch}
                 </div>
-                <div>落盘缓存（spool）：{formatSize(system.spoolBytes)}</div>
                 <div>
-                  任务：共 {system.jobCount} 个，运行中 {system.runningCount} 个
+                  <span>已运行</span>
+                  {formatUptime(system.uptimeSecs)}
                 </div>
-                {system.rollbackVersion && <div>可回滚到：{system.rollbackVersion}</div>}
+                <div>
+                  <span>CPU</span>
+                  {system.cpuCores} 核
+                </div>
+                <div>
+                  <span>内存</span>
+                  {system.memKnown
+                    ? `${formatSize(system.memUsedBytes)} / ${formatSize(system.memTotalBytes)}`
+                    : '未知'}
+                </div>
+                <div>
+                  <span>落盘缓存 spool</span>
+                  {formatSize(system.spoolBytes)}
+                </div>
+                {system.rollbackVersion && (
+                  <div>
+                    <span>可回滚到</span>
+                    {system.rollbackVersion}
+                  </div>
+                )}
               </div>
             )}
+            {selected.online && !system && !systemError && <p className="muted agent-dash-loading">正在读取系统信息…</p>}
           </section>
 
-          <section className="settings-card">
-            <div className="settings-card-head">
-              <div className="settings-card-title">Agent 上的任务</div>
+          {/* 任务：运行中置顶高亮，状态徽标，操作悬停强调。 */}
+          <section className="agent-dash-panel">
+            <div className="agent-dash-panel-head">
+              <span className="agent-dash-panel-title">Agent 上的任务</span>
+              {jobs.length > 0 && <span className="muted">共 {jobs.length} 个</span>}
             </div>
-            {jobsError && <p style={{ color: '#c0392b' }}>{jobsError}</p>}
+            {jobsError && <div className="agent-dash-banner bad">{jobsError}</div>}
             {!jobsError && jobs.length === 0 && <p className="muted">这台 Agent 上还没有任务，去同步任务页推送一个。</p>}
-            {jobs.map((jr) => (
-              <div
-                key={jr.job.id}
-                style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px solid var(--border)' }}
-              >
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div>
-                    <strong>{jr.job.name || '未命名同步任务'}</strong>{' '}
-                    <span className="muted">
-                      {jr.running ? '运行中' : jr.lastRunAt ? (jr.lastRunOk ? '上次成功' : '上次失败') : '还没跑过'}
+            {sortedJobs.map((jr) => (
+              <div key={jr.job.id} className={`agent-dash-job${jr.running ? ' running' : ''}`}>
+                <div className="agent-dash-job-main">
+                  <div className="agent-dash-job-name">
+                    {jr.job.name || '未命名同步任务'}
+                    <span
+                      className={`agent-dash-badge ${
+                        jr.running ? 'running' : jr.lastRunAt ? (jr.lastRunOk ? 'ok' : 'bad') : 'never'
+                      }`}
+                    >
+                      {jr.running ? (
+                        <>
+                          <span className="agent-dash-pulse" />
+                          运行中
+                        </>
+                      ) : jr.lastRunAt ? (
+                        jr.lastRunOk ? (
+                          '上次成功'
+                        ) : (
+                          '上次失败'
+                        )
+                      ) : (
+                        '还没跑过'
+                      )}
                     </span>
                   </div>
-                  <div className="muted">
+                  <div className="agent-dash-job-meta">
                     上次运行 {formatTime(jr.lastRunAt)} · 下次 {jr.nextRunAt ? formatTime(jr.nextRunAt) : '手动'}
                     {jr.job.noSpool ? ' · 不落盘' : ''}
                   </div>
                 </div>
-                {jr.running ? (
-                  <button className="btn" onClick={() => void jobAction(jr.job.id, 'stop', jr.job.name)}>
-                    停止
-                  </button>
-                ) : (
-                  <button className="btn" onClick={() => void jobAction(jr.job.id, 'run', jr.job.name)}>
-                    立即运行
-                  </button>
-                )}
-                {confirmDeleteJob === jr.job.id ? (
-                  <>
-                    <span style={{ color: '#c0392b' }}>确认删除？</span>
-                    <button className="btn" onClick={() => void jobAction(jr.job.id, 'delete', jr.job.name)}>
-                      确认
+                <div className="agent-dash-job-actions">
+                  {jr.running ? (
+                    <button className="btn btn-sm" onClick={() => void jobAction(jr.job.id, 'stop', jr.job.name)}>
+                      停止
                     </button>
-                    <button className="btn" onClick={() => setConfirmDeleteJob(null)}>
-                      取消
+                  ) : (
+                    <button className="btn btn-sm" onClick={() => void jobAction(jr.job.id, 'run', jr.job.name)}>
+                      立即运行
                     </button>
-                  </>
-                ) : (
-                  <button className="btn" onClick={() => setConfirmDeleteJob(jr.job.id)}>
-                    删除
-                  </button>
-                )}
+                  )}
+                  {confirmDeleteJob === jr.job.id ? (
+                    <>
+                      <span className="agent-dash-confirm">确认删除？</span>
+                      <button className="btn btn-sm btn-danger" onClick={() => void jobAction(jr.job.id, 'delete', jr.job.name)}>
+                        确认
+                      </button>
+                      <button className="btn btn-sm" onClick={() => setConfirmDeleteJob(null)}>
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button className="btn btn-sm agent-dash-delete" onClick={() => setConfirmDeleteJob(jr.job.id)}>
+                      删除
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </section>
 
-          <section className="settings-card">
-            <div className="settings-card-head">
-              <div className="settings-card-title">测速</div>
-              <p className="settings-card-desc">
-                桌面 ↔ Agent 上下行各 50MB，加上 Agent 自己的公网下行（决定同步速度的是后者）。
-              </p>
-            </div>
-            <button className="btn-primary" disabled={!selected.online || speedBusy} onClick={() => void runSpeedTest()}>
-              {speedBusy ? '测速中…' : '开始测速'}
-            </button>
-            {speed && (
-              <div style={{ marginTop: 12, display: 'grid', gap: 6 }}>
-                <div>延迟：{speed.latencyMs} ms</div>
-                <div>
-                  下行（Agent → 桌面）：
-                  {speed.download ? `${speed.download.mbps.toFixed(1)} Mbps` : `失败：${speed.downloadError}`}
-                </div>
-                <div>
-                  上行（桌面 → Agent）：
-                  {speed.upload ? `${speed.upload.mbps.toFixed(1)} Mbps` : `失败：${speed.uploadError}`}
-                </div>
-                <div>
-                  Agent 公网下行：
-                  {speed.internet
-                    ? `${speed.internet.mbps.toFixed(1)} Mbps（源 ${speed.internet.source || '测速源'}）`
-                    : `失败：${speed.internetError}`}
-                </div>
-              </div>
-            )}
-          </section>
-
-          <section className="settings-card">
-            <div className="settings-card-head">
-              <div className="settings-card-title">更新 Agent</div>
-              <p className="settings-card-desc">
-                上传新版 Agent 二进制，Agent 校验架构与版本号后自动切换（有任务运行时会拒绝）。旧版保留，可回滚。
-              </p>
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <input
-                className="input"
-                style={{ flex: '2 1 280px' }}
-                placeholder="新版 zy-drive-agent 二进制路径"
-                value={updatePath}
-                onChange={(e) => setUpdatePath(e.target.value)}
-              />
-              <button className="btn" onClick={() => void pickBinary()}>
-                选择文件
+          {/* 次级区：测速与更新低频使用，默认折叠。 */}
+          <div className="agent-dash-secondary">
+            <section className="agent-dash-panel sub">
+              <button className="agent-dash-fold-head" onClick={() => setSpeedOpen((v) => !v)}>
+                <span className="agent-dash-panel-title">测速</span>
+                {speed?.internet && <span className="muted">公网下行 {speed.internet.mbps.toFixed(1)} Mbps</span>}
+                <span style={{ flex: 1 }} />
+                <span className="agent-dash-fold-arrow">{speedOpen ? '收起' : '展开'}</span>
               </button>
-              <input
-                className="input"
-                style={{ flex: '0 1 140px' }}
-                placeholder="版本号 x.y.z"
-                value={updateVersion}
-                onChange={(e) => setUpdateVersion(e.target.value)}
-              />
-              <button className="btn-primary" disabled={!selected.online || updateBusy} onClick={() => void doUpdate()}>
-                {updateBusy ? '更新中…' : '上传并更新'}
-              </button>
-              {system?.rollbackVersion && (
-                <button className="btn" disabled={!selected.online || updateBusy} onClick={() => void doRollback()}>
-                  回滚到 {system.rollbackVersion}
-                </button>
+              {speedOpen && (
+                <div className="agent-dash-fold-body">
+                  <p className="agent-dash-desc">
+                    桌面 ↔ Agent 上下行各 50MB，加上 Agent 自己的公网下行（决定同步速度的是后者）。
+                  </p>
+                  <button
+                    className="btn-primary"
+                    disabled={!selected.online || speedBusy}
+                    onClick={() => void runSpeedTest()}
+                  >
+                    {speedBusy ? '测速中…' : '开始测速'}
+                  </button>
+                  {speed && (
+                    <div className="agent-dash-speed-grid">
+                      <div className="agent-dash-speed">
+                        <div className="agent-dash-metric-label">延迟</div>
+                        <div className="agent-dash-speed-value">
+                          {speed.latencyMs}
+                          <span className="agent-dash-metric-unit">ms</span>
+                        </div>
+                      </div>
+                      <div className="agent-dash-speed">
+                        <div className="agent-dash-metric-label">下行 Agent → 桌面</div>
+                        <div className="agent-dash-speed-value">
+                          {speed.download ? (
+                            <>
+                              {speed.download.mbps.toFixed(1)}
+                              <span className="agent-dash-metric-unit">Mbps</span>
+                            </>
+                          ) : (
+                            <span className="agent-dash-speed-fail">失败：{speed.downloadError}</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="agent-dash-speed">
+                        <div className="agent-dash-metric-label">上行 桌面 → Agent</div>
+                        <div className="agent-dash-speed-value">
+                          {speed.upload ? (
+                            <>
+                              {speed.upload.mbps.toFixed(1)}
+                              <span className="agent-dash-metric-unit">Mbps</span>
+                            </>
+                          ) : (
+                            <span className="agent-dash-speed-fail">失败：{speed.uploadError}</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="agent-dash-speed hero">
+                        <div className="agent-dash-metric-label">Agent 公网下行</div>
+                        <div className="agent-dash-speed-value">
+                          {speed.internet ? (
+                            <>
+                              {speed.internet.mbps.toFixed(1)}
+                              <span className="agent-dash-metric-unit">Mbps</span>
+                            </>
+                          ) : (
+                            <span className="agent-dash-speed-fail">失败：{speed.internetError}</span>
+                          )}
+                        </div>
+                        {speed.internet?.source && <div className="muted">源 {speed.internet.source}</div>}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
-            </div>
-          </section>
+            </section>
+
+            <section className="agent-dash-panel sub">
+              <button className="agent-dash-fold-head" onClick={() => setUpdateOpen((v) => !v)}>
+                <span className="agent-dash-panel-title">更新 Agent</span>
+                {selectedOutdated && <span className="agent-dash-tag warn">有新版</span>}
+                <span style={{ flex: 1 }} />
+                <span className="agent-dash-fold-arrow">{updateOpen ? '收起' : '展开'}</span>
+              </button>
+              {updateOpen && (
+                <div className="agent-dash-fold-body">
+                  <p className="agent-dash-desc">
+                    上传新版 Agent 二进制，Agent 校验架构与版本号后自动切换（有任务运行时会拒绝）。旧版保留，可回滚。
+                  </p>
+                  <div className="agent-dash-update-row">
+                    <input
+                      className="input"
+                      style={{ flex: '2 1 240px' }}
+                      placeholder="新版 zy-drive-agent 二进制路径"
+                      value={updatePath}
+                      onChange={(e) => setUpdatePath(e.target.value)}
+                    />
+                    <button className="btn" onClick={() => void pickBinary()}>
+                      选择文件
+                    </button>
+                    <input
+                      className="input"
+                      style={{ flex: '0 1 130px' }}
+                      placeholder="版本号 x.y.z"
+                      value={updateVersion}
+                      onChange={(e) => setUpdateVersion(e.target.value)}
+                    />
+                    <button
+                      className="btn-primary"
+                      disabled={!selected.online || updateBusy}
+                      onClick={() => void doUpdate()}
+                    >
+                      {updateBusy ? '更新中…' : '上传并更新'}
+                    </button>
+                    {system?.rollbackVersion && (
+                      <button className="btn" disabled={!selected.online || updateBusy} onClick={() => void doRollback()}>
+                        回滚到 {system.rollbackVersion}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
         </>
       )}
     </div>

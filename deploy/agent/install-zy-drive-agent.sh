@@ -182,7 +182,9 @@ echo
 echo "安装完成（v0.34.0）。"
 echo "  二进制版本：$ver_out"
 if [ "$token" != "(已存在，未重新生成)" ]; then
-  echo "  API 令牌（只显示一次，存进密码管理器，不要贴进聊天）：$token"
+  echo "  API 令牌（这次新生成的，只显示一次；下一行就是令牌值，整行复制）："
+  echo "$token"
+  echo "  现在就存进密码管理器，不要贴进聊天。桌面里只填值，不要带 ZY_DRIVE_AGENT_TOKEN=。"
 else
   echo "  API 令牌：$token"
 fi
