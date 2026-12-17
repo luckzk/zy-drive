@@ -218,3 +218,43 @@ func TestAgentTestLogsRawError(t *testing.T) {
 		t.Fatalf("backend log must keep the raw agent-test error, got %q", buf.String())
 	}
 }
+
+// TestListAgentsStableOrder: the registry is a map, so ListAgents
+// must sort — default first, then creation order, ties by name
+// then ID — or the Dashboard cards reshuffle on every poll
+// (v0.72.71). The default here is NOT the first Agent added.
+func TestListAgentsStableOrder(t *testing.T) {
+	a := newTestApp(t)
+	base := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	add := func(id, name string, created time.Time) {
+		t.Helper()
+		ag := &domain.Agent{ID: id, Name: name, Address: "https://" + id + ".example.org", CreatedAt: created, UpdatedAt: created}
+		if err := a.AddAgent(ag); err != nil {
+			t.Fatalf("AddAgent(%s): %v", id, err)
+		}
+	}
+	add("ag-first", "first-added", base.Add(time.Hour)) // becomes default on add
+	add("ag-early", "early", base)
+	add("ag-tie-b", "tie", base.Add(2*time.Hour))
+	add("ag-tie-a", "tie", base.Add(2*time.Hour))
+	add("ag-aaa", "aaa", base.Add(2*time.Hour))
+	// Move the default to an Agent added later.
+	if err := a.SetDefaultAgent("ag-early"); err != nil {
+		t.Fatalf("SetDefaultAgent: %v", err)
+	}
+	want := []string{"ag-early", "ag-first", "ag-aaa", "ag-tie-a", "ag-tie-b"}
+	for run := 0; run < 20; run++ {
+		got := a.ListAgents()
+		if len(got) != len(want) {
+			t.Fatalf("run %d: want %d agents, got %d", run, len(want), len(got))
+		}
+		for i, id := range want {
+			if got[i].ID != id {
+				t.Fatalf("run %d position %d: want %s, got %s (full order %v)", run, i, id, got[i].ID, got)
+			}
+		}
+		if !got[0].Default {
+			t.Fatalf("run %d: first agent must be the default", run)
+		}
+	}
+}

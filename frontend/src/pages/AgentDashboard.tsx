@@ -222,7 +222,9 @@ export default function AgentDashboardPage({
                     width: 9,
                     height: 9,
                     borderRadius: '50%',
-                    background: card.online ? '#2fbf71' : '#c0392b',
+                    // 在线但带错误（如令牌不对，health 不需令牌
+                    // 所以探活照样绿）用橙点，别装一切正常。
+                    background: !card.online ? '#c0392b' : card.error ? '#e67e22' : '#2fbf71',
                     flexShrink: 0,
                   }}
                 />
@@ -235,10 +237,13 @@ export default function AgentDashboardPage({
                 {card.agent!.address}
               </p>
               {card.online ? (
-                <p style={{ margin: '6px 0 0' }}>
-                  版本 {card.version || '未知'} · 延迟 {card.latencyMs} ms
-                  {card.jobsKnown && ` · 运行中任务 ${card.runningCount}`}
-                </p>
+                <>
+                  <p style={{ margin: '6px 0 0' }}>
+                    版本 {card.version || '未知'} · 延迟 {card.latencyMs} ms
+                    {card.jobsKnown && ` · 运行中任务 ${card.runningCount}`}
+                  </p>
+                  {card.error && <p style={{ margin: '6px 0 0', color: '#c0392b' }}>{card.error}</p>}
+                </>
               ) : (
                 <p style={{ margin: '6px 0 0', color: '#c0392b' }}>{card.error || '离线'}</p>
               )}

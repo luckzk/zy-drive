@@ -57,9 +57,16 @@ func (a *App) AgentDashboardCards(ctx context.Context) []AgentCard {
 		}
 		card.Online = h.Online
 		card.Version = h.AgentVersion
+		// Health needs no token, so a wrong-token Agent still
+		// probes online; the authenticated /api/system is what
+		// exposes it. Surface that error on the card instead of
+		// letting it look all-normal until the detail is opened
+		// (v0.72.71). Online stays true: the process IS up.
 		if sys, err := c.System(ctx); err == nil {
 			card.RunningCount = sys.RunningCount
 			card.JobsKnown = true
+		} else {
+			card.Error = humanAgentError(ag, err)
 		}
 		cards = append(cards, card)
 	}
@@ -80,6 +87,16 @@ func (a *App) agentByID(id string) (*domain.Agent, error) {
 // error text after "status NNN: ").
 func humanAgentError(ag *domain.Agent, err error) string {
 	msg := err.Error()
+	// 401 first, before the inner-error extraction below: the
+	// auth middleware answers {"error":"unauthorized"}, and
+	// extracting that verbatim handed the frontend a bare
+	// "unauthorized", which its generic 401 branch mislabelled
+	// as an expired cloud-drive OAuth session (v0.72.71). The
+	// client error format is "agentapi: GET /api/system:
+	// status 401: {\"error\":\"unauthorized\"}".
+	if strings.Contains(msg, "status 401") || strings.Contains(msg, `"error":"unauthorized"`) || strings.Contains(msg, `"error": "unauthorized"`) {
+		return fmt.Sprintf("Agent「%s」拒绝了请求：令牌不对，去设置里核对", ag.Name)
+	}
 	if i := strings.Index(msg, `"error":"`); i >= 0 {
 		rest := msg[i+len(`"error":"`):]
 		if j := strings.Index(rest, `"`); j > 0 {
@@ -87,8 +104,6 @@ func humanAgentError(ag *domain.Agent, err error) string {
 		}
 	}
 	switch {
-	case strings.Contains(msg, "status 401"):
-		return fmt.Sprintf("Agent「%s」拒绝了请求：令牌不对，去设置里核对", ag.Name)
 	case strings.Contains(msg, "status 404"):
 		return fmt.Sprintf("Agent「%s」版本较旧，没有这个接口，请先更新 Agent", ag.Name)
 	case strings.Contains(msg, "connection refused"):
