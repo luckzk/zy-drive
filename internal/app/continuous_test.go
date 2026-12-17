@@ -22,6 +22,10 @@ type fakeDeltaProvider struct {
 	batches [][]domain.Node
 	errs    []error
 	calls   int
+	// byCursor answers Delta keyed by the cursor fed in
+	// (baseline-cursor mode: the same cursor re-reads the same
+	// batch until a round completes and advances it).
+	byCursor map[string]fakeDeltaAnswer
 	// prefix distinguishes one drive's cursors from another's
 	// (source-mount-change test); seen records every cursor
 	// this drive was fed.
@@ -66,6 +70,9 @@ func (f *fakeDeltaProvider) Delta(ctx context.Context, cursor string) ([]domain.
 	defer f.mu.Unlock()
 	f.calls++
 	f.seen = append(f.seen, cursor)
+	if ans, ok := f.byCursor[cursor]; ok {
+		return ans.changes, ans.newCursor, ans.err
+	}
 	if cursor == "" {
 		return nil, f.cursorPrefix() + "-1", nil
 	}
@@ -87,11 +94,14 @@ func (f *fakeDeltaProvider) Delta(ctx context.Context, cursor string) ([]domain.
 func shrinkContinuousTimers(t *testing.T) {
 	t.Helper()
 	oldPoll, oldDeb, oldRetry := continuousPollInterval, continuousDebounce, continuousRetryDelay
+	oldGrace := continuousRoundStartGrace
 	continuousPollInterval = 10 * time.Millisecond
 	continuousDebounce = 10 * time.Millisecond
 	continuousRetryDelay = 10 * time.Millisecond
+	continuousRoundStartGrace = 200 * time.Millisecond
 	t.Cleanup(func() {
 		continuousPollInterval, continuousDebounce, continuousRetryDelay = oldPoll, oldDeb, oldRetry
+		continuousRoundStartGrace = oldGrace
 	})
 }
 
@@ -493,5 +503,101 @@ func TestContinuousWatcherTriggerFailureRetries(t *testing.T) {
 			t.Fatalf("pending not cleared after successful retry: %+v", s)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// seedBaselineCursor gives the job a baseline carrying a
+// change cursor, as a completed round on a Delta source would
+// (v0.72.73).
+func seedBaselineCursor(t *testing.T, a *App, job *domain.SyncJob, cursor string) {
+	t.Helper()
+	if err := a.DB.SaveSyncBaseline(&cache.SyncBaselineRow{
+		JobID: job.ID, Fingerprint: a.jobFingerprint(job),
+		SrcJSON: "{}", DstJSON: "{}", ScannedAt: time.Now(),
+		DeltaCursor: cursor,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestContinuousWatcherBaselineCursor (v0.72.73): with a cursor
+// bound to the baseline, the watcher polls THAT cursor (never
+// advancing it), triggers one incremental for the batch, and
+// once the round completes and the baseline cursor moves, the
+// same batch is not retriggered.
+func TestContinuousWatcherBaselineCursor(t *testing.T) {
+	shrinkContinuousTimers(t)
+	a := newTestApp(t)
+	fake := &fakeDeltaProvider{byCursor: map[string]fakeDeltaAnswer{
+		"base-1": {changes: []domain.Node{{Name: "a.txt"}}, newCursor: "base-2"},
+		"base-2": {changes: nil, newCursor: "base-2"},
+	}}
+	job := installFakeDelta(t, a, fake)
+	seedBaselineCursor(t, a, job, "base-1")
+	var mu sync.Mutex
+	var triggers []bool
+	w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
+		mu.Lock()
+		triggers = append(triggers, incremental)
+		mu.Unlock()
+		// Simulate the round completing: the baseline cursor
+		// advances to the batch head.
+		seedBaselineCursor(t, a, j, "base-2")
+		return nil
+	}, func(string) bool { return false })
+	defer w.StopAll()
+	w.Reconcile([]*domain.SyncJob{job})
+	waitTriggers(t, &mu, &triggers, 1)
+	// Let several poll cycles pass: no retrigger of the same
+	// batch, pending cleared.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	if len(triggers) != 1 || !triggers[0] {
+		t.Fatalf("triggers = %v, want exactly one incremental", triggers)
+	}
+	mu.Unlock()
+	if _, seen := fake.snapshot(); len(seen) == 0 || seen[0] != "base-1" {
+		t.Fatalf("watcher fed cursors %v, want it to poll the baseline cursor base-1 first", seen)
+	}
+	state, ok, _ := a.DB.GetSyncWatchState(job.ID)
+	if !ok || state.Pending != 0 {
+		t.Fatalf("watch state = %+v ok=%v, want pending cleared", state, ok)
+	}
+}
+
+// TestContinuousWatcherBaselineCursorFailedBatch (v0.72.73): a
+// batch whose round does not complete (baseline cursor
+// unmoved) is not retriggered in a loop; it stays pending
+// until newer changes arrive.
+func TestContinuousWatcherBaselineCursorFailedBatch(t *testing.T) {
+	shrinkContinuousTimers(t)
+	a := newTestApp(t)
+	fake := &fakeDeltaProvider{byCursor: map[string]fakeDeltaAnswer{
+		"base-1": {changes: []domain.Node{{Name: "a.txt"}}, newCursor: "base-2"},
+	}}
+	job := installFakeDelta(t, a, fake)
+	seedBaselineCursor(t, a, job, "base-1")
+	var mu sync.Mutex
+	var triggers []bool
+	w := NewContinuousWatcher(a, func(j *domain.SyncJob, incremental bool) error {
+		mu.Lock()
+		triggers = append(triggers, incremental)
+		mu.Unlock()
+		// Round "ran" but did not complete: baseline cursor
+		// stays at base-1.
+		return nil
+	}, func(string) bool { return false })
+	defer w.StopAll()
+	w.Reconcile([]*domain.SyncJob{job})
+	waitTriggers(t, &mu, &triggers, 1)
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	if len(triggers) != 1 {
+		t.Fatalf("triggers = %v, want exactly one (failed batch must not spin)", triggers)
+	}
+	mu.Unlock()
+	state, ok, _ := a.DB.GetSyncWatchState(job.ID)
+	if !ok || state.Pending != 1 || !strings.Contains(state.LastError, "未完成") {
+		t.Fatalf("watch state = %+v ok=%v, want pending=1 with the incomplete-round error", state, ok)
 	}
 }

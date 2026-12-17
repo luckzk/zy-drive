@@ -66,6 +66,10 @@ type SyncSnapshotRow struct {
 	DstJSON     string
 	ScannedAt   time.Time
 	Outcome     string // "" | completed | failed | cancelled | interrupted
+	// DeltaCursor is the source change cursor captured before
+	// this round's source scan (v0.72.73 免重扫增量); completing
+	// the round binds it to the promoted baseline. "" = none.
+	DeltaCursor string
 }
 
 // SaveSyncSnapshot upserts a job's snapshot. A fingerprint
@@ -83,14 +87,14 @@ func (db *DB) SaveSyncSnapshot(row *SyncSnapshotRow) error {
 			return fmt.Errorf("cache: save snapshot clear done: %w", err)
 		}
 	}
-	_, err = db.SQL.Exec(`INSERT INTO sync_snapshots (job_id, fingerprint, plan_json, src_json, dst_json, scanned_at, outcome)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+	_, err = db.SQL.Exec(`INSERT INTO sync_snapshots (job_id, fingerprint, plan_json, src_json, dst_json, scanned_at, outcome, delta_cursor)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(job_id) DO UPDATE SET fingerprint=excluded.fingerprint,
 			plan_json=excluded.plan_json, src_json=excluded.src_json,
 			dst_json=excluded.dst_json, scanned_at=excluded.scanned_at,
-			outcome=excluded.outcome`,
+			outcome=excluded.outcome, delta_cursor=excluded.delta_cursor`,
 		row.JobID, row.Fingerprint, row.PlanJSON, row.SrcJSON, row.DstJSON,
-		row.ScannedAt.UTC().Format(time.RFC3339), row.Outcome)
+		row.ScannedAt.UTC().Format(time.RFC3339), row.Outcome, row.DeltaCursor)
 	if err != nil {
 		return fmt.Errorf("cache: save snapshot: %w", err)
 	}
@@ -101,9 +105,9 @@ func (db *DB) SaveSyncSnapshot(row *SyncSnapshotRow) error {
 func (db *DB) GetSyncSnapshot(jobID string) (*SyncSnapshotRow, bool, error) {
 	var r SyncSnapshotRow
 	var scanned string
-	err := db.SQL.QueryRow(`SELECT job_id, fingerprint, plan_json, src_json, dst_json, scanned_at, outcome
+	err := db.SQL.QueryRow(`SELECT job_id, fingerprint, plan_json, src_json, dst_json, scanned_at, outcome, delta_cursor
 		FROM sync_snapshots WHERE job_id = ?`, jobID).
-		Scan(&r.JobID, &r.Fingerprint, &r.PlanJSON, &r.SrcJSON, &r.DstJSON, &scanned, &r.Outcome)
+		Scan(&r.JobID, &r.Fingerprint, &r.PlanJSON, &r.SrcJSON, &r.DstJSON, &scanned, &r.Outcome, &r.DeltaCursor)
 	if err == sql.ErrNoRows {
 		return nil, false, nil
 	}
@@ -186,17 +190,24 @@ type SyncBaselineRow struct {
 	SrcJSON     string
 	DstJSON     string
 	ScannedAt   time.Time
+	// DeltaCursor is the source change cursor bound to this
+	// baseline (v0.72.73): captured before the scan that built
+	// SrcJSON, so every change after that moment is replayable
+	// from it and 增量同步 need not rescan the source. "" =
+	// legacy baseline / non-Delta source — rescan incremental
+	// captures one for next time.
+	DeltaCursor string
 }
 
 // SaveSyncBaseline upserts a job's completed-round baseline.
 func (db *DB) SaveSyncBaseline(row *SyncBaselineRow) error {
-	_, err := db.SQL.Exec(`INSERT INTO sync_incremental_baselines (job_id, fingerprint, src_json, dst_json, scanned_at)
-		VALUES (?, ?, ?, ?, ?)
+	_, err := db.SQL.Exec(`INSERT INTO sync_incremental_baselines (job_id, fingerprint, src_json, dst_json, scanned_at, delta_cursor)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(job_id) DO UPDATE SET fingerprint=excluded.fingerprint,
 			src_json=excluded.src_json, dst_json=excluded.dst_json,
-			scanned_at=excluded.scanned_at`,
+			scanned_at=excluded.scanned_at, delta_cursor=excluded.delta_cursor`,
 		row.JobID, row.Fingerprint, row.SrcJSON, row.DstJSON,
-		row.ScannedAt.UTC().Format(time.RFC3339))
+		row.ScannedAt.UTC().Format(time.RFC3339), row.DeltaCursor)
 	if err != nil {
 		return fmt.Errorf("cache: save baseline: %w", err)
 	}
@@ -207,9 +218,9 @@ func (db *DB) SaveSyncBaseline(row *SyncBaselineRow) error {
 func (db *DB) GetSyncBaseline(jobID string) (*SyncBaselineRow, bool, error) {
 	var r SyncBaselineRow
 	var scanned string
-	err := db.SQL.QueryRow(`SELECT job_id, fingerprint, src_json, dst_json, scanned_at
+	err := db.SQL.QueryRow(`SELECT job_id, fingerprint, src_json, dst_json, scanned_at, delta_cursor
 		FROM sync_incremental_baselines WHERE job_id = ?`, jobID).
-		Scan(&r.JobID, &r.Fingerprint, &r.SrcJSON, &r.DstJSON, &scanned)
+		Scan(&r.JobID, &r.Fingerprint, &r.SrcJSON, &r.DstJSON, &scanned, &r.DeltaCursor)
 	if err == sql.ErrNoRows {
 		return nil, false, nil
 	}

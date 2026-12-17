@@ -28,11 +28,17 @@ import (
 // and a fresh cursor, never to silent staleness.
 //
 // The watcher only decides WHEN to run: what runs is the same
-// incremental plan a manual 增量同步 click produces (source
-// rescan vs baseline, target per-item check), so a change the
-// cursor reports outside the job's source folder, or one the
-// job itself caused on a bidirectional target, costs one
-// no-op incremental check, not a wrong transfer.
+// incremental plan a manual 增量同步 click produces (change
+// feed applied to the baseline when a cursor is bound to it —
+// v0.72.73 免重扫 — else source rescan vs baseline; target
+// per-item check either way), so a change the cursor reports
+// outside the job's source folder, or one the job itself
+// caused on a bidirectional target, costs one no-op
+// incremental check, not a wrong transfer. Once the baseline
+// carries a cursor the watcher polls that cursor and never
+// advances it: only a completed round does, so watcher and
+// planner share one stream and no change is consumed before
+// a plan covered it.
 
 var (
 	// continuousPollInterval is how often Drive/OneDrive (no
@@ -48,6 +54,11 @@ var (
 	// continuousRetryDelay backs off after a watcher error
 	// (network, 429) before asking again.
 	continuousRetryDelay = 30 * time.Second
+	// continuousRoundStartGrace bounds how long the watcher
+	// waits for a triggered round to register as running (the
+	// Agent executor starts rounds on a goroutine) or advance
+	// the baseline cursor before judging it finished.
+	continuousRoundStartGrace = 10 * time.Second
 )
 
 // ContinuousTrigger starts one round for a job: incremental
@@ -216,11 +227,26 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *w
 		}
 	}
 	pending := state.Pending
+	// failedCursor remembers a change batch whose round did
+	// not complete (baseline cursor unmoved): the same batch
+	// must not retrigger in a loop — it retries when newer
+	// changes arrive (the retry resumes the round's snapshot)
+	// or the user runs the job manually, exactly the old
+	// behaviour where the watcher cursor had already advanced
+	// past a failed batch.
+	failedCursor := ""
 	// A batch persisted before a restart (or left by a source
 	// change) runs now, before waiting on the cursor: the
 	// cursor has already advanced past those changes, so
 	// waiting for the next change (Dropbox long-poll may wait
-	// indefinitely) would strand them.
+	// indefinitely) would strand them. With a baseline cursor
+	// bound (v0.72.73) the batch is still readable from the
+	// feed, so the loop below rediscovers it — no blind
+	// trigger needed.
+	if _, hasBaselineCursor := w.app.baselineDeltaCursor(job); hasBaselineCursor {
+		runFirst = false
+		pending = 0
+	}
 	if runFirst || pending > 0 {
 		batch := pending
 		if batch < 1 {
@@ -265,11 +291,32 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *w
 		if !ok {
 			return // source lost its cursor support; stop quietly
 		}
-		// Establish the cursor first: empty means "from now",
-		// no history replay — the baseline already covers the
-		// past, the cursor only has to catch the future.
-		if state.Cursor == "" {
-			_, cursor, err := ds.Delta(ctx, "")
+		// One cursor stream (v0.72.73): once the baseline
+		// carries a cursor, the watcher polls THAT cursor and
+		// never advances it — only a completed round does, via
+		// the snapshot it promotes. The watch-state cursor is
+		// only the pre-baseline bootstrap (and legacy rows).
+		// Re-read the stored job so a settings change that
+		// invalidates the baseline fingerprint drops us back
+		// to bootstrap instead of feeding a foreign cursor.
+		fresh := job
+		if w.app.DB != nil {
+			if j, err := w.app.DB.GetSyncJob(job.ID); err == nil && j != nil {
+				fresh = j
+			}
+		}
+		baselineCursor, baselineMode := w.app.baselineDeltaCursor(fresh)
+		cursor := state.Cursor
+		if baselineMode {
+			cursor = baselineCursor
+			state.Cursor = cursor
+		}
+		// Establish the bootstrap cursor first: empty means
+		// "from now", no history replay — the baseline already
+		// covers the past, the cursor only has to catch the
+		// future.
+		if cursor == "" {
+			_, established, err := ds.Delta(ctx, "")
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -280,13 +327,14 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *w
 				}
 				continue
 			}
-			state.Cursor = cursor
+			state.Cursor = established
+			cursor = established
 			w.noteCheck(state, e, pending, "")
 		}
 		// Wait for changes: Dropbox long-polls, the other two
 		// are polled on an interval.
 		if waiter, ok := p.(storage.DeltaWaiter); ok {
-			changed, err := waiter.WaitChanges(ctx, state.Cursor, continuousLongpollTimeout)
+			changed, err := waiter.WaitChanges(ctx, cursor, continuousLongpollTimeout)
 			if ctx.Err() != nil {
 				return
 			}
@@ -310,7 +358,7 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *w
 				return
 			}
 		}
-		changes, cursor, err := ds.Delta(ctx, state.Cursor)
+		changes, newCursor, err := ds.Delta(ctx, cursor)
 		if ctx.Err() != nil {
 			return
 		}
@@ -320,15 +368,38 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *w
 				// longer prove what changed. Fall back to one
 				// full round (both sides rescanned, baseline
 				// rebuilt) and a fresh cursor — never keep
-				// watching from a dead token.
+				// watching from a dead token. In baseline mode
+				// the dead cursor is the baseline's; if the
+				// full round does not complete, do not loop
+				// retriggering it — a manual run or a settings
+				// change re-arms the watcher.
+				if baselineMode && failedCursor == "invalid:"+cursor {
+					if !sleepCtx(ctx, continuousPollInterval) {
+						return
+					}
+					continue
+				}
 				w.logf("continuous: job %q change cursor invalid (%v), falling back to a full round", job.Name, err)
-				state.Cursor = ""
+				if !baselineMode {
+					state.Cursor = ""
+				}
 				if pending < 1 {
 					pending = 1 // the fallback round itself is the batch; keep it pending until triggered
 				}
 				w.noteCheck(state, e, pending, "变更令牌失效，已回退完整同步重建")
 				if !w.runBatch(ctx, job, e, state, pending, false) {
 					return
+				}
+				if baselineMode {
+					if !w.waitRoundDone(ctx, fresh, cursor) {
+						return
+					}
+					if now, ok := w.app.baselineDeltaCursor(fresh); !ok || now == cursor {
+						failedCursor = "invalid:" + cursor
+						w.noteError(state, e, pending, fmt.Errorf("变更令牌失效的完整同步未完成，等待手动重试"))
+						continue
+					}
+					failedCursor = ""
 				}
 				pending = 0
 				w.noteCheck(state, e, pending, "变更令牌失效，已回退完整同步重建")
@@ -340,42 +411,144 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *w
 			}
 			continue
 		}
-		if cursor != "" {
-			state.Cursor = cursor
+		if baselineMode {
+			// The feed is re-readable from the baseline cursor
+			// until a round completes, so pending is this
+			// batch's size, never a running total.
+			pending = len(changes)
+		} else {
+			if newCursor != "" {
+				state.Cursor = newCursor
+			}
+			pending += len(changes)
 		}
-		pending += len(changes)
-		w.noteCheck(state, e, pending, "")
+		// A failed batch keeps its error on the panel across
+		// polls until newer changes re-arm the watcher.
+		failNote := ""
+		if baselineMode && failedCursor != "" && failedCursor == batchMark(cursor, newCursor) && pending > 0 {
+			failNote = "增量轮次未完成，等待新变更或手动重试"
+		}
+		w.noteCheck(state, e, pending, failNote)
 		if pending == 0 {
 			continue
 		}
 		// Debounce: keep collecting until quiet, so a burst
-		// becomes one incremental round.
+		// becomes one incremental round. In baseline mode
+		// quiet means the feed's head cursor stopped moving;
+		// the batch itself is re-read from the baseline cursor
+		// each time (the planner will read it again — the
+		// watcher only decides when).
 		for {
 			if !sleepCtx(ctx, continuousDebounce) {
 				return
 			}
-			more, cursor, err := ds.Delta(ctx, state.Cursor)
+			if baselineMode {
+				more, head, err := ds.Delta(ctx, cursor)
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					break
+				}
+				pending = len(more)
+				w.noteCheck(state, e, pending, failNote)
+				if head == newCursor {
+					break
+				}
+				newCursor = head
+				continue
+			}
+			more, next, err := ds.Delta(ctx, state.Cursor)
 			if ctx.Err() != nil {
 				return
 			}
 			if err != nil || len(more) == 0 {
-				if cursor != "" {
-					state.Cursor = cursor
+				if next != "" {
+					state.Cursor = next
 				}
 				break
 			}
-			if cursor != "" {
-				state.Cursor = cursor
+			if next != "" {
+				state.Cursor = next
 			}
 			pending += len(more)
 			w.noteCheck(state, e, pending, "")
 		}
+		if pending == 0 {
+			continue
+		}
+		if baselineMode && failedCursor != "" && failedCursor == batchMark(cursor, newCursor) {
+			// This exact batch already failed to complete;
+			// wait for newer changes instead of spinning.
+			if !sleepCtx(ctx, continuousPollInterval) {
+				return
+			}
+			continue
+		}
 		if !w.runBatch(ctx, job, e, state, pending, true) {
 			return
+		}
+		if baselineMode {
+			if !w.waitRoundDone(ctx, fresh, cursor) {
+				return
+			}
+			if now, ok := w.app.baselineDeltaCursor(fresh); ok && now != cursor {
+				failedCursor = ""
+				pending = 0
+				w.noteCheck(state, e, pending, "")
+			} else {
+				failedCursor = batchMark(cursor, newCursor)
+				w.noteError(state, e, pending, fmt.Errorf("增量轮次未完成，等待新变更或手动重试"))
+			}
+			continue
 		}
 		pending = 0
 		w.noteCheck(state, e, pending, "")
 	}
+}
+
+// waitRoundDone blocks until no round is running for the job
+// (the watcher triggered one asynchronously and must see it
+// finish before judging whether the baseline cursor moved).
+// Returns false when the watcher stopped.
+// batchMark identifies one change batch for failed-batch
+// suppression; a provider returning an empty head cursor
+// still gets a stable mark from the cursor it was read at.
+func batchMark(cursor, newCursor string) string {
+	if newCursor != "" {
+		return newCursor
+	}
+	return "batch:" + cursor
+}
+
+// waitRoundDone waits for a triggered round to finish. The
+// desktop executor registers the round synchronously, the
+// Agent's on a goroutine — so first wait (bounded) for the
+// round to appear as running or for the baseline cursor to
+// advance (a fast no-op round may complete before it is ever
+// observed running), then wait for it to stop.
+func (w *ContinuousWatcher) waitRoundDone(ctx context.Context, job *domain.SyncJob, cursorBefore string) bool {
+	deadline := time.Now().Add(continuousRoundStartGrace)
+	for {
+		if now, ok := w.app.baselineDeltaCursor(job); ok && now != cursorBefore {
+			return true
+		}
+		if w.running != nil && w.running(job.ID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			return ctx.Err() == nil
+		}
+		if !sleepCtx(ctx, 100*time.Millisecond) {
+			return false
+		}
+	}
+	for w.running(job.ID) {
+		if !sleepCtx(ctx, 500*time.Millisecond) {
+			return false
+		}
+	}
+	return ctx.Err() == nil
 }
 
 // runBatch triggers one round for a pending batch, waiting

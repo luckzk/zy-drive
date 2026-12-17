@@ -7,9 +7,11 @@
 // 做法），免得被 .dialog-body 的滚动裁掉。allowCustom 时输入框
 // 里的自由值本身就是合法值（S3 区域、bucket 都允许自定义），
 // 不拦；否则只允许选列表里的值。
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
-export type SearchableOption = { value: string; label: string; keywords?: string; disabled?: boolean }
+// icon（v0.72.73）：选项可带图标（双栏选网盘时展示品牌图标），
+// 下拉行与输入框左侧（当前选中项）都展示；不传则与旧版一致。
+export type SearchableOption = { value: string; label: string; keywords?: string; disabled?: boolean; icon?: ReactNode }
 
 export default function SearchableSelect({
   value,
@@ -140,11 +142,17 @@ export default function SearchableSelect({
   }
 
   const exact = options.some((o) => o.value === text.trim() || (showLabel && o.label === text.trim()))
+  const selectedIcon = options.find((o) => o.value === value)?.icon
   return (
     <div className="combo">
+      {selectedIcon && (
+        <span className="combo-leading-icon" aria-hidden="true">
+          {selectedIcon}
+        </span>
+      )}
       <input
         ref={inputRef}
-        className="input"
+        className={`input${selectedIcon ? ' combo-input-icon' : ''}`}
         value={text}
         placeholder={placeholder}
         disabled={disabled}
@@ -216,8 +224,15 @@ export default function SearchableSelect({
               }}
               onMouseEnter={() => setActive(i)}
             >
-              {o.label}
-              {!showLabel && o.label !== o.value && <span className="muted"> · {o.value}</span>}
+              {o.icon && (
+                <span className="combo-item-icon" aria-hidden="true">
+                  {o.icon}
+                </span>
+              )}
+              <span className="combo-item-label">
+                {o.label}
+                {!showLabel && o.label !== o.value && <span className="muted"> · {o.value}</span>}
+              </span>
             </button>
           ))}
           {filtered.length === 0 && (

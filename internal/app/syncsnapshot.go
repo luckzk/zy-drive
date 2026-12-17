@@ -49,9 +49,18 @@ func (a *App) jobFingerprint(job *domain.SyncJob) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// saveSnapshot persists a fresh preview's snapshots+plan.
-// Best-effort: a save failure only loses the reuse shortcut.
-func (a *App) saveSnapshot(job *domain.SyncJob, srcSnap, dstSnap *sync.Snapshot, plan *sync.Plan) {
+// saveSnapshotCursor persists a fresh preview's
+// snapshots+plan plus the source change
+// cursor captured before the source scan (v0.72.73 免重扫增量):
+// completing this round binds the cursor to the baseline it
+// promotes, so the next incremental replays changes from it
+// instead of rescanning the source tree. The cursor must
+// predate the scan — changes landing mid-scan are then in
+// both the snapshot (maybe) and the change feed (certainly),
+// and the baseline diff dedupes the overlap; a cursor taken
+// after the scan could skip a mid-scan change the listing
+// never saw.
+func (a *App) saveSnapshotCursor(job *domain.SyncJob, srcSnap, dstSnap *sync.Snapshot, plan *sync.Plan, deltaCursor string) {
 	if a.DB == nil || job.ID == "" || plan == nil {
 		return
 	}
@@ -64,7 +73,7 @@ func (a *App) saveSnapshot(job *domain.SyncJob, srcSnap, dstSnap *sync.Snapshot,
 	_ = a.DB.SaveSyncSnapshot(&cache.SyncSnapshotRow{
 		JobID: job.ID, Fingerprint: a.jobFingerprint(job),
 		PlanJSON: string(planJSON), SrcJSON: string(srcJSON), DstJSON: string(dstJSON),
-		ScannedAt: time.Now().UTC(), Outcome: "",
+		ScannedAt: time.Now().UTC(), Outcome: "", DeltaCursor: deltaCursor,
 	})
 }
 

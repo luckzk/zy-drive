@@ -20,10 +20,14 @@ import (
 // Completing a round promotes its scan snapshot to a baseline
 // (source listing + post-round target listing, kept apart from
 // the unfinished-round snapshot so previews never advance
-// it). An incremental run rescans only the source, diffs it
-// against the baseline, and checks each planned item against
-// the live target with one Stat — the target tree is never
-// walked. Deletes follow the mode: copy never deletes;
+// it). An incremental run diffs source-now against the
+// baseline and checks each planned item against the live
+// target with one Stat — the target tree is never walked.
+// Source-now comes from the change feed when the source is a
+// Delta drive (Drive / OneDrive / Dropbox) with a cursor
+// bound to the baseline (v0.72.73 免重扫增量, syncdelta.go),
+// otherwise from rescanning only the source. Deletes follow
+// the mode: copy never deletes;
 // mirror/bidirectional delete what the baseline had and the
 // source no longer has — plus pending deletes an earlier round
 // held back (gate / switch off / recheck skip), which stay in
@@ -111,10 +115,24 @@ func (a *App) promoteBaseline(jobID string, executed *sync.Plan, skippedDeletes 
 	if err != nil {
 		return
 	}
+	// Bind the change cursor captured before this round's scan
+	// (v0.72.73). A snapshot without one (legacy round, capture
+	// failed) keeps the previous baseline's cursor when the
+	// settings fingerprint is unchanged: that cursor predates
+	// this scan, so replaying from it re-reports changes the
+	// new baseline already contains — the diff dedupes them —
+	// while dropping it would force a rescan incremental.
+	cursor := row.DeltaCursor
+	if cursor == "" {
+		if old, ok, err := a.DB.GetSyncBaseline(jobID); err == nil && ok &&
+			old.Fingerprint == row.Fingerprint {
+			cursor = old.DeltaCursor
+		}
+	}
 	_ = a.DB.SaveSyncBaseline(&cache.SyncBaselineRow{
 		JobID: jobID, Fingerprint: row.Fingerprint,
 		SrcJSON: row.SrcJSON, DstJSON: string(dstJSON),
-		ScannedAt: row.ScannedAt,
+		ScannedAt: row.ScannedAt, DeltaCursor: cursor,
 	})
 }
 
@@ -157,7 +175,7 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 		baseDst.Nodes = map[string]domain.Node{}
 	}
 
-	src, err := a.ProviderFor(job.SrcMount)
+	srcRaw, err := a.ProviderFor(job.SrcMount)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +183,7 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 	if err != nil {
 		return nil, err
 	}
-	src = a.withSearchIndex(job.SrcMount, src)
+	src := a.withSearchIndex(job.SrcMount, srcRaw)
 	if gate := a.jobGate(job.ID); gate != nil {
 		src = gatedProvider{Provider: src, gate: gate}
 		dst = gatedProvider{Provider: dst, gate: gate}
@@ -174,8 +192,33 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 		sync.SetScanConcurrency(st.SyncScanConcurrency)
 	}
 	age := time.Since(base.ScannedAt)
+
+	// 免重扫增量 (v0.72.73): a Delta source (Drive / OneDrive /
+	// Dropbox) with a cursor bound to the baseline replays the
+	// change feed onto the baseline listing instead of
+	// rescanning the source tree. handled=false means the
+	// Delta path declined for a stated reason (logged inside)
+	// and the rescan below is the safe way to not miss
+	// anything; a dead cursor is handled inside by falling
+	// back to a full round that rebuilds the baseline.
+	if ds, ok := deltaSourceOf(srcRaw); ok && base.DeltaCursor != "" {
+		plan, handled, err := a.deltaIncrementalPlan(ctx, job, ds, src, dst, base, &baseSrc, &baseDst, age, progress, logf)
+		if handled {
+			return plan, err
+		}
+	}
+
+	// Rescan flavour: legacy baseline without a cursor, a
+	// non-Delta source, or the Delta path declined. Capture a
+	// fresh cursor BEFORE the scan so completing this round
+	// binds it and the next incremental can skip the rescan.
+	cursorToSave := captureDeltaCursor(ctx, srcRaw)
 	if logf != nil {
-		logf(fmt.Sprintf("增量同步：只重新扫描源端，和 %s 前完成那轮的基线比对，目标端不全扫、逐项核对", formatSnapshotAge(age)))
+		if cursorToSave != "" && base.DeltaCursor == "" {
+			logf(fmt.Sprintf("增量同步（重扫源端）：基线还没有变更游标，这次只重新扫描源端和 %s 前完成那轮的基线比对，并捕获游标，下次增量免重扫；目标端不全扫、逐项核对", formatSnapshotAge(age)))
+		} else {
+			logf(fmt.Sprintf("增量同步（重扫源端）：只重新扫描源端，和 %s 前完成那轮的基线比对，目标端不全扫、逐项核对", formatSnapshotAge(age)))
+		}
 	}
 	var hook sync.ScanProgress
 	if progress != nil {
@@ -188,20 +231,22 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 	if progress != nil {
 		progress("comparing", 0, 0, "")
 	}
+	return a.buildIncrementalPlan(ctx, job, srcSnap, &baseSrc, &baseDst, dst, age, logf,
+		"增量同步（重扫源端）", cursorToSave)
+}
 
-	// Diff source-now against source-baseline. Compare's kinds
-	// read exactly right here: new = appeared since the round,
-	// modified = changed since, deleted = baseline had it and
-	// the source no longer does.
-	// This diff is SAME-side (source vs its own baseline), so
-	// modtimes and hashes are comparable even when the job's
-	// cross-side compare is size-only (the cross-disk default,
-	// v0.72.53): using job.Compare here would miss a same-size
-	// edit forever, because completing the incremental round
-	// promotes the new source listing to the baseline.
-	// CompareChecksum uses same-kind hashes when present and
-	// falls back to size+time otherwise.
-	changes := sync.Compare(srcSnap, &baseSrc, domain.CompareChecksum, job.Exclude)
+// buildIncrementalPlan is the shared tail of both incremental
+// flavours (v0.72.73): diff source-now against the baseline
+// source, Stat-check each planned item on the target (never a
+// target walk), propose deletes with recheck + safety gate,
+// re-propose held-back deletes, and persist this round's
+// snapshot with the cursor to bind on completion. The rescan
+// flavour passes a freshly scanned srcSnap; the Delta flavour
+// passes the baseline with the change feed applied — the plan
+// semantics from here on are identical, which is the point:
+// 免重扫 must never mean a different (weaker) plan.
+func (a *App) buildIncrementalPlan(ctx context.Context, job *domain.SyncJob, srcSnap, baseSrc, baseDst *sync.Snapshot, dst storage.Provider, age time.Duration, logf func(string), modeLabel, cursorToSave string) (*sync.Plan, error) {
+	changes := sync.Compare(srcSnap, baseSrc, domain.CompareChecksum, job.Exclude)
 	dstRooted := sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	plan := &sync.Plan{JobID: job.ID, Direction: job.Direction, Incremental: true}
 	skippedSame, skippedDelete := 0, 0
@@ -328,10 +373,10 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 			proposeDelete(path, "增量：上一轮暂挂/跳过的删除，目标端仍有、源端没有")
 		}
 	}
-	plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(&baseDst))
+	plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(baseDst))
 	sum := plan.Summary()
-	plan.IncrementalNote = fmt.Sprintf("增量同步：源端新增/改动 %d 项、待删除 %d 项，未变化 %d 项（基线为 %s 前完成的那轮）",
-		sum.ToUpload+sum.ToUpdate, sum.ToDelete, plan.SameCount, formatSnapshotAge(age))
+	plan.IncrementalNote = fmt.Sprintf("%s：源端新增/改动 %d 项、待删除 %d 项，未变化 %d 项（基线为 %s 前完成的那轮）",
+		modeLabel, sum.ToUpload+sum.ToUpdate, sum.ToDelete, plan.SameCount, formatSnapshotAge(age))
 	if logf != nil {
 		logf(plan.IncrementalNote)
 		if skippedSame > 0 {
@@ -342,7 +387,9 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 		}
 	}
 	// This round's snapshot: source-now + baseline target (the
-	// promotion on completion applies the plan items to it).
-	a.saveSnapshot(job, srcSnap, &baseDst, plan)
+	// promotion on completion applies the plan items to it),
+	// plus the change cursor this round consumed/captured so
+	// completion binds it to the new baseline.
+	a.saveSnapshotCursor(job, srcSnap, baseDst, plan, cursorToSave)
 	return plan, nil
 }

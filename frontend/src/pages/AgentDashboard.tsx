@@ -281,7 +281,7 @@ export default function AgentDashboardPage({
             <div className="agent-dash-metrics">
               <div className="agent-dash-metric">
                 <div className="agent-dash-metric-label">版本</div>
-                <div className="agent-dash-metric-value">
+                <div className="agent-dash-metric-value version">
                   {selected.version || system?.agentVersion || '未知'}
                   {selectedOutdated && <span className="agent-dash-tag warn">可更新</span>}
                 </div>
@@ -442,7 +442,7 @@ export default function AgentDashboardPage({
                     桌面 ↔ Agent 上下行各 50MB，加上 Agent 自己的公网下行（决定同步速度的是后者）。
                   </p>
                   <button
-                    className="btn-primary"
+                    className="btn-primary agent-dash-action-btn"
                     disabled={!selected.online || speedBusy}
                     onClick={() => void runSpeedTest()}
                   >
@@ -523,7 +523,7 @@ export default function AgentDashboardPage({
                       value={updatePath}
                       onChange={(e) => setUpdatePath(e.target.value)}
                     />
-                    <button className="btn" onClick={() => void pickBinary()}>
+                    <button className="btn agent-dash-action-btn" onClick={() => void pickBinary()}>
                       选择文件
                     </button>
                     <input
@@ -534,14 +534,14 @@ export default function AgentDashboardPage({
                       onChange={(e) => setUpdateVersion(e.target.value)}
                     />
                     <button
-                      className="btn-primary"
+                      className="btn-primary agent-dash-action-btn"
                       disabled={!selected.online || updateBusy}
                       onClick={() => void doUpdate()}
                     >
                       {updateBusy ? '更新中…' : '上传并更新'}
                     </button>
                     {system?.rollbackVersion && (
-                      <button className="btn" disabled={!selected.online || updateBusy} onClick={() => void doRollback()}>
+                      <button className="btn agent-dash-action-btn" disabled={!selected.online || updateBusy} onClick={() => void doRollback()}>
                         回滚到 {system.rollbackVersion}
                       </button>
                     )}
