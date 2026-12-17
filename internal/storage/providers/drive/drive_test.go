@@ -550,6 +550,47 @@ func newTestProvider(t *testing.T) (*Provider, *httptest.Server) {
 	return p, srv
 }
 
+// TestDriveUploadChunkAndTransport (v0.72.72): 32 MiB chunks
+// (256 KiB multiple, as Drive resumable requires) and an
+// HTTP/1.1 multi-connection upload client, so concurrent uploads
+// do not multiplex over one HTTP/2 connection.
+func TestDriveUploadChunkAndTransport(t *testing.T) {
+	if chunkSize != 32<<20 {
+		t.Fatalf("chunkSize = %d, want 32 MiB", chunkSize)
+	}
+	if chunkSize%(256<<10) != 0 {
+		t.Fatalf("chunkSize %d is not a multiple of 256 KiB", chunkSize)
+	}
+	p, srv := newTestProvider(t)
+	defer srv.Close()
+	if p.Caps().MinPartSize != chunkSize {
+		t.Fatalf("Caps MinPartSize = %d, want chunkSize %d", p.Caps().MinPartSize, chunkSize)
+	}
+	if p.uploadClient == nil || p.uploadClient.HTTP.Timeout != 0 {
+		t.Fatalf("uploadClient must exist with no total timeout: %+v", p.uploadClient)
+	}
+	at, ok := p.uploadClient.HTTP.Transport.(authTransport)
+	if !ok {
+		t.Fatalf("upload transport = %T, want authTransport", p.uploadClient.HTTP.Transport)
+	}
+	ht, ok := at.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("upload base transport = %T, want *http.Transport clone", at.base)
+	}
+	if ht.ForceAttemptHTTP2 {
+		t.Fatal("upload transport must not force HTTP/2")
+	}
+	if ht.TLSNextProto == nil || len(ht.TLSNextProto) != 0 {
+		t.Fatal("upload transport TLSNextProto must be empty (h2 disabled)")
+	}
+	if ht.MaxConnsPerHost != 16 || ht.MaxIdleConnsPerHost != 16 {
+		t.Fatalf("per-host limits = %d/%d, want 16/16", ht.MaxConnsPerHost, ht.MaxIdleConnsPerHost)
+	}
+	if ht.Proxy == nil || ht.DialContext == nil {
+		t.Fatal("cloned upload transport must keep proxy func and dialer")
+	}
+}
+
 func TestDriveContractAgainstMock(t *testing.T) {
 	p, srv := newTestProvider(t)
 	defer srv.Close()

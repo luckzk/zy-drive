@@ -2826,7 +2826,7 @@ export default function SettingsPage({
                 onChange={(e) => setFormToken(e.target.value)}
                 placeholder="留空 = 不改已保存的令牌"
               />
-              <div className="hint">推送任务、立即同步、拉运行记录都要用它。令牌存在本机、加密保存；服务器上改了令牌后，这里也要改成一样的。任务配置和凭证会自动推过去，不用导文件。</div>
+              <div className="hint">只填令牌值，不要带 ZY_DRIVE_AGENT_TOKEN=。推送任务、立即同步、拉运行记录都要用它。令牌存在本机、加密保存；服务器上改了令牌后，这里也要改成一样的。任务配置和凭证会自动推过去，不用导文件。</div>
             </div>
             {agentFormError && <div className="error-box">{agentFormError}</div>}
             <div className="dialog-actions">

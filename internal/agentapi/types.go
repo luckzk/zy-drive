@@ -260,9 +260,30 @@ type JobProgress struct {
 // is the source of truth for how a run ended: a terminal status
 // forces Running/Paused/gate off, maps Phase to the terminal
 // phase, and fills EndedAt (and LastError) from the record.
-// A still-running record leaves the detail untouched.
+// A pending/running record means the run is genuinely live:
+// startup cleanup (MarkInterruptedRuns) rewrites leftover
+// running rows to interrupted before either process serves, so
+// a running row cannot be a crash leftover. Callers force
+// Running=false on a persisted detail before reconciling (they
+// cannot tell live from stale on their own), so reconcile must
+// restore it — otherwise a just-started run's detail reads
+// running=false + phase "scanning" and the panel shows 已中断
+// until the next live-progress poll lands (v0.72.72).
 func (p *JobProgress) ReconcileWithRun(run *domain.Run) {
 	if p == nil || run == nil {
+		return
+	}
+	if run.Status == domain.RunPending || run.Status == domain.RunRunning {
+		p.Running = true
+		switch p.Phase {
+		case "scanning", "comparing", "transferring", "waiting-confirm":
+			// Live phase stands.
+		default:
+			p.Phase = "scanning"
+		}
+		if p.StartedAt.IsZero() {
+			p.StartedAt = run.StartedAt
+		}
 		return
 	}
 	var phase string
@@ -276,7 +297,7 @@ func (p *JobProgress) ReconcileWithRun(run *domain.Run) {
 	case domain.RunInterrupted:
 		phase = "interrupted"
 	default:
-		return // pending/running: live detail stands
+		return
 	}
 	p.Running = false
 	p.Paused = false

@@ -32,8 +32,17 @@ import Segmented from '../components/Segmented'
 // 桌面任务行（Agent 任务跑完桌面行不会自己更新，曾显示
 // 「还没跑过」）。有成功显示上次成功时间；没成功过显示
 // 上次运行；都没才还没跑过。
+// mergedSuccessAt: 合并后的最近成功时间——执行端进度
+// （Agent 任务的运行真相在 Agent）优先，桌面任务行兜底。
+// 卡片文案与增量同步按钮显隐共用这一口径（v0.72.72 修：
+// 按钮曾只看桌面 job.lastRunOk，Agent 上跑成功的任务桌面行
+// 不更新，按钮不出现）。
+function mergedSuccessAt(job: SyncJob, p?: JobProgress): string | undefined {
+  return p?.lastSuccessAt ?? job.lastSuccessAt ?? (p?.lastRunOk ? p.lastRunAt : job.lastRunOk ? job.lastRunAt : undefined)
+}
+
 function lastRunLabel(job: SyncJob, p?: JobProgress): string {
-  const success = p?.lastSuccessAt ?? job.lastSuccessAt ?? (p?.lastRunOk ? p.lastRunAt : job.lastRunOk ? job.lastRunAt : undefined)
+  const success = mergedSuccessAt(job, p)
   if (success) return `上次成功 ${formatTime(success)}`
   const last = p?.lastRunAt ?? job.lastRunAt
   if (last) return `上次 ${formatTime(last)}${(p?.lastRunAt ? p.lastRunOk : job.lastRunOk) ? '成功' : '未成功'}`
@@ -2058,9 +2067,12 @@ function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
     (sum, it) => (it.action === 'upload' || it.action === 'update' || it.action === 'conflict' ? sum + (it.size || 0) : sum),
     0,
   )
+  // 刚启动的运行详情可能还没落盘（v0.72.72）：运行记录已是
+  // running/pending 时按正在扫描展示，不能落到 failed/已中断。
+  const live = run.status === 'running' || run.status === 'pending'
   return {
     jobId: job.id,
-    running: false,
+    running: live,
     runId: run.id,
     startedAt: run.startedAt,
     endedAt: run.endedAt ?? undefined,
@@ -2068,7 +2080,7 @@ function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
     total: items.length,
     bytesDone: run.status === 'completed' ? transferred : 0,
     totalBytes: transferred,
-    phase: run.status === 'completed' ? 'done' : run.status === 'cancelled' ? 'cancelled' : run.status === 'interrupted' ? 'interrupted' : 'failed',
+    phase: live ? 'scanning' : run.status === 'completed' ? 'done' : run.status === 'cancelled' ? 'cancelled' : run.status === 'interrupted' ? 'interrupted' : 'failed',
     toUpload: run.plan?.toUpload ?? 0,
     toUpdate: run.plan?.toUpdate ?? 0,
     toDelete: run.plan?.toDelete ?? 0,
@@ -2086,7 +2098,7 @@ function synthesizeDetail(job: SyncJob, r: RunResponse): JobProgress {
     failed: items.filter((it) => it.error).length,
     lastError: run.error || undefined,
     failedItems: items.filter((it) => it.error).map((it) => ({ path: it.path, action: it.action, error: it.error as string })),
-    log: [{ at: run.startedAt, text: '这次运行在详情持久化之前，没有保存完整日志；以上为运行记录汇总。' }],
+    log: [{ at: run.startedAt, text: live ? '任务刚开始，正在扫描…' : '这次运行在详情持久化之前，没有保存完整日志；以上为运行记录汇总。' }],
   }
 }
 
@@ -2340,7 +2352,9 @@ export default function SyncJobsPage({
         next[i] = saved
         return next
       }
-      return [...prev, saved]
+      // 新任务插到最前（v0.72.72）：后端列表是创建时间倒序，
+      // append 会让刚创建的任务沉在最下面直到刷新页面。
+      return [saved, ...prev]
     })
     setCreating(false)
     setExpandedId(null)
@@ -2356,7 +2370,8 @@ export default function SyncJobsPage({
   // notice says how many were created (they are created only —
   // the user runs each from the list).
   const afterBatchSaved = (created: SyncJob[]) => {
-    setJobs((prev) => [...prev, ...created])
+    // 同 afterSaved：整批新任务插到最前，批内保持创建顺序。
+    setJobs((prev) => [...created, ...prev])
     setCreating(false)
     setExpandedId(null)
     onToast?.(`已创建 ${created.length} 个任务，只创建、没有运行，请在列表里逐个确认后再开始同步。`)
@@ -3047,7 +3062,7 @@ export default function SyncJobsPage({
                       {job.continuous ? '停止持续同步' : '开启持续同步'}
                     </button>
                   )}
-                  {job.lastRunOk && !isJobRunning(job) && (
+                  {mergedSuccessAt(job, agentProgress[job.id]) && !isJobRunning(job) && (
                     <button
                       className="btn btn-sm"
                       onClick={() => void runIncremental(job)}

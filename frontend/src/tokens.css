@@ -2102,6 +2102,29 @@ button.music-cover-mini { cursor: pointer; }
    已选路径独立一行绿边回显框，一眼看到任务将用哪条路径。 */
 .pane-head { display: flex; gap: 8px; align-items: center; }
 .pane-head-label { display: flex; align-items: center; gap: 6px; font-size: 15px; flex: none; }
+/* 网盘说明悬停浮层（v0.72.72）：栏头问号 hover/聚焦展示当前
+   网盘的同步限制（lib/providerNotes）。浮层右对齐向左展开，
+   避免目标栏靠右时被弹窗 overflow 裁掉；pointer-events none
+   不挡下面列表的点击。 */
+.provider-note {
+  position: relative; flex: none; display: inline-flex;
+  color: var(--ink-secondary); cursor: help; outline: none;
+}
+.provider-note:hover, .provider-note:focus-visible { color: var(--ink); }
+.provider-note-tip {
+  position: absolute; right: 0; top: calc(100% + 8px); z-index: 30;
+  width: min(300px, 80vw); padding: 10px 12px;
+  background: var(--paper); color: var(--ink);
+  border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
+  font-size: 13px; line-height: 1.55; text-align: left;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity 150ms var(--ease), visibility 150ms var(--ease);
+}
+.provider-note:hover .provider-note-tip,
+.provider-note:focus-visible .provider-note-tip { opacity: 1; visibility: visible; }
+.provider-note-title { display: block; font-size: 14px; margin-bottom: 4px; }
+.provider-note-line { display: block; color: var(--ink-secondary); }
 .pane-selected-path {
   margin: 10px 0 0; padding: 8px 10px; font-size: 13px;
   background: var(--selected); border-left: 3px solid var(--brand);
@@ -2433,3 +2456,172 @@ button.music-cover-mini { cursor: pointer; }
 .run-anim-text { min-width: 0; }
 .run-anim-phase { font-size: 17px; color: var(--ink); }
 .run-anim-sub { margin-top: 4px; font-size: 13px; color: var(--ink-secondary); word-break: break-all; }
+
+/* ---- Agent 管理 Dashboard 层级（v0.72.72）----
+   之前整页等权重长条：卡片、系统、任务、测速、更新全是
+   settings-card 同款。现分四层：选择器卡片（紧凑）→ 选中
+   Agent 状态主角区（大指标）→ 任务面板 → 测速/更新折叠
+   次级区。颜色只用现有 tokens。 */
+.agent-dash-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.agent-dash-head h1 { margin: 0; }
+.agent-dash-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+.agent-dash-dot.on { background: #2fbf71; }
+.agent-dash-dot.warn { background: #e67e22; }
+.agent-dash-dot.off { background: var(--danger); }
+.agent-dash-tag {
+  font-size: 12px; line-height: 18px; padding: 0 7px; border-radius: 999px;
+  background: var(--card); color: var(--ink-secondary); border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.agent-dash-tag.warn { background: rgba(230, 126, 34, 0.12); color: var(--amber); border-color: transparent; }
+
+/* 选择器卡片 */
+.agent-dash-cards {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px; margin-bottom: 16px;
+}
+.agent-dash-card {
+  background: var(--paper); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; cursor: pointer; opacity: 0.78;
+  transition: opacity 200ms var(--ease), border-color 200ms var(--ease), background-color 200ms var(--ease);
+}
+.agent-dash-card:hover { opacity: 1; background: var(--card); }
+.agent-dash-card.selected {
+  opacity: 1; background: var(--selected);
+  border: 2px solid var(--brand); padding: 13px 15px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.07);
+}
+.agent-dash-card-top { display: flex; align-items: center; gap: 8px; }
+.agent-dash-card-name { font-size: 16px; font-weight: 600; }
+.agent-dash-card-addr {
+  margin-top: 4px; font-size: 13px; color: var(--ink-secondary); word-break: break-all;
+}
+.agent-dash-card-meta { margin-top: 8px; font-size: 13px; color: var(--ink-secondary); }
+.agent-dash-card-meta.bad { color: var(--danger); }
+.agent-dash-card-error {
+  margin-top: 8px; font-size: 13px; border-radius: 8px; padding: 6px 9px; word-break: break-all;
+}
+.agent-dash-card-error.warn { background: rgba(230, 126, 34, 0.12); color: var(--amber); }
+.agent-dash-card-error.bad { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+
+/* 主角区 */
+.agent-dash-hero {
+  background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--brand);
+  border-radius: var(--radius); padding: 20px; margin-bottom: 16px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+.agent-dash-hero-id { display: flex; align-items: center; gap: 14px; }
+.agent-dash-hero-names { min-width: 0; }
+.agent-dash-hero-name {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 22px; font-weight: 600; line-height: 30px;
+}
+.agent-dash-hero-addr { font-size: 13px; color: var(--ink-secondary); word-break: break-all; }
+.agent-dash-status {
+  display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
+  font-size: 14px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--paper);
+}
+.agent-dash-status.on { color: #1d9d5f; border-color: rgba(47, 191, 113, 0.45); }
+.agent-dash-status.warn { color: var(--amber); border-color: rgba(230, 126, 34, 0.5); }
+.agent-dash-status.off { color: var(--danger); border-color: rgba(239, 68, 68, 0.45); }
+.agent-dash-banner {
+  margin-top: 14px; font-size: 14px; border-radius: 10px; padding: 9px 12px; word-break: break-all;
+}
+.agent-dash-banner.warn { background: rgba(230, 126, 34, 0.12); color: var(--amber); }
+.agent-dash-banner.bad { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+.agent-dash-metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px; margin-top: 18px;
+}
+.agent-dash-metric {
+  background: var(--paper); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+}
+.agent-dash-metric-label { font-size: 12px; color: var(--ink-secondary); margin-bottom: 4px; }
+.agent-dash-metric-value {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 26px; font-weight: 600; line-height: 34px; font-variant-numeric: tabular-nums;
+}
+.agent-dash-metric-unit { font-size: 13px; font-weight: 400; color: var(--ink-secondary); }
+.agent-dash-diskbar {
+  margin-top: 8px; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden;
+}
+.agent-dash-diskbar span { display: block; height: 100%; border-radius: 999px; background: var(--brand); }
+.agent-dash-diskbar span.low { background: var(--danger); }
+.agent-dash-sysgrid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 6px 20px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.agent-dash-sysgrid span { color: var(--ink-secondary); margin-right: 8px; }
+.agent-dash-loading { margin: 16px 0 0; font-size: 13px; }
+
+/* 任务面板 */
+.agent-dash-panel {
+  background: var(--paper); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 20px; margin-bottom: 16px;
+}
+.agent-dash-panel-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.agent-dash-panel-title { font-size: 16px; font-weight: 600; }
+.agent-dash-job {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 10px; margin: 0 -10px; border-bottom: 1px solid var(--border); border-radius: 10px;
+}
+.agent-dash-job:last-child { border-bottom: none; }
+.agent-dash-job.running { background: var(--selected); border-bottom-color: transparent; }
+.agent-dash-job-main { flex: 1; min-width: 0; }
+.agent-dash-job-name {
+  display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+  font-size: 15px; font-weight: 600;
+}
+.agent-dash-job-meta { margin-top: 3px; font-size: 13px; color: var(--ink-secondary); }
+.agent-dash-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 400; line-height: 20px; padding: 0 9px; border-radius: 999px;
+}
+.agent-dash-badge.ok { background: rgba(47, 191, 113, 0.14); color: #1d9d5f; }
+.agent-dash-badge.bad { background: rgba(239, 68, 68, 0.12); color: var(--danger); }
+.agent-dash-badge.never { background: var(--card); color: var(--ink-secondary); }
+.agent-dash-badge.running { background: rgba(47, 191, 113, 0.16); color: #1d9d5f; }
+.agent-dash-pulse {
+  width: 7px; height: 7px; border-radius: 50%; background: #2fbf71;
+  animation: agent-dash-pulse 1.2s ease-in-out infinite;
+}
+@keyframes agent-dash-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) { .agent-dash-pulse { animation: none; } }
+.agent-dash-job-actions {
+  display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  opacity: 0.55; transition: opacity 200ms var(--ease);
+}
+.agent-dash-job:hover .agent-dash-job-actions,
+.agent-dash-job.running .agent-dash-job-actions { opacity: 1; }
+.agent-dash-delete { border-color: transparent; color: var(--ink-secondary); }
+.agent-dash-delete:hover { color: var(--danger); border-color: var(--border); }
+.agent-dash-confirm { font-size: 13px; color: var(--danger); white-space: nowrap; }
+
+/* 次级区：测速/更新折叠 */
+.agent-dash-secondary { display: grid; gap: 12px; }
+.agent-dash-panel.sub { padding: 0; margin-bottom: 0; background: transparent; }
+.agent-dash-fold-head {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 13px 20px; border: none; background: transparent; color: var(--ink);
+  font-family: inherit; cursor: pointer; text-align: left; border-radius: var(--radius);
+}
+.agent-dash-fold-head:hover { background: var(--card); }
+.agent-dash-fold-head .agent-dash-panel-title { font-size: 15px; }
+.agent-dash-fold-arrow { font-size: 13px; color: var(--ink-secondary); }
+.agent-dash-fold-body { padding: 2px 20px 18px; }
+.agent-dash-desc { margin: 0 0 12px; font-size: 13px; color: var(--ink-secondary); }
+.agent-dash-speed-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px; margin-top: 14px;
+}
+.agent-dash-speed {
+  background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+}
+.agent-dash-speed.hero { background: var(--selected); border-color: rgba(47, 191, 113, 0.45); }
+.agent-dash-speed-value {
+  font-size: 24px; font-weight: 600; line-height: 32px; font-variant-numeric: tabular-nums;
+}
+.agent-dash-speed-fail { font-size: 13px; font-weight: 400; color: var(--danger); word-break: break-all; }
+.agent-dash-update-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

@@ -34,7 +34,7 @@ Facebook、Instagram 将来以只读驱动接入，写能力全关，界面自�
 - Google Drive（`internal/storage/providers/drive/`）：Drive API v3
   HTTP，ID 制；path→ID 映射在驱动内（内存缓存，Mkdir/Rename/
   Delete/Upload 时失效）；`files.list` 分页，multipart 小文件、
-  resumable 大文件（8 MiB），Google Docs 类 `files.export`
+  resumable 大文件（32 MiB），Google Docs 类 `files.export`
   转 docx/xlsx/pptx/png，删除进回收站，`changes.list` 增量。
   契约测试：`drive_test.go` 的 mock HTTP 服务器。
 - 本地文件夹（`internal/storage/providers/local/`）：`local://`

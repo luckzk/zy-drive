@@ -16,7 +16,7 @@
 //     exports them (docx/xlsx/pptx) via files.export.
 //   - Delete moves to trash (files.update trashed=true); Caps
 //     DeleteToTrash is true.
-//   - Upload: multipart for small files, resumable session (8 MiB
+//   - Upload: multipart for small files, resumable session (32 MiB
 //     chunks) for large or unknown-size files.
 //   - Delta: changes.list with a startPageToken.
 package drive
@@ -24,6 +24,7 @@ package drive
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -57,7 +58,21 @@ const (
 	// ("<="): a file of exactly 5 MiB takes the plain path, like
 	// S3's and Drime's exactly-5 MiB files (see R8).
 	multipartLimit = 5 << 20
-	chunkSize      = 8 << 20
+	// chunkSize is the resumable-upload chunk (v0.72.72: 8→32 MiB).
+	// Drive requires every chunk except the last to be a multiple
+	// of 256 KiB; 32 MiB is. Larger chunks mean fewer PUT-and-wait
+	// round trips per file — measured on s22871 (Drime→Drive,
+	// 4-way concurrency) downloads were queueing behind uploads
+	// at ~16 MB/s average. Memory: the seekable/resume path
+	// streams each part (no whole-chunk buffer); the streaming
+	// path buffers one chunk per concurrent file from a pool
+	// (32 MiB × concurrency — 128 MiB at the default 4, 512 MiB
+	// at the max 16, which is why the default stays 4).
+	// Persisted resume sessions record PartSize, so sessions
+	// created at 8 MiB fail validStoredSession after this change
+	// and restart from zero — accepted, they are at most one
+	// in-flight file each.
+	chunkSize = 32 << 20
 )
 
 var exportMimes = map[string]string{
@@ -84,8 +99,18 @@ type Provider struct {
 	// download ran on the same 120s client). Cancellation comes
 	// from ctx.
 	downloadClient *shttp.Client
-	mountID        string       // "" while the mount is unsaved; keys resume sessions
-	store          upload.Store // nil = resume disabled (fresh session, no persistence)
+	// uploadClient serves only resumable-session chunk PUTs
+	// (v0.72.72): HTTP/1.1 on a cloned transport so concurrent
+	// file uploads get parallel TCP connections instead of
+	// multiplexing over one HTTP/2 connection (measured: 4
+	// concurrent uploads shared a single TCP connection to
+	// Google, capping throughput well under the link). No total
+	// timeout, like downloadClient: a 32 MiB chunk on a slow
+	// link legitimately outlives the API client's 120s.
+	// Cancellation comes from ctx.
+	uploadClient *shttp.Client
+	mountID      string       // "" while the mount is unsaved; keys resume sessions
+	store        upload.Store // nil = resume disabled (fresh session, no persistence)
 
 	mu    sync.Mutex
 	idMap map[string]string // display path ("/a/b") -> file ID
@@ -222,7 +247,35 @@ func newWithBases(cfg storage.Config, apiBase, uploadBase string) (*Provider, er
 	p.downloadClient.HTTP.Timeout = 0
 	p.downloadClient.HTTP.Transport = authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts}
 	p.downloadClient.OnAuthExpired = p.client.OnAuthExpired
+	// v0.72.72: chunk PUTs run on uploadClient (HTTP/1.1
+	// multi-connection, no total timeout); see the field comment.
+	p.uploadClient = shttp.NewWithProxy(nil, cfg.Proxy)
+	p.uploadClient.HTTP.Timeout = 0
+	p.uploadClient.HTTP.Transport = authTransport{base: uploadTransport(netproxy.TransportOrShared(cfg.Proxy)), tokens: ts}
+	p.uploadClient.OnAuthExpired = p.client.OnAuthExpired
 	return p, nil
+}
+
+// uploadTransport clones the proxy-aware base transport for bulk
+// upload: HTTP/2 off (ForceAttemptHTTP2=false plus an empty
+// TLSNextProto, so ALPN never negotiates h2) so each concurrent
+// upload gets its own TCP connection, and per-host connection
+// limits sized to the sync concurrency ceiling (16). Cloning
+// preserves the base's Proxy func and DialContext, so per-mount
+// and global proxy semantics are unchanged; the shared transport
+// itself is never mutated. A non-*http.Transport base (never in
+// production — netproxy always builds one) is returned as-is.
+func uploadTransport(base http.RoundTripper) http.RoundTripper {
+	ht, ok := base.(*http.Transport)
+	if !ok {
+		return base
+	}
+	t := ht.Clone()
+	t.ForceAttemptHTTP2 = false
+	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	t.MaxConnsPerHost = 16
+	t.MaxIdleConnsPerHost = 16
+	return t
 }
 
 // authTransport attaches the Bearer token on every attempt, so a
@@ -1182,9 +1235,15 @@ func (p *Provider) uploadResumable(ctx context.Context, parentID, name, existing
 	if err != nil {
 		return driveFile{}, err
 	}
-	// PUT chunks until the reader is exhausted.
+	// PUT chunks until the reader is exhausted. The stream is
+	// not seekable, so each chunk is buffered whole (the retry
+	// replay needs the bytes again); buffers come from a pool
+	// so back-to-back files reuse them instead of reallocating
+	// 32 MiB per file (v0.72.72).
 	var offset int64
-	buf := make([]byte, chunkSize)
+	bufp := chunkBufPool.Get().(*[]byte)
+	buf := *bufp
+	defer chunkBufPool.Put(bufp)
 	for {
 		n, readErr := io.ReadFull(r, buf)
 		if n > 0 {
@@ -1218,19 +1277,37 @@ func (p *Provider) uploadResumable(ctx context.Context, parentID, name, existing
 	}
 }
 
+// chunkBufPool recycles the streaming path's chunk buffers.
+var chunkBufPool = sync.Pool{New: func() any { b := make([]byte, chunkSize); return &b }}
+
 func (p *Provider) putChunk(ctx context.Context, sessionURL string, offset int64, chunk []byte, total int64, last bool) (driveFile, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURL, bytes.NewReader(chunk))
+	return p.putChunkReader(ctx, sessionURL, offset, int64(len(chunk)), total, last,
+		func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(chunk)), nil })
+}
+
+// putChunkReader PUTs one chunk whose bytes come from open,
+// called once per attempt (the shared client's retry replay
+// goes through req.GetBody), so a seekable source streams the
+// part from disk instead of buffering 32 MiB in memory.
+func (p *Provider) putChunkReader(ctx context.Context, sessionURL string, offset, length, total int64, last bool, open func() (io.ReadCloser, error)) (driveFile, bool, error) {
+	body, err := open()
 	if err != nil {
 		return driveFile{}, false, p.wrap("Upload", err)
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURL, body)
+	if err != nil {
+		return driveFile{}, false, p.wrap("Upload", err)
+	}
+	req.ContentLength = length
+	req.GetBody = open
 	totalStr := "*"
 	if total >= 0 {
 		totalStr = strconv.FormatInt(total, 10)
 	}
 	if last && total < 0 {
-		totalStr = strconv.FormatInt(offset+int64(len(chunk)), 10)
+		totalStr = strconv.FormatInt(offset+length, 10)
 	}
-	req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%s", offset, offset+int64(len(chunk))-1, totalStr))
+	req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%s", offset, offset+length-1, totalStr))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := p.sessionPUT(ctx, req)
 	if err != nil {

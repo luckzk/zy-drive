@@ -65,10 +65,10 @@ import (
 // the truth for "what is stored" and the local MD5s are the truth
 // for "the bytes are still the same" — the same two-truth rule as
 // Drime, applied to a byte prefix instead of a part list. Only
-// whole 8 MiB parts fully inside the server-reported prefix and
-// whose MD5 still matches are trusted; anything else is
+// whole chunkSize parts fully inside the server-reported prefix
+// and whose MD5 still matches are trusted; anything else is
 // re-uploaded from its part boundary (chunk PUTs are always
-// 8 MiB except the last, and every intermediate chunk is a
+// chunkSize except the last, and every intermediate chunk is a
 // multiple of 256 KiB, as Google requires).
 
 // errUploadSessionGone marks a resumable session the server no
@@ -110,13 +110,19 @@ func (p *Provider) resumeLock(ref string) func() {
 // error, because callers switch on the status code themselves
 // (200/201 = complete, 308 = accepted, 404/410 = session gone,
 // anything else = transient failure that keeps the session).
-// The request runs on p.client, so it carries the current Bearer
-// (authTransport attaches it per attempt) and a 401 refresh
-// replays with the fresh token. Transport errors (network,
-// 5xx after the client's retries, 429 give-up) come back as an
-// error: those are transient and the persisted session stays.
+// The request runs on p.uploadClient (v0.72.72: HTTP/1.1
+// multi-connection, no total timeout — see the field comment),
+// so it carries the current Bearer (authTransport attaches it
+// per attempt) and a 401 refresh replays with the fresh token.
+// Transport errors (network, 5xx after the client's retries,
+// 429 give-up) come back as an error: those are transient and
+// the persisted session stays.
 func (p *Provider) sessionPUT(ctx context.Context, req *http.Request) (*http.Response, error) {
-	resp, err := p.client.Do(ctx, req)
+	client := p.uploadClient
+	if client == nil { // Provider built by hand in tests
+		client = p.client
+	}
+	resp, err := client.Do(ctx, req)
 	if err != nil {
 		return nil, p.wrap("Upload", err)
 	}
@@ -341,19 +347,23 @@ func (p *Provider) uploadMissingParts(ctx context.Context, s *upload.Session, rs
 			return domain.Node{}, p.wrap("Upload", err)
 		}
 		offset := int64(part.Number-1) * s.PartSize
-		sr := io.NewSectionReader(rs, offset, part.Size)
-		chunk := make([]byte, part.Size)
-		if _, err := io.ReadFull(sr, chunk); err != nil {
+		// Stream the part (v0.72.72, 32 MiB chunks): MD5 by
+		// copying through the hash, PUT by SectionReader per
+		// attempt — no whole-part buffer per concurrent file.
+		h := md5.New()
+		if _, err := io.Copy(h, io.NewSectionReader(rs, offset, part.Size)); err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
-		sum := md5.Sum(chunk)
-		md5hex := hex.EncodeToString(sum[:])
+		md5hex := hex.EncodeToString(h.Sum(nil))
 		s.SetPartHash(part.Number, upload.HashMD5, md5hex)
 		if err := p.store.SaveSession(p.mountID, s); err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
 		last := offset+part.Size >= total
-		f, done, err := p.putChunk(ctx, s.RemoteID, offset, chunk, total, last)
+		f, done, err := p.putChunkReader(ctx, s.RemoteID, offset, part.Size, total, last,
+			func() (io.ReadCloser, error) {
+				return io.NopCloser(io.NewSectionReader(rs, offset, part.Size)), nil
+			})
 		if err != nil {
 			return domain.Node{}, err
 		}

@@ -109,6 +109,18 @@ export function IconAlert({ size = 16 }: { size?: number }) {
   )
 }
 
+// v0.72.72: 同步任务编辑器网盘说明的问号入口（线条图标，
+// 与 IconAlert 同款 stroke 画法；悬停展示 providerNotes）。
+export function IconHelp({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.5 9.2a2.6 2.6 0 1 1 3.9 2.3c-.9.4-1.4 1-1.4 2" />
+      <circle cx="12" cy="17" r="0.5" fill="currentColor" />
+    </svg>
+  )
+}
+
 // IconAgentServer — the Agent server-rack glyph, copied verbatim
 // (geometry and colours) from the official site homepage
 // (zydrive-site/index.html, the Agent drive-grid tile) so the

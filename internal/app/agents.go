@@ -263,8 +263,30 @@ func humanTestError(err error) string {
 // desktop talks to that Agent. It is never the same secret as any
 // cloud credential.
 
+// normalizeAgentToken strips what users paste along with the bare
+// token value (v0.72.72): the whole env-file line
+// "ZY_DRIVE_AGENT_TOKEN=<value>" (or the legacy MCM_AGENT_TOKEN=),
+// surrounding whitespace, and wrapping single/double quotes. A bare
+// value passes through unchanged.
+func normalizeAgentToken(token string) string {
+	token = strings.TrimSpace(token)
+	for _, prefix := range []string{"ZY_DRIVE_AGENT_TOKEN=", "MCM_AGENT_TOKEN="} {
+		if strings.HasPrefix(token, prefix) {
+			token = strings.TrimSpace(strings.TrimPrefix(token, prefix))
+			break
+		}
+	}
+	if len(token) >= 2 {
+		if q := token[0]; (q == '\'' || q == '"') && token[len(token)-1] == q {
+			token = strings.TrimSpace(token[1 : len(token)-1])
+		}
+	}
+	return token
+}
+
 // SaveAgentToken stores (or clears, when token is "") an Agent's
-// API token and records the reference on the Agent row.
+// API token and records the reference on the Agent row. The pasted
+// value is normalized first (env-line prefix / quotes stripped).
 func (a *App) SaveAgentToken(agentID, token string) error {
 	ag, ok := a.agents[agentID]
 	if !ok {
@@ -273,13 +295,14 @@ func (a *App) SaveAgentToken(agentID, token string) error {
 	if a.secrets == nil {
 		return fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
 	}
-	if strings.TrimSpace(token) == "" {
+	token = normalizeAgentToken(token)
+	if token == "" {
 		if a.DB != nil {
 			_ = a.DB.DeleteSecret(agentTokenSecretID(agentID))
 		}
 		ag.TokenRef = ""
 	} else {
-		ct, err := a.secrets.Encrypt([]byte(strings.TrimSpace(token)))
+		ct, err := a.secrets.Encrypt([]byte(token))
 		if err != nil {
 			return fmt.Errorf("app: 加密 Agent 令牌失败：%w", err)
 		}

@@ -28,7 +28,8 @@ import { api, friendlyError, type SideSel } from '../api/client'
 import { formatSize } from '../lib/format'
 import { Skeleton, staggerStyle, useClosing } from './motion'
 import { nameRuleHint, validateName } from '../lib/nameRules'
-import { FileTypeIcon, IconDownload, IconUpload, OpenedFolderIcon } from './icons'
+import { FileTypeIcon, IconDownload, IconHelp, IconUpload, OpenedFolderIcon } from './icons'
+import { providerNotes } from '../lib/providerNotes'
 import SearchableSelect from './SearchableSelect'
 
 interface Crumb {
@@ -118,6 +119,10 @@ export default function DualPane({
   onChangeRef.current = onChange
 
   const mount = endpoint === 'local' ? null : mounts.find((m) => m.id === endpoint) ?? null
+  // 网盘说明（v0.72.72）：栏头问号悬停展示当前选中网盘的
+  // 同步限制说明，内容随选中网盘类型变化（lib/providerNotes
+  // 按 kind 索引）；未知 kind 不显示入口。
+  const providerNote = providerNotes[endpoint === 'local' ? 'local' : mount?.provider ?? '']
   // The folder currently browsed: mount root / crumb ref / local abs path.
   const currentRef = endpoint === 'local' ? `local://${localAbs}` : crumbs.length > 0 ? crumbs[crumbs.length - 1].ref : mount?.rootRef ?? ''
   // The sync root is the selected row when one is picked, otherwise
@@ -498,6 +503,19 @@ export default function DualPane({
             ariaLabel={`${label}网盘`}
           />
         </div>
+        {providerNote && (
+          <span className="provider-note" tabIndex={0} role="note" aria-label={providerNote.title}>
+            <IconHelp size={17} />
+            <span className="provider-note-tip" role="tooltip">
+              <span className="provider-note-title">{providerNote.title}</span>
+              {providerNote.lines.map((line) => (
+                <span key={line} className="provider-note-line">
+                  {line}
+                </span>
+              ))}
+            </span>
+          </span>
+        )}
       </div>
 
       {endpoint === 'local' ? (
