@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/luckzk/zy-drive/internal/domain"
 )
 
 // TestSyncSpoolDirAgentVsDesktop (v0.72.67): with SyncSpoolDir
@@ -28,5 +30,25 @@ func TestSyncSpoolDirAgentVsDesktop(t *testing.T) {
 	}
 	if !strings.HasSuffix(dir, "sync-spool") {
 		t.Fatalf("desktop spool dir %q, want .../sync-spool", dir)
+	}
+}
+
+// TestSpoolDirForJobNoSpool (v0.72.68 不落盘流式传输): a
+// NoSpool job gets an empty spool dir (runner pipe path) on
+// both Agent and desktop wiring; other jobs keep theirs.
+func TestSpoolDirForJobNoSpool(t *testing.T) {
+	agent := &App{SyncSpoolDir: filepath.Join("/var/lib/zy-drive-agent", "sync-spool")}
+	if got := agent.spoolDirForJob(&domain.SyncJob{NoSpool: true}); got != "" {
+		t.Fatalf("agent NoSpool spoolDirForJob = %q, want empty (pipe streaming)", got)
+	}
+	if got := agent.spoolDirForJob(&domain.SyncJob{}); got != "/var/lib/zy-drive-agent/sync-spool" {
+		t.Fatalf("agent default spoolDirForJob = %q, want the Agent spool dir", got)
+	}
+	desktop := &App{}
+	if got := desktop.spoolDirForJob(&domain.SyncJob{NoSpool: true}); got != "" {
+		t.Fatalf("desktop NoSpool spoolDirForJob = %q, want empty (pipe streaming)", got)
+	}
+	if got := desktop.spoolDirForJob(&domain.SyncJob{}); got == "" {
+		t.Fatal("desktop default spoolDirForJob = empty, want the cache-dir default")
 	}
 }

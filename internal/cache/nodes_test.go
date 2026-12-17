@@ -20,8 +20,8 @@ func TestNodesRoundTripNewFields(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 75 {
-		t.Fatalf("schema version = %d, err = %v, want 75", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 76 {
+		t.Fatalf("schema version = %d, err = %v, want 76", v, err)
 	}
 
 	modTime := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)

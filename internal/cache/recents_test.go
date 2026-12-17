@@ -15,8 +15,8 @@ func TestRecentsRoundTrip(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 75 {
-		t.Fatalf("schema version = %d, err = %v, want 75", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 76 {
+		t.Fatalf("schema version = %d, err = %v, want 76", v, err)
 	}
 
 	if err := db.RecordRecent("m1", "/a.txt", "a.txt", RecentOpen, 10, false); err != nil {
