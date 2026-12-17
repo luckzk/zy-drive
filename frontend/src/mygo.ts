@@ -814,9 +814,15 @@ export interface JobProgress {
   deleteSucceeded?: number;
   /**
    * DeferredDeletes / Conflicts (v0.72.65): deletes held back
-   * this run and bidirectional conflict items, so the panel
-   * can say 暂挂 instead of silently reading 待删除 0 (or
-   * counting held deletes as pending). Older Agents omit.
+   * this run (delete switch off, gate tripped unattended, or
+   * the user chose 只同步非删除部分) and bidirectional
+   * conflict items. ToDelete counts only deletes that will
+   * actually run, so without DeferredDeletes the panel read
+   * 待删除 0 with no hint anything was held — or, on the
+   * Agent gate path, kept showing the held deletes as 待删除
+   * through a finished run. Conflicts ride along so the
+   * summary's 比对 line sums with the plan total (history
+   * already showed both). Older Agents leave them empty.
    */
   deferredDeletes?: number;
   conflicts?: number;
@@ -2165,6 +2171,16 @@ export interface SyncJob {
    * for local jobs, Agent otherwise) owns the watcher.
    */
   continuous?: boolean;
+  /**
+   * NoSpool (v0.72.68 不落盘流式传输): true 时本任务复制走
+   * 管道流式（边下边传），不先 spool 落盘再上传，因此没有
+   * 断点续传——失败的文件从头重传。适合执行机磁盘慢/小的
+   * 场景（如 s22871 磁盘写 ~14MB/s 会把同步压到约
+   * 140Mbps）。默认 false 保持落盘续传的现行为。只影响
+   * 传输方式不影响扫描计划，故不进快照指纹，改它不作废
+   * 已扫快照。
+   */
+  noSpool?: boolean;
   enabled: boolean;
   lastRunAt?: string;
   lastRunOk: boolean;

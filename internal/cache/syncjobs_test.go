@@ -224,3 +224,47 @@ func TestMarkSyncJobRunPreservesMidRunChanges(t *testing.T) {
 		t.Fatal("MarkSyncJobRun resurrected a deleted job")
 	}
 }
+
+// TestSyncJobsNoSpoolRoundTrip (v0.72.68 不落盘流式传输):
+// the per-job no-spool switch survives SaveSyncJob (insert +
+// upsert flip) and UpdateSyncJobIfExists, defaulting false.
+func TestSyncJobsNoSpoolRoundTrip(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("cache.Open: %v", err)
+	}
+	defer db.Close()
+
+	j := &domain.SyncJob{
+		ID: "job-nospool", Name: "流式任务", SrcMount: "m1",
+		DstMount: "m2", Direction: domain.DirectionCopy,
+		Compare: domain.CompareSize, RunOn: domain.RunOnAgent,
+		Enabled: true, NoSpool: true,
+	}
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	jobs, err := db.ListSyncJobs()
+	if err != nil || len(jobs) != 1 || !jobs[0].NoSpool {
+		t.Fatalf("NoSpool=true not preserved: %+v, %v", jobs, err)
+	}
+	// Upsert flip back to false.
+	j.NoSpool = false
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatalf("SaveSyncJob upsert: %v", err)
+	}
+	jobs, _ = db.ListSyncJobs()
+	if len(jobs) != 1 || jobs[0].NoSpool {
+		t.Fatalf("NoSpool=false upsert not preserved: %+v", jobs)
+	}
+	// UpdateSyncJobIfExists path.
+	j.NoSpool = true
+	ok, err := db.UpdateSyncJobIfExists(j)
+	if err != nil || !ok {
+		t.Fatalf("UpdateSyncJobIfExists: ok=%v err=%v", ok, err)
+	}
+	jobs, _ = db.ListSyncJobs()
+	if len(jobs) != 1 || !jobs[0].NoSpool {
+		t.Fatalf("NoSpool via UpdateSyncJobIfExists not preserved: %+v", jobs)
+	}
+}

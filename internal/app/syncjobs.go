@@ -286,6 +286,20 @@ func (a *App) RunJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan) 
 // desktop leaves it empty and gets the cache-dir default, as
 // before. ok=false means no spool dir could be determined;
 // runJob then leaves spooling off and copies take the pipe path.
+// spoolDirForJob resolves the spool dir for one job
+// (v0.72.68 不落盘流式传输): a NoSpool job gets "" — the
+// runner's pipe path,边下边传不落盘、无断点续传。Every
+// other job gets syncSpoolDir as before.
+func (a *App) spoolDirForJob(job *domain.SyncJob) string {
+	if job != nil && job.NoSpool {
+		return ""
+	}
+	if dir, ok := a.syncSpoolDir(); ok {
+		return dir
+	}
+	return ""
+}
+
 func (a *App) syncSpoolDir() (string, bool) {
 	if a.SyncSpoolDir != "" {
 		return a.SyncSpoolDir, true
@@ -351,9 +365,9 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// One wiring point covers desktop local runs and Agent runs
 	// alike: both go through runJob; syncSpoolDir picks the
 	// Agent's config-dir spool vs the desktop cache default.
-	if dir, ok := a.syncSpoolDir(); ok {
-		runner.SpoolDir = dir
-	}
+	// A NoSpool job (v0.72.68) leaves SpoolDir empty on
+	// purpose: pipe streaming, no disk staging, no resume.
+	runner.SpoolDir = a.spoolDirForJob(job)
 	// Per-file progress (v0.44.0): the Agent process installs
 	// SyncProgressHook at startup so its runner can track a live
 	// run; the desktop leaves it nil (local progress already
@@ -371,6 +385,9 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		} else {
 			a.appendRunLog(job.ID, text)
 		}
+	}
+	if job.NoSpool {
+		logLine("本任务不落盘流式传输：边下边传不占磁盘，无断点续传，失败的文件从头重传")
 	}
 	runner.OnItemResult = func(runID string, item sync.PlanItem, err error) {
 		action := map[domain.RunItemAction]string{

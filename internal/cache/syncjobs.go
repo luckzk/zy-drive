@@ -51,8 +51,8 @@ func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 		(id, name, src_mount, src_ref, dst_mount, dst_ref, direction,
 		 compare, exclude_json, schedule, run_on, agent_id, enabled,
 		 last_run_at, last_run_ok, next_run_at, created_at, updated_at,
-		 delete_enabled, continuous, last_success_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 delete_enabled, continuous, last_success_at, no_spool)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name=CASE WHEN (trim(excluded.name)='' OR excluded.name='未命名同步任务')
 				AND trim(sync_jobs.name)<>'' AND sync_jobs.name<>'未命名同步任务'
@@ -70,11 +70,12 @@ func (db *DB) SaveSyncJob(j *domain.SyncJob) error {
 			last_success_at=CASE WHEN excluded.last_success_at IS NULL
 				THEN sync_jobs.last_success_at ELSE excluded.last_success_at END,
 			next_run_at=excluded.next_run_at, updated_at=excluded.updated_at,
-			delete_enabled=excluded.delete_enabled, continuous=excluded.continuous`,
+			delete_enabled=excluded.delete_enabled, continuous=excluded.continuous,
+			no_spool=excluded.no_spool`,
 		j.ID, j.Name, j.SrcMount, j.SrcRef, j.DstMount, j.DstRef,
 		string(j.Direction), string(j.Compare), string(excludeJSON),
 		j.Schedule, string(j.RunOn), j.AgentID, boolToInt(j.Enabled),
-		lastRun, boolToInt(j.LastRunOK), nextRun, now, now, deleteEnabled, boolToInt(j.Continuous), lastSuccess); err != nil {
+		lastRun, boolToInt(j.LastRunOK), nextRun, now, now, deleteEnabled, boolToInt(j.Continuous), lastSuccess, boolToInt(j.NoSpool)); err != nil {
 		return fmt.Errorf("cache: save sync job: %w", err)
 	}
 	return nil
@@ -119,12 +120,12 @@ func (db *DB) UpdateSyncJobIfExists(j *domain.SyncJob) (bool, error) {
 			direction=?, compare=?, exclude_json=?, schedule=?,
 			run_on=?, agent_id=?, enabled=?, last_run_at=?,
 			last_run_ok=?, next_run_at=?, updated_at=?,
-			delete_enabled=?, continuous=?, last_success_at=COALESCE(?, last_success_at)
+			delete_enabled=?, continuous=?, no_spool=?, last_success_at=COALESCE(?, last_success_at)
 		WHERE id = ?`,
 		j.Name, j.SrcMount, j.SrcRef, j.DstMount, j.DstRef,
 		string(j.Direction), string(j.Compare), string(excludeJSON),
 		j.Schedule, string(j.RunOn), j.AgentID, boolToInt(j.Enabled),
-		lastRun, boolToInt(j.LastRunOK), nextRun, now, deleteEnabled, boolToInt(j.Continuous), lastSuccess, j.ID)
+		lastRun, boolToInt(j.LastRunOK), nextRun, now, deleteEnabled, boolToInt(j.Continuous), boolToInt(j.NoSpool), lastSuccess, j.ID)
 	if err != nil {
 		return false, fmt.Errorf("cache: save sync job: %w", err)
 	}
@@ -201,7 +202,7 @@ func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 	rows, err := db.SQL.Query(`SELECT id, name, src_mount, src_ref,
 		dst_mount, dst_ref, direction, compare, exclude_json, schedule,
 		run_on, agent_id, enabled, last_run_at, last_run_ok, next_run_at,
-		created_at, updated_at, delete_enabled, continuous, last_success_at FROM sync_jobs ORDER BY created_at ASC`)
+		created_at, updated_at, delete_enabled, continuous, last_success_at, no_spool FROM sync_jobs ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("cache: list sync jobs: %w", err)
 	}
@@ -210,13 +211,13 @@ func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 	for rows.Next() {
 		var j domain.SyncJob
 		var direction, compare, runOn, excludeJSON string
-		var enabled, lastRunOK, continuous int
+		var enabled, lastRunOK, continuous, noSpool int
 		var deleteEnabled *int
 		var lastRun, nextRun, created, updated, lastSuccess *string
 		if err := rows.Scan(&j.ID, &j.Name, &j.SrcMount, &j.SrcRef,
 			&j.DstMount, &j.DstRef, &direction, &compare, &excludeJSON,
 			&j.Schedule, &runOn, &j.AgentID, &enabled, &lastRun,
-			&lastRunOK, &nextRun, &created, &updated, &deleteEnabled, &continuous, &lastSuccess); err != nil {
+			&lastRunOK, &nextRun, &created, &updated, &deleteEnabled, &continuous, &lastSuccess, &noSpool); err != nil {
 			return nil, err
 		}
 		if deleteEnabled != nil {
@@ -227,6 +228,7 @@ func (db *DB) ListSyncJobs() ([]*domain.SyncJob, error) {
 		j.RunOn = domain.RunOn(runOn)
 		j.Enabled = enabled != 0
 		j.Continuous = continuous != 0
+		j.NoSpool = noSpool != 0
 		j.LastRunOK = lastRunOK != 0
 		if err := json.Unmarshal([]byte(excludeJSON), &j.Exclude); err != nil {
 			return nil, fmt.Errorf("cache: list sync jobs: bad exclude_json: %w", err)

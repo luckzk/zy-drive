@@ -95,10 +95,18 @@ type SyncJob struct {
 	// batches. Only meaningful when the source provider
 	// implements storage.DeltaSource; the executor (desktop
 	// for local jobs, Agent otherwise) owns the watcher.
-	Continuous bool       `json:"continuous,omitempty"`
-	Enabled    bool       `json:"enabled"`
-	LastRunAt  *time.Time `json:"lastRunAt,omitempty"`
-	LastRunOK  bool       `json:"lastRunOk"`
+	Continuous bool `json:"continuous,omitempty"`
+	// NoSpool (v0.72.68 不落盘流式传输): true 时本任务复制走
+	// 管道流式（边下边传），不先 spool 落盘再上传，因此没有
+	// 断点续传——失败的文件从头重传。适合执行机磁盘慢/小的
+	// 场景（如 s22871 磁盘写 ~14MB/s 会把同步压到约
+	// 140Mbps）。默认 false 保持落盘续传的现行为。只影响
+	// 传输方式不影响扫描计划，故不进快照指纹，改它不作废
+	// 已扫快照。
+	NoSpool   bool       `json:"noSpool,omitempty"`
+	Enabled   bool       `json:"enabled"`
+	LastRunAt *time.Time `json:"lastRunAt,omitempty"`
+	LastRunOK bool       `json:"lastRunOk"`
 	// LastSuccessAt (v0.72.61): end time of the most recent
 	// completed run, for the list/detail "上次成功" stamp. The
 	// executor's run records are the truth; the desktop copy is

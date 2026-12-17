@@ -215,6 +215,7 @@ function jobFromEditor(o: {
   runOn: SyncJob['runOn']
   agentId: string
   continuous: boolean
+  noSpool: boolean
   enabled: boolean
   createdAt: string
   updatedAt: string
@@ -245,6 +246,7 @@ function jobFromEditor(o: {
     runOn: o.runOn,
     agentId: o.runOn === 'local' ? '' : o.agentId || undefined,
     continuous: o.continuous || undefined,
+    noSpool: o.noSpool || undefined,
     enabled: o.enabled,
     lastRunAt: undefined,
     lastRunOk: false,
@@ -629,6 +631,7 @@ function SyncJobEditor({
   })
   const [direction, setDirection] = useState<SyncJob['direction']>(initial?.direction ?? 'copy')
   const [continuous, setContinuous] = useState(initial?.continuous ?? false)
+  const [noSpool, setNoSpool] = useState(initial?.noSpool ?? false)
   const [compare, setCompare] = useState<SyncJob['compare']>(initial?.compare ?? defaultCompare)
   // 跨盘比较（v0.72.53）：源和目标是不同网盘时，各盘的修改
   // 时间是各自的上传时间，永远对不上——「大小 + 修改时间」
@@ -726,7 +729,7 @@ function SyncJobEditor({
   // 生效，摘要也不报定时；关掉持续同步恢复原定时设置（编辑器
   // 状态和已存 schedule 都保留，只是持续期间调度不注册）。
   const continuousOn = continuous && srcSupportsDelta
-  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'}${continuousOn ? ' · 持续同步开（定时不生效）' : ` · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`}`
+  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'}${continuousOn ? ' · 持续同步开（定时不生效）' : ` · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`}${noSpool ? ' · 不落盘' : ''}`
 
   const buildJob = useCallback((): SyncJob => {
     return jobFromEditor({
@@ -742,6 +745,7 @@ function SyncJobEditor({
       runOn: effectiveRunOn,
       agentId: effectiveRunOn === 'agent' ? agentId : '',
       continuous: continuous && srcSupportsDelta,
+      noSpool,
       // v0.53.0：编辑已有任务时保留它原来的 enabled——之前
       // 这里写死 true，打开一个已停用的任务点保存会被静默
       // 改回启用。新建任务默认启用。
@@ -750,7 +754,7 @@ function SyncJobEditor({
       updatedAt: new Date().toISOString(),
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, name, src, dst, direction, compare, deleteEnabled, excludeText, schedule, effectiveRunOn, agentId, continuous, srcSupportsDelta])
+  }, [jobId, name, src, dst, direction, compare, deleteEnabled, excludeText, schedule, effectiveRunOn, agentId, continuous, srcSupportsDelta, noSpool])
 
   // Per-item conflict choices (§7): kept in a ref so a fresh
   // preview (debounced re-compare) re-applies the user's picks
@@ -985,6 +989,7 @@ function SyncJobEditor({
             runOn: effectiveRunOn,
             agentId: effectiveRunOn === 'agent' ? agentId : '',
       continuous: continuous && srcSupportsDelta,
+            noSpool,
             enabled: true,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
@@ -1318,6 +1323,21 @@ function SyncJobEditor({
               {srcSupportsDelta
                 ? `监听源端变更（Google Drive / OneDrive / Dropbox 变更游标），攒一批自动跑增量同步；删除按上面的删除开关和安全闸。先完整同步一轮建基线，之后持续接力。${continuousOn ? '持续同步与定时互斥：定时已隐藏且不生效，关掉持续同步恢复原定时设置。' : ''}`
                 : '源端网盘没有变更通知接口（只有 Google Drive / OneDrive / Dropbox 支持），持续同步不可用，可用定时或增量同步。'}
+            </div>
+          </div>
+          <div className="field">
+            <label>不落盘流式传输</label>
+            <Segmented
+              ariaLabel="不落盘流式传输"
+              value={noSpool ? 'on' : 'off'}
+              onChange={(v) => setNoSpool(v === 'on')}
+              options={[
+                { value: 'off' as const, label: '关：落盘断点续传' },
+                { value: 'on' as const, label: '开：边下边传' },
+              ]}
+            />
+            <div className="hint">
+              边下边传不占磁盘，适合磁盘慢的执行机；代价是没有断点续传，失败的文件从头重传。关着时大文件先落盘再上传，断了能续。
             </div>
           </div>
           {!continuousOn && (
@@ -1697,6 +1717,7 @@ function RunTaskPanel({
     `执行：${runOnLabel(job, agents)}`,
     job.deleteEnabled == null ? '删除：跟随全局' : job.deleteEnabled ? '删除：本任务允许' : '删除：本任务不删',
     `排除规则 ${(job.exclude ?? []).length} 条`,
+    ...(job.noSpool ? ['不落盘流式传输'] : []),
   ].join(' · ')
   const prev = progress.prevRun
   const filteredLog = log.filter((e) =>
@@ -2899,6 +2920,7 @@ export default function SyncJobsPage({
                     </div>
                     <div className="sync-list-meta">
                       {j.continuous ? '持续同步' : `定时：${scheduleLabel(j.schedule)}`}
+                      {j.noSpool ? ' · 不落盘' : ''}
                       {` · ${lastRunLabel(j, p)}`}
                     </div>
                     {isJobRunning(j) && pct != null && (
@@ -2972,6 +2994,7 @@ export default function SyncJobsPage({
                   </div>
                   <div className="job-meta">
                     {job.continuous ? '持续同步' : `定时：${scheduleLabel(job.schedule)}`}
+                    {job.noSpool ? ' · 不落盘' : ''}
                     {` · ${lastRunLabel(job, agentProgress[job.id])}`}
                     {!job.continuous && job.enabled !== false && job.nextRunAt ? ` · 下次 ${formatTime(job.nextRunAt)}` : ''}
                   </div>

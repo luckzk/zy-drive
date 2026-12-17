@@ -615,6 +615,8 @@ var migrations = []string{
 	// task list/detail ("上次成功"), corrected from the
 	// executor's run records.
 	`ALTER TABLE sync_jobs ADD COLUMN last_success_at TEXT`,
+	// v76 (v0.72.68 不落盘流式传输): per-job no-spool switch.
+	`ALTER TABLE sync_jobs ADD COLUMN no_spool INTEGER NOT NULL DEFAULT 0`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.
