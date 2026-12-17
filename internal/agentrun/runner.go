@@ -307,6 +307,22 @@ func (r *Runner) isDeleting(jobID string) bool {
 	return r.deleting[jobID]
 }
 
+// RunningJobCount / IsJobRunning implement
+// agentapi.JobStateReporter (v0.72.70 Dashboard + update guard).
+func (r *Runner) RunningJobCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, running := range r.running {
+		if running {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *Runner) IsJobRunning(jobID string) bool { return r.isRunning(jobID) }
+
 func (r *Runner) isRunning(jobID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
