@@ -277,6 +277,9 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 		AccessToken:  cfg.Token,
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
+	// WP-13: OneDrive rotates refresh tokens; persist the new
+	// pair or a restart falls back to the stale stored one.
+	ts.SetOnRefreshed(cfg.OnTokenRefreshed)
 	p := &Provider{
 		apiBase: strings.TrimSuffix(apiBase, "/"),
 		tokens:  ts,
@@ -342,36 +345,44 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
 		CanMkdir: true, CanRename: true, CanDelete: true, DeleteToTrash: true,
-		SupportsServerSideCopy:  false,
-		SupportsVersions:        true,
-		SupportsShare:           true,
-		SupportsRevokeShare:     true,
-		SupportsImageHost:       true, // v0.72.19 图床试点: anonymous share → direct URL (personal: api.onedrive.com shares/u!…/root/content; work/school: sharepoint anyone-link + download=1, v0.72.22)
-		SupportsTrashList:       true, // v0.32.0, trash page: /drives/{driveId}/recycleBin (v0.33.0: drive-scoped — /me/drive/recycleBin does not exist on some drives)
-		SupportsSearch:          true,
-		SupportsDelta:           true,
-		SupportsThumbnail:       true,
-		SupportsResumableUpload: true, // v0.23.0: upload sessions persist in the resume store and resume across restarts (ResumableUploader)
-		SupportsEncryption:      false,
-		SupportsStorageClass:    false,
-		SupportsPresignedURL:    false, // @microsoft.graph.downloadUrl is preview-internal via DirectURLer: short-lived, but Graph reports no expiry for it, so it cannot back the user-facing PresignedURL (which must show a real expiry)
-		SupportsMount:           true,  // v0.19.0, FUSE P0
-		SupportsPreserveModTime: true,  // v0.72.56: fileSystemInfo.lastModifiedDateTime (session item / PATCH after simple PUT); node() prefers it over the server lastModifiedDateTime
-		IDBased:                 true,
-		MaxFileSize:             maxFileSize,
-		MinPartSize:             chunkSize,
-		MaxPathLen:              maxPathLen,
-		IllegalChars:            `"/\:*?<>|`,
-		ReservedNames:           []string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"},
+		SupportsServerSideCopy:   false,
+		SupportsVersions:         true,
+		SupportsShare:            true,
+		SupportsRevokeShare:      true,
+		SupportsImageHost:        true, // v0.72.19 图床试点: anonymous share → direct URL (personal: api.onedrive.com shares/u!…/root/content; work/school: sharepoint anyone-link + download=1, v0.72.22)
+		SupportsTrashList:        true, // v0.32.0, trash page: /drives/{driveId}/recycleBin (v0.33.0: drive-scoped — /me/drive/recycleBin does not exist on some drives)
+		SupportsSearch:           true,
+		SupportsDelta:            true,
+		SupportsThumbnail:        true,
+		SupportsResumableUpload:  true, // v0.23.0: upload sessions persist in the resume store and resume across restarts (ResumableUploader)
+		SupportsEncryption:       false,
+		SupportsStorageClass:     false,
+		SupportsPresignedURL:     false, // @microsoft.graph.downloadUrl is preview-internal via DirectURLer: short-lived, but Graph reports no expiry for it, so it cannot back the user-facing PresignedURL (which must show a real expiry)
+		SupportsMount:            true,  // v0.19.0, FUSE P0
+		SupportsFileProvider:     true,  // v0.73.0, FP 第一版（先行）
+		SupportsConditionalWrite: true,  // v0.73.0: eTag If-Match on PUT /content (真账号待验)
+		SupportsPreserveModTime:  true,  // v0.72.56: fileSystemInfo.lastModifiedDateTime (session item / PATCH after simple PUT); node() prefers it over the server lastModifiedDateTime
+		IDBased:                  true,
+		MaxFileSize:              maxFileSize,
+		MinPartSize:              chunkSize,
+		MaxPathLen:               maxPathLen,
+		IllegalChars:             `"/\:*?<>|`,
+		ReservedNames:            []string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"},
 	}
 }
 
 // --- wire types ---
 
-const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,fileSystemInfo,webUrl,shared"
+const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,fileSystemInfo,webUrl,shared,eTag,cTag"
 
 type driveItem struct {
-	ID   string `json:"id"`
+	ID string `json:"id"`
+	// ETag is the optimistic-concurrency token (v0.73.0):
+	// Node.Version carries it and UploadConditional sends it
+	// back as If-Match. CTag changes on content/metadata
+	// edits; eTag is the one Graph documents for If-Match.
+	ETag string `json:"eTag"`
+	CTag string `json:"cTag"`
 	Name string `json:"name"`
 	Size int64  `json:"size"`
 	File *struct {
@@ -464,6 +475,7 @@ func (it driveItem) node(displayPath string) domain.Node {
 	// v0.72.10: webUrl into Node.WebURL for the
 	// "在 OneDrive 中打开" entry (was parsed but dropped).
 	n.WebURL = it.WebURL
+	n.Version = it.ETag
 	if n.Ref == "" {
 		n.Path = "/"
 		n.Name = ""
@@ -1893,7 +1905,26 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 // an empty cursor asks for token=latest (no history replay, just
 // the current token). Deleted items carry the "deleted" facet and
 // are marked Extra["removed"]="true".
+// Delta drains all pages (continuous sync / incremental).
 func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, string, error) {
+	var out []domain.Node
+	for {
+		changes, next, done, err := p.DeltaPage(ctx, cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		out = append(out, changes...)
+		cursor = next
+		if done {
+			return out, cursor, nil
+		}
+	}
+}
+
+// DeltaPage is one delta page (storage.DeltaPager): the
+// intermediate cursor is the nextLink URL, persistable
+// between pages.
+func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node, string, bool, error) {
 	var u string
 	if cursor == "" {
 		u = p.apiBase + "/me/drive/root/delta?token=latest"
@@ -1901,23 +1932,23 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 			DeltaLink string `json:"@odata.deltaLink"`
 		}
 		if err := p.doJSON(ctx, "Delta", http.MethodGet, u, nil, &resp); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		if resp.DeltaLink == "" {
-			return nil, "", p.wrap("Delta", fmt.Errorf("onedrive: delta returned no deltaLink"))
+			return nil, "", false, p.wrap("Delta", fmt.Errorf("onedrive: delta returned no deltaLink"))
 		}
-		return nil, resp.DeltaLink, nil
+		return nil, resp.DeltaLink, true, nil
 	}
 	u = cursor
 	var out []domain.Node
-	for {
+	{
 		var resp struct {
 			Value     []driveItem `json:"value"`
 			NextLink  string      `json:"@odata.nextLink"`
 			DeltaLink string      `json:"@odata.deltaLink"`
 		}
 		if err := p.doJSON(ctx, "Delta", http.MethodGet, u, nil, &resp); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		for _, it := range resp.Value {
 			// The root item itself (no parent path, folder facet
@@ -1945,12 +1976,12 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 			out = append(out, n)
 		}
 		if resp.DeltaLink != "" {
-			return out, resp.DeltaLink, nil
+			return out, resp.DeltaLink, true, nil
 		}
 		if resp.NextLink == "" {
-			return nil, "", p.wrap("Delta", fmt.Errorf("onedrive: delta ended with neither nextLink nor deltaLink"))
+			return nil, "", false, p.wrap("Delta", fmt.Errorf("onedrive: delta ended with neither nextLink nor deltaLink"))
 		}
-		u = resp.NextLink
+		return out, resp.NextLink, false, nil
 	}
 }
 

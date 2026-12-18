@@ -200,6 +200,18 @@ type App struct {
 	// tests and the Agent (which never mounts) pay nothing.
 	mountSvc   *mount.Service
 	mountSvcMu sync.Mutex
+	// fp is the File Provider runtime (v0.73.0): fpapi server
+	// + change feed, built lazily by fpRuntime(). Guarded by
+	// fpMu. With the resident helper (2026-12-18) the runtime
+	// normally lives in the helper process: fpExternal marks
+	// "helper owns it, desktop must not start its own";
+	// fpHelperProc marks "this process IS the helper".
+	// configDir is set by the entry points (SetConfigDir).
+	fp           *fpRuntime
+	fpMu         sync.Mutex
+	fpExternal   bool
+	fpHelperProc bool
+	configDir    string
 	// transferLimiter is the single shared rate limiter for the
 	// whole app (Settings speed limit is a global cap, not
 	// per-transfer: 4 transfers at 1 MB/s each would otherwise

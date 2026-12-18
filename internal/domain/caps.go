@@ -63,6 +63,18 @@ type Caps struct {
 	// Drive, Dropbox and OneDrive set it — the rest get the
 	// switch hidden, never greyed-out, per project rules).
 	SupportsMount bool `json:"supportsMount"`
+	// SupportsFileProvider is whether this mount can be exposed
+	// in Finder via Apple File Provider (v0.73.0: OneDrive and
+	// Google Drive first, Dropbox joined in P1). The Settings page shows
+	// the FP switch only when true; other drives get no switch
+	// (capability missing = hidden, never greyed out).
+	SupportsFileProvider bool `json:"supportsFileProvider"`
+	// SupportsConditionalWrite is whether UploadConditional
+	// (storage.ConditionalUploader) is implemented with a real
+	// provider precondition (If-Match / rev). False means the
+	// File Provider upload path falls back to Stat+hash
+	// comparison before uploading.
+	SupportsConditionalWrite bool `json:"supportsConditionalWrite"`
 	// SupportsPreserveModTime (v0.72.56): upload can carry the
 	// source file's modification time and the provider reports
 	// it back as the file's ModTime, so size+time comparison

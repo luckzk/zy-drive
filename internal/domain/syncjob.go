@@ -103,10 +103,16 @@ type SyncJob struct {
 	// 140Mbps）。默认 false 保持落盘续传的现行为。只影响
 	// 传输方式不影响扫描计划，故不进快照指纹，改它不作废
 	// 已扫快照。
-	NoSpool   bool       `json:"noSpool,omitempty"`
-	Enabled   bool       `json:"enabled"`
-	LastRunAt *time.Time `json:"lastRunAt,omitempty"`
-	LastRunOK bool       `json:"lastRunOk"`
+	NoSpool bool `json:"noSpool,omitempty"`
+	// UploadConcurrency / DownloadConcurrency 是本任务上传/
+	// 下载各自的并发上限（1–16）；0 = 跟随全局设置默认并发
+	// （Settings 同步并发）。只影响传输并行度不影响扫描
+	// 计划，故不进快照指纹，改它不作废已扫快照。
+	UploadConcurrency   int        `json:"uploadConcurrency,omitempty"`
+	DownloadConcurrency int        `json:"downloadConcurrency,omitempty"`
+	Enabled             bool       `json:"enabled"`
+	LastRunAt           *time.Time `json:"lastRunAt,omitempty"`
+	LastRunOK           bool       `json:"lastRunOk"`
 	// LastSuccessAt (v0.72.61): end time of the most recent
 	// completed run, for the list/detail "上次成功" stamp. The
 	// executor's run records are the truth; the desktop copy is

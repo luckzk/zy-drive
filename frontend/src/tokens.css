@@ -253,6 +253,12 @@ button {
 .field { margin-bottom: 12px; }
 .field > label { display: block; font-size: 13px; font-weight: 400; margin-bottom: 4px; }
 .field .hint { font-size: 12px; color: var(--ink-secondary); margin-top: 4px; }
+/* 标签 + 悬停问号同行（同步任务编辑器高级选项）：说明文字
+   收进问号浮层（.provider-note），标签行不撑高表单。 */
+.field-label-row { display: flex; align-items: center; gap: 5px; margin-bottom: 4px; }
+.field-label-row > label { font-size: 13px; font-weight: 400; }
+/* 字段校验错误行内红字（如并发超范围），不进说明浮层。 */
+.field .field-error { font-size: 12px; color: var(--danger); margin-top: 4px; }
 .radio-row { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; font-size: 14px; cursor: pointer; }
 .radio-row input { margin-top: 3px; }
 
@@ -463,7 +469,34 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .badge-red { background: #fee2e2; color: #b91c1c; }
 .badge-amber { background: #fef3c7; color: #92400e; }
 /* meta 胶囊（v0.72.73）：任务卡片/详情的点分隔小字改逐项胶囊
-   标签，超宽换行不撑爆卡片；色调与 badge 同一套配色。 */
+   标签，超宽换行不撑爆卡片。分类配色（v0.72.74）：按类别上色
+   （定时蓝/持续青/不落盘紫/比较蓝灰/执行靛/排除与跟随全局
+   灰/双向橙），状态色绿/红/黄不变。浅底深字，暗色深底浅字，
+   全走 --pill-* 变量，新增色调只加变量+一行类。 */
+:root {
+  --pill-green-bg: #dcfce7; --pill-green-ink: #15803d;
+  --pill-red-bg: #fee2e2; --pill-red-ink: #b91c1c;
+  --pill-amber-bg: #fef3c7; --pill-amber-ink: #92400e;
+  --pill-blue-bg: #dbeafe; --pill-blue-ink: #1d4ed8;
+  --pill-cyan-bg: #cffafe; --pill-cyan-ink: #0e7490;
+  --pill-purple-bg: #f3e8ff; --pill-purple-ink: #7e22ce;
+  --pill-slate-bg: #e2e8f0; --pill-slate-ink: #475569;
+  --pill-indigo-bg: #e0e7ff; --pill-indigo-ink: #4338ca;
+  --pill-gray-bg: #e7e5e4; --pill-gray-ink: #57534e;
+  --pill-orange-bg: #ffedd5; --pill-orange-ink: #c2410c;
+}
+[data-theme='dark'] {
+  --pill-green-bg: #1e3a26; --pill-green-ink: #7ee2a0;
+  --pill-red-bg: #3a1d1d; --pill-red-ink: #fca5a5;
+  --pill-amber-bg: #3a2c14; --pill-amber-ink: #fcd34d;
+  --pill-blue-bg: #1e2a44; --pill-blue-ink: #93c5fd;
+  --pill-cyan-bg: #14333a; --pill-cyan-ink: #67e8f9;
+  --pill-purple-bg: #2e1f45; --pill-purple-ink: #d8b4fe;
+  --pill-slate-bg: #26303c; --pill-slate-ink: #b6c2d2;
+  --pill-indigo-bg: #232348; --pill-indigo-ink: #a5b4fc;
+  --pill-gray-bg: #2c2a28; --pill-gray-ink: #d6d3d1;
+  --pill-orange-bg: #3d2412; --pill-orange-ink: #fdba74;
+}
 .meta-pills { display: flex; flex-wrap: wrap; gap: 4px; }
 .meta-pill {
   display: inline-flex; align-items: center;
@@ -473,13 +506,17 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   border: 1px solid var(--border);
   max-width: 100%; overflow-wrap: anywhere;
 }
-.meta-pill-green { background: #dcfce7; color: #15803d; border-color: transparent; }
-.meta-pill-red { background: #fee2e2; color: #b91c1c; border-color: transparent; }
-.meta-pill-amber { background: #fef3c7; color: #92400e; border-color: transparent; }
+.meta-pill-green { background: var(--pill-green-bg); color: var(--pill-green-ink); border-color: transparent; }
+.meta-pill-red { background: var(--pill-red-bg); color: var(--pill-red-ink); border-color: transparent; }
+.meta-pill-amber { background: var(--pill-amber-bg); color: var(--pill-amber-ink); border-color: transparent; }
+.meta-pill-blue { background: var(--pill-blue-bg); color: var(--pill-blue-ink); border-color: transparent; }
+.meta-pill-cyan { background: var(--pill-cyan-bg); color: var(--pill-cyan-ink); border-color: transparent; }
+.meta-pill-purple { background: var(--pill-purple-bg); color: var(--pill-purple-ink); border-color: transparent; }
+.meta-pill-slate { background: var(--pill-slate-bg); color: var(--pill-slate-ink); border-color: transparent; }
+.meta-pill-indigo { background: var(--pill-indigo-bg); color: var(--pill-indigo-ink); border-color: transparent; }
+.meta-pill-gray { background: var(--pill-gray-bg); color: var(--pill-gray-ink); border-color: transparent; }
+.meta-pill-orange { background: var(--pill-orange-bg); color: var(--pill-orange-ink); border-color: transparent; }
 .meta-pill-brand { background: var(--selected); color: var(--ink); border-color: var(--brand); }
-[data-theme='dark'] .meta-pill-green { background: #1e3a26; color: #7ee2a0; }
-[data-theme='dark'] .meta-pill-red { background: #3a1d1d; color: #fca5a5; }
-[data-theme='dark'] .meta-pill-amber { background: #3a2c14; color: #fcd34d; }
 /* S3 存储类型徽标（v0.72.10）：小一号、不收缩，文件名先截断。 */
 .storage-badge { flex: none; font-size: 10px; line-height: 15px; padding: 0 6px; }
 .row-shared { flex: none; display: inline-flex; color: var(--ink-secondary); }
@@ -2152,6 +2189,10 @@ button.music-cover-mini { cursor: pointer; }
 .provider-note:focus-visible .provider-note-tip { opacity: 1; visibility: visible; }
 .provider-note-title { display: block; font-size: 14px; margin-bottom: 4px; }
 .provider-note-line { display: block; color: var(--ink-secondary); }
+/* 左对齐变体：问号在表单左侧标签旁时浮层向右展开，不被
+   弹窗左边缘裁掉（原 .provider-note-tip 右对齐向左展开，
+   给靠右的双栏栏头用，行为不变）。多行说明按 \n 分行。 */
+.provider-note-tip-start { right: auto; left: 0; white-space: pre-line; }
 .pane-selected-path {
   margin: 10px 0 0; padding: 8px 10px; font-size: 13px;
   background: var(--selected); border-left: 3px solid var(--brand);
@@ -2182,6 +2223,8 @@ button.music-cover-mini { cursor: pointer; }
   width: 8px; height: 8px; border-radius: 50%; flex: none;
   background: var(--brand); animation: run-pulse 1.6s var(--ease) infinite;
 }
+/* 本轮已暂停：圆点转琥珀停脉冲，不假装还在推进。 */
+.run-live-dot.paused { background: var(--amber); animation: none; }
 @keyframes run-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .run-percent { font-size: 28px; line-height: 1; color: var(--ink); font-variant-numeric: tabular-nums; }
 .run-steps {
@@ -2223,6 +2266,7 @@ button.music-cover-mini { cursor: pointer; }
 .run-bar.indeterminate .run-bar-fill {
   width: 35%; animation: run-slide 1.4s var(--ease) infinite;
 }
+.run-bar.indeterminate.paused .run-bar-fill { animation: none; }
 @keyframes run-slide {
   0% { transform: translateX(-110%); }
   100% { transform: translateX(300%); }

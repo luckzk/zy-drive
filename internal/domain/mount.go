@@ -181,6 +181,12 @@ type Mount struct {
 	// column — the same precedent as ProxyRef / "proxy_ref".
 	// Memory-only, filled from the config map on load.
 	MountEnabled bool `json:"mountEnabled"`
+	// FPEnabled is the Apple File Provider switch (v0.73.0):
+	// whether this mount is registered as a Finder location.
+	// Persisted in the mount's config map as "fp_enabled"
+	// ("1"/"0", missing = off), same precedent as MountEnabled.
+	// Memory-only, filled from the config map on load.
+	FPEnabled bool `json:"fpEnabled"`
 	// SearchLive is the per-mount live-search switch (§21,
 	// v0.21.0): whether this mount may be searched live
 	// (server-side) by cross-mount search. Persisted in the

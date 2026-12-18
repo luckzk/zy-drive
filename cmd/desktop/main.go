@@ -10,6 +10,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -21,6 +22,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/auth"
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/logredact"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/providers/box"
 	"github.com/luckzk/zy-drive/internal/storage/providers/cloud189"
@@ -37,12 +39,33 @@ import (
 )
 
 func main() {
+	// Redact credentials from every log line (stderr now,
+	// stderr+file once the log file opens below): provider
+	// errors embed delta/page tokens and presigned URLs,
+	// and the log file is what users paste into bug reports.
+	log.SetOutput(logredact.NewWriter(os.Stderr))
 	configDir := flag.String("config-dir", "", "configuration directory (default ~/.config/zy-drive)")
 	addr := flag.String("addr", "127.0.0.1:18080", "dev-shell listen address")
 	frontendDir := flag.String("frontend-dir", "frontend/dist", "built frontend directory served by mygo/dev shell")
 	devShell := flag.Bool("dev-shell", false, "skip the mygo window; serve the frontend over plain HTTP")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	// Inside ZyDrive.app the frontend ships in
+	// Contents/Resources/frontend/dist; the default
+	// repo-relative path only exists when running from
+	// source. Without this the packaged app falls back
+	// to the dev shell with no UI (found in M0 smoke
+	// 2026-12-17).
+	if _, err := os.Stat(*frontendDir); err != nil {
+		if exe, err := os.Executable(); err == nil {
+			cand := filepath.Join(filepath.Dir(exe), "..",
+				"Resources", "frontend", "dist")
+			if _, err := os.Stat(cand); err == nil {
+				*frontendDir = cand
+			}
+		}
+	}
 
 	if *showVersion {
 		fmt.Printf("zy-drive desktop %s (protocol %s)\n", version.AppVersion, version.ProtocolVersion)
@@ -59,6 +82,23 @@ func main() {
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Fatalf("desktop: mkdir %s: %v", dir, err)
+	}
+
+	// Desktop log file (2026-12-18): Finder-launched apps
+	// have no visible stderr, so mirror the standard
+	// logger to <configDir>/logs/desktop.log (rotated to
+	// desktop.log.1 past 10MB at startup). Poll rounds log
+	// there as [fp-poll] / [fp-poll-summary] lines.
+	if logDir := filepath.Join(dir, "logs"); os.MkdirAll(logDir, 0o700) == nil {
+		logPath := filepath.Join(logDir, "desktop.log")
+		if fi, err := os.Stat(logPath); err == nil && fi.Size() > 10<<20 {
+			_ = os.Rename(logPath, logPath+".1")
+		}
+		if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			log.SetOutput(logredact.NewWriter(io.MultiWriter(os.Stderr, lf)))
+			log.SetFlags(log.LstdFlags)
+			log.Printf("desktop: log file %s", logPath)
+		}
 	}
 
 	db, err := cache.Open(filepath.Join(dir, "app.db"))
@@ -103,6 +143,7 @@ func main() {
 	queue := transfer.NewQueue(db)
 	application := app.New(db, registry, queue)
 	application.SetSecrets(secrets)
+	application.SetConfigDir(dir)
 	// Cross-mount search (§21, v0.21.0): the desktop files sync
 	// scan results into the local filename index, so files the
 	// user never browsed are still searchable. The Agent never
@@ -174,6 +215,15 @@ func main() {
 	if err := application.InitMountService(); err != nil {
 		log.Printf("desktop: mount service: %v", err)
 	}
+
+	// Finder mount / Apple File Provider (v0.73.0): start
+	// the fpapi server + change discoverers for mounts whose
+	// FP switch is on. Logged, never fatal — Finder shows
+	// the daemon-offline wording until the app is back.
+	if err := application.InitFileProvider(); err != nil {
+		log.Printf("desktop: file provider: %v", err)
+	}
+	defer application.ShutdownFileProvider()
 
 	// Restore the persisted mount switches once the background
 	// load finishes: startup order is window → mounts loaded →

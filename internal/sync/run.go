@@ -47,7 +47,17 @@ type Runner struct {
 	// the engine used to copy strictly one file at a time). Deletes
 	// are still sequential and last.
 	concurrency int
-	limiter     *transfer.Limiter
+	// downloadConcurrency / uploadConcurrency 是下载/上传
+	// 各自的并发上限（任务级分别设置），NewRunner 时两者
+	// 默认 = concurrency，SetConcurrencyLimits 可分别改。
+	// executeCopies 据此建一对 phase 信号量存下面两字段，
+	// copyFile 各路径内获取；nil（直接调 copyFile 的测试
+	// 路径）时不限流，保持旧行为。
+	downloadConcurrency int
+	uploadConcurrency   int
+	downloadSem         *transfer.Semaphore
+	uploadSem           *transfer.Semaphore
+	limiter             *transfer.Limiter
 	// OnItemStart / OnItemDone are optional per-file progress
 	// hooks (v0.44.0), called with the run ID and the item path:
 	// start fires before a copy/delete begins, done after it
@@ -140,7 +150,54 @@ func NewRunner(q *transfer.Queue, concurrency int, limiter *transfer.Limiter) *R
 	if concurrency <= 0 {
 		concurrency = 2
 	}
-	return &Runner{Transfers: q, concurrency: concurrency, limiter: limiter}
+	return &Runner{
+		Transfers: q, concurrency: concurrency, limiter: limiter,
+		downloadConcurrency: concurrency, uploadConcurrency: concurrency,
+	}
+}
+
+// SetConcurrencyLimits sets the download and upload phase
+// concurrency separately (同步任务上传/下载并发分别设置).
+// A value <= 0 falls back to the runner's base concurrency;
+// both are clamped to 1–16.
+func (r *Runner) SetConcurrencyLimits(download, upload int) {
+	r.downloadConcurrency = clampPhaseConcurrency(download, r.concurrency)
+	r.uploadConcurrency = clampPhaseConcurrency(upload, r.concurrency)
+}
+
+func clampPhaseConcurrency(v, fallback int) int {
+	if v <= 0 {
+		v = fallback
+	}
+	if v < 1 {
+		v = 1
+	}
+	if v > 16 {
+		v = 16
+	}
+	return v
+}
+
+// acquirePhase takes one slot from a phase semaphore (nil =
+// unlimited, the direct-copyFile test path) and returns its
+// release func. Failure returns ctx.Err() — the caller was
+// cancelled while waiting, never a slot leak.
+func acquirePhase(ctx context.Context, sem *transfer.Semaphore) (func(), error) {
+	if sem == nil {
+		return func() {}, nil
+	}
+	if !sem.Acquire(ctx) {
+		return nil, ctx.Err()
+	}
+	return sem.Release, nil
+}
+
+func (r *Runner) acquireDownload(ctx context.Context) (func(), error) {
+	return acquirePhase(ctx, r.downloadSem)
+}
+
+func (r *Runner) acquireUpload(ctx context.Context) (func(), error) {
+	return acquirePhase(ctx, r.uploadSem)
 }
 
 // ErrDeletesDisabled / ErrDeleteGate are the sentinel errors for
@@ -522,8 +579,9 @@ func aggregateItemErrors(errs []error, what string) error {
 	return fmt.Errorf("sync: %d 个文件%s失败，首个错误：%w", n, what, first)
 }
 
-// executeCopies runs the copy items in parallel up to the
-// concurrency cap. One item's failure is recorded against that
+// executeCopies runs the copy items in parallel, bounded by
+// the download+upload phase semaphores (see below). One item's
+// failure is recorded against that
 // item only — the rest keep running (v0.72.67; before, the first
 // error cancelled the whole context, so one dropped connection
 // left 933 files unattempted and the in-flight ones marked
@@ -534,7 +592,17 @@ func (r *Runner) executeCopies(ctx context.Context, plan *Plan, items []PlanItem
 	if len(items) == 0 {
 		return nil
 	}
-	sem := transfer.NewSemaphore(r.concurrency)
+	// 下载/上传 phase 信号量：copyFile 各路径内获取（重试
+	// attempt 间不占槽，每 attempt 重新获取）。外层 active
+	// 上限 = 下载+上传，让落盘路径里「下载中」与「上传中」
+	// 的文件能并行填满两边，而不是被单一总并发卡住一边。
+	down := clampPhaseConcurrency(r.downloadConcurrency, r.concurrency)
+	up := clampPhaseConcurrency(r.uploadConcurrency, r.concurrency)
+	prevDownSem, prevUpSem := r.downloadSem, r.uploadSem
+	r.downloadSem = transfer.NewSemaphore(down)
+	r.uploadSem = transfer.NewSemaphore(up)
+	defer func() { r.downloadSem, r.uploadSem = prevDownSem, prevUpSem }()
+	sem := transfer.NewSemaphore(down + up)
 	errs := make([]error, len(items))
 	var wg sync.WaitGroup
 	for i, item := range items {
@@ -859,26 +927,54 @@ func (r *Runner) prepareSpool() bool {
 
 // copyFilePipe streams one file from src to dst through io.Pipe,
 // so cross-cloud copies never touch local disk.
+//
+// Phase slots (下载/上传并发分别限流): the upload slot is taken
+// first and held for the whole Upload; the writer goroutine
+// takes a download slot before OpenRead and holds it while
+// streaming. The order is fixed upload→download: a download
+// holder already holds an upload slot and can always make
+// progress, so no deadlock. When upload slots outnumber
+// download slots, the extra Uploads start their sessions and
+// wait on the pipe for data — session pre-warming, not waste.
 func (r *Runner) copyFilePipe(ctx context.Context, srcPath, dstPath string, size int64, src, dst storage.Provider, run *domain.Run) error {
+	releaseUpload, err := r.acquireUpload(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseUpload()
+	// writerCtx lets a returning copyFilePipe unblock a writer
+	// still waiting for a download slot (Upload failed before
+	// any data flowed): without it the goroutine would linger
+	// until a slot freed, then OpenRead a file nobody wants.
+	writerCtx, cancelWriter := context.WithCancel(ctx)
+	defer cancelWriter()
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 	go func() {
-		rc, err := src.OpenRead(ctx, srcPath)
+		releaseDownload, err := r.acquireDownload(writerCtx)
 		if err != nil {
 			_ = pw.CloseWithError(err)
 			errCh <- err
 			return
 		}
-		defer rc.Close()
+		rc, err := src.OpenRead(writerCtx, srcPath)
+		if err != nil {
+			releaseDownload()
+			_ = pw.CloseWithError(err)
+			errCh <- err
+			return
+		}
 		// The limiter paces the source read, so the copy
 		// throughput follows the Settings speed limit. The
 		// counting reader reports every chunk to OnBytesCopied
 		// (v0.48.0) so live progress can show bytes and speed;
 		// it sits inside the limiter so throttled reads are
 		// what gets counted, not the raw source rate.
-		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, ctx: ctx, gate: r.Gate, onRead: func(n int64) {
+		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, ctx: writerCtx, gate: r.Gate, onRead: func(n int64) {
 			r.reportBytes(ctx, run.ID, srcPath, n)
 		}}, r.limiter))
+		_ = rc.Close()
+		releaseDownload()
 		_ = pw.CloseWithError(err)
 		errCh <- err
 	}()
@@ -952,39 +1048,78 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 	if node, err := src.Stat(ctx, srcPath); err == nil {
 		srcModTime = node.ModTime
 	}
+	// Phase slots (下载/上传并发分别限流): the download slot
+	// covers OpenRead + the spool download and is released
+	// before uploadSeekable takes an upload slot, so a file
+	// being uploaded never blocks a download slot (and vice
+	// versa). Every fallback to the pipe path releases the
+	// download slot first — pipe takes upload→download, so
+	// holding download while waiting for upload could cycle.
+	//
+	// A complete spool from an earlier attempt is reused
+	// without a download slot (or even an OpenRead): nothing
+	// is downloaded. The 7-day age check mirrors
+	// prepareSpool's sweep, so a spool the sweep would have
+	// deleted is still re-downloaded, exactly as before.
+	// Checking the file directly (not via prepareSpool) keeps
+	// the probe lazy for seekable local sources.
+	if r.SpoolDir != "" {
+		spoolPath := filepath.Join(r.SpoolDir, spoolName(run.JobID, srcPath, size, srcModTime))
+		if fi, err := os.Stat(spoolPath); err == nil && fi.Size() == size &&
+			!fi.ModTime().Before(time.Now().Add(-7*24*time.Hour)) {
+			f, err := os.Open(spoolPath)
+			if err != nil {
+				log.Printf("sync: open spool %s: %v (falling back to plain copy)", spoolPath, err)
+				return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
+			}
+			return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, f, srcModTime, run, spoolPath)
+		}
+	}
+	releaseDownload, err := r.acquireDownload(ctx)
+	if err != nil {
+		return err
+	}
 	rc, err := src.OpenRead(ctx, srcPath)
 	if err != nil {
+		releaseDownload()
 		return fmt.Errorf("sync: read %s: %w", srcPath, err)
 	}
-	// Already seekable (a local file): no spool, no extra disk.
+	// Already seekable (a local file): no spool, no extra
+	// disk. Release the download slot first — from here it
+	// only occupies an upload slot.
 	if rs, ok := rc.(storage.SeekableSource); ok {
+		releaseDownload()
 		return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, rs, srcModTime, run, "")
 	}
 	// Cloud source: spool it, then upload from the spool. The
-	// directory was probed once for the whole run in
-	// prepareSpool (via useResumable); re-checking here is free
-	// and covers direct copyFileResumable callers.
+	// directory is probed once for the whole run in
+	// prepareSpool; re-checking here is free and covers
+	// direct copyFileResumable callers.
 	if !r.prepareSpool() {
 		_ = rc.Close()
+		releaseDownload()
 		return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
 	}
 	spoolPath := filepath.Join(r.SpoolDir, spoolName(run.JobID, srcPath, size, srcModTime))
 	reuse := false
 	if fi, err := os.Stat(spoolPath); err == nil && fi.Size() == size {
-		// Complete spool from an earlier attempt: reuse it,
-		// no re-download. A partial spool (interrupted
-		// download) is discarded below and downloaded again.
+		// Complete spool appeared since the check above (a
+		// concurrent attempt of the same file): reuse it, no
+		// re-download. A partial spool (interrupted download)
+		// is discarded below and downloaded again.
 		reuse = true
 	}
 	if !reuse {
 		_ = os.Remove(spoolPath)
 		if err := r.downloadSpool(ctx, rc, spoolPath, size); err != nil {
 			_ = rc.Close()
+			releaseDownload()
 			_ = os.Remove(spoolPath)
 			return fmt.Errorf("sync: read %s: %w", srcPath, err)
 		}
 	}
 	_ = rc.Close()
+	releaseDownload()
 	f, err := os.Open(spoolPath)
 	if err != nil {
 		log.Printf("sync: open spool %s: %v (falling back to plain copy)", spoolPath, err)
@@ -1041,6 +1176,14 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 	if c, ok := rs.(io.Closer); ok {
 		defer c.Close()
 	}
+	// Upload phase slot (下载/上传并发分别限流): held for the
+	// whole resumable upload; the download slot was already
+	// released by the caller.
+	releaseUpload, err := r.acquireUpload(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseUpload()
 	// Seed the progress bar with the bytes the server already
 	// holds (ResumeState reads the persisted local row): a
 	// retry continues the bar instead of jumping back to 0, the

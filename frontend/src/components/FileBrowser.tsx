@@ -15,10 +15,10 @@
 // transfers() every 5s.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMyGo, onFileDrop } from 'mygo-runtime'
-import type { Cloud189Family, Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
+import type { Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError, isMpvMissingError, type UploadSkipped } from '../api/client'
-import { formatSize, providerLabel } from '../lib/format'
+import { providerLabel } from '../lib/format'
 import { Skeleton, useClosing } from './motion'
 import ContextMenu, { type ContextMenuEntry } from './ContextMenu'
 import FileTable, { type SortDir, type SortKey } from './FileTable'
@@ -31,219 +31,17 @@ import type { ToastAction } from './Toasts'
 import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
-import { nameRuleHint, validateName } from '../lib/nameRules'
+import { validateName } from '../lib/nameRules'
 import { isVaultMountId } from '../lib/vault'
 import UploadTargetDialog from './UploadTargetDialog'
 import GPGDecryptDialog from './GPGDecryptDialog'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
-import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from './icons'
+import { IconUpload } from './icons'
+import { buildCrumbs, readSortPref, sortNodes, type Crumb, type SearchTarget } from './file-browser/utils'
+import { BrowserToolbar, BulkBar, DropHighlight } from './file-browser/toolbar'
+import { DeleteDialog, ImageHostDialog, NewFolderDialog, RenameDialog, TargetDialogs } from './file-browser/dialogs'
 
-interface Crumb {
-  name: string
-  ref: string
-}
-
-// buildCrumbs — v0.43.0: rebuild the crumb stack for a directory
-// from its (ref, display path). Path-based mounts get one crumb
-// per path segment (so Back walks up the real hierarchy); Drive
-// gets a single ID-addressed crumb (its refs are folder IDs,
-// not paths, and its search results carry no parent path).
-// Shared by the search-target effect and the browse-state
-// restore, so both navigate identically.
-function buildCrumbs(provider: string, dirRef: string, dirPath: string, dirName?: string): Crumb[] {
-  if (!dirPath || dirPath === '/') return []
-  const segments = dirPath.split('/').filter(Boolean)
-  if (provider === 'drive') {
-    return [{ name: dirName ?? segments[segments.length - 1] ?? '', ref: dirRef }]
-  }
-  const built: Crumb[] = []
-  let acc = ''
-  for (const seg of segments) {
-    acc += `/${seg}`
-    built.push({ name: seg, ref: acc })
-  }
-  return built
-}
-
-// Sorting preference (v0.15.0): stored per mount in localStorage
-// (zydrive.sort.<mountId>), default name asc. A corrupt value
-// falls back to the default — never crashes the page.
-function readSortPref(mountId: string): { key: SortKey; dir: SortDir } {
-  try {
-    const raw = window.localStorage.getItem(`zydrive.sort.${mountId}`)
-    if (raw) {
-      const p = JSON.parse(raw) as { key?: unknown; dir?: unknown }
-      if (p.key === 'name' || p.key === 'size' || p.key === 'modTime') {
-        return { key: p.key, dir: p.dir === 'desc' ? 'desc' : 'asc' }
-      }
-    }
-  } catch {
-    // Corrupt value / storage blocked: fall through to default.
-  }
-  return { key: 'name', dir: 'asc' }
-}
-
-// sortNodes orders one directory listing: folders first (Finder
-// habit), then each group sorted by the key. Sizes of folders
-// count as 0 (their size is -1/unknown); modTime sorts by instant.
-function sortNodes(nodes: Node[], key: SortKey, dir: SortDir): Node[] {
-  const cmp = (a: Node, b: Node): number => {
-    if (key === 'name') return a.name.localeCompare(b.name, 'zh')
-    if (key === 'size') return Math.max(0, a.size) - Math.max(0, b.size)
-    return new Date(a.modTime ?? '').getTime() - new Date(b.modTime ?? '').getTime()
-  }
-  const sign = dir === 'asc' ? 1 : -1
-  const dirs = nodes.filter((n) => n.isDir).sort((a, b) => sign * cmp(a, b))
-  const files = nodes.filter((n) => !n.isDir).sort((a, b) => sign * cmp(a, b))
-  return [...dirs, ...files]
-}
-
-// ViewToggle — the list/grid segmented control (v0.13.0).
-// Built in our own Drime tokens (see .view-toggle in tokens.css).
-// The glyphs are flat-color-icons `list` / `grid` (v0.33.0,
-// coloured — user decision: the whole header is colourful).
-// The snippet's trailing info button is intentionally not built —
-// there is nothing to explain about the toggle itself.
-function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange: (v: 'list' | 'grid') => void }) {
-  return (
-    <div className="view-toggle" role="group" aria-label="视图切换">
-      <button
-        type="button"
-        className={view === 'list' ? 'active' : ''}
-        aria-pressed={view === 'list'}
-        aria-label="列表视图"
-        title="列表视图"
-        onClick={() => onChange('list')}
-      >
-        <IconList size={16} />
-      </button>
-      <button
-        type="button"
-        className={view === 'grid' ? 'active' : ''}
-        aria-pressed={view === 'grid'}
-        aria-label="网格视图"
-        title="网格视图"
-        onClick={() => onChange('grid')}
-      >
-        <IconGrid size={16} />
-      </button>
-    </div>
-  )
-}
-
-// SearchTarget — v0.25.0 #4: one search result to open, handed
-// from App (which got the full palette result). dirRef is the List
-// ref of the directory to open — a folder ID for Drive, a path for
-// every other provider; dirPath is that directory's display path
-// ("/" for the root); selectRef is the node to select once the
-// directory loads (null when the hit IS the directory). nonce is a
-// one-shot token: each pick gets a fresh one so the same file
-// picked twice still navigates twice.
-export interface SearchTarget {
-  mountId: string
-  dirRef: string
-  dirPath: string
-  dirName?: string
-  selectRef?: string | null
-  nonce: number
-  // v0.32.0: open the selected file once its directory loads
-  // (favorites / recents "打开") — previewable files open the
-  // fullscreen overlay, the rest go to the system app.
-  openFile?: boolean
-}
-
-
-// 189 空间切换（v0.72.18）：个人云 / 各家庭云在文件列表顶部
-// 切换，不必先单独添加家庭云挂载。底层仍是每空间一个挂载
-// （虚拟子挂载）：文件列表、容量、上传下载、同步任务天然
-// 隔离，不动 provider；首次切到某家庭时自动建它的挂载，
-// 之后直接切。已有家庭云独立挂载就是这里的家庭空间，兼容。
-const cloud189FamiliesCache = new Map<string, Cloud189Family[]>()
-
-function Cloud189SpaceSwitcher({
-  mount,
-  mounts,
-  onSwitchMount,
-  onMountsChanged,
-  onToast,
-}: {
-  mount: Mount
-  mounts: Mount[]
-  onSwitchMount?: (m: Mount) => void
-  onMountsChanged?: () => void
-  onToast?: (message: string, tone?: 'ok' | 'error') => void
-}) {
-  const source = mount.familyCloud ? mounts.find((m) => m.id === mount.familySourceMountId) : mount
-  const [families, setFamilies] = useState<Cloud189Family[] | null>(
-    source ? (cloud189FamiliesCache.get(source.id) ?? null) : null,
-  )
-  const [busy, setBusy] = useState(false)
-  useEffect(() => {
-    if (!source || cloud189FamiliesCache.has(source.id)) return
-    let cancelled = false
-    api
-      .listCloud189Families(source.id)
-      .then((rows) => {
-        cloud189FamiliesCache.set(source.id, rows)
-        if (!cancelled) setFamilies(rows)
-      })
-      .catch(() => {
-        // 没开通家庭云 / 会话失效：不显示切换器，不打扰浏览。
-        if (!cancelled) setFamilies([])
-      })
-    return () => {
-      cancelled = true
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source?.id])
-  if (!source || !families || families.length === 0) return null
-  const current = mount.familyCloud
-    ? (families.find((f) => f.mountId === mount.id)?.familyId ?? '')
-    : 'personal'
-  const switchTo = async (value: string) => {
-    if (busy || value === current) return
-    if (value === 'personal') {
-      onSwitchMount?.(source)
-      return
-    }
-    const fam = families.find((f) => f.familyId === value)
-    if (!fam) return
-    const existing = fam.mountId ? mounts.find((m) => m.id === fam.mountId) : undefined
-    if (existing) {
-      onSwitchMount?.(existing)
-      return
-    }
-    setBusy(true)
-    try {
-      const created = await api.addCloud189FamilyMount(source.id, fam.familyId)
-      cloud189FamiliesCache.delete(source.id)
-      onMountsChanged?.()
-      onSwitchMount?.(created)
-    } catch (e) {
-      onToast?.(friendlyError(e), 'error')
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <select
-      className="select"
-      aria-label="切换个人云 / 家庭云"
-      title="切换个人云 / 家庭云"
-      style={{ width: 'auto', maxWidth: 200, flexShrink: 0 }}
-      value={current}
-      disabled={busy}
-      onChange={(e) => void switchTo(e.target.value)}
-    >
-      <option value="personal">个人云</option>
-      {families.map((f) => (
-        <option key={f.familyId} value={f.familyId}>
-          {f.name ? `家庭云·${f.name}` : '家庭云'}
-        </option>
-      ))}
-    </select>
-  )
-}
+export type { SearchTarget } from './file-browser/utils'
 
 export default function FileBrowser({
   mount,
@@ -1775,32 +1573,7 @@ export default function FileBrowser({
         // nothing to do here besides stopping the navigation.
       }}
     >
-      {/* Drop highlight: transform/opacity only, no layout change.
-          Pale green #f0fdf4 + brand-green dashed border are the
-          existing .file-table selected-row / brand tokens. */}
-      <div
-        aria-hidden
-        style={{
-          position: 'absolute',
-          inset: 8,
-          zIndex: 5,
-          pointerEvents: 'none',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          background: '#f0fdf4',
-          border: '2px dashed var(--brand)',
-          borderRadius: 'var(--radius)',
-          opacity: dragOver ? 1 : 0,
-          transform: dragOver ? 'scale(1)' : 'scale(0.98)',
-          transition:
-            'opacity 500ms cubic-bezier(0.22,1,0.36,1), transform 500ms cubic-bezier(0.22,1,0.36,1)',
-        }}
-      >
-        <span style={{ fontSize: 14, fontWeight: 400, lineHeight: '20px', color: 'var(--ink)' }}>
-          {isMyGo() ? '松开以选择上传文件夹' : '拖拽上传仅在 ZyDrive 桌面窗口中可用'}
-        </span>
-      </div>
+      <DropHighlight dragOver={dragOver} />
       <div
         style={{ flex: 1, minWidth: 0, padding: 16, overflowY: 'auto' }}
         onClick={(e) => {
@@ -1808,152 +1581,49 @@ export default function FileBrowser({
           if (e.target === e.currentTarget) closeInspector()
         }}
       >
-        <div className="crumbs browser-toolbar">
-          {mount.provider === 'cloud189' && (
-            <Cloud189SpaceSwitcher
-              mount={mount}
-              mounts={mounts}
-              onSwitchMount={onSwitchMount}
-              onMountsChanged={onMountsChanged}
-              onToast={onToast}
-            />
-          )}
-          <button onClick={() => setCrumbs([])} style={{ fontWeight: 400 }} title={mount.displayName}>
-            {mount.displayName}
-          </button>
-          {crumbs.map((c, i) => (
-            <span key={`${c.ref}-${i}`} className="crumb-item" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <span className="crumb-sep">/</span>
-              <button onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>{c.name}</button>
-            </span>
-          ))}
-          <span style={{ flex: 1 }} />
-          {/* v0.53.0：当前文件夹内筛选（只对已加载 nodes 按名字
-              过滤，纯前端）。 */}
-          <input
-            className="input filter-input"
-            placeholder="在当前文件夹筛选"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            aria-label="在当前文件夹筛选"
-          />
-          {/* 本文件夹条目数 + 文件总大小：nodes 已加载，本地算，
-              无后端成本。 */}
-          <span className="muted" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>
-            {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
-          </span>
-          {/* v0.31.0：图标按钮（用户明确要求；Demo v8 头栏是文字
-              按钮“新建文件夹 / 上传文件”，这里与原型不一致）。
-              title 保证可发现性。v0.33.0：刷新按钮也改图标按钮，
-              loading 态图标转圈、不写“刷新中…”文字。 */}
-          <button
-            className="icon-btn"
-            title="新建文件夹"
-            aria-label="新建文件夹"
-            onClick={() => {
-              resetNewFolderClose()
-              setNewFolderName('')
-              setNewFolderError(null)
-              setNewFolderOpen(true)
-            }}
-          >
-            <IconNewFolder size={18} />
-          </button>
-          <button className="icon-btn" title="上传文件" aria-label="上传文件" onClick={() => void handlePickFiles()}>
-            <IconUpload size={18} />
-          </button>
-          {/* v0.53.0：上传文件与上传文件夹之间加 1px 竖分隔，
-              减少点错（不改回文字按钮）。 */}
-          <span className="crumb-v-div" aria-hidden />
-          {/* v0.32.0 上传文件夹：文件夹+上箭头（与新建文件夹的
-              文件夹+加号、上传文件的单独上箭头区分），顺序在上传
-              文件之后；演示页同款图标。 */}
-          <button className="icon-btn" title="上传文件夹" aria-label="上传文件夹" onClick={() => void handlePickFolders()}>
-            <IconUploadFolder size={18} />
-          </button>
-          <ViewToggle view={view} onChange={setView} />
-          <button
-            className="icon-btn"
-            title="刷新"
-            aria-label="刷新"
-            disabled={loading || refreshing}
-            onClick={() => {
-              if (refreshing) return
-              setRefreshing(true)
-              void load(true).finally(() => setRefreshing(false))
-            }}
-          >
-            <span className={loading || refreshing ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
-              <IconRefresh size={18} />
-            </span>
-          </button>
-        </div>
+        <BrowserToolbar
+          mount={mount}
+          mounts={mounts}
+          crumbs={crumbs}
+          setCrumbs={setCrumbs}
+          filter={filter}
+          setFilter={setFilter}
+          nodes={nodes}
+          totalFileBytes={totalFileBytes}
+          resetNewFolderClose={resetNewFolderClose}
+          setNewFolderName={setNewFolderName}
+          setNewFolderError={setNewFolderError}
+          setNewFolderOpen={setNewFolderOpen}
+          handlePickFiles={handlePickFiles}
+          handlePickFolders={handlePickFolders}
+          view={view}
+          setView={setView}
+          loading={loading}
+          refreshing={refreshing}
+          setRefreshing={setRefreshing}
+          load={load}
+          onSwitchMount={onSwitchMount}
+          onMountsChanged={onMountsChanged}
+          onToast={onToast}
+        />
 
-        {/* 批量操作栏（v0.15.0）：挪到表格上方、随滚动固定在主区
-            顶部（Demo v8 .bulkbar 淡绿条），不再是灰色的
-            notice-box。只在有勾选时出现；结果消息走右上角
-            Toast（v0.31.0），不写进栏里、也不留在表格下方。
-            v0.33.0：图标优先、全部彩色——下载 / 复制 / 移动 /
-            删除 / 取消选择都是图标按钮（title 与 aria-label
-            保留原文字）；移动是文件夹+右箭头徽章（图标库没有
-            移动图标，见 icons.tsx 的 FolderBadge）。 */}
-        {checked.size > 0 && (
-          <div className="bulkbar">
-            <span>已选 {checked.size} 个</span>
-            <button className="icon-btn" title="下载到默认文件夹" aria-label="下载到默认文件夹" disabled={batchBusy} onClick={() => void handleBatchDownload(checkedRefs())}>
-              <IconDownload size={18} />
-            </button>
-            {/* 没有别的网盘时不渲染“复制到…”——不支持的能力不
-                出现，而不是灰掉点不动（与 Inspector 的 onCopyTo
-                为空时不渲染一致）。 */}
-            {mounts.some((m) => m.id !== mount.id) && (
-              <button
-                className="icon-btn"
-                title="复制到…"
-                aria-label="复制到…"
-                disabled={batchBusy}
-                onClick={() => {
-                  const others = mounts.filter((m) => m.id !== mount.id)
-                  if (others.length > 0) {
-                    setCopyRefs(checkedRefs())
-                    setCopyMount(others[0])
-                  }
-                }}
-              >
-                <IconCopy size={18} />
-              </button>
-            )}
-            <button
-              className="icon-btn"
-              title="移动到…"
-              aria-label="移动到…"
-              disabled={batchBusy}
-              onClick={() => {
-                setMoveRefs(checkedRefs())
-                setMoveMount(mount)
-              }}
-            >
-              <IconMove size={18} />
-            </button>
-            {mount.caps.canDelete && (
-              <button
-                className="icon-btn"
-                title="删除"
-                aria-label="删除"
-                disabled={batchBusy}
-                onClick={() => {
-                  resetDeleteClose()
-                  setDeleteTargets([...checked].map((k) => nodes.find((x) => nodeKey(x) === k)).filter((x): x is Node => !!x))
-                }}
-              >
-                <IconTrash size={18} />
-              </button>
-            )}
-            <button className="icon-btn" title="取消选择" aria-label="取消选择" disabled={batchBusy} onClick={() => setChecked(new Set())}>
-              <IconClose size={18} />
-            </button>
-          </div>
-        )}
+        <BulkBar
+          checked={checked}
+          mount={mount}
+          mounts={mounts}
+          batchBusy={batchBusy}
+          handleBatchDownload={handleBatchDownload}
+          checkedRefs={checkedRefs}
+          setCopyRefs={setCopyRefs}
+          setCopyMount={setCopyMount}
+          setMoveRefs={setMoveRefs}
+          setMoveMount={setMoveMount}
+          resetDeleteClose={resetDeleteClose}
+          setDeleteTargets={setDeleteTargets}
+          nodes={nodes}
+          nodeKey={nodeKey}
+          setChecked={setChecked}
+        />
 
         {skipped.length > 0 && (
           <div className="error-box">
@@ -2088,178 +1758,72 @@ export default function FileBrowser({
           }
         />
       )}
-      {copyMount && (
-        <UploadTargetDialog
-          mount={copyMount}
-          mounts={mounts.filter((m) => m.id !== mount.id)}
-          onMountChange={setCopyMount}
-          initialRef={copyMount.rootRef}
-          fileCount={copyRefs.length}
-          title="复制到哪里？"
-          confirmLabel="复制到这里"
-          onConfirm={(targetRef) => void handleBatchCopyConfirm(targetRef)}
-          onCancel={() => {
-            setCopyMount(null)
-            setCopyRefs([])
-          }}
-        />
-      )}
-      {/* v0.67.0 (Phase 7): 家庭云→个人云转存——目标框固定在
-          对应的个人云挂载上（mounts 只传它一个，不能换盘），
-          在个人云里选目标文件夹；同名文件保留双方、不覆盖。 */}
-      {transferMount && (
-        <UploadTargetDialog
-          mount={transferMount}
-          mounts={[transferMount]}
-          onMountChange={setTransferMount}
-          initialRef={transferMount.rootRef}
-          fileCount={transferRefs.length}
-          title="转存到个人云哪里？"
-          confirmLabel="转存到这里"
-          verb="转存"
-          onConfirm={(targetRef) => void handleTransferConfirm(targetRef)}
-          onCancel={() => {
-            setTransferMount(null)
-            setTransferRefs([])
-          }}
-        />
-      )}
-      {moveMount && (
-        <UploadTargetDialog
-          mount={moveMount}
-          mounts={mounts}
-          onMountChange={setMoveMount}
-          initialRef={moveMount.id === mount.id ? ref : moveMount.rootRef}
-          fileCount={moveRefs.length}
-          title="移动到哪里？"
-          confirmLabel="移动到这里"
-          verb="移动"
-          onConfirm={(targetRef) => void handleMoveConfirm(targetRef)}
-          onCancel={() => {
-            setMoveMount(null)
-            setMoveRefs([])
-          }}
-        />
-      )}
+      <TargetDialogs
+        copyMount={copyMount}
+        mounts={mounts}
+        mount={mount}
+        copyRefs={copyRefs}
+        setCopyMount={setCopyMount}
+        handleBatchCopyConfirm={handleBatchCopyConfirm}
+        setCopyRefs={setCopyRefs}
+        transferMount={transferMount}
+        transferRefs={transferRefs}
+        setTransferMount={setTransferMount}
+        handleTransferConfirm={handleTransferConfirm}
+        setTransferRefs={setTransferRefs}
+        moveMount={moveMount}
+        moveRefs={moveRefs}
+        setMoveMount={setMoveMount}
+        currentRef={ref}
+        handleMoveConfirm={handleMoveConfirm}
+        setMoveRefs={setMoveRefs}
+      />
       {renameTarget && (
-        <div className={`dialog-backdrop${renameClosing ? ' closing' : ''}`} onClick={requestRenameClose}>
-          <div className={`dialog${renameClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>重命名</h1>
-            <input
-              autoFocus
-              className="input"
-              value={renameValue}
-              onChange={(e) => {
-                setRenameValue(e.target.value)
-                setRenameError(null)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleRenameConfirm()
-              }}
-              placeholder="新名字（只填文件名，不能含 /）"
-              aria-label="新名字"
-            />
-            {nameRuleHint(mount.caps) && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>{nameRuleHint(mount.caps)}</p>}
-            {renameError && <div className="error-box" style={{ marginTop: 8 }}>{renameError}</div>}
-            <div className="dialog-actions">
-              <button className="btn" onClick={requestRenameClose}>取消</button>
-              <button className="btn-primary" disabled={batchBusy || renameValue.trim().length === 0} onClick={() => void handleRenameConfirm()}>
-                {batchBusy ? '重命名中…' : '确定'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <RenameDialog
+          renameClosing={renameClosing}
+          requestRenameClose={requestRenameClose}
+          renameValue={renameValue}
+          setRenameValue={setRenameValue}
+          setRenameError={setRenameError}
+          handleRenameConfirm={handleRenameConfirm}
+          mount={mount}
+          renameError={renameError}
+          batchBusy={batchBusy}
+        />
       )}
       {newFolderOpen && (
-        <div className={`dialog-backdrop${newFolderClosing ? ' closing' : ''}`} onClick={requestNewFolderClose}>
-          <div className={`dialog${newFolderClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>新建文件夹</h1>
-            <p className="muted" style={{ margin: '0 0 12px' }}>
-              在{crumbs.length > 0 ? `“${crumbs[crumbs.length - 1].name}”` : `“${mount.displayName}”根目录`}里新建。
-            </p>
-            <input
-              autoFocus
-              className="input"
-              value={newFolderName}
-              onChange={(e) => {
-                setNewFolderName(e.target.value)
-                setNewFolderError(null)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleNewFolderConfirm()
-              }}
-              placeholder="文件夹名（不能含 /）"
-              aria-label="文件夹名"
-            />
-            {nameRuleHint(mount.caps) && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>{nameRuleHint(mount.caps)}</p>}
-            {newFolderError && <div className="error-box" style={{ marginTop: 8 }}>{newFolderError}</div>}
-            <div className="dialog-actions">
-              <button className="btn" onClick={requestNewFolderClose}>取消</button>
-              <button className="btn-primary" disabled={newFolderBusy || newFolderName.trim().length === 0} onClick={() => void handleNewFolderConfirm()}>
-                {newFolderBusy ? '新建中…' : '确定'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <NewFolderDialog
+          newFolderClosing={newFolderClosing}
+          requestNewFolderClose={requestNewFolderClose}
+          crumbs={crumbs}
+          mount={mount}
+          newFolderName={newFolderName}
+          setNewFolderName={setNewFolderName}
+          setNewFolderError={setNewFolderError}
+          handleNewFolderConfirm={handleNewFolderConfirm}
+          newFolderError={newFolderError}
+          newFolderBusy={newFolderBusy}
+        />
       )}
       {deleteTargets && (
-        <div className={`dialog-backdrop${deleteClosing ? ' closing' : ''}`} onClick={requestDeleteClose}>
-          <div className={`dialog${deleteClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>{deleteTargets.length === 1 ? `删除“${deleteTargets[0].name}”？` : `删除 ${deleteTargets.length} 个文件？`}</h1>
-            <p className="muted" style={{ margin: '0 0 8px', wordBreak: 'break-all' }}>
-              {deleteTargets.slice(0, 5).map((n) => n.name).join('、')}
-              {deleteTargets.length > 5 ? ` 等 ${deleteTargets.length} 个` : ''}
-            </p>
-            <p style={{ margin: '0 0 12px' }}>
-              {mount.caps.deleteToTrash
-                ? '将移入回收站，可在网盘回收站恢复。'
-                : '将永久删除，无法恢复。'}
-            </p>
-            <div className="dialog-actions">
-              <button className="btn" onClick={requestDeleteClose}>取消</button>
-              <button className="btn-danger" disabled={batchBusy} onClick={() => void handleDeleteConfirm()}>
-                {batchBusy ? '删除中…' : '删除'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <DeleteDialog
+          deleteClosing={deleteClosing}
+          requestDeleteClose={requestDeleteClose}
+          deleteTargets={deleteTargets}
+          mount={mount}
+          batchBusy={batchBusy}
+          handleDeleteConfirm={handleDeleteConfirm}
+        />
       )}
       {imageHostTarget && (
-        <div className="dialog-backdrop" onClick={() => setImageHostTarget(null)}>
-          <div className="dialog" onClick={(e) => e.stopPropagation()}>
-            <h1>图床直链</h1>
-            <p className="muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
-              {imageHostTarget.name} 已设为任何人可查看，拿到链接的人都能打开这张图；不用时可在详情里撤销分享。
-            </p>
-            {imageHostBusy && <p className="muted">生成中…</p>}
-            {imageHostError && <div className="error-box">{imageHostError}</div>}
-            {imageHostURL &&
-              [
-                { label: '直链', value: imageHostURL },
-                { label: 'Markdown', value: `![${imageHostTarget.name}](${imageHostURL})` },
-                { label: 'HTML', value: `<img src="${imageHostURL}" alt="${imageHostTarget.name}">` },
-              ].map((row) => (
-                <div key={row.label} style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
-                  <span style={{ width: 72, flex: 'none', fontSize: 13 }}>{row.label}</span>
-                  <input className="input" readOnly value={row.value} onFocus={(e) => e.target.select()} style={{ flex: 1 }} />
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(row.value).then(
-                        () => onToast?.(`已复制${row.label}。`),
-                        () => onToast?.('复制失败，请手动选中复制。'),
-                      )
-                    }}
-                  >
-                    复制
-                  </button>
-                </div>
-              ))}
-            <div className="dialog-actions">
-              <button className="btn" onClick={() => setImageHostTarget(null)}>关闭</button>
-            </div>
-          </div>
-        </div>
+        <ImageHostDialog
+          imageHostTarget={imageHostTarget}
+          setImageHostTarget={setImageHostTarget}
+          imageHostBusy={imageHostBusy}
+          imageHostError={imageHostError}
+          imageHostURL={imageHostURL}
+          onToast={onToast}
+        />
       )}
       {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={menuItems(ctxMenu.nodes)} onClose={() => setCtxMenu(null)} />}
       {decryptTargets && (

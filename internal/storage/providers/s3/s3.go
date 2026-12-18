@@ -73,7 +73,34 @@ type Provider struct {
 	// Different files still upload in parallel.
 	resumeMu    sync.Mutex
 	resumeLocks map[string]*sync.Mutex
+
+	// folderCache memoises placeholder-object ModTimes by full
+	// key ("sub/"), zero time included (no placeholder). List
+	// fills folder ModTimes with one HeadObject per folder;
+	// without this, every browse refresh and every sync scan
+	// re-HEADs every folder (a folder-heavy scan roughly
+	// doubles its request count for a display-only date).
+	// A placeholder's LastModified only moves when the
+	// placeholder is rewritten, so positive entries live an
+	// hour; negative ones (folder exists only as a prefix)
+	// five minutes, so a placeholder created elsewhere shows
+	// up soon. Our own Mkdir/Delete/Copy forget the keys they
+	// touch, so in-app changes never wait out the TTL.
+	folderMu    sync.Mutex
+	folderCache map[string]folderModEntry
 }
+
+type folderModEntry struct {
+	mtime   time.Time
+	found   bool // placeholder object exists
+	expires time.Time
+}
+
+const (
+	folderModTTL    = time.Hour
+	folderModNegTTL = 5 * time.Minute
+	folderCacheMax  = 20000
+)
 
 // OpenReadRange implements storage.RangedReader (Phase 3).
 var _ storage.RangedReader = (*Provider)(nil)
@@ -202,6 +229,17 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 		Delimiter: aws.String("/"),
 	})
 	var out []domain.Node
+	// Folder (CommonPrefix) nodes carry no LastModified in the
+	// listing itself; their placeholder object ("sub/", written
+	// by Mkdir and most S3 tools) does. Collect them and fill
+	// ModTime from a HeadObject per folder after pagination —
+	// a folder without a placeholder keeps the zero time, which
+	// the UI renders as "—" (never an invented date).
+	type folderAt struct {
+		idx int
+		key string
+	}
+	var folders []folderAt
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
@@ -209,6 +247,7 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 		}
 		for _, cp := range page.CommonPrefixes {
 			key := aws.ToString(cp.Prefix)
+			folders = append(folders, folderAt{idx: len(out), key: key})
 			out = append(out, domain.Node{
 				Ref:   p.displayRef(key),
 				Path:  "/" + p.displayRef(key),
@@ -234,7 +273,91 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 			})
 		}
 	}
+	// Fill folder ModTimes from placeholder objects, bounded
+	// concurrency so a folder-heavy listing (86 date folders)
+	// does not fire 86 simultaneous HEADs. A missing placeholder
+	// (404) or any HEAD error leaves the zero time — display
+	// only, never fail the listing over it. Cached entries
+	// (folderModTime) make repeat listings HEAD-free.
+	if len(folders) > 0 {
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for _, f := range folders {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				out[f.idx].ModTime, _ = p.folderModTime(ctx, f.key)
+			}()
+		}
+		wg.Wait()
+	}
 	return out, nil
+}
+
+// folderModTime returns the placeholder object key's
+// LastModified and whether the placeholder exists. No
+// placeholder (or a failed HEAD — display only, never an
+// error) reports found=false with the zero time; a
+// placeholder whose HEAD carries no LastModified reports
+// found=true with the zero time, so Stat still recognises
+// an empty folder. Results are memoised per Provider
+// (see folderCache).
+func (p *Provider) folderModTime(ctx context.Context, key string) (time.Time, bool) {
+	now := time.Now()
+	if p.now != nil {
+		now = p.now()
+	}
+	p.folderMu.Lock()
+	if e, ok := p.folderCache[key]; ok && now.Before(e.expires) {
+		p.folderMu.Unlock()
+		return e.mtime, e.found
+	}
+	p.folderMu.Unlock()
+
+	var mtime time.Time
+	head, err := p.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(p.bucket), Key: aws.String(key),
+	})
+	found := err == nil
+	if found {
+		mtime = aws.ToTime(head.LastModified)
+	}
+	ttl := folderModTTL
+	if !found {
+		ttl = folderModNegTTL
+	}
+	p.folderMu.Lock()
+	if p.folderCache == nil {
+		p.folderCache = map[string]folderModEntry{}
+	}
+	if len(p.folderCache) >= folderCacheMax {
+		for k, e := range p.folderCache {
+			if !now.Before(e.expires) {
+				delete(p.folderCache, k)
+			}
+		}
+		if len(p.folderCache) >= folderCacheMax {
+			clear(p.folderCache)
+		}
+	}
+	p.folderCache[key] = folderModEntry{mtime: mtime, found: found, expires: now.Add(ttl)}
+	p.folderMu.Unlock()
+	return mtime, found
+}
+
+// forgetFolderMod drops cached placeholder ModTimes for key
+// and everything under it, after our own mutation rewrote or
+// removed those placeholders.
+func (p *Provider) forgetFolderMod(key string) {
+	p.folderMu.Lock()
+	defer p.folderMu.Unlock()
+	for k := range p.folderCache {
+		if k == key || strings.HasPrefix(k, key) {
+			delete(p.folderCache, k)
+		}
+	}
 }
 
 // Stat returns metadata for one node.
@@ -245,11 +368,19 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	})
 	if err != nil {
 		if isNotFound(err) {
-			// Maybe a directory: probe for children under prefix/.
+			// Maybe a directory: its placeholder object ("sub/")
+			// carries the folder's LastModified; without one,
+			// probe for children under prefix/ and leave the
+			// zero time (UI shows "—").
+			dir := domain.Node{Ref: ref, Path: "/" + strings.Trim(ref, "/"),
+				Name: baseName(strings.TrimSuffix(ref, "/")), IsDir: true, Size: -1}
+			if mt, found := p.folderModTime(ctx, strings.TrimSuffix(key, "/")+"/"); found {
+				dir.ModTime = mt
+				return dir, nil
+			}
 			children, lerr := p.List(ctx, ref)
 			if lerr == nil && len(children) > 0 {
-				return domain.Node{Ref: ref, Path: "/" + strings.Trim(ref, "/"),
-					Name: baseName(strings.TrimSuffix(ref, "/")), IsDir: true, Size: -1}, nil
+				return dir, nil
 			}
 			return domain.Node{}, &storage.ProviderError{Op: "Stat", Provider: "s3",
 				Err: fmt.Errorf("object not found: %s: %w", ref, storage.ErrNotFound)}
@@ -426,6 +557,9 @@ func (p *Provider) Mkdir(ctx context.Context, ref string) error {
 		Bucket: aws.String(p.bucket), Key: aws.String(key),
 		Body: strings.NewReader(""),
 	})
+	if err == nil {
+		p.forgetFolderMod(key)
+	}
 	return p.wrapErr("Mkdir", err)
 }
 
@@ -452,6 +586,9 @@ func (p *Provider) Copy(ctx context.Context, src, dst string) error {
 		Key:        aws.String(p.key(dst)),
 		CopySource: aws.String(p.bucket + "/" + p.key(src)),
 	})
+	if err == nil {
+		p.forgetFolderMod(strings.TrimSuffix(p.key(dst), "/") + "/")
+	}
 	return p.wrapErr("Copy", err)
 }
 
@@ -596,6 +733,9 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 	_, err = p.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(p.bucket), Key: aws.String(key),
 	})
+	if err == nil {
+		p.forgetFolderMod(strings.TrimSuffix(key, "/") + "/")
+	}
 	return p.wrapErr("Delete", err)
 }
 

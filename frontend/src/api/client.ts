@@ -551,6 +551,14 @@ export const api = {
   // 是后端没返回数据，按 bug 处理。
   getMountStatus: () => DesktopService.getMountStatus(),
   setMountEnabled: (mountID: string, enabled: boolean) => DesktopService.setMountEnabled(mountID, enabled),
+  // Finder 挂载（File Provider，v0.73.0）
+  getFPStatus: () => DesktopService.getFPStatus(),
+  setFPEnabled: (mountID: string, enabled: boolean) => DesktopService.setFPEnabled(mountID, enabled),
+  getFPHelperStatus: () => DesktopService.getFPHelperStatus(),
+  setFPHelperEnabled: (enabled: boolean) => DesktopService.setFPHelperEnabled(enabled),
+  resetFPData: () => DesktopService.resetFPData(),
+  revealFPDomainInFinder: (mountID: string) => DesktopService.revealFPDomainInFinder(mountID),
+  deleteFPLocalCopies: (mountID: string) => DesktopService.deleteFPLocalCopies(mountID),
   retryMount: (mountID: string) => DesktopService.retryMount(mountID),
   getMountCacheInfo: async () => nonNullOne(await DesktopService.getMountCacheInfo()),
   clearMountCache: async () => nonNullOne(await DesktopService.clearMountCache()),

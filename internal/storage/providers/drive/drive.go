@@ -196,6 +196,7 @@ func newWithBases(cfg storage.Config, apiBase, uploadBase string) (*Provider, er
 		AccessToken:  cfg.Token,
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
+	ts.SetOnRefreshed(cfg.OnTokenRefreshed) // WP-13 write-back
 	p := &Provider{
 		apiBase:     strings.TrimSuffix(apiBase, "/"),
 		uploadBase:  strings.TrimSuffix(uploadBase, "/"),
@@ -312,12 +313,17 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
 		SupportsMount:           true, // v0.19.0, FUSE P0
-		SupportsPreserveModTime: true, // v0.72.56: metadata modifiedTime on create/update/resumable-session; node() already reads modifiedTime as ModTime
-		SupportsRecursiveList:   true, // v0.72.62: files.list global pagination + parent chain (ListRecursive)
-		IDBased:                 true,
-		MaxFileSize:             5 << 40, // 5 TB
-		MinPartSize:             chunkSize,
-		MaxPathLen:              0,
+		SupportsFileProvider:    true, // v0.73.0, FP 第一版（紧随 OneDrive）
+		// No real upload precondition: files.update has no
+		// documented If-Match on headRevisionId, so FP upload
+		// uses Stat+md5 comparison (plan §8.2, 真账号待验).
+		SupportsConditionalWrite: false,
+		SupportsPreserveModTime:  true, // v0.72.56: metadata modifiedTime on create/update/resumable-session; node() already reads modifiedTime as ModTime
+		SupportsRecursiveList:    true, // v0.72.62: files.list global pagination + parent chain (ListRecursive)
+		IDBased:                  true,
+		MaxFileSize:              5 << 40, // 5 TB
+		MinPartSize:              chunkSize,
+		MaxPathLen:               0,
 	}
 }
 
@@ -340,6 +346,10 @@ type driveFile struct {
 	// field is always populated when the API returns it): the
 	// trash page rebuilds the original path from it.
 	Parents []string `json:"parents,omitempty"`
+	// HeadRevisionID is the current revision (v0.73.0):
+	// Node.Version carries it for FP conflict comparison.
+	HeadRevisionID string `json:"headRevisionId"`
+	Version        string `json:"version"`
 }
 
 func (f driveFile) node(displayPath string) domain.Node {
@@ -375,10 +385,37 @@ func (f driveFile) node(displayPath string) domain.Node {
 	if f.ThumbnailLink != "" {
 		n.ThumbURL = f.ThumbnailLink
 	}
+	n.Version = f.HeadRevisionID
+	if n.Version == "" {
+		n.Version = f.Version
+	}
+	// Native Google documents have no downloadable bytes
+	// (v0.73.0 FP read-only materialisation): mark them so
+	// the FP layer shows the export name and refuses saves.
+	// Extra is a containment zone; only FP reads these keys.
+	if strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") &&
+		f.MimeType != folderMime {
+		if n.Extra == nil {
+			n.Extra = map[string]string{}
+		}
+		n.Extra["nativeDoc"] = "true"
+		if ext, ok := exportExts[f.MimeType]; ok {
+			n.Extra["exportExt"] = ext
+		}
+	}
 	return n
 }
 
-const fileFields = "id,name,mimeType,size,modifiedTime,createdTime,shared,md5Checksum,trashed,webViewLink,thumbnailLink,parents"
+// exportExts maps native types to the extension of their
+// export format (display name in Finder, plan §8.2).
+var exportExts = map[string]string{
+	"application/vnd.google-apps.document":     ".docx",
+	"application/vnd.google-apps.spreadsheet":  ".xlsx",
+	"application/vnd.google-apps.presentation": ".pptx",
+	"application/vnd.google-apps.drawing":      ".png",
+}
+
+const fileFields = "id,name,mimeType,size,modifiedTime,createdTime,shared,md5Checksum,trashed,webViewLink,thumbnailLink,parents,headRevisionId,version"
 
 // --- request helpers ---
 
@@ -765,6 +802,15 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 // default corpus listChildren uses, so the two normally agree;
 // when they do not, the scan must walk, not trust this).
 func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
+	return p.ListRecursivePaged(ctx, ref, nil)
+}
+
+// ListRecursivePaged is ListRecursive with the page hook
+// called between files.list pages
+// (storage.PagedRecursiveLister), so the sync scan can hold
+// the listing at the pause gate mid-pagination instead of
+// only before it starts.
+func (p *Provider) ListRecursivePaged(ctx context.Context, ref string, page func(ctx context.Context) error) ([]domain.Node, error) {
 	rootID, base, err := p.resolveDisplay(ctx, ref)
 	if err != nil {
 		return nil, err
@@ -802,6 +848,11 @@ func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node
 		all = append(all, resp.Files...)
 		if resp.NextPageToken == "" {
 			break
+		}
+		if page != nil {
+			if err := page(ctx); err != nil {
+				return nil, err
+			}
 		}
 		pageToken = resp.NextPageToken
 	}
@@ -880,6 +931,7 @@ func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node
 }
 
 var _ storage.RecursiveLister = (*Provider)(nil)
+var _ storage.PagedRecursiveLister = (*Provider)(nil)
 
 // Stat returns metadata for one node.
 func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
@@ -1674,26 +1726,42 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 // Extra["pathUnknown"] instead of being silently placed at
 // the root: the consumer falls back to a rescan rather than
 // guess where it lives.
+// Delta drains all pages (continuous sync / incremental):
+// a burst bigger than one page must not strand the rest
+// behind a nextPageToken treated as the new cursor.
 func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, string, error) {
+	var out []domain.Node
+	for {
+		changes, next, done, err := p.DeltaPage(ctx, cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		out = append(out, changes...)
+		cursor = next
+		if done {
+			return out, cursor, nil
+		}
+	}
+}
+
+// DeltaPage is one changes page (storage.DeltaPager): the
+// intermediate cursor is nextPageToken, persistable
+// between pages.
+func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node, string, bool, error) {
 	if cursor == "" {
 		var start struct {
 			StartPageToken string `json:"startPageToken"`
 		}
 		if err := p.getJSON(ctx, "Delta", p.apiBase+"/drive/v3/changes/startPageToken", &start); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		cursor = start.StartPageToken
 		// No history to replay from a fresh token.
-		return nil, cursor, nil
+		return nil, cursor, true, nil
 	}
-	// Page through until newStartPageToken (v0.72.57: a burst
-	// bigger than one page must not strand the rest behind a
-	// nextPageToken the watcher would treat as the new cursor
-	// and re-read forever — it works either way, but one call
-	// returning the whole batch keeps pending counts honest).
 	var out []domain.Node
 	parentCache := map[string]string{}
-	for {
+	{
 		u := p.apiBase + "/drive/v3/changes?pageToken=" + url.QueryEscape(cursor) +
 			"&fields=" + url.QueryEscape("nextPageToken,newStartPageToken,changes(fileId,removed,file("+fileFields+"))")
 		var resp struct {
@@ -1706,7 +1774,7 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 			} `json:"changes"`
 		}
 		if err := p.getJSON(ctx, "Delta", u, &resp); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		for _, c := range resp.Changes {
 			if c.Removed || c.File.Trashed {
@@ -1727,7 +1795,7 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 			if len(c.File.Parents) > 0 {
 				parent, err := p.parentDisplayPath(ctx, c.File.Parents[0], parentCache)
 				if err != nil {
-					return nil, "", err
+					return nil, "", false, err
 				}
 				switch {
 				case parent == "":
@@ -1750,12 +1818,12 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 			out = append(out, n)
 		}
 		if resp.NewStartPageToken != "" {
-			return out, resp.NewStartPageToken, nil
+			return out, resp.NewStartPageToken, true, nil
 		}
 		if resp.NextPageToken == "" {
-			return out, cursor, nil
+			return out, cursor, true, nil
 		}
-		cursor = resp.NextPageToken
+		return out, resp.NextPageToken, false, nil
 	}
 }
 

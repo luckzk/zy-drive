@@ -87,6 +87,17 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 	// The target folder for every check below: the picked folder,
 	// or the Copy-mode default (the right pane's current folder).
 	dstRef := EffectiveDstRef(job)
+	// Panel pause gate for a controlled task (nil on a plain
+	// preview): resolved before the cursor capture so a
+	// preview that starts while paused holds before its
+	// first provider call, cursor capture included.
+	gate := a.jobGate(job.ID)
+	if gate != nil {
+		if err := gate.Wait(ctx); err != nil {
+			return nil, err
+		}
+		ctx = sync.WithPauseGate(ctx, gate)
+	}
 	// Capture the source change cursor BEFORE the scan
 	// (v0.72.73 免重扫增量): completing this round binds it to
 	// the baseline, and the next incremental replays changes
@@ -106,7 +117,11 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 	dst = a.withSearchIndex(job.DstMount, dst)
 	// Panel pause (v0.72.37): when this preview runs inside a
 	// controlled task, holding pause also holds the scan.
-	if gate := a.jobGate(job.ID); gate != nil {
+	// The gate rides in ctx as well as in gatedProvider: the
+	// scan's counting loops and recursive page hook check
+	// the ctx gate, so counts freeze where the pause landed
+	// and a Drive/Dropbox pagination holds between pages.
+	if gate != nil {
 		src = gatedProvider{Provider: src, gate: gate}
 		dst = gatedProvider{Provider: dst, gate: gate}
 	}
@@ -207,6 +222,15 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 				dstSnap.Nodes = map[string]domain.Node{srcKey: nd}
 				break
 			}
+		}
+	}
+	// Pause holds before comparing too: a pause landing as
+	// the scans finish must not let the compare/plan (and
+	// its snapshot save) run through while paused. Cancel
+	// while paused aborts with no plan built.
+	if gate != nil {
+		if err := gate.Wait(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if progress != nil {
@@ -360,6 +384,10 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	// never the mount root the empty DstRef alone would mean.
 	dst = sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	runner := sync.NewRunner(a.Queue, conc, lim)
+	// 上传/下载并发分别设置：任务级 >0 用任务级，否则跟随
+	// 全局设置默认并发（conc）。
+	downConc, upConc := jobConcurrency(job, conc)
+	runner.SetConcurrencyLimits(downConc, upConc)
 	runner.Gate = gate
 	// Daily-stats ledger (see transfer_stats.go): every sync copy
 	// that completes records its bytes, classified by the job's
@@ -586,7 +614,30 @@ func ValidateJob(job *domain.SyncJob) error {
 	if job.RunOn == domain.RunOnLocal && job.AgentID != "" {
 		return fmt.Errorf("app: agentId is set but runOn is local")
 	}
+	if job.UploadConcurrency < 0 || job.UploadConcurrency > 16 {
+		return fmt.Errorf("上传并发须为 0（跟随全局设置）或 1–16，当前填的是 %d", job.UploadConcurrency)
+	}
+	if job.DownloadConcurrency < 0 || job.DownloadConcurrency > 16 {
+		return fmt.Errorf("下载并发须为 0（跟随全局设置）或 1–16，当前填的是 %d", job.DownloadConcurrency)
+	}
 	return nil
+}
+
+// jobConcurrency resolves a job's effective download/upload
+// concurrency: a per-job value >0 wins, 0 (or unset) follows
+// the global Settings concurrency.
+func jobConcurrency(job *domain.SyncJob, global int) (down, up int) {
+	down, up = global, global
+	if job == nil {
+		return down, up
+	}
+	if job.DownloadConcurrency > 0 {
+		down = job.DownloadConcurrency
+	}
+	if job.UploadConcurrency > 0 {
+		up = job.UploadConcurrency
+	}
+	return down, up
 }
 
 // ListSyncJobs returns saved jobs from SQLite (newest first). Empty

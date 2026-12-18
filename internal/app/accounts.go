@@ -190,6 +190,65 @@ func (a *App) mountRuntime(cfg *storage.Config, mountID string, provider domain.
 	if provider == domain.ProviderCloud189 {
 		a.attachCloud189SessionHook(cfg, mountID)
 	}
+	// WP-13 (v0.73.0): persist rotated OAuth tokens back into
+	// the encrypted secret blob. OneDrive/Box/Drime rotate
+	// refresh tokens on every refresh; without write-back a
+	// restart fell back to the stale stored token.
+	cfg.OnTokenRefreshed = func(accessToken, refreshToken string) {
+		a.applyTokenRefresh(mountID, accessToken, refreshToken)
+	}
+}
+
+// applyTokenRefresh rewrites the mount's secret blob with
+// the refreshed token pair, preserving every other field.
+// Best effort and failure-isolated: a write failure only
+// means the next load retries the refresh with the old
+// token; it must never fail the operation that refreshed.
+// When no secret row exists yet (refresh during the Add
+// probe) there is nothing to rewrite — the save path stores
+// the credentials it was given, and the next refresh after
+// save writes back normally.
+func (a *App) applyTokenRefresh(mountID, accessToken, refreshToken string) {
+	if a.DB == nil || a.secrets == nil {
+		return
+	}
+	// Desktop + resident helper may both refresh the same
+	// mount; serialise the blob read-modify-write across
+	// processes and re-read inside the lock so a rotated
+	// token is never resurrected by a stale writer.
+	unlock := a.lockTokenWriteBack()
+	defer unlock()
+	ct, err := a.DB.LoadSecret(secretIDFor(mountID))
+	if err != nil {
+		return
+	}
+	plain, err := a.secrets.Decrypt(ct)
+	if err != nil {
+		log.Printf("token write-back: mount %s: decrypt failed: %v", mountID, err)
+		return
+	}
+	var creds mountCredentials
+	if err := json.Unmarshal(plain, &creds); err != nil {
+		log.Printf("token write-back: mount %s: blob corrupt: %v", mountID, err)
+		return
+	}
+	if accessToken != "" {
+		creds.AccessToken = accessToken
+	}
+	if refreshToken != "" {
+		creds.RefreshToken = refreshToken
+	}
+	out, err := json.Marshal(creds)
+	if err != nil {
+		return
+	}
+	ct2, err := a.secrets.Encrypt(out)
+	if err != nil {
+		return
+	}
+	if err := a.DB.SaveSecret(secretIDFor(mountID), ct2); err != nil {
+		log.Printf("token write-back: mount %s: save failed: %v", mountID, err)
+	}
 }
 
 // AddMount registers a Mount and builds its provider from the registry.
@@ -898,6 +957,7 @@ func (a *App) RemoveMount(id string) error {
 		return fmt.Errorf("app: unknown mount %q", id)
 	}
 	group, sortOrder := h.Mount.Group, h.Mount.SortOrder
+	a.fpOnMountRemoved(id)
 	a.mountsMu.Lock()
 	delete(a.mounts, id)
 	a.mountsMu.Unlock()

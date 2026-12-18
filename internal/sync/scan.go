@@ -87,6 +87,14 @@ func ScanWithSharedLimiter(ctx context.Context, p storage.Provider, rootRef stri
 }
 
 func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, progress ScanProgress, limiter ScanLimiter) (*Snapshot, error) {
+	// Panel pause (ctx gate, see WithPauseGate): a scan that
+	// starts while paused holds before its first provider
+	// call, and every counting loop below re-checks the gate
+	// so the reported counts freeze where the pause landed
+	// instead of draining the batch already in hand.
+	if err := waitGate(ctx); err != nil {
+		return nil, err
+	}
 	snap := &Snapshot{Nodes: map[string]domain.Node{}}
 	root := strings.TrimPrefix(rootRef, "local://")
 	root = strings.TrimPrefix(root, "local:")
@@ -99,6 +107,9 @@ func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, pr
 		name := path.Base(node.Name)
 		if name == "" || name == "." || name == "/" {
 			name = path.Base(root)
+		}
+		if err := waitGate(ctx); err != nil {
+			return nil, err
 		}
 		nn := node
 		nn.Path = "/" + name
@@ -119,7 +130,27 @@ func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, pr
 	// provider hiccup) still scans exactly as before. The
 	// one exception is caller cancellation: falling back
 	// would only re-fail slower and mask the cancel.
-	if rl, ok := p.(storage.RecursiveLister); ok {
+	// The paged form is preferred when the provider offers
+	// it: the scan passes its ctx pause gate as the page
+	// hook, so pausing holds the listing between pages (the
+	// app layer's gatedProvider composes its own gate wait
+	// into the same hook — waiting twice on one gate is a
+	// no-op). A provider with only the plain recursive form
+	// still gets the gate check before the call and in the
+	// counting loop below.
+	var listRecursive func(ctx context.Context) ([]domain.Node, error)
+	if pl, ok := p.(storage.PagedRecursiveLister); ok {
+		listRecursive = func(ctx context.Context) ([]domain.Node, error) {
+			return pl.ListRecursivePaged(ctx, rootRef, func(ctx context.Context) error {
+				return waitGate(ctx)
+			})
+		}
+	} else if rl, ok := p.(storage.RecursiveLister); ok {
+		listRecursive = func(ctx context.Context) ([]domain.Node, error) {
+			return rl.ListRecursive(ctx, rootRef)
+		}
+	}
+	if listRecursive != nil {
 		if progress != nil {
 			// Name the root in the run log before the paginated
 			// call starts: a recursive listing stuck paging
@@ -127,10 +158,18 @@ func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, pr
 			// (v0.72.35). Counts follow when it returns.
 			progress(0, 0, "/")
 		}
-		nodes, err := listRecursiveWithRetry(ctx, rl, rootRef, limiter)
+		nodes, err := listRecursiveWithRetry(ctx, listRecursive, limiter)
 		if err == nil {
 			dirs, files := 0, 0
 			for _, n := range nodes {
+				// Pause holds the count where it landed: the
+				// listing already returned in full, but the
+				// reported counts must not drain it while
+				// paused. Resume continues this loop — no
+				// rescan. Cancel while paused aborts.
+				if err := waitGate(ctx); err != nil {
+					return nil, err
+				}
 				disp := n.Path
 				if root != "" {
 					rel := strings.Trim(strings.TrimPrefix(strings.Trim(n.Path, "/"), root+"/"), "/")
@@ -170,19 +209,24 @@ func scanWithLimiter(ctx context.Context, p storage.Provider, rootRef string, pr
 // to the walk — falling back into thousands of folder Listings
 // the moment the provider throttles would make the throttling
 // worse, not better. The slot is released while waiting.
-func listRecursiveWithRetry(ctx context.Context, rl storage.RecursiveLister, rootRef string, limiter ScanLimiter) ([]domain.Node, error) {
+func listRecursiveWithRetry(ctx context.Context, list func(ctx context.Context) ([]domain.Node, error), limiter ScanLimiter) ([]domain.Node, error) {
 	sem := limiter
 	if sem == nil {
 		sem = make(ScanLimiter, ScanConcurrency())
 	}
 	backoff := scanRetryBackoff
 	for attempt := 0; ; attempt++ {
+		// Hold at the pause gate before taking a limiter
+		// slot: a paused side must not starve the other.
+		if err := waitGate(ctx); err != nil {
+			return nil, err
+		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		nodes, err := rl.ListRecursive(ctx, rootRef)
+		nodes, err := list(ctx)
 		<-sem
 		if err == nil {
 			return nodes, nil
@@ -294,6 +338,12 @@ type scanner struct {
 // the pool: parents release their slot before their children
 // need one.
 func (s *scanner) walk(ctx context.Context, ref, disp string, levels int) {
+	// Pause holds a spawned walker before it even names its
+	// folder in the log; cancel while paused ends it here
+	// (scanIntoProgress surfaces ctx.Err()).
+	if err := waitGate(ctx); err != nil {
+		return
+	}
 	if s.progress != nil {
 		s.mu.Lock()
 		dirs, files := s.dirs, s.files
@@ -308,6 +358,15 @@ func (s *scanner) walk(ctx context.Context, ref, disp string, levels int) {
 		return
 	}
 	for _, n := range children {
+		// Pause holds the count (and the subfolder spawn
+		// below) where it landed: a List that returned just
+		// before the pause must not drain its whole batch
+		// into the counts while paused. Resume continues
+		// this loop — the folder is not re-listed. Cancel
+		// while paused ends the walk.
+		if err := waitGate(ctx); err != nil {
+			return
+		}
 		// Display path relative to the scan root.
 		disp := n.Path
 		if s.root != "" {
@@ -370,6 +429,12 @@ func isRateLimitError(err error) bool {
 func (s *scanner) listWithRetry(ctx context.Context, ref string) ([]domain.Node, error) {
 	backoff := scanRetryBackoff
 	for attempt := 0; ; attempt++ {
+		// Hold at the pause gate before taking a limiter
+		// slot (and before each retry): a paused walker
+		// must not consume the shared scan budget.
+		if err := waitGate(ctx); err != nil {
+			return nil, err
+		}
 		select {
 		case s.sem <- struct{}{}:
 		case <-ctx.Done():

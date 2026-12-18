@@ -308,3 +308,51 @@ func TestListSyncJobsNewestFirst(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncJobsConcurrencyRoundTrip (同步任务上传/下载并发分别
+// 设置): the per-job upload/download concurrency caps survive
+// SaveSyncJob (insert + upsert flip, including back to 0 =
+// follow global) and UpdateSyncJobIfExists, defaulting 0.
+func TestSyncJobsConcurrencyRoundTrip(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatalf("cache.Open: %v", err)
+	}
+	defer db.Close()
+
+	j := &domain.SyncJob{
+		ID: "job-conc", Name: "并发任务", SrcMount: "m1",
+		DstMount: "m2", Direction: domain.DirectionCopy,
+		Compare: domain.CompareSize, RunOn: domain.RunOnAgent,
+		Enabled: true, UploadConcurrency: 3, DownloadConcurrency: 1,
+	}
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	jobs, err := db.ListSyncJobs()
+	if err != nil || len(jobs) != 1 ||
+		jobs[0].UploadConcurrency != 3 || jobs[0].DownloadConcurrency != 1 {
+		t.Fatalf("concurrency 3/1 not preserved: %+v, %v", jobs, err)
+	}
+	// Upsert flip: upload back to 0 (follow global), download up.
+	j.UploadConcurrency = 0
+	j.DownloadConcurrency = 16
+	if err := db.SaveSyncJob(j); err != nil {
+		t.Fatalf("SaveSyncJob upsert: %v", err)
+	}
+	jobs, _ = db.ListSyncJobs()
+	if len(jobs) != 1 || jobs[0].UploadConcurrency != 0 || jobs[0].DownloadConcurrency != 16 {
+		t.Fatalf("concurrency 0/16 upsert not preserved: %+v", jobs)
+	}
+	// UpdateSyncJobIfExists path.
+	j.UploadConcurrency = 2
+	j.DownloadConcurrency = 5
+	ok, err := db.UpdateSyncJobIfExists(j)
+	if err != nil || !ok {
+		t.Fatalf("UpdateSyncJobIfExists: ok=%v err=%v", ok, err)
+	}
+	got, err := db.GetSyncJob("job-conc")
+	if err != nil || got.UploadConcurrency != 2 || got.DownloadConcurrency != 5 {
+		t.Fatalf("concurrency via UpdateSyncJobIfExists not preserved: %+v, %v", got, err)
+	}
+}

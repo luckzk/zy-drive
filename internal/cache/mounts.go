@@ -214,6 +214,9 @@ func (db *DB) ListMounts() ([]PersistedMount, error) {
 		// so every load path (startup, TestMount, timeout
 		// copies) sees the same value.
 		m.MountEnabled = cfg["mount_enabled"] == "1"
+		// File Provider switch (v0.73.0): config map
+		// "fp_enabled" ("1"/"0", missing = off), same precedent.
+		m.FPEnabled = cfg["fp_enabled"] == "1"
 		// Per-mount live-search switch (§21, v0.21.0):
 		// persisted as "search_live" ("1"/"0", missing = on)
 		// — the same config-map precedent as MountEnabled.

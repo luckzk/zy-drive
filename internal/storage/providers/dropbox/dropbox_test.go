@@ -123,10 +123,34 @@ type mockFS struct {
 	// deltaPages scripts list_folder/continue answers by
 	// cursor (v0.72.73 Delta drain test).
 	deltaPages map[string]map[string]any
+	// listPageSize, when > 0, pages list_folder answers at
+	// that many entries (listRemainder holds the rest for
+	// list_folder/continue), so the paged recursive
+	// listing's between-pages hook can be exercised.
+	listPageSize  int
+	listRemainder []map[string]any
+	// longpollAuth/longpollContentType/longpollTimeout record
+	// the last list_folder/longpoll request's headers and
+	// timeout arg: the real notify endpoint is No
+	// Authentication and 400s when Authorization is present
+	// (user hit this live 2026-12-17), so the regression test
+	// pins the header's absence.
+	longpollAuth        string
+	longpollContentType string
+	longpollTimeout     float64
+	// curRev is each file's current rev (entryJSON reports
+	// it; upload/finish assign a fresh one). lastUploadArg /
+	// lastCommitArg record the last upload / session-finish
+	// commit args so conditional-write tests can pin mode,
+	// autorename and strict_conflict (v0.73.0 P1).
+	curRev        map[string]string
+	curRevSeq     int
+	lastUploadArg map[string]any
+	lastCommitArg map[string]any
 }
 
 func newMockFS() *mockFS {
-	return &mockFS{dirs: map[string]bool{"": true}, files: map[string][]byte{}, revisions: map[string][]mockRev{}, shared: map[string]string{}, sessions: map[string]*mockSession{}, clientModified: map[string]string{}}
+	return &mockFS{dirs: map[string]bool{"": true}, files: map[string][]byte{}, revisions: map[string][]mockRev{}, shared: map[string]string{}, sessions: map[string]*mockSession{}, clientModified: map[string]string{}, curRev: map[string]string{}}
 }
 
 // truncateSession cuts a server-side session's accepted bytes
@@ -171,6 +195,38 @@ func (m *mockFS) pushRevision(p string) {
 	})
 }
 
+// currentRev is p's live rev ("rev-0" before any upload
+// assigned one, e.g. fixtures seeded straight into files).
+func (m *mockFS) currentRev(p string) string {
+	if r := m.curRev[p]; r != "" {
+		return r
+	}
+	return "rev-0"
+}
+
+// assignRev mints a fresh rev for p after a commit.
+func (m *mockFS) assignRev(p string) {
+	m.curRevSeq++
+	m.curRev[p] = fmt.Sprintf("cur-rev-%d", m.curRevSeq)
+}
+
+// checkWriteMode enforces WriteMode.update: a rev mismatch
+// (or a missing file under strict_conflict) is a 409
+// path/conflict, like Dropbox with autorename:false.
+// Returns false when it already answered the request.
+func (m *mockFS) checkWriteMode(w http.ResponseWriter, pth string, arg map[string]any) bool {
+	mode, _ := arg["mode"].(map[string]any)
+	if mode == nil || mode[".tag"] != "update" {
+		return true
+	}
+	want, _ := mode["update"].(string)
+	if _, exists := m.files[pth]; exists && m.currentRev(pth) == want {
+		return true
+	}
+	writeErr(w, http.StatusConflict, "path/conflict/file/")
+	return false
+}
+
 func (m *mockFS) revisionJSON(p string, r mockRev) map[string]any {
 	name := p[strings.LastIndex(p, "/")+1:]
 	return map[string]any{".tag": "file", "name": name, "path_display": p, "path_lower": strings.ToLower(p),
@@ -197,6 +253,7 @@ func (m *mockFS) entryJSON(p string) map[string]any {
 		clientModified = "2026-11-20T00:00:00Z"
 	}
 	return map[string]any{".tag": "file", "name": name, "path_display": p, "path_lower": strings.ToLower(p), "id": "id:" + p,
+		"rev":  m.currentRev(p),
 		"size": len(data), "content_hash": contentHash(data), "server_modified": "2026-11-24T00:00:00Z",
 		"client_modified": clientModified,
 		"sharing_info":    map[string]any{"read_only": true, "parent_shared_folder_id": "shared-folder-id"}}
@@ -325,16 +382,45 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 				return entries[i]["path_display"].(string) < entries[j]["path_display"].(string)
 			})
 		}
-		writeJSON(w, map[string]any{"entries": entries, "cursor": "cur-" + pth, "has_more": false})
+		hasMore := false
+		if m.listPageSize > 0 && len(entries) > m.listPageSize {
+			m.listRemainder = entries[m.listPageSize:]
+			entries = entries[:m.listPageSize]
+			hasMore = true
+		}
+		writeJSON(w, map[string]any{"entries": entries, "cursor": "cur-" + pth, "has_more": hasMore})
 	case "/2/files/list_folder/continue":
 		if page, ok := m.deltaPages[arg["cursor"].(string)]; ok {
 			writeJSON(w, page)
+			return
+		}
+		if m.listRemainder != nil {
+			entries := m.listRemainder
+			hasMore := false
+			if m.listPageSize > 0 && len(entries) > m.listPageSize {
+				m.listRemainder = entries[m.listPageSize:]
+				entries = entries[:m.listPageSize]
+				hasMore = true
+			} else {
+				m.listRemainder = nil
+			}
+			writeJSON(w, map[string]any{"entries": entries, "cursor": arg["cursor"], "has_more": hasMore})
 			return
 		}
 		writeJSON(w, map[string]any{"entries": []any{}, "cursor": arg["cursor"], "has_more": false})
 	case "/2/files/list_folder/get_latest_cursor":
 		writeJSON(w, map[string]any{"cursor": "latest-cur"})
 	case "/2/files/list_folder/longpoll":
+		m.longpollAuth = r.Header.Get("Authorization")
+		m.longpollContentType = r.Header.Get("Content-Type")
+		if v, ok := arg["timeout"].(float64); ok {
+			m.longpollTimeout = v
+		}
+		if m.longpollAuth != "" {
+			// Mirror the real notify host.
+			writeErr(w, http.StatusBadRequest, "Your request includes an Authorization header, but this function does not use it.")
+			return
+		}
 		writeJSON(w, map[string]any{"changes": true})
 	case "/2/files/get_metadata":
 		if m.dirs[pth] || m.files[pth] != nil {
@@ -463,10 +549,15 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "path/not_found/")
 	case "/2/files/upload":
 		data, _ := io.ReadAll(r.Body)
+		m.lastUploadArg = arg
+		if !m.checkWriteMode(w, pth, arg) {
+			return
+		}
 		cm, _ := arg["client_modified"].(string)
 		m.uploadClientModified = append(m.uploadClientModified, cm)
 		m.pushRevision(pth)
 		m.files[pth] = data
+		m.assignRev(pth)
 		if cm != "" {
 			m.clientModified[pth] = cm
 		} else {
@@ -573,10 +664,15 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		m.lastCommitArg = commit
+		if !m.checkWriteMode(w, cp, commit) {
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		data := append(append([]byte{}, s.data...), body...)
 		m.pushRevision(cp)
 		m.files[cp] = data
+		m.assignRev(cp)
 		stampClientModified()
 		m.dirs[m.parent(cp)] = true
 		s.closed = true
@@ -681,6 +777,45 @@ func newTestProvider(t *testing.T) (*Provider, *httptest.Server) {
 		t.Fatalf("newWithBases: %v", err)
 	}
 	return p, srv
+}
+
+// TestWaitChangesLongpollSendsNoAuth (2026-12-17, user live
+// account): list_folder/longpoll on notify.dropboxapi.com is
+// No Authentication — Dropbox 400s when an Authorization
+// header is present. WaitChanges used to ride downloadClient,
+// whose authTransport stamps Bearer on every request. Pin:
+// no Authorization header, JSON content type, timeout
+// clamped into Dropbox's 30–480s window.
+func TestWaitChangesLongpollSendsNoAuth(t *testing.T) {
+	fs := newMockFS()
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	changed, err := p.WaitChanges(t.Context(), "cursor-1", 5*time.Second)
+	if err != nil {
+		t.Fatalf("WaitChanges: %v", err)
+	}
+	if !changed {
+		t.Fatal("WaitChanges = false, want true")
+	}
+	if fs.longpollAuth != "" {
+		t.Fatalf("longpoll carried Authorization %q, want none", fs.longpollAuth)
+	}
+	if fs.longpollContentType != "application/json" {
+		t.Fatalf("longpoll Content-Type = %q, want application/json", fs.longpollContentType)
+	}
+	if fs.longpollTimeout != 30 {
+		t.Fatalf("longpoll timeout = %v, want clamped to 30", fs.longpollTimeout)
+	}
+	if _, err := p.WaitChanges(t.Context(), "cursor-1", 900*time.Second); err != nil {
+		t.Fatalf("WaitChanges long timeout: %v", err)
+	}
+	if fs.longpollTimeout != 480 {
+		t.Fatalf("longpoll timeout = %v, want clamped to 480", fs.longpollTimeout)
+	}
 }
 
 func TestDropboxContractAgainstMock(t *testing.T) {
@@ -1526,5 +1661,57 @@ func TestDeltaDrainsPagesAndMarksDeleted(t *testing.T) {
 	}
 	if changes[1].Extra["removed"] != "true" || changes[1].Path != "/photos/b.txt" {
 		t.Fatalf("deleted change = %+v, want removed marker + path", changes[1])
+	}
+}
+
+// TestDropboxListRecursivePagedHook: the page hook runs
+// between list_folder cursor pages (so the sync scan can
+// hold the listing at the pause gate mid-pagination), a
+// hook error aborts the listing unwrapped, and plain
+// ListRecursive (nil hook) returns the same subtree.
+func TestDropboxListRecursivePagedHook(t *testing.T) {
+	fs := newMockFS()
+	fs.listPageSize = 2
+	for i := 0; i < 5; i++ {
+		fs.files[fmt.Sprintf("/f%d.txt", i)] = []byte("x")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	ctx := context.Background()
+
+	hookCalls := 0
+	nodes, err := p.ListRecursivePaged(ctx, "", func(ctx context.Context) error {
+		hookCalls++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 5 {
+		t.Fatalf("nodes = %d, want 5", len(nodes))
+	}
+	if hookCalls != 2 {
+		t.Fatalf("page hook calls = %d, want 2 (between pages of 2,2,1)", hookCalls)
+	}
+
+	errStop := errors.New("stop paging")
+	nodes, err = p.ListRecursivePaged(ctx, "", func(ctx context.Context) error { return errStop })
+	if !errors.Is(err, errStop) {
+		t.Fatalf("err = %v, want the hook error unwrapped", err)
+	}
+	if nodes != nil {
+		t.Fatalf("nodes = %v, want nil on hook abort", nodes)
+	}
+
+	nodes, err = p.ListRecursive(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 5 {
+		t.Fatalf("ListRecursive nodes = %d, want 5", len(nodes))
 	}
 }

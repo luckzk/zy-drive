@@ -102,6 +102,15 @@ type Config struct {
 	// like MountID/ResumeStore: it must never be marshalled
 	// into the test memo key (a func value is not JSON).
 	OnSessionUpdated func(SessionUpdate) `json:"-"`
+	// OnTokenRefreshed, when set, is called after a successful
+	// OAuth refresh with the new access token and (possibly
+	// rotated) refresh token (v0.73.0, WP-13). The app/Agent
+	// layer persists them back into the encrypted secret blob;
+	// drivers never persist credentials themselves. Without it,
+	// a rotated refresh token (OneDrive/Box/Drime) lived only
+	// in memory and a restart fell back to the stale stored
+	// one. json:"-" for the same memo reason as above.
+	OnTokenRefreshed func(accessToken, refreshToken string) `json:"-"`
 }
 
 // SessionUpdate is the set of rotated credential values a driver
@@ -162,6 +171,22 @@ type RecursiveLister interface {
 	ListRecursive(ctx context.Context, ref string) ([]domain.Node, error)
 }
 
+// PagedRecursiveLister is RecursiveLister with a hook between
+// pages: page is called after each page except the last,
+// before the next page is fetched, and returning an error
+// from it aborts the listing with that error (returned
+// unwrapped, so a context cancellation stays identifiable).
+// A nil page is exactly ListRecursive. The sync scan uses it
+// to hold a paginated listing at the panel pause gate
+// mid-pagination — RecursiveLister alone only lets the gate
+// be checked before the whole listing starts, so pausing
+// during a long Drive/Dropbox pagination did nothing until
+// it finished. Semantics otherwise mirror RecursiveLister:
+// a partial result is never returned as complete.
+type PagedRecursiveLister interface {
+	ListRecursivePaged(ctx context.Context, ref string, page func(ctx context.Context) error) ([]domain.Node, error)
+}
+
 // Searcher is the optional server-side search interface.
 type Searcher interface {
 	Search(ctx context.Context, query string) ([]domain.Node, error)
@@ -190,6 +215,18 @@ type DeltaSource interface {
 	// Delta returns changed nodes since cursor, plus the new cursor.
 	// An empty cursor means "start from now" (no history replay).
 	Delta(ctx context.Context, cursor string) (changes []domain.Node, newCursor string, err error)
+}
+
+// DeltaPager is the paged half of DeltaSource: one page of
+// changes per call, with an intermediate cursor that can be
+// persisted between pages. The change feed uses it to yield
+// its concurrency slot mid-burst so one huge drive paging
+// for minutes cannot starve the others; Delta (all pages)
+// remains for callers that want the whole batch at once.
+// done reports the burst is fully drained and newCursor is
+// the steady-state cursor.
+type DeltaPager interface {
+	DeltaPage(ctx context.Context, cursor string) (changes []domain.Node, newCursor string, done bool, err error)
 }
 
 // DeltaWaiter is the optional long-poll half of DeltaSource
@@ -466,6 +503,25 @@ type SeekableSource interface {
 // Upload. Callers only use this path when the source is seekable
 // (a local file): cross-cloud pipe copies keep plain Upload,
 // because a pipe cannot re-read the parts it already sent.
+// ErrConflict is returned by ConditionalUploader when the
+// remote node changed since baseVersion was captured: the
+// precondition failed and nothing was overwritten. Callers
+// (File Provider upload) turn it into a conflict copy, never
+// a silent overwrite.
+var ErrConflict = errors.New("storage: remote version changed (conditional write conflict)")
+
+// ConditionalUploader is the optional optimistic-concurrency
+// upload interface (v0.73.0, File Provider): upload ref only
+// if the remote node's current version still equals
+// baseVersion (OneDrive eTag If-Match, Google Drive
+// headRevisionId check). A mismatch returns ErrConflict and
+// leaves the remote untouched. Drivers that cannot honour a
+// real precondition do not implement it; Caps declares the
+// truth via SupportsConditionalWrite.
+type ConditionalUploader interface {
+	UploadConditional(ctx context.Context, ref string, r io.Reader, size int64, baseVersion string) (domain.Node, error)
+}
+
 type ResumableUploader interface {
 	ResumeState(ctx context.Context, ref string, size int64) (doneBytes int64, err error)
 	UploadResumable(ctx context.Context, ref string, rs SeekableSource, size int64) (domain.Node, error)

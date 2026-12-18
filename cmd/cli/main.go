@@ -15,16 +15,29 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"strings"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/logredact"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/providers/s3"
 	"github.com/luckzk/zy-drive/internal/version"
 )
 
+// installLogRedaction routes the standard logger through
+// the redacting writer: the CLI itself prints results with
+// fmt (untouched — that is the user's own listing), but the
+// provider libraries it calls log through the standard
+// logger, and their errors embed presigned/token URLs.
+func installLogRedaction(w io.Writer) {
+	log.SetOutput(logredact.NewWriter(w))
+}
+
 func main() {
+	installLogRedaction(os.Stderr)
 	// --version is handled before flag.Parse: flag.Parse would reject
 	// the undefined -version flag before we get a chance to check it.
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-version") {
@@ -121,7 +134,15 @@ func envOr(key, def string) string {
 	return def
 }
 
+// fatalText is the one-line error the CLI exits with. It is
+// redacted: an S3/provider error can embed a presigned URL
+// or an Authorization header, and terminal output gets
+// pasted into bug reports exactly like a log file.
+func fatalText(err error) string {
+	return "zy-drive: " + logredact.Redact(err.Error())
+}
+
 func fatal(err error) {
-	fmt.Fprintln(os.Stderr, "zy-drive:", err)
+	fmt.Fprintln(os.Stderr, fatalText(err))
 	os.Exit(1)
 }

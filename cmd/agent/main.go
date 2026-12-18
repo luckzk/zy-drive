@@ -22,6 +22,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -37,6 +38,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/auth"
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/logredact"
 	"github.com/luckzk/zy-drive/internal/platform/scheduler"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/providers/box"
@@ -54,7 +56,19 @@ import (
 	"golang.org/x/term"
 )
 
+// installLogRedaction routes the standard logger through
+// the redacting writer (2026-12-18, same as desktop/
+// fphelper): Agent logs land in journald / a log file the
+// user pastes into bug reports, and provider errors embed
+// delta/cursor token URLs and Authorization headers. Only
+// log output is touched — the fmt user output of the CLI
+// subcommands (import/list/...) is not.
+func installLogRedaction(w io.Writer) {
+	log.SetOutput(logredact.NewWriter(w))
+}
+
 func main() {
+	installLogRedaction(os.Stderr)
 	log.SetPrefix("zy-drive-agent: ")
 	if len(os.Args) > 1 {
 		switch os.Args[1] {

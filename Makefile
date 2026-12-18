@@ -1,7 +1,7 @@
 GO ?= go
 GOFLAGS ?= -trimpath
 
-.PHONY: all tidy vet test build build-frontend build-desktop build-agent build-cli clean run-desktop run-agent app check-icon lint lint-go lint-frontend fmt fmt-check
+.PHONY: all tidy vet test build build-frontend build-desktop build-agent build-cli clean run-desktop run-agent app package package-adhoc check-icon lint lint-go lint-frontend fmt fmt-check
 
 all: tidy vet test build
 
@@ -43,7 +43,7 @@ fmt-check:
 fmt:
 	gofmt -w cmd internal
 
-build: build-frontend build-desktop build-agent build-cli
+build: build-frontend build-desktop build-agent build-cli build-fphelper
 
 build-frontend:
 	cd frontend && npm install && npm run build
@@ -56,6 +56,9 @@ build-agent:
 
 build-cli:
 	$(GO) build $(GOFLAGS) -o build/zy-drive ./cmd/cli
+
+build-fphelper:
+	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -o build/zydrive-fpdaemon ./cmd/fphelper
 
 run-desktop: build-desktop
 	./build/zy-drive-desktop --config-dir $(HOME)/.config/zy-drive
@@ -80,6 +83,15 @@ check-icon:
 app: check-icon
 	@command -v mygo >/dev/null 2>&1 || { echo "mygo CLI not found in PATH. Install it with:"; echo "  go install github.com/egoist/mygo/cmd/mygo@v0.10.0"; exit 1; }
 	mygo build -platform $(APP_PLATFORM) -skip-dmg
+
+# 含 File Provider 扩展的自签包（架构 §8.7）：make app 不变，
+# 正式包走 package（需先 export ZYDRIVE_SIGN_IDENTITY，证书见
+# scripts/make-signing-cert.sh）；package-adhoc 仅本机测试、不能分发。
+package:
+	bash scripts/package-macos.sh
+
+package-adhoc:
+	bash scripts/package-macos.sh --adhoc
 
 clean:
 	rm -rf build

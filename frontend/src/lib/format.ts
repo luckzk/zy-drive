@@ -61,10 +61,26 @@ export function formatQuotaSize(bytes: number): string {
   return formatSize(bytes)
 }
 
-export function formatTime(iso?: string | null): string {
-  if (!iso) return '—'
+// parseValidTime — the one gate every time display goes through.
+// Drivers that cannot report a time leave ModTime at the Go zero
+// value, which serialises as "0001-01-01T00:00:00Z" and would
+// otherwise render as the nonsense "1-01-01 08:05" (the LMT offset
+// of the local zone in year 1). Zero / unparsable / empty all mean
+// "unknown" and display as '—', never an invented date.
+export function hasValidTime(iso?: string | null): boolean {
+  return parseValidTime(iso) !== null
+}
+
+function parseValidTime(iso?: string | null): Date | null {
+  if (!iso) return null
   const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
+  if (Number.isNaN(d.getTime()) || d.getFullYear() <= 1) return null
+  return d
+}
+
+export function formatTime(iso?: string | null): string {
+  const d = parseValidTime(iso)
+  if (!d) return '—'
   const pad = (n: number) => String(n).padStart(2, '0')
   const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
   // 今天 / 昨天用相对文案（Finder 习惯），更早的还是绝对日期。
@@ -77,9 +93,8 @@ export function formatTime(iso?: string | null): string {
 }
 
 export function formatDate(iso?: string | null): string {
-  if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
+  const d = parseValidTime(iso)
+  if (!d) return '—'
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
@@ -89,9 +104,8 @@ export function formatDate(iso?: string | null): string {
 // ("昨天 14:20"), older dates as "11月29日 21:12" (this year) or
 // a full date. Future / unparsable values fall back to formatTime.
 export function formatRelativeTime(iso?: string | null): string {
-  if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
+  const d = parseValidTime(iso)
+  if (!d) return '—'
   const now = new Date()
   const diffMs = now.getTime() - d.getTime()
   if (diffMs >= 0 && diffMs < 60_000) return '刚刚'

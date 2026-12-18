@@ -43,6 +43,21 @@ type TokenSource struct {
 	mu        sync.Mutex
 	token     *Token
 	refresher Refresher
+	// onRefreshed, when set via SetOnRefreshed, is called after
+	// every successful refresh with the new token pair
+	// (v0.73.0, WP-13): providers that rotate refresh tokens
+	// (OneDrive/Box/Drime) otherwise lose the new refresh token
+	// on restart. Called WITHOUT mu held, so the callback may
+	// safely read Current() or persist synchronously.
+	onRefreshed func(accessToken, refreshToken string)
+}
+
+// SetOnRefreshed installs the post-refresh callback. Drivers
+// wire it from storage.Config.OnTokenRefreshed at construction.
+func (s *TokenSource) SetOnRefreshed(fn func(accessToken, refreshToken string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onRefreshed = fn
 }
 
 // NewTokenSource returns a source holding token; refresher may be nil
@@ -54,11 +69,13 @@ func NewTokenSource(token *Token, refresher Refresher) *TokenSource {
 // Token returns a valid access token, refreshing first when expired.
 func (s *TokenSource) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.token != nil && !s.token.Expired() {
-		return s.token.AccessToken, nil
+		tok := s.token.AccessToken
+		s.mu.Unlock()
+		return tok, nil
 	}
 	if s.refresher == nil {
+		s.mu.Unlock()
 		return "", errors.New("oauth: token expired and no refresher configured")
 	}
 	refresh := ""
@@ -67,14 +84,19 @@ func (s *TokenSource) Token(ctx context.Context) (string, error) {
 	}
 	next, err := s.refresher(ctx, refresh)
 	if err != nil {
+		s.mu.Unlock()
 		return "", err
 	}
 	s.token = next
+	cb := s.onRefreshed
+	s.mu.Unlock()
+	if cb != nil {
+		cb(next.AccessToken, next.RefreshToken)
+	}
 	return next.AccessToken, nil
 }
 
-// Current returns the token without refreshing (for persistence after a
-// refresh performed elsewhere, e.g. by the Agent).
+// Current returns the token without refreshing.
 func (s *TokenSource) Current() *Token {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -37,7 +37,13 @@ type Node struct {
 	// algorithms differ (e.g. Dropbox content_hash vs S3 ETag).
 	Hash     string `json:"hash,omitempty"`
 	HashKind string `json:"hashKind,omitempty"`
-	Mime     string `json:"mime,omitempty"`
+	// Version is the provider's optimistic-concurrency token for
+	// this node (OneDrive eTag, Google Drive headRevisionId,
+	// Dropbox rev), when the driver reports one (v0.73.0, File
+	// Provider conditional write). Empty = unknown; callers must
+	// fall back to Stat+hash comparison, never invent one.
+	Version string `json:"version,omitempty"`
+	Mime    string `json:"mime,omitempty"`
 	// StorageClass is the provider's storage tier, display-only
 	// (S3/R2: STANDARD, STANDARD_IA, GLACIER, ...). Empty when
 	// the provider has no such concept. ZyDrive never changes

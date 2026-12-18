@@ -75,3 +75,23 @@ func TestRefreshWithoutRefresher(t *testing.T) {
 		t.Fatalf("Refresh without refresher: want an error")
 	}
 }
+
+// WP-13: the post-refresh callback receives the rotated
+// pair so the app layer can persist it.
+func TestTokenSourceOnRefreshed(t *testing.T) {
+	ts := NewTokenSource(&Token{AccessToken: "old", RefreshToken: "rt-1"},
+		func(ctx context.Context, rt string) (*Token, error) {
+			if rt != "rt-1" {
+				t.Errorf("refresher got rt %q", rt)
+			}
+			return &Token{AccessToken: "new", RefreshToken: "rt-2"}, nil
+		})
+	var gotAccess, gotRefresh string
+	ts.SetOnRefreshed(func(a, r string) { gotAccess, gotRefresh = a, r })
+	if _, err := ts.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if gotAccess != "new" || gotRefresh != "rt-2" {
+		t.Fatalf("callback got %q/%q", gotAccess, gotRefresh)
+	}
+}

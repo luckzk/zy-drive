@@ -71,8 +71,16 @@ type Provider struct {
 	// download ran on the same 120s client). Cancellation comes
 	// from ctx.
 	downloadClient *shttp.Client
-	mountID        string       // "" while the mount is unsaved; keys resume sessions
-	store          upload.Store // nil = resume disabled (fresh session, abort on failure)
+	// notifyClient serves only list_folder/longpoll on
+	// notify.dropboxapi.com: that endpoint is No Authentication
+	// (the cursor is the capability) and Dropbox answers 400
+	// when an Authorization header is present, so this client
+	// must NOT carry authTransport. No total timeout either —
+	// longpoll blocks up to its timeout arg (30–480s) plus up
+	// to 90s of server jitter; ctx cancels.
+	notifyClient *shttp.Client
+	mountID      string       // "" while the mount is unsaved; keys resume sessions
+	store        upload.Store // nil = resume disabled (fresh session, abort on failure)
 
 	// resumeMu serialises UploadResumable per ref: two attempts
 	// for the same file must never interleave their part uploads,
@@ -116,6 +124,7 @@ func newWithBases(cfg storage.Config, apiBase, contentBase string) (*Provider, e
 		AccessToken:  cfg.Token,
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
+	ts.SetOnRefreshed(cfg.OnTokenRefreshed) // WP-13 write-back
 	p := &Provider{apiBase: strings.TrimSuffix(apiBase, "/"), contentBase: strings.TrimSuffix(contentBase, "/"), tokens: ts,
 		mountID: cfg.MountID, store: cfg.ResumeStore, resumeLocks: map[string]*sync.Mutex{}}
 	// The Authorization header is attached by the transport on
@@ -156,6 +165,12 @@ func newWithBases(cfg storage.Config, apiBase, contentBase string) (*Provider, e
 	p.downloadClient.HTTP.Timeout = 0
 	p.downloadClient.HTTP.Transport = authTransport{base: netproxy.TransportOrShared(cfg.Proxy), tokens: ts}
 	p.downloadClient.OnAuthExpired = p.client.OnAuthExpired
+	// Longpoll client: proxy-aware transport WITHOUT auth (see
+	// the notifyClient field comment); no OnAuthExpired hook —
+	// there is no token to refresh on this endpoint.
+	p.notifyClient = shttp.NewWithProxy(nil, cfg.Proxy)
+	p.notifyClient.HTTP.Timeout = 0
+	p.notifyClient.HTTP.Transport = netproxy.TransportOrShared(cfg.Proxy)
 	return p, nil
 }
 
@@ -180,25 +195,27 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{
 		CanMkdir: true, CanRename: true, CanDelete: true, DeleteToTrash: true,
-		SupportsServerSideCopy:  true,
-		SupportsVersions:        true,
-		SupportsShare:           true,
-		SupportsRevokeShare:     true,
-		SupportsShareList:       true, // v0.26.0, share page
-		SupportsSearch:          true,
-		SupportsDelta:           true, // list_folder cursor + longpoll
-		SupportsThumbnail:       true,
-		SupportsResumableUpload: true, // v0.23.0, persisted cross-restart resume (see resume.go)
-		SupportsEncryption:      false,
-		SupportsStorageClass:    false,
-		SupportsPresignedURL:    false,   // Dropbox uses temporary links instead
-		SupportsMount:           true,    // v0.19.0, FUSE P0
-		SupportsPreserveModTime: true,    // v0.72.56: client_modified on upload / session-finish commit; node() reads it back as ModTime
-		SupportsRecursiveList:   true,    // v0.72.62: list_folder recursive=true (ListRecursive)
-		IDBased:                 false,   // path-based
-		MaxFileSize:             2 << 40, // 2 TiB per upload session: Dropbox raised the API session limit from 350 GiB to 2 TiB (staff announcement 2025-12-22); the API spec docstrings still say 350 GB, the 2 TiB figure is the newer word
-		MinPartSize:             chunkSize,
-		MaxPathLen:              0, // no documented hard limit
+		SupportsServerSideCopy:   true,
+		SupportsVersions:         true,
+		SupportsShare:            true,
+		SupportsRevokeShare:      true,
+		SupportsShareList:        true, // v0.26.0, share page
+		SupportsSearch:           true,
+		SupportsDelta:            true, // list_folder cursor + longpoll
+		SupportsThumbnail:        true,
+		SupportsResumableUpload:  true, // v0.23.0, persisted cross-restart resume (see resume.go)
+		SupportsEncryption:       false,
+		SupportsStorageClass:     false,
+		SupportsPresignedURL:     false,   // Dropbox uses temporary links instead
+		SupportsMount:            true,    // v0.19.0, FUSE P0
+		SupportsFileProvider:     true,    // v0.73.0 P1: Finder 挂载第三家（list_folder cursor + longpoll 变更、rev 条件写）
+		SupportsConditionalWrite: true,    // v0.73.0 P1: WriteMode.update{rev} + autorename:false + strict_conflict:true，rev 不符报错不覆盖
+		SupportsPreserveModTime:  true,    // v0.72.56: client_modified on upload / session-finish commit; node() reads it back as ModTime
+		SupportsRecursiveList:    true,    // v0.72.62: list_folder recursive=true (ListRecursive)
+		IDBased:                  false,   // path-based
+		MaxFileSize:              2 << 40, // 2 TiB per upload session: Dropbox raised the API session limit from 350 GiB to 2 TiB (staff announcement 2025-12-22); the API spec docstrings still say 350 GB, the 2 TiB figure is the newer word
+		MinPartSize:              chunkSize,
+		MaxPathLen:               0, // no documented hard limit
 	}
 }
 
@@ -243,6 +260,10 @@ func (e dbxEntry) node() domain.Node {
 		n.Size = e.Size
 		n.Hash = e.ContentHash
 		n.HashKind = "content_hash"
+		// Version is the rev: the optimistic-concurrency token
+		// UploadConditional sends back as WriteMode.update
+		// (File Provider conflict rule, v0.73.0 P1).
+		n.Version = e.Rev
 	}
 	if e.ID != "" {
 		n.Extra["dropboxId"] = e.ID
@@ -440,7 +461,7 @@ func (p *Provider) wrap(op string, err error) error {
 
 // List returns direct children of ref. Pagination is consumed inside.
 func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) {
-	return p.listFolder(ctx, "List", ref, false)
+	return p.listFolder(ctx, "List", ref, false, nil)
 }
 
 // ListRecursive implements storage.RecursiveLister (v0.72.62):
@@ -451,17 +472,27 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 // A file ref errors (path/not_folder) and the scan falls back
 // to the per-folder walk, exactly as the interface promises.
 func (p *Provider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
-	return p.listFolder(ctx, "ListRecursive", ref, true)
+	return p.ListRecursivePaged(ctx, ref, nil)
+}
+
+// ListRecursivePaged is ListRecursive with the page hook
+// called between cursor pages (storage.PagedRecursiveLister),
+// so the sync scan can hold the listing at the pause gate
+// mid-pagination instead of only before it starts.
+func (p *Provider) ListRecursivePaged(ctx context.Context, ref string, page func(ctx context.Context) error) ([]domain.Node, error) {
+	return p.listFolder(ctx, "ListRecursive", ref, true, page)
 }
 
 var _ storage.RecursiveLister = (*Provider)(nil)
+var _ storage.PagedRecursiveLister = (*Provider)(nil)
 
 // listFolder is List / ListRecursive's shared pagination:
 // list_folder then list_folder/continue until has_more is
 // false. limit=2000 is the API maximum page size; without it
 // Dropbox pages at its own smaller default and a deep tree
-// pays more round-trips than it has to.
-func (p *Provider) listFolder(ctx context.Context, op, ref string, recursive bool) ([]domain.Node, error) {
+// pays more round-trips than it has to. page, when set, runs
+// between pages; its error aborts the listing unwrapped.
+func (p *Provider) listFolder(ctx context.Context, op, ref string, recursive bool, page func(ctx context.Context) error) ([]domain.Node, error) {
 	var out []domain.Node
 	var resp listResp
 	if err := p.rpc(ctx, op, "/2/files/list_folder",
@@ -477,6 +508,11 @@ func (p *Provider) listFolder(ctx context.Context, op, ref string, recursive boo
 		}
 		if !resp.HasMore {
 			break
+		}
+		if page != nil {
+			if err := page(ctx); err != nil {
+				return nil, err
+			}
 		}
 		var next listResp
 		if err := p.rpc(ctx, op, "/2/files/list_folder/continue",
@@ -622,12 +658,51 @@ func uploadModTimeString(ctx context.Context) (string, bool) {
 // Upload writes a file. Small files use one call; large or unknown-size
 // files use an upload session with 4 MiB chunks.
 func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
+	return p.uploadMode(ctx, ref, r, size, "overwrite", false)
+}
+
+// UploadConditional implements storage.ConditionalUploader
+// (v0.73.0 P1, File Provider): WriteMode.update pinned to
+// baseVersion (the rev captured at materialisation) with
+// autorename:false + strict_conflict:true, so a rev
+// mismatch — including the file having been deleted —
+// fails with a conflict error instead of committing a
+// "conflicted copy" or silently overwriting. The FP layer
+// turns ErrConflict into its own conflict copy. Works for
+// both the single-call and session paths (the mode rides
+// the session-finish commit).
+func (p *Provider) UploadConditional(ctx context.Context, ref string, r io.Reader, size int64, baseVersion string) (domain.Node, error) {
+	if baseVersion == "" {
+		return domain.Node{}, storage.ErrNotImplemented
+	}
+	mode := map[string]any{".tag": "update", "update": baseVersion}
+	node, err := p.uploadMode(ctx, ref, r, size, mode, true)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusConflict &&
+			strings.Contains(ae.summary, "conflict") {
+			return domain.Node{}, storage.ErrConflict
+		}
+		return domain.Node{}, err
+	}
+	return node, nil
+}
+
+var _ storage.ConditionalUploader = (*Provider)(nil)
+
+// uploadMode is Upload with an explicit WriteMode.
+// strictConflict adds strict_conflict:true (conditional
+// writes only; plain overwrite keeps the historical shape).
+func (p *Provider) uploadMode(ctx context.Context, ref string, r io.Reader, size int64, mode any, strictConflict bool) (domain.Node, error) {
 	if size >= 0 && size <= singleUploadLimit {
 		data, err := io.ReadAll(io.LimitReader(r, singleUploadLimit+1))
 		if err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
-		arg := map[string]any{"path": normRef(ref), "mode": "overwrite", "autorename": false}
+		arg := map[string]any{"path": normRef(ref), "mode": mode, "autorename": false}
+		if strictConflict {
+			arg["strict_conflict"] = true
+		}
 		// v0.72.56: client_modified stamps the source mtime;
 		// Dropbox reports it back as the entry's
 		// client_modified, which node() reads as ModTime.
@@ -656,10 +731,10 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 		}
 		return e.node(), nil
 	}
-	return p.uploadSession(ctx, ref, r)
+	return p.uploadSessionMode(ctx, ref, r, mode, strictConflict)
 }
 
-func (p *Provider) uploadSession(ctx context.Context, ref string, r io.Reader) (domain.Node, error) {
+func (p *Provider) uploadSessionMode(ctx context.Context, ref string, r io.Reader, mode any, strictConflict bool) (domain.Node, error) {
 	// Start session.
 	req, err := p.contentReq(ctx, http.MethodPost, "/2/files/upload_session/start",
 		map[string]any{"close": false}, nil)
@@ -692,7 +767,7 @@ func (p *Provider) uploadSession(ctx context.Context, ref string, r io.Reader) (
 			closeSession := readErr == io.EOF || readErr == io.ErrUnexpectedEOF
 			// Append (or finish directly when this is the last chunk).
 			if closeSession {
-				return p.sessionFinish(ctx, ref, start.SessionID, offset, chunk)
+				return p.sessionFinishMode(ctx, ref, start.SessionID, offset, chunk, mode, strictConflict)
 			}
 			if err := p.sessionAppend(ctx, start.SessionID, offset, chunk, false); err != nil {
 				return domain.Node{}, err
@@ -701,7 +776,7 @@ func (p *Provider) uploadSession(ctx context.Context, ref string, r io.Reader) (
 		}
 		if readErr == io.EOF {
 			// Empty file or exact multiple of chunkSize: finish with empty chunk.
-			return p.sessionFinish(ctx, ref, start.SessionID, offset, nil)
+			return p.sessionFinishMode(ctx, ref, start.SessionID, offset, nil, mode, strictConflict)
 		}
 		if readErr != nil && readErr != io.ErrUnexpectedEOF {
 			return domain.Node{}, p.wrap("Upload", readErr)
@@ -730,11 +805,20 @@ func (p *Provider) sessionAppend(ctx context.Context, sessionID string, offset i
 	return nil
 }
 
+// sessionFinish commits a session with plain overwrite
+// (UploadResumable path, resume.go).
 func (p *Provider) sessionFinish(ctx context.Context, ref, sessionID string, offset int64, chunk []byte) (domain.Node, error) {
+	return p.sessionFinishMode(ctx, ref, sessionID, offset, chunk, "overwrite", false)
+}
+
+func (p *Provider) sessionFinishMode(ctx context.Context, ref, sessionID string, offset int64, chunk []byte, mode any, strictConflict bool) (domain.Node, error) {
 	if chunk == nil {
 		chunk = []byte{}
 	}
-	commit := map[string]any{"path": normRef(ref), "mode": "overwrite", "autorename": false}
+	commit := map[string]any{"path": normRef(ref), "mode": mode, "autorename": false}
+	if strictConflict {
+		commit["strict_conflict"] = true
+	}
 	// v0.72.56: the commit info is where a session upload
 	// stamps client_modified — same field, same meaning as
 	// the single-call upload. This covers Upload's session
@@ -915,41 +999,41 @@ func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, err
 // history replay — v0.72.57; the old fresh-listing form reported
 // the whole tree as changes, which a watcher would read as a
 // burst). A non-empty cursor continues from it.
+// Delta drains all pages (continuous sync / incremental).
 func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, string, error) {
+	var out []domain.Node
+	for {
+		changes, next, done, err := p.DeltaPage(ctx, cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		out = append(out, changes...)
+		cursor = next
+		if done {
+			return out, cursor, nil
+		}
+	}
+}
+
+// DeltaPage is one list_folder page (storage.DeltaPager).
+func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node, string, bool, error) {
 	var resp listResp
 	if cursor == "" {
 		if err := p.rpc(ctx, "Delta", "/2/files/list_folder/get_latest_cursor",
 			map[string]any{"path": "", "recursive": true, "include_deleted": true}, &resp); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
-		return nil, resp.Cursor, nil
-	} else {
-		if err := p.rpc(ctx, "Delta", "/2/files/list_folder/continue",
-			map[string]any{"cursor": cursor}, &resp); err != nil {
-			return nil, "", err
-		}
+		return nil, resp.Cursor, true, nil
+	}
+	if err := p.rpc(ctx, "Delta", "/2/files/list_folder/continue",
+		map[string]any{"cursor": cursor}, &resp); err != nil {
+		return nil, "", false, err
 	}
 	out := make([]domain.Node, 0, len(resp.Entries))
 	for _, e := range resp.Entries {
 		out = append(out, e.node())
 	}
-	// Drain has_more pages in one call (v0.72.73): the
-	// incremental planner treats one Delta answer as the whole
-	// change batch since the cursor; stranding the tail behind
-	// an intermediate cursor would split one burst across
-	// rounds for no reason.
-	for resp.HasMore && resp.Cursor != "" {
-		var next listResp
-		if err := p.rpc(ctx, "Delta", "/2/files/list_folder/continue",
-			map[string]any{"cursor": resp.Cursor}, &next); err != nil {
-			return nil, "", err
-		}
-		for _, e := range next.Entries {
-			out = append(out, e.node())
-		}
-		resp = next
-	}
-	return out, resp.Cursor, nil
+	return out, resp.Cursor, !resp.HasMore, nil
 }
 
 // WaitChanges implements storage.DeltaWaiter via
@@ -977,9 +1061,10 @@ func (p *Provider) WaitChanges(ctx context.Context, cursor string, timeout time.
 		return false, p.wrap("WaitChanges", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	// Long-poll outlives the API client's 120s total timeout;
-	// use the no-total-timeout download client (ctx cancels).
-	resp, err := p.downloadClient.Do(ctx, req)
+	// Dedicated no-auth, no-total-timeout client: the notify
+	// endpoint rejects Authorization headers (400) and blocks
+	// up to secs+90s of jitter (ctx cancels).
+	resp, err := p.notifyClient.Do(ctx, req)
 	if err != nil {
 		return false, p.wrap("WaitChanges", err)
 	}

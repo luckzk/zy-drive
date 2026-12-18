@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/logredact"
 )
 
 // SaveTransfer persists a transfer. It implements transfer.Store.
@@ -16,6 +17,10 @@ import (
 func (db *DB) SaveTransfer(t *domain.Transfer) error {
 	cp := *t
 	t = &cp
+	// Provider error text can embed token URLs; redact before
+	// it lands (and before vault sealing, so the opened text
+	// is already clean).
+	t.Error = logredact.Redact(t.Error)
 	var err error
 	// Either side being a vault seals both refs: the other
 	// side's local path carries the plaintext file name too.

@@ -23,106 +23,27 @@
 // （tokens.css），否则每次回切都会重播。加载态是 skeleton 块
 // （no "加载中…" text, no spinner）。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, CacheInfo, Mount, MountEntryStatus, MountQuota, PlayerMpvStatus, ProxyEntry, Settings, SystemProxyInfo, VersionInfo, VolumeStatus } from '../mygo'
+import type { Agent, CacheInfo, FPDomainStatus, Mount, MountEntryStatus, MountQuota, PlayerMpvStatus, ProxyEntry, Settings, SystemProxyInfo, VersionInfo, VolumeStatus } from '../mygo'
 import { api, friendlyError } from '../api/client'
-import { formatSize, formatTime, isOAuthProvider, mountStatusLabel, newId, providerLabel } from '../lib/format'
+import { formatSize, newId } from '../lib/format'
 import { t, type Lang } from '../lib/i18n'
-import { FRONTEND_VERSION } from '../version'
-import { Skeleton, staggerStyle, useClosing } from '../components/motion'
-import Segmented from '../components/Segmented'
-import QuotaBar from '../components/QuotaBar'
-import GPGSettingsSection from '../components/GPGSettingsSection'
-import SearchableSelect from '../components/SearchableSelect'
-import { IconCheck, IconPencil, IconRefresh, IconRotate, IconTrash, SectionIcon } from '../components/icons'
+import { useClosing } from '../components/motion'
+import type { QuickAddCandidate, SettingsSection } from './settings/shared'
+import { GeneralSection } from './settings/general'
+import { SearchSection } from './settings/search'
+import { NetworkSection } from './settings/network'
+import { ProxySection, ProxyDialog, ProxyTestDialog, DeleteProxyDialog } from './settings/proxy'
+import { DrivesSection, RootDialog } from './settings/drives'
+import { SyncSection } from './settings/sync'
+import { PlayerSection } from './settings/player'
+import { GpgSection } from './settings/gpg'
+import { CacheSection } from './settings/cache'
+import { MountSection } from './settings/mount'
+import { AgentSection, AgentDialog, ExportDialog } from './settings/agent'
+import { AboutSection } from './settings/about'
 
-export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy' | 'player' | 'gpg'
+export type { SettingsSection } from './settings/shared'
 
-// SectionHead — one Settings section's title row: flat-color-icons
-// glyph + 18px title (weight stays 400) + one-line description,
-// with a divider under it (tokens.css). The title row is the
-// hierarchy: icon + size, never bold.
-function SectionHead({
-  section,
-  title,
-  desc,
-  action,
-}: {
-  section: SettingsSection
-  title: string
-  desc: string
-  action?: React.ReactNode
-}) {
-  return (
-    <div className="settings-card-head">
-      <div className="settings-card-title">
-        <SectionIcon section={section} />
-        <h2>{title}</h2>
-        {action && <span style={{ flex: 1 }} />}
-        {action}
-      </div>
-      <p className="settings-card-desc">{desc}</p>
-    </div>
-  )
-}
-
-
-// Switch — Drime 式开关（灰底关 / 品牌绿底开，白圆钮，44×24）。
-// disabled 只在开关自己的后端调用在途时用（点下去没回之前不
-// 让连点）；busy 在外面画一圈转动的绿环（.switch-busy）。
-function Switch({
-  checked,
-  onChange,
-  label,
-  disabled,
-  busy,
-}: {
-  checked: boolean
-  onChange: (next: boolean) => void
-  label: string
-  disabled?: boolean
-  busy?: boolean
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      className={`switch${checked ? ' switch-on' : ''}${busy ? ' switch-busy' : ''}`}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-    >
-      <span className="switch-knob" />
-    </button>
-  )
-}
-
-// Row — 一行设置：标题 + 灰色说明在左，控件在右；需要整宽内容
-// （输入框等）时放 children，显示在标题行下面。
-function Row({
-  title,
-  desc,
-  control,
-  children,
-}: {
-  title: string
-  desc?: string
-  control?: React.ReactNode
-  children?: React.ReactNode
-}) {
-  return (
-    <div className="settings-row">
-      <div className="settings-row-head">
-        <div className="settings-row-main">
-          <div className="settings-row-title">{title}</div>
-          {desc && <div className="settings-row-desc">{desc}</div>}
-        </div>
-        {control && <div className="settings-row-control">{control}</div>}
-      </div>
-      {children && <div className="settings-row-body">{children}</div>}
-    </div>
-  )
-}
 
 // v0.18.1: the proxy-test dialog's default URL (the old hardcoded
 // Dropbox token endpoint). A GET there always answers 404, which
@@ -564,6 +485,86 @@ export default function SettingsPage({
     }
   }
 
+  // v0.73.0 Finder 挂载（File Provider）：每盘状态 + 开关。
+  // 状态进页拉一次、操作后重拉；失败原因行内红字（与 FUSE
+  // 开关同口径），成功走 Toast。Pro 未购时点开启后端返回
+  // 升级文案，行内展示即升级引导。
+  const [fpStatus, setFpStatus] = useState<FPDomainStatus[] | null>(null)
+  const [fpToggling, setFpToggling] = useState<Record<string, boolean>>({})
+  const [fpError, setFpError] = useState<Record<string, string>>({})
+  const [fpHelper, setFpHelper] = useState<import('../mygo').FPHelperStatus | null>(null)
+  const [fpHelperToggling, setFpHelperToggling] = useState(false)
+  const loadFPStatus = useCallback(async () => {
+    try {
+      setFpStatus(await api.getFPStatus())
+    } catch {
+      setFpStatus(null)
+    }
+    try {
+      setFpHelper(await api.getFPHelperStatus())
+    } catch {
+      setFpHelper(null)
+    }
+  }, [])
+  const toggleFPHelper = async (next: boolean) => {
+    if (fpHelperToggling) return
+    setFpHelperToggling(true)
+    try {
+      await api.setFPHelperEnabled(next)
+      await loadFPStatus()
+      onToast?.(next
+        ? '常驻后台已开启：退出 ZyDrive 后 Finder 挂载照常可用。'
+        : '常驻后台已关闭：挂载后台回到 ZyDrive 本体，退出应用后 Finder 里文件暂时打不开。')
+    } catch (e) {
+      onToast?.(friendlyError(e), 'error')
+      await loadFPStatus()
+    } finally {
+      setFpHelperToggling(false)
+    }
+  }
+  useEffect(() => { void loadFPStatus() }, [loadFPStatus])
+  const toggleFP = async (entry: FPDomainStatus, next: boolean) => {
+    if (fpToggling[entry.mountId]) return
+    setFpToggling((prev) => ({ ...prev, [entry.mountId]: true }))
+    setFpError((prev) => {
+      const n = { ...prev }
+      delete n[entry.mountId]
+      return n
+    })
+    try {
+      await api.setFPEnabled(entry.mountId, next)
+      await loadFPStatus()
+      onToast?.(next
+        ? `${entry.displayName} 已开启 Finder 挂载，在 Finder 边栏「位置」里能看到。`
+        : `${entry.displayName} 已关闭 Finder 挂载，已下载到本机的文件会保留。`)
+    } catch (e) {
+      setFpError((prev) => ({ ...prev, [entry.mountId]: friendlyError(e) }))
+      await loadFPStatus()
+    } finally {
+      setFpToggling((prev) => {
+        const n = { ...prev }
+        delete n[entry.mountId]
+        return n
+      })
+    }
+  }
+  const fpAction = async (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset') => {
+    try {
+      if (action === 'reveal') await api.revealFPDomainInFinder(mountId)
+      if (action === 'deleteCopies') {
+        await api.deleteFPLocalCopies(mountId)
+        onToast?.('本地副本已删除，云端文件不受影响。')
+      }
+      if (action === 'reset') {
+        await api.resetFPData()
+        onToast?.('Finder 挂载数据已重置，重新开启后会重新枚举，文件可能重新下载。')
+      }
+      await loadFPStatus()
+    } catch (e) {
+      onToast?.(friendlyError(e), 'error')
+    }
+  }
+
   const loadMountCacheInfo = useCallback(async () => {
     setMountCacheLoading(true)
     try {
@@ -946,7 +947,6 @@ export default function SettingsPage({
   // list is the only source. Dedupe is by type + normalized
   // address, so an entry already in the list never shows a
   // duplicate button.
-  type QuickAddCandidate = { key: string; name: string; type: string; addr: string }
   const normalizeProxyAddrForCompare = (addr: string, type: string) => {
     let a = addr.trim().toLowerCase().replace(/\/+$/, '')
     if (a && !a.includes('://')) a = `${type}://` + a
@@ -1431,79 +1431,22 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-general"
         aria-hidden={activeTab !== 'general'}
       >
-        <section className="settings-card">
-        <SectionHead section="general" title={t(lang, 'general')} desc="外观、语言、下载文件夹与开机启动。" />
-        {settingsLoading || !saved ? (
-          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载设置">
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="80%" />
-          </div>
-        ) : (
-          <>
-            <Row
-              title="主题"
-              desc="切换后立即保存，整个界面立即跟随，不用重启。"
-              control={
-                <Segmented
-                  ariaLabel="主题"
-                  value={theme}
-                  onChange={(v) => void changeTheme(v)}
-                  options={[
-                    { value: 'light', label: '浅色' },
-                    { value: 'dark', label: '深色' },
-                  ]}
-                />
-              }
-            />
-            <Row
-              title="语言 / Language"
-              desc="切换后立即保存。English 只覆盖主界面，其余页面仍显示中文。"
-              control={
-                <Segmented
-                  ariaLabel="语言"
-                  value={lang}
-                  onChange={(v) => void changeLanguage(v as Lang)}
-                  options={[
-                    { value: 'zh', label: '中文' },
-                    { value: 'en', label: 'English' },
-                  ]}
-                />
-              }
-            />
-            <Row title="默认下载文件夹" desc="离开输入框后自动保存。保存时会校验：路径必须存在且是一个文件夹，否则保存失败。">
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  className="input"
-                  ref={downloadDirRef}
-                  key={`download-dir-${saved.downloadDir}`}
-                  defaultValue={saved.downloadDir}
-                  onChange={() => setDirMsg(null)}
-                  onBlur={() => commitDownloadDir()}
-                  placeholder="例如：/Users/zy/Downloads，留空为不设置"
-                />
-                <button className="btn" onClick={() => void checkDir()}>
-                  检查
-                </button>
-              </div>
-              {dirMsg && <div className="hint">{dirMsg}</div>}
-            </Row>
-            {openAtLogin === null ? (
-              <Row
-                title="开机启动"
-                desc={`桌面版暂不支持：${loginNote ?? '当前运行方式下无法管理开机启动，需要打包后的桌面应用（macOS 上是系统设置 → 通用 → 登录项）。'}`}
-              />
-            ) : (
-              <Row
-                title="开机启动"
-                desc="登录 Mac 时自动启动 ZyDrive。"
-                control={<Switch checked={openAtLogin} onChange={() => void toggleLogin()} label="开机启动" />}
-              />
-            )}
-            {loginNote && openAtLogin !== null && <div className="hint">{loginNote}</div>}
-          </>
-        )}
-        </section>
+        <GeneralSection
+          lang={lang}
+          changeTheme={changeTheme}
+          changeLanguage={changeLanguage}
+          checkDir={checkDir}
+          commitDownloadDir={commitDownloadDir}
+          dirMsg={dirMsg}
+          downloadDirRef={downloadDirRef}
+          loginNote={loginNote}
+          openAtLogin={openAtLogin}
+          saved={saved}
+          setDirMsg={setDirMsg}
+          settingsLoading={settingsLoading}
+          theme={theme}
+          toggleLogin={toggleLogin}
+        />
       </div>
 
       {/* ---- 搜索（v0.28.0：跨盘实时搜索从通用单开一节） ---- */}
@@ -1514,74 +1457,19 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-search"
         aria-hidden={activeTab !== 'search'}
       >
-        <section className="settings-card">
-        <SectionHead section="search" title="跨盘实时搜索" desc="打开时，命令面板一次搜全部网盘：先问各家实时搜索，问不到的用本地文件名索引补。只搜文件名，不搜文件内容。" />
-        {settingsLoading || !saved ? (
-          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载搜索设置">
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="40%" />
-          </div>
-        ) : (
-          <>
-            {/* v0.21.0 跨盘实时搜索（roadmap §21），v0.28.0 从通用搬到搜索单开一节：总开关 + 每盘
-                开关清单。总开关关了清单收起，只留一句说明，不留
-                死开关；S3 / 本地 / MEGA 没有服务端搜索，只写
-                “仅本地索引”，不给开关。 */}
-            <Row
-              title="总开关"
-              desc="切换后立即保存。关了只搜本地索引。"
-              control={<Switch checked={searchLive} onChange={() => void changeSearchLive(!searchLive)} label="跨盘实时搜索" />}
-            >
-              {!searchLive ? (
-                <p className="muted" style={{ margin: '0 0 4px' }}>
-                  已关：现在只搜本地索引。打开总开关后，可以再按网盘单独开关。
-                </p>
-              ) : mountsLoading ? (
-                <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载网盘列表">
-                  <Skeleton height={36} width="80%" />
-                  <Skeleton height={36} width="60%" />
-                </div>
-              ) : mountsError ? (
-                <div className="error-box">{mountsError}</div>
-              ) : mounts.length === 0 ? (
-                <>
-                  <p className="muted" style={{ margin: '0 0 12px' }}>还没有网盘：先添加网盘，这里才会列出能实时搜索的云盘。</p>
-                  <button className="btn-primary" onClick={onAddMount}>
-                    添加网盘
-                  </button>
-                </>
-              ) : (
-                <>
-                  <p className="muted" style={{ margin: '0 0 8px' }}>支持实时搜索的云盘：</p>
-                  {mounts.map((m) => {
-                    const indexOnly = m.provider === 's3' || m.provider === 'local' || m.provider === 'mega'
-                    return (
-                      <div key={m.id} className="agent-row">
-                        <div className="agent-main">
-                          <div className="agent-name">{m.displayName}</div>
-                          {indexOnly ? (
-                            <div className="agent-meta">仅本地索引（没有服务端搜索）</div>
-                          ) : (
-                            <div className="agent-meta">实时搜索{ mountSearchLiveValue(m) ? '开' : '关：只走本地索引'}</div>
-                          )}
-                          {mountSearchMsg[m.id] && <div className="error-box" style={{ marginTop: 8, marginBottom: 0 }}>{mountSearchMsg[m.id]}</div>}
-                        </div>
-                        {!indexOnly && (
-                          <Switch
-                            checked={mountSearchLiveValue(m)}
-                            onChange={() => void changeMountSearchLive(m, !mountSearchLiveValue(m))}
-                            label={`${m.displayName}实时搜索`}
-                          />
-                        )}
-                      </div>
-                    )
-                  })}
-                </>
-              )}
-            </Row>
-          </>
-        )}
-        </section>
+        <SearchSection
+          changeMountSearchLive={changeMountSearchLive}
+          changeSearchLive={changeSearchLive}
+          mountSearchLiveValue={mountSearchLiveValue}
+          mountSearchMsg={mountSearchMsg}
+          mounts={mounts}
+          mountsError={mountsError}
+          mountsLoading={mountsLoading}
+          onAddMount={onAddMount}
+          saved={saved}
+          searchLive={searchLive}
+          settingsLoading={settingsLoading}
+        />
       </div>
 
       {/* ---- 网络 ---- */}
@@ -1592,77 +1480,18 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-network"
         aria-hidden={activeTab !== 'network'}
       >
-        <section className="settings-card">
-        <SectionHead section="network" title="网络" desc="网盘连接走不走代理。改了就自动保存，立即生效，不用重启。" />
-        {settingsLoading || !saved ? (
-          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载设置">
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="80%" />
-          </div>
-        ) : (
-          <>
-            <Row
-              title="代理"
-              desc="切换后立即保存。跟随系统代理：用 macOS 系统设置里的代理（包括 PAC 解析出的第一个代理）；没检测到系统代理时，改读 HTTP_PROXY / HTTPS_PROXY 环境变量。只影响新发起的请求，已在传的文件不受影响。"
-              control={
-                <Segmented
-                  ariaLabel="代理"
-                  value={saved.proxyMode === 'manual' ? 'manual' : saved.proxyMode === 'direct' ? 'direct' : 'system'}
-                  onChange={(v) => changeProxyMode(v)}
-                  options={[
-                    { value: 'system', label: '跟随系统代理' },
-                    { value: 'manual', label: '手动设置' },
-                    { value: 'direct', label: '直连' },
-                  ]}
-                />
-              }
-            />
-            {systemProxy && (
-              <p className="muted" style={{ margin: '0 0 12px' }}>
-                {systemProxy.via}
-                {systemProxy.pacNote ? ` ${systemProxy.pacNote}` : ''}
-              </p>
-            )}
-            {saved.proxyMode === 'manual' && (
-              <>
-                <Row title="HTTP 代理（可选）" desc="离开输入框后自动保存。格式：http://主机:端口 或 https://主机:端口。留空表示 HTTP(S) 请求不走 HTTP 代理。">
-                  <input
-                    className="input"
-                    ref={proxyHttpRef}
-                    key={`proxy-http-${saved.proxyHttp}`}
-                    defaultValue={saved.proxyHttp}
-                    placeholder="例如：http://127.0.0.1:7890"
-                    autoComplete="off"
-                    onBlur={() => commitProxyAddresses()}
-                  />
-                </Row>
-                <Row title="SOCKS5 代理（可选）" desc="离开输入框后自动保存。格式：socks5://主机:端口。只有没填 HTTP 代理时才用 SOCKS5（与 macOS 的处理一致）。">
-                  <input
-                    className="input"
-                    ref={proxySocks5Ref}
-                    key={`proxy-socks5-${saved.proxySocks5}`}
-                    defaultValue={saved.proxySocks5}
-                    placeholder="例如：socks5://127.0.0.1:1080"
-                    autoComplete="off"
-                    onBlur={() => commitProxyAddresses()}
-                  />
-                </Row>
-              </>
-            )}
-            <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-              <button className="btn" disabled={saving} onClick={() => openProxyTestDialog('', '测试代理')}>
-                测试代理
-              </button>
-            </div>
-            {proxyTestResult && (
-              <div className={`test-result${proxyTestResult.ok ? '' : ' test-result-error'}`}>
-                {proxyTestResult.ok ? '✓ ' : '✕ '}
-                {proxyTestResult.detail}
-              </div>
-            )}
-          </>
-        )}
-        </section>
+        <NetworkSection
+          changeProxyMode={changeProxyMode}
+          commitProxyAddresses={commitProxyAddresses}
+          openProxyTestDialog={openProxyTestDialog}
+          proxyHttpRef={proxyHttpRef}
+          proxySocks5Ref={proxySocks5Ref}
+          proxyTestResult={proxyTestResult}
+          saved={saved}
+          saving={saving}
+          settingsLoading={settingsLoading}
+          systemProxy={systemProxy}
+        />
       </div>
 
       {/* ---- 代理（v0.29.0：每盘代理从网盘列表单开一节） ---- */}
@@ -1673,179 +1502,35 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-proxy"
         aria-hidden={activeTab !== 'proxy'}
       >
-        <section className="settings-card">
-        <SectionHead section="proxy" title="代理" desc="代理列表 + 每个网盘走哪个代理：跟随全局、直连，或单独指一个已保存的代理。改完立即生效，不用重启；全局代理模式与手动地址在网络里。" />
-        <Row title="代理列表" desc="下面的每盘都能单独指一个这里的代理（新建网盘时也能选）。删掉一个代理后，用它的网盘会回到跟随全局。">
-          {proxiesLoading ? (
-            <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载代理列表">
-              <Skeleton height={36} width="80%" />
-            </div>
-          ) : proxiesError ? (
-            <div className="error-box">
-              {proxiesError}
-              <div style={{ marginTop: 8 }}>
-                <button className="btn btn-sm" onClick={() => void loadProxies()}>
-                  {t(lang, 'retry')}
-                </button>
-              </div>
-            </div>
-          ) : proxies.length === 0 ? (
-            <p className="muted" style={{ margin: '0 0 12px' }}>还没有保存的代理：点“新增代理”加一个，网盘就能单独走它。</p>
-          ) : (
-            proxies.map((p) => (
-              <div key={p.id} className="agent-row">
-                <div className="agent-main">
-                  <div className="agent-name">
-                    {p.name}
-                    <span className="badge" style={{ marginLeft: 8 }}>
-                      {p.type}
-                    </span>
-                  </div>
-                  <div className="agent-meta">{p.addr}</div>
-                  {proxyRowResults[p.id] && (
-                    <div className={`test-result${proxyRowResults[p.id].ok ? '' : ' test-result-error'}`} style={{ marginBottom: 0 }}>
-                      {proxyRowResults[p.id].ok ? '✓ ' : '✕ '}
-                      {proxyRowResults[p.id].detail}
-                    </div>
-                  )}
-                </div>
-                <button className="icon-btn" title="测试" aria-label="测试" onClick={() => openProxyTestDialog(p.id, `测试代理“${p.name}”`)}>
-                  <IconRefresh size={18} />
-                </button>
-                <button className="icon-btn" title={t(lang, 'edit')} aria-label={t(lang, 'edit')} onClick={() => startEditProxy(p)}>
-                  <IconPencil size={18} />
-                </button>
-                <button
-                  className="icon-btn"
-                  title={t(lang, 'delete')}
-                  aria-label={t(lang, 'delete')}
-                  style={{ color: 'var(--danger)' }}
-                  onClick={() => {
-                    resetDeleteProxyDialog()
-                    setDeleteProxyError(null)
-                    setDeletingProxy(p)
-                  }}
-                >
-                  <IconTrash size={18} />
-                </button>
-              </div>
-            ))
-          )}
-          {!proxiesLoading && !proxiesError && quickAddVisible.length > 0 && (
-            <>
-              <p className="muted" style={{ margin: '0 0 8px' }}>
-                还没进列表的代理，一键加入：
-              </p>
-              {quickAddVisible.map((c) => (
-                <div key={c.key} className="agent-row">
-                  <div className="agent-main">
-                    <div className="agent-name">
-                      {c.name}
-                      <span className="badge" style={{ marginLeft: 8 }}>
-                        {c.type}
-                      </span>
-                    </div>
-                    <div className="agent-meta">{c.addr}</div>
-                  </div>
-                  <button className="btn btn-sm" disabled={quickAddBusy[c.key]} onClick={() => void quickAddProxy(c)}>
-                    {quickAddBusy[c.key] ? '加入中…' : '加入列表'}
-                  </button>
-                </div>
-              ))}
-              {quickAddError && <div className="error-box">{quickAddError}</div>}
-            </>
-          )}
-          <button className="btn" onClick={startAddProxy}>
-            新增代理
-          </button>
-        </Row>
-        {mountsLoading ? (
-          <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载网盘">
-            {[0, 1].map((i) => (
-              <div key={i} className="agent-row">
-                <div className="agent-main">
-                  <Skeleton height={14} width={140} />
-                  <div style={{ marginTop: 6 }}>
-                    <Skeleton height={12} width={220} />
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : mountsError ? (
-          <div className="error-box">
-            {mountsError}
-            <div style={{ marginTop: 8 }}>
-              <button className="btn btn-sm" onClick={() => void loadMounts()}>
-                {t(lang, 'retry')}
-              </button>
-            </div>
-          </div>
-        ) : mounts.length === 0 ? (
-          <>
-            <p className="muted" style={{ margin: '0 0 12px' }}>还没有网盘：先添加网盘，这里才会列出每盘的代理选择。</p>
-            <button className="btn-primary" onClick={onAddMount}>
-              添加网盘
-            </button>
-          </>
-        ) : (
-          <>
-            {mounts.map((m) => (
-              <div key={m.id} className="agent-row">
-                <div className="agent-main">
-                  <div className="agent-name">
-                    {m.displayName}
-                    <span className="badge" style={{ marginLeft: 8 }}>
-                      {providerLabel(m.provider)}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
-                    <label htmlFor={`mount-proxy-${m.id}`} style={{ fontSize: 13 }}>
-                      代理
-                    </label>
-                    <select
-                      id={`mount-proxy-${m.id}`}
-                      className="select"
-                      style={{ width: 'auto', minWidth: 140, maxWidth: 220 }}
-                      disabled={mountProxyBusy[m.id]}
-                      value={mountProxyDraft[m.id] ?? proxySelectValue(m)}
-                      onChange={(e) => void changeMountProxy(m, e.target.value)}
-                    >
-                      <option value="">跟随全局</option>
-                      <option value="direct">直连</option>
-                      {proxies.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                    {mountProxyBusy[m.id] && (
-                      <span className="muted" style={{ fontSize: 13 }}>
-                        保存中…
-                      </span>
-                    )}
-                  </div>
-                  {/* v0.54.0：每盘实际生效值（跟随全局时把全局当前
-                      值展开，不用再去网络节对照）。 */}
-                  <div className="agent-meta" style={{ marginTop: 4 }}>
-                    {effectiveProxyLabel(m)}
-                  </div>
-                  {mountProxyMsg[m.id] && (
-                    <div style={{ fontSize: 13, marginTop: 4, color: 'var(--danger)' }}>
-                      {mountProxyMsg[m.id]}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))}
-            {!proxiesLoading && proxies.length === 0 && (
-              <p className="muted" style={{ fontSize: 13, margin: '4px 0 0' }}>
-                还没有添加代理：在上方代理列表里点“新增代理”，添加后这里就能给每个网盘单独选了。
-              </p>
-            )}
-          </>
-        )}
-        </section>
+        <ProxySection
+          changeMountProxy={changeMountProxy}
+          effectiveProxyLabel={effectiveProxyLabel}
+          lang={lang}
+          loadMounts={loadMounts}
+          loadProxies={loadProxies}
+          mountProxyBusy={mountProxyBusy}
+          mountProxyDraft={mountProxyDraft}
+          mountProxyMsg={mountProxyMsg}
+          mounts={mounts}
+          mountsError={mountsError}
+          mountsLoading={mountsLoading}
+          onAddMount={onAddMount}
+          openProxyTestDialog={openProxyTestDialog}
+          proxies={proxies}
+          proxiesError={proxiesError}
+          proxiesLoading={proxiesLoading}
+          proxyRowResults={proxyRowResults}
+          proxySelectValue={proxySelectValue}
+          quickAddBusy={quickAddBusy}
+          quickAddError={quickAddError}
+          quickAddProxy={quickAddProxy}
+          quickAddVisible={quickAddVisible}
+          resetDeleteProxyDialog={resetDeleteProxyDialog}
+          setDeleteProxyError={setDeleteProxyError}
+          setDeletingProxy={setDeletingProxy}
+          startAddProxy={startAddProxy}
+          startEditProxy={startEditProxy}
+        />
       </div>
 
       {/* ---- 网盘 ---- */}
@@ -1856,158 +1541,29 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-drives"
         aria-hidden={activeTab !== 'drives'}
       >
-        <section className="settings-card">
-        <SectionHead section="drives" title={t(lang, 'drives')} desc="已添加的网盘：查看状态、更新凭证、重新测试未验证的，或移除。" />
-        {mountsLoading ? (
-          <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载网盘">
-            {[0, 1].map((i) => (
-              <div key={i} className="agent-row">
-                <div className="agent-main">
-                  <Skeleton height={14} width={140} />
-                  <div style={{ marginTop: 6 }}>
-                    <Skeleton height={12} width={220} />
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : mountsError ? (
-          <div className="error-box">
-            {mountsError}
-            <div style={{ marginTop: 8 }}>
-              <button className="btn btn-sm" onClick={() => void loadMounts()}>
-                {t(lang, 'retry')}
-              </button>
-            </div>
-          </div>
-        ) : mounts.length === 0 ? (
-          <div className="empty">
-            <h2>还没有添加网盘</h2>
-            <p>添加一个网盘后，就能在这里浏览、更新凭证或移除它。</p>
-            <button className="btn-primary" onClick={onAddMount}>
-              添加网盘
-            </button>
-          </div>
-        ) : (
-          mounts.map((m, i) => (
-            <div key={m.id} className="agent-row stagger-item" style={staggerStyle(i)}>
-              <div className="agent-main">
-                <div className="agent-name">
-                  <span className={m.status === 'ok' ? 'dot dot-green' : 'dot dot-red'} />
-                  {m.displayName}
-                  <span className="badge" style={{ marginLeft: 8 }}>
-                    {providerLabel(m.provider)}
-                  </span>
-                  {m.status === 'auth_expired' && (
-                    <span className="badge badge-amber" style={{ marginLeft: 8 }}>
-                      授权过期
-                    </span>
-                  )}
-                  {m.status === 'error' && (
-                    <span className="badge badge-red" style={{ marginLeft: 8 }}>
-                      异常
-                    </span>
-                  )}
-                  {!m.verified && (
-                    <span className="badge badge-amber" style={{ marginLeft: 8 }}>
-                      未验证
-                    </span>
-                  )}
-                </div>
-                <div className="agent-meta">
-                  {providerLabel(m.provider)}
-                  {m.group ? ` · 分组“${m.group}”` : ''}
-                  {mountStatusLabel(m.status, m.provider) ? ` · ${mountStatusLabel(m.status, m.provider)}` : ''}
-                  {m.rootLabel || m.rootRef ? ` · ${m.rootLabel || m.rootRef}` : ''}
-                  {m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}
-                  {/* v0.72.10: 单文件上限（Caps.maxFileSize，有值才显示；
-                      上传超限后端入队前已拦截并给人话原因）。 */}
-                  {m.caps.maxFileSize > 0 ? ` · 单文件上限 ${formatSize(m.caps.maxFileSize)}` : ''}
-                </div>
-                {testMountMsg[m.id] && (
-                  <div className={`test-result${testMountMsg[m.id].ok ? '' : ' test-result-error'}`}>
-                    {testMountMsg[m.id].ok ? '✓ ' : '✕ '}
-                    {testMountMsg[m.id].text}
-                  </div>
-                )}
-                {quotas?.[m.id] && !quotas[m.id].error && <QuotaBar quota={quotas[m.id]} />}
-                {quotas?.[m.id]?.error && (
-                  <div style={{ fontSize: 13, marginTop: 4 }}>
-                    容量暂不可用：{quotas[m.id].error}
-                  </div>
-                )}
-                {m.loadError && (
-                  <div style={{ fontSize: 13, marginTop: 4, color: 'var(--danger)' }}>
-                    启动加载失败：{m.loadError}
-                  </div>
-                )}
-                {reauthTarget?.id === m.id && (
-                  <div style={{ fontSize: 13, marginTop: 4 }}>
-                    正在更新凭证：走完后还是这个网盘，同步任务、分组和缓存都在，不会新建一个盘。
-                  </div>
-                )}
-              </div>
-              {(!m.verified || m.loadError) && (
-                <button className="icon-btn" title="重新测试" aria-label="重新测试" disabled={testingMountId === m.id} onClick={() => void retestMount(m)}>
-                  <span className={testingMountId === m.id ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
-                    <IconRefresh size={18} />
-                  </span>
-                </button>
-              )}
-              <button
-                className="icon-btn"
-                title={isOAuthProvider(m.provider) ? '重新授权' : m.provider === 'cloud189' ? '重新扫码' : '重新填写凭证'}
-                aria-label={isOAuthProvider(m.provider) ? '重新授权' : m.provider === 'cloud189' ? '重新扫码' : '重新填写凭证'}
-                onClick={() => {
-                  setReauthTarget(m)
-                  onReauth(m)
-                }}
-              >
-                <IconRotate size={18} />
-              </button>
-              {m.provider === 's3' && (
-                <button
-                  className="icon-btn"
-                  title="修改桶 / 前缀"
-                  aria-label="修改桶 / 前缀"
-                  onClick={() => {
-                    // 当前桶/前缀从显示用的 rootLabel 里拆出来
-                    // （"bucket" 或 "bucket/prefix"）；凭证不动。
-                    const label = m.rootLabel || m.rootRef || ''
-                    const slash = label.indexOf('/')
-                    resetRootDialog()
-                    setEditingRoot(m)
-                    setRootBucket(slash === -1 ? label : label.slice(0, slash))
-                    setRootPrefix(slash === -1 ? '' : label.slice(slash + 1))
-                    setRootError(null)
-                  }}
-                >
-                  <IconPencil size={18} />
-                </button>
-              )}
-              {deletingMountId === m.id ? (
-                <>
-                  <button className="btn-danger btn-sm" onClick={() => void removeMount(m)}>
-                    确认删除？
-                  </button>
-                  <button className="btn btn-sm" onClick={() => setDeletingMountId(null)}>
-                    {t(lang, 'cancel')}
-                  </button>
-                </>
-              ) : (
-                <button className="icon-btn" title={t(lang, 'delete')} aria-label={t(lang, 'delete')} style={{ color: 'var(--danger)' }} onClick={() => setDeletingMountId(m.id)}>
-                  <IconTrash size={18} />
-                </button>
-              )}
-            </div>
-          ))
-        )}
-        {mounts.length > 0 && (
-          <p className="muted" style={{ fontSize: 13, margin: '12px 0 0' }}>
-            删除网盘只删本机的记录和保存的凭证，不会删除云端 / 本地文件夹里的文件。
-          </p>
-        )}
-        </section>
+        <DrivesSection
+          deletingMountId={deletingMountId}
+          lang={lang}
+          loadMounts={loadMounts}
+          mounts={mounts}
+          mountsError={mountsError}
+          mountsLoading={mountsLoading}
+          onAddMount={onAddMount}
+          onReauth={onReauth}
+          quotas={quotas}
+          reauthTarget={reauthTarget}
+          removeMount={removeMount}
+          resetRootDialog={resetRootDialog}
+          retestMount={retestMount}
+          setDeletingMountId={setDeletingMountId}
+          setEditingRoot={setEditingRoot}
+          setReauthTarget={setReauthTarget}
+          setRootBucket={setRootBucket}
+          setRootError={setRootError}
+          setRootPrefix={setRootPrefix}
+          testMountMsg={testMountMsg}
+          testingMountId={testingMountId}
+        />
       </div>
 
       {/* ---- 同步默认 ---- */}
@@ -2018,135 +1574,13 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-sync"
         aria-hidden={activeTab !== 'sync'}
       >
-        <section className="settings-card">
-        <SectionHead section="sync" title={t(lang, 'syncDefaults')} desc="新建同步任务时用这些默认值；已经建好的任务不受影响，各自保留原来的设置。改动自动保存，不用点保存。" />
-        {settingsLoading || !saved ? (
-          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载同步默认设置">
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="40%" />
-            <Skeleton height={36} width="40%" />
-          </div>
-        ) : (
-          <>
-            <Row
-              title="默认比较方式"
-              desc="目标网盘支持上传保留源修改时间时（OneDrive/Google Drive/Dropbox/Box/pCloud/Drime/本地），跨盘大小 + 修改时间对比成立；不支持的（S3/R2、MEGA、天翼云盘）新建跨盘任务自动用「仅大小」。任务里可手动改。"
-              control={
-                <Segmented
-                  ariaLabel="默认比较方式"
-                  value={saved.syncCompare}
-                  onChange={(v) => void saveFields({ syncCompare: v as Settings['syncCompare'] })}
-                  options={[
-                    { value: 'size+time', label: '大小 + 修改时间' },
-                    { value: 'size', label: '仅大小' },
-                    { value: 'checksum', label: '校验值' },
-                  ]}
-                />
-              }
-            />
-            <Row
-              title="冲突处理默认策略"
-              desc="V0.1 引擎的冲突规则是固定的（新版占原名、另一份保留为冲突副本），其他策略后续版本再提供。"
-              control={
-                <Segmented
-                  ariaLabel="冲突处理默认策略"
-                  value={saved.syncConflict}
-                  onChange={(v) => void saveFields({ syncConflict: v })}
-                  options={[
-                    { value: 'keep-both', label: '保留双方' },
-                    { value: 'ask', label: '每次询问', disabled: true },
-                    { value: 'newer-wins', label: '直接覆盖', disabled: true },
-                  ]}
-                />
-              }
-            />
-            <Row
-              title="默认并发数（1–16）"
-              desc="同步时同时传几个文件（默认 4）。Drime 遇到 429 可能罚 15 小时，并发别乱调高；已建任务的并发在下次运行时取最新设置。"
-              control={
-                <input
-                  className="input"
-                  type="number"
-                  min={1}
-                  max={16}
-                  style={{ width: 120 }}
-                  key={`sync-concurrency-${saved.syncConcurrency}`}
-                  defaultValue={saved.syncConcurrency}
-                  onBlur={(e) => commitNumber('syncConcurrency', e.target.value, e.target)}
-                />
-              }
-            />
-            <Row
-              title="扫描并行数（1–8）"
-              desc="同步前扫描文件夹时同时列几个目录（默认 1，最稳）。调大嵌套文件夹扫得快，但可能触发网盘限流（429）；源和目标两边合计不超过这个数，建文件夹也一样。"
-              control={
-                <input
-                  className="input"
-                  type="number"
-                  min={1}
-                  max={8}
-                  style={{ width: 120 }}
-                  key={`sync-scan-concurrency-${saved.syncScanConcurrency}`}
-                  defaultValue={saved.syncScanConcurrency}
-                  onBlur={(e) => commitNumber('syncScanConcurrency', e.target.value, e.target)}
-                />
-              }
-            />
-            <Row
-              title="限速（KB/s，0 = 不限速）"
-              desc="全局上限：所有传输加起来不超过这个速度（不是每个文件一路）。0 = 不限速。"
-              control={
-                <input
-                  className="input"
-                  type="number"
-                  min={0}
-                  style={{ width: 120 }}
-                  key={`sync-speed-${saved.syncSpeedLimitKBps}`}
-                  defaultValue={saved.syncSpeedLimitKBps}
-                  onBlur={(e) => commitNumber('syncSpeedLimitKBps', e.target.value, e.target)}
-                />
-              }
-            />
-            <Row
-              title="同步删除总开关"
-              desc="默认关：同步永远不删文件。"
-              control={<Switch checked={saved.syncDeleteDefault} onChange={(v) => void saveFields({ syncDeleteDefault: v })} label="同步删除总开关" />}
-            />
-            <Row
-              title="删除安全闸：数量上限"
-              desc="一次同步里删除超过这么多个文件，就先拦下来问你（默认 20 个）。正好等于上限时不拦。只在总开关开着时生效：开着时，镜像 / 双向同步才可以按计划删目标端文件；每个任务也可以单独覆盖（任务编辑器里“删除目标端文件”）。"
-              control={
-                <input
-                  className="input"
-                  type="number"
-                  min={1}
-                  max={100000}
-                  style={{ width: 120 }}
-                  key={`sync-gate-count-${saved.syncDeleteGateMaxCount}`}
-                  defaultValue={saved.syncDeleteGateMaxCount}
-                  onBlur={(e) => commitNumber('syncDeleteGateMaxCount', e.target.value, e.target)}
-                />
-              }
-            />
-            <Row
-              title="删除安全闸：比例上限（%）"
-              desc="一次同步里删除超过目标端文件这么大的比例，也拦下来问你（默认 10%）。目标端文件很少时，删 1 个也可能触发——例如目标只有 1 个文件，删 1 个就是 100%。"
-              control={
-                <input
-                  className="input"
-                  type="number"
-                  min={1}
-                  max={100}
-                  style={{ width: 120 }}
-                  key={`sync-gate-percent-${saved.syncDeleteGateMaxPercent}`}
-                  defaultValue={saved.syncDeleteGateMaxPercent}
-                  onBlur={(e) => commitNumber('syncDeleteGateMaxPercent', e.target.value, e.target)}
-                />
-              }
-            />
-          </>
-        )}
-        </section>
+        <SyncSection
+          commitNumber={commitNumber}
+          lang={lang}
+          saveFields={saveFields}
+          saved={saved}
+          settingsLoading={settingsLoading}
+        />
       </div>
 
       {/* ---- 播放器（v0.60.0：内置播放器，mpv 子进程） ---- */}
@@ -2157,105 +1591,20 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-player"
         aria-hidden={activeTab !== 'player'}
       >
-        <section className="settings-card">
-        <SectionHead section="player" title="播放器" desc="内置播放器用 mpv 播视频：mkv 这类浏览器打不开的格式也能播。画面在 mpv 自己的窗口里，控制条画在画面上；ZyDrive 窗口只留一条正在播放条。" />
-        {settingsLoading || !saved ? (
-          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载播放器设置">
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="40%" />
-          </div>
-        ) : (
-          <>
-            {/* v0.61.0 (Phase 3): mpv 未安装指引卡 —— 检测中（首次
-                还没结果）先不画，等结果来了再按装没装出卡；装好
-                的是 success-box 一行确认，没装的是 notice-box
-                指引卡：mpv 是什么、安装命令（一键复制）、装好后
-                怎么认（路径留空自动找 + 点重新检测），以及自带
-                控制条开关只是装好后的兜底。 */}
-            {mpvChecking && !mpvStatus && !mpvStatusError ? null : mpvStatus?.installed ? (
-              <div className="success-box" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ flex: 1, minWidth: 0 }}>
-                  已找到 mpv{mpvStatus.version ? ` ${mpvStatus.version}` : ''}{mpvStatus.path ? `（${mpvStatus.path}）` : ''}，内置播放器可用。
-                </span>
-                <button className="btn" type="button" disabled={mpvChecking} onClick={() => void loadMpvStatus()}>
-                  {mpvChecking ? '检测中…' : '重新检测'}
-                </button>
-              </div>
-            ) : (
-              <div className="notice-box">
-                <div style={{ fontWeight: 600, color: 'var(--ink)', marginBottom: 6 }}>
-                  {mpvStatusError ? '没能检测到 mpv' : '还没有装 mpv'}
-                </div>
-                {mpvStatusError ? (
-                  <p style={{ margin: '0 0 8px' }}>{mpvStatusError}</p>
-                ) : (
-                  <>
-                    <p style={{ margin: '0 0 8px' }}>
-                      内置播放器用 mpv 播视频：mpv 是一个免费开源的播放器，ZyDrive 调它来播 mkv 这类浏览器打不开的格式。画面在 mpv 自己的窗口里，控制条画在画面上。
-                    </p>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 8px', flexWrap: 'wrap' }}>
-                      <span>macOS：</span>
-                      <code style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', background: 'rgba(0,0,0,0.06)', padding: '2px 6px', borderRadius: 4 }}>brew install mpv</code>
-                      <button className="btn" type="button" onClick={() => void copyMpvInstallCommand()}>
-                        {mpvCopied ? '已复制 ✓' : '复制'}
-                      </button>
-                    </div>
-                    <p style={{ margin: '0 0 8px' }}>Linux：sudo apt install mpv（官网 mpv.io）。</p>
-                    <p style={{ margin: '0 0 8px' }}>
-                      装好后：上面“mpv 路径”留空就能自动找到；装在非标准位置就把完整路径填进去，再点“重新检测”，看到“已找到 mpv”就能播了。暂时不想装也可以先用文件预览看能播的格式；下面“使用 mpv 自带控制条”这个开关只在装好 mpv 后才生效，是 ZyDrive 自研控制条出问题时的兜底。
-                    </p>
-                  </>
-                )}
-                <button className="btn" type="button" disabled={mpvChecking} onClick={() => void loadMpvStatus()}>
-                  {mpvChecking ? '检测中…' : '重新检测'}
-                </button>
-              </div>
-            )}
-            <Row title="mpv 路径" desc="留空自动查找：mpv、/opt/homebrew/bin/mpv、/usr/local/bin/mpv。没装 mpv 时播放会提示安装（brew install mpv）。离开输入框后自动保存。">
-              <input
-                className="input"
-                ref={mpvPathRef}
-                key={`mpv-path-${saved.mpvPath ?? ''}`}
-                defaultValue={saved.mpvPath ?? ''}
-                onBlur={() => commitMpvPath()}
-                placeholder="留空自动查找"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </Row>
-            <Row
-              title="使用 mpv 自带控制条"
-              desc="开则不用 ZyDrive 自研控制条，只有基础播放控制；脚本出问题时的兜底。"
-              control={
-                <Switch
-                  checked={saved.playerBuiltinOsc ?? false}
-                  onChange={(next) => changePlayerBuiltinOsc(next)}
-                  label="使用 mpv 自带控制条"
-                />
-              }
-            />
-            {/* v0.62.0 (M2): 音乐播放的音量归一（ReplayGain）——
-                点下即存；改了下次播放音乐时生效（启动参数是按
-                会话拼的，正在播的这首不受影响）。 */}
-            <Row
-              title="音乐音量归一（ReplayGain）"
-              desc="把不同歌曲的音量拉到同一水平。改动下次播放时生效。"
-              control={
-                <Segmented
-                  ariaLabel="音乐音量归一"
-                  value={saved.playerReplayGain ?? 'track'}
-                  onChange={(v) => void saveFields({ playerReplayGain: v as Settings['playerReplayGain'] })}
-                  options={[
-                    { value: 'track', label: '单曲' },
-                    { value: 'album', label: '专辑' },
-                    { value: 'off', label: '关' },
-                  ]}
-                />
-              }
-            />
-          </>
-        )}
-        </section>
+        <PlayerSection
+          changePlayerBuiltinOsc={changePlayerBuiltinOsc}
+          commitMpvPath={commitMpvPath}
+          copyMpvInstallCommand={copyMpvInstallCommand}
+          loadMpvStatus={loadMpvStatus}
+          mpvChecking={mpvChecking}
+          mpvCopied={mpvCopied}
+          mpvPathRef={mpvPathRef}
+          mpvStatus={mpvStatus}
+          mpvStatusError={mpvStatusError}
+          saveFields={saveFields}
+          saved={saved}
+          settingsLoading={settingsLoading}
+        />
       </div>
 
       {/* ---- GPG 私钥（v0.69.0） ---- */}
@@ -2266,10 +1615,10 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-gpg"
         aria-hidden={activeTab !== 'gpg'}
       >
-        <section className="settings-card">
-        <SectionHead section="gpg" title="GPG 私钥" desc="导入私钥后，在网盘里右键 .gpg 文件选「解密下载」，会自动选对钥匙，下载下来就是解密好的文件。私钥加密存在这台电脑上，不会上传。" />
-        <GPGSettingsSection downloadDir={saved?.downloadDir} onToast={onToast} />
-        </section>
+        <GpgSection
+          onToast={onToast}
+          saved={saved}
+        />
       </div>
 
       {/* ---- 缓存（v0.9.1 预览缓存） ---- */}
@@ -2280,100 +1629,23 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-cache"
         aria-hidden={activeTab !== 'cache'}
       >
-        <section className="settings-card">
-        <SectionHead section="cache" title="缓存" desc="预览缓存与挂载缓存是两个独立子系统，各自的上限与清理分开。清理只清已传完、没打开的文件，云端有原件，不会丢东西。" />
-        {settingsLoading || !saved ? (
-          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载缓存设置">
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="40%" />
-          </div>
-        ) : (
-          <>
-            <Row
-              title="预览缓存占用"
-              desc={
-                cacheLoading
-                  ? '正在读取缓存大小…'
-                  : cacheInfo
-                    ? `${formatSize(cacheInfo.sizeBytes)}（${cacheInfo.fileCount} 个文件），上限 ${cacheInfo.limitMB >= 1024 ? `${cacheInfo.limitMB / 1024} GB` : `${cacheInfo.limitMB} MB`}。`
-                    : '缓存信息暂不可用（后端没返回）。'
-              }
-            />
-            <Row
-              title="预览缓存上限"
-              desc="用系统应用打开文件时下载下来的副本；应用内直接预览不进缓存。超上限时按最后访问时间淘汰最久没用的文件；最近 5 分钟内打开过的文件不会被淘汰。改小上限保存后立即裁剪。"
-              control={
-                <Segmented
-                  ariaLabel="预览缓存上限"
-                  value={String(saved.previewCacheLimitMB)}
-                  onChange={(v) => void saveFields({ previewCacheLimitMB: Number(v) }).then((ok) => { if (ok) void loadCacheInfo() })}
-                  options={[
-                    { value: '512', label: '512 MB' },
-                    { value: '1024', label: '1 GB' },
-                    { value: '2048', label: '2 GB' },
-                    { value: '5120', label: '5 GB' },
-                  ]}
-                />
-              }
-            />
-            <Row
-              title="退出时清理预览缓存"
-              control={
-                <Switch
-                  checked={saved.previewCacheClearOnExit}
-                  onChange={(next) => void saveFields({ previewCacheClearOnExit: next })}
-                  label="退出时清理预览缓存"
-                />
-              }
-            />
-            <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-              <button className="btn" disabled={clearingCache} onClick={() => void clearCache()}>
-                {clearingCache ? '清理中…' : '清理预览缓存'}
-              </button>
-            </div>
-            {cacheError && <div className="error-box">{cacheError}</div>}
-            <p className="muted" style={{ marginBottom: 0 }}>
-              “清理预览缓存”只清预览缓存，不碰挂载缓存、挂载开关、同步任务和本地索引。
-            </p>
-            <Row
-              title="挂载缓存占用"
-              desc={
-                mountCacheLoading
-                  ? '正在读取缓存大小…'
-                  : mountCacheInfo
-                    ? `${formatSize(mountCacheInfo.sizeBytes)}（${mountCacheInfo.fileCount} 个文件），上限 ${mountCacheInfo.limitGB} GB。${mountCacheInfo.dirtyCount > 0 ? `其中 ${mountCacheInfo.dirtyCount} 个文件还没上传（${formatSize(mountCacheInfo.dirtyBytes)}）。` : '没有未上传的文件。'}`
-                    : '缓存信息暂不可用（后端没返回）。'
-              }
-            />
-            <Row
-              title="挂载缓存上限"
-              desc="挂载到 Finder 的网盘的写回缓存。超上限时先清最久没用的文件；还没上传的文件和正在打开的文件不会被清掉。改小上限保存后立即裁剪。"
-              control={
-                <Segmented
-                  ariaLabel="挂载缓存上限"
-                  value={String(saved.mountCacheLimitGB ?? 5)}
-                  onChange={(v) => void saveFields({ mountCacheLimitGB: Number(v) }).then((ok) => { if (ok) void loadMountCacheInfo() })}
-                  options={[
-                    { value: '2', label: '2 GB' },
-                    { value: '5', label: '5 GB' },
-                    { value: '10', label: '10 GB' },
-                    { value: '20', label: '20 GB' },
-                  ]}
-                />
-              }
-            />
-            <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
-              <button className="btn" disabled={clearingMountCache} onClick={() => void clearMountCache()}>
-                {clearingMountCache ? '清理中…' : '清理挂载缓存'}
-              </button>
-            </div>
-            {mountError && <div className="error-box">{mountError}</div>}
-            <p className="muted" style={{ marginBottom: 0 }}>
-              “清理挂载缓存”只清挂载缓存里已传完、没打开的文件，不碰预览缓存、挂载开关和同步任务。
-            </p>
-          </>
-        )}
-        </section>
+        <CacheSection
+          cacheError={cacheError}
+          cacheInfo={cacheInfo}
+          cacheLoading={cacheLoading}
+          clearCache={clearCache}
+          clearMountCache={clearMountCache}
+          clearingCache={clearingCache}
+          clearingMountCache={clearingMountCache}
+          loadCacheInfo={loadCacheInfo}
+          loadMountCacheInfo={loadMountCacheInfo}
+          mountCacheInfo={mountCacheInfo}
+          mountCacheLoading={mountCacheLoading}
+          mountError={mountError}
+          saveFields={saveFields}
+          saved={saved}
+          settingsLoading={settingsLoading}
+        />
       </div>
 
       {/* ---- 挂载（v0.19.0 FUSE 卷 ~/ZyDrive） ---- */}
@@ -2384,108 +1656,26 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-mount"
         aria-hidden={activeTab !== 'mount'}
       >
-        <section className="settings-card">
-        <SectionHead section="mount" title="挂载" desc="把网盘挂到 Finder 里：~/ZyDrive 下每个网盘一个文件夹。挂载缓存搬到“缓存”节里了。" />
-        {settingsLoading || !saved ? (
-          <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载挂载设置">
-            <Skeleton height={36} width="60%" />
-            <Skeleton height={36} width="40%" />
-          </div>
-        ) : (
-          <>
-            <Row
-              title="挂载点"
-              desc="在 Finder 边栏能看到 ZyDrive，点开就是已挂载的网盘；没开开关的网盘不在里面。"
-              control={<span>~/ZyDrive</span>}
-            />
-            <Row
-              title="卷状态"
-              desc={
-                volumeLoading
-                  ? '正在读取挂载状态…'
-                  : volumeStatus
-                    ? volumeStatus.state === 'failed'
-                      ? `挂载失败：${volumeStatus.error ?? '原因未知'}`
-                      : `卷${mountStateLabel(volumeStatus.state)}。`
-                    : '挂载状态暂不可用（后端没返回）。'
-              }
-            >
-              {volumeStatus && volumeStatus.mounts.length > 0 && (
-                <div style={{ display: 'grid', gap: 6 }}>
-                  {volumeStatus.mounts.map((e) => (
-                    // v0.26.0：每盘状态行旁就是开关（复用本页逐盘
-                    // 行 .agent-row：名 + 状态在左，开关在右）。
-                    // 五个状态与之前一致（mountStateLabel）；开关
-                    // 只在自己的后端调用在途时禁用，挂载中点它就
-                    // 是取消；失败态开关保持开位，重试就是关→开。
-                    <div key={e.mountId} className="agent-row">
-                      <div className="agent-main">
-                        <div className="agent-name">
-                          <span className={e.state === 'mounted' ? 'dot dot-green' : e.state === 'failed' ? 'dot dot-red' : 'dot dot-grey'} />{' '}
-                          {e.displayName}
-                        </div>
-                        <div className="agent-meta">
-                          {mountStateLabel(e.state)}
-                          {e.state === 'mounted' && e.folderName ? ` · ~/ZyDrive/${e.folderName}` : ''}
-                          {e.notice ? ` · ${e.notice}` : ''}
-                        </div>
-                        {e.state === 'failed' && e.error && (
-                          <div style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)' }}>挂载失败：{e.error}</div>
-                        )}
-                        {mountToggleError[e.mountId] && (
-                          <div style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)' }}>{mountToggleError[e.mountId]}</div>
-                        )}
-                      </div>
-                      <Switch
-                        checked={e.enabled}
-                        disabled={mountToggling[e.mountId]}
-                        busy={mountToggling[e.mountId]}
-                        onChange={(next) => void toggleMount(e, next)}
-                        label={`${e.displayName}挂载开关`}
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
-              {volumeStatus && volumeStatus.mounts.length === 0 && (
-                <p className="muted" style={{ margin: 0 }}>
-                  还没有可挂载的网盘：目前只有 Drive、Dropbox、OneDrive 能挂载。
-                </p>
-              )}
-            </Row>
-            <Row
-              title="FUSE 驱动"
-              desc={
-                volumeStatus
-                  ? volumeStatus.driver.installed
-                    ? '驱动已装好，挂载能正常用。'
-                    : volumeStatus.driver.kind === 'fuse-t'
-                      ? '已装 FUSE-T，但当前版本挂载不了它，请改装 macFUSE。'
-                      : '驱动还没装：挂载打不开，先装 macFUSE（当前版本只支持 macFUSE）；FUSE-T 暂不支持。'
-                  : '驱动状态暂不可用（后端没返回）。'
-              }
-              control={
-                <span>
-                  {volumeStatus
-                    ? `${driverLabel(volumeStatus.driver.kind)}${volumeStatus.driver.installed ? '（已安装）' : volumeStatus.driver.kind === 'missing' ? '（未安装）' : '（挂载暂不可用）'}`
-                    : '—'}
-                </span>
-              }
-            >
-              {volumeStatus && !volumeStatus.driver.installed && volumeStatus.driver.kind === 'fuse-t' && volumeStatus.driver.detail && (
-                <div style={{ fontSize: 13 }}>{volumeStatus.driver.detail}</div>
-              )}
-              {volumeStatus && !volumeStatus.driver.installed && volumeStatus.driver.kind !== 'fuse-t' && (
-                <div style={{ fontSize: 13 }}>
-                  <div>
-                    装 macFUSE：去 macFUSE 官网下载安装包；macFUSE 5 是系统扩展，在“系统设置 → 隐私与安全”里放行开发者 Benjamin Fleischer 即可，不用进恢复模式，装完重启 ZyDrive。{volumeStatus.driver.detail ? ` ${volumeStatus.driver.detail}` : ''}
-                  </div>
-                </div>
-              )}
-            </Row>
-          </>
-        )}
-        </section>
+        <MountSection
+          driverLabel={driverLabel}
+          mountStateLabel={mountStateLabel}
+          mountToggleError={mountToggleError}
+          mountToggling={mountToggling}
+          mounts={mounts}
+          saved={saved}
+          settingsLoading={settingsLoading}
+          toggleMount={toggleMount}
+          fpStatus={fpStatus}
+          fpToggling={fpToggling}
+          fpError={fpError}
+          toggleFP={toggleFP}
+          fpAction={fpAction}
+          fpHelper={fpHelper}
+          fpHelperToggling={fpHelperToggling}
+          toggleFPHelper={toggleFPHelper}
+          volumeLoading={volumeLoading}
+          volumeStatus={volumeStatus}
+        />
       </div>
 
       {/* ---- Agent（V0.1 原样保留） ---- */}
@@ -2496,112 +1686,22 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-agent"
         aria-hidden={activeTab !== 'agent'}
       >
-        <section className="settings-card">
-        <SectionHead
-          section="agent"
-          title={t(lang, 'agent')}
-          desc="Agent 是跑在服务器上的执行端：桌面配好同步任务后，Agent 在服务器上跑，文件不经过这台电脑。本地文件夹的任务只能在本机跑。点“立即同步”时，任务配置和用到的网盘凭证会自动推过去，不用导文件、不用口令。"
-          action={
-            <button className="btn-primary" onClick={startAdd}>
-              添加 Agent
-            </button>
-          }
+        <AgentSection
+          agents={agents}
+          agentsError={agentsError}
+          agentsLoading={agentsLoading}
+          deletingId={deletingId}
+          lang={lang}
+          removeAgent={removeAgent}
+          setDefaultAgent={setDefaultAgent}
+          setDeletingId={setDeletingId}
+          startAdd={startAdd}
+          startEdit={startEdit}
+          startExportBundle={startExportBundle}
+          testAgent={testAgent}
+          testMsg={testMsg}
+          testingId={testingId}
         />
-        {agentsError && <div className="error-box">{agentsError}</div>}
-
-        {agentsLoading ? (
-          <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载 Agent">
-            {[0, 1].map((i) => (
-              <div key={i} className="agent-row">
-                <div className="agent-main">
-                  <Skeleton height={14} width={160} />
-                  <div style={{ marginTop: 6 }}>
-                    <Skeleton height={12} width={260} />
-                  </div>
-                </div>
-                <Skeleton height={28} width={72} />
-              </div>
-            ))}
-          </div>
-        ) : agents.length === 0 ? (
-          <div className="empty">
-            <h2>还没有配置 Agent</h2>
-            <p>没有 Agent 也能用：同步任务在本机跑。想让任务在服务器上跑，先在服务器上起一个 zy-drive-agent，再点“添加 Agent”。</p>
-          </div>
-        ) : (
-          agents.map((a, i) => (
-            <div key={a.id} className="agent-row stagger-item" style={staggerStyle(i)}>
-              <div className="agent-main">
-                <div className="agent-name">
-                  <span className={a.online ? 'dot dot-green' : 'dot dot-grey'} />
-                  {a.name}
-                  {a.default && (
-                    <span className="badge badge-green" style={{ marginLeft: 8 }}>
-                      默认
-                    </span>
-                  )}
-                  {!a.online && (
-                    <span className="badge" style={{ marginLeft: 8 }}>
-                      离线
-                    </span>
-                  )}
-                </div>
-                <div className="agent-meta">
-                  {a.address}
-                  {a.version ? ` · 版本 ${a.version}` : ''}
-                  {a.protocolVersion ? ` · 协议 ${a.protocolVersion}` : ''}
-                  {` · 运行中 ${a.jobsRunning} 个任务`}
-                  {a.lastHeartbeat ? ` · 上次心跳 ${formatTime(a.lastHeartbeat)}` : ' · 还没有心跳'}
-                </div>
-                {testMsg[a.id] && (
-                  <div className={`test-result${testMsg[a.id].ok ? '' : ' test-result-error'}`}>
-                    {testMsg[a.id].ok ? '✓ ' : '✕ '}
-                    {testMsg[a.id].text}
-                  </div>
-                )}
-              </div>
-              <button className="icon-btn" title="测试连接" aria-label="测试连接" disabled={testingId === a.id} onClick={() => void testAgent(a)}>
-                <span className={testingId === a.id ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
-                  <IconRefresh size={18} />
-                </span>
-              </button>
-              {!a.default && (
-                <button className="icon-btn" title="设为默认" aria-label="设为默认" onClick={() => void setDefaultAgent(a.id)}>
-                  <IconCheck size={18} />
-                </button>
-              )}
-              <button className="icon-btn" title={t(lang, 'edit')} aria-label={t(lang, 'edit')} onClick={() => startEdit(a)}>
-                <IconPencil size={18} />
-              </button>
-              {deletingId === a.id ? (
-                <>
-                  <button className="btn-danger btn-sm" onClick={() => void removeAgent(a)}>
-                    {t(lang, 'confirmDelete')}
-                  </button>
-                  <button className="btn btn-sm" onClick={() => setDeletingId(null)}>
-                    {t(lang, 'cancel')}
-                  </button>
-                </>
-              ) : (
-                <button className="icon-btn" title={t(lang, 'delete')} aria-label={t(lang, 'delete')} style={{ color: 'var(--danger)' }} onClick={() => setDeletingId(a.id)}>
-                  <IconTrash size={18} />
-                </button>
-              )}
-            </div>
-          ))
-        )}
-        {agents.length > 0 && (
-          <p style={{ margin: '12px 0 0', fontSize: 13 }}>
-            <button
-              type="button"
-              onClick={startExportBundle}
-              style={{ padding: 0, background: 'none', border: 'none', cursor: 'pointer', fontSize: 13, color: 'var(--accent)', textDecoration: 'underline', textUnderlineOffset: 2 }}
-            >
-              备份导出配置包（底层格式）
-            </button>
-          </p>
-        )}
-        </section>
       </div>
 
       {/* ---- 关于 ---- */}
@@ -2612,279 +1712,103 @@ export default function SettingsPage({
         aria-labelledby="settings-tab-about"
         aria-hidden={activeTab !== 'about'}
       >
-        <section className="settings-card">
-        <SectionHead section="about" title={t(lang, 'about')} desc="版本信息。" />
-        <Row title="后端版本" control={<span>{versions?.backend ?? '—'}</span>} />
-        <Row title="前端版本" control={<span>{FRONTEND_VERSION}</span>} />
-        <Row
-          title="协议版本"
-          desc={versions?.engine ? `同步引擎 ${versions.engine}` : undefined}
-          control={<span>{versions?.protocol ?? '—'}</span>}
+        <AboutSection
+          lang={lang}
+          versions={versions}
         />
-        <div className="notice-box" style={{ marginBottom: 0 }}>暂不支持检查更新，当前版本见上方。</div>
-        </section>
       </div>
       </div>
 
-      {editingRoot && (
-        <div className={`dialog-backdrop${rootDialogClosing ? ' closing' : ''}`} onClick={requestRootDialogClose}>
-          <div className={`dialog${rootDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>修改桶 / 前缀</h1>
-            <p className="muted" style={{ margin: '0 0 12px' }}>
-              改“{editingRoot.displayName}”挂载的桶和范围。只改桶和前缀，不碰 AccessKey / SecretKey；保存前会先连一次新桶根目录，通了才保存，不通不改。
-            </p>
-            <div className="field">
-              <label>桶名（Bucket）</label>
-              <input className="input" value={rootBucket} onChange={(e) => setRootBucket(e.target.value)} placeholder="例如：my-backup" />
-            </div>
-            <div className="field">
-              <label>桶内前缀（可选）</label>
-              <input className="input" value={rootPrefix} onChange={(e) => setRootPrefix(e.target.value)} placeholder="例如：photos/2024" />
-              <div className="hint">留空 = 整个桶。只填桶里面的子文件夹，例如 photos/2024，不要把桶名再填一遍。</div>
-            </div>
-            {rootError && <div className="error-box">{rootError}</div>}
-            <div className="dialog-actions">
-              <button className="btn" disabled={rootBusy} onClick={requestRootDialogClose}>
-                {t(lang, 'cancel')}
-              </button>
-              <button className="btn-primary" disabled={rootBusy} onClick={() => void saveRoot()}>
-                {rootBusy ? '测试中…' : '测试并保存'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <RootDialog
+        editingRoot={editingRoot}
+        lang={lang}
+        requestRootDialogClose={requestRootDialogClose}
+        rootBucket={rootBucket}
+        rootBusy={rootBusy}
+        rootDialogClosing={rootDialogClosing}
+        rootError={rootError}
+        rootPrefix={rootPrefix}
+        saveRoot={saveRoot}
+        setRootBucket={setRootBucket}
+        setRootPrefix={setRootPrefix}
+      />
 
-      {proxyDialog && (
-        <div className={`dialog-backdrop${proxyDialogClosing ? ' closing' : ''}`} onClick={requestProxyDialogClose}>
-          <div className={`dialog${proxyDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>{proxyDialog.id ? '编辑代理' : '新增代理'}</h1>
-            <p className="muted" style={{ margin: '0 0 12px' }}>
-              填好先点“测试”确认代理能连上网，再点“保存”；取消不保存。保存后可以在设置 → 代理里把某个网盘单独指给它。
-            </p>
-            <div className="field">
-              <label>名称</label>
-              <input
-                className="input"
-                placeholder="例如：家里的代理"
-                autoComplete="off"
-                value={proxyDialogName}
-                onChange={(e) => {
-                  setProxyDialogName(e.target.value)
-                  setProxyDialogTestResult(null)
-                }}
-              />
-            </div>
-            <div className="field">
-              <label>类型</label>
-              <select
-                className="select"
-                style={{ width: 'auto', maxWidth: 220 }}
-                value={proxyDialogType}
-                onChange={(e) => {
-                  setProxyDialogType(e.target.value)
-                  setProxyDialogTestResult(null)
-                }}
-              >
-                <option value="http">http</option>
-                <option value="socks5">socks5</option>
-              </select>
-            </div>
-            <div className="field">
-              <label>地址</label>
-              <input
-                className="input"
-                placeholder="例如：http://127.0.0.1:7890"
-                autoComplete="off"
-                value={proxyDialogAddr}
-                onChange={(e) => {
-                  setProxyDialogAddr(e.target.value)
-                  setProxyDialogTestResult(null)
-                }}
-              />
-            </div>
-            <div className="field">
-              <label>测试网址</label>
-              <input
-                className="input"
-                placeholder="https://api.dropboxapi.com/oauth2/token"
-                autoComplete="off"
-                value={proxyDialogTestUrl}
-                onChange={(e) => {
-                  setProxyDialogTestUrl(e.target.value)
-                  setProxyDialogTestResult(null)
-                }}
-              />
-            </div>
-            {proxyDialogError && <div className="error-box">{proxyDialogError}</div>}
-            {proxyDialogTestResult && (
-              <div className={`test-result${proxyDialogTestResult.ok ? '' : ' test-result-error'}`}>
-                {proxyDialogTestResult.ok ? '✓ ' : '✕ '}
-                {proxyDialogTestResult.detail}
-              </div>
-            )}
-            <div className="dialog-actions">
-              <button className="btn" disabled={proxyDialogBusy || proxyDialogTestBusy} onClick={requestProxyDialogClose}>
-                {t(lang, 'cancel')}
-              </button>
-              <button className="btn" disabled={proxyDialogBusy || proxyDialogTestBusy} onClick={() => void runProxyDialogTest()}>
-                {proxyDialogTestBusy ? '测试中…' : '测试'}
-              </button>
-              <button className="btn-primary" disabled={proxyDialogBusy || proxyDialogTestBusy} onClick={() => void saveProxyDialog()}>
-                {proxyDialogBusy ? '保存中…' : '保存'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ProxyDialog
+        lang={lang}
+        proxyDialog={proxyDialog}
+        proxyDialogAddr={proxyDialogAddr}
+        proxyDialogBusy={proxyDialogBusy}
+        proxyDialogClosing={proxyDialogClosing}
+        proxyDialogError={proxyDialogError}
+        proxyDialogName={proxyDialogName}
+        proxyDialogTestBusy={proxyDialogTestBusy}
+        proxyDialogTestResult={proxyDialogTestResult}
+        proxyDialogTestUrl={proxyDialogTestUrl}
+        proxyDialogType={proxyDialogType}
+        requestProxyDialogClose={requestProxyDialogClose}
+        runProxyDialogTest={runProxyDialogTest}
+        saveProxyDialog={saveProxyDialog}
+        setProxyDialogAddr={setProxyDialogAddr}
+        setProxyDialogName={setProxyDialogName}
+        setProxyDialogTestResult={setProxyDialogTestResult}
+        setProxyDialogTestUrl={setProxyDialogTestUrl}
+        setProxyDialogType={setProxyDialogType}
+      />
 
-      {proxyTestDialog && (
-        <div className={`dialog-backdrop${proxyTestDialogClosing ? ' closing' : ''}`} onClick={requestProxyTestDialogClose}>
-          <div className={`dialog${proxyTestDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>{proxyTestDialog.title}</h1>
-            <p className="muted" style={{ margin: '0 0 12px' }}>
-              向这个网址发一次请求：通了就说明代理能连上网盘服务；不通会写清是代理本身没起来、还是代理连不上对方。
-            </p>
-            <div className="field">
-              <label>测试网址</label>
-              <input
-                className="input"
-                placeholder="https://api.dropboxapi.com/oauth2/token"
-                autoComplete="off"
-                value={proxyTestDialogUrl}
-                onChange={(e) => {
-                  setProxyTestDialogUrl(e.target.value)
-                  setProxyTestDialogError(null)
-                }}
-              />
-            </div>
-            {proxyTestDialogError && <div className="error-box">{proxyTestDialogError}</div>}
-            {proxyTestDialogResult && (
-              <div className={`test-result${proxyTestDialogResult.ok ? '' : ' test-result-error'}`}>
-                {proxyTestDialogResult.ok ? '✓ ' : '✕ '}
-                {proxyTestDialogResult.detail}
-              </div>
-            )}
-            <div className="dialog-actions">
-              <button className="btn" disabled={proxyTestDialogBusy} onClick={requestProxyTestDialogClose}>
-                {t(lang, 'cancel')}
-              </button>
-              <button className="btn-primary" disabled={proxyTestDialogBusy} onClick={() => void runProxyTestInDialog()}>
-                {proxyTestDialogBusy ? '测试中…' : '测试'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ProxyTestDialog
+        lang={lang}
+        proxyTestDialog={proxyTestDialog}
+        proxyTestDialogBusy={proxyTestDialogBusy}
+        proxyTestDialogClosing={proxyTestDialogClosing}
+        proxyTestDialogError={proxyTestDialogError}
+        proxyTestDialogResult={proxyTestDialogResult}
+        proxyTestDialogUrl={proxyTestDialogUrl}
+        requestProxyTestDialogClose={requestProxyTestDialogClose}
+        runProxyTestInDialog={runProxyTestInDialog}
+        setProxyTestDialogError={setProxyTestDialogError}
+        setProxyTestDialogUrl={setProxyTestDialogUrl}
+      />
 
-      {deletingProxy && (
-        <div className={`dialog-backdrop${deleteProxyDialogClosing ? ' closing' : ''}`} onClick={requestDeleteProxyDialogClose}>
-          <div className={`dialog${deleteProxyDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>删除代理“{deletingProxy.name}”？</h1>
-            <p className="muted" style={{ margin: '0 0 12px' }}>
-              删掉后，用这个代理的网盘会回到跟随全局，不会删网盘、也不会动云端文件。
-            </p>
-            {deleteProxyError && <div className="error-box">{deleteProxyError}</div>}
-            <div className="dialog-actions">
-              <button className="btn" disabled={deleteProxyBusy} onClick={requestDeleteProxyDialogClose}>
-                {t(lang, 'cancel')}
-              </button>
-              <button className="btn-danger" disabled={deleteProxyBusy} onClick={() => void confirmDeleteProxy()}>
-                {deleteProxyBusy ? '删除中…' : '确认删除'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <DeleteProxyDialog
+        confirmDeleteProxy={confirmDeleteProxy}
+        deleteProxyBusy={deleteProxyBusy}
+        deleteProxyDialogClosing={deleteProxyDialogClosing}
+        deleteProxyError={deleteProxyError}
+        deletingProxy={deletingProxy}
+        lang={lang}
+        requestDeleteProxyDialogClose={requestDeleteProxyDialogClose}
+      />
 
-      {editing && (
-        <div className={`dialog-backdrop${agentDialogClosing ? ' closing' : ''}`} onClick={requestAgentDialogClose}>
-          <div className={`dialog${agentDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>{editing.id ? '编辑 Agent' : '添加 Agent'}</h1>
-            <div className="field">
-              <label>名字</label>
-              <input className="input" value={formName} onChange={(e) => setFormName(e.target.value)} placeholder="例如：家里的服务器" />
-            </div>
-            <div className="field">
-              <label>地址</label>
-              <input
-                className="input"
-                value={formAddress}
-                onChange={(e) => setFormAddress(e.target.value)}
-                placeholder="例如：192.168.1.10:8080 或 agent.example.com"
-              />
-              <div className="hint">填 Agent 的 HTTP 地址，不用加 http:// 也行。测试连接调的是这个地址的 /api/health，不需要 Token。</div>
-              <div className="hint">已部署好域名的 Agent 直接填 https://agent.myahs.org（或自己的域名）；没域名才用 SSH 转发，填本机转发的地址，如 http://127.0.0.1:18080。</div>
-            </div>
-            <div className="field">
-              <label>API Token（Agent 启动时配的 ZY_DRIVE_AGENT_TOKEN）</label>
-              <input
-                className="input"
-                type="password"
-                autoComplete="off"
-                value={formToken}
-                onChange={(e) => setFormToken(e.target.value)}
-                placeholder="留空 = 不改已保存的令牌"
-              />
-              <div className="hint">只填令牌值，不要带 ZY_DRIVE_AGENT_TOKEN=。推送任务、立即同步、拉运行记录都要用它。令牌存在本机、加密保存；服务器上改了令牌后，这里也要改成一样的。任务配置和凭证会自动推过去，不用导文件。</div>
-            </div>
-            {agentFormError && <div className="error-box">{agentFormError}</div>}
-            <div className="dialog-actions">
-              <button className="btn" onClick={requestAgentDialogClose}>
-                {t(lang, 'cancel')}
-              </button>
-              <button className="btn-primary" disabled={agentBusy} onClick={() => void saveAgentForm()}>
-                {t(lang, 'save')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AgentDialog
+        agentBusy={agentBusy}
+        agentDialogClosing={agentDialogClosing}
+        agentFormError={agentFormError}
+        editing={editing}
+        formAddress={formAddress}
+        formName={formName}
+        formToken={formToken}
+        lang={lang}
+        requestAgentDialogClose={requestAgentDialogClose}
+        saveAgentForm={saveAgentForm}
+        setFormAddress={setFormAddress}
+        setFormName={setFormName}
+        setFormToken={setFormToken}
+      />
 
-      {exportDialog && (
-        <div className={`dialog-backdrop${exportDialogClosing ? ' closing' : ''}`} onClick={requestExportDialogClose}>
-          <div className={`dialog${exportDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-            <h1>备份导出配置包</h1>
-            <p className="muted" style={{ margin: '0 0 12px' }}>
-              底层格式的备份：该 Agent 的任务 + 用到的网盘凭证，加密打包后自己拷到服务器上导入。平时不用导——配对后桌面直推，任务配置和凭证会自动过去。
-            </p>
-            <div className="field">
-              <label>Agent</label>
-              <SearchableSelect
-                value={exportDialog.agentId}
-                onChange={(v) => setExportDialog({ agentId: v })}
-                ariaLabel="Agent"
-                showLabel
-                options={agents.map((a) => ({ value: a.id, label: a.name }))}
-              />
-            </div>
-            <div className="field">
-              <label>配置包口令（至少 8 位）</label>
-              <input
-                className="input"
-                type="password"
-                autoComplete="off"
-                placeholder="配置包口令（至少 8 位）"
-                value={exportPass}
-                onChange={(e) => {
-                  setExportPass(e.target.value)
-                  setExportError(null)
-                }}
-              />
-              <div className="hint">导入时要输这个口令。把导出的文件拷到服务器，跑 <code>zy-drive-agent import --file &lt;文件&gt;</code>（口令交互输入或经 ZY_DRIVE_BUNDLE_PASSPHRASE），再启动 Agent。</div>
-            </div>
-            {exportError && <div className="error-box">{exportError}</div>}
-            <div className="dialog-actions">
-              <button className="btn" disabled={exportBusy} onClick={requestExportDialogClose}>
-                {t(lang, 'cancel')}
-              </button>
-              <button className="btn-primary" disabled={exportBusy} onClick={() => void doExportBundle()}>
-                {exportBusy ? '导出中…' : '导出'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ExportDialog
+        agents={agents}
+        doExportBundle={doExportBundle}
+        exportBusy={exportBusy}
+        exportDialog={exportDialog}
+        exportDialogClosing={exportDialogClosing}
+        exportError={exportError}
+        exportPass={exportPass}
+        lang={lang}
+        requestExportDialogClose={requestExportDialogClose}
+        setExportDialog={setExportDialog}
+        setExportError={setExportError}
+        setExportPass={setExportPass}
+      />
     </div>
   )
 }

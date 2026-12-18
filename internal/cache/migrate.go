@@ -631,6 +631,104 @@ var migrations = []string{
 	// can never be consumed by the watcher before a plan has
 	// actually covered it.
 	`ALTER TABLE sync_incremental_baselines ADD COLUMN delta_cursor TEXT NOT NULL DEFAULT ''`,
+	// v79 (v0.73.0, File Provider 第一版): FP domain/item
+	// metadata, the change-feed log with per-consumer offsets,
+	// discoverer cursors and staging-task registry. One
+	// migration creates all FP tables (plan §3); a multi-
+	// statement string is fine here because the sqlite driver
+	// executes the whole batch in the migration transaction.
+	`CREATE TABLE IF NOT EXISTS fp_domains (
+		domain_id TEXT PRIMARY KEY,
+		mount_id TEXT NOT NULL,
+		display_name TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'off',
+		token TEXT NOT NULL DEFAULT '',
+		last_error TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_fp_domains_mount ON fp_domains(mount_id);
+	CREATE TABLE IF NOT EXISTS fp_items (
+		domain_id TEXT NOT NULL,
+		item_id TEXT NOT NULL,
+		parent_id TEXT NOT NULL DEFAULT '',
+		stable_id TEXT NOT NULL DEFAULT '',
+		ref TEXT NOT NULL DEFAULT '',
+		parent_ref TEXT NOT NULL DEFAULT '',
+		name TEXT NOT NULL DEFAULT '',
+		is_dir INTEGER NOT NULL DEFAULT 0,
+		size INTEGER NOT NULL DEFAULT -1,
+		mod_time TEXT NOT NULL DEFAULT '',
+		hash TEXT NOT NULL DEFAULT '',
+		hash_kind TEXT NOT NULL DEFAULT '',
+		mime TEXT NOT NULL DEFAULT '',
+		version TEXT NOT NULL DEFAULT '',
+		base_version TEXT NOT NULL DEFAULT '',
+		base_hash TEXT NOT NULL DEFAULT '',
+		known_scope TEXT NOT NULL DEFAULT 'enumerated',
+		deleted INTEGER NOT NULL DEFAULT 0,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY (domain_id, item_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_fp_items_parent ON fp_items(domain_id, parent_id);
+	CREATE INDEX IF NOT EXISTS idx_fp_items_stable ON fp_items(domain_id, stable_id);
+	CREATE INDEX IF NOT EXISTS idx_fp_items_ref ON fp_items(domain_id, ref);
+	CREATE TABLE IF NOT EXISTS change_log (
+		mount_id TEXT NOT NULL,
+		seq INTEGER NOT NULL,
+		item_id TEXT NOT NULL DEFAULT '',
+		ref TEXT NOT NULL DEFAULT '',
+		parent_ref TEXT NOT NULL DEFAULT '',
+		stable_id TEXT NOT NULL DEFAULT '',
+		kind TEXT NOT NULL,
+		name TEXT NOT NULL DEFAULT '',
+		is_dir INTEGER NOT NULL DEFAULT 0,
+		size INTEGER NOT NULL DEFAULT -1,
+		mod_time TEXT NOT NULL DEFAULT '',
+		hash TEXT NOT NULL DEFAULT '',
+		hash_kind TEXT NOT NULL DEFAULT '',
+		mime TEXT NOT NULL DEFAULT '',
+		version TEXT NOT NULL DEFAULT '',
+		origin TEXT NOT NULL DEFAULT 'remote',
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (mount_id, seq)
+	);
+	CREATE TABLE IF NOT EXISTS change_consumers (
+		mount_id TEXT NOT NULL,
+		consumer_id TEXT NOT NULL,
+		offset_seq INTEGER NOT NULL DEFAULT 0,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY (mount_id, consumer_id)
+	);
+	CREATE TABLE IF NOT EXISTS change_feed_state (
+		mount_id TEXT PRIMARY KEY,
+		cursor TEXT NOT NULL DEFAULT '',
+		last_ok_at TEXT NOT NULL DEFAULT '',
+		last_err TEXT NOT NULL DEFAULT ''
+	);
+	CREATE TABLE IF NOT EXISTS fp_staging (
+		task_id TEXT PRIMARY KEY,
+		domain_id TEXT NOT NULL,
+		item_id TEXT NOT NULL DEFAULT '',
+		direction TEXT NOT NULL,
+		staging_path TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'running',
+		bytes_total INTEGER NOT NULL DEFAULT -1,
+		bytes_done INTEGER NOT NULL DEFAULT 0,
+		idempotency_key TEXT NOT NULL DEFAULT '',
+		error_code TEXT NOT NULL DEFAULT '',
+		error_message TEXT NOT NULL DEFAULT '',
+		skipped INTEGER NOT NULL DEFAULT 0,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_fp_staging_idem
+		ON fp_staging(domain_id, idempotency_key) WHERE idempotency_key <> ''`,
+	// v80 (同步任务上传/下载并发分别设置): per-job upload /
+	// download concurrency caps; 0 = follow the global
+	// Settings sync concurrency.
+	`ALTER TABLE sync_jobs ADD COLUMN upload_concurrency INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE sync_jobs ADD COLUMN download_concurrency INTEGER NOT NULL DEFAULT 0`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

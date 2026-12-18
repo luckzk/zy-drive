@@ -1100,6 +1100,53 @@ func (s *DesktopService) CancelMount() {
 	s.app.CancelMount()
 }
 
+// --- Finder mount / Apple File Provider (v0.73.0) ---
+//
+// One domain per mount, OneDrive + Google Drive in v1, Pro
+// feature. The Settings page polls GetFPStatus and flips
+// SetFPEnabled; enabling without Pro returns the upgrade
+// wording as an error the UI turns into the guide.
+
+// GetFPStatus returns every mount's Finder-mount status.
+func (s *DesktopService) GetFPStatus() []FPDomainStatus {
+	return s.app.GetFPStatus()
+}
+
+// SetFPEnabled flips one mount's Finder-mount switch.
+func (s *DesktopService) SetFPEnabled(ctx context.Context, mountID string, enabled bool) error {
+	return s.app.SetFPEnabled(ctx, mountID, enabled)
+}
+
+// ResetFPData unregisters all Finder domains and clears FP
+// state (local copies stay, detached).
+func (s *DesktopService) ResetFPData(ctx context.Context) error {
+	return s.app.ResetFPData(ctx)
+}
+
+// RevealFPDomainInFinder opens the mount's Finder location.
+func (s *DesktopService) RevealFPDomainInFinder(mountID string) error {
+	return s.app.RevealFPDomainInFinder(mountID)
+}
+
+// DeleteFPLocalCopies deletes downloaded local copies of a
+// disabled Finder mount (cloud untouched).
+func (s *DesktopService) DeleteFPLocalCopies(mountID string) error {
+	return s.app.DeleteFPLocalCopies(mountID)
+}
+
+// GetFPHelperStatus reports the resident mount helper
+// (running/version/mode) for Settings → 挂载.
+func (s *DesktopService) GetFPHelperStatus() FPHelperStatus {
+	return s.app.GetFPHelperStatus()
+}
+
+// SetFPHelperEnabled flips the resident-helper switch:
+// off stops the daemon and removes its LaunchAgent, the
+// mount backend returns to the desktop process.
+func (s *DesktopService) SetFPHelperEnabled(ctx context.Context, enabled bool) error {
+	return s.app.SetFPHelperEnabled(ctx, enabled)
+}
+
 // GetMountCacheInfo reports the mount cache (size, file count,
 // dirty files/bytes, limit) for Settings → 挂载.
 func (s *DesktopService) GetMountCacheInfo() (*mount.CacheInfo, error) {

@@ -3,6 +3,7 @@ package drive
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,6 +90,11 @@ type mockDrive struct {
 	// changes is the changes.list answer (v0.72.73 Delta
 	// tests); nil keeps the empty feed.
 	changes []any
+	// listPageSize, when > 0, pages files.list answers at
+	// that many entries (pageToken = next offset), so the
+	// paged recursive listing's between-pages hook can be
+	// exercised without seeding a thousand files.
+	listPageSize int
 }
 
 func newMockDrive() *mockDrive {
@@ -238,6 +244,20 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"newStartPageToken": "tok-2", "changes": changes})
 	case p == "/drive/v3/files" && r.Method == http.MethodGet:
 		matched := m.matchQuery(r.URL.Query().Get("q"))
+		nextPageToken := ""
+		if m.listPageSize > 0 {
+			offset, _ := strconv.Atoi(r.URL.Query().Get("pageToken"))
+			if offset > len(matched) {
+				offset = len(matched)
+			}
+			end := offset + m.listPageSize
+			if end < len(matched) {
+				nextPageToken = strconv.Itoa(end)
+			} else {
+				end = len(matched)
+			}
+			matched = matched[offset:end]
+		}
 		var arr []map[string]any
 		for _, f := range matched {
 			arr = append(arr, m.fileJSON(f))
@@ -245,7 +265,11 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 		if arr == nil {
 			arr = []map[string]any{}
 		}
-		writeJSON(w, map[string]any{"files": arr})
+		resp := map[string]any{"files": arr}
+		if nextPageToken != "" {
+			resp["nextPageToken"] = nextPageToken
+		}
+		writeJSON(w, resp)
 	case p == "/drive/v3/files" && r.Method == http.MethodPost:
 		var meta map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&meta)
@@ -1723,5 +1747,59 @@ func TestDeltaPathsAndRemoved(t *testing.T) {
 	}
 	if changes[2].Extra["removed"] != "true" || changes[2].StableID != "trash1" {
 		t.Fatalf("trashed change = %+v, want removed marker", changes[2])
+	}
+}
+
+// TestDriveListRecursivePagedHook: the page hook runs
+// between files.list pages (so the sync scan can hold the
+// listing at the pause gate mid-pagination), a hook error
+// aborts the listing unwrapped, and plain ListRecursive
+// (nil hook) returns the same subtree.
+func TestDriveListRecursivePagedHook(t *testing.T) {
+	md := newMockDrive()
+	md.listPageSize = 2
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("file-%d", i)
+		md.files[id] = &mockFile{id: id, name: fmt.Sprintf("f%d.txt", i), mime: "text/plain",
+			parent: "root", content: []byte("x"), modified: "2026-11-24T00:00:00Z"}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(md.handler))
+	defer srv.Close()
+	p, err := newWithBases(storage.Config{Token: "test-token"}, srv.URL, srv.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	ctx := t.Context()
+
+	hookCalls := 0
+	nodes, err := p.ListRecursivePaged(ctx, "", func(ctx context.Context) error {
+		hookCalls++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 5 {
+		t.Fatalf("nodes = %d, want 5", len(nodes))
+	}
+	if hookCalls != 2 {
+		t.Fatalf("page hook calls = %d, want 2 (between pages of 2,2,1)", hookCalls)
+	}
+
+	errStop := errors.New("stop paging")
+	nodes, err = p.ListRecursivePaged(ctx, "", func(ctx context.Context) error { return errStop })
+	if !errors.Is(err, errStop) {
+		t.Fatalf("err = %v, want the hook error unwrapped", err)
+	}
+	if nodes != nil {
+		t.Fatalf("nodes = %v, want nil on hook abort", nodes)
+	}
+
+	nodes, err = p.ListRecursive(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 5 {
+		t.Fatalf("ListRecursive nodes = %d, want 5", len(nodes))
 	}
 }

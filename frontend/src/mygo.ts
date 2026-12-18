@@ -370,6 +370,22 @@ export interface Caps {
    */
   supportsMount: boolean;
   /**
+   * SupportsFileProvider is whether this mount can be exposed
+   * in Finder via Apple File Provider (v0.73.0, first version:
+   * OneDrive and Google Drive only). The Settings page shows
+   * the FP switch only when true; other drives get no switch
+   * (capability missing = hidden, never greyed out).
+   */
+  supportsFileProvider: boolean;
+  /**
+   * SupportsConditionalWrite is whether UploadConditional
+   * (storage.ConditionalUploader) is implemented with a real
+   * provider precondition (If-Match / rev). False means the
+   * File Provider upload path falls back to Stat+hash
+   * comparison before uploading.
+   */
+  supportsConditionalWrite: boolean;
+  /**
    * SupportsPreserveModTime (v0.72.56): upload can carry the
    * source file's modification time and the provider reports
    * it back as the file's ModTime, so size+time comparison
@@ -607,6 +623,40 @@ export interface ExportResult {
    * when a task's delete switch follows the Agent default).
    */
   note?: string;
+}
+
+/**
+ * FPDomainStatus is the Settings-page view of one mount's
+ * FP state (plan §6.2). State is the state-machine value;
+ * StateText is the human status word.
+ */
+export interface FPDomainStatus {
+  mountId: string;
+  domainId?: string;
+  displayName: string;
+  provider: string;
+  supported: boolean;
+  enabled: boolean;
+  state: string;
+  stateText: string;
+  lastError?: string;
+  proEntitled: boolean;
+}
+
+/**
+ * FPHelperStatus is the Settings-page view of the resident
+ * helper. Mode is "helper" (daemon owns the mount backend),
+ * "embedded" (desktop process owns it) or "off" (no FP
+ * domain on, nothing running). StateText is the human word;
+ * it must reflect reality, never the desired state.
+ */
+export interface FPHelperStatus {
+  enabled: boolean;
+  installed: boolean;
+  running: boolean;
+  version?: string;
+  mode: string;
+  stateText: string;
 }
 
 /**
@@ -1114,6 +1164,14 @@ export interface Mount {
    */
   mountEnabled: boolean;
   /**
+   * FPEnabled is the Apple File Provider switch (v0.73.0):
+   * whether this mount is registered as a Finder location.
+   * Persisted in the mount's config map as "fp_enabled"
+   * ("1"/"0", missing = off), same precedent as MountEnabled.
+   * Memory-only, filled from the config map on load.
+   */
+  fpEnabled: boolean;
+  /**
    * SearchLive is the per-mount live-search switch (§21,
    * v0.21.0): whether this mount may be searched live
    * (server-side) by cross-mount search. Persisted in the
@@ -1285,6 +1343,14 @@ export interface Node {
    */
   hash?: string;
   hashKind?: string;
+  /**
+   * Version is the provider's optimistic-concurrency token for
+   * this node (OneDrive eTag, Google Drive headRevisionId,
+   * Dropbox rev), when the driver reports one (v0.73.0, File
+   * Provider conditional write). Empty = unknown; callers must
+   * fall back to Stat+hash comparison, never invent one.
+   */
+  version?: string;
   mime?: string;
   /**
    * StorageClass is the provider's storage tier, display-only
@@ -2244,6 +2310,14 @@ export interface SyncJob {
    * 已扫快照。
    */
   noSpool?: boolean;
+  /**
+   * UploadConcurrency / DownloadConcurrency 是本任务上传/
+   * 下载各自的并发上限（1–16）；0 = 跟随全局设置默认并发
+   * （Settings 同步并发）。只影响传输并行度不影响扫描
+   * 计划，故不进快照指纹，改它不作废已扫快照。
+   */
+  uploadConcurrency?: number;
+  downloadConcurrency?: number;
   enabled: boolean;
   lastRunAt?: string;
   lastRunOk: boolean;
@@ -2779,6 +2853,11 @@ export const DesktopService = {
    * falls back to it immediately.
    */
   deleteCustomOAuthApp: bind<[ProviderKind], void>("DesktopService.DeleteCustomOAuthApp", (provider: ProviderKind) => [provider]),
+  /**
+   * DeleteFPLocalCopies deletes downloaded local copies of a
+   * disabled Finder mount (cloud untouched).
+   */
+  deleteFPLocalCopies: bind<[string], void>("DesktopService.DeleteFPLocalCopies", (mountID: string) => [mountID]),
   /** DeleteGPGKey removes an imported key. */
   deleteGPGKey: bind<[string], void>("DesktopService.DeleteGPGKey", (id: string) => [id]),
   /**
@@ -2865,6 +2944,13 @@ export const DesktopService = {
    * to the exchange; it is never logged or written out unencrypted.
    */
   getCustomOAuthApp: bind<[ProviderKind], CustomOAuthApp | null>("DesktopService.GetCustomOAuthApp", (provider: ProviderKind) => [provider]),
+  /**
+   * GetFPHelperStatus reports the resident mount helper
+   * (running/version/mode) for Settings → 挂载.
+   */
+  getFPHelperStatus: bind<[], FPHelperStatus>("DesktopService.GetFPHelperStatus", () => []),
+  /** GetFPStatus returns every mount's Finder-mount status. */
+  getFPStatus: bind<[], FPDomainStatus[]>("DesktopService.GetFPStatus", () => []),
   /**
    * GetJobRunDetail returns one historical run's persisted
    * panel detail (v0.72.39), nil for pre-persistence runs.
@@ -3302,6 +3388,11 @@ export const DesktopService = {
    */
   renameNode: bind<[string, string, string], string>("DesktopService.RenameNode", (mountID: string, srcRef: string, newName: string) => [mountID, srcRef, newName]),
   /**
+   * ResetFPData unregisters all Finder domains and clears FP
+   * state (local copies stay, detached).
+   */
+  resetFPData: bind<[], void>("DesktopService.ResetFPData", () => []),
+  /**
    * ResolveSyncConfirm answers a task's waiting-confirm pause
    * (delete gate / unconfirmed deletes): "confirm" /
    * "non-deletes" / "cancel".
@@ -3335,6 +3426,8 @@ export const DesktopService = {
    * files are never re-done (batch-level resume, V0.9.0).
    */
   retryTransfer: bind<[string], Transfer | null>("DesktopService.RetryTransfer", (id: string) => [id]),
+  /** RevealFPDomainInFinder opens the mount's Finder location. */
+  revealFPDomainInFinder: bind<[string], void>("DesktopService.RevealFPDomainInFinder", (mountID: string) => [mountID]),
   /**
    * RevealInFinder downloads a file to the preview cache (or reuses
    * the cached copy) and shows it in the system file manager. It
@@ -3393,6 +3486,14 @@ export const DesktopService = {
   setDefaultAgent: bind<[string], void>("DesktopService.SetDefaultAgent", (id: string) => [id]),
   /** SetDefaultGPGKey marks the key automatic choice prefers. */
   setDefaultGPGKey: bind<[string], void>("DesktopService.SetDefaultGPGKey", (id: string) => [id]),
+  /** SetFPEnabled flips one mount's Finder-mount switch. */
+  setFPEnabled: bind<[string, boolean], void>("DesktopService.SetFPEnabled", (mountID: string, enabled: boolean) => [mountID, enabled]),
+  /**
+   * SetFPHelperEnabled flips the resident-helper switch:
+   * off stops the daemon and removes its LaunchAgent, the
+   * mount backend returns to the desktop process.
+   */
+  setFPHelperEnabled: bind<[boolean], void>("DesktopService.SetFPHelperEnabled", (enabled: boolean) => [enabled]),
   /** SetLastActiveMount records the regular mount being browsed. */
   setLastActiveMount: bind<[string], void>("DesktopService.SetLastActiveMount", (mountID: string) => [mountID]),
   /**

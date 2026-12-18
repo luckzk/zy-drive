@@ -206,6 +206,7 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 		AccessToken:  cfg.Token,
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
+	ts.SetOnRefreshed(cfg.OnTokenRefreshed) // WP-13 write-back
 	p := &Provider{
 		apiBase:     strings.TrimSuffix(apiBase, "/"),
 		workspaceID: ws,
