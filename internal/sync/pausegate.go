@@ -47,9 +47,44 @@ func (g *PauseGate) Paused() bool {
 	return g.paused
 }
 
+// pauseGateKey carries the run's PauseGate in the context so
+// the scan (counting loops, recursive pagination hook) can
+// hold at the same gate the app layer flips from the panel,
+// without every scan signature growing a gate parameter.
+type pauseGateKey struct{}
+
+// WithPauseGate returns ctx carrying gate; a nil gate leaves
+// ctx unchanged (plain preview, no panel control).
+func WithPauseGate(ctx context.Context, gate *PauseGate) context.Context {
+	if gate == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, pauseGateKey{}, gate)
+}
+
+// GateFromContext returns the gate WithPauseGate put in ctx,
+// or nil when there is none.
+func GateFromContext(ctx context.Context) *PauseGate {
+	gate, _ := ctx.Value(pauseGateKey{}).(*PauseGate)
+	return gate
+}
+
+// waitGate holds at ctx's pause gate, if any. With no gate it
+// still reports a cancelled ctx, so scan loops can use it as
+// their single pause+cancel check.
+func waitGate(ctx context.Context) error {
+	if gate := GateFromContext(ctx); gate != nil {
+		return gate.Wait(ctx)
+	}
+	return ctx.Err()
+}
+
 // Wait blocks while paused; returns ctx.Err() if the run is
 // cancelled first, nil when running (or resumed).
 func (g *PauseGate) Wait(ctx context.Context) error {
+	if g == nil {
+		return ctx.Err()
+	}
 	for {
 		g.mu.Lock()
 		if !g.paused {

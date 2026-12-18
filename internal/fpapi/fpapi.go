@@ -1,0 +1,1365 @@
+// SPDX-License-Identifier: MPL-2.0
+// Package fpapi is the File Provider daemon API (v0.73.0,
+// architecture §3.2, plan §2): loopback HTTP, per-domain
+// bearer token, metadata over HTTP and file bytes through
+// staging files in the shared container — bytes never pass
+// through the extension process. It is a protocol adapter
+// only: file operations go through internal/fileops, change
+// discovery through internal/changefeed, persistence
+// through internal/cache.
+package fpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/luckzk/zy-drive/internal/cache"
+	"github.com/luckzk/zy-drive/internal/changefeed"
+	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/fileops"
+	"github.com/luckzk/zy-drive/internal/storage"
+)
+
+// Protocol is the fpapi wire version (plan §2.1).
+const Protocol = 1
+
+// MountInfo is what fpapi needs to know about a mount,
+// supplied by the app layer.
+type MountInfo struct {
+	DisplayName string
+	Provider    domain.ProviderKind
+	Status      domain.MountStatus
+	Caps        domain.Caps
+	RootRef     string
+}
+
+// Deps wires the server to the app.
+type Deps struct {
+	DB          *cache.DB
+	ProviderFor func(mountID string) (storage.Provider, error)
+	MountInfo   func(mountID string) (MountInfo, error)
+	// ProEntitled reports current Pro qualification. Write
+	// operations on an expired subscription return
+	// pro_expired and the domain stays read-only (plan §6.4).
+	ProEntitled func() bool
+	Feed        *changefeed.Feed
+	// StagingRoot is the shared-container root; staging files
+	// live under StagingRoot/staging/<domainId>/.
+	StagingRoot string
+	Version     string
+	// SignalEnumerator, when set, asks the system to
+	// re-enumerate a domain (debounced by the caller).
+	SignalEnumerator func(domainID string)
+}
+
+// Server is the fpapi HTTP server (loopback only).
+type Server struct {
+	deps  Deps
+	ops   *fileops.Service
+	http  *http.Server
+	ln    net.Listener
+	sems  sync.Map // domainID -> *domainSems
+	tasks sync.Map // taskID -> context.CancelFunc
+}
+
+type domainSems struct {
+	meta, download, upload chan struct{}
+}
+
+func New(deps Deps) *Server {
+	return &Server{deps: deps, ops: fileops.New(deps.ProviderFor)}
+}
+
+// Start binds 127.0.0.1 on an ephemeral port and serves.
+// It also sweeps leftover staging tasks/files (plan §3.3).
+func (s *Server) Start() error {
+	if err := os.MkdirAll(filepath.Join(s.deps.StagingRoot, "staging"), 0o700); err != nil {
+		return fmt.Errorf("fpapi: staging root: %w", err)
+	}
+	if paths, err := s.deps.DB.SweepFPStaging(); err == nil {
+		for _, rel := range paths {
+			_ = os.Remove(filepath.Join(s.deps.StagingRoot, rel))
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("fpapi: listen: %w", err)
+	}
+	s.ln = ln
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fp/v1/", s.handle)
+	s.http = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = s.http.Serve(ln) }()
+	return nil
+}
+
+// Port is the bound loopback port (0 before Start).
+func (s *Server) Port() int {
+	if s.ln == nil {
+		return 0
+	}
+	return s.ln.Addr().(*net.TCPAddr).Port
+}
+
+// Close stops the server and cancels running tasks.
+func (s *Server) Close() {
+	s.tasks.Range(func(_, v any) bool {
+		v.(context.CancelFunc)()
+		return true
+	})
+	if s.http != nil {
+		_ = s.http.Close()
+	}
+}
+
+// --- wire types (plan §2.6) ---
+
+type Item struct {
+	ID       string `json:"id"`
+	ParentID string `json:"parentId"`
+	Name     string `json:"name"`
+	IsDir    bool   `json:"isDir"`
+	Size     int64  `json:"size"`
+	ModTime  string `json:"modTime,omitempty"`
+	Hash     string `json:"hash,omitempty"`
+	HashKind string `json:"hashKind,omitempty"`
+	Mime     string `json:"mime,omitempty"`
+	Version  string `json:"version,omitempty"`
+	ReadOnly bool   `json:"readOnly"`
+	Deleted  bool   `json:"deleted"`
+}
+
+type errorBody struct {
+	Error struct {
+		Code          string `json:"code"`
+		Message       string `json:"message"`
+		Retryable     bool   `json:"retryable"`
+		RequestID     string `json:"requestId"`
+		RetryAfterSec int    `json:"retryAfterSec,omitempty"`
+	} `json:"error"`
+}
+
+// apiError is a protocol error with its HTTP status.
+type apiError struct {
+	code      string
+	status    int
+	message   string
+	retryable bool
+	retrySecs int
+}
+
+func (e *apiError) Error() string { return e.code + ": " + e.message }
+
+var (
+	errNotFound = &apiError{"not_found", 404, "文件已不存在", false, 0}
+	errBadReq   = &apiError{"bad_request", 400, "请求参数不对", false, 0}
+	errBusy     = &apiError{"busy", 503, "正在处理其他操作，稍后自动重试", true, 0}
+	errInternal = &apiError{"internal", 500, "操作失败，请重试", true, 0}
+)
+
+func errAlreadyExists(msg string) *apiError {
+	if msg == "" {
+		msg = "已有同名文件"
+	}
+	return &apiError{"already_exists", 409, msg, false, 0}
+}
+
+func errInvalidName(reason string) *apiError {
+	return &apiError{"invalid_name", 400, reason, false, 0}
+}
+
+// mapProviderError translates driver errors into protocol
+// codes with human messages (plan §2.2/§12.2). Unknown
+// errors become internal; the original is logged, never
+// sent to Finder verbatim.
+func mapProviderError(err error, mountName string) *apiError {
+	if err == nil {
+		return nil
+	}
+	var ne *fileops.NameError
+	if errors.As(err, &ne) {
+		return errInvalidName(ne.Reason)
+	}
+	if errors.Is(err, storage.ErrConflict) {
+		return &apiError{"conflict", 409, "文件在其他设备上也被修改", false, 0}
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case fileops.IsNotFound(err):
+		return errNotFound
+	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized") ||
+		strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "授权已过期") ||
+		strings.Contains(msg, "重新授权") || strings.Contains(msg, "未能加载") ||
+		strings.Contains(msg, "access token or refresh token is required"):
+		return &apiError{"auth_expired", 401,
+			mountName + " 授权已过期，请在 ZyDrive 设置里重新授权", false, 0}
+	case strings.Contains(msg, "429") || strings.Contains(msg, "rate") ||
+		strings.Contains(msg, "too many") || strings.Contains(msg, "quota") &&
+		strings.Contains(msg, "403"):
+		return &apiError{"rate_limited", 429,
+			mountName + " 操作太频繁，稍后会自动重试", true, 30}
+	case strings.Contains(msg, "403"):
+		// Google Drive daily-upload quota surfaces as 403
+		// (plan §8.2); other 403s are permission-shaped but
+		// the human action is the same: wait / check account.
+		return &apiError{"rate_limited", 429,
+			mountName + " 操作太频繁或已达当日限额，稍后会自动重试", true, 60}
+	case strings.Contains(msg, "507") || strings.Contains(msg, "insufficient") ||
+		strings.Contains(msg, "quota"):
+		return &apiError{"quota_exceeded", 507, mountName + " 空间不足，文件没有上传", false, 0}
+	case strings.Contains(msg, "409") || strings.Contains(msg, "already exists") ||
+		strings.Contains(msg, "namealreadyexists"):
+		return errAlreadyExists("")
+	}
+	log.Printf("fpapi: provider error: %v", err)
+	return errInternal
+}
+
+// --- request plumbing ---
+
+type requestCtx struct {
+	domain    *cache.FPDomain
+	mount     MountInfo
+	requestID string
+}
+
+func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
+	reqID := r.Header.Get("X-Request-Id")
+	if reqID == "" {
+		reqID = newID()
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/fp/v1/")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+
+	// health / domains: any known domain token authenticates.
+	if len(parts) == 1 && (parts[0] == "health" || parts[0] == "domains") {
+		dom, err := s.authenticateAny(r)
+		if err != nil {
+			s.writeErr(w, reqID, err)
+			return
+		}
+		if parts[0] == "health" {
+			s.writeJSON(w, map[string]any{
+				"ok": true, "version": s.deps.Version,
+				"protocol": Protocol, "minProtocol": Protocol,
+			})
+			return
+		}
+		info, _ := s.deps.MountInfo(dom.MountID)
+		s.writeJSON(w, map[string]any{"domains": []map[string]any{{
+			"domainId": dom.DomainID, "mountId": dom.MountID,
+			"displayName": dom.DisplayName, "provider": string(info.Provider),
+			"status": dom.State,
+		}}})
+		return
+	}
+
+	if len(parts) < 2 {
+		s.writeErr(w, reqID, errNotFound)
+		return
+	}
+	dom, err := s.authenticate(r, parts[0])
+	if err != nil {
+		s.writeErr(w, reqID, err)
+		return
+	}
+	info, merr := s.deps.MountInfo(dom.MountID)
+	if merr != nil {
+		s.writeErr(w, reqID, errNotFound)
+		return
+	}
+	rc := &requestCtx{domain: dom, mount: info, requestID: reqID}
+	action := parts[1]
+
+	// Finder activity raises the mount's change-feed
+	// cadence (adaptive polling): enumeration and
+	// materialisation mean a user is looking at the drive,
+	// so remote changes should surface in seconds, not
+	// half a minute. Task polling is not activity.
+	switch action {
+	case "root", "children":
+		// Opening the mounted folder also kicks an
+		// immediate incremental check (async, coalesced):
+		// if the cloud changed, the signal refreshes
+		// Finder moments after the folder opens.
+		if s.deps.Feed != nil {
+			s.deps.Feed.KickOnEnumerate(dom.MountID)
+		}
+	case "item", "changes", "download",
+		"upload", "mkdir", "rename", "delete", "thumbnail",
+		"refresh":
+		if s.deps.Feed != nil {
+			s.deps.Feed.Touch(dom.MountID)
+		}
+	}
+
+	// Concurrency caps (plan §2.1): over-limit is busy, the
+	// extension backs off instead of queueing.
+	sem := s.semFor(dom.DomainID, action)
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			s.writeErr(w, reqID, errBusy)
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	var aerr *apiError
+	switch action {
+	case "root":
+		aerr = s.handleRoot(w, rc)
+	case "children":
+		aerr = s.handleChildren(ctx, w, r, rc)
+	case "item":
+		aerr = s.handleItem(w, r, rc)
+	case "changes":
+		aerr = s.handleChanges(w, r, rc)
+	case "download":
+		aerr = s.handleDownload(w, r, rc)
+	case "upload":
+		aerr = s.handleUpload(w, r, rc)
+	case "mkdir":
+		aerr = s.handleMkdir(ctx, w, r, rc)
+	case "rename":
+		aerr = s.handleRename(ctx, w, r, rc)
+	case "delete":
+		aerr = s.handleDelete(ctx, w, r, rc)
+	case "thumbnail":
+		aerr = s.handleThumbnail(ctx, w, r, rc)
+	case "refresh":
+		if s.deps.Feed != nil {
+			s.deps.Feed.Signal(dom.MountID)
+		}
+		s.writeJSON(w, map[string]any{"ok": true})
+	case "tasks":
+		if len(parts) == 3 {
+			aerr = s.handleTask(w, rc, parts[2])
+		} else if len(parts) == 4 && parts[3] == "ack" {
+			aerr = s.handleTaskAck(w, rc, parts[2])
+		} else {
+			aerr = errNotFound
+		}
+	default:
+		aerr = errNotFound
+	}
+	if aerr != nil {
+		s.writeErr(w, reqID, aerr)
+	}
+}
+
+func (s *Server) semFor(domainID, action string) chan struct{} {
+	v, _ := s.sems.LoadOrStore(domainID, &domainSems{
+		meta: make(chan struct{}, 4), download: make(chan struct{}, 2),
+		upload: make(chan struct{}, 2),
+	})
+	sems := v.(*domainSems)
+	switch action {
+	case "download":
+		return nil // task model: cap enforced at task start
+	case "upload":
+		return nil
+	case "tasks", "health":
+		return nil // polling must never be busy-rejected
+	default:
+		return sems.meta
+	}
+}
+
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	return strings.TrimPrefix(h, "Bearer ")
+}
+
+func (s *Server) authenticate(r *http.Request, domainID string) (*cache.FPDomain, *apiError) {
+	dom, err := s.deps.DB.FPDomainByID(domainID)
+	if err != nil || dom == nil {
+		return nil, errNotFound
+	}
+	if dom.State == "off" {
+		return nil, &apiError{"auth_expired", 401, "这个网盘的 Finder 挂载已关闭", false, 0}
+	}
+	tok := bearerToken(r)
+	if dom.Token == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(dom.Token)) != 1 {
+		return nil, &apiError{"auth_expired", 401, "挂载组件鉴权失败，请在 ZyDrive 里重新开启挂载", false, 0}
+	}
+	return dom, nil
+}
+
+func (s *Server) authenticateAny(r *http.Request) (*cache.FPDomain, *apiError) {
+	tok := bearerToken(r)
+	domains, err := s.deps.DB.ListFPDomains()
+	if err != nil {
+		return nil, errInternal
+	}
+	for _, d := range domains {
+		if d.Token != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(d.Token)) == 1 {
+			return d, nil
+		}
+	}
+	return nil, &apiError{"auth_expired", 401, "挂载组件鉴权失败", false, 0}
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) writeErr(w http.ResponseWriter, reqID string, e *apiError) {
+	var body errorBody
+	body.Error.Code = e.code
+	body.Error.Message = e.message
+	body.Error.Retryable = e.retryable
+	body.Error.RequestID = reqID
+	body.Error.RetryAfterSec = e.retrySecs
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(e.status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func decodeBody(r *http.Request, v any) *apiError {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil || len(body) == 0 {
+		return errBadReq
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return errBadReq
+	}
+	return nil
+}
+
+func newID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// RootID is the fixed surrogate ID of a domain root.
+func RootID(domainID string) string { return "root:" + domainID }
+
+func (s *Server) handleRoot(w http.ResponseWriter, rc *requestCtx) *apiError {
+	s.writeJSON(w, Item{
+		ID: RootID(rc.domain.DomainID), ParentID: "",
+		Name: rc.domain.DisplayName, IsDir: true, Size: -1,
+	})
+	return nil
+}
+
+// ensureItem allocates or reuses the surrogate ID for a node
+// and upserts its fp_items row, preserving base_version /
+// base_hash / known_scope of an existing row.
+func (s *Server) ensureItem(dom *cache.FPDomain, node domain.Node, parentID, parentRef string) (*cache.FPItem, error) {
+	existing, err := s.deps.DB.FPItemByStableID(dom.DomainID, node.StableID)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		existing, err = s.deps.DB.FPItemByRef(dom.DomainID, node.Ref)
+		if err != nil {
+			return nil, err
+		}
+	}
+	it := &cache.FPItem{
+		DomainID: dom.DomainID, ParentID: parentID,
+		StableID: node.StableID, Ref: node.Ref, ParentRef: parentRef,
+		Name: node.Name, IsDir: node.IsDir, Size: node.Size,
+		Hash: node.Hash, HashKind: node.HashKind, Mime: node.Mime,
+		Version: node.Version, KnownScope: "enumerated",
+	}
+	if !node.ModTime.IsZero() {
+		it.ModTime = node.ModTime.UTC().Format(time.RFC3339)
+	}
+	if existing != nil {
+		it.ItemID = existing.ItemID
+		it.BaseVersion = existing.BaseVersion
+		it.BaseHash = existing.BaseHash
+		it.KnownScope = existing.KnownScope
+	} else {
+		it.ItemID = newID()
+	}
+	if err := s.deps.DB.UpsertFPItem(it); err != nil {
+		return nil, err
+	}
+	return it, nil
+}
+
+// itemDTO converts a stored item to the wire shape. Native
+// Google documents display their export name (plan §8.2).
+func itemDTO(it *cache.FPItem, displayName string) Item {
+	name := it.Name
+	if displayName != "" {
+		name = displayName
+	}
+	return Item{
+		ID: it.ItemID, ParentID: it.ParentID, Name: name,
+		IsDir: it.IsDir, Size: it.Size, ModTime: it.ModTime,
+		Hash: it.Hash, HashKind: it.HashKind, Mime: it.Mime,
+		Version: it.Version, ReadOnly: isNativeMime(it.Mime),
+		Deleted: it.Deleted,
+	}
+}
+
+func isNativeMime(mime string) bool {
+	return strings.HasPrefix(mime, "application/vnd.google-apps.") &&
+		mime != "application/vnd.google-apps.folder"
+}
+
+var exportExtByMime = map[string]string{
+	"application/vnd.google-apps.document":     ".docx",
+	"application/vnd.google-apps.spreadsheet":  ".xlsx",
+	"application/vnd.google-apps.presentation": ".pptx",
+	"application/vnd.google-apps.drawing":      ".png",
+}
+
+// displayNameFor applies the native-export extension and
+// same-name suffix rules (plan §9.1). taken tracks names
+// already used in this listing (case-insensitive, NFC).
+func displayNameFor(it *cache.FPItem, taken map[string]int) string {
+	name := it.Name
+	if ext, ok := exportExtByMime[it.Mime]; ok &&
+		!strings.HasSuffix(strings.ToLower(name), ext) {
+		name += ext
+	}
+	key := strings.ToLower(name)
+	if n := taken[key]; n > 0 {
+		suffix := fmt.Sprintf(" (%d)", n+1)
+		if i := strings.LastIndex(name, "."); i > 0 && !it.IsDir {
+			name = name[:i] + suffix + name[i:]
+		} else {
+			name += suffix
+		}
+	}
+	taken[key]++
+	return name
+}
+
+// resolveParent maps a parent surrogate ID to its ref.
+// "" and the root ID mean the mount root.
+func (s *Server) resolveParent(rc *requestCtx, parentID string) (ref string, item *cache.FPItem, aerr *apiError) {
+	if parentID == "" || parentID == RootID(rc.domain.DomainID) {
+		return rc.mount.RootRef, nil, nil
+	}
+	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, parentID)
+	if err != nil || it == nil || it.Deleted {
+		return "", nil, errNotFound
+	}
+	return it.Ref, it, nil
+}
+
+func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	parentID := r.URL.Query().Get("parentId")
+	pageToken := r.URL.Query().Get("pageToken")
+	parentRef, parentItem, aerr := s.resolveParent(rc, parentID)
+	if aerr != nil {
+		return aerr
+	}
+	offset := 0
+	if pageToken != "" {
+		tok, err := decodePageToken(pageToken)
+		if err != nil || tok.DomainID != rc.domain.DomainID || tok.ParentID != parentID {
+			return &apiError{"page_expired", 410, "目录已变化，正在重新加载", false, 0}
+		}
+		offset = tok.Offset
+	}
+	nodes, err := s.ops.List(ctx, rc.domain.MountID, parentRef)
+	if err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].IsDir != nodes[j].IsDir {
+			return nodes[i].IsDir
+		}
+		return nodes[i].Name < nodes[j].Name
+	})
+	taken := map[string]int{}
+	items := make([]Item, 0, len(nodes))
+	for _, n := range nodes {
+		it, err := s.ensureItem(rc.domain, n, parentID, parentRef)
+		if err != nil {
+			return errInternal
+		}
+		items = append(items, itemDTO(it, displayNameFor(it, taken)))
+	}
+	_ = parentItem
+	const pageSize = 200
+	next := ""
+	end := offset + pageSize
+	if end < len(items) {
+		tail, _ := s.deps.DB.ChangeLogTail(rc.domain.MountID)
+		next = encodePageToken(pageTokenData{
+			Kind: "children", DomainID: rc.domain.DomainID,
+			ParentID: parentID, Offset: end, SnapshotSeq: tail,
+			IssuedAt: time.Now().Unix(),
+		})
+	} else {
+		end = len(items)
+	}
+	if offset > len(items) {
+		offset = len(items)
+	}
+	s.writeJSON(w, map[string]any{
+		"items": items[offset:end], "nextPageToken": next, "cached": false,
+	})
+	return nil
+}
+
+func (s *Server) handleItem(w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	id := r.URL.Query().Get("id")
+	if id == RootID(rc.domain.DomainID) {
+		return s.handleRoot(w, rc)
+	}
+	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, id)
+	if err != nil || it == nil {
+		return errNotFound
+	}
+	s.writeJSON(w, itemDTO(it, ""))
+	return nil
+}
+
+func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	anchorStr := r.URL.Query().Get("anchor")
+	tail, err := s.deps.DB.ChangeLogTail(rc.domain.MountID)
+	if err != nil {
+		return errInternal
+	}
+	if anchorStr == "" {
+		// From now, no history replay (plan §5.3).
+		_ = s.deps.DB.SetConsumerOffset(rc.domain.MountID, "fp:"+rc.domain.DomainID, tail)
+		s.writeJSON(w, map[string]any{"items": []Item{}, "newAnchor": strconv.FormatInt(tail, 10)})
+		return nil
+	}
+	anchor, err := strconv.ParseInt(anchorStr, 10, 64)
+	if err != nil {
+		return &apiError{"anchor_expired", 410, "正在重新同步目录", false, 0}
+	}
+	var entries []cache.ChangeEntry
+	if s.deps.Feed != nil {
+		entries, tail, err = s.deps.Feed.Changes(rc.domain.MountID, anchor, 500)
+		if errors.Is(err, changefeed.ErrAnchorExpired) {
+			return &apiError{"anchor_expired", 410, "正在重新同步目录", false, 0}
+		}
+		if err != nil {
+			return errInternal
+		}
+	} else {
+		entries, tail, err = s.deps.DB.ChangesAfter(rc.domain.MountID, anchor, 500)
+		if err != nil {
+			return errInternal
+		}
+	}
+	// Only known-scope changes are pushed; the rest just
+	// advance the anchor (lazy enumeration, plan §5.3).
+	seen := map[string]Item{}
+	var order []string
+	for _, e := range entries {
+		it, err := s.deps.DB.FPItemByStableIDAny(rc.domain.DomainID, e.StableID)
+		if err == nil && it == nil {
+			it, _ = s.deps.DB.FPItemByRefAny(rc.domain.DomainID, e.Ref)
+		}
+		if it == nil {
+			continue // outside known scope
+		}
+		if e.Kind == "delete" {
+			it.Deleted = true
+			_ = s.deps.DB.UpsertFPItem(it)
+			dto := itemDTO(it, "")
+			dto.Deleted = true
+			if _, ok := seen[it.ItemID]; !ok {
+				order = append(order, it.ItemID)
+			}
+			seen[it.ItemID] = dto
+			continue
+		}
+		// Upsert: refresh stored fields, keep base_* intact.
+		it.Name, it.Size, it.Hash, it.HashKind = e.Name, e.Size, e.Hash, e.HashKind
+		it.Mime, it.Version, it.ModTime = e.Mime, e.Version, e.ModTime
+		if e.Ref != "" {
+			it.Ref = e.Ref
+		}
+		// Remote move/rename: follow the parent too, or the
+		// item keeps reporting its old folder to Finder
+		// (path-based drives like Dropbox report a move as
+		// delete-old + upsert-new with the same stable ID).
+		if e.ParentRef != it.ParentRef {
+			it.ParentRef = e.ParentRef
+			if e.ParentRef == "" {
+				it.ParentID = RootID(rc.domain.DomainID)
+			} else if parent, _ := s.deps.DB.FPItemByRefAny(rc.domain.DomainID, e.ParentRef); parent != nil {
+				it.ParentID = parent.ItemID
+			}
+			// Parent folder not in known scope: keep the old
+			// ParentID; enumeration of the new parent will
+			// re-parent via ensureItem.
+		}
+		it.Deleted = false
+		_ = s.deps.DB.UpsertFPItem(it)
+		if _, ok := seen[it.ItemID]; !ok {
+			order = append(order, it.ItemID)
+		}
+		seen[it.ItemID] = itemDTO(it, "")
+	}
+	items := make([]Item, 0, len(order))
+	for _, id := range order {
+		items = append(items, seen[id])
+	}
+	_ = s.deps.DB.SetConsumerOffset(rc.domain.MountID, "fp:"+rc.domain.DomainID, tail)
+	s.writeJSON(w, map[string]any{
+		"items": items, "newAnchor": strconv.FormatInt(tail, 10),
+	})
+	return nil
+}
+
+// --- tasks (download / upload) ---
+
+type taskDTO struct {
+	TaskID      string `json:"taskId"`
+	State       string `json:"state"`
+	BytesDone   int64  `json:"bytesDone"`
+	BytesTotal  int64  `json:"bytesTotal"`
+	StagingPath string `json:"stagingPath,omitempty"`
+	Skipped     bool   `json:"skipped"`
+	Item        *Item  `json:"item,omitempty"`
+}
+
+func (s *Server) handleTask(w http.ResponseWriter, rc *requestCtx, taskID string) *apiError {
+	t, err := s.deps.DB.FPStagingTaskByID(taskID)
+	if err != nil || t == nil || t.DomainID != rc.domain.DomainID {
+		return errNotFound
+	}
+	if t.State == "failed" {
+		return &apiError{t.ErrorCode, statusForCode(t.ErrorCode), t.ErrorMessage,
+			t.ErrorCode == "internal" || t.ErrorCode == "rate_limited", 0}
+	}
+	dto := taskDTO{TaskID: t.TaskID, State: t.State, BytesDone: t.BytesDone,
+		BytesTotal: t.BytesTotal, Skipped: t.Skipped}
+	if t.State == "done" {
+		dto.StagingPath = t.StagingPath
+		if t.ItemID != "" {
+			if it, _ := s.deps.DB.FPItemByID(rc.domain.DomainID, t.ItemID); it != nil {
+				item := itemDTO(it, "")
+				dto.Item = &item
+			}
+		}
+	}
+	s.writeJSON(w, dto)
+	return nil
+}
+
+func statusForCode(code string) int {
+	switch code {
+	case "not_found":
+		return 404
+	case "already_exists", "conflict":
+		return 409
+	case "auth_expired":
+		return 401
+	case "rate_limited":
+		return 429
+	case "quota_exceeded", "disk_full":
+		return 507
+	case "too_large":
+		return 413
+	case "read_only_native", "pro_expired":
+		return 403
+	case "invalid_name", "bad_request":
+		return 400
+	case "anchor_expired", "page_expired":
+		return 410
+	case "busy":
+		return 503
+	default:
+		return 500
+	}
+}
+
+func (s *Server) handleTaskAck(w http.ResponseWriter, rc *requestCtx, taskID string) *apiError {
+	t, err := s.deps.DB.FPStagingTaskByID(taskID)
+	if err != nil || t == nil || t.DomainID != rc.domain.DomainID {
+		return errNotFound
+	}
+	if t.StagingPath != "" {
+		if abs, ok := s.stagingAbs(t.StagingPath); ok {
+			// Delayed delete: the extension acks after handing
+			// the .done URL to the system, but the system may
+			// still be copying it; deleting immediately can
+			// lose the materialisation (plan §4.2, M1 to
+			// verify). The 24h terminal sweep is the backstop
+			// if the daemon restarts inside the window.
+			time.AfterFunc(10*time.Minute, func() { _ = os.Remove(abs) })
+		}
+	}
+	s.writeJSON(w, map[string]any{"ok": true})
+	return nil
+}
+
+// stagingAbs validates a staging-relative path stays inside
+// the domain's staging directory and is not a symlink
+// (plan §4.4). The daemon never trusts extension paths:
+// callers pass registry paths or task-derived names.
+func (s *Server) stagingAbs(rel string) (string, bool) {
+	clean := filepath.Clean("/" + rel)
+	abs := filepath.Join(s.deps.StagingRoot, clean)
+	root := filepath.Join(s.deps.StagingRoot, "staging")
+	if abs != root && !strings.HasPrefix(abs, root+string(filepath.Separator)) {
+		return "", false
+	}
+	if fi, err := os.Lstat(abs); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	return abs, true
+}
+
+func freeDiskSpace(path string) int64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return -1
+	}
+	return int64(st.Bavail) * int64(st.Bsize)
+}
+
+func (s *Server) failTask(t *cache.FPStagingTask, e *apiError) {
+	t.State = "failed"
+	t.ErrorCode, t.ErrorMessage = e.code, e.message
+	_ = s.deps.DB.UpdateFPStagingTask(t)
+}
+
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if aerr := decodeBody(r, &body); aerr != nil {
+		return aerr
+	}
+	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
+	if err != nil || it == nil || it.Deleted {
+		return errNotFound
+	}
+	if it.IsDir {
+		return errBadReq
+	}
+	idem := r.Header.Get("Idempotency-Key")
+	if prev, _ := s.deps.DB.FPStagingTaskByIdempotencyKey(rc.domain.DomainID, idem); prev != nil {
+		s.writeJSON(w, taskDTO{TaskID: prev.TaskID, State: prev.State,
+			BytesDone: prev.BytesDone, BytesTotal: prev.BytesTotal})
+		return nil
+	}
+	if running, _ := s.deps.DB.FPRunningDownload(rc.domain.DomainID, it.ItemID); running != nil {
+		s.writeJSON(w, taskDTO{TaskID: running.TaskID, State: "running",
+			BytesDone: running.BytesDone, BytesTotal: running.BytesTotal})
+		return nil
+	}
+	// Disk precheck (plan §4.3).
+	if it.Size > 0 {
+		if free := freeDiskSpace(s.deps.StagingRoot); free >= 0 &&
+			free < it.Size+256<<20 {
+			return &apiError{"disk_full", 507, "本地磁盘空间不足，无法下载这个文件", false, 0}
+		}
+	}
+	task := &cache.FPStagingTask{
+		TaskID: newID(), DomainID: rc.domain.DomainID, ItemID: it.ItemID,
+		Direction: "download", BytesTotal: it.Size, IdempotencyKey: idem,
+	}
+	task.StagingPath = filepath.Join("staging", rc.domain.DomainID, task.TaskID+".done")
+	if err := s.deps.DB.InsertFPStagingTask(task); err != nil {
+		return errInternal
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.tasks.Store(task.TaskID, cancel)
+	go s.runDownload(ctx, rc, it, task)
+	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: it.Size})
+	return nil
+}
+
+func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPItem, task *cache.FPStagingTask) {
+	defer s.tasks.Delete(task.TaskID)
+	dir := filepath.Join(s.deps.StagingRoot, "staging", rc.domain.DomainID)
+	_ = os.MkdirAll(dir, 0o700)
+	partPath := filepath.Join(dir, task.TaskID+".part")
+	donePath := filepath.Join(dir, task.TaskID+".done")
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		s.failTask(task, errInternal)
+		return
+	}
+	node, err := s.ops.Download(ctx, rc.domain.MountID, it.Ref, f,
+		func(done, total int64) {
+			task.BytesDone = done
+			if total > 0 {
+				task.BytesTotal = total
+			}
+			_ = s.deps.DB.UpdateFPStagingTask(task)
+		})
+	_ = f.Close()
+	if err != nil {
+		_ = os.Remove(partPath)
+		s.failTask(task, mapProviderError(err, rc.mount.DisplayName))
+		return
+	}
+	if err := os.Rename(partPath, donePath); err != nil {
+		s.failTask(task, errInternal)
+		return
+	}
+	// Materialisation point: base_version/base_hash update
+	// here (plan §3.2), known_scope becomes materialized.
+	it.BaseVersion = node.Version
+	it.BaseHash = node.Hash
+	it.Version = node.Version
+	it.Hash, it.HashKind = node.Hash, node.HashKind
+	it.KnownScope = "materialized"
+	_ = s.deps.DB.UpsertFPItem(it)
+	if st, err := os.Stat(donePath); err == nil {
+		task.BytesDone, task.BytesTotal = st.Size(), st.Size()
+	}
+	task.State = "done"
+	_ = s.deps.DB.UpdateFPStagingTask(task)
+}
+
+type uploadBody struct {
+	ID             string `json:"id"`
+	ParentID       string `json:"parentId"`
+	Name           string `json:"name"`
+	StagingRelPath string `json:"stagingRelPath"`
+	Size           int64  `json:"size"`
+	Mtime          string `json:"mtime"`
+	BaseVersion    string `json:"baseVersion"`
+	LinkMode       string `json:"linkMode"`
+}
+
+func (s *Server) proWriteGate() *apiError {
+	if s.deps.ProEntitled != nil && !s.deps.ProEntitled() {
+		return &apiError{"pro_expired", 403,
+			"挂载是 Pro 功能，订阅已过期，续费后自动恢复；文件仍可查看和下载", false, 0}
+	}
+	return nil
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	if aerr := s.proWriteGate(); aerr != nil {
+		return aerr
+	}
+	var body uploadBody
+	if aerr := decodeBody(r, &body); aerr != nil {
+		return aerr
+	}
+	abs, ok := s.stagingAbs(body.StagingRelPath)
+	if !ok {
+		return errBadReq
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return errBadReq
+	}
+	idem := r.Header.Get("Idempotency-Key")
+	if prev, _ := s.deps.DB.FPStagingTaskByIdempotencyKey(rc.domain.DomainID, idem); prev != nil {
+		s.writeJSON(w, taskDTO{TaskID: prev.TaskID, State: prev.State,
+			BytesDone: prev.BytesDone, BytesTotal: prev.BytesTotal, Skipped: prev.Skipped})
+		return nil
+	}
+
+	var it *cache.FPItem
+	var ref, parentID, name string
+	if body.ID != "" {
+		var err error
+		it, err = s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
+		if err != nil || it == nil || it.Deleted {
+			return errNotFound
+		}
+		if isNativeMime(it.Mime) {
+			return &apiError{"read_only_native", 403,
+				"这是 Google 原生文档，只能查看；如需编辑请在浏览器中打开", false, 0}
+		}
+		// Upload refs are parent+name, never the bare stored
+		// ref: Google Drive items store the file ID as ref,
+		// and the driver reads a bare ID as a root file named
+		// <ID>, silently creating a stray file instead of
+		// overwriting (real-account test 2026-12-17). The
+		// ID-rooted "<parentID>/name" shape resolves in both
+		// Drive and OneDrive drivers.
+		ref, parentID, name = joinRef(it.ParentRef, it.Name), it.ParentID, it.Name
+	} else {
+		// New file under a parent.
+		if err := fileops.ValidateName(rc.mount.Caps, body.Name); err != nil {
+			return mapProviderError(err, rc.mount.DisplayName)
+		}
+		parentRef, _, aerr := s.resolveParent(rc, body.ParentID)
+		if aerr != nil {
+			return aerr
+		}
+		// Same-name create is rejected on every drive in FP
+		// (user decision for Google Drive, plan §8.2; Finder
+		// semantics elsewhere already forbid it).
+		if aerr := s.checkSameName(r.Context(), rc, parentRef, body.Name, ""); aerr != nil {
+			return aerr
+		}
+		ref = joinRef(parentRef, body.Name)
+		parentID, name = body.ParentID, body.Name
+	}
+	if rc.mount.Caps.MaxFileSize > 0 && body.Size > rc.mount.Caps.MaxFileSize {
+		return &apiError{"too_large", 413, "文件超过该网盘的单文件上限", false, 0}
+	}
+
+	task := &cache.FPStagingTask{
+		TaskID: newID(), DomainID: rc.domain.DomainID, Direction: "upload",
+		StagingPath: body.StagingRelPath, BytesTotal: body.Size,
+		IdempotencyKey: idem,
+	}
+	if it != nil {
+		task.ItemID = it.ItemID
+	}
+	if err := s.deps.DB.InsertFPStagingTask(task); err != nil {
+		return errInternal
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.tasks.Store(task.TaskID, cancel)
+	go s.runUpload(ctx, rc, it, ref, parentID, name, abs, body, task)
+	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: body.Size})
+	return nil
+}
+
+func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem,
+	ref, parentID, name, abs string, body uploadBody, task *cache.FPStagingTask) {
+	defer s.tasks.Delete(task.TaskID)
+	defer func() { _ = os.Remove(abs) }()
+	opts := fileops.UploadOpts{
+		Progress: func(done, total int64) {
+			task.BytesDone = done
+			_ = s.deps.DB.UpdateFPStagingTask(task)
+		},
+	}
+	if it != nil {
+		opts.BaseVersion = it.BaseVersion
+		if body.BaseVersion != "" {
+			opts.BaseVersion = body.BaseVersion
+		}
+		opts.BaseHash = it.BaseHash
+		opts.HashKind = it.HashKind
+	}
+	if body.Mtime != "" {
+		if t, err := time.Parse(time.RFC3339, body.Mtime); err == nil {
+			opts.PreserveModTime = t
+		}
+	}
+	res, err := s.ops.UploadFile(ctx, rc.domain.MountID, ref, abs, body.Size, opts)
+	if err != nil {
+		s.failTask(task, mapProviderError(err, rc.mount.DisplayName))
+		return
+	}
+	node := res.Node
+	if node.Name == "" {
+		node.Name = name
+	}
+	parentRef, _, _ := s.resolveParent(rc, parentID)
+	stored, err := s.ensureItem(rc.domain, node, parentID, parentRef)
+	if err == nil {
+		stored.BaseVersion = node.Version
+		stored.BaseHash = node.Hash
+		stored.KnownScope = "materialized"
+		_ = s.deps.DB.UpsertFPItem(stored)
+		task.ItemID = stored.ItemID
+	}
+	task.State = "done"
+	task.Skipped = res.Skipped
+	task.BytesDone = body.Size
+	_ = s.deps.DB.UpdateFPStagingTask(task)
+	if s.deps.Feed != nil && !res.Skipped {
+		_, _ = s.deps.Feed.RecordLocal(rc.domain.MountID,
+			changefeed.EntryFromNode(node, "fp"))
+	}
+	if s.deps.SignalEnumerator != nil {
+		s.deps.SignalEnumerator(rc.domain.DomainID)
+	}
+}
+
+// checkSameName lists the parent and rejects an existing
+// same-name sibling (case-insensitive). excludeStableID
+// exempts the item being renamed.
+func (s *Server) checkSameName(ctx context.Context, rc *requestCtx, parentRef, name, excludeStableID string) *apiError {
+	nodes, err := s.ops.List(ctx, rc.domain.MountID, parentRef)
+	if err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	for _, n := range nodes {
+		if strings.EqualFold(n.Name, name) && n.StableID != excludeStableID {
+			if rc.mount.Provider == domain.ProviderDrive {
+				return errAlreadyExists("已有同名文件，Google Drive 挂载里不能新建同名文件，请换个名字")
+			}
+			return errAlreadyExists("")
+		}
+	}
+	return nil
+}
+
+func joinRef(parentRef, name string) string {
+	if parentRef == "" {
+		return name
+	}
+	return strings.Trim(parentRef, "/") + "/" + name
+}
+
+func (s *Server) handleMkdir(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	if aerr := s.proWriteGate(); aerr != nil {
+		return aerr
+	}
+	var body struct {
+		ParentID string `json:"parentId"`
+		Name     string `json:"name"`
+	}
+	if aerr := decodeBody(r, &body); aerr != nil {
+		return aerr
+	}
+	if err := fileops.ValidateName(rc.mount.Caps, body.Name); err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	parentRef, _, aerr := s.resolveParent(rc, body.ParentID)
+	if aerr != nil {
+		return aerr
+	}
+	// Result-idempotent: existing same-name folder returns
+	// the existing item; same-name file conflicts (plan §2.5).
+	nodes, err := s.ops.List(ctx, rc.domain.MountID, parentRef)
+	if err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	for _, n := range nodes {
+		if strings.EqualFold(n.Name, body.Name) {
+			if !n.IsDir {
+				return errAlreadyExists("")
+			}
+			it, err := s.ensureItem(rc.domain, n, body.ParentID, parentRef)
+			if err != nil {
+				return errInternal
+			}
+			s.writeJSON(w, itemDTO(it, ""))
+			return nil
+		}
+	}
+	ref := joinRef(parentRef, body.Name)
+	if err := s.ops.Mkdir(ctx, rc.domain.MountID, ref); err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	node, err := s.ops.Stat(ctx, rc.domain.MountID, ref)
+	if err != nil {
+		node = domain.Node{Ref: ref, Name: body.Name, IsDir: true, Size: -1}
+	}
+	it, err := s.ensureItem(rc.domain, node, body.ParentID, parentRef)
+	if err != nil {
+		return errInternal
+	}
+	if s.deps.Feed != nil {
+		_, _ = s.deps.Feed.RecordLocal(rc.domain.MountID, changefeed.EntryFromNode(node, "fp"))
+	}
+	s.writeJSON(w, itemDTO(it, ""))
+	return nil
+}
+
+func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	if aerr := s.proWriteGate(); aerr != nil {
+		return aerr
+	}
+	var body struct {
+		ID          string `json:"id"`
+		NewName     string `json:"newName"`
+		NewParentID string `json:"newParentId"`
+	}
+	if aerr := decodeBody(r, &body); aerr != nil {
+		return aerr
+	}
+	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
+	if err != nil || it == nil || it.Deleted {
+		return errNotFound
+	}
+	newName := body.NewName
+	if newName == "" {
+		newName = it.Name
+	}
+	if err := fileops.ValidateName(rc.mount.Caps, newName); err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	newParentID := body.NewParentID
+	if newParentID == "" {
+		newParentID = it.ParentID
+	}
+	// Move into own subtree is rejected (plan §10).
+	if it.IsDir {
+		for pid := newParentID; pid != "" && pid != RootID(rc.domain.DomainID); {
+			if pid == it.ItemID {
+				return errInvalidName("不能把文件夹移到它自己里面")
+			}
+			parent, _ := s.deps.DB.FPItemByID(rc.domain.DomainID, pid)
+			if parent == nil {
+				break
+			}
+			pid = parent.ParentID
+		}
+	}
+	newParentRef, _, aerr := s.resolveParent(rc, newParentID)
+	if aerr != nil {
+		return aerr
+	}
+	if newName != it.Name || newParentID != it.ParentID {
+		if aerr := s.checkSameName(ctx, rc, newParentRef, newName, it.StableID); aerr != nil {
+			return aerr
+		}
+	}
+	dstRef := joinRef(newParentRef, newName)
+	if dstRef != it.Ref {
+		if err := s.ops.Rename(ctx, rc.domain.MountID, it.Ref, dstRef); err != nil {
+			return mapProviderError(err, rc.mount.DisplayName)
+		}
+	}
+	// Surrogate ID survives the rename (plan §3.2).
+	it.Name, it.ParentID, it.ParentRef = newName, newParentID, newParentRef
+	// Refresh the stored ref from the provider: IDBased does
+	// not guarantee an ID-shaped ref (OneDrive nodes carry
+	// display paths despite IDBased=true), so keeping the
+	// old ref after a rename/move left a stale path and the
+	// next move/delete 404'd (real-account test 2026-12-17).
+	if node, err := s.ops.Stat(ctx, rc.domain.MountID, dstRef); err == nil {
+		if node.Ref != "" {
+			it.Ref = node.Ref
+		}
+		if node.StableID != "" {
+			it.StableID = node.StableID
+		}
+		it.Version, it.Hash, it.HashKind = node.Version, node.Hash, node.HashKind
+	} else if !rc.mount.Caps.IDBased {
+		it.Ref = dstRef
+	}
+	_ = s.deps.DB.UpsertFPItem(it)
+	if s.deps.Feed != nil {
+		node := domain.Node{Ref: it.Ref, StableID: it.StableID, Name: newName,
+			IsDir: it.IsDir, Size: it.Size, Hash: it.Hash, HashKind: it.HashKind,
+			Mime: it.Mime, Version: it.Version, Path: "/" + dstRef}
+		_, _ = s.deps.Feed.RecordLocal(rc.domain.MountID, changefeed.EntryFromNode(node, "fp"))
+	}
+	s.writeJSON(w, itemDTO(it, ""))
+	return nil
+}
+
+func (s *Server) handleDelete(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	if aerr := s.proWriteGate(); aerr != nil {
+		return aerr
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if aerr := decodeBody(r, &body); aerr != nil {
+		return aerr
+	}
+	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
+	if err != nil || it == nil {
+		return errNotFound
+	}
+	if it.Deleted {
+		s.writeJSON(w, map[string]any{"ok": true}) // result-idempotent
+		return nil
+	}
+	if err := s.ops.Delete(ctx, rc.domain.MountID, it.Ref); err != nil {
+		if !fileops.IsNotFound(err) {
+			return mapProviderError(err, rc.mount.DisplayName)
+		}
+	}
+	it.Deleted = true
+	_ = s.deps.DB.UpsertFPItem(it)
+	if s.deps.Feed != nil {
+		node := domain.Node{Ref: it.Ref, StableID: it.StableID, Name: it.Name,
+			Extra: map[string]string{"removed": "true"}}
+		_, _ = s.deps.Feed.RecordLocal(rc.domain.MountID, changefeed.EntryFromNode(node, "fp"))
+	}
+	s.writeJSON(w, map[string]any{"ok": true})
+	return nil
+}
+
+func (s *Server) handleThumbnail(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	id := r.URL.Query().Get("id")
+	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, id)
+	if err != nil || it == nil || it.Deleted || it.IsDir {
+		return errNotFound
+	}
+	p, err := s.deps.ProviderFor(rc.domain.MountID)
+	if err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	thumb, ok := p.(storage.Thumber)
+	if !ok || !rc.mount.Caps.SupportsThumbnail {
+		return errNotFound
+	}
+	url, err := thumb.Thumbnail(ctx, it.Ref)
+	if err != nil || url == "" {
+		return errNotFound
+	}
+	// The thumbnail URL is short-lived and provider-issued;
+	// fetch and relay the bytes so the extension never sees
+	// a signed URL.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return errNotFound
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return errNotFound
+	}
+	defer func() { _ = resp.Body.Close() }()
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 8<<20))
+	return nil
+}
+
+// --- page tokens (plan §2.3) ---
+
+type pageTokenData struct {
+	Kind        string `json:"kind"`
+	DomainID    string `json:"domainId"`
+	ParentID    string `json:"parentId"`
+	Offset      int    `json:"offset"`
+	SnapshotSeq int64  `json:"snapshotSeq"`
+	IssuedAt    int64  `json:"issuedAt"`
+}
+
+func encodePageToken(t pageTokenData) string {
+	raw, _ := json.Marshal(t)
+	return "v1." + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodePageToken(s string) (pageTokenData, error) {
+	var t pageTokenData
+	if !strings.HasPrefix(s, "v1.") {
+		return t, fmt.Errorf("bad page token")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(s, "v1."))
+	if err != nil {
+		return t, err
+	}
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return t, err
+	}
+	if time.Since(time.Unix(t.IssuedAt, 0)) > 10*time.Minute {
+		return t, fmt.Errorf("page token expired")
+	}
+	return t, nil
+}

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/luckzk/zy-drive/internal/logredact"
 )
 
 // rundetail.go persists per-run panel detail (v0.72.39) and the
@@ -13,7 +15,11 @@ import (
 // shape to the sync engine, and cache must not import either
 // (agentapi's server imports cache).
 
-// SaveRunDetail upserts one run's progress JSON.
+// SaveRunDetail upserts one run's progress JSON. The JSON
+// carries the run's log lines, last error and failed-item
+// errors, so the whole text is redacted before it lands
+// (credential shapes only — paths, names and counts pass
+// through; see logredact).
 func (db *DB) SaveRunDetail(runID, jobID, progressJSON string) error {
 	if runID == "" || jobID == "" {
 		return nil
@@ -22,7 +28,7 @@ func (db *DB) SaveRunDetail(runID, jobID, progressJSON string) error {
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(run_id) DO UPDATE SET job_id=excluded.job_id,
 			progress_json=excluded.progress_json, updated_at=excluded.updated_at`,
-		runID, jobID, progressJSON, time.Now().UTC().Format(time.RFC3339))
+		runID, jobID, logredact.Redact(progressJSON), time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		return fmt.Errorf("cache: save run detail: %w", err)
 	}

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/luckzk/zy-drive/internal/logredact"
 )
 
 // service.go — the player service: mpv process + IPC + state
@@ -45,12 +47,13 @@ type Service struct {
 	mu    sync.Mutex // guards everything below except runMu
 	runMu sync.Mutex // serializes Play/Stop/... operations
 
-	cmd      *exec.Cmd
-	ipc      *ipcClient
-	sockPath string
-	oscPath  string
-	logFile  *os.File
-	waitCh   chan struct{}
+	cmd       *exec.Cmd
+	ipc       *ipcClient
+	sockPath  string
+	oscPath   string
+	logFile   *os.File
+	logWriter *logredact.Writer // redacts mpv output into logFile
+	waitCh    chan struct{}
 
 	// sessionID identifies the current spawn; the process
 	// monitor captures it so a late exit callback can never
@@ -634,9 +637,19 @@ func (s *Service) spawn(ctx context.Context, mediaURL, title string, resumeSec f
 	if err != nil {
 		return fmt.Errorf("写 mpv 日志文件失败：%v", err)
 	}
+	// mpv echoes the media URL it opens ("Opening http://
+	// 127.0.0.1:<port>/preview/<token>") and any redirect/
+	// error URL into this file, which outlives the session
+	// in /tmp and gets pasted into bug reports. Its stdout/
+	// stderr therefore go through the redacting writer, not
+	// straight to the file. One writer for both streams so
+	// lines never interleave; exec copies via pipes and
+	// cmd.Wait (monitor) returns only after the copy drains,
+	// so cleanupSession's Flush+Close cannot lose the tail.
+	logWriter := logredact.NewWriter(logFile)
 	cmd := exec.Command(mpvPath, args...)
-	cmd.Stderr = logFile
-	cmd.Stdout = logFile
+	cmd.Stderr = logWriter
+	cmd.Stdout = logWriter
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return fmt.Errorf("启动 mpv 失败：%v", err)
@@ -649,6 +662,7 @@ func (s *Service) spawn(ctx context.Context, mediaURL, title string, resumeSec f
 	s.stopping = false
 	s.cmd = cmd
 	s.logFile = logFile
+	s.logWriter = logWriter
 	s.sockPath = sockPath
 	s.oscPath = oscPath
 	s.waitCh = make(chan struct{})
@@ -790,6 +804,8 @@ func (s *Service) cleanupSession(id uint64, reason string) {
 	s.sockPath, s.oscPath = "", ""
 	logFile := s.logFile
 	s.logFile = nil
+	logWriter := s.logWriter
+	s.logWriter = nil
 	if s.tickerStop != nil {
 		close(s.tickerStop)
 		s.tickerStop = nil
@@ -830,6 +846,9 @@ func (s *Service) cleanupSession(id uint64, reason string) {
 	}
 	if osc != "" {
 		_ = os.Remove(osc)
+	}
+	if logWriter != nil {
+		_ = logWriter.Flush() // held partial line, redacted
 	}
 	if logFile != nil {
 		_ = logFile.Close()

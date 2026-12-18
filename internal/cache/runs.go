@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/logredact"
 )
 
 // runs.go persists sync runs: one row per execution (status, plan
@@ -55,7 +56,7 @@ func (db *DB) MarkInterruptedRuns(reason string, now time.Time) ([]string, error
 		SET status = ?, ended_at = COALESCE(ended_at, ?),
 			error = CASE WHEN error = '' THEN ? ELSE error END
 		WHERE status IN (?, ?)`,
-		string(domain.RunInterrupted), now.UTC().Format(time.RFC3339), reason,
+		string(domain.RunInterrupted), now.UTC().Format(time.RFC3339), logredact.Redact(reason),
 		string(domain.RunRunning), string(domain.RunPending)); err != nil {
 		return nil, fmt.Errorf("cache: mark interrupted runs: %w", err)
 	}
@@ -84,7 +85,7 @@ func (db *DB) SaveRun(r *domain.Run) error {
 			ended_at=excluded.ended_at, error=excluded.error,
 			deferred_deletes=excluded.deferred_deletes`,
 		r.ID, r.JobID, string(r.Status), planJSON,
-		r.StartedAt.UTC().Format(time.RFC3339), ended, r.Error, r.DeferredDeletes); err != nil {
+		r.StartedAt.UTC().Format(time.RFC3339), ended, logredact.Redact(r.Error), r.DeferredDeletes); err != nil {
 		return fmt.Errorf("cache: save run: %w", err)
 	}
 	return nil
@@ -183,7 +184,7 @@ func (db *DB) SaveRunItems(runID string, items []domain.RunItem) error {
 		}
 		if _, err := tx.Exec(`INSERT INTO run_items (run_id, path, action, size, note, done, error)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			runID, it.Path, string(it.Action), it.Size, it.Note, done, it.Error); err != nil {
+			runID, it.Path, string(it.Action), it.Size, it.Note, done, logredact.Redact(it.Error)); err != nil {
 			return fmt.Errorf("cache: save run items: %w", err)
 		}
 	}

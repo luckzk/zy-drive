@@ -184,7 +184,12 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 		return nil, err
 	}
 	src := a.withSearchIndex(job.SrcMount, srcRaw)
-	if gate := a.jobGate(job.ID); gate != nil {
+	// Panel pause: gate in ctx (scan counting loops + page
+	// hook) as well as in gatedProvider (List/Stat), same
+	// as PreviewJobWithProgress.
+	gate := a.jobGate(job.ID)
+	if gate != nil {
+		ctx = sync.WithPauseGate(ctx, gate)
 		src = gatedProvider{Provider: src, gate: gate}
 		dst = gatedProvider{Provider: dst, gate: gate}
 	}
@@ -228,6 +233,12 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 	if err != nil {
 		return nil, fmt.Errorf("app: incremental scan source: %w", err)
 	}
+	// Pause holds before comparing / plan generation.
+	if gate != nil {
+		if err := gate.Wait(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if progress != nil {
 		progress("comparing", 0, 0, "")
 	}
@@ -246,6 +257,24 @@ func (a *App) incrementalPlan(ctx context.Context, job *domain.SyncJob, progress
 // semantics from here on are identical, which is the point:
 // 免重扫 must never mean a different (weaker) plan.
 func (a *App) buildIncrementalPlan(ctx context.Context, job *domain.SyncJob, srcSnap, baseSrc, baseDst *sync.Snapshot, dst storage.Provider, age time.Duration, logf func(string), modeLabel, cursorToSave string) (*sync.Plan, error) {
+	// Pause holds before plan generation (both incremental
+	// flavours land here), and waitGate below re-checks it
+	// per item: the per-item target Stats already wait via
+	// gatedProvider, but a cancel while paused surfaces
+	// there as a Stat error the plan logic would otherwise
+	// absorb (skipped delete / kept upload) and still
+	// return a plan. The gate check turns it back into an
+	// abort, and no snapshot is saved for a cancelled plan.
+	gate := sync.GateFromContext(ctx)
+	waitGate := func() error {
+		if gate != nil {
+			return gate.Wait(ctx)
+		}
+		return ctx.Err()
+	}
+	if err := waitGate(); err != nil {
+		return nil, err
+	}
 	changes := sync.Compare(srcSnap, baseSrc, domain.CompareChecksum, job.Exclude)
 	dstRooted := sync.RootedProvider(ctx, dst, EffectiveDstRef(job))
 	plan := &sync.Plan{JobID: job.ID, Direction: job.Direction, Incremental: true}
@@ -291,6 +320,9 @@ func (a *App) buildIncrementalPlan(ctx context.Context, job *domain.SyncJob, src
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	for _, ch := range changes {
+		if err := waitGate(); err != nil {
+			return nil, err
+		}
 		switch ch.Kind {
 		case sync.ChangeSame:
 			if ch.Src != nil && !ch.Src.IsDir {
@@ -370,8 +402,14 @@ func (a *App) buildIncrementalPlan(ctx context.Context, job *domain.SyncJob, src
 		}
 		sort.Strings(pending)
 		for _, path := range pending {
+			if err := waitGate(); err != nil {
+				return nil, err
+			}
 			proposeDelete(path, "增量：上一轮暂挂/跳过的删除，目标端仍有、源端没有")
 		}
+	}
+	if err := waitGate(); err != nil {
+		return nil, err
 	}
 	plan.ApplyDeletePolicy(a.DeletePolicyFor(job), countFiles(baseDst))
 	sum := plan.Summary()

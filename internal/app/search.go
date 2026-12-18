@@ -584,11 +584,27 @@ func (p indexingProvider) List(ctx context.Context, ref string) ([]domain.Node, 
 // ErrNotImplemented, which the scan treats as "fall back to
 // the walk".
 func (p indexingProvider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
-	rl, ok := p.Provider.(storage.RecursiveLister)
-	if !ok {
+	return p.ListRecursivePaged(ctx, ref, nil)
+}
+
+// ListRecursivePaged forwards the paged recursive listing
+// through the indexing wrapper, page hook unchanged: without
+// it the wrapper would hide the inner driver's
+// PagedRecursiveLister from gatedProvider/the scan and a
+// pause could not hold a desktop Drive/Dropbox pagination
+// between pages. An inner driver with only the plain form
+// still serves the call. Indexing runs on the completed
+// listing, exactly as ListRecursive did.
+func (p indexingProvider) ListRecursivePaged(ctx context.Context, ref string, page func(ctx context.Context) error) ([]domain.Node, error) {
+	var nodes []domain.Node
+	var err error
+	if pl, ok := p.Provider.(storage.PagedRecursiveLister); ok {
+		nodes, err = pl.ListRecursivePaged(ctx, ref, page)
+	} else if rl, ok := p.Provider.(storage.RecursiveLister); ok {
+		nodes, err = rl.ListRecursive(ctx, ref)
+	} else {
 		return nil, storage.ErrNotImplemented
 	}
-	nodes, err := rl.ListRecursive(ctx, ref)
 	if err == nil && p.db != nil {
 		p.indexRecursive(ref, nodes)
 	}

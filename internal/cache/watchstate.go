@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 package cache
 
-import "time"
+import (
+	"time"
+
+	"github.com/luckzk/zy-drive/internal/logredact"
+)
 
 // SyncWatchState is one job's persisted 持续同步 watcher state
 // (v0.72.57): the provider change cursor (Google Drive
@@ -25,7 +29,11 @@ type SyncWatchState struct {
 	UpdatedAt   time.Time
 }
 
-// SaveSyncWatchState upserts one job's watcher state.
+// SaveSyncWatchState upserts one job's watcher state. The
+// error text is redacted before it lands (provider errors
+// embed delta/cursor token URLs); the cursor itself is the
+// functional resume token and is stored as-is — it never
+// leaves the DB except back to its provider.
 func (db *DB) SaveSyncWatchState(s *SyncWatchState) error {
 	var lastCheck *string
 	if s.LastCheckAt != nil {
@@ -40,7 +48,7 @@ func (db *DB) SaveSyncWatchState(s *SyncWatchState) error {
 			pending=excluded.pending,
 			last_check_at=excluded.last_check_at,
 			last_error=excluded.last_error, updated_at=excluded.updated_at`,
-		s.JobID, s.SrcMount, s.Cursor, s.Pending, lastCheck, s.LastError,
+		s.JobID, s.SrcMount, s.Cursor, s.Pending, lastCheck, logredact.Redact(s.LastError),
 		time.Now().UTC().Format(time.RFC3339))
 	return err
 }

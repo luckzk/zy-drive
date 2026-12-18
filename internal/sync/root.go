@@ -100,9 +100,24 @@ func (p *prefixedProvider) ListRecursive(ctx context.Context, ref string) ([]dom
 	return nil, storage.ErrNotImplemented
 }
 
+// ListRecursivePaged forwards the paged recursive listing
+// under the joined root, page hook unchanged; an inner
+// driver with only the plain form still serves it (the hook
+// simply never fires between pages it does not expose).
+func (p *prefixedProvider) ListRecursivePaged(ctx context.Context, ref string, page func(ctx context.Context) error) ([]domain.Node, error) {
+	if pl, ok := p.inner.(storage.PagedRecursiveLister); ok {
+		return pl.ListRecursivePaged(ctx, p.join(ref), page)
+	}
+	if rl, ok := p.inner.(storage.RecursiveLister); ok {
+		return rl.ListRecursive(ctx, p.join(ref))
+	}
+	return nil, storage.ErrNotImplemented
+}
+
 var _ storage.Provider = (*prefixedProvider)(nil)
 var _ storage.ResumableUploader = (*prefixedProvider)(nil)
 var _ storage.RecursiveLister = (*prefixedProvider)(nil)
+var _ storage.PagedRecursiveLister = (*prefixedProvider)(nil)
 
 // FileRootProvider wraps a provider whose sync root is a single
 // file. Plan item paths are relative to the sync root; for a file

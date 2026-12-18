@@ -93,13 +93,23 @@ func (a *App) baselineDeltaCursor(job *domain.SyncJob) (string, bool) {
 // (reason already logged); handled=true with an error is a
 // real failure with the baseline cursor untouched.
 func (a *App) deltaIncrementalPlan(ctx context.Context, job *domain.SyncJob, ds storage.DeltaSource, src, dst storage.Provider, base *cache.SyncBaselineRow, baseSrc, baseDst *sync.Snapshot, age time.Duration, progress PreviewProgress, logf func(string)) (*sync.Plan, bool, error) {
-	if gate := a.jobGate(job.ID); gate != nil {
+	gate := a.jobGate(job.ID)
+	if gate != nil {
+		// Gate in ctx too (incrementalPlan already put it
+		// there; this keeps the folder scans below gated
+		// even if a future caller forgets).
+		ctx = sync.WithPauseGate(ctx, gate)
 		if err := gate.Wait(ctx); err != nil {
 			return nil, true, err
 		}
 	}
 	rootNode, err := src.Stat(ctx, job.SrcRef)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Cancelled (possibly while paused at the gated
+			// Stat): abort, never fall back to a rescan.
+			return nil, true, ctx.Err()
+		}
 		if logf != nil {
 			logf(fmt.Sprintf("增量同步：源根目录状态读不到（%v），回退重扫源端确认", err))
 		}
@@ -155,12 +165,21 @@ func (a *App) deltaIncrementalPlan(ctx context.Context, job *domain.SyncJob, ds 
 		}
 		sub, err := sync.Scan(ctx, src, fs.ref)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, true, ctx.Err()
+			}
 			if logf != nil {
 				logf(fmt.Sprintf("增量同步：新移入的文件夹 %s 列不出来（%v），回退重扫源端确认", fs.key, err))
 			}
 			return nil, false, nil
 		}
 		mergeFolderScan(srcSnap, fs, sub)
+	}
+	// Pause holds before comparing / plan generation.
+	if gate != nil {
+		if err := gate.Wait(ctx); err != nil {
+			return nil, true, err
+		}
 	}
 	if progress != nil {
 		progress("comparing", 0, 0, "")

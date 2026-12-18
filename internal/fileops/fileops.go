@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: MPL-2.0
+// Package fileops is the unified file-operation service
+// layer (v0.73.0, architecture §3.4): list / stat / download /
+// upload-with-conflict-rules / mkdir / rename / delete over
+// the storage.Provider interface. The File Provider API is
+// its first consumer; extracting the existing UI binds and
+// sync engine onto it is tracked debt (plan §1.3 allows the
+// first version to ship with fpapi on fileops while binds
+// keep their paths — the WP-14 conclusion must say so).
+package fileops
+
+import (
+	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"os"
+	"path"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/storage"
+)
+
+// ProviderFor resolves a mount's live provider.
+type ProviderFor func(mountID string) (storage.Provider, error)
+
+// Service is the fileops entry point.
+type Service struct {
+	ProviderFor ProviderFor
+	// Limiter, when set, wraps download/upload byte streams
+	// (transfer.Limiter in the app). Nil = unlimited.
+	Limiter func(r io.Reader) io.Reader
+}
+
+func New(pf ProviderFor) *Service { return &Service{ProviderFor: pf} }
+
+func (s *Service) provider(mountID string) (storage.Provider, error) {
+	return s.ProviderFor(mountID)
+}
+
+// List returns direct children of ref.
+func (s *Service) List(ctx context.Context, mountID, ref string) ([]domain.Node, error) {
+	p, err := s.provider(mountID)
+	if err != nil {
+		return nil, err
+	}
+	return p.List(ctx, ref)
+}
+
+// Stat returns one node.
+func (s *Service) Stat(ctx context.Context, mountID, ref string) (domain.Node, error) {
+	p, err := s.provider(mountID)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	return p.Stat(ctx, ref)
+}
+
+// Download streams ref into w, reporting progress. The
+// caller owns w (staging file); bytes never pass through
+// the extension process (architecture §2.3).
+func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer, progress func(done, total int64)) (domain.Node, error) {
+	p, err := s.provider(mountID)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	node, err := p.Stat(ctx, ref)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	rc, err := p.OpenRead(ctx, ref)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	defer func() { _ = rc.Close() }()
+	var r io.Reader = rc
+	if s.Limiter != nil {
+		r = s.Limiter(r)
+	}
+	var done int64
+	buf := make([]byte, 256*1024)
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return node, werr
+			}
+			done += int64(n)
+			if progress != nil {
+				progress(done, node.Size)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return node, rerr
+		}
+	}
+	return node, nil
+}
+
+// UploadOpts carries the conflict-rule inputs captured at
+// materialisation time (plan §3.2).
+type UploadOpts struct {
+	// BaseVersion is the remote version when the local copy
+	// was materialised; "" for a brand-new file.
+	BaseVersion string
+	// BaseHash is the trusted content hash at that moment;
+	// hash-skip compares the staged file against this, not
+	// against the current remote hash.
+	BaseHash string
+	// HashKind names BaseHash's algorithm (sha1 / md5).
+	HashKind string
+	// PreserveModTime is stamped on the remote file when the
+	// driver supports it.
+	PreserveModTime time.Time
+	// Progress reports uploaded bytes (best effort: drivers
+	// without progress hooks report completion only).
+	Progress func(done, total int64)
+}
+
+// UploadResult is the outcome of an upload.
+type UploadResult struct {
+	Node domain.Node
+	// Skipped: content hash matched BaseHash, nothing sent.
+	Skipped bool
+	// ConflictCopy: the remote had changed; the local version
+	// was uploaded under a conflict-copy name instead of
+	// overwriting. Node is the conflict copy.
+	ConflictCopy bool
+}
+
+// UploadFile uploads the staged local file at localPath to
+// ref (full driver ref including the file name), applying
+// the FP conflict rules (architecture §6.3/§6.4):
+//
+//  1. hash unchanged vs BaseHash → skip, no API call;
+//  2. conditional write when the driver supports it and a
+//     BaseVersion exists — precondition failure becomes a
+//     conflict copy, never an overwrite;
+//  3. otherwise Stat+hash comparison: remote changed since
+//     materialisation → conflict copy; unchanged → upload;
+//  4. brand-new file (no base) → plain upload (resumable
+//     when the driver supports it).
+//
+// Local-vs-cloud mtime is never compared (conflict.go rule).
+func (s *Service) UploadFile(ctx context.Context, mountID, ref, localPath string, size int64, opts UploadOpts) (UploadResult, error) {
+	p, err := s.provider(mountID)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if !opts.PreserveModTime.IsZero() {
+		ctx = storage.WithUploadModTime(ctx, opts.PreserveModTime)
+	}
+
+	// 1. Hash skip.
+	if opts.BaseHash != "" && opts.HashKind != "" {
+		localHash, herr := HashFile(localPath, opts.HashKind)
+		if herr == nil && strings.EqualFold(localHash, opts.BaseHash) {
+			node, serr := p.Stat(ctx, ref)
+			if serr != nil {
+				// Remote vanished but content unchanged:
+				// fall through and re-upload as new.
+				goto upload
+			}
+			return UploadResult{Node: node, Skipped: true}, nil
+		}
+	}
+
+upload:
+	open := func() (*os.File, error) { return os.Open(localPath) }
+
+	// 2. Conditional write.
+	if opts.BaseVersion != "" && p.Caps().SupportsConditionalWrite {
+		if cu, ok := p.(storage.ConditionalUploader); ok {
+			f, err := open()
+			if err != nil {
+				return UploadResult{}, err
+			}
+			node, uerr := cu.UploadConditional(ctx, ref, s.limit(f), size, opts.BaseVersion)
+			_ = f.Close()
+			if uerr == nil {
+				if opts.Progress != nil {
+					opts.Progress(size, size)
+				}
+				return UploadResult{Node: node}, nil
+			}
+			if errors.Is(uerr, storage.ErrConflict) {
+				return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
+			}
+			if !errors.Is(uerr, storage.ErrNotImplemented) {
+				return UploadResult{}, uerr
+			}
+			// Driver cannot precondition this upload (e.g.
+			// OneDrive session upload): fall through to the
+			// Stat+hash comparison below. The staged file
+			// was not consumed on this path by contract —
+			// drivers return ErrNotImplemented before
+			// reading the body.
+		}
+	}
+
+	// 3. Stat+hash fallback when we have a base to compare.
+	if opts.BaseVersion != "" || opts.BaseHash != "" {
+		remote, serr := p.Stat(ctx, ref)
+		if serr == nil {
+			changed := false
+			if opts.BaseVersion != "" && remote.Version != "" &&
+				remote.Version != opts.BaseVersion {
+				changed = true
+			}
+			if opts.BaseHash != "" && remote.Hash != "" &&
+				!strings.EqualFold(remote.Hash, opts.BaseHash) {
+				changed = true
+			}
+			if changed {
+				return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
+			}
+		} else {
+			// Remote deleted while editing locally: keep the
+			// local version as a conflict copy in place
+			// (plan §10 matrix), do not silently resurrect
+			// under the original name.
+			if IsNotFound(serr) && opts.BaseHash != "" {
+				return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
+			}
+		}
+	}
+
+	// 4. Plain / resumable upload.
+	node, err := s.uploadPlain(ctx, p, ref, localPath, size, opts)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	return UploadResult{Node: node}, nil
+}
+
+func (s *Service) limit(r io.Reader) io.Reader {
+	if s.Limiter != nil {
+		return s.Limiter(r)
+	}
+	return r
+}
+
+func (s *Service) uploadPlain(ctx context.Context, p storage.Provider, ref, localPath string, size int64, opts UploadOpts) (domain.Node, error) {
+	if ru, ok := p.(storage.ResumableUploader); ok && size > 0 {
+		src, err := os.Open(localPath) // *os.File is a SeekableSource
+		if err == nil {
+			node, uerr := ru.UploadResumable(ctx, ref, src, size)
+			_ = src.Close()
+			if uerr == nil {
+				if opts.Progress != nil {
+					opts.Progress(size, size)
+				}
+				return node, nil
+			}
+			// Resumable failure is reported, not silently
+			// retried as a fresh upload (429 discipline).
+			return domain.Node{}, uerr
+		}
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	defer func() { _ = f.Close() }()
+	node, err := p.Upload(ctx, ref, s.limit(f), size)
+	if err == nil && opts.Progress != nil {
+		opts.Progress(size, size)
+	}
+	return node, err
+}
+
+// uploadConflictCopy uploads under "name (conflict copy from
+// this Mac <date>).ext" — the same format as
+// internal/sync.ConflictCopyName so Finder, sync and FUSE
+// copies read identically.
+func (s *Service) uploadConflictCopy(ctx context.Context, p storage.Provider, ref, localPath string, size int64, opts UploadOpts) (UploadResult, error) {
+	copyRef := ConflictCopyRef(ref, time.Now())
+	node, err := s.uploadPlain(ctx, p, copyRef, localPath, size, opts)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	return UploadResult{Node: node, ConflictCopy: true}, nil
+}
+
+// ConflictCopyRef mirrors sync.ConflictCopyName for a ref.
+func ConflictCopyRef(ref string, mod time.Time) string {
+	dir, base := path.Split(strings.Trim(ref, "/"))
+	ext := ""
+	if i := strings.LastIndex(base, "."); i > 0 {
+		ext, base = base[i:], base[:i]
+	}
+	name := fmt.Sprintf("%s (conflict copy from this Mac %s)%s",
+		base, mod.Format("2006-01-02"), ext)
+	if dir == "" {
+		return name
+	}
+	return strings.Trim(dir, "/") + "/" + name
+}
+
+// Mkdir creates a folder at ref.
+func (s *Service) Mkdir(ctx context.Context, mountID, ref string) error {
+	p, err := s.provider(mountID)
+	if err != nil {
+		return err
+	}
+	return p.Mkdir(ctx, ref)
+}
+
+// Rename moves/renames within the mount.
+func (s *Service) Rename(ctx context.Context, mountID, src, dst string) error {
+	p, err := s.provider(mountID)
+	if err != nil {
+		return err
+	}
+	return p.Rename(ctx, src, dst)
+}
+
+// Delete removes ref (trash vs permanent per Caps).
+func (s *Service) Delete(ctx context.Context, mountID, ref string) error {
+	p, err := s.provider(mountID)
+	if err != nil {
+		return err
+	}
+	return p.Delete(ctx, ref)
+}
+
+// HashFile computes a trusted content hash: sha1/md5 (the
+// kinds OneDrive/Google Drive report) and Dropbox's
+// content_hash (sha256 of the concatenated per-4MiB-block
+// sha256 digests). Other kinds return an error so callers
+// skip hash logic instead of comparing incomparable values.
+func HashFile(localPath, kind string) (string, error) {
+	if strings.EqualFold(kind, "content_hash") {
+		return dropboxContentHash(localPath)
+	}
+	var h hash.Hash
+	switch strings.ToLower(kind) {
+	case "sha1":
+		h = sha1.New()
+	case "md5":
+		h = md5.New()
+	default:
+		return "", fmt.Errorf("fileops: unsupported hash kind %q", kind)
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// IsNotFound classifies provider "missing" errors by the
+// shapes drivers return (HTTP 404 text / not found). It is
+// deliberately conservative: unknown errors are not
+// not-found.
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "404") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "notfound") ||
+		strings.Contains(msg, "no such") ||
+		strings.Contains(msg, "itemnotfound")
+}
+
+// --- filename rules (plan §9) ---
+
+// NameError is a rejected filename with the human reason.
+type NameError struct{ Reason string }
+
+func (e *NameError) Error() string { return e.Reason }
+
+// ValidateName checks one path segment against the mount's
+// Caps rules. Reject-over-rename (plan §9.2): the reason
+// names the offending character/limit for the Finder error.
+func ValidateName(caps domain.Caps, name string) error {
+	if name == "" {
+		return &NameError{"文件名不能为空"}
+	}
+	if name == "." || name == ".." {
+		return &NameError{"文件名不能是「.」或「..」"}
+	}
+	if strings.ContainsAny(name, "/:") {
+		return &NameError{"文件名不能包含「/」或「:」，请改名后重试"}
+	}
+	for _, r := range caps.IllegalChars {
+		if r == '/' {
+			continue // covered above with the Finder wording
+		}
+		if strings.ContainsRune(name, r) {
+			return &NameError{fmt.Sprintf("文件名不能包含「%c」，请改名后重试", r)}
+		}
+	}
+	if strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
+		return &NameError{"文件名不能以空格或点结尾，请改名后重试"}
+	}
+	upper := strings.ToUpper(name)
+	for _, reserved := range caps.ReservedNames {
+		if upper == reserved || strings.HasPrefix(upper, reserved+".") {
+			return &NameError{fmt.Sprintf("「%s」是该网盘的保留名，请换个名字", name)}
+		}
+	}
+	if len(name) > 255 {
+		return &NameError{"文件名太长（单段最多 255 字节），请改短后重试"}
+	}
+	if !utf8.ValidString(name) {
+		return &NameError{"文件名包含无法识别的字符，请改名后重试"}
+	}
+	return nil
+}
+
+// ValidatePathLen checks the full display path against
+// Caps.MaxPathLen (OneDrive ~400 chars, plan §8.1).
+func ValidatePathLen(caps domain.Caps, displayPath string) error {
+	if caps.MaxPathLen > 0 && utf8.RuneCountInString(displayPath) > caps.MaxPathLen {
+		return &NameError{fmt.Sprintf(
+			"路径太长：该网盘完整路径最多 %d 个字符，请把文件放到更浅的文件夹或改短名字",
+			caps.MaxPathLen)}
+	}
+	return nil
+}
+
+// dropboxContentHash is Dropbox's documented content_hash:
+// split into 4 MiB blocks, sha256 each block, sha256 the
+// concatenated binary digests, hex-encode. Empty file =
+// sha256 of empty input.
+func dropboxContentHash(localPath string) (string, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	outer := sha256.New()
+	buf := make([]byte, 4<<20)
+	for {
+		n, rerr := io.ReadFull(f, buf)
+		if n > 0 {
+			block := sha256.Sum256(buf[:n])
+			_, _ = outer.Write(block[:])
+		}
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			break
+		}
+		if rerr != nil {
+			return "", rerr
+		}
+	}
+	return hex.EncodeToString(outer.Sum(nil)), nil
+}

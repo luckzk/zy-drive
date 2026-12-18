@@ -126,6 +126,10 @@ func fakeMPVMain() {
 	// Real mpv starts playing its URL argument immediately,
 	// often before the client connects: mirror that, so the
 	// service's playback-active reconcile is exercised too.
+	if mediaURL != "" && os.Getenv("ZYDRIVE_FAKE_MPV_LOG_URL") == "1" {
+		// Real mpv echoes the URL it opens into its log.
+		fmt.Fprintf(os.Stderr, "[ffmpeg] Opening '%s' for reading\n", mediaURL)
+	}
 	if mediaURL != "" {
 		st.mu.Lock()
 		st.playlist = []string{mediaURL}
@@ -1547,5 +1551,54 @@ func TestWatchListGroupedValidation(t *testing.T) {
 	}
 	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM playback_progress WHERE ref = 'seasonA/ep02.mkv'`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("vanished row count = %d err=%v, want kept", n, err)
+	}
+}
+
+// TestMpvLogRedactsMediaURL: mpv's stdout/stderr land in
+// /tmp/zydrive-mpv.log through the redacting writer — the
+// loopback playback token mpv echoes must not survive into
+// the file that outlives the session.
+func TestMpvLogRedactsMediaURL(t *testing.T) {
+	fakeMpvEnv(t, "")
+	t.Setenv("ZYDRIVE_FAKE_MPV_LOG_URL", "1")
+	db := openPlayerDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	md := &memDeps{
+		files: map[string]*memFile{
+			"ep01.mp4": {name: "test-ep01.mp4", size: 1000, mtime: now},
+		},
+		dirs: map[string][]DirEntry{
+			"dir1": {{Name: "test-ep01.mp4", Ref: "ep01.mp4", Size: 1000, ModTime: now}},
+		},
+	}
+	deps := md.deps(t, db)
+	const tok = "0123456789abcdef0123456789abcdef"
+	deps.PlaybackURL = func(ctx context.Context, mountID, ref string) (string, string, error) {
+		return "http://127.0.0.1:54321/preview/" + tok, tok, nil
+	}
+	deps.PlaybackURLSized = func(ctx context.Context, mountID, ref, name string, size int64) (string, string, error) {
+		return "http://127.0.0.1:54321/preview/" + tok, tok, nil
+	}
+	s := NewWithOptions(deps, Options{ExtraArgs: []string{"--vo=null", "--ao=null"}})
+	defer s.Shutdown()
+	if err := s.Play(context.Background(), "m1", "ep01.mp4", "dir1", false); err != nil {
+		t.Fatalf("Play: %v", err)
+	}
+	waitState(t, s, 5*time.Second, "active playback", func(st PlayerState) bool {
+		return st.Active && st.Playing
+	})
+	if err := s.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	waitState(t, s, 5*time.Second, "inactive", func(st PlayerState) bool { return !st.Active })
+	data, err := os.ReadFile("/tmp/zydrive-mpv.log")
+	if err != nil {
+		t.Fatalf("read mpv log: %v", err)
+	}
+	if strings.Contains(string(data), tok) {
+		t.Errorf("mpv log leaked playback token:\n%s", data)
+	}
+	if !strings.Contains(string(data), "/preview/***") {
+		t.Errorf("mpv log missing redacted preview URL:\n%s", data)
 	}
 }

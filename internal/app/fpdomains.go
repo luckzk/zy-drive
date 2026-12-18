@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: MPL-2.0
+package app
+
+// fpdomains.go — File Provider domain lifecycle (v0.73.0,
+// architecture §4, plan §6): per-mount switch, domain
+// registration through the Swift helper, descriptor file
+// for the extension, fpapi server + change-feed wiring.
+//
+// Signing reality (architecture §8.3): without a paid Apple
+// account the App Group / shared Keychain may be
+// unavailable, so the descriptor (which carries the
+// loopback token, fallback rung ①) is written to every
+// candidate location the extension checks, each 0600:
+//   1. ~/Library/Group Containers/group.com.luckzk.zy-drive/
+//   2. ~/Library/Containers/com.luckzk.zy-drive.fileprovider/Data/
+// Staging lives under the first writable candidate. Which
+// rung actually works is decided by the M0 clean-Mac
+// verification; the code does not pretend to know.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luckzk/zy-drive/internal/cache"
+	"github.com/luckzk/zy-drive/internal/changefeed"
+	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/fpapi"
+	"github.com/luckzk/zy-drive/internal/version"
+)
+
+const (
+	fpAppGroupID    = "group.com.luckzk.zy-drive"
+	fpExtensionID   = "com.luckzk.zy-drive.fileprovider"
+	fpHelperName    = "zydrive-fphelper"
+	fpEnableTimeout = 30 * time.Second
+)
+
+// FPDomainStatus is the Settings-page view of one mount's
+// FP state (plan §6.2). State is the state-machine value;
+// StateText is the human status word.
+type FPDomainStatus struct {
+	MountID     string `json:"mountId"`
+	DomainID    string `json:"domainId,omitempty"`
+	DisplayName string `json:"displayName"`
+	Provider    string `json:"provider"`
+	Supported   bool   `json:"supported"`
+	Enabled     bool   `json:"enabled"`
+	State       string `json:"state"`
+	StateText   string `json:"stateText"`
+	LastError   string `json:"lastError,omitempty"`
+	ProEntitled bool   `json:"proEntitled"`
+}
+
+type fpRuntime struct {
+	server      *fpapi.Server
+	feed        *changefeed.Feed
+	stagingRoot string
+	signalMu    sync.Mutex
+	signalTimer map[string]*time.Timer
+}
+
+// fpStagingCandidates returns descriptor/staging roots in
+// fallback-ladder order.
+func fpStagingCandidates() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	if runtime.GOOS == "darwin" {
+		return []string{
+			filepath.Join(home, "Library", "Group Containers", fpAppGroupID),
+			filepath.Join(home, "Library", "Containers", fpExtensionID, "Data"),
+		}
+	}
+	// Non-macOS (dev/tests): config-dir staging so the whole
+	// stack is exercisable without Finder.
+	return []string{filepath.Join(home, ".config", "zy-drive", "fp-staging")}
+}
+
+func (a *App) fpRuntime() (*fpRuntime, error) {
+	a.fpMu.Lock()
+	defer a.fpMu.Unlock()
+	if a.fp != nil {
+		return a.fp, nil
+	}
+	if a.DB == nil {
+		return nil, fmt.Errorf("app: 本地数据库还没初始化")
+	}
+	root := ""
+	for _, cand := range fpStagingCandidates() {
+		if err := os.MkdirAll(cand, 0o700); err == nil {
+			root = cand
+			break
+		}
+	}
+	if root == "" {
+		return nil, fmt.Errorf("app: 找不到可写的挂载暂存目录")
+	}
+	rt := &fpRuntime{stagingRoot: root, signalTimer: map[string]*time.Timer{}}
+	rt.feed = changefeed.New(a.DB, a.ProviderFor, func(mountID string, tail int64) {
+		if dom, _ := a.DB.FPDomainByMount(mountID); dom != nil {
+			a.fpSignalEnumerator(rt, dom.DomainID)
+		}
+	})
+	rt.feed.NameFor = func(mountID string) (string, string) {
+		if m, err := a.MountByID(mountID); err == nil && m != nil {
+			return m.DisplayName, string(m.Provider)
+		}
+		return mountID, "unknown"
+	}
+	rt.server = fpapi.New(fpapi.Deps{
+		DB:          a.DB,
+		ProviderFor: a.ProviderFor,
+		MountInfo:   a.fpMountInfo,
+		ProEntitled: ProEntitled,
+		Feed:        rt.feed,
+		StagingRoot: root,
+		Version:     version.AppVersion,
+		SignalEnumerator: func(domainID string) {
+			a.fpSignalEnumerator(rt, domainID)
+		},
+	})
+	if err := rt.server.Start(); err != nil {
+		return nil, err
+	}
+	a.fp = rt
+	if err := a.writeFPDescriptor(rt); err != nil {
+		log.Printf("fp: write descriptor: %v", err)
+	}
+	return rt, nil
+}
+
+func (a *App) fpMountInfo(mountID string) (fpapi.MountInfo, error) {
+	m, err := a.MountByID(mountID)
+	if err != nil {
+		return fpapi.MountInfo{}, err
+	}
+	return fpapi.MountInfo{
+		DisplayName: m.DisplayName, Provider: m.Provider,
+		Status: m.Status, Caps: m.Caps, RootRef: m.RootRef,
+	}, nil
+}
+
+// InitFileProvider starts the mount backend for mounts
+// whose FP switch is on. Desktop: re-register domains
+// (host-process only), then hand the backend to the
+// resident helper when enabled — falling back to the
+// embedded runtime when the helper cannot run. Helper
+// process: embedded runtime only, no registration.
+// Failure is logged by callers, never fatal.
+func (a *App) InitFileProvider() error {
+	if a.DB == nil {
+		return nil
+	}
+	domains, err := a.DB.ListFPDomains()
+	if err != nil {
+		return err
+	}
+	anyOn := false
+	for _, d := range domains {
+		if d.State != "off" {
+			anyOn = true
+			break
+		}
+	}
+	if !anyOn {
+		return nil
+	}
+	if !a.fpHelperProc {
+		// Re-register on every desktop startup (idempotent
+		// add): after an app update/reinstall the system may
+		// have dropped the domain, and the sidebar entry must
+		// come back without the user toggling the switch
+		// (M0 update-retention item). Only the containing
+		// app's main process can do this (bridge).
+		for _, d := range domains {
+			if d.State == "off" {
+				continue
+			}
+			if err := runFPHelper(context.Background(), "register",
+				"--domain-id", d.DomainID,
+				"--display-name", d.DisplayName); err != nil {
+				log.Printf("fp: re-register domain %s: %v", d.DomainID, err)
+			}
+		}
+		if a.ensureFPHelper() {
+			a.reloadFPHelper()
+			return nil
+		}
+	}
+	rt, err := a.fpRuntime()
+	if err != nil {
+		return err
+	}
+	// Descriptor first: re-registering may make the system
+	// enumerate immediately, and the extension needs the
+	// port/token before its first call.
+	if err := a.writeFPDescriptor(rt); err != nil {
+		log.Printf("fp: write descriptor: %v", err)
+	}
+	for _, d := range domains {
+		if d.State == "off" {
+			continue
+		}
+		rt.feed.Start(d.MountID)
+	}
+	return nil
+}
+
+// ShutdownFileProvider is desktop exit: with the resident
+// helper the backend keeps running (that is the point);
+// embedded mode stops discoverers and the server (domains
+// stay registered, placeholders remain viewable).
+func (a *App) ShutdownFileProvider() {
+	if a.fpExternal && !a.fpHelperProc {
+		return
+	}
+	a.ShutdownEmbeddedFileProvider()
+}
+
+// fpEnsureBackend returns the embedded runtime, or nil when
+// the resident helper owns the backend (external mode).
+// First enable with the helper switch on starts the helper.
+func (a *App) fpEnsureBackend() (*fpRuntime, error) {
+	if a.fpExternal {
+		return nil, nil
+	}
+	if !a.fpHelperProc && a.fpHelperEnabled() && a.ensureFPHelper() {
+		return nil, nil
+	}
+	return a.fpRuntime()
+}
+
+// fpAfterDomainChange syncs whichever backend owner exists
+// after a domain row change: helper reload (feeds +
+// descriptor + signal) or embedded descriptor rewrite.
+func (a *App) fpAfterDomainChange(rt *fpRuntime) error {
+	if a.fpExternal {
+		a.reloadFPHelper()
+		return nil
+	}
+	if rt != nil {
+		return a.writeFPDescriptor(rt)
+	}
+	return nil
+}
+
+// fpDescriptor is the JSON the extension reads before every
+// call (architecture §2.5). It carries loopback tokens
+// (fallback rung ①), so the file is 0600 and treated as a
+// secret: never logged, never in diagnostics exports.
+type fpDescriptor struct {
+	Protocol   int                  `json:"protocol"`
+	Port       int                  `json:"port"`
+	StagingDir string               `json:"stagingDir"`
+	Domains    []fpDescriptorDomain `json:"domains"`
+}
+
+type fpDescriptorDomain struct {
+	DomainID    string `json:"domainId"`
+	MountID     string `json:"mountId"`
+	DisplayName string `json:"displayName"`
+	Token       string `json:"token"`
+}
+
+func (a *App) writeFPDescriptor(rt *fpRuntime) error {
+	domains, err := a.DB.ListFPDomains()
+	if err != nil {
+		return err
+	}
+	desc := fpDescriptor{
+		Protocol: fpapi.Protocol, Port: rt.server.Port(),
+		StagingDir: rt.stagingRoot,
+	}
+	for _, d := range domains {
+		if d.State == "off" {
+			continue
+		}
+		desc.Domains = append(desc.Domains, fpDescriptorDomain{
+			DomainID: d.DomainID, MountID: d.MountID,
+			DisplayName: d.DisplayName, Token: d.Token,
+		})
+	}
+	raw, err := json.Marshal(desc)
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	for _, cand := range fpStagingCandidates() {
+		// The extension checks <root>/descriptor.json and,
+		// for its own sandbox container, Documents/ under it
+		// (Descriptor.swift fallback rung ②) — write both.
+		for _, dir := range []string{cand, filepath.Join(cand, "Documents")} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				lastErr = err
+				continue
+			}
+			path := filepath.Join(dir, "descriptor.json")
+			tmp := path + ".tmp"
+			if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+				lastErr = err
+				continue
+			}
+			if err := os.Rename(tmp, path); err != nil {
+				lastErr = err
+			}
+		}
+	}
+	return lastErr
+}
+
+// fpHelperPath locates the Swift helper inside the app
+// bundle (Contents/Helpers/zydrive-fphelper), falling back
+// to PATH for development builds.
+func fpHelperPath() (string, error) {
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), "..", "Helpers", fpHelperName)
+		if _, err := os.Stat(cand); err == nil {
+			return cand, nil
+		}
+		cand = filepath.Join(filepath.Dir(exe), fpHelperName)
+		if _, err := os.Stat(cand); err == nil {
+			return cand, nil
+		}
+	}
+	if p, err := exec.LookPath(fpHelperName); err == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("找不到挂载组件（%s），请用含挂载组件的安装包重新安装 ZyDrive", fpHelperName)
+}
+
+// runFPHelper invokes the Swift helper; it answers one JSON
+// line {"ok":bool,"error":"..."}.
+func runFPHelper(ctx context.Context, args ...string) error {
+	if runtime.GOOS != "darwin" {
+		// Dev/test machines have no File Provider; the state
+		// machine still runs so the whole stack is testable.
+		log.Printf("fp: helper %v skipped on %s (dev mode)", args, runtime.GOOS)
+		return nil
+	}
+	// Domain management must run in the containing app's
+	// main process (verified 2026-12-17 on the compile
+	// Mac); the Swift bridge dylib is the primary path,
+	// the helper subprocess only a development fallback.
+	if handled, err := runFPBridge(args); handled {
+		return err
+	}
+	helper, err := fpHelperPath()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, fpEnableTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, helper, args...).Output()
+	if err != nil {
+		return fmt.Errorf("挂载组件执行失败：%w", err)
+	}
+	var res struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(out, &res) == nil && !res.OK {
+		if res.Error != "" {
+			return fmt.Errorf("%s", res.Error)
+		}
+		return fmt.Errorf("挂载组件返回失败")
+	}
+	return nil
+}
+
+// fpSignalCoalesce bounds enumerator-signal latency: the
+// first change signals within this window and further
+// changes inside it merge into the same signal (throttle,
+// not trailing debounce — a steady stream of changes must
+// not postpone the signal indefinitely). 1s keeps the
+// adaptive 5s poll cadence meaningful (plan §5.3 updated
+// 2026-12-18; was 5s trailing debounce).
+const fpSignalCoalesce = time.Second
+
+var fpSignalErrOnce sync.Once
+
+// fpSignalEnumerator coalesces enumerator signals and asks
+// the bridge/helper to signal the domain.
+func (a *App) fpSignalEnumerator(rt *fpRuntime, domainID string) {
+	rt.signalMu.Lock()
+	defer rt.signalMu.Unlock()
+	if _, ok := rt.signalTimer[domainID]; ok {
+		return // a signal is already scheduled within the window
+	}
+	rt.signalTimer[domainID] = time.AfterFunc(fpSignalCoalesce, func() {
+		rt.signalMu.Lock()
+		delete(rt.signalTimer, domainID)
+		rt.signalMu.Unlock()
+		// Signal from the resident helper process is best
+		// effort (domain management is host-app-only; signal
+		// may or may not be). Log the first failure per
+		// process so the truth is in the log, not assumed.
+		if err := runFPHelper(context.Background(), "signal", "--domain-id", domainID); err != nil {
+			fpSignalErrOnce.Do(func() {
+				log.Printf("fp: signal enumerator failed (helper=%v): %v", a.fpHelperProc, err)
+			})
+		}
+	})
+}
+
+func newFPToken() string {
+	var b [32]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func newFPDomainID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// SetFPEnabled flips one mount's Finder-mount switch
+// (plan §6.3). Enabling checks Pro first: without
+// entitlement the caller shows the upgrade guide instead
+// of an error state.
+func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) error {
+	h, ok := a.Mount(mountID)
+	if !ok {
+		return fmt.Errorf("app: unknown mount %q", mountID)
+	}
+	m := h.Mount
+	if enabled {
+		if !m.Caps.SupportsFileProvider {
+			return fmt.Errorf("%s 暂不支持 Finder 挂载，目前支持 OneDrive、Google Drive 和 Dropbox", m.Provider.Label())
+		}
+		if !ProEntitled() {
+			return fmt.Errorf("挂载是 Pro 功能，升级 Pro 后即可开启")
+		}
+		if m.MountEnabled {
+			return fmt.Errorf("这个网盘已开启 FUSE 挂载，请先关闭 FUSE 挂载再开启 Finder 挂载")
+		}
+		if m.Status == domain.MountAuthExpired {
+			return fmt.Errorf("这个网盘的授权已过期，请先在设置 → 网盘里重新授权")
+		}
+	}
+	rt, err := a.fpEnsureBackend()
+	if err != nil {
+		return err
+	}
+	dom, err := a.DB.FPDomainByMount(mountID)
+	if err != nil {
+		return err
+	}
+	if dom == nil {
+		dom = &cache.FPDomain{
+			DomainID: newFPDomainID(), MountID: mountID,
+			DisplayName: m.DisplayName, State: "off", Token: newFPToken(),
+		}
+	}
+	dom.DisplayName = m.DisplayName
+	if dom.Token == "" {
+		dom.Token = newFPToken()
+	}
+
+	if enabled {
+		dom.State = "enabling"
+		dom.LastError = ""
+		if err := a.DB.UpsertFPDomain(dom); err != nil {
+			return err
+		}
+		if err := a.saveFPEnabledFlag(mountID, true); err != nil {
+			return err
+		}
+		if err := a.fpAfterDomainChange(rt); err != nil {
+			log.Printf("fp: write descriptor: %v", err)
+		}
+		if err := runFPHelper(ctx, "register",
+			"--domain-id", dom.DomainID, "--display-name", dom.DisplayName); err != nil {
+			dom.State = "error"
+			dom.LastError = err.Error()
+			_ = a.DB.UpsertFPDomain(dom)
+			_ = a.fpAfterDomainChange(rt)
+			return err
+		}
+		// Consumer offset starts at the log tail: no history
+		// replay on first enable (plan §6.3 step 4).
+		tail, _ := a.DB.ChangeLogTail(mountID)
+		_ = a.DB.SetConsumerOffset(mountID, "fp:"+dom.DomainID, tail)
+		if rt != nil {
+			rt.feed.Start(mountID)
+		}
+		dom.State = "on"
+		if err := a.DB.UpsertFPDomain(dom); err != nil {
+			return err
+		}
+		return a.fpAfterDomainChange(rt)
+	}
+
+	// Disable: stop discoverer, unregister (local copies are
+	// kept, Q5), keep the row + surrogate IDs for re-enable.
+	if rt != nil {
+		rt.feed.Stop(mountID)
+	}
+	_ = runFPHelper(ctx, "remove", "--domain-id", dom.DomainID)
+	dom.State = "off"
+	dom.LastError = ""
+	if err := a.DB.UpsertFPDomain(dom); err != nil {
+		return err
+	}
+	if err := a.saveFPEnabledFlag(mountID, false); err != nil {
+		return err
+	}
+	return a.fpAfterDomainChange(rt)
+}
+
+func (a *App) saveFPEnabledFlag(mountID string, enabled bool) error {
+	h, ok := a.Mount(mountID)
+	if !ok {
+		return fmt.Errorf("app: unknown mount %q", mountID)
+	}
+	if a.DB == nil {
+		return fmt.Errorf("app: 本地数据库还没初始化，开关保存不了")
+	}
+	cfgMap, err := a.persistedConfig(mountID)
+	if err != nil {
+		return err
+	}
+	newCfg := map[string]string{}
+	for k, v := range cfgMap {
+		newCfg[k] = v
+	}
+	if enabled {
+		newCfg["fp_enabled"] = "1"
+	} else {
+		newCfg["fp_enabled"] = "0"
+	}
+	m := *h.Mount
+	m.FPEnabled = enabled
+	m.UpdatedAt = time.Now().UTC()
+	a.setHandle(mountID, MountHandle{Mount: &m, Provider: h.Provider})
+	return a.DB.SaveMount(&m, newCfg)
+}
+
+// GetFPStatus returns every mount's FP status for the
+// Settings page, deriving auth_expired / on_readonly live.
+func (a *App) GetFPStatus() []FPDomainStatus {
+	mounts := a.ListMounts()
+	out := make([]FPDomainStatus, 0, len(mounts))
+	pro := ProEntitled()
+	// 系统真实状态为准：domain 注册了但用户没在 macOS 里
+	// 启用（userEnabled=false）时不能假报「已开启」
+	// （2026-12-17 编译机实测假阳性）。
+	sysByID := map[string]fpSystemDomain{}
+	for _, d := range fpSystemDomains() {
+		sysByID[d.ID] = d
+	}
+	for _, m := range mounts {
+		st := FPDomainStatus{
+			MountID: m.ID, DisplayName: m.DisplayName,
+			Provider: string(m.Provider), Supported: m.Caps.SupportsFileProvider,
+			Enabled: m.FPEnabled, State: "off", ProEntitled: pro,
+		}
+		if a.DB != nil {
+			if dom, _ := a.DB.FPDomainByMount(m.ID); dom != nil {
+				st.DomainID = dom.DomainID
+				st.State = dom.State
+				st.LastError = dom.LastError
+				st.Enabled = dom.State != "off"
+			}
+		}
+		if st.State == "on" && m.Status == domain.MountAuthExpired {
+			st.State = "auth_expired"
+		}
+		if st.State == "on" && !pro {
+			st.State = "on_readonly"
+		}
+		if (st.State == "on" || st.State == "on_readonly") && st.DomainID != "" {
+			if sys, ok := sysByID[st.DomainID]; ok && !sys.UserEnabled {
+				st.State = "system_disabled"
+			}
+		}
+		st.StateText = fpStateText(st.State, st.LastError)
+		out = append(out, st)
+	}
+	return out
+}
+
+func fpStateText(state, lastError string) string {
+	switch state {
+	case "enabling":
+		return "正在开启…"
+	case "on":
+		return "已开启 · 在 Finder 边栏「位置」里"
+	case "on_readonly":
+		return "已开启 · 只读（Pro 已过期）"
+	case "system_disabled":
+		return "已注册，但系统里还没启用：" + fpEnableGuide()
+	case "auth_expired":
+		return "授权已过期，文件暂时打不开"
+	case "daemon_offline":
+		return "ZyDrive 未运行，打开应用后恢复"
+	case "error":
+		if lastError != "" {
+			return "开启失败：" + lastError
+		}
+		return "开启失败"
+	default:
+		return "未开启"
+	}
+}
+
+// fpEnableGuide is the per-macOS-version path to enable the
+// provider in System Settings. The Login Items & Extensions
+// pane only exists on macOS 15+; Sonoma (14) keeps extension
+// toggles under Privacy & Security (verified by user
+// screenshot 2026-12-17: no extension area on the 14 login
+// items page).
+func fpEnableGuide() string {
+	if macOSMajorVersion() >= 15 {
+		return "到「系统设置 → 通用 → 登录项与扩展 → File Provider」打开 ZyDrive 开关"
+	}
+	return "到「系统设置 → 隐私与安全性 → 扩展 → File Provider」打开 ZyDrive，或在 Finder 设置「边栏 → 位置」勾选 ZyDrive"
+}
+
+var macOSMajorOnce sync.Once
+var macOSMajor int
+
+func macOSMajorVersion() int {
+	macOSMajorOnce.Do(func() {
+		if runtime.GOOS != "darwin" {
+			return
+		}
+		out, err := exec.Command("sw_vers", "-productVersion").Output()
+		if err != nil {
+			return
+		}
+		major, _, _ := strings.Cut(strings.TrimSpace(string(out)), ".")
+		macOSMajor, _ = strconv.Atoi(major)
+	})
+	return macOSMajor
+}
+
+// ResetFPData unregisters every domain and clears all FP
+// state (plan §13.2). Local downloaded copies stay on disk
+// but detach from the cloud; tokens rotate on next enable.
+func (a *App) ResetFPData(ctx context.Context) error {
+	if a.DB == nil {
+		return fmt.Errorf("app: 本地数据库还没初始化")
+	}
+	domains, err := a.DB.ListFPDomains()
+	if err != nil {
+		return err
+	}
+	var rt *fpRuntime
+	if !a.fpExternal {
+		rt, _ = a.fpRuntime()
+	}
+	for _, d := range domains {
+		if rt != nil {
+			rt.feed.Stop(d.MountID)
+		}
+		_ = runFPHelper(ctx, "remove", "--domain-id", d.DomainID)
+		if err := a.DB.DeleteFPDataForMount(d.MountID); err != nil {
+			return err
+		}
+		_ = a.saveFPEnabledFlag(d.MountID, false)
+	}
+	if rt != nil {
+		// Clear staging files.
+		_ = os.RemoveAll(filepath.Join(rt.stagingRoot, "staging"))
+		_ = os.MkdirAll(filepath.Join(rt.stagingRoot, "staging"), 0o700)
+	}
+	return a.fpAfterDomainChange(rt)
+}
+
+// RevealFPDomainInFinder opens the domain's CloudStorage
+// folder. macOS-only; elsewhere it says so honestly.
+func (a *App) RevealFPDomainInFinder(mountID string) error {
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("挂载只在 macOS 上可用")
+	}
+	dom, err := a.DB.FPDomainByMount(mountID)
+	if err != nil || dom == nil || dom.State == "off" {
+		return fmt.Errorf("这个网盘还没开启 Finder 挂载")
+	}
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, "Library", "CloudStorage")
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), dom.DomainID) || strings.HasPrefix(e.Name(), dom.DisplayName) {
+			return exec.Command("open", filepath.Join(dir, e.Name())).Run()
+		}
+	}
+	return exec.Command("open", dir).Run()
+}
+
+// DeleteFPLocalCopies removes the domain's downloaded local
+// copies under ~/Library/CloudStorage (user-invoked from
+// Settings; cloud files are untouched).
+func (a *App) DeleteFPLocalCopies(mountID string) error {
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("挂载只在 macOS 上可用")
+	}
+	dom, err := a.DB.FPDomainByMount(mountID)
+	if err != nil || dom == nil {
+		return fmt.Errorf("这个网盘还没开启 Finder 挂载")
+	}
+	if dom.State != "off" {
+		return fmt.Errorf("请先关闭 Finder 挂载，再删除本地副本")
+	}
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, "Library", "CloudStorage")
+	entries, _ := os.ReadDir(dir)
+	removed := false
+	for _, e := range entries {
+		if strings.Contains(e.Name(), dom.DomainID) {
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+			removed = true
+		}
+	}
+	if !removed {
+		return fmt.Errorf("没找到这个网盘的本地副本，可能已经被删除")
+	}
+	return nil
+}
+
+// fpOnMountRemoved cleans FP state when a mount is deleted.
+func (a *App) fpOnMountRemoved(mountID string) {
+	if a.DB == nil {
+		return
+	}
+	dom, _ := a.DB.FPDomainByMount(mountID)
+	if dom == nil {
+		return
+	}
+	a.fpMu.Lock()
+	rt := a.fp
+	a.fpMu.Unlock()
+	if rt != nil {
+		rt.feed.Stop(mountID)
+	}
+	_ = runFPHelper(context.Background(), "remove", "--domain-id", dom.DomainID)
+	_ = a.DB.DeleteFPDataForMount(mountID)
+	_ = a.fpAfterDomainChange(rt)
+}

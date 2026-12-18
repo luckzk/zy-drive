@@ -125,6 +125,7 @@ type fakeS3 struct {
 	failAbort          map[string]bool
 	failDeleteKeys     map[string]bool
 	deleteObjectsCalls int
+	headCalls          int // HeadObject requests (folder-ModTime cache test)
 	// lastPutContentType / lastPutStorageClass record the
 	// metadata of the most recent PutObject, so the Restore
 	// test can pin that a restore re-uploads with the original
@@ -327,6 +328,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodHead:
 		f.mu.Lock()
+		f.headCalls++
 		data, ok := f.objects[key]
 		if vid := q.Get("versionId"); vid != "" {
 			// HeadObject of one version: the version must exist.
@@ -338,6 +340,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		override := f.headSizeOverride
+		mtime := f.mtimes[key]
 		f.mu.Unlock()
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -353,7 +356,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// v0.22.0: HeadObject reports the storage class, which
 		// Stat maps into Node.StorageClass.
 		w.Header().Set("x-amz-storage-class", "STANDARD")
-		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		if mtime.IsZero() {
+			mtime = time.Now().UTC()
+		}
+		w.Header().Set("Last-Modified", mtime.UTC().Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodGet && q.Has("uploads"):
 		// ListMultipartUploads: every open upload under the
@@ -892,6 +898,55 @@ func TestS3ListFileRefReturnsEmpty(t *testing.T) {
 	}
 }
 
+// TestS3FolderModTimeFromPlaceholder: CommonPrefixes carry no
+// LastModified, so a folder's ModTime comes from its placeholder
+// object ("sub/") when one exists; a folder that only exists as
+// a key prefix keeps the zero time (UI renders "—", never
+// "1-01-01"). Stat of a folder reads the same placeholder.
+func TestS3FolderModTimeFromPlaceholder(t *testing.T) {
+	fake := newFakeS3()
+	want := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	fake.objects["db/2026-12-17/"] = []byte{}
+	fake.mtimes["db/2026-12-17/"] = want
+	fake.objects["db/2026-12-17/a.txt"] = []byte("a")
+	fake.objects["db/no-placeholder/b.txt"] = []byte("b")
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	p := newTestS3Provider(t, srv.URL)
+	ctx := t.Context()
+	nodes, err := p.List(ctx, "db")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	byName := map[string]time.Time{}
+	for _, n := range nodes {
+		if !n.IsDir {
+			t.Fatalf("List db: unexpected file node %+v", n)
+		}
+		byName[n.Name] = n.ModTime
+	}
+	if got := byName["2026-12-17"]; !got.Equal(want) {
+		t.Fatalf("folder with placeholder ModTime = %v, want %v", got, want)
+	}
+	if got := byName["no-placeholder"]; !got.IsZero() {
+		t.Fatalf("folder without placeholder ModTime = %v, want zero", got)
+	}
+	st, err := p.Stat(ctx, "db/2026-12-17")
+	if err != nil {
+		t.Fatalf("Stat folder: %v", err)
+	}
+	if !st.IsDir || !st.ModTime.Equal(want) {
+		t.Fatalf("Stat folder = %+v, want dir with ModTime %v", st, want)
+	}
+	st, err = p.Stat(ctx, "db/no-placeholder")
+	if err != nil {
+		t.Fatalf("Stat prefix-only folder: %v", err)
+	}
+	if !st.IsDir || !st.ModTime.IsZero() {
+		t.Fatalf("Stat prefix-only folder = %+v, want dir with zero ModTime", st)
+	}
+}
+
 // TestS3CopyRoundTrip: CopyObject duplicates server-side — the
 // source stays, the destination has the same bytes — and Rename
 // (Copy + Delete) still removes the source afterwards.
@@ -933,5 +988,67 @@ func TestS3CopyRoundTrip(t *testing.T) {
 	}
 	if err := cp.Copy(ctx, "missing.txt", "d.txt"); err == nil {
 		t.Fatal("Copy of a missing source must fail")
+	}
+}
+
+// TestS3FolderModTimeCached: repeat listings of the same
+// folders must not re-HEAD every placeholder (browse refresh
+// and sync scans re-list constantly; the date is display
+// only). Positive and negative (no placeholder) results are
+// both memoised, and our own Mkdir forgets the entry so a
+// folder created in-app shows its real date immediately
+// instead of waiting out the negative TTL.
+func TestS3FolderModTimeCached(t *testing.T) {
+	fake := newFakeS3()
+	want := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	fake.objects["db/2026-12-17/"] = []byte{}
+	fake.mtimes["db/2026-12-17/"] = want
+	fake.objects["db/2026-12-17/a.txt"] = []byte("a")
+	fake.objects["db/no-placeholder/b.txt"] = []byte("b")
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	p := newTestS3Provider(t, srv.URL)
+	ctx := t.Context()
+
+	for i := 0; i < 3; i++ {
+		nodes, err := p.List(ctx, "db")
+		if err != nil {
+			t.Fatalf("List %d: %v", i, err)
+		}
+		for _, n := range nodes {
+			if n.Name == "2026-12-17" && !n.ModTime.Equal(want) {
+				t.Fatalf("List %d: folder ModTime = %v, want %v", i, n.ModTime, want)
+			}
+			if n.Name == "no-placeholder" && !n.ModTime.IsZero() {
+				t.Fatalf("List %d: prefix-only folder ModTime = %v, want zero", i, n.ModTime)
+			}
+		}
+	}
+	fake.mu.Lock()
+	heads := fake.headCalls
+	fake.mu.Unlock()
+	if heads != 2 {
+		t.Fatalf("HEAD calls after 3 listings = %d, want 2 (one per folder, then cached)", heads)
+	}
+
+	// Mkdir writes the placeholder and forgets the negative
+	// entry: the next listing shows a real date, one new HEAD.
+	if err := p.Mkdir(ctx, "db/no-placeholder"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	nodes, err := p.List(ctx, "db")
+	if err != nil {
+		t.Fatalf("List after Mkdir: %v", err)
+	}
+	for _, n := range nodes {
+		if n.Name == "no-placeholder" && n.ModTime.IsZero() {
+			t.Fatal("folder ModTime still zero after Mkdir created its placeholder")
+		}
+	}
+	fake.mu.Lock()
+	heads = fake.headCalls
+	fake.mu.Unlock()
+	if heads != 3 {
+		t.Fatalf("HEAD calls after Mkdir+List = %d, want 3", heads)
 	}
 }

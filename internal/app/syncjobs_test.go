@@ -956,3 +956,60 @@ func TestSaveSyncJobPreservesNameAndLastRun(t *testing.T) {
 		t.Fatalf("lastRun wiped: %+v", saved)
 	}
 }
+
+// TestJobConcurrencyResolve (同步任务上传/下载并发分别设置):
+// 0 follows the global Settings concurrency, a per-job value
+// wins per direction independently.
+func TestJobConcurrencyResolve(t *testing.T) {
+	cases := []struct {
+		name             string
+		job              *domain.SyncJob
+		global           int
+		wantDown, wantUp int
+	}{
+		{"both follow global", &domain.SyncJob{}, 4, 4, 4},
+		{"nil job follows global", nil, 4, 4, 4},
+		{"both per-job", &domain.SyncJob{DownloadConcurrency: 1, UploadConcurrency: 3}, 4, 1, 3},
+		{"only download per-job", &domain.SyncJob{DownloadConcurrency: 2}, 4, 2, 4},
+		{"only upload per-job", &domain.SyncJob{UploadConcurrency: 8}, 4, 4, 8},
+	}
+	for _, tc := range cases {
+		down, up := jobConcurrency(tc.job, tc.global)
+		if down != tc.wantDown || up != tc.wantUp {
+			t.Fatalf("%s: jobConcurrency = (%d, %d), want (%d, %d)",
+				tc.name, down, up, tc.wantDown, tc.wantUp)
+		}
+	}
+}
+
+// TestValidateJobConcurrencyRange: per-job concurrency must be
+// 0 (follow global) or 1–16, rejected in plain words otherwise.
+func TestValidateJobConcurrencyRange(t *testing.T) {
+	base := domain.SyncJob{
+		SrcMount: "m1", SrcRef: "/a", DstMount: "m2", DstRef: "/b",
+		Direction: domain.DirectionCopy, RunOn: domain.RunOnLocal,
+	}
+	for _, v := range []int{0, 1, 16} {
+		j := base
+		j.UploadConcurrency, j.DownloadConcurrency = v, v
+		if err := ValidateJob(&j); err != nil {
+			t.Fatalf("concurrency %d must validate: %v", v, err)
+		}
+	}
+	for _, tc := range []struct {
+		up, down int
+		want     string
+	}{
+		{17, 0, "上传并发"},
+		{-1, 0, "上传并发"},
+		{0, 17, "下载并发"},
+		{0, -1, "下载并发"},
+	} {
+		j := base
+		j.UploadConcurrency, j.DownloadConcurrency = tc.up, tc.down
+		err := ValidateJob(&j)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("up=%d down=%d: err = %v, want mention of %s", tc.up, tc.down, err, tc.want)
+		}
+	}
+}

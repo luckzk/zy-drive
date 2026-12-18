@@ -361,8 +361,12 @@ func TestRunnerUserCancelStillStops(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if failed > 1 {
-		t.Fatalf("failed results = %d, want at most the in-flight item", failed)
+	// Concurrency 1 now means download=1 + upload=1, so the
+	// active bound is 2: one item transferring, one queued on
+	// a phase slot inside executeItem — both may report the
+	// cancel. The third item never started and must not.
+	if failed > 2 {
+		t.Fatalf("failed results = %d, want at most the in-flight items (download+upload)", failed)
 	}
 }
 

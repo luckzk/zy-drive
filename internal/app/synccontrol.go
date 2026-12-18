@@ -137,18 +137,41 @@ func (g gatedProvider) List(ctx context.Context, ref string) ([]domain.Node, err
 // (v0.72.62) through the gate: without it the wrapper would
 // hide the inner driver's RecursiveLister from the scan's
 // type assertion and every scan would silently keep walking
-// folder by folder. The gate is waited on once, before the
-// paginated call starts; pausing mid-pagination takes effect
-// at the next gated call, like a single long List.
+// folder by folder.
 func (g gatedProvider) ListRecursive(ctx context.Context, ref string) ([]domain.Node, error) {
+	return g.ListRecursivePaged(ctx, ref, nil)
+}
+
+// ListRecursivePaged forwards the paged recursive listing
+// through the gate: the gate is waited on before the call
+// and again between pages, composed with the caller's page
+// hook (the scan passes its ctx gate — same gate, waiting
+// twice is a no-op), so pausing mid-pagination holds the
+// listing at the next page boundary instead of letting it
+// run to completion. An inner driver with only the plain
+// recursive form still serves the call; its pages are not
+// exposed, so the pause then lands in the scan's counting
+// loop instead.
+func (g gatedProvider) ListRecursivePaged(ctx context.Context, ref string, page func(ctx context.Context) error) ([]domain.Node, error) {
 	if err := g.gate.Wait(ctx); err != nil {
 		return nil, err
 	}
-	rl, ok := g.Provider.(storage.RecursiveLister)
-	if !ok {
-		return nil, storage.ErrNotImplemented
+	hook := func(ctx context.Context) error {
+		if err := g.gate.Wait(ctx); err != nil {
+			return err
+		}
+		if page != nil {
+			return page(ctx)
+		}
+		return nil
 	}
-	return rl.ListRecursive(ctx, ref)
+	if pl, ok := g.Provider.(storage.PagedRecursiveLister); ok {
+		return pl.ListRecursivePaged(ctx, ref, hook)
+	}
+	if rl, ok := g.Provider.(storage.RecursiveLister); ok {
+		return rl.ListRecursive(ctx, ref)
+	}
+	return nil, storage.ErrNotImplemented
 }
 
 func (g gatedProvider) Stat(ctx context.Context, ref string) (domain.Node, error) {

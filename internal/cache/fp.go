@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: MPL-2.0
+package cache
+
+// fp.go — File Provider persistence (v0.73.0, migration v79):
+// fp_domains (one Finder location per mount), fp_items (the
+// surrogate-ID metadata the extension enumerates), the
+// change-feed log with per-consumer offsets, discoverer
+// cursors and the staging-task registry. Business rules live
+// in internal/fpapi, internal/changefeed and internal/app;
+// this file only stores and retrieves (plan §3).
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/luckzk/zy-drive/internal/logredact"
+)
+
+// FPDomain is one registered (or formerly registered) File
+// Provider domain. The row survives the switch being turned
+// off so re-enabling reuses the same domain UUID and the
+// fp_items surrogate IDs (plan §6.3); it is deleted only with
+// the mount or an FP data reset.
+type FPDomain struct {
+	DomainID    string
+	MountID     string
+	DisplayName string
+	// State: off / enabling / on / auth_expired /
+	// daemon_offline / error / on_readonly (plan §6.1). The
+	// persisted value is the last known state; daemon_offline
+	// and on_readonly are also derived live by the app layer.
+	State     string
+	Token     string // loopback bearer token, never logged
+	LastError string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// FPItem is one known item in a domain: the surrogate ID the
+// extension sees plus the driver ref/stable ID that never
+// leaves the daemon (architecture §3.2).
+type FPItem struct {
+	DomainID  string
+	ItemID    string // surrogate UUID; root is "root:<domainId>", not a row
+	ParentID  string // surrogate ID of the parent; "" = root
+	StableID  string
+	Ref       string
+	ParentRef string
+	Name      string
+	IsDir     bool
+	Size      int64
+	ModTime   string // RFC3339, "" unknown
+	Hash      string
+	HashKind  string
+	Mime      string
+	Version   string // current remote version (eTag/revision)
+	// BaseVersion/BaseHash are the version/hash at the last
+	// materialisation or successful upload — the conditional
+	// write precondition and the hash-skip comparison point
+	// (plan §3.2). Remote changes never update them.
+	BaseVersion string
+	BaseHash    string
+	// KnownScope: enumerated / materialized / pinned.
+	KnownScope string
+	Deleted    bool // tombstone
+	UpdatedAt  time.Time
+}
+
+// ChangeEntry is one row of the change-feed log. Seq is
+// per-mount monotonic from 1; FP anchors are seq values.
+type ChangeEntry struct {
+	MountID   string
+	Seq       int64
+	ItemID    string // surrogate ID when known, else ""
+	Ref       string
+	ParentRef string
+	StableID  string
+	Kind      string // upsert / delete / rename
+	Name      string
+	IsDir     bool
+	Size      int64
+	ModTime   string
+	Hash      string
+	HashKind  string
+	Mime      string
+	Version   string
+	Origin    string // remote / fp / sync / ui
+	CreatedAt time.Time
+}
+
+// FPStagingTask is one download/upload task row (plan §2.4/§3.3).
+type FPStagingTask struct {
+	TaskID         string
+	DomainID       string
+	ItemID         string
+	Direction      string // download / upload
+	StagingPath    string // relative to the staging root
+	State          string // running / done / failed
+	BytesTotal     int64
+	BytesDone      int64
+	IdempotencyKey string
+	ErrorCode      string
+	ErrorMessage   string
+	Skipped        bool
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+func fpNow() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+func parseFPTime(s string) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, s)
+	return t
+}
+
+// --- fp_domains ---
+
+func (db *DB) UpsertFPDomain(d *FPDomain) error {
+	now := fpNow()
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = parseFPTime(now)
+	}
+	_, err := db.SQL.Exec(`INSERT INTO fp_domains
+		(domain_id, mount_id, display_name, state, token, last_error, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(domain_id) DO UPDATE SET
+			mount_id=excluded.mount_id, display_name=excluded.display_name,
+			state=excluded.state, token=excluded.token,
+			last_error=excluded.last_error, updated_at=excluded.updated_at`,
+		d.DomainID, d.MountID, d.DisplayName, d.State, d.Token, logredact.Redact(d.LastError),
+		d.CreatedAt.UTC().Format(time.RFC3339Nano), now)
+	if err != nil {
+		return fmt.Errorf("cache: upsert fp domain: %w", err)
+	}
+	d.UpdatedAt = parseFPTime(now)
+	return nil
+}
+
+func scanFPDomain(row interface{ Scan(...any) error }) (*FPDomain, error) {
+	var d FPDomain
+	var created, updated string
+	err := row.Scan(&d.DomainID, &d.MountID, &d.DisplayName, &d.State,
+		&d.Token, &d.LastError, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	d.CreatedAt, d.UpdatedAt = parseFPTime(created), parseFPTime(updated)
+	return &d, nil
+}
+
+const fpDomainCols = `domain_id, mount_id, display_name, state, token, last_error, created_at, updated_at`
+
+// FPDomainByID returns nil, nil when absent.
+func (db *DB) FPDomainByID(domainID string) (*FPDomain, error) {
+	return scanFPDomain(db.SQL.QueryRow(
+		`SELECT `+fpDomainCols+` FROM fp_domains WHERE domain_id = ?`, domainID))
+}
+
+// FPDomainByMount returns nil, nil when the mount never had FP on.
+func (db *DB) FPDomainByMount(mountID string) (*FPDomain, error) {
+	return scanFPDomain(db.SQL.QueryRow(
+		`SELECT `+fpDomainCols+` FROM fp_domains WHERE mount_id = ?`, mountID))
+}
+
+func (db *DB) ListFPDomains() ([]*FPDomain, error) {
+	rows, err := db.SQL.Query(`SELECT ` + fpDomainCols + ` FROM fp_domains ORDER BY created_at`)
+	if err != nil {
+		return nil, fmt.Errorf("cache: list fp domains: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*FPDomain
+	for rows.Next() {
+		d, err := scanFPDomain(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// DeleteFPDataForMount removes every FP row for a mount
+// (domain, items, change log, consumers, feed state,
+// staging) — mount deletion and FP reset share this path.
+func (db *DB) DeleteFPDataForMount(mountID string) error {
+	tx, err := db.SQL.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := []struct {
+		q   string
+		arg string
+	}{
+		{`DELETE FROM fp_staging WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
+		{`DELETE FROM fp_items WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
+		{`DELETE FROM fp_domains WHERE mount_id = ?`, mountID},
+		{`DELETE FROM change_log WHERE mount_id = ?`, mountID},
+		{`DELETE FROM change_consumers WHERE mount_id = ?`, mountID},
+		{`DELETE FROM change_feed_state WHERE mount_id = ?`, mountID},
+	}
+	for _, s := range stmts {
+		if _, err := tx.Exec(s.q, s.arg); err != nil {
+			return fmt.Errorf("cache: delete fp data: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// --- fp_items ---
+
+const fpItemCols = `domain_id, item_id, parent_id, stable_id, ref, parent_ref,
+	name, is_dir, size, mod_time, hash, hash_kind, mime, version,
+	base_version, base_hash, known_scope, deleted, updated_at`
+
+func scanFPItem(row interface{ Scan(...any) error }) (*FPItem, error) {
+	var it FPItem
+	var isDir, deleted int
+	var updated string
+	err := row.Scan(&it.DomainID, &it.ItemID, &it.ParentID, &it.StableID,
+		&it.Ref, &it.ParentRef, &it.Name, &isDir, &it.Size, &it.ModTime,
+		&it.Hash, &it.HashKind, &it.Mime, &it.Version, &it.BaseVersion,
+		&it.BaseHash, &it.KnownScope, &deleted, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	it.IsDir, it.Deleted = isDir != 0, deleted != 0
+	it.UpdatedAt = parseFPTime(updated)
+	return &it, nil
+}
+
+func (db *DB) UpsertFPItem(it *FPItem) error {
+	if it.KnownScope == "" {
+		it.KnownScope = "enumerated"
+	}
+	_, err := db.SQL.Exec(`INSERT INTO fp_items (`+fpItemCols+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(domain_id, item_id) DO UPDATE SET
+			parent_id=excluded.parent_id, stable_id=excluded.stable_id,
+			ref=excluded.ref, parent_ref=excluded.parent_ref,
+			name=excluded.name, is_dir=excluded.is_dir, size=excluded.size,
+			mod_time=excluded.mod_time, hash=excluded.hash,
+			hash_kind=excluded.hash_kind, mime=excluded.mime,
+			version=excluded.version, base_version=excluded.base_version,
+			base_hash=excluded.base_hash, known_scope=excluded.known_scope,
+			deleted=excluded.deleted, updated_at=excluded.updated_at`,
+		it.DomainID, it.ItemID, it.ParentID, it.StableID, it.Ref, it.ParentRef,
+		it.Name, boolInt(it.IsDir), it.Size, it.ModTime, it.Hash, it.HashKind,
+		it.Mime, it.Version, it.BaseVersion, it.BaseHash, it.KnownScope,
+		boolInt(it.Deleted), fpNow())
+	if err != nil {
+		return fmt.Errorf("cache: upsert fp item: %w", err)
+	}
+	return nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// FPItemByID returns nil, nil when absent.
+func (db *DB) FPItemByID(domainID, itemID string) (*FPItem, error) {
+	return scanFPItem(db.SQL.QueryRow(
+		`SELECT `+fpItemCols+` FROM fp_items WHERE domain_id = ? AND item_id = ?`,
+		domainID, itemID))
+}
+
+// FPItemByStableID matches the rename-proof identity first
+// (plan §3.2); empty stableID never matches.
+func (db *DB) FPItemByStableID(domainID, stableID string) (*FPItem, error) {
+	if stableID == "" {
+		return nil, nil
+	}
+	return scanFPItem(db.SQL.QueryRow(
+		`SELECT `+fpItemCols+` FROM fp_items WHERE domain_id = ? AND stable_id = ? AND deleted = 0`,
+		domainID, stableID))
+}
+
+// FPItemByRef is the fallback match for path-based identity.
+func (db *DB) FPItemByRef(domainID, ref string) (*FPItem, error) {
+	if ref == "" {
+		return nil, nil
+	}
+	return scanFPItem(db.SQL.QueryRow(
+		`SELECT `+fpItemCols+` FROM fp_items WHERE domain_id = ? AND ref = ? AND deleted = 0`,
+		domainID, ref))
+}
+
+// FPItemByStableIDAny matches including tombstones — the
+// changes endpoint needs the row to push the deletion.
+func (db *DB) FPItemByStableIDAny(domainID, stableID string) (*FPItem, error) {
+	if stableID == "" {
+		return nil, nil
+	}
+	return scanFPItem(db.SQL.QueryRow(
+		`SELECT `+fpItemCols+` FROM fp_items WHERE domain_id = ? AND stable_id = ?`,
+		domainID, stableID))
+}
+
+// FPItemByRefAny is FPItemByStableIDAny for refs.
+func (db *DB) FPItemByRefAny(domainID, ref string) (*FPItem, error) {
+	if ref == "" {
+		return nil, nil
+	}
+	return scanFPItem(db.SQL.QueryRow(
+		`SELECT `+fpItemCols+` FROM fp_items WHERE domain_id = ? AND ref = ?`,
+		domainID, ref))
+}
+
+// FPChildren returns known (non-deleted) children of a parent
+// surrogate ID ("" = root), name-ordered.
+func (db *DB) FPChildren(domainID, parentID string) ([]*FPItem, error) {
+	return db.queryFPItems(
+		`SELECT `+fpItemCols+` FROM fp_items
+		 WHERE domain_id = ? AND parent_id = ? AND deleted = 0
+		 ORDER BY is_dir DESC, name`, domainID, parentID)
+}
+
+// FPKnownItems is the working set: every known non-deleted
+// item in the domain (plan §5.3 lazy enumeration — this is
+// only what the system has already seen, never a full tree).
+func (db *DB) FPKnownItems(domainID string) ([]*FPItem, error) {
+	return db.queryFPItems(
+		`SELECT `+fpItemCols+` FROM fp_items
+		 WHERE domain_id = ? AND deleted = 0 ORDER BY parent_id, name`, domainID)
+}
+
+func (db *DB) queryFPItems(q string, args ...any) ([]*FPItem, error) {
+	rows, err := db.SQL.Query(q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("cache: query fp items: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*FPItem
+	for rows.Next() {
+		it, err := scanFPItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// --- change log ---
+
+// AppendChanges appends entries for a mount in one
+// transaction, assigning per-mount seq values, and returns
+// the new tail seq. Seq assignment is MAX(seq)+1 inside the
+// write transaction (plan §3.1).
+func (db *DB) AppendChanges(mountID string, entries []ChangeEntry) (int64, error) {
+	tx, err := db.SQL.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var tail sql.NullInt64
+	if err := tx.QueryRow(`SELECT MAX(seq) FROM change_log WHERE mount_id = ?`,
+		mountID).Scan(&tail); err != nil {
+		return 0, fmt.Errorf("cache: change log tail: %w", err)
+	}
+	seq := tail.Int64
+	now := fpNow()
+	for _, e := range entries {
+		seq++
+		if _, err := tx.Exec(`INSERT INTO change_log
+			(mount_id, seq, item_id, ref, parent_ref, stable_id, kind, name,
+			 is_dir, size, mod_time, hash, hash_kind, mime, version, origin, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			mountID, seq, e.ItemID, e.Ref, e.ParentRef, e.StableID, e.Kind,
+			e.Name, boolInt(e.IsDir), e.Size, e.ModTime, e.Hash, e.HashKind,
+			e.Mime, e.Version, originOr(e.Origin), now); err != nil {
+			return 0, fmt.Errorf("cache: append change: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+func originOr(o string) string {
+	if o == "" {
+		return "remote"
+	}
+	return o
+}
+
+// ChangesAfter returns entries with seq > afterSeq (oldest
+// first, capped at limit) plus the current tail seq.
+func (db *DB) ChangesAfter(mountID string, afterSeq int64, limit int) ([]ChangeEntry, int64, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := db.SQL.Query(`SELECT mount_id, seq, item_id, ref, parent_ref,
+		stable_id, kind, name, is_dir, size, mod_time, hash, hash_kind, mime,
+		version, origin, created_at FROM change_log
+		WHERE mount_id = ? AND seq > ? ORDER BY seq LIMIT ?`, mountID, afterSeq, limit)
+	if err != nil {
+		return nil, 0, fmt.Errorf("cache: changes after: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ChangeEntry
+	for rows.Next() {
+		var e ChangeEntry
+		var isDir int
+		var created string
+		if err := rows.Scan(&e.MountID, &e.Seq, &e.ItemID, &e.Ref, &e.ParentRef,
+			&e.StableID, &e.Kind, &e.Name, &isDir, &e.Size, &e.ModTime, &e.Hash,
+			&e.HashKind, &e.Mime, &e.Version, &e.Origin, &created); err != nil {
+			return nil, 0, err
+		}
+		e.IsDir = isDir != 0
+		e.CreatedAt = parseFPTime(created)
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	tail, err := db.ChangeLogTail(mountID)
+	return out, tail, err
+}
+
+// ChangeLogTail is the highest seq for a mount (0 = empty).
+func (db *DB) ChangeLogTail(mountID string) (int64, error) {
+	var tail sql.NullInt64
+	err := db.SQL.QueryRow(`SELECT MAX(seq) FROM change_log WHERE mount_id = ?`,
+		mountID).Scan(&tail)
+	if err != nil {
+		return 0, fmt.Errorf("cache: change log tail: %w", err)
+	}
+	return tail.Int64, nil
+}
+
+// ChangeLogFloor is the lowest retained seq (0 = empty). A
+// consumer anchored below floor-1 has missed pruned changes
+// and must fall back to full enumeration (anchor_expired).
+func (db *DB) ChangeLogFloor(mountID string) (int64, error) {
+	var floor sql.NullInt64
+	err := db.SQL.QueryRow(`SELECT MIN(seq) FROM change_log WHERE mount_id = ?`,
+		mountID).Scan(&floor)
+	if err != nil {
+		return 0, fmt.Errorf("cache: change log floor: %w", err)
+	}
+	return floor.Int64, nil
+}
+
+// ConsumerOffset returns a consumer's persisted offset
+// (0 when never registered).
+func (db *DB) ConsumerOffset(mountID, consumerID string) (int64, error) {
+	var off sql.NullInt64
+	err := db.SQL.QueryRow(`SELECT offset_seq FROM change_consumers
+		WHERE mount_id = ? AND consumer_id = ?`, mountID, consumerID).Scan(&off)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("cache: consumer offset: %w", err)
+	}
+	return off.Int64, nil
+}
+
+// SetConsumerOffset advances (never rewinds) a consumer.
+func (db *DB) SetConsumerOffset(mountID, consumerID string, seq int64) error {
+	_, err := db.SQL.Exec(`INSERT INTO change_consumers
+		(mount_id, consumer_id, offset_seq, updated_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(mount_id, consumer_id) DO UPDATE SET
+			offset_seq = MAX(offset_seq, excluded.offset_seq),
+			updated_at = excluded.updated_at`,
+		mountID, consumerID, seq, fpNow())
+	if err != nil {
+		return fmt.Errorf("cache: set consumer offset: %w", err)
+	}
+	return nil
+}
+
+// PruneChangeLog keeps seq > min(consumer offsets)-1000 and
+// at most 30 days; with no consumers it keeps the last 1000
+// (plan §3.1). Returns rows deleted.
+func (db *DB) PruneChangeLog(mountID string) (int64, error) {
+	var minOff sql.NullInt64
+	if err := db.SQL.QueryRow(`SELECT MIN(offset_seq) FROM change_consumers
+		WHERE mount_id = ?`, mountID).Scan(&minOff); err != nil {
+		return 0, fmt.Errorf("cache: prune change log: %w", err)
+	}
+	tail, err := db.ChangeLogTail(mountID)
+	if err != nil {
+		return 0, err
+	}
+	keepFrom := tail - 1000
+	if minOff.Valid && minOff.Int64-1000 < keepFrom {
+		keepFrom = minOff.Int64 - 1000
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -30).Format(time.RFC3339Nano)
+	res, err := db.SQL.Exec(`DELETE FROM change_log WHERE mount_id = ?
+		AND (seq <= ? OR created_at < ?)`, mountID, keepFrom, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("cache: prune change log: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// --- discoverer state ---
+
+func (db *DB) FeedCursor(mountID string) (string, error) {
+	var cur string
+	err := db.SQL.QueryRow(`SELECT cursor FROM change_feed_state WHERE mount_id = ?`,
+		mountID).Scan(&cur)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("cache: feed cursor: %w", err)
+	}
+	return cur, nil
+}
+
+func (db *DB) SetFeedState(mountID, cursor, lastErr string) error {
+	// Redacted here as well as at the changefeed call site:
+	// the cache layer is the one place every persisted error
+	// text passes, so no future caller can forget. Redact is
+	// idempotent. The cursor is functional, stored as-is.
+	lastErr = logredact.Redact(lastErr)
+	now := fpNow()
+	lastOK := ""
+	if lastErr == "" {
+		lastOK = now
+	}
+	_, err := db.SQL.Exec(`INSERT INTO change_feed_state
+		(mount_id, cursor, last_ok_at, last_err) VALUES (?, ?, ?, ?)
+		ON CONFLICT(mount_id) DO UPDATE SET cursor = excluded.cursor,
+			last_ok_at = CASE WHEN excluded.last_ok_at <> '' THEN excluded.last_ok_at ELSE last_ok_at END,
+			last_err = excluded.last_err`,
+		mountID, cursor, lastOK, lastErr)
+	if err != nil {
+		return fmt.Errorf("cache: set feed state: %w", err)
+	}
+	return nil
+}
+
+// --- staging tasks ---
+
+func (db *DB) InsertFPStagingTask(t *FPStagingTask) error {
+	now := fpNow()
+	if t.State == "" {
+		t.State = "running"
+	}
+	_, err := db.SQL.Exec(`INSERT INTO fp_staging
+		(task_id, domain_id, item_id, direction, staging_path, state,
+		 bytes_total, bytes_done, idempotency_key, error_code,
+		 error_message, skipped, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.TaskID, t.DomainID, t.ItemID, t.Direction, t.StagingPath, t.State,
+		t.BytesTotal, t.BytesDone, t.IdempotencyKey, t.ErrorCode,
+		logredact.Redact(t.ErrorMessage), boolInt(t.Skipped), now, now)
+	if err != nil {
+		return fmt.Errorf("cache: insert fp staging task: %w", err)
+	}
+	t.CreatedAt, t.UpdatedAt = parseFPTime(now), parseFPTime(now)
+	return nil
+}
+
+const fpStagingCols = `task_id, domain_id, item_id, direction, staging_path,
+	state, bytes_total, bytes_done, idempotency_key, error_code,
+	error_message, skipped, created_at, updated_at`
+
+func scanFPStaging(row interface{ Scan(...any) error }) (*FPStagingTask, error) {
+	var t FPStagingTask
+	var skipped int
+	var created, updated string
+	err := row.Scan(&t.TaskID, &t.DomainID, &t.ItemID, &t.Direction,
+		&t.StagingPath, &t.State, &t.BytesTotal, &t.BytesDone,
+		&t.IdempotencyKey, &t.ErrorCode, &t.ErrorMessage, &skipped,
+		&created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.Skipped = skipped != 0
+	t.CreatedAt, t.UpdatedAt = parseFPTime(created), parseFPTime(updated)
+	return &t, nil
+}
+
+// FPStagingTaskByID returns nil, nil when absent.
+func (db *DB) FPStagingTaskByID(taskID string) (*FPStagingTask, error) {
+	return scanFPStaging(db.SQL.QueryRow(
+		`SELECT `+fpStagingCols+` FROM fp_staging WHERE task_id = ?`, taskID))
+}
+
+// FPStagingTaskByIdempotencyKey returns the original task
+// for a repeated POST (plan §2.4), nil when none.
+func (db *DB) FPStagingTaskByIdempotencyKey(domainID, key string) (*FPStagingTask, error) {
+	if key == "" {
+		return nil, nil
+	}
+	return scanFPStaging(db.SQL.QueryRow(
+		`SELECT `+fpStagingCols+` FROM fp_staging
+		 WHERE domain_id = ? AND idempotency_key = ?`, domainID, key))
+}
+
+// FPRunningDownload returns the in-flight download task for
+// an item, so a second fetch joins it instead of re-downloading.
+func (db *DB) FPRunningDownload(domainID, itemID string) (*FPStagingTask, error) {
+	return scanFPStaging(db.SQL.QueryRow(
+		`SELECT `+fpStagingCols+` FROM fp_staging
+		 WHERE domain_id = ? AND item_id = ? AND direction = 'download'
+		   AND state = 'running' ORDER BY created_at LIMIT 1`, domainID, itemID))
+}
+
+func (db *DB) UpdateFPStagingTask(t *FPStagingTask) error {
+	_, err := db.SQL.Exec(`UPDATE fp_staging SET staging_path = ?, state = ?,
+		bytes_total = ?, bytes_done = ?, error_code = ?, error_message = ?,
+		skipped = ?, updated_at = ? WHERE task_id = ?`,
+		t.StagingPath, t.State, t.BytesTotal, t.BytesDone, t.ErrorCode,
+		logredact.Redact(t.ErrorMessage), boolInt(t.Skipped), fpNow(), t.TaskID)
+	if err != nil {
+		return fmt.Errorf("cache: update fp staging task: %w", err)
+	}
+	return nil
+}
+
+// SweepFPStaging marks leftover running tasks failed (daemon
+// restart) and deletes terminal rows older than 24h,
+// returning the staging paths of deleted rows for file
+// cleanup (plan §3.3).
+func (db *DB) SweepFPStaging() ([]string, error) {
+	if _, err := db.SQL.Exec(`UPDATE fp_staging SET state = 'failed',
+		error_code = 'internal', error_message = '操作中断，请重试',
+		updated_at = ? WHERE state = 'running'`, fpNow()); err != nil {
+		return nil, fmt.Errorf("cache: sweep fp staging: %w", err)
+	}
+	cutoff := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339Nano)
+	rows, err := db.SQL.Query(`SELECT staging_path FROM fp_staging
+		WHERE state <> 'running' AND updated_at < ?`, cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("cache: sweep fp staging: %w", err)
+	}
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err == nil && p != "" {
+			paths = append(paths, p)
+		}
+	}
+	_ = rows.Close()
+	if _, err := db.SQL.Exec(`DELETE FROM fp_staging
+		WHERE state <> 'running' AND updated_at < ?`, cutoff); err != nil {
+		return paths, fmt.Errorf("cache: sweep fp staging: %w", err)
+	}
+	return paths, nil
+}

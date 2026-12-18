@@ -136,6 +136,7 @@ func newWithBases(cfg storage.Config, apiBase, uploadBase string) (*Provider, er
 		AccessToken:  cfg.Token,
 		RefreshToken: cfg.Extra["refresh_token"],
 	}, refresher)
+	ts.SetOnRefreshed(cfg.OnTokenRefreshed) // WP-13 write-back
 	p := &Provider{
 		apiBase:     strings.TrimSuffix(apiBase, "/"),
 		uploadBase:  strings.TrimSuffix(uploadBase, "/"),
