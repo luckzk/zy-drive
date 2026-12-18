@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ZyDriveFileProvider.appex 的 entitlements。
+
+  背景：不开 Apple Developer Program（架构 §8.2，用户 2026-12-17 定），
+  无 provisioning profile 授权受限 entitlement。下列 key 在自签/ad-hoc
+  下是否被 AMFI 接受、扩展能否被系统发现/加载，是 M0 第一件事
+  （架构 §8.3 干净 Mac 七项验证），结论出来前全部按「待 Mac 核实」看。
+
+  待 Mac 核实：
+  - application-groups 在无 profile 时容器是否可用（不可用走阶梯②：
+    描述符/暂存改放扩展自身容器，代码已支持回退读）
+  - 是否另有 File Provider 专用 entitlement key（调研未取回确切 key，
+    不凭记忆乱加；候选 com.apple.developer.fileprovider.testing-mode
+    是开发测试用，正式包不应带，未包含）
+  - keychain-access-groups：阶梯①已定 token 放描述符文件（0600），
+    不用共享 Keychain，故未包含；若 M0 证明共享 Keychain 可用且
+    决定改回，再加 $(AppIdentifierPrefix)com.luckzk.zy-drive
+-->
+<plist version="1.0">
+<dict>
+	<!-- 扩展必须是沙箱进程 -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- App Group：描述符 + 暂存共享容器（阶梯①） -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.luckzk.zy-drive</string>
+	</array>
+	<!-- 出站网络：只连 127.0.0.1 的 daemon 回环 HTTP -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>

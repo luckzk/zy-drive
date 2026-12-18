@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ZyDriveFPHelper（命令行小助手）的 entitlements。
+
+  待 Mac 核实（M0）：
+  - 小助手是否必须沙箱：当前不声明 app-sandbox（非沙箱命令行工具），
+    Go 侧以子进程方式直接 exec。若系统要求 addDomain 调用方是
+    沙箱化的宿主 App 进程，本文件与小助手形态都要改（架构 §4.4）。
+  - application-groups 非沙箱进程声明了是否有效/是否被 AMFI 拒：
+    小助手当前不读写描述符（Go daemon 写），此 key 只是为将来
+    小助手写描述符/token 预留；M0 若证明有害则删。
+  - 是否需要 com.apple.security.network.client：小助手不联网，未声明。
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.luckzk.zy-drive</string>
+	</array>
+</dict>
+</plist>

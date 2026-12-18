@@ -1,0 +1,370 @@
+// !$*UTF8*$!
+//
+//  ZyDriveFileProvider.xcodeproj/project.pbxproj
+//
+//  手写最小工程（Linux VM 无 Xcode，未经 Xcode 验证）：
+//  两 target —— ZyDriveFileProvider（.appex 扩展）+
+//  ZyDriveFPHelper（命令行小助手），macOS 14 部署目标，
+//  Swift 语言版本 5.0（工具链要求 Swift 5.9+ / Xcode 15+）。
+//  首次在 Mac 打开可能需要修正（见 README「已知待核实」），
+//  Xcode 若提示升级工程格式，接受并把改动回填仓库。
+//  选 pbxproj 而非 XcodeGen project.yml：免得用户多装一个工具。
+//
+
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+		ED801FD89FEDD3795BDDB20C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DTO.swift; path = Shared/DTO.swift; sourceTree = "<group>"; };
+		26EC91040867BB861FEFE408 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Descriptor.swift; path = Shared/Descriptor.swift; sourceTree = "<group>"; };
+		27376C6E4066597816299D62 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DaemonClient.swift; path = Shared/DaemonClient.swift; sourceTree = "<group>"; };
+		03B6471D95DF231A852BB155 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Extension.swift; path = Extension/Extension.swift; sourceTree = "<group>"; };
+		C0C72EF5015E306F6D128384 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Enumerator.swift; path = Extension/Enumerator.swift; sourceTree = "<group>"; };
+		255783EB5E24B4D60A949B71 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Item.swift; path = Extension/Item.swift; sourceTree = "<group>"; };
+		632944EC2362E8BC9613D19F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Staging.swift; path = Extension/Staging.swift; sourceTree = "<group>"; };
+		8B1B5C94A98AA96997B8D04B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Progress.swift; path = Extension/Progress.swift; sourceTree = "<group>"; };
+		54D5000C9436E8A1F513F2B8 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = main.swift; path = Helper/main.swift; sourceTree = "<group>"; };
+		E121CF9B118E031DACD7305A = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = Extension.entitlements; path = Extension/Extension.entitlements; sourceTree = "<group>"; };
+		F1DD967DC7B39B49F533FD4B = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = Extension/Info.plist; sourceTree = "<group>"; };
+		AAD8D66D51374173C455D00E = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = Helper.entitlements; path = Helper/Helper.entitlements; sourceTree = "<group>"; };
+		86E78946F108FE9D0CECCEF1 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = Helper/Info.plist; sourceTree = "<group>"; };
+		341878E541414E4700516427 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = App.entitlements; path = App.entitlements; sourceTree = "<group>"; };
+		F760BF2FE116DD3742CC8ADB = {isa = PBXFileReference; lastKnownFileType = wrapper.app-extension; name = ZyDriveFileProvider.appex; path = ZyDriveFileProvider.appex; sourceTree = "BUILT_PRODUCTS_DIR"; };
+		50B4843306334646CD6F10DC = {isa = PBXFileReference; lastKnownFileType = compiled.mach-o.executable; name = ZyDriveFPHelper; path = ZyDriveFPHelper; sourceTree = "BUILT_PRODUCTS_DIR"; };
+		0285D5B106DB4B5E6A500B93 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = FileProvider.framework; path = System/Library/Frameworks/FileProvider.framework; sourceTree = "SDKROOT"; };
+		9D6DB8C51702DB3C396DF0F9 = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UniformTypeIdentifiers.framework; path = System/Library/Frameworks/UniformTypeIdentifiers.framework; sourceTree = "SDKROOT"; };
+		05A9842764AB7100D44BAA9E = {isa = PBXBuildFile; fileRef = ED801FD89FEDD3795BDDB20C /* DTO.swift */; };
+		B4D122E1848CA42F92634C3C = {isa = PBXBuildFile; fileRef = 26EC91040867BB861FEFE408 /* Descriptor.swift */; };
+		20726175BC0E448308FC9FE0 = {isa = PBXBuildFile; fileRef = 27376C6E4066597816299D62 /* DaemonClient.swift */; };
+		A5A0904F4C254D7501003F3F = {isa = PBXBuildFile; fileRef = 03B6471D95DF231A852BB155 /* Extension.swift */; };
+		49D21B29A2B09799C4B82429 = {isa = PBXBuildFile; fileRef = C0C72EF5015E306F6D128384 /* Enumerator.swift */; };
+		451A178C54C1BFA3EDDC365D = {isa = PBXBuildFile; fileRef = 255783EB5E24B4D60A949B71 /* Item.swift */; };
+		308283F9FC5E702CFEB02237 = {isa = PBXBuildFile; fileRef = 632944EC2362E8BC9613D19F /* Staging.swift */; };
+		AB744A8C3ECD8D6CFEF7B3C3 = {isa = PBXBuildFile; fileRef = 8B1B5C94A98AA96997B8D04B /* Progress.swift */; };
+		49573D4C5CEC435952942335 = {isa = PBXBuildFile; fileRef = ED801FD89FEDD3795BDDB20C /* DTO.swift */; };
+		63267B93090D26E216EC7F5B = {isa = PBXBuildFile; fileRef = 26EC91040867BB861FEFE408 /* Descriptor.swift */; };
+		D1584DFB604998E85FA42EEF = {isa = PBXBuildFile; fileRef = 27376C6E4066597816299D62 /* DaemonClient.swift */; };
+		F5C986FFBC1FA30AC0C61181 = {isa = PBXBuildFile; fileRef = 54D5000C9436E8A1F513F2B8 /* main.swift */; };
+		386F2DE13F1F3B3F48CE6940 = {isa = PBXBuildFile; fileRef = 0285D5B106DB4B5E6A500B93 /* FileProvider.framework */; };
+		B8F896773E3E80C12C8059D3 = {isa = PBXBuildFile; fileRef = 9D6DB8C51702DB3C396DF0F9 /* UniformTypeIdentifiers.framework */; };
+		B76C5617E7064ED873E1C259 = {isa = PBXBuildFile; fileRef = 0285D5B106DB4B5E6A500B93 /* FileProvider.framework */; };
+		95DAD0AC89EF1F52E2DEFFA0 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				05A9842764AB7100D44BAA9E,
+				B4D122E1848CA42F92634C3C,
+				20726175BC0E448308FC9FE0,
+				A5A0904F4C254D7501003F3F,
+				49D21B29A2B09799C4B82429,
+				451A178C54C1BFA3EDDC365D,
+				308283F9FC5E702CFEB02237,
+				AB744A8C3ECD8D6CFEF7B3C3,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		82F7385D4FEF2F2E8083F7F6 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				386F2DE13F1F3B3F48CE6940,
+				B8F896773E3E80C12C8059D3,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6D28937945D4D810B2D340B2 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4B25693F7406FC0876AE6246 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				49573D4C5CEC435952942335,
+				63267B93090D26E216EC7F5B,
+				D1584DFB604998E85FA42EEF,
+				F5C986FFBC1FA30AC0C61181,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6E80BBFFB1A65EA068E48907 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B76C5617E7064ED873E1C259,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9CB302E9C7F6377B351DBEAB = {
+			isa = PBXGroup;
+			children = (
+				ED801FD89FEDD3795BDDB20C,
+				26EC91040867BB861FEFE408,
+				27376C6E4066597816299D62,
+			);
+			sourceTree = "<group>";
+		};
+		D95D5C8D47B4F55A007C851E = {
+			isa = PBXGroup;
+			children = (
+				03B6471D95DF231A852BB155,
+				C0C72EF5015E306F6D128384,
+				255783EB5E24B4D60A949B71,
+				632944EC2362E8BC9613D19F,
+				8B1B5C94A98AA96997B8D04B,
+				E121CF9B118E031DACD7305A,
+				F1DD967DC7B39B49F533FD4B,
+			);
+			sourceTree = "<group>";
+		};
+		37C3F7BB8002EEE79FA63A72 = {
+			isa = PBXGroup;
+			children = (
+				54D5000C9436E8A1F513F2B8,
+				AAD8D66D51374173C455D00E,
+				86E78946F108FE9D0CECCEF1,
+			);
+			sourceTree = "<group>";
+		};
+		547D009064F7C3F13BEF3460 = {
+			isa = PBXGroup;
+			children = (
+				F760BF2FE116DD3742CC8ADB,
+				50B4843306334646CD6F10DC,
+			);
+			sourceTree = "<group>";
+		};
+		649F037DD903349A9F8F2971 = {
+			isa = PBXGroup;
+			children = (
+				0285D5B106DB4B5E6A500B93,
+				9D6DB8C51702DB3C396DF0F9,
+			);
+			sourceTree = "<group>";
+		};
+		518DA81DB9B99529C0C0AEBE = {
+			isa = PBXGroup;
+			children = (
+				9CB302E9C7F6377B351DBEAB,
+				D95D5C8D47B4F55A007C851E,
+				37C3F7BB8002EEE79FA63A72,
+				341878E541414E4700516427,
+				649F037DD903349A9F8F2971,
+				547D009064F7C3F13BEF3460,
+			);
+			sourceTree = "<group>";
+		};
+		A70FD9D345D8368B25D25C24 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				SWIFT_OPTIMIZATION_LEVEL = -Onone;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+			};
+			name = Debug;
+		};
+		5C2FA7715E692792CDC93DC0 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		4A4847AD3DEAD4E590A6A910 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A70FD9D345D8368B25D25C24,
+				5C2FA7715E692792CDC93DC0,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		70CE29FEBBD59D71E870199A = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Extension/Extension.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Extension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.luckzk.zy-drive.fileprovider;
+				PRODUCT_MODULE_NAME = ZyDriveFileProvider;
+				PRODUCT_NAME = ZyDriveFileProvider;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Debug;
+		};
+		EB895C6D878D54EF9F516502 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Extension/Extension.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Extension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.luckzk.zy-drive.fileprovider;
+				PRODUCT_MODULE_NAME = ZyDriveFileProvider;
+				PRODUCT_NAME = ZyDriveFileProvider;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Release;
+		};
+		FDA4A50F4ADCDF2B4290434C = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				70CE29FEBBD59D71E870199A,
+				EB895C6D878D54EF9F516502,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		46F2CC38C702A3F0D7638540 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Helper/Helper.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.luckzk.zy-drive.fphelper;
+				PRODUCT_NAME = ZyDriveFPHelper;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		2ED7C6A2CEAD9E91B01DA5C5 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Helper/Helper.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.luckzk.zy-drive.fphelper;
+				PRODUCT_NAME = ZyDriveFPHelper;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		A55B37EDDCEBC0C9E23F46A5 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				46F2CC38C702A3F0D7638540,
+				2ED7C6A2CEAD9E91B01DA5C5,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		3B349027366F684A61204B00 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FDA4A50F4ADCDF2B4290434C;
+			buildPhases = (
+				95DAD0AC89EF1F52E2DEFFA0,
+				82F7385D4FEF2F2E8083F7F6,
+				6D28937945D4D810B2D340B2,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ZyDriveFileProvider;
+			productName = ZyDriveFileProvider;
+			productReference = F760BF2FE116DD3742CC8ADB;
+			productType = "com.apple.product-type.app-extension";
+		};
+		800CF4F1B5C17085B019D9CC = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A55B37EDDCEBC0C9E23F46A5;
+			buildPhases = (
+				4B25693F7406FC0876AE6246,
+				6E80BBFFB1A65EA068E48907,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ZyDriveFPHelper;
+			productName = ZyDriveFPHelper;
+			productReference = 50B4843306334646CD6F10DC;
+			productType = "com.apple.product-type.tool";
+		};
+		46F86FAA6BBF9AC94A7E4595 = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					3B349027366F684A61204B00 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					800CF4F1B5C17085B019D9CC = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = 4A4847AD3DEAD4E590A6A910;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 518DA81DB9B99529C0C0AEBE;
+			productRefGroup = 547D009064F7C3F13BEF3460;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				3B349027366F684A61204B00,
+				800CF4F1B5C17085B019D9CC,
+			);
+		};
+	};
+	rootObject = 46F86FAA6BBF9AC94A7E4595;
+}

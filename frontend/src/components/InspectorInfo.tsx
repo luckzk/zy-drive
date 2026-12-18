@@ -24,7 +24,7 @@
 import { useEffect, useState } from 'react'
 import type { Caps, Mount, Node, ShareLink } from '../mygo'
 import { api, friendlyError } from '../api/client'
-import { formatSize, formatTime, mimeLabel, providerLabel } from '../lib/format'
+import { formatSize, formatTime, hasValidTime, mimeLabel, providerLabel } from '../lib/format'
 import { storageClassLabel } from '../lib/storageClass'
 
 // "支持的能力"只列本页确实有对应区块/操作的能力
@@ -106,7 +106,7 @@ export function InspectorBasicInfo({ node, mount }: { node: Node; mount: Mount |
           <span className="k">修改时间</span>
           <span className="v">{formatTime(node.modTime)}</span>
         </div>
-        {node.createdAt && (
+        {hasValidTime(node.createdAt) && (
           <div className="insp-kv">
             <span className="k">创建时间</span>
             <span className="v">{formatTime(node.createdAt)}</span>

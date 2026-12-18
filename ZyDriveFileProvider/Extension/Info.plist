@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ZyDriveFileProvider.appex 的 Info.plist。
+  bundle id 由工程 PRODUCT_BUNDLE_IDENTIFIER 注入：
+  com.luckzk.zy-drive.fileprovider
+
+  待 Mac 核实：
+  - NSExtensionFileProviderDocumentGroup 是否为复制型扩展所需
+    （旧文档型扩展的键；复制型可能不需要，留着若有害再删）
+  - 是否需要声明缩略图/自定义动作相关键（第一版不做自定义动作，
+    缩略图走 fetchThumbnails 回调，计划 WP-16）
+  - LSMinimumSystemVersion 与工程部署目标 14.0 一致即可，
+    此处不重复写，靠工程设置注入；若 appex 要求显式写再补
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>ZyDrive File Provider</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSExtension</key>
+	<dict>
+		<!-- 复制型 File Provider 扩展点（无 UI） -->
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.fileprovider-nonui</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>$(PRODUCT_MODULE_NAME).ZyDriveFileProviderExtension</string>
+		<key>NSExtensionFileProviderDocumentGroup</key>
+		<string>group.com.luckzk.zy-drive</string>
+		<!-- 必需：缺此键 fileproviderctl dump 显示
+		     supports enumeration: 0，domain 注册后
+		     user-disabled 且 Finder 边栏无条目
+		     （2026-12-17 编译机实测） -->
+		<key>NSExtensionFileProviderSupportsEnumeration</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

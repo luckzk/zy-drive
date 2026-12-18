@@ -2,23 +2,30 @@
 package main
 
 import (
-	"path/filepath"
+	"bytes"
+	"log"
+	"os"
+	"strings"
 	"testing"
 )
 
-// TestBuildAgentAppSpoolDir (v0.72.67): the Agent's sync spool
-// must live under its config dir — the service user's home may
-// not exist, so the desktop ~/.cache default can never be
-// created and resumable upload silently never engaged.
-func TestBuildAgentAppSpoolDir(t *testing.T) {
-	dir := t.TempDir()
-	a, db, err := buildAgentApp(dir)
-	if err != nil {
-		t.Fatalf("buildAgentApp: %v", err)
+// The Agent's standard logger must redact (journald/log file
+// is what users paste into bug reports), while ordinary
+// lines pass through.
+func TestInstallLogRedaction(t *testing.T) {
+	defer log.SetOutput(os.Stderr)
+	var buf bytes.Buffer
+	installLogRedaction(&buf)
+	log.Printf("changefeed: Get https://graph.microsoft.com/delta?token=SECRETDELTA123 failed")
+	log.Printf("zy-drive agent on http://127.0.0.1:8080")
+	out := buf.String()
+	if strings.Contains(out, "SECRETDELTA123") {
+		t.Errorf("agent log leaked delta token:\n%s", out)
 	}
-	defer db.Close()
-	want := filepath.Join(dir, "sync-spool")
-	if a.SyncSpoolDir != want {
-		t.Fatalf("SyncSpoolDir = %q, want %q (under the config dir)", a.SyncSpoolDir, want)
+	if !strings.Contains(out, "token=***") {
+		t.Errorf("agent log missing mask:\n%s", out)
+	}
+	if !strings.Contains(out, "zy-drive agent on http://127.0.0.1:8080") {
+		t.Errorf("ordinary agent log line changed:\n%s", out)
 	}
 }

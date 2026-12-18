@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ZyDriveFPHelper 的 Info.plist（参考/备用）。
+
+  命令行工具默认不带 Info.plist bundle；本文件供两种情况使用：
+  1. M0 证明小助手需要 bundle 身份（如 addDomain 要求调用方有
+     bundle id）时，用链接器 -sectcreate __TEXT __info_plist
+     把它嵌进二进制，或把小助手改成 .app 形态。
+  2. 签名时核对 bundle id：com.luckzk.zy-drive.fphelper。
+  当前工程 Helper target 未引用本文件（INFOPLIST_FILE 未设），
+  待 Mac 核实需要哪种形态后再接线。
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.luckzk.zy-drive.fphelper</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ZyDriveFPHelper</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSBackgroundOnly</key>
+	<true/>
+</dict>
+</plist>

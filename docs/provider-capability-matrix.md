@@ -135,6 +135,7 @@ v0.61.0）10 家全接：预览代理的 Range 请求与 mpv 播放器拖进度�
 | 功能点 | OneDrive | Google Drive | Dropbox | S3/R2 | Drime | Box | pCloud | MEGA | 天翼云盘 | 本地 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | FUSE 挂载 P0（SupportsMount） | ✓ | ✓ | ✓ | ✗ 开关隐藏（不是置灰） | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏（FUSE P0 仅 Google Drive/Dropbox/OneDrive 三家） | ✗ 不挂载 |
+| Finder 挂载 File Provider（SupportsFileProvider，v0.73.0） | ✓（delta 30s 轮询+kick；eTag If-Match 条件写 ≤4MiB，大文件 Stat+sha1 兜底） | ✓（changes 30s 轮询+kick；无真实条件写，Stat+md5 兜底；原生文档只读；共享盘不做） | ✓ P1（list_folder cursor + longpoll 唤醒，秒级；rev 条件写 WriteMode.update+strict_conflict 全尺寸；content_hash 哈希跳过；路径大小写不敏感、同名拒绝；删除进已删除文件 30 天、无回收站列表） | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 开关隐藏 | ✗ 不挂载 |
 | 同步角色（源 / 目标 / 双向） | 三个方向全开（copy / mirror / bidirectional；代码无按提供商的方向限制） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 三个方向全开（copy/mirror/bidirectional；无按提供商的方向限制；删除进回收站，与引擎通用规则一致） | 三个方向全开，但**仅本机执行**（Agent 端选本地文件夹提示/置灰） |
 | 同步冲突规则 | 云 vs 云可由用户显式选“保留较新”；任一边是本地文件夹时一律保留双方、绝不按 mtime 自动判（`internal/sync/conflict.go`） | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左 | 同左（本地参与时无“保留较新”选项） |
 | 同步删除 | 默认关（全局 `sync.delete_default` + 每任务可单独开）；安全闸 >20 个或 >10% 触发三选一（恰好等于不触发）；Agent 定时任务只跑非删除部分并记“删除已暂挂” | 同左 | 同左 | 同左（另见表 B 删除行：S3 删除本身是永久的） | 同左 | 同左 | 同左 | 同左 | 同左（删除本身进回收站） | 同左（本地删除本身是永久的） |
