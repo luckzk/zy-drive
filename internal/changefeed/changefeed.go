@@ -183,6 +183,11 @@ type Feed struct {
 	// NameFor resolves a mount's display name and kind
 	// for poll logs (optional).
 	NameFor func(mountID string) (name, kind string)
+	// OnEntries, when set, receives each batch of change
+	// entries as it lands in the log (remote rounds and
+	// RecordLocal alike) — the directory-cache invalidation
+	// hook. Called synchronously; keep it cheap.
+	OnEntries func(mountID string, entries []cache.ChangeEntry)
 
 	statsOnce sync.Once
 	statsBook *statsBook
@@ -348,6 +353,28 @@ func (f *Feed) workerFor(mountID string) *worker {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.workers[mountID]
+}
+
+// Busy reports whether any delta round (either lane) is
+// in flight or queued — background directory prefetch
+// yields to it so prefetch never competes with the
+// incremental/baseline budget.
+func (f *Feed) Busy() bool {
+	return (f.incGate != nil && f.incGate.busy()) ||
+		(f.baseGate != nil && f.baseGate.busy())
+}
+
+// BackingOff reports whether a mount's discoverer is in
+// error backoff (429 above all): prefetch for that mount
+// pauses too.
+func (f *Feed) BackingOff(mountID string) bool {
+	w := f.workerFor(mountID)
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return time.Now().Before(w.backoffUntil)
 }
 
 // Running reports whether a discoverer is active.
@@ -637,6 +664,9 @@ func (f *Feed) roundPaged(ctx context.Context, mountID string, ls *lease) (round
 			if err != nil {
 				return st, err
 			}
+			if f.OnEntries != nil {
+				f.OnEntries(mountID, entries)
+			}
 			if f.OnChanges != nil {
 				f.OnChanges(mountID, tail)
 			}
@@ -730,6 +760,9 @@ func (f *Feed) RecordLocal(mountID string, e cache.ChangeEntry) (int64, error) {
 		e.Origin = "fp"
 	}
 	tail, err := f.DB.AppendChanges(mountID, []cache.ChangeEntry{e})
+	if err == nil && f.OnEntries != nil {
+		f.OnEntries(mountID, []cache.ChangeEntry{e})
+	}
 	if err == nil && f.OnChanges != nil {
 		f.OnChanges(mountID, tail)
 	}

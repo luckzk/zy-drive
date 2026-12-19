@@ -36,7 +36,11 @@ func (p *Provider) UploadConditional(ctx context.Context, ref string, r io.Reade
 	if size < 0 || size > simpleUploadLimit {
 		return domain.Node{}, storage.ErrNotImplemented
 	}
-	id, err := p.resolve(ctx, ref)
+	// resolveLive, not resolve: a stale path->ID cache entry
+	// for a remotely deleted file must answer not-found
+	// (fileops conflict-copies), not PUT content onto the
+	// recycle-bin item (2026-12-19 audit).
+	id, err := p.resolveLive(ctx, "UploadConditional", ref)
 	if err != nil {
 		return domain.Node{}, err
 	}

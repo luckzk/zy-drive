@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,6 +77,29 @@ type Server struct {
 	ln    net.Listener
 	sems  sync.Map // domainID -> *domainSems
 	tasks sync.Map // taskID -> context.CancelFunc
+
+	// Directory-metadata cache + prefetch (dircache.go,
+	// prefetch.go).
+	prefetch   *prefetcher
+	cacheStat  cacheStats
+	refreshMu  sync.Mutex
+	refreshing map[string]chan struct{}
+	activityMu sync.Mutex
+	activityAt time.Time
+}
+
+// touchActivity records Finder enumeration activity; the
+// prefetch power policy reads it for deep idle.
+func (s *Server) touchActivity() {
+	s.activityMu.Lock()
+	s.activityAt = time.Now()
+	s.activityMu.Unlock()
+}
+
+func (s *Server) lastActivity() time.Time {
+	s.activityMu.Lock()
+	defer s.activityMu.Unlock()
+	return s.activityAt
 }
 
 type domainSems struct {
@@ -108,6 +130,16 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/fp/v1/", s.handle)
 	s.http = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = s.http.Serve(ln) }()
+	// Directory-cache invalidation rides the change feed
+	// unless the caller wired its own hook.
+	if s.deps.Feed != nil && s.deps.Feed.OnEntries == nil {
+		s.deps.Feed.OnEntries = s.InvalidateForChanges
+	}
+	// Startup counts as activity so the initial BFS warm-up
+	// gets its window before deep idle pauses it.
+	s.touchActivity()
+	s.prefetch = newPrefetcher(s)
+	s.prefetch.start()
 	return nil
 }
 
@@ -121,6 +153,9 @@ func (s *Server) Port() int {
 
 // Close stops the server and cancels running tasks.
 func (s *Server) Close() {
+	if s.prefetch != nil {
+		s.prefetch.stop()
+	}
 	s.tasks.Range(func(_, v any) bool {
 		v.(context.CancelFunc)()
 		return true
@@ -205,6 +240,12 @@ func mapProviderError(err error, mountName string) *apiError {
 	switch {
 	case fileops.IsNotFound(err):
 		return errNotFound
+	case strings.Contains(msg, "不允许的字符") || strings.Contains(msg, "路径太长"):
+		// Provider-side name/path rejection that slipped
+		// past ValidateName (OneDrive checkPath on a deep
+		// existing-file save): invalid_name, never
+		// internal (2026-12-19 audit).
+		return errInvalidName("文件名或路径不被该网盘接受，请改短或改名后重试")
 	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized") ||
 		strings.Contains(msg, "invalid_grant") || strings.Contains(msg, "授权已过期") ||
 		strings.Contains(msg, "重新授权") || strings.Contains(msg, "未能加载") ||
@@ -471,7 +512,15 @@ func (s *Server) handleRoot(w http.ResponseWriter, rc *requestCtx) *apiError {
 // and upserts its fp_items row, preserving base_version /
 // base_hash / known_scope of an existing row.
 func (s *Server) ensureItem(dom *cache.FPDomain, node domain.Node, parentID, parentRef string) (*cache.FPItem, error) {
-	existing, err := s.deps.DB.FPItemByStableID(dom.DomainID, node.StableID)
+	// Stable-ID match includes tombstones: the same file
+	// reappearing (trash restore, move upsert after its
+	// delete-old tombstone) must resurrect its surrogate ID,
+	// not mint a second row carrying the same stable ID —
+	// later changes lookups by stable ID would then pick a
+	// row arbitrarily. The ref fallback below stays
+	// live-only: a different file recreated at the same
+	// path must not inherit the old file's base version.
+	existing, err := s.deps.DB.FPItemByStableIDAny(dom.DomainID, node.StableID)
 	if err != nil {
 		return nil, err
 	}
@@ -568,13 +617,24 @@ func (s *Server) resolveParent(rc *requestCtx, parentID string) (ref string, ite
 	return it.Ref, it, nil
 }
 
+// handleChildren enumerates one folder. A cached listing
+// (fp_dir_cache) is served immediately — fresh, or stale
+// with a top-priority background refresh queued
+// (stale-while-revalidate) — so opening a folder never
+// waits for the provider API once it has been seen or
+// prefetched. Only a never-cached folder lists
+// synchronously. Either way the folder's subfolders queue
+// for prefetch, warming the next level.
 func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
+	started := time.Now()
+	s.touchActivity()
 	parentID := r.URL.Query().Get("parentId")
 	pageToken := r.URL.Query().Get("pageToken")
 	parentRef, parentItem, aerr := s.resolveParent(rc, parentID)
 	if aerr != nil {
 		return aerr
 	}
+	_ = parentItem
 	offset := 0
 	if pageToken != "" {
 		tok, err := decodePageToken(pageToken)
@@ -583,26 +643,37 @@ func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *h
 		}
 		offset = tok.Offset
 	}
-	nodes, err := s.ops.List(ctx, rc.domain.MountID, parentRef)
-	if err != nil {
-		return mapProviderError(err, rc.mount.DisplayName)
-	}
-	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].IsDir != nodes[j].IsDir {
-			return nodes[i].IsDir
+	normParent := cache.NormalizeFPParentID(rc.domain.DomainID, parentID)
+	var items []Item
+	cached := false
+	if row, _ := s.deps.DB.FPDirCacheGet(rc.domain.DomainID, normParent); row != nil {
+		kids, err := s.deps.DB.FPChildren(rc.domain.DomainID, normParent)
+		if err == nil {
+			cached = true
+			items = childrenDTOs(kids)
+			if row.Stale || time.Since(row.CachedAt) >= DirCacheTTL {
+				// The user is looking at this folder: its
+				// refresh jumps every queue.
+				s.enqueuePrefetch(rc.domain, normParent, prioUser,
+					s.depthOf(rc.domain.DomainID, normParent))
+				s.logEnum(rc.domain, normParent, "stale", len(items), time.Since(started))
+			} else {
+				s.logEnum(rc.domain, normParent, "hit", len(items), time.Since(started))
+			}
+			s.enqueueChildren(rc.domain, kids, prioChildren,
+				s.depthOf(rc.domain.DomainID, normParent))
 		}
-		return nodes[i].Name < nodes[j].Name
-	})
-	taken := map[string]int{}
-	items := make([]Item, 0, len(nodes))
-	for _, n := range nodes {
-		it, err := s.ensureItem(rc.domain, n, parentID, parentRef)
+	}
+	if !cached {
+		kids, err := s.refreshDir(ctx, rc.domain, normParent, parentRef)
 		if err != nil {
-			return errInternal
+			return mapProviderError(err, rc.mount.DisplayName)
 		}
-		items = append(items, itemDTO(it, displayNameFor(it, taken)))
+		items = childrenDTOs(kids)
+		s.logEnum(rc.domain, normParent, "miss", len(items), time.Since(started))
+		s.enqueueChildren(rc.domain, kids, prioChildren,
+			s.depthOf(rc.domain.DomainID, normParent))
 	}
-	_ = parentItem
 	const pageSize = 200
 	next := ""
 	end := offset + pageSize
@@ -620,7 +691,7 @@ func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *h
 		offset = len(items)
 	}
 	s.writeJSON(w, map[string]any{
-		"items": items[offset:end], "nextPageToken": next, "cached": false,
+		"items": items[offset:end], "nextPageToken": next, "cached": cached,
 	})
 	return nil
 }
@@ -636,6 +707,107 @@ func (s *Server) handleItem(w http.ResponseWriter, r *http.Request, rc *requestC
 	}
 	s.writeJSON(w, itemDTO(it, ""))
 	return nil
+}
+
+// translateRefPrefix rewrites ref's oldRef prefix to
+// newRef (exact or segment-boundary prefix), returning ref
+// unchanged when it does not sit under oldRef.
+func translateRefPrefix(ref, oldRef, newRef string) string {
+	if ref == oldRef {
+		return newRef
+	}
+	if strings.HasPrefix(ref, oldRef+"/") {
+		return newRef + ref[len(oldRef):]
+	}
+	return ref
+}
+
+// rewriteDescendantRefs moves known descendants' stored
+// refs/parent refs from a renamed/moved folder's old ref
+// prefix to its new one. Path-ref drives (Dropbox, and
+// OneDrive despite IDBased=true) need this immediately: a
+// materialised child edited in an app uploads by surrogate
+// ID before any re-enumeration or delta round would heal
+// it, and a stale path makes the save fail, conflict-copy
+// into (resurrecting) the old folder, or delete report
+// idempotent success against a file that still exists.
+// ID-ref drives (Google Drive) never prefix-match — child
+// refs are file IDs and parent refs the folder's unchanged
+// ID — so this is a no-op there and needs no IDBased gate
+// (the gate is what left OneDrive children stale,
+// 2026-12-19 audit).
+func (s *Server) rewriteDescendantRefs(domainID, excludeItemID, oldRef, newRef string) {
+	if oldRef == "" || newRef == "" || oldRef == newRef {
+		return
+	}
+	known, err := s.deps.DB.FPKnownItems(domainID)
+	if err != nil {
+		return
+	}
+	for _, child := range known {
+		if child.ItemID == excludeItemID {
+			continue
+		}
+		ref := translateRefPrefix(child.Ref, oldRef, newRef)
+		parentRef := translateRefPrefix(child.ParentRef, oldRef, newRef)
+		if ref == child.Ref && parentRef == child.ParentRef {
+			continue
+		}
+		child.Ref, child.ParentRef = ref, parentRef
+		_ = s.deps.DB.UpsertFPItem(child)
+	}
+}
+
+// findKnownParent locates a change entry's parent folder
+// in known scope. The entry's parent ref is a display
+// path; on ID-ref drives (Google Drive) the parent row's
+// ref is its file ID, so a ref lookup alone misses a
+// folder Finder has enumerated and the moved item kept
+// reporting its old parent (2026-12-19 audit). Fall back
+// to matching the display path rebuilt from known rows'
+// parent chains; ambiguous (same-name sibling folders)
+// returns nil rather than guessing.
+func (s *Server) findKnownParent(domainID, parentRef string) *cache.FPItem {
+	if parent, _ := s.deps.DB.FPItemByRefAny(domainID, parentRef); parent != nil {
+		return parent
+	}
+	known, err := s.deps.DB.FPKnownItems(domainID)
+	if err != nil {
+		return nil
+	}
+	byID := map[string]*cache.FPItem{}
+	for _, it := range known {
+		byID[it.ItemID] = it
+	}
+	displayPath := func(it *cache.FPItem) (string, bool) {
+		var parts []string
+		seen := map[string]bool{}
+		for cur := it; cur != nil; {
+			if seen[cur.ItemID] {
+				return "", false
+			}
+			seen[cur.ItemID] = true
+			parts = append([]string{cur.Name}, parts...)
+			if cur.ParentID == "" || cur.ParentID == RootID(domainID) {
+				return strings.Join(parts, "/"), true
+			}
+			cur = byID[cur.ParentID]
+		}
+		return "", false // parent outside known scope
+	}
+	var found *cache.FPItem
+	for _, it := range known {
+		if !it.IsDir {
+			continue
+		}
+		if display, ok := displayPath(it); ok && display == parentRef {
+			if found != nil {
+				return nil // ambiguous same-name folders
+			}
+			found = it
+		}
+	}
+	return found
 }
 
 func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
@@ -673,10 +845,27 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *reque
 	// advance the anchor (lazy enumeration, plan §5.3).
 	seen := map[string]Item{}
 	var order []string
+	// Folder renames applied in this batch (old ref prefix
+	// -> new): a later delete entry still naming the old
+	// path (Dropbox delete-old, or a child deleted inside a
+	// remotely renamed folder) is translated through them
+	// so it still finds the row the rewrite just moved.
+	var rewrites [][2]string
 	for _, e := range entries {
 		it, err := s.deps.DB.FPItemByStableIDAny(rc.domain.DomainID, e.StableID)
 		if err == nil && it == nil {
 			it, _ = s.deps.DB.FPItemByRefAny(rc.domain.DomainID, e.Ref)
+		}
+		if it == nil && e.Kind == "delete" {
+			for _, rw := range rewrites {
+				translated := translateRefPrefix(e.Ref, rw[0], rw[1])
+				if translated == e.Ref {
+					continue
+				}
+				if it, _ = s.deps.DB.FPItemByRefAny(rc.domain.DomainID, translated); it != nil {
+					break
+				}
+			}
 		}
 		if it == nil {
 			continue // outside known scope
@@ -692,7 +881,31 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *reque
 			seen[it.ItemID] = dto
 			continue
 		}
+		// Replaced file: the ref now belongs to a different
+		// stable ID (remote delete + recreate at the same
+		// path). Mint a fresh surrogate instead of
+		// resurrecting the old row with its stale base
+		// version/hash (2026-12-19 audit).
+		if e.StableID != "" && it.StableID != "" && it.StableID != e.StableID {
+			if !it.Deleted {
+				it.Deleted = true
+				_ = s.deps.DB.UpsertFPItem(it)
+				dto := itemDTO(it, "")
+				dto.Deleted = true
+				if _, ok := seen[it.ItemID]; !ok {
+					order = append(order, it.ItemID)
+				}
+				seen[it.ItemID] = dto
+			}
+			it = &cache.FPItem{DomainID: rc.domain.DomainID, ItemID: newID(),
+				ParentID: RootID(rc.domain.DomainID),
+				StableID: e.StableID, IsDir: e.IsDir, KnownScope: "enumerated"}
+		}
+		if it.StableID == "" {
+			it.StableID = e.StableID
+		}
 		// Upsert: refresh stored fields, keep base_* intact.
+		oldRef, wasDir := it.Ref, it.IsDir || e.IsDir
 		it.Name, it.Size, it.Hash, it.HashKind = e.Name, e.Size, e.Hash, e.HashKind
 		it.Mime, it.Version, it.ModTime = e.Mime, e.Version, e.ModTime
 		if e.Ref != "" {
@@ -706,8 +919,15 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *reque
 			it.ParentRef = e.ParentRef
 			if e.ParentRef == "" {
 				it.ParentID = RootID(rc.domain.DomainID)
-			} else if parent, _ := s.deps.DB.FPItemByRefAny(rc.domain.DomainID, e.ParentRef); parent != nil {
+			} else if parent := s.findKnownParent(rc.domain.DomainID, e.ParentRef); parent != nil {
 				it.ParentID = parent.ItemID
+				if parent.Ref != "" {
+					// Store the parent's own ref shape
+					// (file ID on Google Drive, path
+					// elsewhere), not the entry's
+					// display path.
+					it.ParentRef = parent.Ref
+				}
 			}
 			// Parent folder not in known scope: keep the old
 			// ParentID; enumeration of the new parent will
@@ -715,6 +935,18 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *reque
 		}
 		it.Deleted = false
 		_ = s.deps.DB.UpsertFPItem(it)
+		// Remote folder rename/move: Graph/Drive delta
+		// reports the folder, not each descendant, so known
+		// descendants' path refs must follow here or a
+		// materialised child saves/downloads/deletes by the
+		// stale path (OneDrive refs are display paths
+		// despite IDBased=true; Drive ID refs never
+		// prefix-match, so this is a no-op there —
+		// 2026-12-19 audit).
+		if wasDir && oldRef != "" && it.Ref != "" && oldRef != it.Ref {
+			s.rewriteDescendantRefs(rc.domain.DomainID, it.ItemID, oldRef, it.Ref)
+			rewrites = append(rewrites, [2]string{oldRef, it.Ref})
+		}
 		if _, ok := seen[it.ItemID]; !ok {
 			order = append(order, it.ItemID)
 		}
@@ -978,7 +1210,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 	}
 
 	var it *cache.FPItem
-	var ref, parentID, name string
+	var ref, parentID, parentRef, name string
 	if body.ID != "" {
 		var err error
 		it, err = s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
@@ -996,20 +1228,24 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 		// overwriting (real-account test 2026-12-17). The
 		// ID-rooted "<parentID>/name" shape resolves in both
 		// Drive and OneDrive drivers.
-		ref, parentID, name = joinRef(it.ParentRef, it.Name), it.ParentID, it.Name
+		ref, parentID, parentRef, name = joinRef(it.ParentRef, it.Name), it.ParentID, it.ParentRef, it.Name
 	} else {
 		// New file under a parent.
 		if err := fileops.ValidateName(rc.mount.Caps, body.Name); err != nil {
 			return mapProviderError(err, rc.mount.DisplayName)
 		}
-		parentRef, _, aerr := s.resolveParent(rc, body.ParentID)
+		resolvedRef, _, aerr := s.resolveParent(rc, body.ParentID)
 		if aerr != nil {
 			return aerr
+		}
+		parentRef = resolvedRef
+		if err := fileops.ValidatePathLen(rc.mount.Caps, joinRef(parentRef, body.Name)); err != nil {
+			return mapProviderError(err, rc.mount.DisplayName)
 		}
 		// Same-name create is rejected on every drive in FP
 		// (user decision for Google Drive, plan §8.2; Finder
 		// semantics elsewhere already forbid it).
-		if aerr := s.checkSameName(r.Context(), rc, parentRef, body.Name, ""); aerr != nil {
+		if aerr := s.checkSameName(r.Context(), rc, parentRef, body.Name, "", ""); aerr != nil {
 			return aerr
 		}
 		ref = joinRef(parentRef, body.Name)
@@ -1032,13 +1268,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.tasks.Store(task.TaskID, cancel)
-	go s.runUpload(ctx, rc, it, ref, parentID, name, abs, body, task)
+	go s.runUpload(ctx, rc, it, ref, parentID, parentRef, name, abs, body, task)
 	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: body.Size})
 	return nil
 }
 
 func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem,
-	ref, parentID, name, abs string, body uploadBody, task *cache.FPStagingTask) {
+	ref, parentID, parentRef, name, abs string, body uploadBody, task *cache.FPStagingTask) {
 	defer s.tasks.Delete(task.TaskID)
 	defer func() { _ = os.Remove(abs) }()
 	opts := fileops.UploadOpts{
@@ -1069,7 +1305,14 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	if node.Name == "" {
 		node.Name = name
 	}
-	parentRef, _, _ := s.resolveParent(rc, parentID)
+	// parentRef is the one the upload actually targeted,
+	// captured in handleUpload — never re-derived from
+	// parentID here: after a remote move into a folder
+	// Finder has not enumerated, ParentID still points at
+	// the old folder while ParentRef already names the new
+	// one, and re-resolving would write the old parent ref
+	// back, sending the next save to the old path (a
+	// conflict copy resurrecting it on path-based drives).
 	stored, err := s.ensureItem(rc.domain, node, parentID, parentRef)
 	if err == nil {
 		stored.BaseVersion = node.Version
@@ -1092,15 +1335,20 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 }
 
 // checkSameName lists the parent and rejects an existing
-// same-name sibling (case-insensitive). excludeStableID
-// exempts the item being renamed.
-func (s *Server) checkSameName(ctx context.Context, rc *requestCtx, parentRef, name, excludeStableID string) *apiError {
+// same-name sibling (case-insensitive). The item being
+// renamed is exempted by stable ID, falling back to its
+// ref (path identity) when the stored row has no stable ID
+// — otherwise a case-only rename reports the item as its
+// own same-name sibling.
+func (s *Server) checkSameName(ctx context.Context, rc *requestCtx, parentRef, name, excludeStableID, excludeRef string) *apiError {
 	nodes, err := s.ops.List(ctx, rc.domain.MountID, parentRef)
 	if err != nil {
 		return mapProviderError(err, rc.mount.DisplayName)
 	}
 	for _, n := range nodes {
-		if strings.EqualFold(n.Name, name) && n.StableID != excludeStableID {
+		self := (excludeStableID != "" && n.StableID == excludeStableID) ||
+			(excludeRef != "" && n.Ref == excludeRef)
+		if strings.EqualFold(n.Name, name) && !self {
 			if rc.mount.Provider == domain.ProviderDrive {
 				return errAlreadyExists("已有同名文件，Google Drive 挂载里不能新建同名文件，请换个名字")
 			}
@@ -1134,6 +1382,9 @@ func (s *Server) handleMkdir(ctx context.Context, w http.ResponseWriter, r *http
 	parentRef, _, aerr := s.resolveParent(rc, body.ParentID)
 	if aerr != nil {
 		return aerr
+	}
+	if err := fileops.ValidatePathLen(rc.mount.Caps, joinRef(parentRef, body.Name)); err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
 	}
 	// Result-idempotent: existing same-name folder returns
 	// the existing item; same-name file conflicts (plan §2.5).
@@ -1217,12 +1468,34 @@ func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *htt
 	if aerr != nil {
 		return aerr
 	}
+	if err := fileops.ValidatePathLen(rc.mount.Caps, joinRef(newParentRef, newName)); err != nil {
+		return mapProviderError(err, rc.mount.DisplayName)
+	}
+	// Heal a no-stable-ID row (mkdir Stat-failure fallback)
+	// before the same-name check: its stored ref is the
+	// create ref, which on ID-ref drives (Google Drive)
+	// never equals the listed node's ID ref, so a case-only
+	// rename reported the item as its own same-name sibling
+	// (2026-12-19 audit). The pre-heal ref is kept for the
+	// descendant rewrite below: children may still carry
+	// parent refs built from it.
+	oldRefs := []string{it.Ref}
+	if it.StableID == "" {
+		if node, serr := s.ops.Stat(ctx, rc.domain.MountID, it.Ref); serr == nil {
+			if node.Ref != "" && node.Ref != it.Ref {
+				oldRefs = append(oldRefs, node.Ref)
+				it.Ref = node.Ref
+			}
+			it.StableID = node.StableID
+		}
+	}
 	if newName != it.Name || newParentID != it.ParentID {
-		if aerr := s.checkSameName(ctx, rc, newParentRef, newName, it.StableID); aerr != nil {
+		if aerr := s.checkSameName(ctx, rc, newParentRef, newName, it.StableID, it.Ref); aerr != nil {
 			return aerr
 		}
 	}
 	dstRef := joinRef(newParentRef, newName)
+	pathShapedRef := it.Ref == joinRef(it.ParentRef, it.Name)
 	if dstRef != it.Ref {
 		if err := s.ops.Rename(ctx, rc.domain.MountID, it.Ref, dstRef); err != nil {
 			return mapProviderError(err, rc.mount.DisplayName)
@@ -1243,8 +1516,25 @@ func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *htt
 			it.StableID = node.StableID
 		}
 		it.Version, it.Hash, it.HashKind = node.Version, node.Hash, node.HashKind
-	} else if !rc.mount.Caps.IDBased {
+	} else if pathShapedRef {
+		// Stat failed but the ref is path-shaped (Dropbox,
+		// OneDrive, or a create-ref fallback row): dstRef
+		// is the new ref. ID-shaped refs keep the old ID,
+		// which a rename does not change.
 		it.Ref = dstRef
+	}
+	// Renaming/moving a folder changes every descendant's
+	// path on path-ref drives (Dropbox; OneDrive despite
+	// IDBased=true): known descendants follow now, before
+	// a materialised child saves by surrogate ID. The
+	// delta feed's delete-old/upsert-new entries for
+	// descendants stay harmless: handleChanges translates
+	// delete-old refs through the batch's rewrites, and
+	// upsert-new matches by stable ID.
+	if it.IsDir {
+		for _, oldRef := range oldRefs {
+			s.rewriteDescendantRefs(rc.domain.DomainID, it.ItemID, oldRef, it.Ref)
+		}
 	}
 	_ = s.deps.DB.UpsertFPItem(it)
 	if s.deps.Feed != nil {
@@ -1274,6 +1564,17 @@ func (s *Server) handleDelete(ctx context.Context, w http.ResponseWriter, r *htt
 	if it.Deleted {
 		s.writeJSON(w, map[string]any{"ok": true}) // result-idempotent
 		return nil
+	}
+	// Heal a no-stable-ID row before tombstoning it, or a
+	// trash restore reappearing with its stable ID mints a
+	// second surrogate identity (2026-12-19 audit).
+	if it.StableID == "" {
+		if node, serr := s.ops.Stat(ctx, rc.domain.MountID, it.Ref); serr == nil {
+			it.StableID = node.StableID
+			if node.Ref != "" {
+				it.Ref = node.Ref
+			}
+		}
 	}
 	if err := s.ops.Delete(ctx, rc.domain.MountID, it.Ref); err != nil {
 		if !fileops.IsNotFound(err) {

@@ -118,6 +118,13 @@ func (g *gate) waiting() int {
 	return len(g.waiters)
 }
 
+// busy reports rounds in flight or queued in this lane.
+func (g *gate) busy() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inFlight > 0 || len(g.waiters) > 0
+}
+
 // yield releases the slot to queued waiters and requeues
 // at normal priority, so a long paging burst interleaves
 // with other mounts instead of starving them. With nobody

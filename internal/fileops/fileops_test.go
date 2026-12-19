@@ -103,3 +103,24 @@ func TestHashFileContentHash(t *testing.T) {
 		t.Fatal("unknown hash kind must error")
 	}
 }
+
+// Dropbox answers a missing path with 409 path/not_found
+// (move: from_lookup/not_found); that shape must classify
+// as not-found, or fpapi maps the 409 to already_exists.
+func TestIsNotFoundDropboxShape(t *testing.T) {
+	for _, msg := range []string{
+		"dropbox api 409: path/not_found/",
+		"dropbox api 409: from_lookup/not_found/",
+	} {
+		if !IsNotFound(errString(msg)) {
+			t.Errorf("IsNotFound(%q) = false, want true", msg)
+		}
+	}
+	if IsNotFound(errString("dropbox api 409: path/conflict/file/")) {
+		t.Error("path/conflict must not classify as not-found")
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }

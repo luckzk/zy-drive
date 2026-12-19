@@ -61,6 +61,12 @@ type FPDomainStatus struct {
 	StateText   string `json:"stateText"`
 	LastError   string `json:"lastError,omitempty"`
 	ProEntitled bool   `json:"proEntitled"`
+	// Directory-metadata cache footprint (folders/items
+	// cached locally, approximate bytes). File contents
+	// are not part of it.
+	CacheDirs  int   `json:"cacheDirs"`
+	CacheItems int   `json:"cacheItems"`
+	CacheBytes int64 `json:"cacheBytes"`
 }
 
 type fpRuntime struct {
@@ -114,6 +120,14 @@ func (a *App) fpRuntime() (*fpRuntime, error) {
 			a.fpSignalEnumerator(rt, dom.DomainID)
 		}
 	})
+	// Directory-cache invalidation: every change batch
+	// (remote delta or local FP op) marks the touched
+	// folders' cached listings stale for SWR refresh.
+	rt.feed.OnEntries = func(mountID string, entries []cache.ChangeEntry) {
+		if rt.server != nil {
+			rt.server.InvalidateForChanges(mountID, entries)
+		}
+	}
 	rt.feed.NameFor = func(mountID string) (string, string) {
 		if m, err := a.MountByID(mountID); err == nil && m != nil {
 			return m.DisplayName, string(m.Provider)
@@ -576,6 +590,11 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 				st.State = dom.State
 				st.LastError = dom.LastError
 				st.Enabled = dom.State != "off"
+				if stats, err := a.DB.FPDirCacheStats(dom.DomainID); err == nil {
+					st.CacheDirs = stats.Dirs
+					st.CacheItems = stats.Items
+					st.CacheBytes = stats.Bytes
+				}
 			}
 		}
 		if st.State == "on" && m.Status == domain.MountAuthExpired {
@@ -648,6 +667,22 @@ func macOSMajorVersion() int {
 		macOSMajor, _ = strconv.Atoi(major)
 	})
 	return macOSMajor
+}
+
+// ClearFPCache drops one mount's cached directory listings
+// (metadata only; downloaded local copies and their
+// surrogate IDs survive). Folders re-cache on next open /
+// background prefetch. Works in helper mode too: the cache
+// lives in the shared DB.
+func (a *App) ClearFPCache(mountID string) error {
+	if a.DB == nil {
+		return fmt.Errorf("app: 本地数据库还没初始化")
+	}
+	dom, err := a.DB.FPDomainByMount(mountID)
+	if err != nil || dom == nil {
+		return fmt.Errorf("这个网盘还没开启 Finder 挂载")
+	}
+	return a.DB.ClearFPDirCache(dom.DomainID)
 }
 
 // ResetFPData unregisters every domain and clears all FP

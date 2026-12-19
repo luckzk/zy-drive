@@ -41,6 +41,9 @@ func TestFPCapsAndVersion(t *testing.T) {
 	if caps.IDBased {
 		t.Fatal("Dropbox is path-based; IDBased must stay false")
 	}
+	if !strings.Contains(caps.IllegalChars, `\`) {
+		t.Fatalf("IllegalChars = %q, want backslash (always disallowed in Dropbox names)", caps.IllegalChars)
+	}
 	ctx := context.Background()
 	node, err := p.Upload(ctx, "dir/a.txt", strings.NewReader("hello"), 5)
 	if err != nil {

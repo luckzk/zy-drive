@@ -454,7 +454,7 @@ func (p *Provider) uploadResumablePersisted(ctx context.Context, ref string, rs 
 		return domain.Node{}, err
 	}
 	// Overwrite when a file of the same name already exists.
-	existingID, _ := p.findChild(ctx, parentID, name)
+	existingID, _ := p.findExistingFile(ctx, parentID, name)
 
 	unlock := p.resumeLock(ref)
 	defer unlock()

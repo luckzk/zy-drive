@@ -197,6 +197,16 @@ upload:
 			if errors.Is(uerr, storage.ErrConflict) {
 				return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
 			}
+			if IsNotFound(uerr) {
+				// The conditional target vanished remotely
+				// (OneDrive resolves the path before the
+				// If-Match PUT and 404s): same rule as the
+				// Stat branch below — conflict copy in
+				// place, never a silent resurrection under
+				// the original name or a bare not-found
+				// failure (2026-12-19 audit).
+				return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
+			}
 			if !errors.Is(uerr, storage.ErrNotImplemented) {
 				return UploadResult{}, uerr
 			}
@@ -367,15 +377,24 @@ func HashFile(localPath, kind string) (string, error) {
 // IsNotFound classifies provider "missing" errors by the
 // shapes drivers return (HTTP 404 text / not found). It is
 // deliberately conservative: unknown errors are not
-// not-found.
+// not-found. "not_found" is Dropbox's spelling: its API
+// answers a missing path with 409 path/not_found (also
+// from_lookup/not_found on move), which without this case
+// fell through to the 409 already_exists mapping — deleting
+// an already-gone Dropbox file reported "已有同名文件"
+// instead of succeeding idempotently (2026-12-19 audit).
 func IsNotFound(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, storage.ErrNotFound) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "404") ||
 		strings.Contains(msg, "not found") ||
 		strings.Contains(msg, "notfound") ||
+		strings.Contains(msg, "not_found") ||
 		strings.Contains(msg, "no such") ||
 		strings.Contains(msg, "itemnotfound")
 }

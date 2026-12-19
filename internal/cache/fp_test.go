@@ -94,3 +94,64 @@ func TestDeleteFPDataForMount(t *testing.T) {
 		t.Fatalf("leftover domain=%v tail=%d", dom, tail)
 	}
 }
+
+func TestFPDirCacheRoundTripAndClear(t *testing.T) {
+	db := openTestDB(t)
+	dom := &FPDomain{DomainID: "dom-1", MountID: "mnt-1",
+		DisplayName: "工作", State: "on", Token: "tok"}
+	if err := db.UpsertFPDomain(dom); err != nil {
+		t.Fatal(err)
+	}
+	// Root folder (enumerated) with a materialized child and
+	// an enumerated-only sibling folder.
+	for _, it := range []*FPItem{
+		{DomainID: "dom-1", ItemID: "dir-1", Name: "照片", IsDir: true, KnownScope: "enumerated"},
+		{DomainID: "dom-1", ItemID: "f-1", ParentID: "dir-1", Name: "a.jpg", KnownScope: "materialized"},
+		{DomainID: "dom-1", ItemID: "dir-2", Name: "文档", IsDir: true, KnownScope: "enumerated"},
+		{DomainID: "dom-1", ItemID: "f-2", ParentID: "root:dom-1", Name: "顶层.txt", KnownScope: "enumerated"},
+	} {
+		if err := db.UpsertFPItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.FPDirCachePut(&FPDirCache{DomainID: "dom-1", ParentID: "root:dom-1",
+		ParentRef: "", ItemCount: 3}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.FPDirCacheGet("dom-1", "")
+	if err != nil || row == nil || row.Stale || row.ItemCount != 3 {
+		t.Fatalf("dir cache root: %+v %v", row, err)
+	}
+	if err := db.FPDirCacheMarkStaleByParentRef("dom-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	row, _ = db.FPDirCacheGet("dom-1", "")
+	if !row.Stale {
+		t.Fatal("mark stale by parent ref failed")
+	}
+	// Root children match both parent_id spellings.
+	kids, err := db.FPChildren("dom-1", "")
+	if err != nil || len(kids) != 3 {
+		t.Fatalf("root children = %d %v, want 3", len(kids), err)
+	}
+	st, err := db.FPDirCacheStats("dom-1")
+	if err != nil || st.Dirs != 1 || st.Items != 3 || st.Bytes <= 0 {
+		t.Fatalf("stats: %+v %v", st, err)
+	}
+	// Clear keeps materialized item + its ancestor folder.
+	if err := db.ClearFPDirCache("dom-1"); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := db.FPDirCacheGet("dom-1", ""); row != nil {
+		t.Fatal("dir cache row survived clear")
+	}
+	if it, _ := db.FPItemByID("dom-1", "f-1"); it == nil {
+		t.Fatal("materialized item cleared")
+	}
+	if it, _ := db.FPItemByID("dom-1", "dir-1"); it == nil {
+		t.Fatal("ancestor of materialized item cleared")
+	}
+	if it, _ := db.FPItemByID("dom-1", "dir-2"); it != nil {
+		t.Fatal("enumerated-only folder survived clear")
+	}
+}

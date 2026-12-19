@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/changefeed"
@@ -72,9 +73,17 @@ func parentOf(ref string) string {
 func (m *dbxMock) List(_ context.Context, ref string) ([]domain.Node, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	ref = strings.Trim(ref, "/")
+	if ref != "" {
+		// list_folder on a missing path answers 409
+		// path/not_found, not an empty listing.
+		if n, ok := m.nodes[ref]; !ok || !n.IsDir {
+			return nil, fmt.Errorf("dropbox api 409: path/not_found/")
+		}
+	}
 	var out []domain.Node
 	for _, n := range m.nodes {
-		if parentOf(n.Ref) == strings.Trim(ref, "/") {
+		if parentOf(n.Ref) == ref {
 			out = append(out, n)
 		}
 	}
@@ -133,17 +142,24 @@ func (m *dbxMock) Rename(_ context.Context, src, dst string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	src, dst = strings.Trim(src, "/"), strings.Trim(dst, "/")
-	n, ok := m.nodes[src]
-	if !ok {
+	if _, ok := m.nodes[src]; !ok {
 		return fmt.Errorf("dropbox api 409: path/not_found/")
 	}
-	delete(m.nodes, src)
-	n.Ref, n.Path = dst, "/"+dst
-	n.Name = dst[strings.LastIndex(dst, "/")+1:]
-	m.nodes[dst] = n // StableID unchanged: id survives rename
-	if data, ok := m.content[src]; ok {
-		m.content[dst] = data
-		delete(m.content, src)
+	// move_v2 moves the whole subtree; every descendant's
+	// path changes, ids survive.
+	for ref, n := range m.nodes {
+		if ref != src && !strings.HasPrefix(ref, src+"/") {
+			continue
+		}
+		newRef := dst + ref[len(src):]
+		delete(m.nodes, ref)
+		n.Ref, n.Path = newRef, "/"+newRef
+		n.Name = newRef[strings.LastIndex(newRef, "/")+1:]
+		m.nodes[newRef] = n // StableID unchanged: id survives rename
+		if data, ok := m.content[ref]; ok {
+			m.content[newRef] = data
+			delete(m.content, ref)
+		}
 	}
 	return nil
 }
@@ -155,8 +171,13 @@ func (m *dbxMock) Delete(_ context.Context, ref string) error {
 	if _, ok := m.nodes[ref]; !ok {
 		return fmt.Errorf("dropbox api 409: path/not_found/")
 	}
-	delete(m.nodes, ref)
-	delete(m.content, ref)
+	// delete_v2 removes the whole subtree.
+	for r := range m.nodes {
+		if r == ref || strings.HasPrefix(r, ref+"/") {
+			delete(m.nodes, r)
+			delete(m.content, r)
+		}
+	}
 	return nil
 }
 
@@ -327,5 +348,260 @@ func TestDropboxContractFlow(t *testing.T) {
 	}
 	if !sawMoved || !sawDelete {
 		t.Fatalf("changes moved=%v delete=%v: %v", sawMoved, sawDelete, changed)
+	}
+}
+
+// newDbxEnv builds the Dropbox-shaped fpapi environment for
+// the path-ref regression test below (same wiring as
+// TestDropboxContractFlow).
+func newDbxEnv(t *testing.T) (*testEnv, *dbxMock, *changefeed.Feed) {
+	t.Helper()
+	db, err := cache.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.SQL.Close() })
+	mock := newDbxMock()
+	env := &testEnv{db: db, token: "test-token", pro: true, staging: t.TempDir()}
+	feed := changefeed.New(db, func(string) (storage.Provider, error) { return mock, nil }, nil)
+	env.srv = New(Deps{
+		DB:          db,
+		ProviderFor: func(string) (storage.Provider, error) { return mock, nil },
+		MountInfo: func(string) (MountInfo, error) {
+			return MountInfo{DisplayName: "Dropbox个人", Provider: domain.ProviderDropbox,
+				Status: domain.MountOK, Caps: mock.Caps()}, nil
+		},
+		ProEntitled: func() bool { return env.pro },
+		Feed:        feed, StagingRoot: env.staging, Version: "test",
+	})
+	if err := env.srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(env.srv.Close)
+	env.base = fmt.Sprintf("http://127.0.0.1:%d/fp/v1", env.srv.Port())
+	if err := db.UpsertFPDomain(&cache.FPDomain{DomainID: "dom-1", MountID: "mnt-1",
+		DisplayName: "Dropbox个人", State: "on", Token: env.token}); err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.RoundOnce(context.Background(), "mnt-1"); err != nil {
+		t.Fatal(err)
+	}
+	return env, mock, feed
+}
+
+func folderKids(t *testing.T, env *testEnv, parentID string) []map[string]any {
+	t.Helper()
+	code, out := env.do(t, "GET", "/dom-1/children?parentId="+parentID, nil)
+	if code != 200 {
+		t.Fatalf("children %s: %d %v", parentID, code, out)
+	}
+	raw, _ := json.Marshal(out["items"])
+	var kids []map[string]any
+	_ = json.Unmarshal(raw, &kids)
+	return kids
+}
+
+func downloadItem(t *testing.T, env *testEnv, id string) {
+	t.Helper()
+	code, out := env.do(t, "POST", "/dom-1/download", map[string]any{"id": id})
+	if code != 200 {
+		t.Fatalf("download %s: %d %v", id, code, out)
+	}
+	env.waitTask(t, out["taskId"].(string))
+}
+
+func uploadEdit(t *testing.T, env *testEnv, id string, data []byte) {
+	t.Helper()
+	rel := env.stageUpload(t, data)
+	code, out := env.do(t, "POST", "/dom-1/upload", map[string]any{
+		"id": id, "stagingRelPath": rel, "size": len(data)})
+	if code != 200 {
+		t.Fatalf("upload %s: %d %v", id, code, out)
+	}
+	env.waitTask(t, out["taskId"].(string))
+}
+
+// Path-ref regressions (2026-12-19 audit): the class of bug
+// the OneDrive/Google Drive real-account tests found —
+// stored refs going stale after a rename — applied to
+// Dropbox's path-based refs, plus its 409 path/not_found
+// error shape, which fileops.IsNotFound did not recognise.
+func TestDropboxContractPathRefRegressions(t *testing.T) {
+	env, mock, feed := newDbxEnv(t)
+	ctx := context.Background()
+
+	items := childrenItems(t, env)
+	dirID := findItem(items, "资料")["id"].(string)
+	topID := findItem(items, "顶层.txt")["id"].(string)
+	noteID := findItem(folderKids(t, env, dirID), "笔记.txt")["id"].(string)
+	downloadItem(t, env, topID)
+	downloadItem(t, env, noteID)
+
+	// Root file: existing-file upload lands at the root
+	// (ParentRef "" join), and a conflict copy also lands
+	// at the root, not under a "" or "/" folder.
+	uploadEdit(t, env, topID, []byte("top v2"))
+	if got := string(mock.content["顶层.txt"]); got != "top v2" {
+		t.Fatalf("root upload = %q", got)
+	}
+	mock.mu.Lock()
+	n := mock.nodes["顶层.txt"]
+	n.Version = "rev-remote"
+	mock.nodes["顶层.txt"] = n
+	mock.content["顶层.txt"] = []byte("remote top")
+	mock.mu.Unlock()
+	uploadEdit(t, env, topID, []byte("local top"))
+	foundRootCopy := false
+	for ref := range mock.nodes {
+		if strings.Contains(ref, "conflict copy") {
+			if strings.Contains(ref, "/") {
+				t.Fatalf("root conflict copy landed in a folder: %q", ref)
+			}
+			foundRootCopy = true
+		}
+	}
+	if !foundRootCopy || string(mock.content["顶层.txt"]) != "remote top" {
+		t.Fatalf("root conflict copy missing or remote overwritten: %v", mock.nodes)
+	}
+
+	// Folder rename: descendants' stored path refs must
+	// follow immediately, without re-enumerating the renamed
+	// folder (a materialised file edited in an app uploads
+	// by ID before any enumeration or delta round heals it).
+	code, out := env.do(t, "POST", "/dom-1/rename", map[string]any{
+		"id": dirID, "newName": "资料2"})
+	if code != 200 {
+		t.Fatalf("folder rename: %d %v", code, out)
+	}
+	downloadItem(t, env, noteID)
+	uploadEdit(t, env, noteID, []byte("after folder rename"))
+	if got := string(mock.content["资料2/笔记.txt"]); got != "after folder rename" {
+		t.Fatalf("child upload after folder rename = %q (nodes %v)", got, mock.nodes)
+	}
+	for ref := range mock.nodes {
+		if strings.HasPrefix(ref, "资料/") {
+			t.Fatalf("old folder resurrected: %q", ref)
+		}
+	}
+
+	// Remote move into a folder Finder has never enumerated:
+	// changes updates ParentRef but keeps the old ParentID.
+	// The first save must land in the new folder and must not
+	// corrupt the stored ParentRef back to the old folder,
+	// or the second save conflict-copies into the old one.
+	mock.mu.Lock()
+	moved := mock.nodes["资料2/笔记.txt"]
+	delete(mock.nodes, "资料2/笔记.txt")
+	delete(mock.content, "资料2/笔记.txt")
+	moved.Ref, moved.Path = "新夹/笔记.txt", "/新夹/笔记.txt"
+	mock.nodes["新夹"] = domain.Node{Ref: "新夹", StableID: "id:新夹",
+		Path: "/新夹", Name: "新夹", IsDir: true, Size: -1}
+	mock.nodes["新夹/笔记.txt"] = moved
+	mock.content["新夹/笔记.txt"] = []byte("after folder rename")
+	mock.delta = []domain.Node{
+		{Ref: "资料2/笔记.txt", Path: "/资料2/笔记.txt", Name: "笔记.txt",
+			Extra: map[string]string{"removed": "true"}},
+		moved,
+	}
+	mock.mu.Unlock()
+	if err := feed.RoundOnce(ctx, "mnt-1"); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := env.do(t, "GET", "/dom-1/changes?anchor=0", nil); code != 200 {
+		t.Fatalf("changes: %d %v", code, out)
+	}
+	uploadEdit(t, env, noteID, []byte("edit one"))
+	uploadEdit(t, env, noteID, []byte("edit two"))
+	if got := string(mock.content["新夹/笔记.txt"]); got != "edit two" {
+		t.Fatalf("upload after remote move = %q (nodes %v)", got, mock.nodes)
+	}
+	for ref := range mock.nodes {
+		if strings.HasPrefix(ref, "资料2/") && strings.Contains(ref, "笔记") {
+			t.Fatalf("stale-parent upload resurrected old path: %q", ref)
+		}
+	}
+
+	// Already deleted remotely: delete is result-idempotent,
+	// and Dropbox's 409 path/not_found is not_found, not
+	// already_exists.
+	mock.mu.Lock()
+	delete(mock.nodes, "顶层.txt")
+	delete(mock.content, "顶层.txt")
+	mock.mu.Unlock()
+	code, out = env.do(t, "POST", "/dom-1/delete", map[string]any{"id": topID})
+	if code != 200 {
+		t.Fatalf("delete already-gone = %d %v, want 200", code, out)
+	}
+	code, out = env.do(t, "POST", "/dom-1/delete", map[string]any{"id": topID})
+	if code != 200 {
+		t.Fatalf("delete again = %d %v, want 200", code, out)
+	}
+
+	// Children of a folder deleted remotely: 404, not 409.
+	code, out = env.do(t, "POST", "/dom-1/mkdir", map[string]any{
+		"parentId": "", "name": "临时夹"})
+	if code != 200 {
+		t.Fatalf("mkdir: %d %v", code, out)
+	}
+	tmpID := out["id"].(string)
+	mock.mu.Lock()
+	delete(mock.nodes, "临时夹")
+	mock.mu.Unlock()
+	code, out = env.do(t, "GET", "/dom-1/children?parentId="+tmpID, nil)
+	if code != 404 {
+		t.Fatalf("children of gone folder = %d %v, want 404", code, out)
+	}
+
+	// Case-only rename when the stored row has no stable ID
+	// (mkdir Stat-failure fallback shape): the same-name
+	// check must exempt the item itself by ref, not report
+	// it as its own sibling.
+	rel := env.stageUpload(t, []byte("case"))
+	code, out = env.do(t, "POST", "/dom-1/upload", map[string]any{
+		"parentId": "", "name": "Case.txt", "stagingRelPath": rel, "size": 4})
+	if code != 200 {
+		t.Fatalf("create Case.txt: %d %v", code, out)
+	}
+	caseTask := env.waitTask(t, out["taskId"].(string))
+	if caseTask["item"] == nil {
+		t.Fatalf("new-file upload task returned no item: %v", caseTask)
+	}
+	caseID := caseTask["item"].(map[string]any)["id"].(string)
+	if _, err := env.db.SQL.Exec(
+		`UPDATE fp_items SET stable_id='' WHERE item_id=?`, caseID); err != nil {
+		t.Fatal(err)
+	}
+	code, out = env.do(t, "POST", "/dom-1/rename", map[string]any{
+		"id": caseID, "newName": "case.txt"})
+	if code != 200 {
+		t.Fatalf("case-only rename = %d %v, want 200", code, out)
+	}
+
+	// Trash restore (same Dropbox id reappears at the same
+	// path): enumeration must resurrect the tombstone's
+	// surrogate ID, not mint a second identity for the
+	// same stable ID.
+	code, out = env.do(t, "POST", "/dom-1/delete", map[string]any{"id": caseID})
+	if code != 200 {
+		t.Fatalf("delete case.txt: %d %v", code, out)
+	}
+	mock.mu.Lock()
+	mock.nodes["case.txt"] = domain.Node{Ref: "case.txt", StableID: "id:Case.txt",
+		Path: "/case.txt", Name: "case.txt", Size: 4,
+		Version: "rev-restored", Hash: "hash-rev-restored", HashKind: "content_hash"}
+	mock.content["case.txt"] = []byte("case")
+	mock.mu.Unlock()
+	// SWR: the stale cached listing serves first, the
+	// priority refresh resurrects the tombstone, Finder
+	// re-enumerates on signal — poll like Finder would.
+	var restored map[string]any
+	for i := 0; i < 100 && restored == nil; i++ {
+		restored = findItem(childrenItems(t, env), "case.txt")
+		if restored == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if restored == nil || restored["id"] != caseID {
+		t.Fatalf("restored item = %v, want surrogate id %s", restored, caseID)
 	}
 }

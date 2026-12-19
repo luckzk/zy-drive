@@ -198,6 +198,7 @@ func (db *DB) DeleteFPDataForMount(mountID string) error {
 		arg string
 	}{
 		{`DELETE FROM fp_staging WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
+		{`DELETE FROM fp_dir_cache WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
 		{`DELETE FROM fp_items WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
 		{`DELETE FROM fp_domains WHERE mount_id = ?`, mountID},
 		{`DELETE FROM change_log WHERE mount_id = ?`, mountID},
@@ -319,8 +320,16 @@ func (db *DB) FPItemByRefAny(domainID, ref string) (*FPItem, error) {
 }
 
 // FPChildren returns known (non-deleted) children of a parent
-// surrogate ID ("" = root), name-ordered.
+// surrogate ID ("" = root), name-ordered. Root children may
+// carry parent_id "" (enumeration) or "root:<domainId>"
+// (change-feed reparenting); both spellings match.
 func (db *DB) FPChildren(domainID, parentID string) ([]*FPItem, error) {
+	if parentID == "" || parentID == "root:"+domainID {
+		return db.queryFPItems(
+			`SELECT `+fpItemCols+` FROM fp_items
+			 WHERE domain_id = ? AND parent_id IN ('', ?) AND deleted = 0
+			 ORDER BY is_dir DESC, name`, domainID, "root:"+domainID)
+	}
 	return db.queryFPItems(
 		`SELECT `+fpItemCols+` FROM fp_items
 		 WHERE domain_id = ? AND parent_id = ? AND deleted = 0
@@ -622,10 +631,14 @@ func (db *DB) FPRunningDownload(domainID, itemID string) (*FPStagingTask, error)
 }
 
 func (db *DB) UpdateFPStagingTask(t *FPStagingTask) error {
-	_, err := db.SQL.Exec(`UPDATE fp_staging SET staging_path = ?, state = ?,
+	// item_id must be written too: a brand-new file's upload
+	// task is inserted without one and only learns the
+	// surrogate ID in runUpload's ensureItem — without this
+	// the done task reported no item to the extension.
+	_, err := db.SQL.Exec(`UPDATE fp_staging SET item_id = ?, staging_path = ?, state = ?,
 		bytes_total = ?, bytes_done = ?, error_code = ?, error_message = ?,
 		skipped = ?, updated_at = ? WHERE task_id = ?`,
-		t.StagingPath, t.State, t.BytesTotal, t.BytesDone, t.ErrorCode,
+		t.ItemID, t.StagingPath, t.State, t.BytesTotal, t.BytesDone, t.ErrorCode,
 		logredact.Redact(t.ErrorMessage), boolInt(t.Skipped), fpNow(), t.TaskID)
 	if err != nil {
 		return fmt.Errorf("cache: update fp staging task: %w", err)
@@ -662,4 +675,189 @@ func (db *DB) SweepFPStaging() ([]string, error) {
 		return paths, fmt.Errorf("cache: sweep fp staging: %w", err)
 	}
 	return paths, nil
+}
+
+// --- directory metadata cache (v81) ---
+
+// FPDirCache is one folder whose complete children listing
+// is stored locally (the children themselves are fp_items
+// rows with this ParentID). ParentID "" is the root.
+// Stale means a change touched the folder after CachedAt
+// and a refresh is owed; enumeration still serves the
+// cached listing first (stale-while-revalidate).
+type FPDirCache struct {
+	DomainID  string
+	ParentID  string
+	ParentRef string
+	ItemCount int
+	Stale     bool
+	CachedAt  time.Time
+}
+
+// NormalizeFPParentID folds the root spellings ("",
+// "root:<domainId>") to "".
+func NormalizeFPParentID(domainID, parentID string) string {
+	if parentID == "root:"+domainID {
+		return ""
+	}
+	return parentID
+}
+
+func scanFPDirCache(row interface{ Scan(...any) error }) (*FPDirCache, error) {
+	var c FPDirCache
+	var stale int
+	var cached string
+	err := row.Scan(&c.DomainID, &c.ParentID, &c.ParentRef,
+		&c.ItemCount, &stale, &cached)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.Stale = stale != 0
+	c.CachedAt = parseFPTime(cached)
+	return &c, nil
+}
+
+const fpDirCacheCols = `domain_id, parent_id, parent_ref, item_count, stale, cached_at`
+
+// FPDirCacheGet returns nil, nil when the folder has no
+// cached listing.
+func (db *DB) FPDirCacheGet(domainID, parentID string) (*FPDirCache, error) {
+	return scanFPDirCache(db.SQL.QueryRow(
+		`SELECT `+fpDirCacheCols+` FROM fp_dir_cache
+		 WHERE domain_id = ? AND parent_id = ?`,
+		domainID, NormalizeFPParentID(domainID, parentID)))
+}
+
+// FPDirCachePut records a freshly fetched complete listing.
+func (db *DB) FPDirCachePut(c *FPDirCache) error {
+	c.ParentID = NormalizeFPParentID(c.DomainID, c.ParentID)
+	_, err := db.SQL.Exec(`INSERT INTO fp_dir_cache (`+fpDirCacheCols+`)
+		VALUES (?, ?, ?, ?, 0, ?)
+		ON CONFLICT(domain_id, parent_id) DO UPDATE SET
+			parent_ref=excluded.parent_ref, item_count=excluded.item_count,
+			stale=0, cached_at=excluded.cached_at`,
+		c.DomainID, c.ParentID, c.ParentRef, c.ItemCount, fpNow())
+	if err != nil {
+		return fmt.Errorf("cache: put fp dir cache: %w", err)
+	}
+	return nil
+}
+
+// FPDirCacheMarkStale flags folders for refresh without
+// dropping their cached listing.
+func (db *DB) FPDirCacheMarkStale(domainID string, parentIDs ...string) error {
+	for _, pid := range parentIDs {
+		if _, err := db.SQL.Exec(`UPDATE fp_dir_cache SET stale = 1
+			WHERE domain_id = ? AND parent_id = ?`,
+			domainID, NormalizeFPParentID(domainID, pid)); err != nil {
+			return fmt.Errorf("cache: mark fp dir cache stale: %w", err)
+		}
+	}
+	return nil
+}
+
+// FPDirCacheMarkStaleByParentRef flags the folder whose
+// stored parent_ref matches (change-feed entries name
+// parents by display path / ref, not surrogate ID).
+func (db *DB) FPDirCacheMarkStaleByParentRef(domainID, parentRef string) error {
+	_, err := db.SQL.Exec(`UPDATE fp_dir_cache SET stale = 1
+		WHERE domain_id = ? AND parent_ref = ?`, domainID, parentRef)
+	if err != nil {
+		return fmt.Errorf("cache: mark fp dir cache stale by ref: %w", err)
+	}
+	return nil
+}
+
+// FPDirCacheList returns every cached folder of a domain,
+// shallowest (root) first — the prefetch frontier source.
+func (db *DB) FPDirCacheList(domainID string) ([]*FPDirCache, error) {
+	rows, err := db.SQL.Query(`SELECT `+fpDirCacheCols+`
+		FROM fp_dir_cache WHERE domain_id = ? ORDER BY parent_id`, domainID)
+	if err != nil {
+		return nil, fmt.Errorf("cache: list fp dir cache: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*FPDirCache
+	for rows.Next() {
+		c, err := scanFPDirCache(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// FPDirCacheStats is the Settings-page view: how many
+// folders / items are cached and the approximate metadata
+// footprint (sum of stored text lengths; file contents are
+// never part of this cache).
+type FPDirCacheStats struct {
+	Dirs  int
+	Items int
+	Bytes int64
+}
+
+func (db *DB) FPDirCacheStats(domainID string) (FPDirCacheStats, error) {
+	var st FPDirCacheStats
+	err := db.SQL.QueryRow(`SELECT COUNT(*), COALESCE(SUM(item_count),0)
+		FROM fp_dir_cache WHERE domain_id = ?`, domainID).Scan(&st.Dirs, &st.Items)
+	if err != nil {
+		return st, fmt.Errorf("cache: fp dir cache stats: %w", err)
+	}
+	var b sql.NullInt64
+	err = db.SQL.QueryRow(`SELECT SUM(LENGTH(name)+LENGTH(ref)+LENGTH(parent_ref)
+		+LENGTH(stable_id)+LENGTH(hash)+LENGTH(mime)+LENGTH(version)+64)
+		FROM fp_items WHERE domain_id = ? AND deleted = 0`, domainID).Scan(&b)
+	if err != nil {
+		return st, fmt.Errorf("cache: fp dir cache stats: %w", err)
+	}
+	st.Bytes = b.Int64
+	return st, nil
+}
+
+// ClearFPDirCache drops cached listings and enumerated-only
+// item rows. Materialized/pinned items and their ancestor
+// folders survive (their surrogate IDs back downloaded
+// local copies); everything else re-enumerates on demand.
+func (db *DB) ClearFPDirCache(domainID string) error {
+	items, err := db.FPKnownItems(domainID)
+	if err != nil {
+		return err
+	}
+	keep := map[string]bool{}
+	byID := map[string]*FPItem{}
+	for _, it := range items {
+		byID[it.ItemID] = it
+	}
+	for _, it := range items {
+		if it.KnownScope == "enumerated" || it.KnownScope == "" {
+			continue
+		}
+		for cur := it; cur != nil && !keep[cur.ItemID]; {
+			keep[cur.ItemID] = true
+			cur = byID[NormalizeFPParentID(domainID, cur.ParentID)]
+		}
+	}
+	tx, err := db.SQL.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM fp_dir_cache WHERE domain_id = ?`, domainID); err != nil {
+		return fmt.Errorf("cache: clear fp dir cache: %w", err)
+	}
+	for _, it := range items {
+		if keep[it.ItemID] {
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM fp_items
+			WHERE domain_id = ? AND item_id = ?`, domainID, it.ItemID); err != nil {
+			return fmt.Errorf("cache: clear fp dir cache: %w", err)
+		}
+	}
+	return tx.Commit()
 }
