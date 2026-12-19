@@ -112,14 +112,35 @@ export type JobSideDisplay = {
   full: string
 }
 
+// localSideDisplay: 本地文件夹一侧的友好名——卷名/文件夹名
+// + 相对路径，内部挂载 ID（mnt-…）永不露给用户。
+// /Volumes/zkdata/AiGo → zkdata /AiGo；/Users/x/备份 → 备份。
+function localSideDisplay(abs: string, mount?: Mount): JobSideDisplay {
+  const clean = abs.replace(/\/+$/, '') || '/'
+  const friendly = mount?.displayName && !/^mnt-/.test(mount.displayName) ? mount.displayName : ''
+  if (friendly) return { mount, name: friendly, path: clean, full: `${friendly} ${clean}` }
+  const segs = clean.split('/').filter(Boolean)
+  if (segs[0] === 'Volumes' && segs.length >= 2) {
+    const rest = segs.slice(2)
+    return { mount, name: segs[1], path: rest.length ? `/${rest.join('/')}` : '', full: clean }
+  }
+  const name = segs[segs.length - 1] ?? '本地'
+  return { mount, name, path: '', full: clean }
+}
+
 export function jobSideDisplay(mounts: Mount[], mountId: string, ref: string): JobSideDisplay {
   const raw = (ref ?? '').trim()
-  if (mountId === 'local' || raw.startsWith('local://')) {
-    const abs = raw.replace(/^local:\/\//, '') || '/'
-    return { name: '本地', path: abs, full: `本地 ${abs}` }
-  }
   const mount = mounts.find((m) => m.id === mountId)
-  const name = mount?.displayName ?? mountId
+  if (mountId === 'local' || raw.startsWith('local://')) {
+    return localSideDisplay(raw.replace(/^local:\/\//, '') || '/', mount)
+  }
+  // 本地挂载（provider local / mnt- 内部 ID / 挂载已删找不到
+  // 但 ref 是绝对路径）：友好名解析，不显示内部 ID。
+  if (mount?.provider === 'local' || /^mnt-/.test(mountId) || (!mount && raw.startsWith('/'))) {
+    const abs = raw.startsWith('/') ? raw : mount?.rootRef || '/'
+    return localSideDisplay(abs, mount)
+  }
+  const name = mount?.displayName ?? '未知网盘'
   const trimmed = raw.replace(/^\/+|\/+$/g, '')
   if (trimmed === '' || (mount && raw === mount.rootRef)) {
     return { mount, name, path: '根目录', full: `${name} 根目录` }

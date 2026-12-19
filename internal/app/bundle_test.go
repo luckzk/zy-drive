@@ -205,11 +205,15 @@ func TestExportImportBundleRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMount(local): %v", err)
 	}
-	if _, err := desktop.SaveSyncJob(&domain.SyncJob{
-		Name: "本地同步", SrcMount: src.ID, SrcRef: "", DstMount: lm.ID, DstRef: "",
-		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
+	// Legacy stock row: a local-side job assigned to an Agent.
+	// SaveSyncJob rejects creating one now, so seed the DB
+	// directly — export must still skip it openly.
+	if err := desktop.DB.SaveSyncJob(&domain.SyncJob{
+		ID: "job-legacy-local", Name: "本地同步", SrcMount: src.ID, SrcRef: "", DstMount: lm.ID, DstRef: "",
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnAgent, AgentID: "ag-1", Enabled: true,
 	}); err != nil {
-		t.Fatalf("SaveSyncJob(local job): %v", err)
+		t.Fatalf("seed legacy local job: %v", err)
 	}
 	res, err := desktop.ExportAgentBundle(ctx, "ag-1", "correct-horse-battery")
 	if err != nil {
@@ -364,12 +368,15 @@ func TestExportAgentTaskBundle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddMount(local): %v", err)
 	}
-	localJob, err := desktop.SaveSyncJob(&domain.SyncJob{
-		Name: "本地同步", SrcMount: src.ID, SrcRef: "", DstMount: lm.ID, DstRef: "",
-		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
-	})
-	if err != nil {
-		t.Fatalf("SaveSyncJob(local job): %v", err)
+	// Legacy stock row, seeded directly (SaveSyncJob rejects
+	// creating a local-side Agent job now).
+	localJob := &domain.SyncJob{
+		ID: "job-legacy-local", Name: "本地同步", SrcMount: src.ID, SrcRef: "", DstMount: lm.ID, DstRef: "",
+		Direction: domain.DirectionCopy, Compare: domain.CompareSizeTime,
+		RunOn: domain.RunOnAgent, AgentID: "ag-1", Enabled: true,
+	}
+	if err := desktop.DB.SaveSyncJob(localJob); err != nil {
+		t.Fatalf("seed legacy local job: %v", err)
 	}
 	if _, err := desktop.ExportAgentTaskBundle(ctx, "ag-1", localJob.ID, "correct-horse-battery"); err == nil {
 		t.Fatal("exporting a local-side task bundle must fail")

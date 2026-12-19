@@ -15,7 +15,8 @@ import (
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
-// Continuous sync (v0.72.57 持续同步, user-directed: 先三大盘).
+// Continuous sync (v0.72.57 持续同步, user-directed: 先三大盘;
+// local-folder sources added later, continuous_local.go).
 // When a job's source is Google Drive / OneDrive / Dropbox and
 // the job has Continuous on, the executor (desktop for local
 // jobs, Agent otherwise) watches the source's change cursor —
@@ -74,6 +75,22 @@ type ContinuousTrigger func(job *domain.SyncJob, incremental bool) error
 type watchEntry struct {
 	cancel   context.CancelFunc
 	srcMount string
+	// srcKey identifies the watched source precisely (mount +
+	// ref + exclude rules): changing the source folder or the
+	// excludes restarts the watcher even on the same mount —
+	// for a local source the watched tree itself moved.
+	srcKey string
+	// active is whether the watcher is actually watching
+	// right now (local tree established / delta loop live).
+	// A local watcher that failed to establish (folder gone,
+	// fd cap) reports inactive so the panel says 未监听 with
+	// the error instead of pretending. Guarded by w.mu.
+	active bool
+}
+
+// watchKeyOf is the watcher identity for a job's source.
+func watchKeyOf(job *domain.SyncJob) string {
+	return job.SrcMount + "\x00" + job.SrcRef + "\x00" + strings.Join(job.Exclude, "\x00")
 }
 
 // ContinuousWatcher owns one watch goroutine per continuous
@@ -105,11 +122,16 @@ func NewContinuousWatcher(a *App, trigger ContinuousTrigger, running func(jobID 
 }
 
 // ContinuousEligible reports whether a job can continuous-sync:
-// enabled, switch on, and the source mount's provider exposes
+// enabled, switch on, and either the source is a local folder
+// (fsnotify tree watch, desktop-only — a local source can only
+// run on this machine) or the source mount's provider exposes
 // a change cursor (Caps.SupportsDelta — the three big drives).
 func (a *App) ContinuousEligible(job *domain.SyncJob) bool {
 	if job == nil || !job.Continuous || !job.Enabled {
 		return false
+	}
+	if a.mountIsLocal(job.SrcMount) {
+		return job.RunOn == domain.RunOnLocal
 	}
 	p, err := a.ProviderFor(job.SrcMount)
 	if err != nil {
@@ -143,7 +165,7 @@ func (w *ContinuousWatcher) Reconcile(jobs []*domain.SyncJob) {
 		// watcher sees the src_mount mismatch on load,
 		// discards cursor/pending, and runs a first round
 		// (full, via the baseline pre-check) on the new drive.
-		if job, ok := want[id]; !ok || job.SrcMount != e.srcMount {
+		if job, ok := want[id]; !ok || watchKeyOf(job) != e.srcKey {
 			e.cancel()
 			delete(w.watches, id)
 		}
@@ -153,7 +175,7 @@ func (w *ContinuousWatcher) Reconcile(jobs []*domain.SyncJob) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		e := &watchEntry{cancel: cancel, srcMount: job.SrcMount}
+		e := &watchEntry{cancel: cancel, srcMount: job.SrcMount, srcKey: watchKeyOf(job), active: !w.app.mountIsLocal(job.SrcMount)}
 		w.watches[id] = e
 		j := *job
 		w.wg.Add(1)
@@ -181,8 +203,23 @@ func (w *ContinuousWatcher) StopAll() {
 func (w *ContinuousWatcher) Watching(jobID string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_, ok := w.watches[jobID]
-	return ok
+	e, ok := w.watches[jobID]
+	return ok && e.active
+}
+
+// setWatchActive flips a watcher's actually-watching flag
+// (local tree established/broken), identity-checked like
+// saveState so a replaced watcher's late flip cannot mark
+// its successor.
+func (w *ContinuousWatcher) setWatchActive(e *watchEntry, active bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, cur := range w.watches {
+		if cur == e {
+			e.active = active
+			return
+		}
+	}
 }
 
 // saveState persists watcher state, but only from the
@@ -246,6 +283,18 @@ func (w *ContinuousWatcher) watch(ctx context.Context, job *domain.SyncJob, e *w
 	if _, hasBaselineCursor := w.app.baselineDeltaCursor(job); hasBaselineCursor {
 		runFirst = false
 		pending = 0
+	}
+	if w.app.mountIsLocal(job.SrcMount) {
+		// Local source: fsnotify tree watch (continuous_local.go).
+		// A persisted state owned by another mount/path is
+		// discarded the same way; the catch-up round on
+		// establish covers whatever it held.
+		if state.SrcMount != job.SrcMount {
+			state = &cache.SyncWatchState{JobID: job.ID, SrcMount: job.SrcMount}
+			pending = 1
+		}
+		w.watchLocal(ctx, job, e, state, pending)
+		return
 	}
 	if runFirst || pending > 0 {
 		batch := pending
@@ -583,7 +632,7 @@ func (w *ContinuousWatcher) runBatch(ctx context.Context, job *domain.SyncJob, e
 		if !fresh.Continuous || !fresh.Enabled {
 			return true // turned off meanwhile; Reconcile stops us
 		}
-		if fresh.SrcMount != job.SrcMount {
+		if fresh.SrcMount != job.SrcMount || fresh.SrcRef != job.SrcRef {
 			// Source changed under us: Reconcile replaces this
 			// watcher with one on the new drive, which runs its
 			// own first round. Triggering here would run the

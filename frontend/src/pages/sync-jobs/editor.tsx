@@ -10,7 +10,7 @@ import { IconCheck, IconHelp } from '../../components/icons'
 import DualPane from '../../components/DualPane'
 import SearchableSelect from '../../components/SearchableSelect'
 import Segmented from '../../components/Segmented'
-import { defaultJobName, LOCAL_ROOT, DEFAULT_EXCLUDE_RULES, EXCLUDE_RULE_NOTES, rootSel, isRootTarget, parseExclude, parseSchedule, buildSchedule, jobFromEditor, previewJob, planCounts } from './utils'
+import { defaultJobName, LOCAL_ROOT, DEFAULT_EXCLUDE_RULES, EXCLUDE_RULE_NOTES, rootSel, isRootTarget, parseExclude, parseSchedule, buildSchedule, jobFromEditor, previewJob, planCounts, jobSideDisplay } from './utils'
 import { ConflictList, PlanGrid } from './plan'
 
 export function resolveEditorAgentId(wanted: string | undefined, list: Agent[]): string {
@@ -170,8 +170,11 @@ export function SyncJobEditor({
     (compare === 'size+time' && timeCompareUnavailable) ||
     (compare === 'checksum' && checksumUnavailable)
   // 持续同步（v0.72.57）：源端是 Google Drive / OneDrive /
-  // Dropbox（有变更游标）才能开，执行端监听变更自动增量。
+  // Dropbox（有变更游标）或本地文件夹（文件系统监听）才能
+  // 开，执行端监听变更自动增量。srcIsLocal 在下方定义，
+  // 这里先按 provider 判一次供 continuousOn 使用。
   const srcSupportsDelta = mounts.find((mm) => mm.id === src.mountId)?.caps.supportsDelta ?? false
+  const srcSupportsContinuous = srcSupportsDelta || providerOf(src.mountId) === 'local'
   useEffect(() => {
     if (initial == null && !compareTouched) {
       setCompare(crossMount && !dstPreservesTime ? 'size' : defaultCompare)
@@ -220,7 +223,11 @@ export function SyncJobEditor({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const hasLocalSide = src.mountId === 'local' || dst.mountId === 'local'
+  // 本地侧含伪挂载 'local' 与本地文件夹挂载（provider=local，
+  // mnt-…）：两者都只能本机跑，执行位置/不落盘对它们无意义，
+  // 高级选项里直接隐藏（用户要求），保存时存量值清掉/切回。
+  const hasLocalSide = providerOf(src.mountId) === 'local' || providerOf(dst.mountId) === 'local'
+  const srcIsLocal = providerOf(src.mountId) === 'local'
   const effectiveRunOn: SyncJob['runOn'] = hasLocalSide ? 'local' : runOn === 'agent' ? 'agent' : 'local'
   const exclude = parseExclude(excludeText)
 
@@ -231,7 +238,7 @@ export function SyncJobEditor({
   // 持续同步与定时互斥（v0.72.59）：持续开着时定时隐藏且不
   // 生效，摘要也不报定时；关掉持续同步恢复原定时设置（编辑器
   // 状态和已存 schedule 都保留，只是持续期间调度不注册）。
-  const continuousOn = continuous && srcSupportsDelta
+  const continuousOn = continuous && srcSupportsContinuous
   // 并发摘要：任一非 0（单独设了）才显示，只设一个只报那个。
   const concurrencySummary =
     uploadConcurrency.value > 0 && downloadConcurrency.value > 0
@@ -241,7 +248,7 @@ export function SyncJobEditor({
         : downloadConcurrency.value > 0
           ? ` · 并发 下载${downloadConcurrency.value}`
           : ''
-  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'}${continuousOn ? ' · 持续同步开（定时不生效）' : ` · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`}${noSpool ? ' · 不落盘' : ''}${concurrencySummary}${enabled ? '' : ' · 已停用（不自动跑）'}`
+  const advancedSummary = `比较：${compareLabel(compare)}${compareRisky ? '（跨盘易重复传，建议仅大小）' : ''} · 删除：${deleteEnabled === null ? `跟随全局（${globalDeleteDefault ? '开' : '关'}）` : deleteEnabled ? '本任务允许删除' : '本任务不删除'} ${hasLocalSide ? '' : ` · 执行：${effectiveRunOn === 'agent' ? '指定 Agent' : '本机'}`}${continuousOn ? ' · 持续同步开（定时不生效）' : ` · 定时：${scheduleKind === 'manual' ? '手动' : scheduleKind === 'hourly' ? '每小时' : `每天 ${dailyTime}`}`}${noSpool && !hasLocalSide ? ' · 不落盘' : ''}${concurrencySummary}${enabled ? '' : ' · 已停用（不自动跑）'}`
 
   const buildJob = useCallback((): SyncJob => {
     return jobFromEditor({
@@ -259,8 +266,8 @@ export function SyncJobEditor({
       schedule,
       runOn: effectiveRunOn,
       agentId: effectiveRunOn === 'agent' ? agentId : '',
-      continuous: continuous && srcSupportsDelta,
-      noSpool,
+      continuous: continuous && srcSupportsContinuous,
+      noSpool: hasLocalSide ? false : noSpool,
       uploadConcurrency: uploadConcurrency.value,
       downloadConcurrency: downloadConcurrency.value,
       enabled,
@@ -268,7 +275,7 @@ export function SyncJobEditor({
       updatedAt: new Date().toISOString(),
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, name, src, dst, direction, compare, deleteEnabled, excludeText, schedule, effectiveRunOn, agentId, continuous, srcSupportsDelta, noSpool, uploadConcurrency.value, downloadConcurrency.value, enabled])
+  }, [jobId, name, src, dst, direction, compare, deleteEnabled, excludeText, schedule, effectiveRunOn, agentId, continuous, srcSupportsContinuous, noSpool, hasLocalSide, uploadConcurrency.value, downloadConcurrency.value, enabled])
 
   // Per-item conflict choices (§7): kept in a ref so a fresh
   // preview (debounced re-compare) re-applies the user's picks
@@ -358,6 +365,11 @@ export function SyncJobEditor({
   }, [buildJob, readyToPreview])
 
   const save = async (): Promise<SyncJob> => {
+    // 存量任务选了 Agent 又含本地侧：保存自动切回本机并明说，
+    // 不静默改执行位置。
+    if (hasLocalSide && (initial?.runOn === 'agent' || initial?.runOn === 'server')) {
+      onToast?.('含本地文件夹，只能在本机执行，已切回本机。')
+    }
     const saved = await api.saveSyncJob(buildJob())
     if (!saved) throw new Error('保存任务失败')
     return saved
@@ -509,8 +521,8 @@ export function SyncJobEditor({
             schedule,
             runOn: effectiveRunOn,
             agentId: effectiveRunOn === 'agent' ? agentId : '',
-      continuous: continuous && srcSupportsDelta,
-            noSpool,
+      continuous: continuous && srcSupportsContinuous,
+            noSpool: hasLocalSide ? false : noSpool,
             uploadConcurrency: uploadConcurrency.value,
             downloadConcurrency: downloadConcurrency.value,
             enabled,
@@ -535,8 +547,8 @@ export function SyncJobEditor({
 
   const counts = plan ? planCounts(plan) : null
   const deletes = plan?.items.filter((it) => it.action === 'delete') ?? []
-  const srcName = src.label || mounts.find((m) => m.id === src.mountId)?.displayName || '左侧'
-  const dstName = dst.label || mounts.find((m) => m.id === dst.mountId)?.displayName || '右侧'
+  const srcName = src.label || jobSideDisplay(mounts, src.mountId, src.ref).name || '左侧'
+  const dstName = dst.label || jobSideDisplay(mounts, dst.mountId, dst.ref).name || '右侧'
 
   // Grid filter (v0.35.0): which action the chips show. 'all' is
   // the default — and the only view that shows everything, since
@@ -808,10 +820,11 @@ export function SyncJobEditor({
               ]}
             />
           </div>
+          {!hasLocalSide && (
           <div className="field">
             <FieldLabel
               text="执行位置"
-              help={`本机：在这台电脑上跑，桌面要开着；指定 Agent：推到服务器上的 Agent 跑，桌面关掉也跑。${hasLocalSide ? '\n含本地文件夹，只能在本机执行，Agent 选项已置灰。' : ''}`}
+              help="本机：在这台电脑上跑，桌面要开着；指定 Agent：推到服务器上的 Agent 跑，桌面关掉也跑。"
             />
             <Segmented
               ariaLabel="执行位置"
@@ -819,10 +832,11 @@ export function SyncJobEditor({
               onChange={(v) => setRunOn(v)}
               options={[
                 { value: 'local' as const, label: '本机' },
-                { value: 'agent' as const, label: '指定 Agent', disabled: hasLocalSide },
+                { value: 'agent' as const, label: '指定 Agent' },
               ]}
             />
           </div>
+          )}
           {effectiveRunOn === 'agent' && (
             <div className="field">
               <FieldLabel
@@ -850,21 +864,24 @@ export function SyncJobEditor({
             <FieldLabel
               text="持续同步"
               help={
-                srcSupportsDelta
-                  ? `监听源端变更（Google Drive / OneDrive / Dropbox 变更游标），攒一批自动跑增量同步；删除按上面的删除开关和安全闸。先完整同步一轮建基线，之后持续接力。${continuousOn ? '持续同步与定时互斥：定时已隐藏且不生效，关掉持续同步恢复原定时设置。' : ''}`
-                  : '源端网盘没有变更通知接口（只有 Google Drive / OneDrive / Dropbox 支持），持续同步不可用，可用定时或增量同步。'
+                srcIsLocal
+                  ? `监听本地源文件夹（文件系统监听，秒级触发），攒一批（静默 5 秒）自动跑增量同步；删除按上面的删除开关和安全闸。桌面开着才监听，启动时会先增量一轮补齐关机期间的变更；子目录太多（超过 8192 个）会暂停监听并在任务详情报错，改用定时。先完整同步一轮建基线，之后持续接力。${continuousOn ? '持续同步与定时互斥：定时已隐藏且不生效，关掉持续同步恢复原定时设置。' : ''}`
+                  : srcSupportsDelta
+                    ? `监听源端变更（Google Drive / OneDrive / Dropbox 变更游标），攒一批自动跑增量同步；删除按上面的删除开关和安全闸。先完整同步一轮建基线，之后持续接力。${continuousOn ? '持续同步与定时互斥：定时已隐藏且不生效，关掉持续同步恢复原定时设置。' : ''}`
+                    : '源端网盘没有变更通知接口（只有 Google Drive / OneDrive / Dropbox 和本地文件夹支持），持续同步不可用，可用定时或增量同步。'
               }
             />
             <Segmented
               ariaLabel="持续同步"
-              value={continuous && srcSupportsDelta ? 'on' : 'off'}
+              value={continuous && srcSupportsContinuous ? 'on' : 'off'}
               onChange={(v) => setContinuous(v === 'on')}
               options={[
                 { value: 'off' as const, label: '关' },
-                { value: 'on' as const, label: '开：源端有变化自动同步', disabled: !srcSupportsDelta },
+                { value: 'on' as const, label: '开：源端有变化自动同步', disabled: !srcSupportsContinuous },
               ]}
             />
           </div>
+          {!hasLocalSide && (
           <div className="field">
             <FieldLabel
               text="不落盘流式传输"
@@ -880,6 +897,7 @@ export function SyncJobEditor({
               ]}
             />
           </div>
+          )}
           <div className="field">
             <FieldLabel
               text="上传并发"

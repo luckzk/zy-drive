@@ -73,9 +73,36 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
+// saveJobDirect persists a job the way the Agent itself does
+// (db.SaveSyncJob, see agentapi storeJob): these tests fake
+// cloud mounts with local folders, and the desktop SaveSyncJob
+// path now rightly rejects a local-folder job assigned to an
+// Agent — that guard is for real desktop saves, not for the
+// Agent's own store.
+var saveJobDirectSeq int
+
+func saveJobDirect(a *app.App, job *domain.SyncJob) (*domain.SyncJob, error) {
+	if job.ID == "" {
+		saveJobDirectSeq++
+		job.ID = fmt.Sprintf("job-test-%d", saveJobDirectSeq)
+	}
+	if job.Compare == "" {
+		job.Compare = domain.CompareSizeTime
+	}
+	now := time.Now().UTC()
+	if job.CreatedAt.IsZero() {
+		job.CreatedAt = now
+	}
+	job.UpdatedAt = now
+	if err := a.DB.SaveSyncJob(job); err != nil {
+		return nil, err
+	}
+	return job, nil
+}
+
 func saveAgentJob(t *testing.T, a *app.App, srcID, dstID string, dir domain.SyncDirection, schedule string) *domain.SyncJob {
 	t.Helper()
-	j, err := a.SaveSyncJob(&domain.SyncJob{
+	j, err := saveJobDirect(a, &domain.SyncJob{
 		Name: "runner 测试", SrcMount: srcID, SrcRef: "", DstMount: dstID, DstRef: "",
 		Direction: dir, RunOn: domain.RunOnAgent, AgentID: "ag-1",
 		Schedule: schedule, Enabled: true,
@@ -230,7 +257,7 @@ func TestRunnerDeleteGateSuspended(t *testing.T) {
 	srcID, dstID := mountIDs(t, a)
 	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionMirror, "")
 	job.DeleteEnabled = domain.BoolPtr(true)
-	if _, err := a.SaveSyncJob(job); err != nil {
+	if _, err := saveJobDirect(a, job); err != nil {
 		t.Fatalf("SaveSyncJob(delete on): %v", err)
 	}
 	r := New(a, db, scheduler.New())
@@ -278,7 +305,7 @@ func TestRunnerDeleteAllowedSmall(t *testing.T) {
 	srcID, dstID := mountIDs(t, a)
 	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionMirror, "")
 	job.DeleteEnabled = domain.BoolPtr(true)
-	if _, err := a.SaveSyncJob(job); err != nil {
+	if _, err := saveJobDirect(a, job); err != nil {
 		t.Fatalf("SaveSyncJob(delete on): %v", err)
 	}
 	r := New(a, db, scheduler.New())
@@ -310,7 +337,7 @@ func TestRunnerRetryOnce(t *testing.T) {
 	// the preview fails (transient-looking error).
 	broken := *job
 	broken.SrcMount = "mnt-does-not-exist"
-	if _, err := a.SaveSyncJob(&broken); err != nil {
+	if _, err := saveJobDirect(a, &broken); err != nil {
 		t.Fatalf("SaveSyncJob(broken): %v", err)
 	}
 	r := New(a, db, scheduler.New())
@@ -420,7 +447,7 @@ func TestRunnerSubfolderRoots(t *testing.T) {
 	writeFile(t, filepath.Join(srcDir, "sub", "a.txt"), "aaa")
 	writeFile(t, filepath.Join(srcDir, "sub", "b.txt"), "bbb")
 	srcID, dstID := mountIDs(t, a)
-	job, err := a.SaveSyncJob(&domain.SyncJob{
+	job, err := saveJobDirect(a, &domain.SyncJob{
 		Name: "子文件夹同步", SrcMount: srcID, SrcRef: "/sub", DstMount: dstID, DstRef: "",
 		Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent, AgentID: "ag-1",
 		Schedule: "", Enabled: true,
@@ -788,7 +815,7 @@ func TestRunnerGateDeferredDeletesIncremental(t *testing.T) {
 	srcID, dstID := mountIDs(t, a)
 	job := saveAgentJob(t, a, srcID, dstID, domain.DirectionMirror, "")
 	job.DeleteEnabled = domain.BoolPtr(true)
-	if _, err := a.SaveSyncJob(job); err != nil {
+	if _, err := saveJobDirect(a, job); err != nil {
 		t.Fatalf("SaveSyncJob(delete on): %v", err)
 	}
 	r := New(a, db, scheduler.New())
