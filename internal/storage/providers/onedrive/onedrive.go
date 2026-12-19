@@ -702,6 +702,61 @@ func (p *Provider) invalidate(refs ...string) {
 	}
 }
 
+// purgeIDMap drops every cached path for one item ID,
+// including descendants cached under those paths. Delta
+// reports a remote rename/delete by ID with only the new
+// path (or none), so path-prefix invalidation alone left
+// the old path resolving to the moved/trashed item — FP
+// delete of an already-gone file could then hit the
+// recycle-bin item by ID instead of answering not-found
+// (2026-12-19 audit). OneDrive items have exactly one
+// parent, so no alias path is lost.
+func (p *Provider) purgeIDMap(id string) {
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	var old []string
+	for path, mapped := range p.idMap {
+		if mapped == id {
+			old = append(old, path)
+		}
+	}
+	p.mu.Unlock()
+	p.invalidate(old...)
+}
+
+// resolveLive resolves ref and verifies the item is not in
+// the recycle bin. A stale idMap entry (remote delete not
+// yet seen by delta) otherwise hands Delete/Rename/
+// conditional upload the trashed item's ID to act on.
+// User-action paths only: the extra metadata GET is not
+// spent on listing/scan traffic.
+func (p *Provider) resolveLive(ctx context.Context, op, ref string) (string, error) {
+	id, err := p.resolve(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	if strings.Trim(ref, "/") == "" {
+		return id, nil // root sentinel
+	}
+	it, err := p.getItem(ctx, op, id)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+			p.invalidate(ref)
+			return "", p.wrap(op, fmt.Errorf("onedrive: no such file or folder: %s: %w", ref, storage.ErrNotFound))
+		}
+		return "", err
+	}
+	if it.Deleted != nil {
+		p.invalidate(ref)
+		p.purgeIDMap(id)
+		return "", p.wrap(op, fmt.Errorf("onedrive: no such file or folder: %s: %w", ref, storage.ErrNotFound))
+	}
+	return id, nil
+}
+
 // getItem fetches one item's metadata by id.
 func (p *Provider) getItem(ctx context.Context, op, id string) (driveItem, error) {
 	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) +
@@ -779,6 +834,13 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	if err != nil {
 		return domain.Node{}, err
 	}
+	if it.Deleted != nil {
+		// Stale idMap entry for a remotely deleted item:
+		// not-found, never a live node (2026-12-19 audit).
+		p.invalidate(ref)
+		p.purgeIDMap(id)
+		return domain.Node{}, p.wrap("Stat", fmt.Errorf("onedrive: no such file or folder: %s: %w", ref, storage.ErrNotFound))
+	}
 	return it.node(ref), nil
 }
 
@@ -801,6 +863,11 @@ func (p *Provider) downloadItem(ctx context.Context, op, ref string) (driveItem,
 	var it driveItem
 	if err := p.doJSON(ctx, op, http.MethodGet, u, nil, &it); err != nil {
 		return driveItem{}, err
+	}
+	if it.Deleted != nil {
+		p.invalidate(ref)
+		p.purgeIDMap(id)
+		return driveItem{}, p.wrap(op, fmt.Errorf("onedrive: no such file or folder: %s: %w", ref, storage.ErrNotFound))
 	}
 	if it.Folder != nil {
 		return driveItem{}, p.wrap(op, fmt.Errorf("onedrive: %s is a folder, not a file", ref))
@@ -1674,7 +1741,7 @@ func (p *Provider) Rename(ctx context.Context, src, dst string) error {
 	if err := checkPath(dst); err != nil {
 		return p.wrap("Rename", err)
 	}
-	id, err := p.resolve(ctx, src)
+	id, err := p.resolveLive(ctx, "Rename", src)
 	if err != nil {
 		return err
 	}
@@ -1687,7 +1754,7 @@ func (p *Provider) Rename(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return err
 	}
-	dstParentID, err := p.resolve(ctx, dstParentRef)
+	dstParentID, err := p.resolveLive(ctx, "Rename", dstParentRef)
 	if err != nil {
 		return err
 	}
@@ -1707,7 +1774,7 @@ func (p *Provider) Rename(ctx context.Context, src, dst string) error {
 // Delete removes one node. OneDrive moves it to the recycle bin
 // (DeleteToTrash is true), it is not permanently deleted.
 func (p *Provider) Delete(ctx context.Context, ref string) error {
-	id, err := p.resolve(ctx, ref)
+	id, err := p.resolveLive(ctx, "Delete", ref)
 	if err != nil {
 		return err
 	}
@@ -1968,10 +2035,19 @@ func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node,
 					n.Extra = map[string]string{}
 				}
 				n.Extra["pathUnknown"] = "true"
+				p.purgeIDMap(it.ID)
 			} else if it.Deleted == nil {
+				// Remote rename/move: drop the old cached
+				// path (and descendants under it) before
+				// recording the new one, or the old path
+				// keeps resolving to this item
+				// (2026-12-19 audit).
+				p.purgeIDMap(it.ID)
 				p.mu.Lock()
 				p.idMap[cleanRef(displayPathOf(it))] = it.ID
 				p.mu.Unlock()
+			} else {
+				p.purgeIDMap(it.ID)
 			}
 			out = append(out, n)
 		}

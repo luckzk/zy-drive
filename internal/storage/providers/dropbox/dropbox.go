@@ -216,6 +216,15 @@ func (p *Provider) Caps() domain.Caps {
 		MaxFileSize:              2 << 40, // 2 TiB per upload session: Dropbox raised the API session limit from 350 GiB to 2 TiB (staff announcement 2025-12-22); the API spec docstrings still say 350 GB, the 2 TiB figure is the newer word
 		MinPartSize:              chunkSize,
 		MaxPathLen:               0, // no documented hard limit
+		// Only "/" and "\" are always disallowed in Dropbox
+		// names (help.dropbox.com naming rules); the rest of
+		// the Windows set is merely not recommended and the
+		// API accepts it, so it is not rejected here. "/"
+		// and ":" are rejected by fileops.ValidateName for
+		// every drive; without "\" here a Finder name like
+		// `a\b.txt` reached the API and failed as a retryable
+		// internal error instead of a clear invalid_name.
+		IllegalChars: `\`,
 	}
 }
 

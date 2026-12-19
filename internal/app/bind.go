@@ -1117,6 +1117,12 @@ func (s *DesktopService) SetFPEnabled(ctx context.Context, mountID string, enabl
 	return s.app.SetFPEnabled(ctx, mountID, enabled)
 }
 
+// ClearFPCache drops one mount's cached directory
+// listings (metadata only, local copies stay).
+func (s *DesktopService) ClearFPCache(mountID string) error {
+	return s.app.ClearFPCache(mountID)
+}
+
 // ResetFPData unregisters all Finder domains and clears FP
 // state (local copies stay, detached).
 func (s *DesktopService) ResetFPData(ctx context.Context) error {

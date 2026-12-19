@@ -556,6 +556,7 @@ export const api = {
   setFPEnabled: (mountID: string, enabled: boolean) => DesktopService.setFPEnabled(mountID, enabled),
   getFPHelperStatus: () => DesktopService.getFPHelperStatus(),
   setFPHelperEnabled: (enabled: boolean) => DesktopService.setFPHelperEnabled(enabled),
+  clearFPCache: (mountID: string) => DesktopService.clearFPCache(mountID),
   resetFPData: () => DesktopService.resetFPData(),
   revealFPDomainInFinder: (mountID: string) => DesktopService.revealFPDomainInFinder(mountID),
   deleteFPLocalCopies: (mountID: string) => DesktopService.deleteFPLocalCopies(mountID),

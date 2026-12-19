@@ -31,6 +31,7 @@ frontend/public/fonts/*.woff2
 # export-logo-png.mjs 生成，见 README 的 macOS 图标一节）
 frontend/public/logo.png
 resources/icon.png
+resources/tray-icon.png
 
 # Visual check (scripts/visual-check): harness deps, browser, shots — never commit
 scripts/visual-check/node_modules/

@@ -95,6 +95,10 @@ type mockDrive struct {
 	// paged recursive listing's between-pages hook can be
 	// exercised without seeding a thousand files.
 	listPageSize int
+	// lastPatchQuery records the raw query of the most
+	// recent files.update PATCH (addParents/removeParents
+	// assertions for Rename).
+	lastPatchQuery string
 }
 
 func newMockDrive() *mockDrive {
@@ -390,6 +394,7 @@ func (m *mockDrive) handler(w http.ResponseWriter, r *http.Request) {
 			if t, ok := meta["trashed"].(bool); ok {
 				f.trashed = t
 			}
+			m.lastPatchQuery = r.URL.RawQuery
 			// Restore-to-root passes addParents/removeParents
 			// as query params (files.update semantics).
 			if add := r.URL.Query().Get("addParents"); add != "" {

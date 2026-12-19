@@ -729,6 +729,22 @@ var migrations = []string{
 	// Settings sync concurrency.
 	`ALTER TABLE sync_jobs ADD COLUMN upload_concurrency INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE sync_jobs ADD COLUMN download_concurrency INTEGER NOT NULL DEFAULT 0`,
+	// v81 (v0.73.0, Finder 挂载目录元数据缓存): one row per
+	// folder whose complete children listing is cached
+	// locally in fp_items (parent_id = '' is the root).
+	// Enumeration serves the cached listing immediately
+	// (stale-while-revalidate); stale=1 means a change-feed
+	// entry touched this folder and a refresh is owed.
+	// File contents are never cached by this table.
+	`CREATE TABLE IF NOT EXISTS fp_dir_cache (
+		domain_id TEXT NOT NULL,
+		parent_id TEXT NOT NULL DEFAULT '',
+		parent_ref TEXT NOT NULL DEFAULT '',
+		item_count INTEGER NOT NULL DEFAULT 0,
+		stale INTEGER NOT NULL DEFAULT 0,
+		cached_at TEXT NOT NULL,
+		PRIMARY KEY (domain_id, parent_id)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

@@ -102,13 +102,27 @@ func runDesktop(application *app.App, addr string, devShell bool, frontendDir st
 // `node scripts/visual-check/export-logo-png.mjs`. Missing icon
 // is best-effort only: the tray falls back to a title-only item
 // and the Dock keeps its generic icon, never a crash.
-func loadAppIcon() ([]byte, error) {
-	candidates := []string{"resources/icon.png"}
+func loadAppIcon() ([]byte, error) { return loadIconFile("icon.png") }
+
+// loadTrayIcon reads the menu-bar icon (resources/tray-icon.png,
+// 64x64): the app icon's ~80%-width artwork on a 1024 canvas is
+// mostly padding at menu-bar size, so the tray gets its own
+// near-full-bleed render. Falls back to the app icon when the
+// tray render is absent (older package).
+func loadTrayIcon() ([]byte, error) {
+	if b, err := loadIconFile("tray-icon.png"); err == nil {
+		return b, nil
+	}
+	return loadAppIcon()
+}
+
+func loadIconFile(name string) ([]byte, error) {
+	candidates := []string{filepath.Join("resources", name)}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		candidates = append(candidates,
-			filepath.Join(dir, "..", "Resources", "icon.png"),
-			filepath.Join(dir, "icon.png"),
+			filepath.Join(dir, "..", "Resources", name),
+			filepath.Join(dir, name),
 		)
 	}
 	var lastErr error
@@ -219,6 +233,10 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 	if iconErr != nil {
 		log.Printf("desktop: no app icon found (run: node scripts/visual-check/export-logo-png.mjs): %v", iconErr)
 	}
+	trayPNG, trayErr := loadTrayIcon()
+	if trayErr != nil {
+		log.Printf("desktop: no tray icon found: %v", trayErr)
+	}
 	mygo.App.WhenReady(func() {
 		mygo.App.SetMenu(buildMenu())
 		if iconPNG != nil {
@@ -228,9 +246,10 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 			}
 		}
 		if _, err := mygo.NewTray(mygo.TrayOptions{
-			ID:      "zy-drive",
-			Icon:    iconPNG,
-			Title:   "ZyDrive",
+			ID:   "zy-drive",
+			Icon: trayPNG,
+			// No Title: menu bar shows the icon only (user
+			// 2026-12-19). ToolTip still names the app on hover.
 			ToolTip: "ZyDrive",
 			Menu: mygo.NewMenu([]*mygo.MenuItem{
 				{Label: "显示主窗口", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Show() }},

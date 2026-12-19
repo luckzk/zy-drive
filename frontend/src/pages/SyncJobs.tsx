@@ -746,19 +746,6 @@ export default function SyncJobsPage({
                         <div className="run-bar-fill" style={{ width: `${pct}%` }} />
                       </div>
                     )}
-                    <div className="sync-list-actions">
-                      <button
-                        className="btn-primary btn-sm"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void runNow(j)
-                        }}
-                        disabled={isJobRunning(j) || j.enabled === false}
-                        title={j.enabled === false ? '任务已停用，启用后才能同步' : undefined}
-                      >
-                        {isJobRunning(j) ? '运行中…' : '立即同步'}
-                      </button>
-                    </div>
                   </div>
                 )
               })}

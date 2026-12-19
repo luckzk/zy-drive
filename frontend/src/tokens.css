@@ -2673,18 +2673,21 @@ button.music-cover-mini { cursor: pointer; }
 .agent-dash-delete:hover { color: var(--danger); border-color: var(--border); }
 .agent-dash-confirm { font-size: 13px; color: var(--danger); white-space: nowrap; }
 
-/* 次级区：测速/更新折叠 */
+/* 次级区：测速/更新紧凑并排小卡片切换，展开面板占整行 */
 .agent-dash-secondary { display: grid; gap: 12px; }
-.agent-dash-panel.sub { padding: 0; margin-bottom: 0; background: transparent; }
-.agent-dash-fold-head {
-  display: flex; align-items: center; gap: 10px; width: 100%;
-  padding: 13px 20px; border: none; background: transparent; color: var(--ink);
-  font-family: inherit; cursor: pointer; text-align: left; border-radius: var(--radius);
+.agent-dash-secondary-row { display: flex; gap: 12px; flex-wrap: wrap; }
+.agent-dash-toggle-card {
+  display: inline-flex; align-items: center; gap: 10px; width: fit-content;
+  padding: 11px 16px; border: 1px solid var(--border); background: var(--paper);
+  color: var(--ink); font-family: inherit; cursor: pointer; text-align: left;
+  border-radius: var(--radius); transition: border-color 200ms var(--ease), background 200ms var(--ease);
 }
-.agent-dash-fold-head:hover { background: var(--card); }
-.agent-dash-fold-head .agent-dash-panel-title { font-size: 15px; }
+.agent-dash-toggle-card:hover { background: var(--card); }
+.agent-dash-toggle-card.active { border-color: var(--brand); background: var(--selected); }
+.agent-dash-toggle-card .agent-dash-panel-title { font-size: 15px; }
+.agent-dash-panel.sub { padding: 0; margin-bottom: 0; }
 .agent-dash-fold-arrow { font-size: 13px; color: var(--ink-secondary); }
-.agent-dash-fold-body { padding: 2px 20px 18px; }
+.agent-dash-fold-body { padding: 16px 20px 18px; }
 .agent-dash-desc { margin: 0 0 12px; font-size: 13px; color: var(--ink-secondary); }
 .agent-dash-speed-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -2699,6 +2702,5 @@ button.music-cover-mini { cursor: pointer; }
 }
 .agent-dash-speed-fail { font-size: 13px; font-weight: 400; color: var(--danger); word-break: break-all; }
 .agent-dash-update-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-/* 测速/更新等低频动作按钮自适应内容宽度、左对齐，不拉满整行；
-   折叠标题条（.agent-dash-fold-head）保持全宽可点。 */
+/* 测速/更新等低频动作按钮自适应内容宽度、左对齐，不拉满整行。 */
 .agent-dash-action-btn { width: fit-content; flex: 0 0 auto; align-self: flex-start; }

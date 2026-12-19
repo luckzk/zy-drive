@@ -548,12 +548,16 @@ export default function SettingsPage({
       })
     }
   }
-  const fpAction = async (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset') => {
+  const fpAction = async (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset' | 'clearCache') => {
     try {
       if (action === 'reveal') await api.revealFPDomainInFinder(mountId)
       if (action === 'deleteCopies') {
         await api.deleteFPLocalCopies(mountId)
         onToast?.('本地副本已删除，云端文件不受影响。')
+      }
+      if (action === 'clearCache') {
+        await api.clearFPCache(mountId)
+        onToast?.('目录缓存已清除，打开文件夹时会重新获取，已下载文件不受影响。')
       }
       if (action === 'reset') {
         await api.resetFPData()

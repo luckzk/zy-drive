@@ -79,6 +79,7 @@ APP_PLATFORM ?= darwin/arm64
 
 check-icon:
 	@test -f resources/icon.png || { echo "resources/icon.png is missing — the .app would get a generic icon."; echo "Regenerate it first (PNG is binary and cannot be pushed to the repo):"; echo "  node scripts/visual-check/export-logo-png.mjs"; exit 1; }
+	@python3 -c "import struct,sys; d=open('resources/icon.png','rb').read(24); w,h=struct.unpack('>II',d[16:24]); sys.exit(0 if w==h else 1)" 2>/dev/null || { echo "resources/icon.png is not square — the Dock icon would be squeezed. Regenerate it:"; echo "  node scripts/visual-check/export-logo-png.mjs"; exit 1; }
 
 app: check-icon
 	@command -v mygo >/dev/null 2>&1 || { echo "mygo CLI not found in PATH. Install it with:"; echo "  go install github.com/egoist/mygo/cmd/mygo@v0.10.0"; exit 1; }

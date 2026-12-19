@@ -371,8 +371,8 @@ export interface Caps {
   supportsMount: boolean;
   /**
    * SupportsFileProvider is whether this mount can be exposed
-   * in Finder via Apple File Provider (v0.73.0, first version:
-   * OneDrive and Google Drive only). The Settings page shows
+   * in Finder via Apple File Provider (v0.73.0: OneDrive and
+   * Google Drive first, Dropbox joined in P1). The Settings page shows
    * the FP switch only when true; other drives get no switch
    * (capability missing = hidden, never greyed out).
    */
@@ -641,6 +641,14 @@ export interface FPDomainStatus {
   stateText: string;
   lastError?: string;
   proEntitled: boolean;
+  /**
+   * Directory-metadata cache footprint (folders/items
+   * cached locally, approximate bytes). File contents
+   * are not part of it.
+   */
+  cacheDirs: number;
+  cacheItems: number;
+  cacheBytes: number;
 }
 
 /**
@@ -2804,6 +2812,11 @@ export const DesktopService = {
    * provably gone and returns how many were removed (v0.32.0).
    */
   cleanupInvalidRecents: bind<[], number>("DesktopService.CleanupInvalidRecents", () => []),
+  /**
+   * ClearFPCache drops one mount's cached directory
+   * listings (metadata only, local copies stay).
+   */
+  clearFPCache: bind<[string], void>("DesktopService.ClearFPCache", (mountID: string) => [mountID]),
   /**
    * ClearMountCache deletes cached files that are neither dirty
    * nor pinned and reports the freed bytes.

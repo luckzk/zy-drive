@@ -641,8 +641,25 @@ func (p *Provider) displayPathForID(id string) (string, bool) {
 // the folder (the old pageSize=1 query took whichever came
 // first).
 func (p *Provider) findChild(ctx context.Context, parentID, name string) (string, error) {
+	return p.findChildMode(ctx, parentID, name, false)
+}
+
+// findExistingFile is findChild for upload overwrite
+// resolution: Drive allows a file and a folder with the
+// same name in one parent, and the folder preference
+// above would hand the upload the folder's ID to
+// overwrite (2026-12-19 audit). Only a non-folder match
+// counts; a same-name folder alone means create new.
+func (p *Provider) findExistingFile(ctx context.Context, parentID, name string) (string, error) {
+	return p.findChildMode(ctx, parentID, name, true)
+}
+
+func (p *Provider) findChildMode(ctx context.Context, parentID, name string, fileOnly bool) (string, error) {
+	// Drive query literals escape backslash first, then the
+	// quote (a legal Drive name may contain both).
+	escaped := strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), "'", "\\'")
 	q := fmt.Sprintf("name = '%s' and '%s' in parents and trashed = false",
-		strings.ReplaceAll(name, "'", "\\'"), parentID)
+		escaped, parentID)
 	u := p.apiBase + "/drive/v3/files?q=" + url.QueryEscape(q) +
 		"&fields=" + url.QueryEscape("files(id,mimeType)") + "&pageSize=10"
 	var resp struct {
@@ -651,29 +668,33 @@ func (p *Provider) findChild(ctx context.Context, parentID, name string) (string
 	if err := p.getJSON(ctx, "Stat", u, &resp); err != nil {
 		return "", err
 	}
-	if id := pickChild(resp.Files, name, false); id != "" {
+	if id := pickChildMode(resp.Files, name, false, fileOnly); id != "" {
 		return id, nil
 	}
 	children, err := p.listChildren(ctx, parentID)
 	if err != nil {
 		return "", err
 	}
-	if id := pickChild(children, name, true); id != "" {
+	if id := pickChildMode(children, name, true, fileOnly); id != "" {
 		return id, nil
 	}
 	return "", p.wrap("Stat", fmt.Errorf("drive: no such file or folder: %s: %w", name, storage.ErrNotFound))
 }
 
-// pickChild chooses among same-name candidates: exact name match
-// (when checkName), folder mime first, else the first match.
-// Returns "" when nothing matches.
-func pickChild(files []driveFile, name string, checkName bool) string {
+// pickChildMode chooses among same-name candidates: exact
+// name match (when checkName); folder mime first for path
+// navigation, or files only for upload overwrite
+// resolution. Returns "" when nothing matches.
+func pickChildMode(files []driveFile, name string, checkName, fileOnly bool) string {
 	first := ""
 	for _, f := range files {
 		if checkName && f.Name != name {
 			continue
 		}
 		if f.MimeType == folderMime {
+			if fileOnly {
+				continue
+			}
 			return f.ID
 		}
 		if first == "" {
@@ -694,6 +715,29 @@ func (p *Provider) invalidate(paths ...string) {
 			}
 		}
 	}
+}
+
+// purgeIDMap drops every display-path mapping for one file
+// ID. Rename/Delete/delta-removed know the ID but not
+// necessarily the display path it was cached under (FP
+// addresses items by bare ID), so path-prefix invalidation
+// alone left stale mappings resolving to the moved/trashed
+// file (2026-12-19 audit). A multi-parent file's other
+// alias paths re-resolve by name walk on next use.
+func (p *Provider) purgeIDMap(id string) []string {
+	if id == "" {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var old []string
+	for display, mapped := range p.idMap {
+		if mapped == id {
+			old = append(old, display)
+			delete(p.idMap, display)
+		}
+	}
+	return old
 }
 
 // listChildren returns the direct children of a folder ID.
@@ -732,7 +776,14 @@ func (p *Provider) getFile(ctx context.Context, op, id string) (driveFile, error
 		return driveFile{}, err
 	}
 	if f.Trashed {
-		return driveFile{}, p.wrap(op, fmt.Errorf("drive: file is in trash: %s", id))
+		// Trashed is not-found (mirrors StatByID): FP delete
+		// of an already-trashed file is result-idempotent,
+		// children of a trashed folder are 404, and a save
+		// over a remotely trashed file takes the
+		// conflict-copy branch — all keyed on ErrNotFound.
+		// Without the wrap this surfaced as internal 500
+		// (2026-12-19 audit).
+		return driveFile{}, p.wrap(op, fmt.Errorf("drive: file is in trash: %s: %w", id, storage.ErrNotFound))
 	}
 	return f, nil
 }
@@ -1085,7 +1136,7 @@ func (p *Provider) upload(ctx context.Context, ref string, r io.Reader, size int
 		displayRef = parentDisplay + "/" + name
 	}
 	// Overwrite when a file of the same name already exists.
-	existingID, _ := p.findChild(ctx, parentID, name)
+	existingID, _ := p.findExistingFile(ctx, parentID, name)
 	if size >= 0 && size <= multipartLimit {
 		data, err := io.ReadAll(io.LimitReader(r, multipartLimit+1))
 		if err != nil {
@@ -1455,26 +1506,48 @@ func (p *Provider) Rename(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return err
 	}
-	srcParentRef := path.Dir(src)
-	if srcParentRef == "." {
-		srcParentRef = "/"
-	}
 	dstParentRef := path.Dir(dst)
 	if dstParentRef == "." {
 		dstParentRef = "/"
-	}
-	srcParentID, err := p.resolve(ctx, srcParentRef)
-	if err != nil {
-		return err
 	}
 	dstParentID, err := p.resolve(ctx, dstParentRef)
 	if err != nil {
 		return err
 	}
+	// The source parents come from the file itself, never
+	// from the src ref's shape: FP addresses items by bare
+	// file ID, whose "parent" path is always the root, so
+	// deriving it sent no parent change on a folder->root
+	// move (the file stayed in the folder) and
+	// removeParents=root on a folder->folder move (the
+	// file gained a second parent) — 2026-12-19 audit.
+	file, err := p.getFile(ctx, "Rename", id)
+	if err != nil {
+		return err
+	}
+	if dstParentID == p.rootID {
+		// Canonicalise the root alias: parents lists the
+		// root folder's real ID, not "root".
+		if root, rerr := p.getFile(ctx, "Rename", dstParentID); rerr == nil && root.ID != "" {
+			dstParentID = root.ID
+		}
+	}
+	var remove []string
+	dstIsParent := false
+	for _, parent := range file.Parents {
+		if parent == dstParentID {
+			dstIsParent = true
+		} else {
+			remove = append(remove, parent)
+		}
+	}
 	meta, _ := json.Marshal(map[string]any{"name": path.Base(dst)})
 	u := p.apiBase + "/drive/v3/files/" + url.PathEscape(id) + "?fields=" + url.QueryEscape(fileFields)
-	if srcParentID != dstParentID {
-		u += "&addParents=" + url.QueryEscape(dstParentID) + "&removeParents=" + url.QueryEscape(srcParentID)
+	if !dstIsParent {
+		u += "&addParents=" + url.QueryEscape(dstParentID)
+	}
+	if len(remove) > 0 {
+		u += "&removeParents=" + url.QueryEscape(strings.Join(remove, ","))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, u, bytes.NewReader(meta))
 	if err != nil {
@@ -1487,6 +1560,7 @@ func (p *Provider) Rename(ctx context.Context, src, dst string) error {
 	}
 	resp.Body.Close()
 	p.invalidate(src, dst)
+	p.purgeIDMap(id)
 	return nil
 }
 
@@ -1509,6 +1583,7 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 	}
 	resp.Body.Close()
 	p.invalidate(ref)
+	p.purgeIDMap(id)
 	return nil
 }
 
@@ -1778,6 +1853,11 @@ func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node,
 		}
 		for _, c := range resp.Changes {
 			if c.Removed || c.File.Trashed {
+				// Purge cached display paths for the gone
+				// file, or a later path lookup resolves
+				// through the stale mapping (2026-12-19
+				// audit).
+				p.purgeIDMap(c.FileID)
 				n := c.File.node("")
 				if n.StableID == "" {
 					n.StableID = c.FileID
@@ -1810,7 +1890,13 @@ func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node,
 					n.Extra = map[string]string{}
 				}
 				n.Extra["pathUnknown"] = "true"
+				p.invalidate(p.purgeIDMap(c.File.ID)...)
 			} else {
+				// Remote rename/move: drop the old cached
+				// display path and descendants under it
+				// before recording the new one
+				// (2026-12-19 audit).
+				p.invalidate(p.purgeIDMap(c.File.ID)...)
 				p.mu.Lock()
 				p.idMap[display] = c.File.ID
 				p.mu.Unlock()

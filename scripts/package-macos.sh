@@ -102,6 +102,11 @@ if [ "$SKIP_MYGO" -eq 0 ]; then
   command -v mygo >/dev/null || { echo "mygo CLI 不在 PATH。安装：go install github.com/egoist/mygo/cmd/mygo@v0.10.0（与 Makefile 的 app 目标同口径）。" >&2; exit 1; }
   # 与 Makefile 的 check-icon 同口径：没有图标 .app 会用通用图标。
   [ -f resources/icon.png ] || { echo "resources/icon.png 不存在，.app 会用通用图标。先重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
+  # 图标必须正方形：非正方形源图会被 mygo 拉进方形的 .icns/Dock
+  # 槽位压扁（2026-12-19 用户截图，源图曾是 1024x723）。
+  ICON_W="$(sips -g pixelWidth resources/icon.png 2>/dev/null | awk '/pixelWidth/{print $2}')"
+  ICON_H="$(sips -g pixelHeight resources/icon.png 2>/dev/null | awk '/pixelHeight/{print $2}')"
+  [ -n "$ICON_W" ] && [ "$ICON_W" = "$ICON_H" ] || { echo "resources/icon.png 不是正方形（${ICON_W}x${ICON_H}），Dock 图标会被压扁。重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
 fi
 
 XCODE_PROJECT="${XCODE_PROJECT:-ZyDriveFileProvider/ZyDriveFileProvider.xcodeproj}"
@@ -252,6 +257,11 @@ swiftc -emit-library -o "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib" \
 mkdir -p "$APP_DIR/Contents/Resources/frontend"
 rm -rf "$APP_DIR/Contents/Resources/frontend/dist"
 ditto frontend/dist "$APP_DIR/Contents/Resources/frontend/dist"
+# 菜单栏图标（桌面按 Contents/Resources/tray-icon.png 查找，
+# 缺失时回退 app 图标；mygo build 只带 icon.png）。
+if [ -f resources/tray-icon.png ]; then
+  ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
+fi
 rm -rf "$APP_DIR/Contents/PlugIns/$APPEX_NAME"
 ditto "$APPEX_SRC" "$APP_DIR/Contents/PlugIns/$APPEX_NAME"
 rm -f "$APP_DIR/Contents/Helpers/$HELPER_NAME"
