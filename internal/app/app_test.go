@@ -155,3 +155,30 @@ func TestLocalProviderThroughApp(t *testing.T) {
 		t.Fatalf("MountByID(local): %v %+v", err, m)
 	}
 }
+
+func TestNormalizeLocalJob(t *testing.T) {
+	a := &App{}
+	job := &domain.SyncJob{
+		ID: "j1", SrcMount: domain.LocalMountID, SrcRef: "local:///tmp/a",
+		DstMount: "m1", DstRef: "/photos", Direction: domain.DirectionCopy,
+		RunOn: domain.RunOnAgent, AgentID: "ag-1", NoSpool: true, Continuous: true,
+	}
+	if err := a.normalizeLocalJob(job); err == nil {
+		t.Fatalf("local folder on an Agent must be rejected")
+	}
+	job.RunOn = domain.RunOnLocal
+	job.AgentID = ""
+	if err := a.normalizeLocalJob(job); err != nil {
+		t.Fatalf("local job should normalize: %v", err)
+	}
+	if job.NoSpool {
+		t.Fatalf("stale NoSpool must be cleared, got %+v", job)
+	}
+	if !job.Continuous {
+		t.Fatalf("local-source Continuous must be kept (fsnotify watch), got %+v", job)
+	}
+	cloud := &domain.SyncJob{SrcMount: "m1", DstMount: "m2", RunOn: domain.RunOnAgent, NoSpool: true}
+	if err := a.normalizeLocalJob(cloud); err != nil || !cloud.NoSpool {
+		t.Fatalf("cloud job must be untouched: err=%v job=%+v", err, cloud)
+	}
+}

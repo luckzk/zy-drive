@@ -681,6 +681,28 @@ func (a *App) ListSyncJobs() []*domain.SyncJob {
 	return jobs
 }
 
+// normalizeLocalJob is the backend backstop for local-folder
+// jobs (pseudo-mount "local" or a provider=local mount, which
+// ValidateJob cannot see): they can only run on this machine —
+// an Agent runOn is rejected here rather than silently moved —
+// and NoSpool is meaningless for a local side, so a stale value
+// is cleared on save. Continuous is NOT cleared: a local source
+// continuous-syncs via the fsnotify tree watch
+// (continuous_local.go), and a cloud source with a local target
+// keeps its change-cursor watch. The editor hides the
+// meaningless settings and switches stock Agent jobs back to
+// local with a Toast before saving; this guards other callers.
+func (a *App) normalizeLocalJob(job *domain.SyncJob) error {
+	if !a.jobInvolvesLocal(job) {
+		return nil
+	}
+	if job.RunOn != domain.RunOnLocal {
+		return fmt.Errorf("app: a job with a local folder can only run on this machine (runOn=local), not on an Agent")
+	}
+	job.NoSpool = false
+	return nil
+}
+
 // SaveSyncJob validates and persists a job, assigning an ID and
 // timestamps when missing. Returns the stored job.
 //
@@ -692,6 +714,9 @@ func (a *App) ListSyncJobs() []*domain.SyncJob {
 // the mount root once the transient DstCurrentRef is gone. The
 // transient field itself is cleared on the returned job.
 func (a *App) SaveSyncJob(job *domain.SyncJob) (*domain.SyncJob, error) {
+	if err := a.normalizeLocalJob(job); err != nil {
+		return nil, err
+	}
 	if err := ValidateJob(job); err != nil {
 		return nil, err
 	}

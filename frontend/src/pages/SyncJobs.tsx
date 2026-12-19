@@ -821,7 +821,7 @@ export default function SyncJobsPage({
                       className="job-meta"
                       items={[
                         {
-                          text: `持续同步：${agentProgress[job.id]?.continuousWatching ? '监听中' : job.enabled === false ? '任务已停用' : '未监听（源端不支持或执行端未启动）'}`,
+                          text: `持续同步：${agentProgress[job.id]?.continuousWatching ? '监听中' : job.enabled === false ? '任务已停用' : agentProgress[job.id]?.continuousError ? '未监听（见下方错误）' : '未监听（执行端未启动）'}`,
                           tone: agentProgress[job.id]?.continuousWatching ? 'cyan' : 'amber',
                         },
                         ...(agentProgress[job.id]?.continuousLastCheck
@@ -855,7 +855,7 @@ export default function SyncJobsPage({
                   >
                     {isJobRunning(job) ? '运行中…' : '立即同步'}
                   </button>
-                  {(job.continuous || (mounts.find((m) => m.id === job.srcMount)?.caps.supportsDelta ?? false)) && (
+                  {(job.continuous || job.srcMount === 'local' || (mounts.find((m) => m.id === job.srcMount)?.provider === 'local') || (mounts.find((m) => m.id === job.srcMount)?.caps.supportsDelta ?? false)) && (
                     <button
                       className="btn btn-sm"
                       disabled={togglingId === job.id}

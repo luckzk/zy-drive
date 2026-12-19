@@ -46,6 +46,11 @@ func New(cfg storage.Config) (storage.Provider, error) {
 	return &Provider{root: abs}, nil
 }
 
+// Root returns the absolute folder this provider is rooted at
+// (the app layer's continuous-sync watcher resolves the source
+// tree from it when mount metadata carries no RootRef).
+func (p *Provider) Root() string { return p.root }
+
 // Caps declares local-filesystem capabilities.
 func (p *Provider) Caps() domain.Caps {
 	return domain.Caps{

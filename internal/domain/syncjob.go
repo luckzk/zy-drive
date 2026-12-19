@@ -91,10 +91,12 @@ type SyncJob struct {
 	AgentID string `json:"agentId,omitempty"`
 	// Continuous (v0.72.57 持续同步): watch the source for
 	// changes (Google Drive changes / OneDrive delta /
-	// Dropbox longpoll) and auto-run incremental rounds in
-	// batches. Only meaningful when the source provider
-	// implements storage.DeltaSource; the executor (desktop
-	// for local jobs, Agent otherwise) owns the watcher.
+	// Dropbox longpoll / a local folder's fsnotify tree
+	// watch) and auto-run incremental rounds in batches.
+	// Only meaningful when the source implements
+	// storage.DeltaSource or is a local folder; the executor
+	// (desktop for local jobs, Agent otherwise) owns the
+	// watcher.
 	Continuous bool `json:"continuous,omitempty"`
 	// NoSpool (v0.72.68 不落盘流式传输): true 时本任务复制走
 	// 管道流式（边下边传），不先 spool 落盘再上传，因此没有
