@@ -163,7 +163,9 @@ ZyDrive 用不着那个。
 
 ---
 
-维护者注（不面向用户）：打包流程见 `scripts/package-macos.sh`，
+维护者注（不面向用户）：GitHub Actions 打包与 Release 中转见
+`docs/github-release-packaging.md`（ad-hoc 签名口径同本页）；
+本地自签打包流程见 `scripts/package-macos.sh`，
 签名证书生成/备份/恢复见 `scripts/make-signing-cert.sh -h`，
 口径依据 `docs/file-provider-architecture.md` §8（自签、无公证、
 回退阶梯、更新与订阅告知口径）。本页的 Release 链接占位符在
