@@ -36,8 +36,9 @@ Pro 接线：公开仓库只有接口（`internal/app/progate.go` 的
 1. WP-01 未做 schema 代码生成：Go/Swift DTO 手写对齐，
    改协议必须同批改两边（计划 §0 规则保留）。
 2. WP-04 只抽了 fpapi 用的 fileops，binds/同步未迁移。
-3. children 未接浏览缓存（`cached` 恒 false，现列现回）；
-   大目录分页是列完再分页，不是流式分页。
+3. ~~children 未接浏览缓存~~（2026-12-19 晚已接目录元数据
+   缓存+预取，见文末节）；大目录分页是列完再分页，不是
+   流式分页。
 4. OneDrive 条件写只覆盖 ≤4MiB 简单 PUT；大文件 Stat+sha1
    兜底，竞态窗口存在（计划 §8.1 已预告）。
 5. Google Drive 无条件写（files.update 无文档化 If-Match），
@@ -414,3 +415,80 @@ fpapi/fileops/changefeed：
   预签名，如需可手动清）。界面层内存中的错误文本
   （进度面板 lastError 等）未脱敏——只活在进程内、
   不落盘，落盘副本（run_details）已脱敏。
+
+## 图标修复（2026-12-19 晚，用户截图）
+
+- **根因**：`export-logo-png.mjs` 第 2 步视口误写 1024x723，
+  `resources/icon.png` 实为 1024x723 非正方形，被 mygo 拉进
+  方形 .icns/Dock 槽位横向压扁。已修脚本：icon.png 1024x1024
+  画布、云朵 820x579 居中（宽约 80%，实测内容 804x563 居中）；
+  新增 `resources/tray-icon.png` 64x64（云朵 60x42 近满幅）供
+  菜单栏，`cmd/desktop/mygo.go` 菜单栏去掉 Title 只留图标
+  （ToolTip 保留），tray 图标缺失回退 app 图标。
+  `package-macos.sh` 注入 tray-icon.png 并校验 icon.png 正方形
+  （sips），`make check-icon` 同校验；`.gitignore` 补 tray 图标。
+- **验证**：脚本重跑三图尺寸正确；本地 PIL 生成 icns 档位
+  16@2x/32@2x/128/128@2x/256/256@2x/512/512@2x 齐全；
+  `go vet ./cmd/desktop/`、`make check-icon`、`bash -n` 过。
+  打包机已换装正方形 icon.png/tray-icon.png/AppIcon.icns
+  （iconutil 本地生成）并分层重签，`codesign --verify --deep
+  --strict` 过、扩展 pluginkit 注册仍在。桌面未重启（目录缓存
+  任务并行部署中）：菜单栏去字与 Dock 新图标随下一次桌面
+  二进制部署/重启生效，部署时须带上新 icon.png/tray-icon.png。
+
+## 目录元数据缓存 + 预取（2026-12-19 晚，用户实测提出）
+
+用户首次打开顶层下一层文件夹不立即打开——懒枚举下本地
+没存目录，children 现调 API。本批补齐：
+
+- **本地存目录元数据**（迁移 v81 `fp_dir_cache`）：每盘
+  文件夹完整 children 列表落本地（子项即 fp_items 行，
+  含名称/大小/时间/类型/父级/缓存时间）。枚举优先返回
+  缓存（stale-while-revalidate：先给缓存、后台刷新后
+  signal Finder），无缓存才同步等 API；`cached` 字段
+  如实返回。刷新做对账：枚举型子项消失即墓碑，
+  materialized/pinned 不动（可能是未传完的本地文件）。
+- **失效**：changefeed 新增 OnEntries 钩子，远程 delta 与
+  本地 FP 操作（RecordLocal）同批精准标记受影响父目录
+  stale 并排后台刷新；TTL 10 分钟兜底。
+- **后台预取循环**：挂载开启后从根广度优先预取目录
+  元数据（限深 6、每盘限 2000 文件夹/50000 项自适应
+  分批），60s 种子循环补 stale/过期/未缓存前沿（重启
+  续跑）。与增量共用预算口径：后台预取在 delta 轮次
+  在飞、挂载退避（429 优先）、电池供电、30 分钟无
+  Finder 活动时暂停；单 worker 串行 + 150ms 节奏；
+  错误退避 30s 起（429 类 60s 起）翻倍至 5 分钟。
+  电源状态 darwin `pmset -g batt`（缓存 1 分钟），
+  探测失败按接电源算不误停。
+- **点击优先**：枚举某文件夹时该目录 stale 刷新最高
+  优先级插队，其子文件夹预取其次（打开一层暖下一层），
+  后台 BFS 最低；队列内同目录合并升级优先级，阻塞的
+  后台任务不挡用户任务。
+- **文件内容不预下载**：物化仍按需/用户固定。设置页
+  挂载节文案如实说明只存目录信息；每盘显示目录缓存
+  文件夹数/项数/约占用，可「清除目录缓存」（保留
+  materialized 项与祖先文件夹的代理 ID）。
+- **日志**：`[fp-cache]` 枚举 miss/stale/慢行、预取进度
+  （每 50 文件夹）、暂停退避；每 5 分钟
+  `[fp-cache-summary]` 含命中率与平均枚举耗时。
+- **测试**：cache DAO（往返/stale/统计/清除保留）、
+  fpapi（miss→hit 不再调 API、SWR 失效刷新+signal、
+  TTL、 BFS 无枚举自暖二层、优先级与深空闲/退避
+  策略）新增；既有契约测试回收站恢复/替换枚举改为
+  按 Finder 信号重枚举轮询（SWR 语义）。cache/
+  changefeed/fpapi/app 测试、vet、make lint、前端
+  tsc/build 全过。未升版本、未推送。
+- **打包机实测（2026-12-19 晚）**：新桌面+fpdaemon+前端
+  +新 icon.png（1024×1024）/tray-icon.png 一并部署，
+  分层带 entitlements 重签（appex entitlements 在、
+  pluginkit 扩展 0.73.0 启用标记在、CloudStorage 三盘
+  条目在），桌面重启后菜单栏去字/Dock 新图标随新二进制
+  生效（GUI 观感待用户确认）。迁移 v81 自动应用。
+  打包机当时**电池供电**，后台 BFS 预取按省电策略
+  暂停（策略生效证据）；点击优先通道照常：fpapi 直测
+  三盘根目录首次 515–1246ms（miss 调 API）→ 二次
+  21–34ms（cached=true）；二层文件夹首次 471–612ms
+  → 二次 17–27ms。枚举顺带暖下一层，数十秒内已缓存
+  21 个文件夹/273 项。接电源后后台 BFS 应自动续暖
+  全树，`[fp-cache-summary]` 命中率待用户 10 盘测试
+  时一并看。

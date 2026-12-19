@@ -4,6 +4,7 @@
 import type { FPDomainStatus, FPHelperStatus, Mount, MountEntryStatus, Settings, VolumeStatus } from '../../mygo'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import { SectionHead, Switch, Row } from './shared'
+import { formatSize } from '../../lib/format'
 
 export function MountSection({
   driverLabel,
@@ -37,7 +38,7 @@ export function MountSection({
   fpToggling: Record<string, boolean>
   fpError: Record<string, string>
   toggleFP: (entry: FPDomainStatus, next: boolean) => Promise<void>
-  fpAction: (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset') => Promise<void>
+  fpAction: (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset' | 'clearCache') => Promise<void>
   fpHelper: FPHelperStatus | null
   fpHelperToggling: boolean
   toggleFPHelper: (next: boolean) => Promise<void>
@@ -56,7 +57,7 @@ export function MountSection({
       <>
         <Row
           title="Finder 挂载（Pro）"
-          desc="OneDrive、Google Drive 和 Dropbox 可以直接出现在 Finder 边栏「位置」里，文件按需下载、改完自动传回，不用装驱动。Google 共享盘暂不支持挂载，个人盘文件正常显示。Dropbox 删除的文件进 Dropbox 回收站（已删除文件，30 天内可恢复），挂载里不显示回收站。首次开启还要在系统里启用 ZyDrive：macOS 15 及以上到「系统设置 → 通用 → 登录项与扩展 → File Provider」打开开关；macOS 14 到「系统设置 → 隐私与安全性 → 扩展 → File Provider」打开，或在 Finder 设置「边栏 → 位置」勾选 ZyDrive。"
+          desc="目录信息会缓存在本机并在后台更新，打开文件夹不用等网络；文件内容仍按需下载，不会预先全量下载。OneDrive、Google Drive 和 Dropbox 可以直接出现在 Finder 边栏「位置」里，文件按需下载、改完自动传回，不用装驱动。Google 共享盘暂不支持挂载，个人盘文件正常显示。Dropbox 删除的文件进 Dropbox 回收站（已删除文件，30 天内可恢复），挂载里不显示回收站。首次开启还要在系统里启用 ZyDrive：macOS 15 及以上到「系统设置 → 通用 → 登录项与扩展 → File Provider」打开开关；macOS 14 到「系统设置 → 隐私与安全性 → 扩展 → File Provider」打开，或在 Finder 设置「边栏 → 位置」勾选 ZyDrive。"
         >
           {fpStatus && fpStatus.filter((e) => e.supported).length > 0 ? (
             <div style={{ display: 'grid', gap: 6 }}>
@@ -75,6 +76,12 @@ export function MountSection({
                     {e.enabled && (
                       <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
                         <button className="btn" onClick={() => void fpAction(e.mountId, 'reveal')}>在 Finder 中显示</button>
+                        <button className="btn" onClick={() => void fpAction(e.mountId, 'clearCache')}>清除目录缓存</button>
+                      </div>
+                    )}
+                    {e.enabled && (
+                      <div className="agent-meta">
+                        目录缓存：{e.cacheDirs} 个文件夹 · {e.cacheItems} 项 · 约 {formatSize(e.cacheBytes)}（只存目录信息，文件按需下载）
                       </div>
                     )}
                     {!e.enabled && e.domainId && (

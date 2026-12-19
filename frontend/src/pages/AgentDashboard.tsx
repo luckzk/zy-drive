@@ -427,16 +427,32 @@ export default function AgentDashboardPage({
             ))}
           </section>
 
-          {/* 次级区：测速与更新低频使用，默认折叠。 */}
+          {/* 次级区：测速与更新低频使用，紧凑并排小卡片切换，展开面板占整行。 */}
           <div className="agent-dash-secondary">
-            <section className="agent-dash-panel sub">
-              <button className="agent-dash-fold-head" onClick={() => setSpeedOpen((v) => !v)}>
+            <div className="agent-dash-secondary-row">
+              <button
+                className={`agent-dash-toggle-card${speedOpen ? ' active' : ''}`}
+                onClick={() => setSpeedOpen((v) => !v)}
+                aria-expanded={speedOpen}
+              >
                 <span className="agent-dash-panel-title">测速</span>
-                {speed?.internet && <span className="muted">公网下行 {speed.internet.mbps.toFixed(1)} Mbps</span>}
-                <span style={{ flex: 1 }} />
+                {speed?.internet && (
+                  <span className="agent-dash-tag">公网下行 {speed.internet.mbps.toFixed(1)} Mbps</span>
+                )}
                 <span className="agent-dash-fold-arrow">{speedOpen ? '收起' : '展开'}</span>
               </button>
-              {speedOpen && (
+              <button
+                className={`agent-dash-toggle-card${updateOpen ? ' active' : ''}`}
+                onClick={() => setUpdateOpen((v) => !v)}
+                aria-expanded={updateOpen}
+              >
+                <span className="agent-dash-panel-title">更新 Agent</span>
+                {selectedOutdated && <span className="agent-dash-tag warn">有新版</span>}
+                <span className="agent-dash-fold-arrow">{updateOpen ? '收起' : '展开'}</span>
+              </button>
+            </div>
+            {speedOpen && (
+              <section className="agent-dash-panel sub">
                 <div className="agent-dash-fold-body">
                   <p className="agent-dash-desc">
                     桌面 ↔ Agent 上下行各 50MB，加上 Agent 自己的公网下行（决定同步速度的是后者）。
@@ -500,17 +516,10 @@ export default function AgentDashboardPage({
                     </div>
                   )}
                 </div>
-              )}
-            </section>
-
-            <section className="agent-dash-panel sub">
-              <button className="agent-dash-fold-head" onClick={() => setUpdateOpen((v) => !v)}>
-                <span className="agent-dash-panel-title">更新 Agent</span>
-                {selectedOutdated && <span className="agent-dash-tag warn">有新版</span>}
-                <span style={{ flex: 1 }} />
-                <span className="agent-dash-fold-arrow">{updateOpen ? '收起' : '展开'}</span>
-              </button>
-              {updateOpen && (
+              </section>
+            )}
+            {updateOpen && (
+              <section className="agent-dash-panel sub">
                 <div className="agent-dash-fold-body">
                   <p className="agent-dash-desc">
                     上传新版 Agent 二进制，Agent 校验架构与版本号后自动切换（有任务运行时会拒绝）。旧版保留，可回滚。
@@ -547,8 +556,8 @@ export default function AgentDashboardPage({
                     )}
                   </div>
                 </div>
-              )}
-            </section>
+              </section>
+            )}
           </div>
         </>
       )}
