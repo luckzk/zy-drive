@@ -432,7 +432,17 @@ type cloud189FamilyLister interface {
 // mounts saved before the id was persisted).
 func (a *App) familyMountIDs(sourceMountID string) map[string]*domain.Mount {
 	out := map[string]*domain.Mount{}
+	// Snapshot under mountsMu first: iterating a.mounts bare
+	// races a concurrent mount add/remove (Go fatal throw:
+	// concurrent map iteration and map write). The per-mount
+	// config/provider reads below run outside the lock.
+	a.mountsMu.RLock()
+	handles := make([]MountHandle, 0, len(a.mounts))
 	for _, h := range a.mounts {
+		handles = append(handles, h)
+	}
+	a.mountsMu.RUnlock()
+	for _, h := range handles {
 		if h.Mount.FamilySourceMountID != sourceMountID {
 			continue
 		}

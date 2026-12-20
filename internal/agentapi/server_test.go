@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -242,13 +243,45 @@ func TestServerRunWithoutExecutor(t *testing.T) {
 	}
 }
 
+// lockedRecorder serialises ResponseRecorder access: the
+// SSE handler writes from its own goroutine while the test
+// polls the body — a bare recorder races under -race.
+type lockedRecorder struct {
+	*httptest.ResponseRecorder
+	mu sync.Mutex
+}
+
+func (r *lockedRecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ResponseRecorder.Write(p)
+}
+
+func (r *lockedRecorder) WriteHeader(code int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ResponseRecorder.WriteHeader(code)
+}
+
+func (r *lockedRecorder) Flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ResponseRecorder.Flush()
+}
+
+func (r *lockedRecorder) body() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.Body.String()
+}
+
 func TestServerSSEHello(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	req := httptest.NewRequest(http.MethodGet, "/api/jobs/job-1/events", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	ctx, cancel := context.WithCancel(context.Background())
 	req = req.WithContext(ctx)
-	rec := httptest.NewRecorder()
+	rec := &lockedRecorder{ResponseRecorder: httptest.NewRecorder()}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -256,15 +289,15 @@ func TestServerSSEHello(t *testing.T) {
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rec.Body.String(), "event: hello") {
+		if strings.Contains(rec.body(), "event: hello") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	cancel()
 	<-done
-	if !strings.Contains(rec.Body.String(), "event: hello") {
-		t.Fatalf("SSE body = %q, want a hello event", rec.Body.String())
+	if !strings.Contains(rec.body(), "event: hello") {
+		t.Fatalf("SSE body = %q, want a hello event", rec.body())
 	}
 }
 

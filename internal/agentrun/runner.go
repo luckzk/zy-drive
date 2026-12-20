@@ -529,6 +529,18 @@ func (r *Runner) RecordSyncPhaseBytes(jobID, phase string, n int64) {
 	p.sampler.RecordPhases(time.Now(), p.bytesDone, p.phases.Down, p.phases.Up)
 }
 
+// RecordSyncPhaseSeed is the App.SyncPhaseSeedHook: resume
+// seed bytes for the split counters.
+func (r *Runner) RecordSyncPhaseSeed(jobID string, down, up int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return
+	}
+	p.phases.AddSeed(down, up, time.Now())
+}
+
 // Progress reports a job's live progress for GET
 // /api/jobs/:id/progress (v0.44.0). With no entry it reports
 // Running=false and everything else empty; a just-finished

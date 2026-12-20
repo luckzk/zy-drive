@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -283,4 +284,46 @@ func TestNormalizeAgentToken(t *testing.T) {
 			t.Errorf("normalizeAgentToken(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
+}
+
+// TestAgentsConcurrentPollAndWrite: the sidebar/dashboard poll
+// ListAgents/AgentStatus on their own goroutines while Settings
+// can add/remove/default an Agent. The registry map and the
+// Agent structs it points at must be safe for that overlap —
+// an unguarded map iteration racing a write is a Go fatal
+// throw (concurrent map iteration and map write), not a
+// recoverable panic.
+func TestAgentsConcurrentPollAndWrite(t *testing.T) {
+	a := newTestApp(t)
+	if err := a.AddAgent(&domain.Agent{ID: "ag-1", Name: "one", Address: "https://one.example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				for _, ag := range a.ListAgents() {
+					_ = ag.Name
+					_ = ag.Default
+					_ = ag.Online
+				}
+				_ = a.AgentStatus()
+				_ = a.DefaultAgent()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 200; j++ {
+			id := "ag-x"
+			_ = a.AddAgent(&domain.Agent{ID: id, Name: "x", Address: "https://x.example.org"})
+			_ = a.SetDefaultAgent(id)
+			_ = a.SetDefaultAgent("ag-1")
+			_ = a.RemoveAgent(id)
+		}
+	}()
+	wg.Wait()
 }

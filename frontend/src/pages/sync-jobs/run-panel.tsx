@@ -5,6 +5,7 @@ import type { Agent, JobProgress, Mount, SyncJob } from '../../mygo'
 import { friendlyErrorOrNull } from '../../api/client'
 import { compareLabel, directionLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, runOnLabel } from '../../lib/format'
 import { remainingCounts } from '../../lib/syncRemaining'
+import { bottleneckLabel } from '../../lib/bottleneck'
 import SyncCloudAnimation from '../../components/SyncCloudAnimation'
 import { scheduleLabel } from './utils'
 import type { MetaTone } from './utils'
@@ -82,17 +83,20 @@ export function RunTaskPanel({
   const upBps = progress.uploadBps ?? 0
   const backlog = progress.backlogBytes ?? 0
   const hasSplit = (progress.downloadBytes ?? 0) + (progress.uploadBytes ?? 0) > 0
-  // 瓶颈判读：下载明显快于上传且有积压=目标端慢；上传等下载
-  // =源端慢；两边都低=两端/网络。只在传输中给判读。
-  const bottleneck = !hasSplit || !progress.running || progress.paused || progress.phase !== 'transferring'
-    ? ''
-    : downBps > upBps * 1.5 && backlog > 1024 * 1024
-      ? '目标端瓶颈：下载快、上传慢，积压在等上传'
-      : upBps > downBps * 1.5
-        ? '源端瓶颈：上传在等下载'
-        : downBps < 512 * 1024 && upBps < 512 * 1024
-          ? '两端都慢（或网络受限）'
-          : '两端均衡'
+  // 瓶颈判读（lib/bottleneck，有单测）：积压等上传=目标端慢
+  // （含 spool 复用/尾段下载为 0 的情形）；上传等下载且无
+  // 积压=源端慢；两边都低=两端/网络。只在传输中给判读。
+  const bottleneck = bottleneckLabel({
+    // 连不上 Agent 时 progress 是上次看到的旧状态，不给实时判读。
+    running: progress.running && !unavailable,
+    paused: progress.paused === true,
+    phase: progress.phase,
+    hasSplit,
+    downBps,
+    upBps,
+    backlog,
+    uploadBytes: progress.uploadBytes ?? 0,
+  })
   const percent =
     totalBytes > 0 ? Math.min(100, Math.floor((bytesDone / totalBytes) * 100)) : cumTotal > 0 ? Math.floor((cumDone / cumTotal) * 100) : 0
   const etaBps = hasSplit && downBps > 0 && upBps > 0 ? Math.min(downBps, upBps) : avgBps
@@ -385,7 +389,10 @@ export function RunTaskPanel({
                 <span className="run-stat-label">最近速度（约 3 分钟）</span>
                 <span className="run-stat-sub">
                   {hasSplit
-                    ? `下载 ${formatSpeed(downBps)} · 上传 ${formatSpeed(upBps)} · 积压 ${formatSize(backlog)}${bottleneck ? ` · ${bottleneck}` : ''}`
+                    ? progress.running
+                      ? `下载 ${formatSpeed(downBps)} · 上传 ${formatSpeed(upBps)} · 积压 ${formatSize(backlog)}${bottleneck ? ` · ${bottleneck}` : ''}`
+                      : // 已结束：实时速率/积压已清零，显示本段累计，不留假的 0 速率行。
+                        `本段累计下载 ${formatSize(progress.downloadBytes ?? 0)} · 上传 ${formatSize(progress.uploadBytes ?? 0)}`
                     : `当前 ${formatSpeed(samples[samples.length - 1].bps)} · 峰值 ${formatSpeed(peakBps)}`}
                 </span>
               </div>

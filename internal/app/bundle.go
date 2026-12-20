@@ -57,8 +57,8 @@ type ExportResult struct {
 // a job whose source or target is a local folder is skipped with a
 // reason in ExportResult.Skipped.
 func (a *App) ExportAgentBundle(ctx context.Context, agentID, passphrase string) (*ExportResult, error) {
-	ag, ok := a.agents[agentID]
-	if !ok {
+	ag := a.agentSnapshot(agentID)
+	if ag == nil {
 		return nil, fmt.Errorf("app: unknown agent %q", agentID)
 	}
 	if a.secrets == nil {
@@ -231,8 +231,8 @@ func (a *App) buildAgentTaskBundle(agentID, jobID string) (*agentapi.Bundle, err
 	if agentID != "" {
 		target = agentID
 	}
-	ag, ok := a.agents[target]
-	if !ok {
+	ag := a.agentSnapshot(target)
+	if ag == nil {
 		return nil, fmt.Errorf("app: unknown agent %q", target)
 	}
 	if a.secrets == nil {

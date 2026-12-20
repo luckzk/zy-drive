@@ -74,8 +74,8 @@ func (a *App) AgentDashboardCards(ctx context.Context) []AgentCard {
 }
 
 func (a *App) agentByID(id string) (*domain.Agent, error) {
-	ag, ok := a.agents[id]
-	if !ok {
+	ag := a.agentSnapshot(id)
+	if ag == nil {
 		return nil, fmt.Errorf("app: 找不到这个 Agent，它可能已被删除")
 	}
 	return ag, nil
