@@ -121,12 +121,17 @@ func NewLoginClient(cfg storage.Config) *LoginClient {
 	if finger == "" {
 		finger = userFingerValue()
 	}
+	loginHTTP := shttp.NewWithProxy(loginPolicy, cfg.Proxy)
+	// Login rides the same IPv4-pinned transport as the data
+	// clients (transport189 in http.go); NewWithProxy only sets
+	// the retry policy and timeout here.
+	loginHTTP.HTTP.Transport = transport189(cfg)
 	return &LoginClient{
 		apiBase:    base("cloud189_api_base", defaultAPIBase),
 		authBase:   base("cloud189_auth_base", defaultAuthBase),
 		webBase:    base("cloud189_web_base", defaultWebBase),
 		uploadBase: base("cloud189_upload_base", defaultUploadBase),
-		http:       shttp.NewWithProxy(loginPolicy, cfg.Proxy),
+		http:       loginHTTP,
 		deviceID:   strings.TrimSpace(extra["cloud189_device_id"]),
 		userFinger: finger,
 	}

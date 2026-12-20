@@ -88,6 +88,20 @@ func (t *signingTransport) is189Host(host string) bool {
 	return false
 }
 
+// transport189 is the RoundTripper every cloud189 client rides:
+// the mount's proxy (or the shared global config) with direct
+// dials forced to IPv4. Why (2026-12-20, user report): the sync
+// Agent runs overseas and its IPv6 route back to the domestic
+// 189 upload endpoints was far slower than IPv4, so API,
+// download and part-PUT connections all pin IPv4. Proxying is
+// unaffected — dialling the proxy itself is exempt and target
+// hostnames still resolve at the proxy (see
+// netproxy.TransportOrSharedForceIPv4). To roll back, swap this
+// back to netproxy.TransportOrShared; nothing else changes.
+func transport189(cfg storage.Config) http.RoundTripper {
+	return netproxy.TransportOrSharedForceIPv4(cfg.Proxy)
+}
+
 // signedClient performs signed API calls against apiBase.
 type signedClient struct {
 	http *shttp.Client
@@ -98,7 +112,7 @@ func newSignedClient(cfg storage.Config, p *Provider) *signedClient {
 	c := shttp.NewWithProxy(nil, cfg.Proxy) // DefaultPolicy, mount's proxy
 	c.HTTP = &http.Client{
 		Timeout:   120 * time.Second,
-		Transport: &signingTransport{base: netproxy.TransportOrShared(cfg.Proxy), p: p},
+		Transport: &signingTransport{base: transport189(cfg), p: p},
 	}
 	// A 401/403 means the token is dead regardless of any
 	// recorded expiry: refresh once, then the shared client
@@ -299,7 +313,7 @@ type downloadClient struct {
 }
 
 func newDownloadClient(cfg storage.Config) *downloadClient {
-	transport := netproxy.TransportOrShared(cfg.Proxy)
+	transport := transport189(cfg)
 	return &downloadClient{
 		http: &http.Client{Transport: transport},
 		probe: &http.Client{
@@ -316,5 +330,5 @@ func newDownloadClient(cfg storage.Config) *downloadClient {
 // signing transport, and a part upload has no total timeout —
 // cancellation comes from ctx, same as the download client.
 func newPutClient(cfg storage.Config) *http.Client {
-	return &http.Client{Transport: netproxy.TransportOrShared(cfg.Proxy)}
+	return &http.Client{Transport: transport189(cfg)}
 }

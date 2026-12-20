@@ -576,3 +576,30 @@ func TestRunnerRecheckGoneIsResolved(t *testing.T) {
 			run.DeferredDeletes, r.SkippedDeletePaths)
 	}
 }
+
+// TestRunnerPhaseBytesHook: the pipe path counts both sides —
+// download (read from source) and upload (consumed by the
+// destination driver) each total the file size, so their
+// difference is the live backlog.
+func TestRunnerPhaseBytesHook(t *testing.T) {
+	big := make([]byte, 100*1024)
+	src := newMockProvider(map[string][]byte{"big.bin": big}, 0)
+	dst := newMockProvider(map[string][]byte{}, 0)
+	r := NewRunner(nil, 1, nil)
+	var mu sync.Mutex
+	totals := map[string]int64{}
+	r.OnPhaseBytes = func(runID, phase string, n int64) {
+		mu.Lock()
+		totals[phase] += n
+		mu.Unlock()
+	}
+	plan := &Plan{JobID: "j1", Direction: domain.DirectionCopy, Items: []PlanItem{
+		{Path: "big.bin", Action: domain.ActionUpload, Size: int64(len(big))},
+	}}
+	if _, err := r.Execute(context.Background(), plan, src, dst, "src", "dst"); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if totals["download"] != int64(len(big)) || totals["upload"] != int64(len(big)) {
+		t.Fatalf("phase totals = %v, want download=upload=%d", totals, len(big))
+	}
+}

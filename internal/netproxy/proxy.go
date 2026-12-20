@@ -155,7 +155,7 @@ var (
 	// read Current() on every request, so Configure applies at once.
 	// Per-config transports (TransportFor) are built by the same
 	// buildTransport with a fixed config instead.
-	sharedTransport = buildTransport(Current)
+	sharedTransport = buildTransport(Current, false)
 )
 
 // Configure replaces the proxy config; it takes effect immediately
@@ -196,7 +196,7 @@ func Transport() http.RoundTripper { return sharedTransport }
 // second implementation: buildTransport is parameterized by where
 // the config comes from.
 func TransportFor(cfg Config) *http.Transport {
-	return buildTransport(func() Config { return cfg })
+	return buildTransport(func() Config { return cfg }, false)
 }
 
 // NewClient returns an *http.Client on the shared transport.
@@ -226,6 +226,28 @@ func TransportOrShared(cfg Config) http.RoundTripper {
 		return Transport()
 	}
 	return TransportFor(cfg)
+}
+
+// TransportOrSharedForceIPv4 is TransportOrShared with direct dials
+// forced to IPv4 ("tcp4"). It exists for cloud189 (天翼云盘,
+// 2026-12-20): from an overseas Agent the IPv6 route back to the
+// domestic 189 endpoints was far slower than IPv4, so the driver
+// pins direct connections to IPv4. Proxying is untouched: dialling
+// the proxy itself keeps the original network (a local proxy may
+// listen on ::1, and a proxy hostname must resolve however it
+// resolves), an HTTP proxy still receives the target hostname in
+// CONNECT, and SOCKS5 still hands the hostname to the proxy —
+// target resolution stays with the proxy in both cases. Only a
+// direct dial to a non-loopback hostname/IPv4 literal becomes
+// tcp4. Unlike TransportOrShared the zero-config case cannot
+// return the shared transport (that one is not IPv4-pinned), so
+// it builds a dedicated transport that still reads Current() per
+// request and follows Configure live.
+func TransportOrSharedForceIPv4(cfg Config) http.RoundTripper {
+	if cfg == (Config{}) {
+		return buildTransport(Current, true)
+	}
+	return buildTransport(func() Config { return cfg }, true)
 }
 
 // ProxyForURL reports which proxy (if any) a request to target would
@@ -330,24 +352,57 @@ func proxyFuncFor(cfg Config, req *http.Request) (*url.URL, error) {
 // buildTransport clones the default transport and wires the proxy.
 // getCfg supplies the config per request: Current for the shared
 // transport, a fixed config for TransportFor.
-func buildTransport(getCfg func() Config) *http.Transport {
+func buildTransport(getCfg func() Config, forceIPv4 bool) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = func(req *http.Request) (*url.URL, error) { return proxyFuncFor(getCfg(), req) }
 	t.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return socksDialContextFor(getCfg(), ctx, network, address)
+		return dialContextFor(getCfg(), forceIPv4, nil, ctx, network, address)
 	}
 	return t
 }
 
-// socksDialContextFor routes dials through SOCKS5 when the given
+// dialFunc is the direct-dial seam (nil = net.Dialer); tests inject
+// a recorder to assert which network each path dials with.
+type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+func (f dialFunc) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if f != nil {
+		return f(ctx, network, address)
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, address)
+}
+
+// Dial satisfies proxy.Dialer so an injected dialFunc can stand in
+// for proxy.Direct as the SOCKS5 forward dialer in tests.
+func (f dialFunc) Dial(network, address string) (net.Conn, error) {
+	return f.dial(context.Background(), network, address)
+}
+
+// DialContext satisfies proxy.ContextDialer.
+func (f dialFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return f.dial(ctx, network, address)
+}
+
+// dialContextFor routes dials through SOCKS5 when the given
 // config asks for it — and only then: when an HTTP(S) proxy is set,
 // the HTTP proxy handles http/https (macOS semantics) and the dial
 // to the proxy host itself must be direct. Loopback targets are
 // always dialled direct (OAuth listener, Agent API).
-func socksDialContextFor(cfg Config, ctx context.Context, network, address string) (net.Conn, error) {
-	var d net.Dialer
-	if host, _, err := net.SplitHostPort(address); err == nil && isLoopback(host) {
-		return d.DialContext(ctx, network, address)
+//
+// forceIPv4 (cloud189, see TransportOrSharedForceIPv4) rewrites a
+// direct "tcp" dial to "tcp4", with three exemptions, each of
+// which would break or defeat proxying if forced: loopback (a
+// local proxy on ::1), the proxy's own host:port (the dial the
+// transport makes to reach an HTTP proxy — the target hostname
+// travels inside CONNECT and resolves at the proxy), and IPv6
+// literals (tcp4 cannot dial them at all). The SOCKS5 path never
+// forces: the forward dial to the proxy keeps "tcp" and the
+// target hostname is handed to the proxy unresolved.
+func dialContextFor(cfg Config, forceIPv4 bool, dial dialFunc, ctx context.Context, network, address string) (net.Conn, error) {
+	host, _, splitErr := net.SplitHostPort(address)
+	if splitErr == nil && isLoopback(host) {
+		return dial.dial(ctx, network, address)
 	}
 	addr := ""
 	switch cfg.Mode {
@@ -360,21 +415,68 @@ func socksDialContextFor(cfg Config, ctx context.Context, network, address strin
 			addr = sys.SOCKS5
 		}
 	}
-	if addr == "" {
-		return d.DialContext(ctx, network, address)
+	if addr != "" {
+		if u, err := url.Parse(addr); err == nil {
+			if dialer, err := proxy.SOCKS5("tcp", u.Host, nil, dial); err == nil {
+				if cd, ok := dialer.(proxy.ContextDialer); ok {
+					return cd.DialContext(ctx, network, address)
+				}
+				return dialer.Dial(network, address)
+			}
+		}
+		// Unparseable SOCKS5 config: fall through to a direct
+		// dial, as before.
 	}
-	u, err := url.Parse(addr)
-	if err != nil {
-		return d.DialContext(ctx, network, address)
+	if forceIPv4 && network == "tcp" && splitErr == nil && !isProxyAddress(cfg, address) {
+		if ip := net.ParseIP(host); ip == nil || ip.To4() != nil {
+			network = "tcp4"
+		}
 	}
-	dialer, err := proxy.SOCKS5("tcp", u.Host, nil, proxy.Direct)
-	if err != nil {
-		return d.DialContext(ctx, network, address)
+	return dial.dial(ctx, network, address)
+}
+
+// isProxyAddress reports whether address is one of the HTTP(S)
+// proxy endpoints this config could send the transport to. The
+// transport dials the proxy host itself, and that dial must not
+// be IPv4-pinned (see dialContextFor). Candidates cover manual,
+// system and env proxies; exempting a candidate that turns out
+// to be a direct target only loses the IPv4 pin for that one
+// host, never connectivity.
+func isProxyAddress(cfg Config, address string) bool {
+	for _, candidate := range proxyCandidates(cfg) {
+		if strings.EqualFold(candidate, address) {
+			return true
+		}
 	}
-	if cd, ok := dialer.(proxy.ContextDialer); ok {
-		return cd.DialContext(ctx, network, address)
+	return false
+}
+
+func proxyCandidates(cfg Config) []string {
+	var out []string
+	add := func(raw string) {
+		if raw == "" {
+			return
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			out = append(out, u.Host)
+		}
 	}
-	return dialer.Dial(network, address)
+	switch cfg.Mode {
+	case ModeManual:
+		add(cfg.HTTP)
+	case ModeSystem:
+		if sys := detectSystem(); sys.Detected {
+			add(sys.HTTP)
+			add(sys.HTTPS)
+		}
+		env := httpproxy.FromEnvironment()
+		add(env.HTTPProxy)
+		add(env.HTTPSProxy)
+	}
+	return out
 }
 
 // detectSystem returns the cached OS proxy detection.
