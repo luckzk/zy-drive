@@ -350,8 +350,15 @@ func (p *Provider) uploadMissingParts(ctx context.Context, s *upload.Session, rs
 		// Stream the part (v0.72.72, 32 MiB chunks): MD5 by
 		// copying through the hash, PUT by SectionReader per
 		// attempt — no whole-part buffer per concurrent file.
+		// The hash read is Seek+Read, not SectionReader: the
+		// counting source counts only ReadAt toward upload
+		// progress, and hashing through ReadAt counted the
+		// part as uploaded at disk speed before its PUT.
+		if _, err := rs.Seek(offset, io.SeekStart); err != nil {
+			return domain.Node{}, p.wrap("Upload", err)
+		}
 		h := md5.New()
-		if _, err := io.Copy(h, io.NewSectionReader(rs, offset, part.Size)); err != nil {
+		if _, err := io.CopyN(h, rs, part.Size); err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
 		md5hex := hex.EncodeToString(h.Sum(nil))

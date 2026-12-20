@@ -168,6 +168,23 @@ func (p *Provider) fingerprint(rs storage.SeekableSource, size int64) (string, e
 	return upload.ComputeFingerprint(size, modTime, head), nil
 }
 
+// seekOnlyReaderAt adapts a SeekableSource to io.ReaderAt via
+// Seek+Read, never ReadAt: the app layer wraps the source in a
+// counting source that counts only ReadAt toward upload
+// progress and the split rates. The hash pass is a local disk
+// read — through ReadAt it counted the whole file as uploaded
+// at disk speed before the first part PUT, and the real PUTs
+// then counted nothing (high-water mark already at size).
+// Sequential use only (hashParts reads parts in order).
+type seekOnlyReaderAt struct{ rs storage.SeekableSource }
+
+func (a seekOnlyReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if _, err := a.rs.Seek(off, io.SeekStart); err != nil {
+		return 0, err
+	}
+	return io.ReadFull(a.rs, p)
+}
+
 // verifyUploadedPrefix keeps only the whole parts that the
 // server reports as received AND whose local bytes still hash
 // to the MD5 recorded when they were sent. received is the
@@ -376,7 +393,7 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 		// hashes), then try rapid before creating any session
 		// row — a hit means there is nothing to resume.
 		var partMD5s [][]byte
-		fileMD5, partMD5s, err = hashParts(ctx, rs, size, sliceSize)
+		fileMD5, partMD5s, err = hashParts(ctx, seekOnlyReaderAt{rs}, size, sliceSize)
 		if err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}
@@ -471,7 +488,7 @@ func (p *Provider) UploadResumable(ctx context.Context, ref string, rs storage.S
 	// md5 mismatch, never a corrupt file).
 	if resumed || fileMD5 == "" || sliceMD5 == "" {
 		var partMD5s [][]byte
-		fileMD5, partMD5s, err = hashParts(ctx, rs, size, sliceSize)
+		fileMD5, partMD5s, err = hashParts(ctx, seekOnlyReaderAt{rs}, size, sliceSize)
 		if err != nil {
 			return domain.Node{}, p.wrap("Upload", err)
 		}

@@ -203,8 +203,10 @@ func (p *Provider) verifyDonePrefix(rs storage.SeekableSource, s *upload.Session
 			break // unverified means re-upload, never trust
 		}
 		chunk := make([]byte, part.Size)
-		sr := io.NewSectionReader(rs, verified, part.Size)
-		if _, err := io.ReadFull(sr, chunk); err != nil {
+		if _, err := rs.Seek(verified, io.SeekStart); err != nil {
+			return 0, p.wrap("Upload", err)
+		}
+		if _, err := io.ReadFull(rs, chunk); err != nil {
 			return 0, p.wrap("Upload", err)
 		}
 		if partSHA256(chunk) != part.MD5 {
@@ -330,8 +332,10 @@ func (p *Provider) reconcileOffset(rs storage.SeekableSource, s *upload.Session,
 			return 0, true, nil
 		}
 		chunk := make([]byte, part.Size)
-		sr := io.NewSectionReader(rs, upto, part.Size)
-		if _, err := io.ReadFull(sr, chunk); err != nil {
+		if _, err := rs.Seek(upto, io.SeekStart); err != nil {
+			return 0, false, p.wrap("Upload", err)
+		}
+		if _, err := io.ReadFull(rs, chunk); err != nil {
 			return 0, false, p.wrap("Upload", err)
 		}
 		if partSHA256(chunk) != want {
