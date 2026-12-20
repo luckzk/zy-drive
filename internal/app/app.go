@@ -60,7 +60,17 @@ type App struct {
 	// let the frontend's first poll tick stop the chain before
 	// any mount was loaded). Guarded by mountsMu.
 	mountsLoadDone bool
-	agents         map[string]*domain.Agent
+	// agents is the Agent registry, guarded by agentsMu. The
+	// sidebar/dashboard poll it while Settings can add, remove
+	// or re-default an Agent on another goroutine; unguarded,
+	// that overlap is a Go fatal throw (concurrent map
+	// iteration and map write), not a recoverable panic.
+	// Stored Agents are never mutated in place — updates
+	// replace the map entry with a fresh copy, and readers
+	// get copies, so a poll's JSON encoding can never race a
+	// field write either.
+	agents   map[string]*domain.Agent
+	agentsMu sync.RWMutex
 	// SyncProgressHook, when set (Agent process only), receives
 	// per-file progress from the sync runner: job ID, phase
 	// ("start"/"done"), item path and item size (v0.72.35, for
@@ -79,6 +89,10 @@ type App struct {
 	// "download" (read from source) / "upload" (consumed by
 	// destination), for the panel's split rates + backlog.
 	SyncPhaseBytesHook func(jobID, phase string, n int64)
+	// SyncPhaseSeedHook (Agent process only) receives resume
+	// seed bytes for the split counters (reused spool /
+	// server-held bytes), delta-only per item.
+	SyncPhaseSeedHook func(jobID string, down, up int64)
 	// SyncLogHook, when set (Agent process only, v0.72.35),
 	// receives the run log's per-step lines from runJob (item
 	// start/result, folder creation) keyed by job ID, so the
@@ -508,6 +522,17 @@ func (a *App) recordLocalPhaseBytes(jobID, phase string, n int64) {
 	}
 	p.phases.Add(phase, n, time.Now())
 	p.sampler.RecordPhases(time.Now(), p.bytesDone, p.phases.Down, p.phases.Up)
+}
+
+// recordLocalPhaseSeed adds resume-seed bytes to a desktop run.
+func (a *App) recordLocalPhaseSeed(jobID string, down, up int64) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	p, ok := a.localProgress[jobID]
+	if !ok {
+		return
+	}
+	p.phases.AddSeed(down, up, time.Now())
 }
 
 // recordLocalResult counts one finished item into a desktop

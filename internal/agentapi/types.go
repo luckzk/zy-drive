@@ -320,6 +320,13 @@ func (p *JobProgress) ReconcileWithRun(run *domain.Run) {
 	p.Running = false
 	p.Paused = false
 	p.GateTriggered = false
+	// Live split rates/backlog persisted mid-run must not
+	// resurrect as current after a restart: the run is over.
+	// Cumulative download/upload bytes and the frozen
+	// transfer average stay as history.
+	p.DownloadBps = 0
+	p.UploadBps = 0
+	p.BacklogBytes = 0
 	p.Phase = phase
 	if p.StartedAt.IsZero() {
 		p.StartedAt = run.StartedAt

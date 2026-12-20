@@ -468,6 +468,7 @@ func runServer(args []string) {
 	application.SyncProgressHook = runner.RecordSyncProgress
 	application.SyncBytesHook = runner.RecordSyncBytes
 	application.SyncPhaseBytesHook = runner.RecordSyncPhaseBytes
+	application.SyncPhaseSeedHook = runner.RecordSyncPhaseSeed
 	// Task detail (v0.72.35): per-step log lines + per-item
 	// outcomes feed the same progress entry, so an Agent task
 	// card shows phase/counts/log like a local one.

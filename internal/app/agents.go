@@ -22,6 +22,43 @@ import (
 // memory, exactly like mounts. Secrets are referenced by TokenRef
 // only; the API token itself is never held here in plaintext.
 
+// cloneAgent deep-copies an Agent (LastHeartbeat is the only
+// pointer field). Registry readers always get clones.
+func cloneAgent(ag *domain.Agent) *domain.Agent {
+	if ag == nil {
+		return nil
+	}
+	cp := *ag
+	if ag.LastHeartbeat != nil {
+		hb := *ag.LastHeartbeat
+		cp.LastHeartbeat = &hb
+	}
+	return &cp
+}
+
+// agentSnapshot returns a copy of the stored Agent, or nil.
+func (a *App) agentSnapshot(id string) *domain.Agent {
+	a.agentsMu.RLock()
+	defer a.agentsMu.RUnlock()
+	return cloneAgent(a.agents[id])
+}
+
+// updateAgent applies fn to a copy of the stored Agent and
+// swaps it in, returning the new copy (nil when the Agent is
+// gone — e.g. removed while a health probe was in flight).
+func (a *App) updateAgent(id string, fn func(*domain.Agent)) *domain.Agent {
+	a.agentsMu.Lock()
+	defer a.agentsMu.Unlock()
+	cur, ok := a.agents[id]
+	if !ok {
+		return nil
+	}
+	next := cloneAgent(cur)
+	fn(next)
+	a.agents[id] = next
+	return cloneAgent(next)
+}
+
 // ListAgents returns the configured Agents in a stable order:
 // the default Agent first, the rest by creation time (the order
 // they were added), ties broken by name then ID. The registry is
@@ -29,10 +66,12 @@ import (
 // sort the Dashboard cards, the Settings list and the sync-job
 // executor dropdown reshuffled on every poll (v0.72.71).
 func (a *App) ListAgents() []*domain.Agent {
+	a.agentsMu.RLock()
 	out := make([]*domain.Agent, 0, len(a.agents))
 	for _, ag := range a.agents {
-		out = append(out, ag)
+		out = append(out, cloneAgent(ag))
 	}
+	a.agentsMu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Default != out[j].Default {
 			return out[i].Default
@@ -72,9 +111,11 @@ func (a *App) LoadAgents() error {
 	}
 	restored := make(map[string]*domain.Agent, len(list))
 	for _, ag := range list {
-		restored[ag.ID] = ag
+		restored[ag.ID] = cloneAgent(ag)
 	}
+	a.agentsMu.Lock()
 	a.agents = restored
+	a.agentsMu.Unlock()
 	if len(list) > 0 {
 		log.Printf("agents: restored %d agent(s) from db", len(list))
 	}
@@ -103,25 +144,36 @@ func (a *App) AddAgent(ag *domain.Agent) error {
 	if ag.UpdatedAt.IsZero() {
 		ag.UpdatedAt = now
 	}
+	a.agentsMu.Lock()
 	if len(a.agents) == 0 {
 		ag.Default = true
 	}
+	stored := cloneAgent(ag)
+	a.agentsMu.Unlock()
 	if a.DB != nil {
-		if err := a.DB.SaveAgent(ag); err != nil {
+		if err := a.DB.SaveAgent(stored); err != nil {
 			return err
 		}
 	}
-	a.agents[ag.ID] = ag
+	a.agentsMu.Lock()
+	if a.agents == nil {
+		a.agents = map[string]*domain.Agent{}
+	}
+	a.agents[stored.ID] = stored
+	a.agentsMu.Unlock()
 	return nil
 }
 
 // RemoveAgent unregisters an Agent. Jobs naming it keep their AgentID;
 // the UI must re-point them before running.
 func (a *App) RemoveAgent(id string) error {
+	a.agentsMu.Lock()
 	if _, ok := a.agents[id]; !ok {
+		a.agentsMu.Unlock()
 		return fmt.Errorf("app: unknown agent %q", id)
 	}
 	delete(a.agents, id)
+	a.agentsMu.Unlock()
 	if a.DB != nil {
 		return a.DB.DeleteAgent(id)
 	}
@@ -130,9 +182,11 @@ func (a *App) RemoveAgent(id string) error {
 
 // DefaultAgent returns the default Agent, or nil when none is set.
 func (a *App) DefaultAgent() *domain.Agent {
+	a.agentsMu.RLock()
+	defer a.agentsMu.RUnlock()
 	for _, ag := range a.agents {
 		if ag.Default {
-			return ag
+			return cloneAgent(ag)
 		}
 	}
 	return nil
@@ -150,14 +204,18 @@ func (a *App) SaveAgent(ag *domain.Agent) (*domain.Agent, error) {
 // SetDefaultAgent flags one Agent as default and clears the flag on
 // every other Agent, in memory and in SQLite.
 func (a *App) SetDefaultAgent(id string) error {
-	ag, ok := a.agents[id]
-	if !ok {
+	a.agentsMu.Lock()
+	if _, ok := a.agents[id]; !ok {
+		a.agentsMu.Unlock()
 		return fmt.Errorf("app: unknown agent %q", id)
 	}
-	for _, other := range a.agents {
-		other.Default = false
+	for key, other := range a.agents {
+		next := cloneAgent(other)
+		next.Default = key == id
+		a.agents[key] = next
 	}
-	ag.Default = true
+	ag := cloneAgent(a.agents[id])
+	a.agentsMu.Unlock()
 	if a.DB != nil {
 		return a.DB.SaveAgent(ag)
 	}
@@ -166,6 +224,8 @@ func (a *App) SetDefaultAgent(id string) error {
 
 // AgentStatus summarises the Agent list for the sidebar card.
 func (a *App) AgentStatus() domain.AgentStatus {
+	a.agentsMu.RLock()
+	defer a.agentsMu.RUnlock()
 	st := domain.AgentStatus{Total: len(a.agents)}
 	for _, ag := range a.agents {
 		if ag.Online {
@@ -185,8 +245,8 @@ func (a *App) AgentStatus() domain.AgentStatus {
 // token, and the API token (when one is configured) is only used for
 // /api/jobs calls.
 func (a *App) TestAgent(ctx context.Context, id string) (*AgentTestResult, error) {
-	ag, ok := a.agents[id]
-	if !ok {
+	ag := a.agentSnapshot(id)
+	if ag == nil {
 		return nil, fmt.Errorf("app: unknown agent %q", id)
 	}
 	addr := strings.TrimSpace(ag.Address)
@@ -203,18 +263,16 @@ func (a *App) TestAgent(ctx context.Context, id string) (*AgentTestResult, error
 	httpClient := netproxy.NewClient(10)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		ag.Online = false
-		if a.DB != nil {
-			_ = a.DB.SaveAgent(ag)
+		if updated := a.updateAgent(id, func(next *domain.Agent) { next.Online = false }); updated != nil && a.DB != nil {
+			_ = a.DB.SaveAgent(updated)
 		}
 		log.Printf("agent test: id=%s address=%s: %v", id, addr, err)
 		return &AgentTestResult{Online: false, Message: humanTestError(err)}, nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		ag.Online = false
-		if a.DB != nil {
-			_ = a.DB.SaveAgent(ag)
+		if updated := a.updateAgent(id, func(next *domain.Agent) { next.Online = false }); updated != nil && a.DB != nil {
+			_ = a.DB.SaveAgent(updated)
 		}
 		return &AgentTestResult{Online: false, Message: fmt.Sprintf("Agent 返回 HTTP %d", resp.StatusCode)}, nil
 	}
@@ -223,12 +281,13 @@ func (a *App) TestAgent(ctx context.Context, id string) (*AgentTestResult, error
 		return &AgentTestResult{Online: false, Message: "Agent 返回了无法解析的健康检查结果"}, nil
 	}
 	now := time.Now().UTC()
-	ag.Online = h.Online
-	ag.Version = h.AgentVersion
-	ag.ProtocolVersion = h.ProtocolVersion
-	ag.LastHeartbeat = &now
-	if a.DB != nil {
-		_ = a.DB.SaveAgent(ag)
+	if updated := a.updateAgent(id, func(next *domain.Agent) {
+		next.Online = h.Online
+		next.Version = h.AgentVersion
+		next.ProtocolVersion = h.ProtocolVersion
+		next.LastHeartbeat = &now
+	}); updated != nil && a.DB != nil {
+		_ = a.DB.SaveAgent(updated)
 	}
 	msg := "连接正常"
 	if h.ProtocolVersion != "" && h.ProtocolVersion != agentapi.ProtocolVersion {
@@ -288,8 +347,7 @@ func normalizeAgentToken(token string) string {
 // API token and records the reference on the Agent row. The pasted
 // value is normalized first (env-line prefix / quotes stripped).
 func (a *App) SaveAgentToken(agentID, token string) error {
-	ag, ok := a.agents[agentID]
-	if !ok {
+	if a.agentSnapshot(agentID) == nil {
 		return fmt.Errorf("app: unknown agent %q", agentID)
 	}
 	if a.secrets == nil {
@@ -300,7 +358,6 @@ func (a *App) SaveAgentToken(agentID, token string) error {
 		if a.DB != nil {
 			_ = a.DB.DeleteSecret(agentTokenSecretID(agentID))
 		}
-		ag.TokenRef = ""
 	} else {
 		ct, err := a.secrets.Encrypt([]byte(token))
 		if err != nil {
@@ -311,9 +368,18 @@ func (a *App) SaveAgentToken(agentID, token string) error {
 				return err
 			}
 		}
-		ag.TokenRef = agentTokenSecretID(agentID)
 	}
-	ag.UpdatedAt = time.Now().UTC()
+	tokenRef := ""
+	if token != "" {
+		tokenRef = agentTokenSecretID(agentID)
+	}
+	ag := a.updateAgent(agentID, func(next *domain.Agent) {
+		next.TokenRef = tokenRef
+		next.UpdatedAt = time.Now().UTC()
+	})
+	if ag == nil {
+		return fmt.Errorf("app: unknown agent %q", agentID)
+	}
 	if a.DB != nil {
 		return a.DB.SaveAgent(ag)
 	}
@@ -323,8 +389,8 @@ func (a *App) SaveAgentToken(agentID, token string) error {
 // AgentToken decrypts an Agent's stored API token ("" when none is
 // configured — the Agent then runs without auth, local dev only).
 func (a *App) AgentToken(agentID string) (string, error) {
-	ag, ok := a.agents[agentID]
-	if !ok {
+	ag := a.agentSnapshot(agentID)
+	if ag == nil {
 		return "", fmt.Errorf("app: unknown agent %q", agentID)
 	}
 	if ag.TokenRef == "" || a.DB == nil || a.secrets == nil {
@@ -697,15 +763,15 @@ func (a *App) AgentForJob(job *domain.SyncJob) (*domain.Agent, error) {
 	case domain.RunOnLocal:
 		return nil, nil
 	case domain.RunOnAgent:
-		ag, ok := a.agents[job.AgentID]
-		if !ok {
+		ag := a.agentSnapshot(job.AgentID)
+		if ag == nil {
 			return nil, fmt.Errorf("app: job %q names unknown agent %q", job.Name, job.AgentID)
 		}
 		return ag, nil
 	case domain.RunOnServer:
 		if job.AgentID != "" {
-			ag, ok := a.agents[job.AgentID]
-			if !ok {
+			ag := a.agentSnapshot(job.AgentID)
+			if ag == nil {
 				return nil, fmt.Errorf("app: job %q names unknown agent %q", job.Name, job.AgentID)
 			}
 			return ag, nil

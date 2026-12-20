@@ -21,6 +21,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/app"
 	"github.com/luckzk/zy-drive/internal/auth"
 	"github.com/luckzk/zy-drive/internal/cache"
+	"github.com/luckzk/zy-drive/internal/crashlog"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/logredact"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -84,6 +85,27 @@ func main() {
 		log.Fatalf("desktop: mkdir %s: %v", dir, err)
 	}
 
+	// Crash/stderr capture (2026-12-20): a Go fatal throw
+	// writes straight to fd 2, bypassing the logger mirror
+	// below — the 09:04 SIGTRAP left desktop.log with no
+	// panic text at all. Point fd 2 at
+	// logs/desktop-stderr.log so the next fatal's first
+	// line is on disk; the logger keeps mirroring to the
+	// original stderr (terminal in dev runs) plus
+	// desktop.log. Failure only logs — capture must never
+	// block startup. The sink lives for the process
+	// lifetime; deliberately never Closed.
+	stderrSink, crashErr := crashlog.Open(filepath.Join(dir, "logs"), version.AppVersion)
+	termStderr := io.Writer(os.Stderr)
+	if crashErr != nil {
+		log.Printf("desktop: stderr capture unavailable: %v", crashErr)
+	} else {
+		termStderr = stderrSink.OriginalStderr()
+		log.SetOutput(logredact.NewWriter(termStderr))
+		log.Printf("desktop: stderr + crash capture %s", stderrSink.Path())
+	}
+	_ = stderrSink
+
 	// Desktop log file (2026-12-18): Finder-launched apps
 	// have no visible stderr, so mirror the standard
 	// logger to <configDir>/logs/desktop.log (rotated to
@@ -95,7 +117,7 @@ func main() {
 			_ = os.Rename(logPath, logPath+".1")
 		}
 		if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-			log.SetOutput(logredact.NewWriter(io.MultiWriter(os.Stderr, lf)))
+			log.SetOutput(logredact.NewWriter(io.MultiWriter(termStderr, lf)))
 			log.SetFlags(log.LstdFlags)
 			log.Printf("desktop: log file %s", logPath)
 		}

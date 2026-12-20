@@ -104,6 +104,16 @@ type Runner struct {
 	// high-water filtered: a retry re-moving bytes is real
 	// traffic on that side. Goroutine-safe receiver required.
 	OnPhaseBytes func(runID, phase string, n int64)
+	// OnPhaseSeed reports resume-seed bytes for the split
+	// counters: down = bytes already sitting in a reused
+	// spool (or, for a seekable local source, already held
+	// by the server), up = bytes the server already holds.
+	// Seeds make the backlog truthful on a rerun (spool
+	// remainder awaiting upload) without counting as fresh
+	// traffic in the rates/average. Delta-only per item: a
+	// retry in the same run never seeds twice.
+	// Goroutine-safe receiver required.
+	OnPhaseSeed func(runID string, down, up int64)
 	// Gate (v0.72.37), when set, is the panel's pause switch:
 	// checked before each item/delete and inside the counting
 	// readers, so pausing holds the run in place mid-file.
@@ -793,6 +803,12 @@ type itemByteTracker struct {
 	mu   sync.Mutex
 	high int64
 	cum  int64
+	// phaseDown/phaseUp are the per-side bytes already
+	// accounted for this item across attempts (fresh reports
+	// + seeds), so a resume seed is reported as a delta only
+	// and a retry never double-seeds the split counters.
+	phaseDown int64
+	phaseUp   int64
 }
 
 func (t *itemByteTracker) beginAttempt() {
@@ -816,6 +832,38 @@ func (t *itemByteTracker) add(n int64) int64 {
 	return fresh
 }
 
+// addPhase records fresh per-side bytes for seed accounting.
+func (t *itemByteTracker) addPhase(phase string, n int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch phase {
+	case "download":
+		t.phaseDown += n
+	case "upload":
+		t.phaseUp += n
+	}
+}
+
+// seedPhase returns how much of the (downTarget, upTarget)
+// resume seed is not yet accounted for this item, and accounts
+// it. Targets are cumulative for the item (whole spool size /
+// server-held bytes), so a retry whose fresh traffic already
+// covered them seeds zero.
+func (t *itemByteTracker) seedPhase(downTarget, upTarget int64) (int64, int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var down, up int64
+	if downTarget > t.phaseDown {
+		down = downTarget - t.phaseDown
+		t.phaseDown = downTarget
+	}
+	if upTarget > t.phaseUp {
+		up = upTarget - t.phaseUp
+		t.phaseUp = upTarget
+	}
+	return down, up
+}
+
 type itemByteTrackerKey struct{}
 
 func withItemByteTracker(ctx context.Context, t *itemByteTracker) context.Context {
@@ -826,7 +874,11 @@ func withItemByteTracker(ctx context.Context, t *itemByteTracker) context.Contex
 // the item's high-water tracker when one is in ctx (executeItem
 // installs it; direct copyFile callers keep the raw behaviour).
 func (r *Runner) reportBytes(ctx context.Context, runID, path string, n int64) {
-	if n <= 0 {
+	// A cancelled context means this run is over: a detached
+	// pipe writer unblocking afterwards must not land its
+	// bytes in the next run's counters (hooks are keyed by
+	// job, not run, and the user may already have rerun).
+	if n <= 0 || ctx.Err() != nil {
 		return
 	}
 	if t, ok := ctx.Value(itemByteTrackerKey{}).(*itemByteTracker); ok && t != nil {
@@ -844,9 +896,31 @@ func (r *Runner) reportBytes(ctx context.Context, runID, path string, n int64) {
 }
 
 // reportPhase forwards raw per-side bytes to OnPhaseBytes.
-func (r *Runner) reportPhase(runID, phase string, n int64) {
-	if n > 0 && r.OnPhaseBytes != nil {
+// Same cancelled-context drop as reportBytes.
+func (r *Runner) reportPhase(ctx context.Context, runID, phase string, n int64) {
+	if n <= 0 || ctx.Err() != nil {
+		return
+	}
+	if t, ok := ctx.Value(itemByteTrackerKey{}).(*itemByteTracker); ok && t != nil {
+		t.addPhase(phase, n)
+	}
+	if r.OnPhaseBytes != nil {
 		r.OnPhaseBytes(runID, phase, n)
+	}
+}
+
+// reportPhaseSeed forwards the not-yet-accounted part of an
+// item's resume seed to OnPhaseSeed (see the hook comment).
+func (r *Runner) reportPhaseSeed(ctx context.Context, runID string, downTarget, upTarget int64) {
+	if ctx.Err() != nil || r.OnPhaseSeed == nil {
+		return
+	}
+	down, up := downTarget, upTarget
+	if t, ok := ctx.Value(itemByteTrackerKey{}).(*itemByteTracker); ok && t != nil {
+		down, up = t.seedPhase(downTarget, upTarget)
+	}
+	if down > 0 || up > 0 {
+		r.OnPhaseSeed(runID, down, up)
 	}
 }
 
@@ -988,8 +1062,8 @@ func (r *Runner) copyFilePipe(ctx context.Context, srcPath, dstPath string, size
 		// it sits inside the limiter so throttled reads are
 		// what gets counted, not the raw source rate.
 		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, ctx: writerCtx, gate: r.Gate, onRead: func(n int64) {
-			r.reportBytes(ctx, run.ID, srcPath, n)
-			r.reportPhase(run.ID, "download", n)
+			r.reportBytes(writerCtx, run.ID, srcPath, n)
+			r.reportPhase(writerCtx, run.ID, "download", n)
 		}}, r.limiter))
 		_ = rc.Close()
 		releaseDownload()
@@ -1000,7 +1074,7 @@ func (r *Runner) copyFilePipe(ctx context.Context, srcPath, dstPath string, size
 	// actually pulls out of the pipe. Download minus upload
 	// is what sits in driver buffers — the backlog that says
 	// the target end is the bottleneck.
-	upReader := &countingReader{r: pr, onRead: func(n int64) { r.reportPhase(run.ID, "upload", n) }}
+	upReader := &countingReader{r: pr, onRead: func(n int64) { r.reportPhase(ctx, run.ID, "upload", n) }}
 	if _, err := dst.Upload(ctx, dstPath, upReader, size); err != nil {
 		// The upload may have failed only because the source read
 		// failed: a pipe read error surfaces inside Upload as the
@@ -1095,7 +1169,7 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 				log.Printf("sync: open spool %s: %v (falling back to plain copy)", spoolPath, err)
 				return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
 			}
-			return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, f, srcModTime, run, spoolPath)
+			return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, f, srcModTime, run, spoolPath, true)
 		}
 	}
 	releaseDownload, err := r.acquireDownload(ctx)
@@ -1112,7 +1186,7 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 	// only occupies an upload slot.
 	if rs, ok := rc.(storage.SeekableSource); ok {
 		releaseDownload()
-		return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, rs, srcModTime, run, "")
+		return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, rs, srcModTime, run, "", false)
 	}
 	// Cloud source: spool it, then upload from the spool. The
 	// directory is probed once for the whole run in
@@ -1148,7 +1222,7 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 		log.Printf("sync: open spool %s: %v (falling back to plain copy)", spoolPath, err)
 		return r.copyFilePipe(ctx, srcPath, dstPath, size, src, dst, run)
 	}
-	return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, f, srcModTime, run, spoolPath)
+	return r.uploadSeekable(ctx, srcPath, dstPath, size, ru, f, srcModTime, run, spoolPath, reuse)
 }
 
 // downloadSpool streams the source into a temp file and renames
@@ -1165,7 +1239,7 @@ func (r *Runner) downloadSpool(ctx context.Context, rc io.Reader, spoolPath stri
 	// OnBytesCopied stays upload-fed (countingSeekableSource)
 	// so progress/ETA keep their meaning. Downloaded minus
 	// uploaded is then the spool backlog awaiting upload.
-	rc = &countingReader{r: rc, ctx: ctx, gate: r.Gate, onRead: func(n int64) { r.reportPhase(runID, "download", n) }}
+	rc = &countingReader{r: rc, ctx: ctx, gate: r.Gate, onRead: func(n int64) { r.reportPhase(ctx, runID, "download", n) }}
 	tmp, err := os.CreateTemp(filepath.Dir(spoolPath), ".spool-*")
 	if err != nil {
 		return err
@@ -1197,7 +1271,7 @@ func (r *Runner) downloadSpool(ctx context.Context, rc io.Reader, spoolPath stri
 // uploadSeekable runs one resumable upload from a seekable source
 // and owns closing it. spoolPath, when set, is the spool file to
 // delete on success (a failed upload keeps it for the next run).
-func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, size int64, ru storage.ResumableUploader, rs storage.SeekableSource, srcModTime time.Time, run *domain.Run, spoolPath string) error {
+func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, size int64, ru storage.ResumableUploader, rs storage.SeekableSource, srcModTime time.Time, run *domain.Run, spoolPath string, spoolReused bool) error {
 	if c, ok := rs.(io.Closer); ok {
 		defer c.Close()
 	}
@@ -1220,6 +1294,27 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 	if done > 0 && done <= size {
 		r.reportBytes(ctx, run.ID, srcPath, done)
 	}
+	// Split-counter seed: the backlog must start at what
+	// still awaits upload. A reused spool holds the whole
+	// file on the download side; a spool downloaded this
+	// attempt already counted its download fresh; a seekable
+	// local source counts download in lockstep with upload,
+	// so its seed is the server-held bytes on both sides.
+	seedDone := done
+	if seedDone < 0 {
+		seedDone = 0
+	}
+	if seedDone > size {
+		seedDone = size
+	}
+	downTarget := int64(0)
+	switch {
+	case spoolPath != "" && spoolReused:
+		downTarget = size
+	case spoolPath == "":
+		downTarget = seedDone
+	}
+	r.reportPhaseSeed(ctx, run.ID, downTarget, seedDone)
 	cs := &countingSeekableSource{
 		rs:      rs,
 		counted: done,
@@ -1229,13 +1324,13 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 		gate:    r.Gate,
 		onRead: func(n int64) {
 			r.reportBytes(ctx, run.ID, srcPath, n)
-			r.reportPhase(run.ID, "upload", n)
+			r.reportPhase(ctx, run.ID, "upload", n)
 			if spoolPath == "" {
 				// Seekable local source: reading the file IS
 				// the download side, in lockstep with upload
 				// (no spool backlog). Counting only upload
 				// would read as a source bottleneck.
-				r.reportPhase(run.ID, "download", n)
+				r.reportPhase(ctx, run.ID, "download", n)
 			}
 		},
 	}
