@@ -475,6 +475,10 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 			bhook := a.SyncBytesHook
 			runner.OnBytesCopied = func(runID string, n int64) { bhook(job.ID, n) }
 		}
+		if a.SyncPhaseBytesHook != nil {
+			phook := a.SyncPhaseBytesHook
+			runner.OnPhaseBytes = func(runID, phase string, n int64) { phook(job.ID, phase, n) }
+		}
 	} else {
 		// Desktop local run (v0.48.0): track the same live
 		// progress in-process so the sync page's poll shows
@@ -503,6 +507,7 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 		}
 		runner.OnItemDone = func(runID, path string) { a.recordLocalProgress(job.ID, runID, "done", path, itemSize[path]) }
 		runner.OnBytesCopied = func(runID string, n int64) { a.recordLocalBytes(job.ID, n) }
+		runner.OnPhaseBytes = func(runID, phase string, n int64) { a.recordLocalPhaseBytes(job.ID, phase, n) }
 		runner.OnItemBytes = func(runID, path string, n int64) { a.recordLocalItemBytes(job.ID, path, n) }
 	}
 	// The policy is resolved here, at execution time — not taken

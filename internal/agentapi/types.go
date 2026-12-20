@@ -114,6 +114,24 @@ type JobProgress struct {
 	BytesDone  int64     `json:"bytesDone,omitempty"`
 	TotalBytes int64     `json:"totalBytes,omitempty"`
 	SpeedBps   int64     `json:"speedBps,omitempty"`
+	// Split rates / backlog: DownloadBps is the recent
+	// source-side rate, UploadBps the destination-side rate
+	// (same sampling window as SpeedSamples), BacklogBytes
+	// downloaded-but-not-yet-uploaded bytes (pipe driver
+	// buffers, or spool files awaiting upload) — together
+	// they say which end is the bottleneck. DownloadBytes /
+	// UploadBytes are the raw cumulative per-side counters.
+	// TransferAvgBps is BytesDone over the transfer phase
+	// only (first byte → now, pause time included), unlike
+	// SpeedBps which averages over scan+compare+pause too
+	// and reads absurdly low after a long scan. Older
+	// Agents leave all zero; the panel hides the split line.
+	DownloadBps    int64 `json:"downloadBps,omitempty"`
+	UploadBps      int64 `json:"uploadBps,omitempty"`
+	BacklogBytes   int64 `json:"backlogBytes,omitempty"`
+	DownloadBytes  int64 `json:"downloadBytes,omitempty"`
+	UploadBytes    int64 `json:"uploadBytes,omitempty"`
+	TransferAvgBps int64 `json:"transferAvgBps,omitempty"`
 	// Phase / counts / log (v0.72.33): the run is a task that
 	// contains scan → compare → transfer, and the card shows
 	// where it is. Phase is one of scanning / comparing /

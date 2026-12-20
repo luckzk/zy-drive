@@ -74,6 +74,11 @@ type App struct {
 	// (v0.48.0): job ID and chunk size. Same nil-on-desktop rule
 	// as SyncProgressHook.
 	SyncBytesHook func(jobID string, n int64)
+	// SyncPhaseBytesHook (Agent process only) receives the
+	// per-side split of SyncBytesHook's traffic: phase
+	// "download" (read from source) / "upload" (consumed by
+	// destination), for the panel's split rates + backlog.
+	SyncPhaseBytesHook func(jobID, phase string, n int64)
 	// SyncLogHook, when set (Agent process only, v0.72.35),
 	// receives the run log's per-step lines from runJob (item
 	// start/result, folder creation) keyed by job ID, so the
@@ -392,6 +397,7 @@ type localLiveProgress struct {
 	lastPersist  time.Time
 	itemBytes    map[string]int64
 	sampler      agentapi.SpeedSampler
+	phases       agentapi.PhaseCounters
 	queue        agentapi.QueueTracker
 	prevRun      *agentapi.PrevRunSummary
 	// v0.72.49 resume accounting, mirroring JobProgress.
@@ -486,7 +492,22 @@ func (a *App) recordLocalBytes(jobID string, n int64) {
 		return
 	}
 	p.bytesDone += n
-	p.sampler.Record(time.Now(), p.bytesDone)
+	if p.phases.TransferStart.IsZero() {
+		p.phases.TransferStart = time.Now()
+	}
+	p.sampler.RecordPhases(time.Now(), p.bytesDone, p.phases.Down, p.phases.Up)
+}
+
+// recordLocalPhaseBytes adds per-side bytes to a desktop run.
+func (a *App) recordLocalPhaseBytes(jobID, phase string, n int64) {
+	a.runningMu.Lock()
+	defer a.runningMu.Unlock()
+	p, ok := a.localProgress[jobID]
+	if !ok {
+		return
+	}
+	p.phases.Add(phase, n, time.Now())
+	p.sampler.RecordPhases(time.Now(), p.bytesDone, p.phases.Down, p.phases.Up)
 }
 
 // recordLocalResult counts one finished item into a desktop
@@ -562,7 +583,7 @@ func (a *App) localProgressSnapshotLocked(jobID string) (agentapi.JobProgress, b
 	if g := a.jobGate(jobID); g != nil {
 		paused = g.Paused()
 	}
-	return agentapi.JobProgress{
+	prog := agentapi.JobProgress{
 		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
@@ -608,7 +629,9 @@ func (a *App) localProgressSnapshotLocked(jobID string) (agentapi.JobProgress, b
 		SnapshotAgeMinutes: p.snapshotAgeMinutes,
 		PriorSucceeded:     p.priorSucceeded, PriorBytesDone: p.priorBytesDone,
 		PriorElapsedSecs: p.priorElapsedSecs,
-	}, true
+	}
+	p.phases.Fill(&prog, &p.sampler, p.finished, time.Now())
+	return prog, true
 }
 
 // persistLocalDetail writes the run's panel detail to the DB

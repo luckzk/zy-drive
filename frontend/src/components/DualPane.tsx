@@ -625,12 +625,14 @@ export default function DualPane({
       )}
 
       {error ? (
-        <div className="error-box" style={{ marginTop: 8 }}>
-          {error}
-          <div style={{ marginTop: 8 }}>
-            <button className="btn btn-sm" onClick={() => void load(endpoint, currentRef)}>
-              重试
-            </button>
+        <div className="pane-list">
+          <div className="error-box">
+            {error}
+            <div style={{ marginTop: 8 }}>
+              <button className="btn btn-sm" onClick={() => void load(endpoint, currentRef)}>
+                重试
+              </button>
+            </div>
           </div>
         </div>
       ) : loading ? (

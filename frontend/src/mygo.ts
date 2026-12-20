@@ -868,6 +868,12 @@ export interface JobProgress {
   bytesDone?: number;
   totalBytes?: number;
   speedBps?: number;
+  downloadBps?: number;
+  uploadBps?: number;
+  backlogBytes?: number;
+  downloadBytes?: number;
+  uploadBytes?: number;
+  transferAvgBps?: number;
   /**
    * Phase / counts / log (v0.72.33): the run is a task that
    * contains scan → compare → transfer, and the card shows
@@ -2234,6 +2240,8 @@ export interface SharedFile {
 export interface SpeedSample {
   at: string;
   bps: number;
+  downBps?: number;
+  upBps?: number;
 }
 
 /**

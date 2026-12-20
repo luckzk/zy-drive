@@ -94,6 +94,16 @@ type Runner struct {
 	// the current file's own percentage even when copies run
 	// in parallel. Same goroutine-safety rule.
 	OnItemBytes func(runID, path string, n int64)
+	// OnPhaseBytes splits transfer bytes by side so the panel
+	// can show download vs upload rates and the backlog
+	// between them (which end is the bottleneck was invisible
+	// from the single combined counter): phase "download" is
+	// bytes read from the source, "upload" bytes the
+	// destination driver consumed (pipe) or read from the
+	// spool/local file (resumable). Raw counts, not
+	// high-water filtered: a retry re-moving bytes is real
+	// traffic on that side. Goroutine-safe receiver required.
+	OnPhaseBytes func(runID, phase string, n int64)
 	// Gate (v0.72.37), when set, is the panel's pause switch:
 	// checked before each item/delete and inside the counting
 	// readers, so pausing holds the run in place mid-file.
@@ -833,6 +843,13 @@ func (r *Runner) reportBytes(ctx context.Context, runID, path string, n int64) {
 	}
 }
 
+// reportPhase forwards raw per-side bytes to OnPhaseBytes.
+func (r *Runner) reportPhase(runID, phase string, n int64) {
+	if n > 0 && r.OnPhaseBytes != nil {
+		r.OnPhaseBytes(runID, phase, n)
+	}
+}
+
 // countingReader reports every Read's byte count to onRead.
 // It adds no buffering and no error of its own — the wrapped
 // reader's behaviour is unchanged.
@@ -972,13 +989,19 @@ func (r *Runner) copyFilePipe(ctx context.Context, srcPath, dstPath string, size
 		// what gets counted, not the raw source rate.
 		_, err = io.Copy(pw, transfer.NewLimitedReader(&countingReader{r: rc, ctx: writerCtx, gate: r.Gate, onRead: func(n int64) {
 			r.reportBytes(ctx, run.ID, srcPath, n)
+			r.reportPhase(run.ID, "download", n)
 		}}, r.limiter))
 		_ = rc.Close()
 		releaseDownload()
 		_ = pw.CloseWithError(err)
 		errCh <- err
 	}()
-	if _, err := dst.Upload(ctx, dstPath, pr, size); err != nil {
+	// Upload-side counting: bytes the destination driver
+	// actually pulls out of the pipe. Download minus upload
+	// is what sits in driver buffers — the backlog that says
+	// the target end is the bottleneck.
+	upReader := &countingReader{r: pr, onRead: func(n int64) { r.reportPhase(run.ID, "upload", n) }}
+	if _, err := dst.Upload(ctx, dstPath, upReader, size); err != nil {
 		// The upload may have failed only because the source read
 		// failed: a pipe read error surfaces inside Upload as the
 		// destination's own error (v0.46.0: a Drime download
@@ -1111,7 +1134,7 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 	}
 	if !reuse {
 		_ = os.Remove(spoolPath)
-		if err := r.downloadSpool(ctx, rc, spoolPath, size); err != nil {
+		if err := r.downloadSpool(ctx, rc, spoolPath, size, run.ID); err != nil {
 			_ = rc.Close()
 			releaseDownload()
 			_ = os.Remove(spoolPath)
@@ -1137,10 +1160,12 @@ func (r *Runner) copyFileResumable(ctx context.Context, srcPath, dstPath string,
 // the download instead of handing a truncated spool to the
 // driver: the driver would fail on part reads with EOF, and a
 // clear error here says what actually happened.
-func (r *Runner) downloadSpool(ctx context.Context, rc io.Reader, spoolPath string, size int64) (err error) {
-	if r.Gate != nil {
-		rc = &countingReader{r: rc, ctx: ctx, gate: r.Gate}
-	}
+func (r *Runner) downloadSpool(ctx context.Context, rc io.Reader, spoolPath string, size int64, runID string) (err error) {
+	// Spool download counts on the download side only;
+	// OnBytesCopied stays upload-fed (countingSeekableSource)
+	// so progress/ETA keep their meaning. Downloaded minus
+	// uploaded is then the spool backlog awaiting upload.
+	rc = &countingReader{r: rc, ctx: ctx, gate: r.Gate, onRead: func(n int64) { r.reportPhase(runID, "download", n) }}
 	tmp, err := os.CreateTemp(filepath.Dir(spoolPath), ".spool-*")
 	if err != nil {
 		return err
@@ -1204,6 +1229,14 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 		gate:    r.Gate,
 		onRead: func(n int64) {
 			r.reportBytes(ctx, run.ID, srcPath, n)
+			r.reportPhase(run.ID, "upload", n)
+			if spoolPath == "" {
+				// Seekable local source: reading the file IS
+				// the download side, in lockstep with upload
+				// (no spool backlog). Counting only upload
+				// would read as a source bottleneck.
+				r.reportPhase(run.ID, "download", n)
+			}
 		},
 	}
 	if _, err := ru.UploadResumable(ctx, dstPath, cs, size); err != nil {

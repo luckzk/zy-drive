@@ -1038,9 +1038,12 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   min-height: 280px; display: flex; flex-direction: column;
 }
 .pane.active { border-color: var(--brand); }
-/* 双栏列表定高内滚：文件夹再多也不撑高弹窗，两栏等高；
-   栏头/已选摘要在列表外固定。 */
-.pane-list { flex: 1; overflow-y: auto; margin-top: 8px; height: clamp(220px, 46vh, 440px); min-height: 0; }
+/* 双栏列表固定高 380px 内滚（用户 2026-12-19 定）：只有一个
+   文件也不塌、文件夹再多也不撑高弹窗，两栏等高，内容少留白、
+   多则内部滚动；加载/空/报错态同走 .pane-list 同高不跳。
+   flex 必须 none：.pane 是纵向 flex，flex:1 的 basis 0 + grow
+   会盖过 height，把列表撑满整个弹窗（实测列表占满整屏）。 */
+.pane-list { flex: none; overflow-y: auto; margin-top: 8px; height: 380px; min-height: 380px; }
 .pane-row {
   display: flex; align-items: center; gap: 8px;
   padding: 8px; border-radius: 8px; cursor: pointer; font-size: 14px;
@@ -2340,6 +2343,11 @@ button.music-cover-mini { cursor: pointer; }
 .run-speed-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .run-spark { width: 100%; height: 48px; display: block; margin-top: 4px; }
 .run-spark polyline { stroke: var(--brand); }
+.run-spark polyline.spark-down { stroke: var(--brand); }
+.run-spark polyline.spark-up { stroke: #f59e0b; }
+.spark-legend { margin-right: 12px; }
+.spark-legend::before { content: ''; display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 5px; background: var(--brand); }
+.spark-legend-up::before { background: #f59e0b; }
 .run-current-wrap { margin-top: 10px; }
 .run-current-wrap .run-current { margin-top: 0; }
 .run-bar-sm { height: 7px; margin-top: 6px; }
