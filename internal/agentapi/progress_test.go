@@ -95,3 +95,41 @@ func TestReconcileWithRun(t *testing.T) {
 		t.Fatalf("pending detail = %+v, want running scanning from record start", pending)
 	}
 }
+
+// TestPhaseCountersSplitRates: download faster than upload
+// leaves a backlog; recent rates come from the last sample and
+// go stale to zero; transfer average ignores pre-transfer time.
+func TestPhaseCountersSplitRates(t *testing.T) {
+	var s SpeedSampler
+	var c PhaseCounters
+	t0 := time.Unix(2000, 0)
+	c.Add("download", 4096, t0)
+	c.Add("upload", 1024, t0)
+	s.RecordPhases(t0, 1024, c.Down, c.Up)
+	c.Add("download", 8192, t0.Add(2*time.Second))
+	c.Add("upload", 2048, t0.Add(2*time.Second))
+	s.RecordPhases(t0.Add(2*time.Second), 3072, c.Down, c.Up)
+	p := JobProgress{BytesDone: 3072}
+	c.Fill(&p, &s, false, t0.Add(2*time.Second))
+	if p.DownloadBps != 4096 || p.UploadBps != 1024 {
+		t.Fatalf("rates down=%d up=%d, want 4096/1024", p.DownloadBps, p.UploadBps)
+	}
+	if p.BacklogBytes != 12288-3072 {
+		t.Fatalf("backlog = %d, want %d", p.BacklogBytes, 12288-3072)
+	}
+	if p.TransferAvgBps != 1536 {
+		t.Fatalf("transfer avg = %d, want 1536", p.TransferAvgBps)
+	}
+	// Stale sample (paused/stalled): rates drop to zero.
+	p2 := JobProgress{BytesDone: 3072}
+	c.Fill(&p2, &s, false, t0.Add(time.Minute))
+	if p2.DownloadBps != 0 || p2.UploadBps != 0 {
+		t.Fatalf("stale rates down=%d up=%d, want 0/0", p2.DownloadBps, p2.UploadBps)
+	}
+	// Finished: no live rates/backlog, average frozen at end.
+	p3 := JobProgress{BytesDone: 3072, EndedAt: t0.Add(4 * time.Second)}
+	c.Fill(&p3, &s, true, t0.Add(time.Hour))
+	if p3.DownloadBps != 0 || p3.BacklogBytes != 0 || p3.TransferAvgBps != 768 {
+		t.Fatalf("finished fill = %+v", p3)
+	}
+}

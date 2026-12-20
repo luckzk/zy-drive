@@ -147,6 +147,7 @@ type liveProgress struct {
 	lastPersist  time.Time
 	itemBytes    map[string]int64
 	sampler      agentapi.SpeedSampler
+	phases       agentapi.PhaseCounters
 	queue        agentapi.QueueTracker
 	prevRun      *agentapi.PrevRunSummary
 	// v0.72.49 resume accounting, mirroring JobProgress.
@@ -509,7 +510,23 @@ func (r *Runner) RecordSyncBytes(jobID string, n int64) {
 		return
 	}
 	p.bytesDone += n
-	p.sampler.Record(time.Now(), p.bytesDone)
+	if p.phases.TransferStart.IsZero() {
+		p.phases.TransferStart = time.Now()
+	}
+	p.sampler.RecordPhases(time.Now(), p.bytesDone, p.phases.Down, p.phases.Up)
+}
+
+// RecordSyncPhaseBytes is the App.SyncPhaseBytesHook: per-side
+// download/upload bytes for the split rates + backlog.
+func (r *Runner) RecordSyncPhaseBytes(jobID, phase string, n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.progress[jobID]
+	if !ok {
+		return
+	}
+	p.phases.Add(phase, n, time.Now())
+	p.sampler.RecordPhases(time.Now(), p.bytesDone, p.phases.Down, p.phases.Up)
 }
 
 // Progress reports a job's live progress for GET
@@ -597,7 +614,7 @@ func (r *Runner) progressSnapshotLocked(jobID string) (agentapi.JobProgress, boo
 	copy(logCopy, p.log)
 	queue, queueRemaining := p.queue.Upcoming(5)
 	paused := p.gate != nil && p.gate.Paused() && !p.finished
-	return agentapi.JobProgress{
+	prog := agentapi.JobProgress{
 		JobID: jobID, Running: !p.finished, RunID: p.runID, StartedAt: p.startedAt, EndedAt: p.endedAt,
 		Done: p.done, Total: p.total, Current: p.current,
 		BytesDone: p.bytesDone, TotalBytes: p.totalBytes,
@@ -643,7 +660,9 @@ func (r *Runner) progressSnapshotLocked(jobID string) (agentapi.JobProgress, boo
 		SnapshotAgeMinutes: p.snapshotAgeMinutes,
 		PriorSucceeded:     p.priorSucceeded, PriorBytesDone: p.priorBytesDone,
 		PriorElapsedSecs: p.priorElapsedSecs,
-	}, true
+	}
+	p.phases.Fill(&prog, &p.sampler, p.finished, time.Now())
+	return prog, true
 }
 
 // jobGone reports whether the job row is already gone from the

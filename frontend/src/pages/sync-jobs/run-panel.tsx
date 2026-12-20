@@ -73,12 +73,32 @@ export function RunTaskPanel({
   const totalBytes = (progress.totalBytes ?? 0) + priorBytes
   const cumDone = progress.done + priorSucceeded
   const cumTotal = progress.total + priorSucceeded
-  const speed = formatSpeed(progress.speedBps ?? 0)
+  // 平均速度口径：优先传输阶段平均（不含扫描/比对，含暂停），
+  // 旧 Agent 无此字段才退回全程平均——长扫描后全程平均会低得
+  // 误导（当前 53MB/s、平均 91KB/s 那种）。
+  const avgBps = progress.transferAvgBps ?? progress.speedBps ?? 0
+  const speed = formatSpeed(avgBps)
+  const downBps = progress.downloadBps ?? 0
+  const upBps = progress.uploadBps ?? 0
+  const backlog = progress.backlogBytes ?? 0
+  const hasSplit = (progress.downloadBytes ?? 0) + (progress.uploadBytes ?? 0) > 0
+  // 瓶颈判读：下载明显快于上传且有积压=目标端慢；上传等下载
+  // =源端慢；两边都低=两端/网络。只在传输中给判读。
+  const bottleneck = !hasSplit || !progress.running || progress.paused || progress.phase !== 'transferring'
+    ? ''
+    : downBps > upBps * 1.5 && backlog > 1024 * 1024
+      ? '目标端瓶颈：下载快、上传慢，积压在等上传'
+      : upBps > downBps * 1.5
+        ? '源端瓶颈：上传在等下载'
+        : downBps < 512 * 1024 && upBps < 512 * 1024
+          ? '两端都慢（或网络受限）'
+          : '两端均衡'
   const percent =
     totalBytes > 0 ? Math.min(100, Math.floor((bytesDone / totalBytes) * 100)) : cumTotal > 0 ? Math.floor((cumDone / cumTotal) * 100) : 0
+  const etaBps = hasSplit && downBps > 0 && upBps > 0 ? Math.min(downBps, upBps) : avgBps
   const eta =
-    !unavailable && progress.running && !progress.paused && totalBytes > 0 && (progress.speedBps ?? 0) > 0 && bytesDone < totalBytes
-      ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / (progress.speedBps as number)))
+    !unavailable && progress.running && !progress.paused && totalBytes > 0 && etaBps > 0 && bytesDone < totalBytes
+      ? formatDurationSecs(Math.ceil((totalBytes - bytesDone) / etaBps))
       : ''
   // 终态以最新运行记录为准（v0.72.42）：详情是运行中落盘的，
   // Agent 重启中断后旧详情还写着 scanning + endedAt 零值
@@ -174,7 +194,11 @@ export function RunTaskPanel({
       tone: 'ok',
     },
     { label: '失败', value: `${progress.failed ?? 0}`, sub: '个文件', tone: (progress.failed ?? 0) > 0 ? 'bad' : undefined },
-    { label: '平均速度', value: speed || '—' },
+    {
+      label: progress.transferAvgBps ? '传输平均' : '平均速度',
+      value: speed || '—',
+      sub: progress.transferAvgBps ? '不含扫描 · 含暂停' : undefined,
+    },
     {
       label: priorElapsedSecs > 0 ? '已用时 · 累计' : '已用时',
       value: elapsed || '—',
@@ -193,11 +217,14 @@ export function RunTaskPanel({
   // v0.72.37 面板加全：速度曲线 / 当前文件% / 待传队列 /
   // 源→目标行 / 和上次对比。旧 Agent 无这些字段时整块隐藏。
   const samples = progress.speedSamples ?? []
-  const peakBps = samples.reduce((m, x) => Math.max(m, x.bps), 0)
-  const sparkPoints =
+  const peakBps = samples.reduce((m, x) => Math.max(m, x.bps, x.downBps ?? 0, x.upBps ?? 0), 0)
+  const line = (pick: (x: (typeof samples)[number]) => number) =>
     samples.length >= 2 && peakBps > 0
-      ? samples.map((x, i) => `${(i / (samples.length - 1)) * 100},${34 - (x.bps / peakBps) * 30}`).join(' ')
+      ? samples.map((x, i) => `${(i / (samples.length - 1)) * 100},${34 - (pick(x) / peakBps) * 30}`).join(' ')
       : ''
+  const sparkPoints = line((x) => x.bps)
+  const downPoints = hasSplit ? line((x) => x.downBps ?? 0) : ''
+  const upPoints = hasSplit ? line((x) => x.upBps ?? 0) : ''
   const currentPct =
     (progress.currentSize ?? 0) > 0
       ? Math.min(100, Math.floor(((progress.currentBytes ?? 0) / (progress.currentSize as number)) * 100))
@@ -352,17 +379,32 @@ export function RunTaskPanel({
               </div>
             </div>
           )}
-          {sparkPoints && (
+          {(sparkPoints || (hasSplit && progress.running)) && (
             <div className="run-speed">
               <div className="run-speed-head">
                 <span className="run-stat-label">最近速度（约 3 分钟）</span>
                 <span className="run-stat-sub">
-                  当前 {formatSpeed(samples[samples.length - 1].bps)} · 峰值 {formatSpeed(peakBps)}
+                  {hasSplit
+                    ? `下载 ${formatSpeed(downBps)} · 上传 ${formatSpeed(upBps)} · 积压 ${formatSize(backlog)}${bottleneck ? ` · ${bottleneck}` : ''}`
+                    : `当前 ${formatSpeed(samples[samples.length - 1].bps)} · 峰值 ${formatSpeed(peakBps)}`}
                 </span>
               </div>
               <svg className="run-spark" viewBox="0 0 100 36" preserveAspectRatio="none" aria-hidden="true">
-                <polyline points={sparkPoints} fill="none" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+                {hasSplit ? (
+                  <>
+                    <polyline className="spark-down" points={downPoints} fill="none" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+                    <polyline className="spark-up" points={upPoints} fill="none" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+                  </>
+                ) : (
+                  <polyline points={sparkPoints} fill="none" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+                )}
               </svg>
+              {hasSplit && (
+                <div className="run-stat-sub">
+                  <span className="spark-legend spark-legend-down">下载（源端）</span>
+                  <span className="spark-legend spark-legend-up">上传（目标端）</span>
+                </div>
+              )}
             </div>
           )}
           <div className="run-stats">

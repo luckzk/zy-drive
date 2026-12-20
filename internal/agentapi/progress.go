@@ -11,6 +11,12 @@ import "time"
 type SpeedSample struct {
 	At  time.Time `json:"at"`
 	Bps int64     `json:"bps"`
+	// DownBps / UpBps split the window rate by side
+	// (source download vs destination upload) so the panel
+	// can draw both lines and say which end is slow. Zero
+	// from older Agents / single-counter feeds.
+	DownBps int64 `json:"downBps,omitempty"`
+	UpBps   int64 `json:"upBps,omitempty"`
 }
 
 // QueueItem is one not-yet-started plan item in the panel's
@@ -43,6 +49,8 @@ type PrevRunSummary struct {
 type SpeedSampler struct {
 	lastAt    time.Time
 	lastBytes int64
+	lastDown  int64
+	lastUp    int64
 	samples   []SpeedSample
 }
 
@@ -53,20 +61,46 @@ const (
 
 // Record feeds the cumulative bytesDone at time now.
 func (s *SpeedSampler) Record(now time.Time, bytesDone int64) {
+	s.RecordPhases(now, bytesDone, bytesDone, bytesDone)
+}
+
+// RecordPhases is Record with the cumulative per-side counters
+// (downloaded from source / uploaded to destination) so each
+// sample also carries the split rates.
+func (s *SpeedSampler) RecordPhases(now time.Time, bytesDone, down, up int64) {
 	if s.lastAt.IsZero() {
-		s.lastAt, s.lastBytes = now, bytesDone
+		s.lastAt, s.lastBytes, s.lastDown, s.lastUp = now, bytesDone, down, up
 		return
 	}
 	elapsed := now.Sub(s.lastAt)
 	if elapsed < speedSampleInterval {
 		return
 	}
-	bps := AverageSpeedBps(bytesDone-s.lastBytes, elapsed)
-	s.samples = append(s.samples, SpeedSample{At: now, Bps: bps})
+	s.samples = append(s.samples, SpeedSample{
+		At:      now,
+		Bps:     AverageSpeedBps(bytesDone-s.lastBytes, elapsed),
+		DownBps: AverageSpeedBps(down-s.lastDown, elapsed),
+		UpBps:   AverageSpeedBps(up-s.lastUp, elapsed),
+	})
 	if len(s.samples) > speedSampleCap {
 		s.samples = append([]SpeedSample(nil), s.samples[len(s.samples)-speedSampleCap:]...)
 	}
-	s.lastAt, s.lastBytes = now, bytesDone
+	s.lastAt, s.lastBytes, s.lastDown, s.lastUp = now, bytesDone, down, up
+}
+
+// RecentBps returns the newest sample's split rates, or zeros
+// when the newest sample is stale (no bytes moved for a few
+// windows — paused or stalled): a frozen last rate would read
+// as still transferring.
+func (s *SpeedSampler) RecentBps(now time.Time) (down, up int64) {
+	if len(s.samples) == 0 {
+		return 0, 0
+	}
+	last := s.samples[len(s.samples)-1]
+	if now.Sub(last.At) > 3*speedSampleInterval {
+		return 0, 0
+	}
+	return last.DownBps, last.UpBps
 }
 
 // Samples returns a copy of the curve so far.
@@ -122,4 +156,53 @@ func (q *QueueTracker) Upcoming(n int) ([]QueueItem, int) {
 		}
 	}
 	return out, remaining
+}
+
+// PhaseCounters is the per-side byte accounting both progress
+// layers (desktop local, Agent) embed: raw cumulative download
+// / upload bytes plus when the first byte moved (transfer-phase
+// start for the average). Not goroutine-safe: callers hold
+// their progress lock, same as SpeedSampler.
+type PhaseCounters struct {
+	Down          int64
+	Up            int64
+	TransferStart time.Time
+}
+
+// Add records n bytes on one side ("download" / "upload").
+func (c *PhaseCounters) Add(phase string, n int64, now time.Time) {
+	if n <= 0 {
+		return
+	}
+	if c.TransferStart.IsZero() {
+		c.TransferStart = now
+	}
+	switch phase {
+	case "download":
+		c.Down += n
+	case "upload":
+		c.Up += n
+	}
+}
+
+// Fill stamps the split-rate fields onto a progress snapshot.
+// Finished runs report no live rates and no backlog (a spool
+// left by a failed upload is resume state, not live backlog).
+func (c *PhaseCounters) Fill(p *JobProgress, sampler *SpeedSampler, finished bool, now time.Time) {
+	p.DownloadBytes = c.Down
+	p.UploadBytes = c.Up
+	if !c.TransferStart.IsZero() && p.BytesDone > 0 {
+		end := now
+		if finished && !p.EndedAt.IsZero() {
+			end = p.EndedAt
+		}
+		p.TransferAvgBps = AverageSpeedBps(p.BytesDone, end.Sub(c.TransferStart))
+	}
+	if finished {
+		return
+	}
+	p.DownloadBps, p.UploadBps = sampler.RecentBps(now)
+	if c.Down > c.Up {
+		p.BacklogBytes = c.Down - c.Up
+	}
 }
