@@ -63,16 +63,22 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          echo "::notice::pwd=$(pwd) ref=${{ github.ref }} ref_type=${{ github.ref_type }} ref_name=${{ github.ref_name }} input=[${INPUT_VERSION:-}]"
-          ls -la
-          cat VERSION
           FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
-          echo "::notice::file_version=[$FILE_VERSION]"
-          TAG="${{ github.ref_name }}"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "${INPUT_VERSION:-}" ]; then
+            TAG="v${INPUT_VERSION#v}"
+          else
+            TAG="v$FILE_VERSION"
+          fi
           VERSION="${TAG#v}"
-          echo "::notice::tag=[$TAG] version=[$VERSION]"
+          if [ "$VERSION" != "$FILE_VERSION" ]; then
+            echo "::error::版本不一致 trigger=[$VERSION] file=[$FILE_VERSION]"
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "打包版本：$VERSION（tag $TAG）"
 
       - name: Setup Go（版本对 go.mod）
         uses: actions/setup-go@v5
