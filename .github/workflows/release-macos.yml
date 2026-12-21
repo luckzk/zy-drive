@@ -1,0 +1,330 @@
+# ZyDrive macOS 打包 + Release 中转（GitHub Actions，macos-14 arm64 runner）。
+#
+# 为什么有这条流水线：本地 VM 到打包机 Mac 的传输极慢（单流约
+# 14KB/s），桌面+fpdaemon 70 多 MB 要经中转分片传；改在 GitHub 的
+# macOS runner 上构建组装，产物直接发 Release，用户从 Release 页
+# 下载，绕开慢速传输。口径见 docs/github-release-packaging.md。
+#
+# 触发：
+#   - push tag v*（如 v0.73.2）：打包并发布 GitHub Release
+#     （zip + .sha256 + install-macos.sh）。
+#   - workflow_dispatch 手动：只打包并上传为 workflow artifact，
+#     不发 Release（试打包/验证流水线用，不污染 Release 列表）。
+#
+# 签名口径：ad-hoc 分层签名（内层先签带 entitlements，最后签整个
+# .app；绝不能 codesign --deep 一把梭——会剥掉 appex 的
+# entitlements 并丢扩展注册，2026-12-18 打包机实测）。不开 Apple
+# Developer Program、无公证，用户首次打开需手动放行 Gatekeeper
+# （docs/macos-install.md）。ad-hoc 无稳定身份，每版 code hash 都
+# 变，更新后 TCC 权限/扩展注册/domain 关联可能要重走，这是已知
+# 取舍，不要把本流水线产物说成自签正式包。
+#
+# 与 scripts/package-macos.sh 的关系：该脚本走 xcodebuild scheme，
+# 但仓库里没有 shared scheme，且它默认的 HELPER_SCHEME
+# （zydrive-fphelper）/产物名与 Xcode 工程实际 target
+# （ZyDriveFPHelper）对不上，CI 上跑不通。本流水线按打包机实测
+# 过的 swiftc 直编+手工组装 appex 路线走（扩展入口
+# _NSExtensionMain），组装内容与 package-macos.sh 第 3~6 步一致：
+# PlugIns/appex、Helpers/zydrive-fphelper（诊断小助手，Go 侧按
+# 此名找）+ zydrive-fpdaemon（常驻 helper）、
+# Frameworks/libzydrivefp.dylib、Resources/frontend/dist、
+# Resources/tray-icon.png。
+name: Release macOS
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（留空读 VERSION 文件；填了必须与 VERSION 一致）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: 打包 ZyDrive.app (arm64, ad-hoc)
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 解析并校验版本
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          [ -n "$FILE_VERSION" ] || { echo "VERSION 文件为空"; exit 1; }
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+            VERSION="${TAG#v}"
+          elif [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v$VERSION"
+          else
+            VERSION="$FILE_VERSION"
+            TAG="v$VERSION"
+          fi
+          # 二进制内版本号编译自 internal/version，zip 名/Release 名
+          # 若与 VERSION 不一致就是货不对板，直接停住不打。
+          if [ "$VERSION" != "$FILE_VERSION" ]; then
+            echo "版本不一致：触发版本 $VERSION，VERSION 文件 $FILE_VERSION。"
+            echo "先升版本号（VERSION/mygo.json/frontend 等出处）再打 tag。"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "打包版本：$VERSION（tag $TAG）"
+
+      - name: Setup Go（版本对 go.mod）
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 前端构建
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+
+      # resources/icon.png 与 tray-icon.png 被 .gitignore 排除、不在
+      # 仓库里（PNG 二进制不进推送批次），checkout 后不存在，必须
+      # 现场从 frontend/public/logo.svg 生成。尺寸口径与
+      # scripts/visual-check/export-logo-png.mjs 一致：icon 1024x1024
+      # 方形画布、云朵 820x579 居中（非正方形会被 mygo 拉进方形
+      # .icns 槽位压扁，2026-12-19 实测）；tray 64x64、云朵 60x42。
+      - name: 生成图标（logo.svg → icon.png / tray-icon.png）
+        run: |
+          set -euo pipefail
+          brew install librsvg imagemagick
+          mkdir -p resources
+          magick -background none -density 384 frontend/public/logo.svg \
+            -resize 820x579 -gravity center -extent 1024x1024 \
+            resources/icon.png
+          magick -background none -density 384 frontend/public/logo.svg \
+            -resize 60x42 -gravity center -extent 64x64 \
+            resources/tray-icon.png
+          for f in resources/icon.png resources/tray-icon.png; do
+            w="$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')"
+            h="$(sips -g pixelHeight "$f" | awk '/pixelHeight/{print $2}')"
+            echo "$f: ${w}x${h}"
+            [ "$w" = "$h" ] || { echo "$f 不是正方形"; exit 1; }
+          done
+
+      # mygo CLI 版本与 go.mod 里 github.com/egoist/mygo 及
+      # Makefile app 目标的提示一致。
+      - name: 安装 mygo 并构建桌面本体
+        run: |
+          set -euo pipefail
+          go install github.com/egoist/mygo/cmd/mygo@v0.10.0
+          export PATH="$HOME/go/bin:$PATH"
+          # mygo 会先跑 mygo.json 的 buildCommand（前端 npm run
+          # build），与上一步重复但口径与本地 make app 一致。
+          mygo build -platform darwin/arm64 -skip-dmg
+          APP_DIR="build/darwin-arm64/ZyDrive.app"
+          [ -d "$APP_DIR" ] || { echo "mygo 没产出 $APP_DIR"; exit 1; }
+          ls -la "$APP_DIR/Contents"
+
+      - name: swiftc 编译 File Provider 扩展 + 小助手 + 桥 dylib
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP_DIR="build/darwin-arm64/ZyDrive.app"
+          APPEX="$APP_DIR/Contents/PlugIns/ZyDriveFileProvider.appex"
+          mkdir -p "$APPEX/Contents/MacOS" \
+            "$APP_DIR/Contents/Helpers" \
+            "$APP_DIR/Contents/Frameworks"
+
+          # 扩展：Shared + Extension 全部 Swift 源文件单模块编译。
+          # -parse-as-library + 入口 _NSExtensionMain 是 app-extension
+          # 的标准入口（Xcode 工程构建时自动加，swiftc 直编要手动给）；
+          # 模块名必须是 ZyDriveFileProvider，Info.plist 的
+          # NSExtensionPrincipalClass 按此名找主类。
+          swiftc -O -parse-as-library \
+            -module-name ZyDriveFileProvider \
+            -target arm64-apple-macos14.0 \
+            -framework FileProvider -framework UniformTypeIdentifiers \
+            -Xlinker -e -Xlinker _NSExtensionMain \
+            -o "$APPEX/Contents/MacOS/ZyDriveFileProvider" \
+            ZyDriveFileProvider/Shared/DTO.swift \
+            ZyDriveFileProvider/Shared/Descriptor.swift \
+            ZyDriveFileProvider/Shared/DaemonClient.swift \
+            ZyDriveFileProvider/Extension/Extension.swift \
+            ZyDriveFileProvider/Extension/Enumerator.swift \
+            ZyDriveFileProvider/Extension/Item.swift \
+            ZyDriveFileProvider/Extension/Staging.swift \
+            ZyDriveFileProvider/Extension/Progress.swift
+
+          # appex Info.plist：仓库里是 Xcode 变量版，逐项替换为实值。
+          # NSExtensionFileProviderSupportsEnumeration 等键原样保留
+          # （缺了 domain 注册后 user-disabled，2026-12-17 实测）。
+          cp ZyDriveFileProvider/Extension/Info.plist "$APPEX/Contents/Info.plist"
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleExecutable ZyDriveFileProvider" \
+            -c "Set :CFBundleIdentifier com.luckzk.zy-drive.fileprovider" \
+            -c "Set :CFBundleName ZyDriveFileProvider" \
+            -c "Set :CFBundleDevelopmentRegion en" \
+            -c "Set :CFBundleShortVersionString $VERSION" \
+            -c "Set :CFBundleVersion $VERSION" \
+            -c "Set :NSExtension:NSExtensionPrincipalClass ZyDriveFileProvider.ZyDriveFileProviderExtension" \
+            -c "Add :LSMinimumSystemVersion string 14.0" \
+            "$APPEX/Contents/Info.plist"
+          plutil -lint "$APPEX/Contents/Info.plist"
+
+          # 诊断小助手：Go 侧按 Contents/Helpers/zydrive-fphelper 找。
+          swiftc -O \
+            -target arm64-apple-macos14.0 \
+            -framework FileProvider \
+            -o "$APP_DIR/Contents/Helpers/zydrive-fphelper" \
+            ZyDriveFileProvider/Shared/DTO.swift \
+            ZyDriveFileProvider/Shared/Descriptor.swift \
+            ZyDriveFileProvider/Shared/DaemonClient.swift \
+            ZyDriveFileProvider/Helper/main.swift
+          chmod +x "$APP_DIR/Contents/Helpers/zydrive-fphelper"
+
+          # domain 管理桥 dylib：桌面主进程 dlopen 进程内调用
+          # （子进程调 NSFileProviderManager 必失败，2026-12-17 实测）。
+          swiftc -O -emit-library \
+            -target arm64-apple-macos14.0 \
+            -framework FileProvider \
+            -o "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib" \
+            ZyDriveFileProvider/Helper/Bridge.swift
+
+      - name: 组装（fpdaemon + 前端 dist + tray 图标）
+        run: |
+          set -euo pipefail
+          APP_DIR="build/darwin-arm64/ZyDrive.app"
+          # 常驻 helper daemon（LaunchAgent 拉起，桌面退出挂载继续）。
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -o "$APP_DIR/Contents/Helpers/zydrive-fpdaemon" ./cmd/fphelper
+          chmod +x "$APP_DIR/Contents/Helpers/zydrive-fpdaemon"
+          # 前端 dist 随包（桌面按 Contents/Resources/frontend/dist
+          # 查找，不带则打包版无 UI 回落 dev shell）。
+          mkdir -p "$APP_DIR/Contents/Resources/frontend"
+          rm -rf "$APP_DIR/Contents/Resources/frontend/dist"
+          ditto frontend/dist "$APP_DIR/Contents/Resources/frontend/dist"
+          ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
+          find "$APP_DIR/Contents" -maxdepth 2 | sort
+
+      # 分层 ad-hoc 签名：内层先签（appex 带 Extension.entitlements、
+      # 小助手带 Helper.entitlements、fpdaemon、桥 dylib），最后签
+      # 整个 .app 带 App.entitlements。顺序反了外层封印失效；
+      # --deep 一把梭会剥 appex entitlements 并丢扩展注册。
+      - name: 分层 ad-hoc 签名并自检
+        run: |
+          set -euo pipefail
+          APP_DIR="build/darwin-arm64/ZyDrive.app"
+          codesign --force --sign - --timestamp=none \
+            --entitlements ZyDriveFileProvider/Extension/Extension.entitlements \
+            "$APP_DIR/Contents/PlugIns/ZyDriveFileProvider.appex"
+          codesign --force --sign - --timestamp=none \
+            --entitlements ZyDriveFileProvider/Helper/Helper.entitlements \
+            "$APP_DIR/Contents/Helpers/zydrive-fphelper"
+          codesign --force --sign - --timestamp=none \
+            "$APP_DIR/Contents/Helpers/zydrive-fpdaemon"
+          codesign --force --sign - --timestamp=none \
+            "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib"
+          codesign --force --sign - --timestamp=none \
+            --entitlements ZyDriveFileProvider/App.entitlements \
+            "$APP_DIR"
+          codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+          codesign -dvv "$APP_DIR" 2>&1 | grep -E '^(Identifier|Signature)=' || true
+          codesign -dvv "$APP_DIR/Contents/PlugIns/ZyDriveFileProvider.appex" 2>&1 \
+            | grep -E '^(Identifier|Signature)=' || true
+
+      - name: ditto 打 zip + sha256
+        id: zip
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIP="ZyDrive-$VERSION-macos-arm64.zip"
+          # ditto -c -k --keepParent 保住 .app 签名结构，zip 顶层
+          # 就是 ZyDrive.app，解压拖进 /Applications。
+          ditto -c -k --keepParent build/darwin-arm64/ZyDrive.app "build/$ZIP"
+          (cd build && shasum -a 256 "$ZIP" > "$ZIP.sha256")
+          ls -lh "build/$ZIP" "build/$ZIP.sha256"
+          cat "build/$ZIP.sha256"
+          echo "zip=build/$ZIP" >> "$GITHUB_OUTPUT"
+          echo "sha256=build/$ZIP.sha256" >> "$GITHUB_OUTPUT"
+
+      # Agent linux 双架构 + checksums.txt：桌面「从 GitHub
+      # 更新」按 Agent 架构选资产、校验 SHA256 后喂 /api/update。
+      # 资产名约定与 internal/app/releaseupdate.go 的
+      # AgentAssetName 一致，改名两边一起改。
+      - name: 构建 Agent（linux amd64/arm64）+ checksums
+        id: agent
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -trimpath \
+              -o "build/zy-drive-agent-$VERSION-linux-$arch" ./cmd/agent
+          done
+          (cd build && shasum -a 256 \
+            "zy-drive-agent-$VERSION-linux-amd64" \
+            "zy-drive-agent-$VERSION-linux-arm64" \
+            "ZyDrive-$VERSION-macos-arm64.zip" > checksums.txt)
+          cat build/checksums.txt
+          ls -lh build/zy-drive-agent-* build/checksums.txt
+
+      # 手动触发只传 artifact 试打包，不发 Release。
+      - name: 上传 artifact（手动触发）
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZyDrive-${{ steps.version.outputs.version }}-macos-arm64
+          path: |
+            ${{ steps.zip.outputs.zip }}
+            ${{ steps.zip.outputs.sha256 }}
+            build/zy-drive-agent-*-linux-*
+            build/checksums.txt
+          if-no-files-found: error
+
+      # tag 触发发 Release：zip + sha256 + 安装脚本（安装引导让
+      # 用户从 Release 页下 install-macos.sh）。Release 已存在时
+      # 只覆盖上传资产，不重复建。
+      - name: 发布 GitHub Release（tag 触发）
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ZIP: ${{ steps.zip.outputs.zip }}
+          SHA256: ${{ steps.zip.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          NOTES="ZyDrive $VERSION macOS 版（Apple Silicon / arm64，macOS 14+）。
+
+          签名口径：ad-hoc 签名、无苹果公证（不开 Apple Developer Program）。首次打开会被 Gatekeeper 拦，按 docs/macos-install.md 放行一次即可（系统设置「仍要打开」或安装脚本去隔离标记）。ad-hoc 无稳定签名身份，更新覆盖后 File Provider 开关/domain 关联可能要重走一遍。
+
+          安装：下载 zip 解压，把 ZyDrive.app 拖进「应用程序」；或用同页的 install-macos.sh（自动校验 sha256 并去隔离标记）。Finder 挂载需在系统设置打开 ZyDrive 的 File Provider 开关，步骤见 docs/macos-install.md。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" "$SHA256" build/zy-drive-agent-*-linux-* build/checksums.txt scripts/install-macos.sh --clobber
+          else
+            gh release create "$TAG" "$ZIP" "$SHA256" build/zy-drive-agent-*-linux-* build/checksums.txt scripts/install-macos.sh \
+              --title "ZyDrive $VERSION" --notes "$NOTES"
+          fi
+          gh release view "$TAG" --json url --jq .url

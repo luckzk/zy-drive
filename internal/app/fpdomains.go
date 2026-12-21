@@ -67,6 +67,13 @@ type FPDomainStatus struct {
 	CacheDirs  int   `json:"cacheDirs"`
 	CacheItems int   `json:"cacheItems"`
 	CacheBytes int64 `json:"cacheBytes"`
+	// Whole-tree prefetch progress: folders still owed a
+	// fresh listing (frontier + stale). Complete only when
+	// the frontier has drained — a big drive shows pending
+	// honestly instead of pretending to be done.
+	CachePendingDirs int    `json:"cachePendingDirs"`
+	CacheComplete    bool   `json:"cacheComplete"`
+	CacheWarning     string `json:"cacheWarning,omitempty"`
 }
 
 type fpRuntime struct {
@@ -138,10 +145,19 @@ func (a *App) fpRuntime() (*fpRuntime, error) {
 		DB:          a.DB,
 		ProviderFor: a.ProviderFor,
 		MountInfo:   a.fpMountInfo,
-		ProEntitled: ProEntitled,
-		Feed:        rt.feed,
-		StagingRoot: root,
-		Version:     version.AppVersion,
+		// Per-mount write gate (fpmountgate.go): Pro =
+		// unlimited, free = first 3 enabled mounts
+		// writable. This same construction serves the
+		// desktop-embedded runtime and the resident
+		// helper; the helper has no LicenseManager, so
+		// there ProEntitled() is always false and it
+		// applies the free ranking even for Pro users
+		// (known A-phase limitation, B phase wires the
+		// license state into the helper).
+		MountWritable: a.fpMountWritable,
+		Feed:          rt.feed,
+		StagingRoot:   root,
+		Version:       version.AppVersion,
 		SignalEnumerator: func(domainID string) {
 			a.fpSignalEnumerator(rt, domainID)
 		},
@@ -444,9 +460,10 @@ func newFPDomainID() string {
 }
 
 // SetFPEnabled flips one mount's Finder-mount switch
-// (plan §6.3). Enabling checks Pro first: without
-// entitlement the caller shows the upgrade guide instead
-// of an error state.
+// (plan §6.3). Enabling runs the count gate first
+// (fpmountgate.go): free tier up to 3 mounts read-write,
+// Pro unlimited; the 4th enable without entitlement gets
+// a human upgrade message, not an error state.
 func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) error {
 	h, ok := a.Mount(mountID)
 	if !ok {
@@ -457,8 +474,8 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 		if !m.Caps.SupportsFileProvider {
 			return fmt.Errorf("%s 暂不支持 Finder 挂载，目前支持 OneDrive、Google Drive 和 Dropbox", m.Provider.Label())
 		}
-		if !ProEntitled() {
-			return fmt.Errorf("挂载是 Pro 功能，升级 Pro 后即可开启")
+		if err := a.checkFPEnableAllowed(mountID); err != nil {
+			return err
 		}
 		if m.MountEnabled {
 			return fmt.Errorf("这个网盘已开启 FUSE 挂载，请先关闭 FUSE 挂载再开启 Finder 挂载")
@@ -571,6 +588,16 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 	mounts := a.ListMounts()
 	out := make([]FPDomainStatus, 0, len(mounts))
 	pro := ProEntitled()
+	// Free-tier writable set (fpmountgate.go): without Pro
+	// the first 3 enabled mounts are read-write and only
+	// the ones beyond rank read-only. Entitled = all
+	// writable, so the set is only consulted when !pro.
+	var writable map[string]bool
+	if !pro && a.DB != nil {
+		if domains, err := a.DB.ListFPDomains(); err == nil {
+			writable = freeWritableMountIDs(domains)
+		}
+	}
 	// 系统真实状态为准：domain 注册了但用户没在 macOS 里
 	// 启用（userEnabled=false）时不能假报「已开启」
 	// （2026-12-17 编译机实测假阳性）。
@@ -595,12 +622,20 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 					st.CacheItems = stats.Items
 					st.CacheBytes = stats.Bytes
 				}
+				if pending, err := a.DB.FPDirCachePendingDirs(dom.DomainID,
+					time.Now().Add(-fpapi.DirCacheTTL)); err == nil {
+					st.CachePendingDirs = pending
+					st.CacheComplete = st.CacheDirs > 0 && pending == 0
+				}
+				if strings.HasPrefix(dom.LastError, "目录预取异常") {
+					st.CacheWarning = dom.LastError
+				}
 			}
 		}
 		if st.State == "on" && m.Status == domain.MountAuthExpired {
 			st.State = "auth_expired"
 		}
-		if st.State == "on" && !pro {
+		if st.State == "on" && !pro && !writable[m.ID] {
 			st.State = "on_readonly"
 		}
 		if (st.State == "on" || st.State == "on_readonly") && st.DomainID != "" {
@@ -621,7 +656,7 @@ func fpStateText(state, lastError string) string {
 	case "on":
 		return "已开启 · 在 Finder 边栏「位置」里"
 	case "on_readonly":
-		return "已开启 · 只读（Pro 已过期）"
+		return "已开启 · 只读（免费版前 3 个挂载可读写，升级 Pro 不限）"
 	case "system_disabled":
 		return "已注册，但系统里还没启用：" + fpEnableGuide()
 	case "auth_expired":

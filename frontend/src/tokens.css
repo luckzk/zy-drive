@@ -2542,70 +2542,78 @@ button.music-cover-mini { cursor: pointer; }
 .run-anim-phase { font-size: 17px; color: var(--ink); }
 .run-anim-sub { margin-top: 4px; font-size: 13px; color: var(--ink-secondary); word-break: break-all; }
 
-/* ---- Agent 管理 Dashboard 层级（v0.72.72）----
-   之前整页等权重长条：卡片、系统、任务、测速、更新全是
-   settings-card 同款。现分四层：选择器卡片（紧凑）→ 选中
-   Agent 状态主角区（大指标）→ 任务面板 → 测速/更新折叠
-   次级区。颜色只用现有 tokens。 */
+/* ---- Agent 管理（Demo 定版）：左列常驻 Agent 列表，右列
+   健康总览 → 四指标 → 页签（任务/测速/更新/系统）。
+   颜色只用现有 tokens，胶囊/圆角与全站一致。 */
 .agent-dash-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
 .agent-dash-head h1 { margin: 0; }
+.agent-dash-head-sub { margin-top: 3px; font-size: 13px; color: var(--ink-secondary); }
 .agent-dash-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
 .agent-dash-dot.on { background: #2fbf71; }
 .agent-dash-dot.warn { background: #e67e22; }
 .agent-dash-dot.off { background: var(--danger); }
 .agent-dash-tag {
+  display: inline-flex; align-items: center; margin-left: 6px;
   font-size: 12px; line-height: 18px; padding: 0 7px; border-radius: 999px;
   background: var(--card); color: var(--ink-secondary); border: 1px solid var(--border);
   white-space: nowrap;
 }
 .agent-dash-tag.warn { background: rgba(230, 126, 34, 0.12); color: var(--amber); border-color: transparent; }
 
-/* 选择器卡片 */
-.agent-dash-cards {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px; margin-bottom: 16px;
+.agent-dash-layout {
+  display: grid; grid-template-columns: 260px minmax(0, 1fr);
+  gap: 14px; align-items: start;
 }
-.agent-dash-card {
+@media (max-width: 860px) { .agent-dash-layout { grid-template-columns: 1fr; } }
+.agent-dash-main { min-width: 0; display: grid; gap: 14px; }
+
+/* 左列列表 */
+.agent-dash-list {
   background: var(--paper); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 14px 16px; cursor: pointer; opacity: 0.78;
+  padding: 10px;
+}
+.agent-dash-item {
+  padding: 11px 12px; margin-bottom: 8px; cursor: pointer;
+  border: 1px solid transparent; border-radius: 12px; opacity: 0.82;
   transition: opacity 200ms var(--ease), border-color 200ms var(--ease), background-color 200ms var(--ease);
 }
-.agent-dash-card:hover { opacity: 1; background: var(--card); }
-.agent-dash-card.selected {
-  opacity: 1; background: var(--selected);
-  border: 2px solid var(--brand); padding: 13px 15px;
+.agent-dash-item:hover { opacity: 1; background: var(--card); }
+.agent-dash-item.selected {
+  opacity: 1; background: var(--selected); border-color: var(--brand);
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.07);
 }
-.agent-dash-card-top { display: flex; align-items: center; gap: 8px; }
-.agent-dash-card-name { font-size: 16px; font-weight: 600; }
-.agent-dash-card-addr {
+.agent-dash-item-top { display: flex; align-items: center; gap: 8px; }
+.agent-dash-item-name { font-size: 15px; font-weight: 600; }
+.agent-dash-item-addr {
   margin-top: 4px; font-size: 13px; color: var(--ink-secondary); word-break: break-all;
 }
-.agent-dash-card-meta { margin-top: 8px; font-size: 13px; color: var(--ink-secondary); }
-.agent-dash-card-meta.bad { color: var(--danger); }
-.agent-dash-card-error {
+.agent-dash-item-meta { margin-top: 5px; font-size: 13px; color: var(--ink-secondary); }
+.agent-dash-item-meta.bad { color: var(--danger); }
+.agent-dash-item-error {
   margin-top: 8px; font-size: 13px; border-radius: 8px; padding: 6px 9px; word-break: break-all;
 }
-.agent-dash-card-error.warn { background: rgba(230, 126, 34, 0.12); color: var(--amber); }
-.agent-dash-card-error.bad { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+.agent-dash-item-error.warn { background: rgba(230, 126, 34, 0.12); color: var(--amber); }
+.agent-dash-item-error.bad { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+.agent-dash-manage-btn { width: fit-content; margin-top: 2px; }
 
-/* 主角区 */
+/* 健康总览 */
 .agent-dash-hero {
   background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--brand);
-  border-radius: var(--radius); padding: 20px; margin-bottom: 16px;
+  border-radius: var(--radius); padding: 18px 20px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
 }
-.agent-dash-hero-id { display: flex; align-items: center; gap: 14px; }
+.agent-dash-hero-id { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .agent-dash-hero-names { min-width: 0; }
 .agent-dash-hero-name {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 22px; font-weight: 600; line-height: 30px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 20px; font-weight: 600; line-height: 28px;
 }
-.agent-dash-hero-addr { font-size: 13px; color: var(--ink-secondary); word-break: break-all; }
+.agent-dash-hero-name .agent-dash-tag { margin-left: 0; }
+.agent-dash-hero-addr { margin-top: 3px; font-size: 13px; color: var(--ink-secondary); word-break: break-all; }
 .agent-dash-status {
   display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
-  font-size: 14px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border);
-  background: var(--paper);
+  font-size: 13px; font-weight: 400; padding: 3px 11px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--paper);
 }
 .agent-dash-status.on { color: #1d9d5f; border-color: rgba(47, 191, 113, 0.45); }
 .agent-dash-status.warn { color: var(--amber); border-color: rgba(230, 126, 34, 0.5); }
@@ -2615,42 +2623,54 @@ button.music-cover-mini { cursor: pointer; }
 }
 .agent-dash-banner.warn { background: rgba(230, 126, 34, 0.12); color: var(--amber); }
 .agent-dash-banner.bad { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+.agent-dash-loading { margin: 14px 0 0; font-size: 13px; }
+
+/* 四指标 */
 .agent-dash-metrics {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px; margin-top: 18px;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
 }
+@media (max-width: 1100px) { .agent-dash-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .agent-dash-metric {
-  background: var(--paper); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 13px 16px;
 }
 .agent-dash-metric-label { font-size: 12px; color: var(--ink-secondary); margin-bottom: 4px; }
 .agent-dash-metric-value {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 26px; font-weight: 600; line-height: 34px; font-variant-numeric: tabular-nums;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 24px; font-weight: 600; line-height: 32px; font-variant-numeric: tabular-nums;
 }
 .agent-dash-metric-unit { font-size: 13px; font-weight: 400; color: var(--ink-secondary); }
-/* 版本号是长文本不是纯数字指标：比大数字指标降一档字号/字重，
-   行高与指标行保持一致，四个指标块不跳高。 */
-.agent-dash-metric-value.version { font-size: 20px; font-weight: 500; }
+/* 内存是长文本不是纯数字指标：降一档字号/字重，行高与指标行一致不跳高。 */
+.agent-dash-metric-value.version { font-size: 19px; font-weight: 500; }
 .agent-dash-diskbar {
   margin-top: 8px; height: 6px; border-radius: 999px; background: var(--border); overflow: hidden;
 }
 .agent-dash-diskbar span { display: block; height: 100%; border-radius: 999px; background: var(--brand); }
 .agent-dash-diskbar span.low { background: var(--danger); }
-.agent-dash-sysgrid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 6px 20px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
-  font-size: 13px;
-}
-.agent-dash-sysgrid span { color: var(--ink-secondary); margin-right: 8px; }
-.agent-dash-loading { margin: 16px 0 0; font-size: 13px; }
 
-/* 任务面板 */
+/* 页签面板 */
 .agent-dash-panel {
   background: var(--paper); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 16px 20px; margin-bottom: 16px;
+  padding: 14px 20px 18px;
 }
-.agent-dash-panel-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
-.agent-dash-panel-title { font-size: 16px; font-weight: 600; }
+.agent-dash-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.agent-dash-tab {
+  display: inline-flex; align-items: center; padding: 6px 14px; border-radius: 999px;
+  border: 1px solid var(--border); background: transparent; color: var(--ink);
+  font-family: inherit; font-size: 14px; cursor: pointer;
+  transition: background 200ms var(--ease), border-color 200ms var(--ease), color 200ms var(--ease);
+}
+.agent-dash-tab:hover { background: var(--card); }
+.agent-dash-tab.active { background: var(--brand); border-color: transparent; color: #fff; }
+.agent-dash-tab.active .agent-dash-tag { background: rgba(255, 255, 255, 0.22); color: #fff; border-color: transparent; }
+.agent-dash-panel .agent-dash-banner { margin: 0 0 10px; }
+.agent-dash-kv {
+  display: grid; grid-template-columns: 130px minmax(0, 1fr);
+  gap: 9px 14px; font-size: 14px; margin-bottom: 14px; word-break: break-all;
+}
+.agent-dash-kv > span { color: var(--ink-secondary); }
+.agent-dash-desc { margin: 0 0 12px; font-size: 13px; color: var(--ink-secondary); }
+
+/* 任务行 */
 .agent-dash-job {
   display: flex; align-items: center; gap: 12px;
   padding: 12px 10px; margin: 0 -10px; border-bottom: 1px solid var(--border); border-radius: 10px;
@@ -2687,22 +2707,7 @@ button.music-cover-mini { cursor: pointer; }
 .agent-dash-delete:hover { color: var(--danger); border-color: var(--border); }
 .agent-dash-confirm { font-size: 13px; color: var(--danger); white-space: nowrap; }
 
-/* 次级区：测速/更新紧凑并排小卡片切换，展开面板占整行 */
-.agent-dash-secondary { display: grid; gap: 12px; }
-.agent-dash-secondary-row { display: flex; gap: 12px; flex-wrap: wrap; }
-.agent-dash-toggle-card {
-  display: inline-flex; align-items: center; gap: 10px; width: fit-content;
-  padding: 11px 16px; border: 1px solid var(--border); background: var(--paper);
-  color: var(--ink); font-family: inherit; cursor: pointer; text-align: left;
-  border-radius: var(--radius); transition: border-color 200ms var(--ease), background 200ms var(--ease);
-}
-.agent-dash-toggle-card:hover { background: var(--card); }
-.agent-dash-toggle-card.active { border-color: var(--brand); background: var(--selected); }
-.agent-dash-toggle-card .agent-dash-panel-title { font-size: 15px; }
-.agent-dash-panel.sub { padding: 0; margin-bottom: 0; }
-.agent-dash-fold-arrow { font-size: 13px; color: var(--ink-secondary); }
-.agent-dash-fold-body { padding: 16px 20px 18px; }
-.agent-dash-desc { margin: 0 0 12px; font-size: 13px; color: var(--ink-secondary); }
+/* 测速 / 更新 */
 .agent-dash-speed-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 12px; margin-top: 14px;
@@ -2716,5 +2721,5 @@ button.music-cover-mini { cursor: pointer; }
 }
 .agent-dash-speed-fail { font-size: 13px; font-weight: 400; color: var(--danger); word-break: break-all; }
 .agent-dash-update-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-/* 测速/更新等低频动作按钮自适应内容宽度、左对齐，不拉满整行。 */
+/* 次级动作按钮自适应内容宽度、左对齐，不拉满整行。 */
 .agent-dash-action-btn { width: fit-content; flex: 0 0 auto; align-self: flex-start; }

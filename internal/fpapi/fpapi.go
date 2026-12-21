@@ -55,11 +55,16 @@ type Deps struct {
 	DB          *cache.DB
 	ProviderFor func(mountID string) (storage.Provider, error)
 	MountInfo   func(mountID string) (MountInfo, error)
-	// ProEntitled reports current Pro qualification. Write
-	// operations on an expired subscription return
-	// pro_expired and the domain stays read-only (plan §6.4).
-	ProEntitled func() bool
-	Feed        *changefeed.Feed
+	// MountWritable reports whether writes through one
+	// mount's domain are allowed right now (count gate,
+	// internal/app/fpmountgate.go): Pro-entitled = every
+	// mount writable; free tier = the first 3 enabled
+	// mounts writable, beyond that read-only. A refused
+	// write returns pro_expired (wire code kept for the
+	// extension; the message carries the current wording).
+	// Nil means no gate (tests / embedded dev use).
+	MountWritable func(mountID string) bool
+	Feed          *changefeed.Feed
 	// StagingRoot is the shared-container root; staging files
 	// live under StagingRoot/staging/<domainId>/.
 	StagingRoot string
@@ -660,7 +665,7 @@ func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *h
 			} else {
 				s.logEnum(rc.domain, normParent, "hit", len(items), time.Since(started))
 			}
-			s.enqueueChildren(rc.domain, kids, prioChildren,
+			s.enqueueChildren(rc.domain, normParent, kids, prioChildren,
 				s.depthOf(rc.domain.DomainID, normParent))
 		}
 	}
@@ -671,7 +676,7 @@ func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *h
 		}
 		items = childrenDTOs(kids)
 		s.logEnum(rc.domain, normParent, "miss", len(items), time.Since(started))
-		s.enqueueChildren(rc.domain, kids, prioChildren,
+		s.enqueueChildren(rc.domain, normParent, kids, prioChildren,
 			s.depthOf(rc.domain.DomainID, normParent))
 	}
 	const pageSize = 200
@@ -1179,16 +1184,21 @@ type uploadBody struct {
 	LinkMode       string `json:"linkMode"`
 }
 
-func (s *Server) proWriteGate() *apiError {
-	if s.deps.ProEntitled != nil && !s.deps.ProEntitled() {
+// proWriteGate refuses writes on a mount outside the
+// writable set (free tier beyond the first 3 enabled
+// mounts; Pro is unlimited). Reads are never gated. The
+// wire code stays pro_expired — the Swift extension maps
+// it — while the message states the count-gate wording.
+func (s *Server) proWriteGate(rc *requestCtx) *apiError {
+	if s.deps.MountWritable != nil && !s.deps.MountWritable(rc.domain.MountID) {
 		return &apiError{"pro_expired", 403,
-			"挂载是 Pro 功能，订阅已过期，续费后自动恢复；文件仍可查看和下载", false, 0}
+			"这个网盘当前只读：免费版前 3 个已开启的挂载可读写，升级 Pro 后不限挂载、全部可写（设置 → Pro）；文件仍可查看和下载", false, 0}
 	}
 	return nil
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
-	if aerr := s.proWriteGate(); aerr != nil {
+	if aerr := s.proWriteGate(rc); aerr != nil {
 		return aerr
 	}
 	var body uploadBody
@@ -1366,7 +1376,7 @@ func joinRef(parentRef, name string) string {
 }
 
 func (s *Server) handleMkdir(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
-	if aerr := s.proWriteGate(); aerr != nil {
+	if aerr := s.proWriteGate(rc); aerr != nil {
 		return aerr
 	}
 	var body struct {
@@ -1425,7 +1435,7 @@ func (s *Server) handleMkdir(ctx context.Context, w http.ResponseWriter, r *http
 }
 
 func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
-	if aerr := s.proWriteGate(); aerr != nil {
+	if aerr := s.proWriteGate(rc); aerr != nil {
 		return aerr
 	}
 	var body struct {
@@ -1548,7 +1558,7 @@ func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *htt
 }
 
 func (s *Server) handleDelete(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
-	if aerr := s.proWriteGate(); aerr != nil {
+	if aerr := s.proWriteGate(rc); aerr != nil {
 		return aerr
 	}
 	var body struct {

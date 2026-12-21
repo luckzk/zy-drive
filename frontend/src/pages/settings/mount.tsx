@@ -56,8 +56,8 @@ export function MountSection({
     ) : (
       <>
         <Row
-          title="Finder 挂载（Pro）"
-          desc="目录信息会缓存在本机并在后台更新，打开文件夹不用等网络；文件内容仍按需下载，不会预先全量下载。OneDrive、Google Drive 和 Dropbox 可以直接出现在 Finder 边栏「位置」里，文件按需下载、改完自动传回，不用装驱动。Google 共享盘暂不支持挂载，个人盘文件正常显示。Dropbox 删除的文件进 Dropbox 回收站（已删除文件，30 天内可恢复），挂载里不显示回收站。首次开启还要在系统里启用 ZyDrive：macOS 15 及以上到「系统设置 → 通用 → 登录项与扩展 → File Provider」打开开关；macOS 14 到「系统设置 → 隐私与安全性 → 扩展 → File Provider」打开，或在 Finder 设置「边栏 → 位置」勾选 ZyDrive。"
+          title="Finder 挂载"
+          desc="免费版可挂载 3 个网盘（可读写），Pro 不限挂载；Pro 状态与激活在设置 → Pro。目录信息会缓存在本机并在后台更新，打开文件夹不用等网络；文件内容仍按需下载，不会预先全量下载。OneDrive、Google Drive 和 Dropbox 可以直接出现在 Finder 边栏「位置」里，文件按需下载、改完自动传回，不用装驱动。Google 共享盘暂不支持挂载，个人盘文件正常显示。Dropbox 删除的文件进 Dropbox 回收站（已删除文件，30 天内可恢复），挂载里不显示回收站。首次开启还要在系统里启用 ZyDrive：macOS 15 及以上到「系统设置 → 通用 → 登录项与扩展 → File Provider」打开开关；macOS 14 到「系统设置 → 隐私与安全性 → 扩展 → File Provider」打开，或在 Finder 设置「边栏 → 位置」勾选 ZyDrive。"
         >
           {fpStatus && fpStatus.filter((e) => e.supported).length > 0 ? (
             <div style={{ display: 'grid', gap: 6 }}>
@@ -67,7 +67,7 @@ export function MountSection({
                     <div className="agent-name">
                       <span className={e.state === 'on' ? 'dot dot-green' : e.state === 'error' || e.state === 'auth_expired' || e.state === 'system_disabled' ? 'dot dot-red' : 'dot dot-grey'} />{' '}
                       {e.displayName}
-                      {!e.proEntitled && <span className="muted"> · Pro</span>}
+                      {e.state === 'on_readonly' && <span className="muted"> · 只读</span>}
                     </div>
                     <div className="agent-meta">{e.stateText}</div>
                     {fpError[e.mountId] && (
@@ -81,7 +81,14 @@ export function MountSection({
                     )}
                     {e.enabled && (
                       <div className="agent-meta">
-                        目录缓存：{e.cacheDirs} 个文件夹 · {e.cacheItems} 项 · 约 {formatSize(e.cacheBytes)}（只存目录信息，文件按需下载）
+                        目录缓存：已缓存 {e.cacheDirs} 个文件夹 · {e.cacheItems} 项 · 约 {formatSize(e.cacheBytes)}
+                        {e.cacheComplete
+                          ? ' · 全部目录已缓存'
+                          : ` · 还在后台获取目录（已知待获取 ${e.cachePendingDirs} 个文件夹，大盘需要些时间）`}
+                        （只存目录信息，文件按需下载）
+                        {e.cacheWarning && (
+                          <span style={{ display: 'block', color: 'var(--danger)' }}>{e.cacheWarning}</span>
+                        )}
                       </div>
                     )}
                     {!e.enabled && e.domainId && (

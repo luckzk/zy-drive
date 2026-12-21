@@ -212,8 +212,8 @@ func TestDropboxContractFlow(t *testing.T) {
 			return MountInfo{DisplayName: "Dropbox个人", Provider: domain.ProviderDropbox,
 				Status: domain.MountOK, Caps: mock.Caps()}, nil
 		},
-		ProEntitled: func() bool { return env.pro },
-		Feed:        feed, StagingRoot: env.staging, Version: "test",
+		MountWritable: func(string) bool { return env.pro },
+		Feed:          feed, StagingRoot: env.staging, Version: "test",
 	})
 	if err := env.srv.Start(); err != nil {
 		t.Fatal(err)
@@ -371,8 +371,8 @@ func newDbxEnv(t *testing.T) (*testEnv, *dbxMock, *changefeed.Feed) {
 			return MountInfo{DisplayName: "Dropbox个人", Provider: domain.ProviderDropbox,
 				Status: domain.MountOK, Caps: mock.Caps()}, nil
 		},
-		ProEntitled: func() bool { return env.pro },
-		Feed:        feed, StagingRoot: env.staging, Version: "test",
+		MountWritable: func(string) bool { return env.pro },
+		Feed:          feed, StagingRoot: env.staging, Version: "test",
 	})
 	if err := env.srv.Start(); err != nil {
 		t.Fatal(err)

@@ -172,8 +172,12 @@ func fpHelperPlist(bin, configDir, logPath string) string {
 		r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 		return r.Replace(s)
 	}
+	// Only a dev-tagged desktop passes the dev Pro unlock to
+	// the helper (same devOverride gate as ProEntitled);
+	// release builds never write it into the plist, and a
+	// release helper would ignore it anyway (prodev_nodev.go).
 	env := ""
-	if os.Getenv("ZYDRIVE_PRO_DEV") == "1" {
+	if devOverride() {
 		env = "\n\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>ZYDRIVE_PRO_DEV</key>\n\t\t<string>1</string>\n\t</dict>"
 	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>

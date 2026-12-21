@@ -166,6 +166,7 @@ func main() {
 	application := app.New(db, registry, queue)
 	application.SetSecrets(secrets)
 	application.SetConfigDir(dir)
+	registerProLicense(dir, secrets)
 	// Cross-mount search (§21, v0.21.0): the desktop files sync
 	// scan results into the local filename index, so files the
 	// user never browsed are still searchable. The Agent never

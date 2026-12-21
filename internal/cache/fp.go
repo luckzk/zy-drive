@@ -819,6 +819,59 @@ func (db *DB) FPDirCacheStats(domainID string) (FPDirCacheStats, error) {
 	return st, nil
 }
 
+// FPDirCacheDelete drops one folder's cached listing
+// (folder gone remotely; prefetch must not retry it
+// forever or pending never drains).
+func (db *DB) FPDirCacheDelete(domainID, parentID string) error {
+	_, err := db.SQL.Exec(`DELETE FROM fp_dir_cache
+		WHERE domain_id = ? AND parent_id = ?`,
+		domainID, NormalizeFPParentID(domainID, parentID))
+	if err != nil {
+		return fmt.Errorf("cache: delete fp dir cache: %w", err)
+	}
+	return nil
+}
+
+// SetFPDomainLastError updates only last_error (prefetch
+// anomaly warnings surface in Settings through it without
+// touching state/token).
+func (db *DB) SetFPDomainLastError(domainID, msg string) error {
+	_, err := db.SQL.Exec(`UPDATE fp_domains SET last_error = ?, updated_at = ?
+		WHERE domain_id = ?`, logredact.Redact(msg), fpNow(), domainID)
+	if err != nil {
+		return fmt.Errorf("cache: set fp domain last error: %w", err)
+	}
+	return nil
+}
+
+// FPDirCachePendingDirs counts folders still owed a fresh
+// listing: the root plus every known folder with no cache
+// row, a stale row, or a row older than staleBefore. It is
+// the honest progress denominator the Settings page shows
+// while a big drive warms its whole tree (the frontier
+// grows as BFS discovers folders, then drains to zero).
+func (db *DB) FPDirCachePendingDirs(domainID string, staleBefore time.Time) (int, error) {
+	cutoff := staleBefore.UTC().Format(time.RFC3339Nano)
+	var pending int
+	err := db.SQL.QueryRow(`
+		SELECT
+		  (SELECT COUNT(*) FROM (SELECT 1) WHERE NOT EXISTS (
+		     SELECT 1 FROM fp_dir_cache
+		     WHERE domain_id = ? AND parent_id = ''
+		       AND stale = 0 AND cached_at >= ?))
+		+ (SELECT COUNT(*) FROM fp_items i
+		   WHERE i.domain_id = ? AND i.is_dir = 1 AND i.deleted = 0
+		     AND NOT EXISTS (
+		       SELECT 1 FROM fp_dir_cache c
+		       WHERE c.domain_id = i.domain_id AND c.parent_id = i.item_id
+		         AND c.stale = 0 AND c.cached_at >= ?))`,
+		domainID, cutoff, domainID, cutoff).Scan(&pending)
+	if err != nil {
+		return 0, fmt.Errorf("cache: fp dir cache pending: %w", err)
+	}
+	return pending, nil
+}
+
 // ClearFPDirCache drops cached listings and enumerated-only
 // item rows. Materialized/pinned items and their ancestor
 // folders survive (their surrogate IDs back downloaded

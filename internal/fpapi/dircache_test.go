@@ -73,7 +73,7 @@ func newCacheEnv(t *testing.T) *cacheEnv {
 			return MountInfo{DisplayName: "工作", Provider: domain.ProviderOneDrive,
 				Status: domain.MountOK, Caps: mock.Caps()}, nil
 		},
-		ProEntitled:      func() bool { return true },
+		MountWritable:    func(string) bool { return true },
 		Feed:             feed,
 		StagingRoot:      t.TempDir(),
 		Version:          "test",
@@ -262,5 +262,128 @@ func TestPrefetchPriorityAndPowerPolicy(t *testing.T) {
 	p.mu.Unlock()
 	if ok {
 		t.Fatal("background job ran during domain backoff pause")
+	}
+}
+
+// Whole-tree prefetch (2026-12-21): no depth/count caps —
+// a chain deeper than the old 6-level limit and a drive
+// with more than the old 2000-folder cap both warm fully,
+// and pending drains to zero.
+func TestPrefetchWholeTreeNoCaps(t *testing.T) {
+	oldPace := PrefetchPace
+	PrefetchPace = 0
+	defer func() { PrefetchPace = oldPace }()
+	env := newCacheEnv(t)
+	// 12-deep chain.
+	path := ""
+	for i := 1; i <= 12; i++ {
+		path += fmt.Sprintf("/deep%d", i)
+		id := fmt.Sprintf("deep%d", i)
+		env.mock.put(domain.Node{Ref: id, StableID: id, Path: path,
+			Name: fmt.Sprintf("deep%d", i), IsDir: true, Size: -1}, nil)
+	}
+	// 2100 sibling folders (past the old 2000 cap).
+	for i := 0; i < 2100; i++ {
+		id := fmt.Sprintf("bulk%04d", i)
+		env.mock.put(domain.Node{Ref: id, StableID: id, Path: "/" + id,
+			Name: id, IsDir: true, Size: -1}, nil)
+	}
+	// Root may already be cached without the new folders:
+	// mark stale and re-seed, like a restart resume.
+	_ = env.db.FPDirCacheMarkStale("dom-1", "")
+	env.srv.prefetch.seed()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		rows, err := env.db.FPDirCacheList("dom-1")
+		pending, perr := env.db.FPDirCachePendingDirs("dom-1", time.Now().Add(-DirCacheTTL))
+		if err == nil && perr == nil && len(rows) >= 2113 && pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("whole tree not warmed: rows=%d pending=%d err=%v perr=%v",
+				len(rows), pending, err, perr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A folder pointing back at its own ancestor is
+// circuit-broken (log + Settings warning), not crawled.
+func TestPrefetchCycleCircuitBreaker(t *testing.T) {
+	env := newCacheEnv(t)
+	dom := &cache.FPDomain{DomainID: "dom-1", MountID: "mnt-1", DisplayName: "工作"}
+	for _, it := range []*cache.FPItem{
+		{DomainID: "dom-1", ItemID: "cyc-a", ParentID: "", Name: "a", IsDir: true, Ref: "cyc-a"},
+		{DomainID: "dom-1", ItemID: "cyc-b", ParentID: "cyc-a", Name: "b", IsDir: true, Ref: "cyc-b"},
+	} {
+		if err := env.db.UpsertFPItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := env.srv.prefetch
+	p.mu.Lock()
+	p.paused["dom-1"] = time.Now().Add(time.Minute) // hold the worker
+	p.queue = nil
+	p.index = map[string]int{}
+	p.mu.Unlock()
+	// b's listing contains a again — a cycle.
+	env.srv.enqueueChildren(dom, "cyc-b",
+		[]*cache.FPItem{{ItemID: "cyc-a", Name: "a", IsDir: true}}, prioBackground, 2)
+	p.mu.Lock()
+	queued := len(p.queue)
+	p.mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("cycle branch queued %d jobs, want 0", queued)
+	}
+	row, err := env.db.FPDomainByID("dom-1")
+	if err != nil || row == nil || row.LastError == "" {
+		t.Fatalf("cycle warning not recorded: %+v err=%v", row, err)
+	}
+}
+
+// Restart resume: a known folder with no cached listing
+// (frontier left by a previous run) is re-queued by seed.
+func TestPrefetchSeedResumesFrontier(t *testing.T) {
+	env := newCacheEnv(t)
+	waitFor(t, "initial BFS", func() bool {
+		rows, err := env.db.FPDirCacheList("dom-1")
+		return err == nil && len(rows) >= 3
+	})
+	if err := env.db.UpsertFPItem(&cache.FPItem{
+		DomainID: "dom-1", ItemID: "resume-dir", ParentID: "",
+		Name: "resume", IsDir: true, Ref: "dir1"}); err != nil {
+		t.Fatal(err)
+	}
+	p := env.srv.prefetch
+	p.mu.Lock()
+	p.paused["dom-1"] = time.Now().Add(time.Minute)
+	p.queue = nil
+	p.index = map[string]int{}
+	p.mu.Unlock()
+	p.seed()
+	p.mu.Lock()
+	found := false
+	for _, q := range p.queue {
+		if q.parentID == "resume-dir" {
+			found = true
+		}
+	}
+	p.mu.Unlock()
+	if !found {
+		t.Fatal("seed did not re-queue uncached frontier folder")
+	}
+}
+
+func TestPrefetchNotFoundClassification(t *testing.T) {
+	for _, msg := range []string{
+		"onedrive: no such file or folder: /AiGo/x: storage: not found",
+		"drive: 404 not found", "dropbox: path/not_found/..",
+	} {
+		if !isNotFoundErr(fmt.Errorf("%s", msg)) {
+			t.Fatalf("not classified as not-found: %s", msg)
+		}
+	}
+	if isNotFoundErr(fmt.Errorf("429 too many requests")) {
+		t.Fatal("429 misclassified as not-found")
 	}
 }

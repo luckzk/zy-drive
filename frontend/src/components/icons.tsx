@@ -149,13 +149,14 @@ export function IconAgentServer({ size = 18 }: { size?: number }) {
 // likewise uses a neutral line database cylinder (IconDatabase),
 // mount a neutral line hard drive (IconHardDrive), proxy a
 // neutral line pass-through glyph (IconProxy, v0.29.0).
-export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'search' | 'proxy' | 'player' | 'gpg'; size?: number }) {
+export function SectionIcon({ section, size = 20 }: { section: 'general' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'search' | 'proxy' | 'player' | 'gpg' | 'pro'; size?: number }) {
   if (section === 'network') return <IconGlobe size={size} />
   if (section === 'cache') return <IconDatabase size={size} />
   if (section === 'mount') return <IconHardDrive size={size} />
   if (section === 'proxy') return <IconProxy size={size} />
   if (section === 'player') return <IconPlay size={size} />
   if (section === 'gpg') return <IconKey size={size} />
+  if (section === 'pro') return <IconCrown size={size} />
   if (section === 'agent') return <IconAgentServer size={size} />
   const data =
     section === 'general'
@@ -168,6 +169,16 @@ export function SectionIcon({ section, size = 20 }: { section: 'general' | 'driv
             ? searchIcon
             : infoIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
+}
+
+// Pro（v0.73.5）：皇冠，沿用 LineSvg 中性线条画法。
+export function IconCrown({ size = 20 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M3 8l4.5 4L12 5l4.5 7L21 8l-1.6 10H4.6L3 8z" />
+      <path d="M5 21h14" />
+    </LineSvg>
+  )
 }
 
 // GPG 私钥（v0.69.0）：钥匙 / 锁 / 开锁，flat-color-icons 里

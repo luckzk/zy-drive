@@ -3,7 +3,7 @@
 // 纯机械搬移）：节标题行、开关、设置行。
 import { SectionIcon } from '../../components/icons'
 
-export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy' | 'player' | 'gpg'
+export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy' | 'player' | 'gpg' | 'pro'
 
 // 一键加入代理列表的候选（原定义在 SettingsPage 内，代理节 props 用）。
 export type QuickAddCandidate = { key: string; name: string; type: string; addr: string }

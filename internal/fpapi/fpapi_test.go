@@ -219,8 +219,8 @@ func newTestEnv(t *testing.T) *testEnv {
 			return MountInfo{DisplayName: "工作", Provider: domain.ProviderOneDrive,
 				Status: domain.MountOK, Caps: mock.Caps()}, nil
 		},
-		ProEntitled: func() bool { return env.pro },
-		Feed:        feed, StagingRoot: env.staging, Version: "test",
+		MountWritable: func(string) bool { return env.pro },
+		Feed:          feed, StagingRoot: env.staging, Version: "test",
 	})
 	if err := env.srv.Start(); err != nil {
 		t.Fatal(err)
@@ -411,16 +411,18 @@ func TestFPContractFlow(t *testing.T) {
 		t.Fatalf("native save = %d %v, want 403", code, out)
 	}
 
-	// Pro expired: writes refused, reads still work.
+	// Outside the writable set (free tier beyond the first
+	// 3 enabled mounts): writes refused with the count-gate
+	// wording, reads still work.
 	env.pro = false
-	code, _ = env.do(t, "POST", "/dom-1/mkdir", map[string]any{
+	code, out = env.do(t, "POST", "/dom-1/mkdir", map[string]any{
 		"parentId": "", "name": "新文件夹",
 	})
-	if code != 403 {
-		t.Fatalf("pro-expired mkdir = %d, want 403", code)
+	if code != 403 || !strings.Contains(fmt.Sprint(out), "免费版前 3 个") {
+		t.Fatalf("read-only mkdir = %d %v, want 403 count-gate message", code, out)
 	}
 	if code, _ := env.do(t, "GET", "/dom-1/children?parentId=", nil); code != 200 {
-		t.Fatalf("pro-expired children = %d, want 200", code)
+		t.Fatalf("read-only children = %d, want 200", code)
 	}
 	env.pro = true
 

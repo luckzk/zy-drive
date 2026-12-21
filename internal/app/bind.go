@@ -370,6 +370,23 @@ func (s *DesktopService) AgentRollback(ctx context.Context, id string) (*agentap
 	return s.app.AgentRollback(ctx, id)
 }
 
+// AgentCheckGitHubUpdate checks GitHub Releases for a newer
+// Agent matching this Agent's architecture.
+func (s *DesktopService) AgentCheckGitHubUpdate(ctx context.Context, id string) (*AgentGitHubCheck, error) {
+	return s.app.AgentCheckGitHubUpdate(ctx, id)
+}
+
+// AgentUpdateFromGitHub downloads the latest Agent from
+// GitHub Releases (SHA256 verified) and switches the Agent.
+func (s *DesktopService) AgentUpdateFromGitHub(ctx context.Context, id string) (*agentapi.UpdateResponse, error) {
+	return s.app.AgentUpdateFromGitHub(ctx, id)
+}
+
+// CheckDesktopUpdate queries the official version.json.
+func (s *DesktopService) CheckDesktopUpdate(ctx context.Context) *DesktopUpdateCheck {
+	return s.app.CheckDesktopUpdate(ctx)
+}
+
 // TestAgent calls the Agent's unauthenticated /api/health and reports
 // whether it answers and which versions it runs. It never sends any
 // credential: health needs no token.
@@ -1423,4 +1440,30 @@ func (s *DesktopService) ChangeVaultPassphrase(ctx context.Context, id, oldPass,
 // verifying the passphrase and returns the new code.
 func (s *DesktopService) RegenerateVaultRecoveryCode(ctx context.Context, id, passphrase string) (string, error) {
 	return s.app.RegenerateVaultRecoveryCode(ctx, id, passphrase)
+}
+
+// LicenseStatus reports the Pro license state for
+// Settings → Pro. Public builds (no license manager
+// registered) report state "unavailable".
+func (s *DesktopService) LicenseStatus() ProStatus {
+	return LicenseStatus()
+}
+
+// ActivateLicense activates Pro on this machine with a
+// one-time ticket from the license Portal (Settings → Pro
+// paste box). Builds without Pro activation return
+// 「此构建不含 Pro 激活」.
+func (s *DesktopService) ActivateLicense(ctx context.Context, ticket string) (ProStatus, error) {
+	return activateLicense(ctx, ticket)
+}
+
+// DeactivateLicense releases this machine's seat.
+func (s *DesktopService) DeactivateLicense(ctx context.Context) (ProStatus, error) {
+	return deactivateLicense(ctx)
+}
+
+// RefreshLicense forces a license refresh against the
+// license service (the grace-period 「立即刷新」 action).
+func (s *DesktopService) RefreshLicense(ctx context.Context) (ProStatus, error) {
+	return refreshLicense(ctx)
 }

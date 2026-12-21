@@ -41,6 +41,7 @@ import { CacheSection } from './settings/cache'
 import { MountSection } from './settings/mount'
 import { AgentSection, AgentDialog, ExportDialog } from './settings/agent'
 import { AboutSection } from './settings/about'
+import { ProSection } from './settings/pro'
 
 export type { SettingsSection } from './settings/shared'
 
@@ -1317,7 +1318,7 @@ export default function SettingsPage({
   }
 
   // ---- 顶栏 tabs（Drime 式，v0.17.0） ----
-  // 十二节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
+  // 十三节按原顺序排进顶栏 pill 组；同一时间只显示一节。切 tab 时
   // 新内容按移动方向滑入（向右切：从右侧进；向左切：从左侧进），
   // 旧内容向反方向滑出；transform + opacity，350ms，40px，基础曲线
   // （220ms 太快看不到过渡，v0.17.1 放慢加长）。
@@ -1336,6 +1337,7 @@ export default function SettingsPage({
     { id: 'cache', label: '缓存' },
     { id: 'mount', label: '挂载' },
     { id: 'agent', label: t(lang, 'agent') },
+    { id: 'pro', label: 'Pro' },
     { id: 'about', label: t(lang, 'about') },
   ]
   const TAB_ORDER: SettingsSection[] = TABS.map((tb) => tb.id)
@@ -1400,14 +1402,14 @@ export default function SettingsPage({
   return (
     <div className="settings-page">
       <h1 style={{ marginTop: 0 }}>{t(lang, 'settings')}</h1>
-      {/* v0.54.0：全页即时保存的规则写在页顶（十二节共用，改了就
+      {/* v0.54.0：全页即时保存的规则写在页顶（十三节共用，改了就
           自动保存，各节互不影响；点选类点下即存，输入框离开时存）。 */}
       <p className="muted" style={{ margin: '0 0 12px' }}>
         本页没有保存按钮：所有设置改了就自动保存，各节互不影响。点选类（开关、分段选择）点下即存；输入框在离开输入框时保存；保存失败时控件会弹回原来的值，原因在右上角提示。
       </p>
       {settingsError && <div className="error-box">{settingsError}</div>}
 
-      {/* 顶栏 tabs（Drime 式 pill 组）：十二节按原顺序排；切 tab 只换
+      {/* 顶栏 tabs（Drime 式 pill 组）：十三节按原顺序排；切 tab 只换
           下面一节的内容，节内行为（保存/测试/清理/Agent 操作）原样不动。 */}
       <div className="settings-tabs" role="tablist" aria-label="设置分类" ref={tabsRef}>
         {TABS.map((tb) => (
@@ -1708,6 +1710,17 @@ export default function SettingsPage({
         />
       </div>
 
+      {/* ---- Pro（v0.73.5：许可证状态与激活） ---- */}
+      <div
+        className={panelClass('pro')}
+        role="tabpanel"
+        id="settings-panel-pro"
+        aria-labelledby="settings-tab-pro"
+        aria-hidden={activeTab !== 'pro'}
+      >
+        <ProSection active={activeTab === 'pro'} onToast={onToast} />
+      </div>
+
       {/* ---- 关于 ---- */}
       <div
         className={panelClass('about')}
@@ -1719,6 +1732,7 @@ export default function SettingsPage({
         <AboutSection
           lang={lang}
           versions={versions}
+          onToast={onToast}
         />
       </div>
       </div>

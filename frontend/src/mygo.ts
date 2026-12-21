@@ -190,6 +190,15 @@ export interface AgentCard {
   error?: string;
 }
 
+/** AgentGitHubCheck is AgentCheckGitHubUpdate's result. */
+export interface AgentGitHubCheck {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  assetName?: string;
+  releaseUrl?: string;
+}
+
 /**
  * AgentSpeedTestResult bundles the four legs; a failed leg
  * carries its human error and leaves the others usable.
@@ -558,6 +567,21 @@ export interface DeletePolicyInfo {
 }
 
 /**
+ * DesktopUpdateCheck is CheckDesktopUpdate's result. Available
+ * is false when version.json cannot be fetched — the UI must
+ * say 暂无更新信息， never 已是最新.
+ */
+export interface DesktopUpdateCheck {
+  currentVersion: string;
+  latestVersion?: string;
+  hasUpdate: boolean;
+  available: boolean;
+  url?: string;
+  notes?: string;
+  message?: string;
+}
+
+/**
  * drimeWorkspace is the JSON shape of one Drime workspace for the
  * picker (kept local so bind.go does not import the drime driver
  * package for its type).
@@ -649,6 +673,15 @@ export interface FPDomainStatus {
   cacheDirs: number;
   cacheItems: number;
   cacheBytes: number;
+  /**
+   * Whole-tree prefetch progress: folders still owed a
+   * fresh listing (frontier + stale). Complete only when
+   * the frontier has drained — a big drive shows pending
+   * honestly instead of pretending to be done.
+   */
+  cachePendingDirs: number;
+  cacheComplete: boolean;
+  cacheWarning?: string;
 }
 
 /**
@@ -868,6 +901,20 @@ export interface JobProgress {
   bytesDone?: number;
   totalBytes?: number;
   speedBps?: number;
+  /**
+   * Split rates / backlog: DownloadBps is the recent
+   * source-side rate, UploadBps the destination-side rate
+   * (same sampling window as SpeedSamples), BacklogBytes
+   * downloaded-but-not-yet-uploaded bytes (pipe driver
+   * buffers, or spool files awaiting upload) — together
+   * they say which end is the bottleneck. DownloadBytes /
+   * UploadBytes are the raw cumulative per-side counters.
+   * TransferAvgBps is BytesDone over the transfer phase
+   * only (first byte → now, pause time included), unlike
+   * SpeedBps which averages over scan+compare+pause too
+   * and reads absurdly low after a long scan. Older
+   * Agents leave all zero; the panel hides the split line.
+   */
   downloadBps?: number;
   uploadBps?: number;
   backlogBytes?: number;
@@ -1834,6 +1881,28 @@ export interface PreviewURLResult {
 }
 
 /**
+ * ProState is the license state shown in Settings → Pro.
+ * The string values are the wire contract with the private
+ * license client (its State constants carry the same values,
+ * except "unavailable", which only the public seam produces).
+ */
+export type ProState = "unavailable" | "not_activated" | "trial" | "active" | "grace" | "expired" | "revoked";
+
+/**
+ * ProStatus is the Settings-page view of the license.
+ * Timestamps are Unix seconds; zero means "not applicable"
+ * (e.g. a lifetime license has no LicenseExpiresAt).
+ */
+export interface ProStatus {
+  state: ProState;
+  entitled: boolean;
+  tier?: string;
+  licenseExpiresAt?: number;
+  graceUntil?: number;
+  refreshAfter?: number;
+}
+
+/**
  * ProviderKind identifies a cloud backend. Vendor names are only allowed
  * in driver directories, account settings pages and capability tables;
  * sync, transfer and generic UI must never branch on these values.
@@ -2240,6 +2309,12 @@ export interface SharedFile {
 export interface SpeedSample {
   at: string;
   bps: number;
+  /**
+   * DownBps / UpBps split the window rate by side
+   * (source download vs destination upload) so the panel
+   * can draw both lines and say which end is slow. Zero
+   * from older Agents / single-counter feeds.
+   */
   downBps?: number;
   upBps?: number;
 }
@@ -2310,10 +2385,12 @@ export interface SyncJob {
   /**
    * Continuous (v0.72.57 持续同步): watch the source for
    * changes (Google Drive changes / OneDrive delta /
-   * Dropbox longpoll) and auto-run incremental rounds in
-   * batches. Only meaningful when the source provider
-   * implements storage.DeltaSource; the executor (desktop
-   * for local jobs, Agent otherwise) owns the watcher.
+   * Dropbox longpoll / a local folder's fsnotify tree
+   * watch) and auto-run incremental rounds in batches.
+   * Only meaningful when the source implements
+   * storage.DeltaSource or is a local folder; the executor
+   * (desktop for local jobs, Agent otherwise) owns the
+   * watcher.
    */
   continuous?: boolean;
   /**
@@ -2662,6 +2739,13 @@ export interface VolumeStatus {
 
 /** DesktopService is the mygo.Bind service for the desktop frontend. */
 export const DesktopService = {
+  /**
+   * ActivateLicense activates Pro on this machine with a
+   * one-time ticket from the license Portal (Settings → Pro
+   * paste box). Builds without Pro activation return
+   * 「此构建不含 Pro 激活」.
+   */
+  activateLicense: bind<[string], ProStatus>("DesktopService.ActivateLicense", (ticket: string) => [ticket]),
   addCloud189FamilyMount: bind<[string, string], Mount | null>("DesktopService.AddCloud189FamilyMount", (sourceMountID: string, familyID: string) => [sourceMountID, familyID]),
   /** AddExistingVault registers a vault folder created elsewhere. */
   addExistingVault: bind<[AddExistingVaultInput], VaultInfo | null>("DesktopService.AddExistingVault", (in_: AddExistingVaultInput) => [in_]),
@@ -2672,6 +2756,11 @@ export const DesktopService = {
    * mount is saved unverified and re-tested later from Settings.
    */
   addMount: bind<[AddMountInput], Mount | null>("DesktopService.AddMount", (in_: AddMountInput) => [in_]),
+  /**
+   * AgentCheckGitHubUpdate checks GitHub Releases for a newer
+   * Agent matching this Agent's architecture.
+   */
+  agentCheckGitHubUpdate: bind<[string], AgentGitHubCheck | null>("DesktopService.AgentCheckGitHubUpdate", (id: string) => [id]),
   /**
    * AgentDashboardCards probes every Agent for the Dashboard
    * page (v0.72.70): online/version/latency/running count.
@@ -2704,6 +2793,11 @@ export const DesktopService = {
    * (Dashboard).
    */
   agentUpdate: bind<[string, string, string], UpdateResponse | null>("DesktopService.AgentUpdate", (id: string, binaryPath: string, version: string) => [id, binaryPath, version]),
+  /**
+   * AgentUpdateFromGitHub downloads the latest Agent from
+   * GitHub Releases (SHA256 verified) and switches the Agent.
+   */
+  agentUpdateFromGitHub: bind<[string], UpdateResponse | null>("DesktopService.AgentUpdateFromGitHub", (id: string) => [id]),
   /**
    * AudioCover returns the embedded album art of an audio file as
    * a data URL ("" when none). Head-read only, cached in memory;
@@ -2795,6 +2889,8 @@ export const DesktopService = {
    * passphrase after verifying the old one.
    */
   changeVaultPassphrase: bind<[string, string, string], void>("DesktopService.ChangeVaultPassphrase", (id: string, oldPass: string, newPass: string) => [id, oldPass, newPass]),
+  /** CheckDesktopUpdate queries the official version.json. */
+  checkDesktopUpdate: bind<[], DesktopUpdateCheck | null>("DesktopService.CheckDesktopUpdate", () => []),
   /**
    * CheckDownloadDir checks a path exists and is a directory, for
    * instant feedback in the Settings page before saving.
@@ -2858,6 +2954,8 @@ export const DesktopService = {
    * returns it plus the one-time recovery code.
    */
   createVault: bind<[CreateVaultInput], CreateVaultResult | null>("DesktopService.CreateVault", (in_: CreateVaultInput) => [in_]),
+  /** DeactivateLicense releases this machine's seat. */
+  deactivateLicense: bind<[], ProStatus>("DesktopService.DeactivateLicense", () => []),
   /**
    * DecryptDownload queues decrypting downloads; unqueueable
    * items land in Skipped with a human reason.
@@ -3053,6 +3151,12 @@ export const DesktopService = {
    * the row star / Inspector toggle state. ref is the display path.
    */
   isFavorite: bind<[string, string], boolean>("DesktopService.IsFavorite", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * LicenseStatus reports the Pro license state for
+   * Settings → Pro. Public builds (no license manager
+   * registered) report state "unavailable".
+   */
+  licenseStatus: bind<[], ProStatus>("DesktopService.LicenseStatus", () => []),
   /** ListAgents returns the configured server Agents. */
   listAgents: bind<[], (Agent | null)[]>("DesktopService.ListAgents", () => []),
   /**
@@ -3381,6 +3485,11 @@ export const DesktopService = {
    * isDir says whether it is a folder.
    */
   recordRecent: bind<[string, string, string, string, number, boolean], void>("DesktopService.RecordRecent", (mountID: string, ref: string, name: string, kind: string, size: number, isDir: boolean) => [mountID, ref, name, kind, size, isDir]),
+  /**
+   * RefreshLicense forces a license refresh against the
+   * license service (the grace-period 「立即刷新」 action).
+   */
+  refreshLicense: bind<[], ProStatus>("DesktopService.RefreshLicense", () => []),
   /**
    * RegenerateVaultRecoveryCode replaces the recovery code after
    * verifying the passphrase and returns the new code.

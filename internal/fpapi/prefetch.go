@@ -9,6 +9,15 @@ package fpapi
 // also the loop that keeps the cache current between
 // change-feed invalidations.
 //
+// The whole tree is the target — no depth or count caps
+// (2026-12-21, user: fetching half the data makes no
+// sense). Pacing, power pauses and priority only change
+// speed, never completeness; progress (cached vs queued)
+// is logged and shown in Settings. The only stop is an
+// anomaly circuit breaker: a folder that is its own
+// ancestor (symlink-style cycle) is skipped with a log
+// line and a Settings warning, never silently.
+//
 // Priority is strict: the folder the user just opened
 // (prioUser) first, its subfolders next (prioChildren —
 // opening one level warms the next), the background BFS
@@ -37,16 +46,12 @@ const (
 	prioBackground = 2 // BFS warm-up / stale sweep
 )
 
-// Prefetch bounds (vars for tests). A huge drive warms in
-// batches across seed cycles instead of one unbounded
-// crawl; past the caps only user-driven enumeration
-// fetches more.
+// Prefetch pacing (vars for tests). No depth/count caps:
+// a huge drive simply takes longer, resuming from the
+// cached frontier across restarts and pauses.
 var (
-	PrefetchMaxDepth          = 6
-	PrefetchMaxDirsPerDomain  = 2000
-	PrefetchMaxItemsPerDomain = 50000
-	PrefetchSeedInterval      = 60 * time.Second
-	PrefetchDeepIdleAfter     = 30 * time.Minute
+	PrefetchSeedInterval  = 60 * time.Second
+	PrefetchDeepIdleAfter = 30 * time.Minute
 	// PrefetchPace is the minimum gap between background
 	// listing requests (one worker, sequential anyway).
 	PrefetchPace = 150 * time.Millisecond
@@ -67,6 +72,7 @@ type prefetcher struct {
 	mu       sync.Mutex
 	cond     *sync.Cond
 	queue    []prefetchJob
+	index    map[string]int // domainID\x00parentID -> queue position
 	seq      int64
 	paused   map[string]time.Time // domainID -> pause until (backoff)
 	errCount map[string]int
@@ -82,7 +88,8 @@ func newPrefetcher(s *Server) *prefetcher {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &prefetcher{srv: s,
 		paused: map[string]time.Time{}, errCount: map[string]int{},
-		doneDirs: map[string]int{}, ctx: ctx, cancel: cancel}
+		doneDirs: map[string]int{}, index: map[string]int{},
+		ctx: ctx, cancel: cancel}
 	p.cond = sync.NewCond(&p.mu)
 	return p
 }
@@ -107,19 +114,20 @@ func (p *prefetcher) enqueue(dom *cache.FPDomain, parentID string, prio, depth i
 	parentID = cache.NormalizeFPParentID(dom.DomainID, parentID)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.queue {
-		if p.queue[i].domainID == dom.DomainID && p.queue[i].parentID == parentID {
-			if prio < p.queue[i].prio {
-				p.queue[i].prio = prio
-			}
-			if depth >= 0 && (p.queue[i].depth < 0 || depth < p.queue[i].depth) {
-				p.queue[i].depth = depth
-			}
-			p.cond.Broadcast()
-			return
+	key := dom.DomainID + "\x00" + parentID
+	if i, ok := p.index[key]; ok && i < len(p.queue) &&
+		p.queue[i].domainID == dom.DomainID && p.queue[i].parentID == parentID {
+		if prio < p.queue[i].prio {
+			p.queue[i].prio = prio
 		}
+		if depth >= 0 && (p.queue[i].depth < 0 || depth < p.queue[i].depth) {
+			p.queue[i].depth = depth
+		}
+		p.cond.Broadcast()
+		return
 	}
 	p.seq++
+	p.index[key] = len(p.queue)
 	p.queue = append(p.queue, prefetchJob{
 		domainID: dom.DomainID, mountID: dom.MountID,
 		parentID: parentID, prio: prio, depth: depth, seq: p.seq})
@@ -127,13 +135,19 @@ func (p *prefetcher) enqueue(dom *cache.FPDomain, parentID string, prio, depth i
 }
 
 // enqueueChildren queues a folder's subfolders that have no
-// fresh cached listing yet (warm the next level).
-func (s *Server) enqueueChildren(dom *cache.FPDomain, items []*cache.FPItem, prio, depth int) {
-	if depth >= PrefetchMaxDepth {
-		return
-	}
+// fresh cached listing yet (warm the next level), at any
+// depth. A subfolder that is already an ancestor of the
+// parent is a cycle (symlink-style loop): that branch is
+// circuit-broken with a log + Settings warning instead of
+// crawling forever; everything else still warms.
+func (s *Server) enqueueChildren(dom *cache.FPDomain, parentID string, items []*cache.FPItem, prio, depth int) {
+	ancestors := s.ancestorSet(dom.DomainID, parentID)
 	for _, it := range items {
 		if !it.IsDir || it.Deleted {
+			continue
+		}
+		if ancestors[it.ItemID] {
+			s.notePrefetchCycle(dom, it)
 			continue
 		}
 		if row, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, it.ItemID); row != nil &&
@@ -142,6 +156,35 @@ func (s *Server) enqueueChildren(dom *cache.FPDomain, items []*cache.FPItem, pri
 		}
 		s.enqueuePrefetch(dom, it.ItemID, prio, depth+1)
 	}
+}
+
+// ancestorSet returns parentID plus every folder above it.
+// A repeated ID (already-corrupt parent chain) stops the
+// walk instead of looping.
+func (s *Server) ancestorSet(domainID, parentID string) map[string]bool {
+	set := map[string]bool{}
+	for cur := cache.NormalizeFPParentID(domainID, parentID); cur != ""; {
+		if set[cur] {
+			break
+		}
+		set[cur] = true
+		it, err := s.deps.DB.FPItemByID(domainID, cur)
+		if err != nil || it == nil {
+			break
+		}
+		cur = cache.NormalizeFPParentID(domainID, it.ParentID)
+	}
+	return set
+}
+
+// notePrefetchCycle records the anomaly where the user can
+// see it: log line + domain last_error surfaced in
+// Settings as a cache warning. Normal folders are
+// unaffected and keep warming.
+func (s *Server) notePrefetchCycle(dom *cache.FPDomain, it *cache.FPItem) {
+	msg := "目录预取异常：文件夹「" + it.Name + "」形成环路（指向自己的上级目录），已跳过该分支，其余目录照常缓存"
+	log.Printf("[fp-cache] prefetch mount=%q cycle folder=%q skipped", dom.DisplayName, it.Name)
+	_ = s.deps.DB.SetFPDomainLastError(dom.DomainID, msg)
 }
 
 func (s *Server) enqueuePrefetch(dom *cache.FPDomain, parentID string, prio, depth int) {
@@ -199,6 +242,10 @@ func (p *prefetcher) pickLocked(now time.Time) (prefetchJob, bool) {
 	}
 	job := p.queue[best]
 	p.queue = append(p.queue[:best], p.queue[best+1:]...)
+	delete(p.index, job.domainID+"\x00"+job.parentID)
+	for i := best; i < len(p.queue); i++ {
+		p.index[p.queue[i].domainID+"\x00"+p.queue[i].parentID] = i
+	}
 	return job, true
 }
 
@@ -273,13 +320,9 @@ func (p *prefetcher) runJob(job prefetchJob) {
 			return
 		}
 	}
-	// Background caps: a huge drive stops warming here;
-	// user enumeration still fetches on demand.
+	// Background pacing only — no caps; a huge drive takes
+	// longer, it does not stop half-way.
 	if job.prio == prioBackground {
-		if st, err := s.deps.DB.FPDirCacheStats(dom.DomainID); err == nil &&
-			(st.Dirs >= PrefetchMaxDirsPerDomain || st.Items >= PrefetchMaxItemsPerDomain) {
-			return
-		}
 		p.mu.Lock()
 		if gap := PrefetchPace - time.Since(p.lastBG); gap > 0 {
 			p.mu.Unlock()
@@ -301,6 +344,21 @@ func (p *prefetcher) runJob(job prefetchJob) {
 		if p.ctx.Err() != nil {
 			return
 		}
+		if isNotFoundErr(err) && job.parentID != "" {
+			// Folder deleted/moved remotely since it was
+			// known: tombstone it and drop its listing
+			// instead of pausing the whole domain for 30s
+			// per dead folder (whole-tree prefetch would
+			// crawl and pending would never drain).
+			if it, ierr := s.deps.DB.FPItemByID(dom.DomainID, job.parentID); ierr == nil && it != nil {
+				it.Deleted = true
+				_ = s.deps.DB.UpsertFPItem(it)
+			}
+			_ = s.deps.DB.FPDirCacheDelete(dom.DomainID, job.parentID)
+			log.Printf("[fp-cache] prefetch mount=%q folder gone, tombstoned parent=%s",
+				dom.DisplayName, job.parentID)
+			return
+		}
 		p.noteError(dom, err)
 		return
 	}
@@ -313,8 +371,16 @@ func (p *prefetcher) runJob(job prefetchJob) {
 	s.cacheStat.prefetched.Add(1)
 	if done%50 == 0 {
 		st, _ := s.deps.DB.FPDirCacheStats(dom.DomainID)
-		log.Printf("[fp-cache] prefetch mount=%q refreshed=%d cachedDirs=%d cachedItems=%d",
-			dom.DisplayName, done, st.Dirs, st.Items)
+		p.mu.Lock()
+		queued := 0
+		for _, q := range p.queue {
+			if q.domainID == dom.DomainID {
+				queued++
+			}
+		}
+		p.mu.Unlock()
+		log.Printf("[fp-cache] prefetch mount=%q refreshed=%d cachedDirs=%d cachedItems=%d queued=%d",
+			dom.DisplayName, done, st.Dirs, st.Items, queued)
 	}
 	// Signal Finder when a previously cached listing
 	// changed under it (stale refresh, or count moved).
@@ -332,7 +398,19 @@ func (p *prefetcher) runJob(job prefetchJob) {
 	if depth < 0 {
 		depth = s.depthOf(dom.DomainID, job.parentID)
 	}
-	s.enqueueChildren(dom, items, childPrio, depth)
+	s.enqueueChildren(dom, job.parentID, items, childPrio, depth)
+}
+
+// isNotFoundErr classifies provider "folder gone" errors
+// across drivers (message-shaped; drivers wrap ErrNotFound
+// inconsistently, so match the common spellings).
+func isNotFoundErr(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "404") ||
+		strings.Contains(msg, "no such file") ||
+		strings.Contains(msg, "path/not_found") ||
+		strings.Contains(msg, "itemnotfound")
 }
 
 // noteError pauses a domain's prefetch with backoff; 429
@@ -364,23 +442,24 @@ func (p *prefetcher) noteError(dom *cache.FPDomain, err error) {
 }
 
 // depthOf estimates a folder's depth from known parent
-// chains (root children = 1); unknown ancestry counts as
-// deep so background expansion stays bounded.
+// chains (root children = 1) for BFS ordering only — it
+// never gates prefetch. Unknown ancestry or a corrupt
+// cycle counts as very deep so ordering stays sane.
 func (s *Server) depthOf(domainID, parentID string) int {
 	if parentID == "" {
 		return 0
 	}
 	depth := 0
 	seen := map[string]bool{}
-	for cur := parentID; cur != "" && depth <= PrefetchMaxDepth; {
+	for cur := parentID; cur != ""; {
 		if seen[cur] {
-			return PrefetchMaxDepth
+			return 1 << 29
 		}
 		seen[cur] = true
 		depth++
 		it, err := s.deps.DB.FPItemByID(domainID, cur)
 		if err != nil || it == nil {
-			return PrefetchMaxDepth
+			return 1 << 29
 		}
 		cur = cache.NormalizeFPParentID(domainID, it.ParentID)
 	}
@@ -457,9 +536,7 @@ func (p *prefetcher) seedDomain(dom *cache.FPDomain) {
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
 	for _, it := range dirs {
-		if d := s.depthOf(dom.DomainID, it.ItemID); d < PrefetchMaxDepth {
-			p.enqueue(dom, it.ItemID, prioBackground, d)
-		}
+		p.enqueue(dom, it.ItemID, prioBackground, s.depthOf(dom.DomainID, it.ItemID))
 	}
 }
 

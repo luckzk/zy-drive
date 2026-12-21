@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
-// Agent Dashboard (v0.72.70): one page to manage every Agent —
-// live status cards, host snapshot, the jobs stored on the
-// Agent (run/stop/delete), speed tests (desktop↔Agent up/down
-// + the Agent's own public download), and remote update /
-// rollback. Everything shown comes from the Agent API; an
+// Agent Dashboard: left column is the persistent Agent list,
+// right column is the selected Agent — health hero, four
+// metric cards, then tabs (jobs / speed / update / system)
+// holding every operation. Everything shown comes from the
+// Agent API; an
 // unreachable Agent shows its offline reason, never stale
 // data dressed as live. Notifications go through the
 // top-right Toast (onToast), errors inside a card stay there.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AgentCard, AgentSpeedTestResult, JobResponse, SystemInfo } from '../api/client'
+import type { AgentCard, AgentGitHubCheck, AgentSpeedTestResult, JobResponse, SystemInfo } from '../api/client'
 import { api, friendlyError } from '../api/client'
 import { IconAgentServer } from '../components/icons'
 import { formatSize, formatTime } from '../lib/format'
@@ -50,10 +50,11 @@ export default function AgentDashboardPage({
   const [updatePath, setUpdatePath] = useState('')
   const [updateVersion, setUpdateVersion] = useState('')
   const [updateBusy, setUpdateBusy] = useState(false)
+  const [ghCheck, setGhCheck] = useState<AgentGitHubCheck | null>(null)
+  const [ghBusy, setGhBusy] = useState(false)
   const [confirmDeleteJob, setConfirmDeleteJob] = useState<string | null>(null)
-  // 测速/更新是低频操作，默认折叠降为次级区（v0.72.72 层级优化）。
-  const [speedOpen, setSpeedOpen] = useState(false)
-  const [updateOpen, setUpdateOpen] = useState(false)
+  // 低频操作收进页签：任务 / 测速 / 更新 / 系统。
+  const [tab, setTab] = useState<'jobs' | 'speed' | 'update' | 'system'>('jobs')
   const selectedRef = useRef<string | null>(null)
   selectedRef.current = selectedId
 
@@ -167,6 +168,40 @@ export default function AgentDashboardPage({
     }
   }
 
+  const checkGitHub = async () => {
+    if (!selectedId || ghBusy) return
+    setGhBusy(true)
+    try {
+      const r = await api.agentCheckGitHubUpdate(selectedId)
+      setGhCheck(r)
+      onToast(r.hasUpdate ? `GitHub 最新版 ${r.latestVersion}，可更新` : `已是 GitHub 最新版 ${r.latestVersion}`)
+    } catch (e) {
+      setGhCheck(null)
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setGhBusy(false)
+    }
+  }
+
+  const updateFromGitHub = async () => {
+    if (!selectedId || updateBusy) return
+    setUpdateBusy(true)
+    try {
+      const resp = await api.agentUpdateFromGitHub(selectedId)
+      onToast(resp.message)
+      setGhCheck(null)
+      setTimeout(() => void loadCards(), 3000)
+      setTimeout(() => {
+        void loadCards()
+        if (selectedRef.current) void loadDetail(selectedRef.current)
+      }, 8000)
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setUpdateBusy(false)
+    }
+  }
+
   const doRollback = async () => {
     if (!selectedId || updateBusy) return
     setUpdateBusy(true)
@@ -192,18 +227,25 @@ export default function AgentDashboardPage({
     system?.diskKnown && system.diskTotalBytes > 0
       ? Math.min(100, Math.max(0, (system.diskFreeBytes / system.diskTotalBytes) * 100))
       : null
+  const memPct =
+    system?.memKnown && system.memTotalBytes > 0
+      ? Math.min(100, Math.max(0, (system.memUsedBytes / system.memTotalBytes) * 100))
+      : null
+  const totalRunning = cards.reduce((n, c) => n + (c.jobsKnown ? c.runningCount : 0), 0)
 
   return (
     <div className="agent-dash">
       <div className="agent-dash-head">
-        <h1>Agent 管理</h1>
-        <span className="muted">桌面版本 {FRONTEND_VERSION}</span>
+        <div>
+          <h1>Agent 管理</h1>
+          <div className="agent-dash-head-sub">
+            桌面版本 {FRONTEND_VERSION}
+            {cards.length > 0 && ` · ${cards.length} 台 Agent · ${totalRunning} 个任务运行中`}
+          </div>
+        </div>
         <span style={{ flex: 1 }} />
-        <button className="btn" onClick={() => void loadCards()}>
-          刷新
-        </button>
-        <button className="btn" onClick={onManageAgents}>
-          增删 Agent
+        <button className="btn-primary agent-dash-action-btn" onClick={onManageAgents}>
+          + 添加 Agent
         </button>
       </div>
 
@@ -217,8 +259,10 @@ export default function AgentDashboardPage({
         </section>
       )}
 
-      {/* Agent 选择器：只负责切换，信息分主次，选中态与未选中拉开。 */}
-      <div className="agent-dash-cards">
+      {cards.length > 0 && (
+      <div className="agent-dash-layout">
+      {/* 左列：常驻 Agent 列表，状态/版本/延迟/运行任务一眼可见。 */}
+      <aside className="agent-dash-list">
         {cards.map((card) => {
           const outdated = card.online && card.version && compareVersion(card.version, FRONTEND_VERSION) < 0
           const isSel = card.agent!.id === selectedId
@@ -226,146 +270,158 @@ export default function AgentDashboardPage({
           return (
             <section
               key={card.agent!.id}
-              className={`agent-dash-card${isSel ? ' selected' : ''}`}
+              className={`agent-dash-item${isSel ? ' selected' : ''}`}
               onClick={() => setSelectedId(card.agent!.id)}
             >
-              <div className="agent-dash-card-top">
+              <div className="agent-dash-item-top">
                 <span className={`agent-dash-dot ${dot}`} />
-                <span className="agent-dash-card-name">{card.agent!.name}</span>
+                <span className="agent-dash-item-name">{card.agent!.name}</span>
                 {card.agent!.default && <span className="agent-dash-tag">默认</span>}
                 <span style={{ flex: 1 }} />
                 {outdated && <span className="agent-dash-tag warn">可更新</span>}
               </div>
-              <div className="agent-dash-card-addr">{card.agent!.address}</div>
+              <div className="agent-dash-item-addr">{card.agent!.address}</div>
               {card.online ? (
-                <div className="agent-dash-card-meta">
+                <div className="agent-dash-item-meta">
                   v{card.version || '未知'} · {card.latencyMs} ms
                   {card.jobsKnown && ` · 运行中 ${card.runningCount}`}
                 </div>
               ) : (
-                <div className="agent-dash-card-meta bad">离线</div>
+                <div className="agent-dash-item-meta bad">离线</div>
               )}
-              {card.error && <div className={`agent-dash-card-error ${card.online ? 'warn' : 'bad'}`}>{card.error}</div>}
+              {card.error && <div className={`agent-dash-item-error ${card.online ? 'warn' : 'bad'}`}>{card.error}</div>}
             </section>
           )
         })}
-      </div>
+        <button className="btn agent-dash-manage-btn" onClick={onManageAgents}>
+          管理连接与令牌
+        </button>
+      </aside>
 
+      <div className="agent-dash-main">
       {selected && (
         <>
-          {/* 主角区：选中 Agent 的状态总览，指标数字突出，系统细节降为小字。 */}
+          {/* 健康总览：名称+在线徽标、地址/系统/运行时长，右侧只放真支持的次级操作。 */}
           <section className="agent-dash-hero">
             <div className="agent-dash-hero-id">
-              <IconAgentServer size={44} />
+              <IconAgentServer size={40} />
               <div className="agent-dash-hero-names">
                 <div className="agent-dash-hero-name">
                   {selected.agent!.name}
                   {selected.agent!.default && <span className="agent-dash-tag">默认</span>}
+                  <span
+                    className={`agent-dash-status ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`}
+                  >
+                    <span className={`agent-dash-dot ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`} />
+                    {!selected.online ? '离线' : selected.error ? '在线 · 有异常' : '在线'}
+                  </span>
+                  {selectedOutdated && <span className="agent-dash-tag warn">可更新</span>}
                 </div>
-                <div className="agent-dash-hero-addr">{selected.agent!.address}</div>
+                <div className="agent-dash-hero-addr">
+                  {selected.agent!.address}
+                  {system && ` · ${system.os}/${system.arch} · 已运行 ${formatUptime(system.uptimeSecs)}`}
+                  {selected.online && ` · v${selected.version || system?.agentVersion || '未知'} · ${selected.latencyMs} ms`}
+                </div>
               </div>
               <span style={{ flex: 1 }} />
-              <span
-                className={`agent-dash-status ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`}
+              <button
+                className="btn agent-dash-action-btn"
+                onClick={() => {
+                  void loadCards()
+                  if (selectedId) void loadDetail(selectedId)
+                }}
               >
-                <span className={`agent-dash-dot ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`} />
-                {!selected.online ? '离线' : selected.error ? '在线 · 有异常' : '在线'}
-              </span>
+                重新测连接
+              </button>
             </div>
-
             {selected.error && (
               <div className={`agent-dash-banner ${selected.online ? 'warn' : 'bad'}`}>{selected.error}</div>
             )}
             {selected.online && systemError && <div className="agent-dash-banner bad">{systemError}</div>}
-
-            <div className="agent-dash-metrics">
-              <div className="agent-dash-metric">
-                <div className="agent-dash-metric-label">版本</div>
-                <div className="agent-dash-metric-value version">
-                  {selected.version || system?.agentVersion || '未知'}
-                  {selectedOutdated && <span className="agent-dash-tag warn">可更新</span>}
-                </div>
-              </div>
-              <div className="agent-dash-metric">
-                <div className="agent-dash-metric-label">延迟</div>
-                <div className="agent-dash-metric-value">
-                  {selected.online ? (
-                    <>
-                      {selected.latencyMs}
-                      <span className="agent-dash-metric-unit">ms</span>
-                    </>
-                  ) : (
-                    '—'
-                  )}
-                </div>
-              </div>
-              <div className="agent-dash-metric">
-                <div className="agent-dash-metric-label">运行中任务</div>
-                <div className="agent-dash-metric-value">
-                  {system ? system.runningCount : selected.jobsKnown ? selected.runningCount : '—'}
-                  {system && <span className="agent-dash-metric-unit">/ 共 {system.jobCount}</span>}
-                </div>
-              </div>
-              <div className="agent-dash-metric">
-                <div className="agent-dash-metric-label">磁盘剩余</div>
-                <div className="agent-dash-metric-value">
-                  {system?.diskKnown ? formatSize(system.diskFreeBytes) : '—'}
-                </div>
-                {diskPct !== null && (
-                  <div className="agent-dash-diskbar" title={`共 ${formatSize(system!.diskTotalBytes)}`}>
-                    <span style={{ width: `${diskPct}%` }} className={diskPct < 10 ? 'low' : undefined} />
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {selected.online && system && (
-              <div className="agent-dash-sysgrid">
-                <div>
-                  <span>主机名</span>
-                  {system.hostname || '未知'}
-                </div>
-                <div>
-                  <span>系统</span>
-                  {system.os}/{system.arch}
-                </div>
-                <div>
-                  <span>已运行</span>
-                  {formatUptime(system.uptimeSecs)}
-                </div>
-                <div>
-                  <span>CPU</span>
-                  {system.cpuCores} 核
-                </div>
-                <div>
-                  <span>内存</span>
-                  {system.memKnown
-                    ? `${formatSize(system.memUsedBytes)} / ${formatSize(system.memTotalBytes)}`
-                    : '未知'}
-                </div>
-                <div>
-                  <span>落盘缓存 spool</span>
-                  {formatSize(system.spoolBytes)}
-                </div>
-                {system.rollbackVersion && (
-                  <div>
-                    <span>可回滚到</span>
-                    {system.rollbackVersion}
-                  </div>
-                )}
-              </div>
-            )}
             {selected.online && !system && !systemError && <p className="muted agent-dash-loading">正在读取系统信息…</p>}
           </section>
 
-          {/* 任务：运行中置顶高亮，状态徽标，操作悬停强调。 */}
-          <section className="agent-dash-panel">
-            <div className="agent-dash-panel-head">
-              <span className="agent-dash-panel-title">Agent 上的任务</span>
-              {jobs.length > 0 && <span className="muted">共 {jobs.length} 个</span>}
+          {/* 四指标：运行中任务 / 磁盘剩余 / CPU / 内存。CPU 接口只报核数，不编使用率。 */}
+          <div className="agent-dash-metrics">
+            <div className="agent-dash-metric">
+              <div className="agent-dash-metric-label">运行中任务</div>
+              <div className="agent-dash-metric-value">
+                {system ? system.runningCount : selected.jobsKnown ? selected.runningCount : '—'}
+                {system && <span className="agent-dash-metric-unit">/ 共 {system.jobCount}</span>}
+              </div>
             </div>
-            {jobsError && <div className="agent-dash-banner bad">{jobsError}</div>}
-            {!jobsError && jobs.length === 0 && <p className="muted">这台 Agent 上还没有任务，去同步任务页推送一个。</p>}
+            <div className="agent-dash-metric">
+              <div className="agent-dash-metric-label">磁盘剩余</div>
+              <div className="agent-dash-metric-value">
+                {system?.diskKnown ? formatSize(system.diskFreeBytes) : '—'}
+              </div>
+              {diskPct !== null && (
+                <div className="agent-dash-diskbar" title={`共 ${formatSize(system!.diskTotalBytes)}`}>
+                  <span style={{ width: `${diskPct}%` }} className={diskPct < 10 ? 'low' : undefined} />
+                </div>
+              )}
+            </div>
+            <div className="agent-dash-metric">
+              <div className="agent-dash-metric-label">CPU</div>
+              <div className="agent-dash-metric-value">
+                {system ? (
+                  <>
+                    {system.cpuCores}
+                    <span className="agent-dash-metric-unit">核</span>
+                  </>
+                ) : (
+                  '—'
+                )}
+              </div>
+            </div>
+            <div className="agent-dash-metric">
+              <div className="agent-dash-metric-label">内存</div>
+              <div className="agent-dash-metric-value version">
+                {system?.memKnown
+                  ? `${formatSize(system.memUsedBytes)} / ${formatSize(system.memTotalBytes)}`
+                  : '—'}
+              </div>
+              {memPct !== null && (
+                <div className="agent-dash-diskbar">
+                  <span style={{ width: `${memPct}%` }} className={memPct > 90 ? 'low' : undefined} />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 页签收纳全部功能：任务 / 测速 / 更新 / 系统。 */}
+          <section className="agent-dash-panel">
+            <div className="agent-dash-tabs" role="tablist">
+              {(
+                [
+                  ['jobs', '任务'],
+                  ['speed', '测速'],
+                  ['update', '更新'],
+                  ['system', '系统'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  role="tab"
+                  aria-selected={tab === key}
+                  className={`agent-dash-tab${tab === key ? ' active' : ''}`}
+                  onClick={() => setTab(key)}
+                >
+                  {label}
+                  {key === 'jobs' && jobs.length > 0 && <span className="agent-dash-tag">{jobs.length}</span>}
+                  {key === 'update' && selectedOutdated && <span className="agent-dash-tag warn">有新版</span>}
+                  {key === 'speed' && speed?.internet && (
+                    <span className="agent-dash-tag">{speed.internet.mbps.toFixed(1)} Mbps</span>
+                  )}
+                </button>
+              ))}
+            </div>
+            {tab === 'jobs' && (
+              <>
+                {jobsError && <div className="agent-dash-banner bad">{jobsError}</div>}
+                {!jobsError && jobs.length === 0 && (
+                  <p className="muted">这台 Agent 上还没有任务，去同步任务页推送一个。</p>
+                )}
             {sortedJobs.map((jr) => (
               <div key={jr.job.id} className={`agent-dash-job${jr.running ? ' running' : ''}`}>
                 <div className="agent-dash-job-main">
@@ -425,35 +481,10 @@ export default function AgentDashboardPage({
                 </div>
               </div>
             ))}
-          </section>
-
-          {/* 次级区：测速与更新低频使用，紧凑并排小卡片切换，展开面板占整行。 */}
-          <div className="agent-dash-secondary">
-            <div className="agent-dash-secondary-row">
-              <button
-                className={`agent-dash-toggle-card${speedOpen ? ' active' : ''}`}
-                onClick={() => setSpeedOpen((v) => !v)}
-                aria-expanded={speedOpen}
-              >
-                <span className="agent-dash-panel-title">测速</span>
-                {speed?.internet && (
-                  <span className="agent-dash-tag">公网下行 {speed.internet.mbps.toFixed(1)} Mbps</span>
-                )}
-                <span className="agent-dash-fold-arrow">{speedOpen ? '收起' : '展开'}</span>
-              </button>
-              <button
-                className={`agent-dash-toggle-card${updateOpen ? ' active' : ''}`}
-                onClick={() => setUpdateOpen((v) => !v)}
-                aria-expanded={updateOpen}
-              >
-                <span className="agent-dash-panel-title">更新 Agent</span>
-                {selectedOutdated && <span className="agent-dash-tag warn">有新版</span>}
-                <span className="agent-dash-fold-arrow">{updateOpen ? '收起' : '展开'}</span>
-              </button>
-            </div>
-            {speedOpen && (
-              <section className="agent-dash-panel sub">
-                <div className="agent-dash-fold-body">
+              </>
+            )}
+            {tab === 'speed' && (
+              <>
                   <p className="agent-dash-desc">
                     桌面 ↔ Agent 上下行各 50MB，加上 Agent 自己的公网下行（决定同步速度的是后者）。
                   </p>
@@ -515,15 +546,40 @@ export default function AgentDashboardPage({
                       </div>
                     </div>
                   )}
-                </div>
-              </section>
+              </>
             )}
-            {updateOpen && (
-              <section className="agent-dash-panel sub">
-                <div className="agent-dash-fold-body">
+            {tab === 'update' && (
+              <>
+                <div className="agent-dash-kv">
+                  <span>当前版本</span>
+                  <div>
+                    {selected.version || system?.agentVersion || '未知'}
+                    {selectedOutdated && <span className="agent-dash-tag warn">可更新</span>}
+                  </div>
+                  <span>桌面版本</span>
+                  <div>{FRONTEND_VERSION}</div>
+                  <span>可回滚到</span>
+                  <div>{system?.rollbackVersion || '无'}</div>
+                </div>
                   <p className="agent-dash-desc">
-                    上传新版 Agent 二进制，Agent 校验架构与版本号后自动切换（有任务运行时会拒绝）。旧版保留，可回滚。
+                    从 GitHub Release 下载对应架构的 Agent（SHA256 校验后切换），或手动上传二进制。Agent 校验架构与版本号后自动切换（有任务运行时会拒绝）。旧版保留，可回滚。
                   </p>
+                  <div className="agent-dash-update-row">
+                    <button className="btn agent-dash-action-btn" disabled={!selected.online || ghBusy} onClick={() => void checkGitHub()}>
+                      {ghBusy ? '检查中…' : '检查 GitHub 最新版'}
+                    </button>
+                    {ghCheck && (
+                      <span className="muted">
+                        GitHub 最新版 {ghCheck.latestVersion}
+                        {ghCheck.hasUpdate ? '，可更新' : '，已是最新'}
+                      </span>
+                    )}
+                    {ghCheck?.hasUpdate && (
+                      <button className="btn-primary agent-dash-action-btn" disabled={!selected.online || updateBusy} onClick={() => void updateFromGitHub()}>
+                        {updateBusy ? '下载更新中…' : `从 GitHub 更新到 ${ghCheck.latestVersion}`}
+                      </button>
+                    )}
+                  </div>
                   <div className="agent-dash-update-row">
                     <input
                       className="input"
@@ -555,11 +611,70 @@ export default function AgentDashboardPage({
                       </button>
                     )}
                   </div>
-                </div>
-              </section>
+              </>
             )}
-          </div>
+            {tab === 'system' && (
+              <>
+                {selected.online && system ? (
+                  <div className="agent-dash-kv">
+                    <span>主机名</span>
+                    <div>{system.hostname || '未知'}</div>
+                    <span>系统</span>
+                    <div>
+                      {system.os}/{system.arch}
+                    </div>
+                    <span>地址</span>
+                    <div>{selected.agent!.address}</div>
+                    <span>版本</span>
+                    <div>
+                      {selected.version || system.agentVersion || '未知'}
+                      {selectedOutdated && <span className="agent-dash-tag warn">可更新</span>}
+                    </div>
+                    <span>延迟</span>
+                    <div>{selected.latencyMs} ms</div>
+                    <span>已运行</span>
+                    <div>{formatUptime(system.uptimeSecs)}</div>
+                    <span>CPU</span>
+                    <div>{system.cpuCores} 核</div>
+                    <span>内存</span>
+                    <div>
+                      {system.memKnown
+                        ? `${formatSize(system.memUsedBytes)} / ${formatSize(system.memTotalBytes)}`
+                        : '未知'}
+                    </div>
+                    <span>磁盘剩余</span>
+                    <div>
+                      {system.diskKnown
+                        ? `${formatSize(system.diskFreeBytes)} / 共 ${formatSize(system.diskTotalBytes)}`
+                        : '未知'}
+                    </div>
+                    <span>落盘缓存 spool</span>
+                    <div>{formatSize(system.spoolBytes)}</div>
+                    <span>任务</span>
+                    <div>
+                      运行中 {system.runningCount} / 共 {system.jobCount}
+                    </div>
+                    {system.rollbackVersion && (
+                      <>
+                        <span>可回滚到</span>
+                        <div>{system.rollbackVersion}</div>
+                      </>
+                    )}
+                    <span>连接验证</span>
+                    <div>{selected.error ? selected.error : '已通过'}</div>
+                  </div>
+                ) : (
+                  <p className="muted">
+                    {selected.online ? systemError || '正在读取系统信息…' : selected.error || 'Agent 离线，系统信息不可用。'}
+                  </p>
+                )}
+              </>
+            )}
+          </section>
         </>
+      )}
+      </div>
+      </div>
       )}
     </div>
   )

@@ -546,8 +546,8 @@ func newIDRefEnv(t *testing.T, provider storage.Provider, kind domain.ProviderKi
 			return MountInfo{DisplayName: "测试盘", Provider: kind,
 				Status: domain.MountOK, Caps: caps}, nil
 		},
-		ProEntitled: func() bool { return env.pro },
-		Feed:        feed, StagingRoot: env.staging, Version: "test",
+		MountWritable: func(string) bool { return env.pro },
+		Feed:          feed, StagingRoot: env.staging, Version: "test",
 	})
 	if err := env.srv.Start(); err != nil {
 		t.Fatal(err)
