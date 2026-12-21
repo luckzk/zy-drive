@@ -68,7 +68,7 @@ jobs:
           set -e
           pwd; ls -la VERSION; cat VERSION
           FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
-          [ -n "$FILE_VERSION" ] || { echo "VERSION 文件为空"; exit 1; }
+          [ -n "$FILE_VERSION" ] || { echo "::error::VERSION 文件为空 pwd=$(pwd)"; exit 1; }
           if [ "${{ github.ref_type }}" = "tag" ]; then
             TAG="${{ github.ref_name }}"
             VERSION="${TAG#v}"
@@ -82,7 +82,7 @@ jobs:
           # 二进制内版本号编译自 internal/version，zip 名/Release 名
           # 若与 VERSION 不一致就是货不对板，直接停住不打。
           if [ "$VERSION" != "$FILE_VERSION" ]; then
-            echo "版本不一致：触发版本 $VERSION，VERSION 文件 $FILE_VERSION。"
+            echo "::error::版本不一致 trigger=[$VERSION] file=[$FILE_VERSION] tag=[$TAG] ref_type=${{ github.ref_type }} ref_name=${{ github.ref_name }} input=[${INPUT_VERSION:-}]"
             echo "先升版本号（VERSION/mygo.json/frontend 等出处）再打 tag。"
             exit 1
           fi
