@@ -1,4 +1,4 @@
-# ZyDrive macOS 打包 + Release 中转（GitHub Actions，macos-14 arm64 runner）。
+# ZyDrive macOS 打包 + Release 中转（GitHub Actions，macos-15 arm64 runner）。
 #
 # 为什么有这条流水线：本地 VM 到打包机 Mac 的传输极慢（单流约
 # 14KB/s），桌面+fpdaemon 70 多 MB 要经中转分片传；改在 GitHub 的
@@ -63,7 +63,8 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          set -euo pipefail
+          set -euxo pipefail
+          pwd; ls -la VERSION; cat VERSION
           FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
           [ -n "$FILE_VERSION" ] || { echo "VERSION 文件为空"; exit 1; }
           if [ "${{ github.ref_type }}" = "tag" ]; then
