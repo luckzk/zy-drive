@@ -63,7 +63,9 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          set -euxo pipefail
+          set -uxo pipefail
+          trap 'echo "::error::version step failed line=$LINENO pwd=$(pwd) ls=$(ls VERSION 2>&1) file=$(cat VERSION 2>&1) ref=${{ github.ref }} ref_type=${{ github.ref_type }} ref_name=${{ github.ref_name }} input=[${INPUT_VERSION:-}]"' ERR
+          set -e
           pwd; ls -la VERSION; cat VERSION
           FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
           [ -n "$FILE_VERSION" ] || { echo "VERSION 文件为空"; exit 1; }
