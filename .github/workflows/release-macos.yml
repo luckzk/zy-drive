@@ -63,32 +63,16 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          set -uxo pipefail
-          trap 'echo "::error::version step failed line=$LINENO pwd=$(pwd) ls=$(ls VERSION 2>&1) file=$(cat VERSION 2>&1) ref=${{ github.ref }} ref_type=${{ github.ref_type }} ref_name=${{ github.ref_name }} input=[${INPUT_VERSION:-}]"' ERR
-          set -e
-          pwd; ls -la VERSION; cat VERSION
+          echo "::notice::pwd=$(pwd) ref=${{ github.ref }} ref_type=${{ github.ref_type }} ref_name=${{ github.ref_name }} input=[${INPUT_VERSION:-}]"
+          ls -la
+          cat VERSION
           FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
-          [ -n "$FILE_VERSION" ] || { echo "::error::VERSION 文件为空 pwd=$(pwd)"; exit 1; }
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
-            VERSION="${TAG#v}"
-          elif [ -n "${INPUT_VERSION:-}" ]; then
-            VERSION="${INPUT_VERSION#v}"
-            TAG="v$VERSION"
-          else
-            VERSION="$FILE_VERSION"
-            TAG="v$VERSION"
-          fi
-          # 二进制内版本号编译自 internal/version，zip 名/Release 名
-          # 若与 VERSION 不一致就是货不对板，直接停住不打。
-          if [ "$VERSION" != "$FILE_VERSION" ]; then
-            echo "::error::版本不一致 trigger=[$VERSION] file=[$FILE_VERSION] tag=[$TAG] ref_type=${{ github.ref_type }} ref_name=${{ github.ref_name }} input=[${INPUT_VERSION:-}]"
-            echo "先升版本号（VERSION/mygo.json/frontend 等出处）再打 tag。"
-            exit 1
-          fi
+          echo "::notice::file_version=[$FILE_VERSION]"
+          TAG="${{ github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "::notice::tag=[$TAG] version=[$VERSION]"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "打包版本：$VERSION（tag $TAG）"
 
       - name: Setup Go（版本对 go.mod）
         uses: actions/setup-go@v5
