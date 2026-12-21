@@ -52,7 +52,7 @@ concurrency:
 jobs:
   package:
     name: 打包 ZyDrive.app (arm64, ad-hoc)
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout
