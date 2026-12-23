@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/egoist/mygo"
 
@@ -105,15 +106,17 @@ func runDesktop(application *app.App, addr string, devShell bool, frontendDir st
 func loadAppIcon() ([]byte, error) { return loadIconFile("icon.png") }
 
 // loadTrayIcon reads the menu-bar icon (resources/tray-icon.png,
-// 64x64): a black-silhouette template image the system tints to
-// match the menu bar (the colour cloud rendered wrong on
-// macOS 26, 2026-12-22). The second result reports whether the
-// bytes are that template; the app-icon fallback (older package,
-// white plate with the colour cloud) must NOT be marked template
-// or macOS would tint it into a solid blob.
+// 64x64): the colour cloud on a transparent background, NOT a
+// template image. The v0.73.6 black-silhouette template render
+// showed as a solid white rectangle in the macOS 26 menu bar
+// (2026-12-23 user screenshot; the shipped PNG's alpha is the
+// cloud shape, so the alpha was being lost/ignored in that
+// render path). Colour + transparent has no alpha-tint step to
+// go wrong and reads on light and dark bars. The second result
+// is kept for the TrayOptions wiring and is always false now.
 func loadTrayIcon() ([]byte, bool, error) {
 	if b, err := loadIconFile("tray-icon.png"); err == nil {
-		return b, true, nil
+		return b, false, nil
 	}
 	b, err := loadAppIcon()
 	return b, false, err
@@ -228,14 +231,29 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 			log.Printf("desktop: exit-request: %v", err)
 		}
 	}
-	// Dock icon: the colour cloud on a white plate (icon.png).
-	// Menu-bar icon: its black-silhouette template render
-	// (tray-icon.png). Both are best-effort: on a machine without
+	// Dock icon: inside a packaged .app bundle, do NOT set it at
+	// runtime — the bundle's AppIcon.icns is authoritative and
+	// renders correctly on macOS 14 and 26 alike. A runtime
+	// Dock.SetIcon gets wrapped in a rounded plate and zoomed/
+	// cropped by macOS 26 (2026-12-23 user screenshot: white
+	// plate cropped away, only the green cloud left). Only a
+	// bare binary run from source (no bundle, no icns) sets the
+	// Dock icon from icon.png, keeping the dev experience.
+	// Menu-bar icon: the colour cloud on transparency
+	// (tray-icon.png, not a template). Both are best-effort: on a machine without
 	// resources/icon.png the app still runs — the tray shows its
 	// title only, the Dock keeps the generic icon.
-	iconPNG, iconErr := loadAppIcon()
-	if iconErr != nil {
-		log.Printf("desktop: no app icon found (run: node scripts/visual-check/export-logo-png.mjs): %v", iconErr)
+	inAppBundle := false
+	if exe, err := os.Executable(); err == nil {
+		inAppBundle = strings.Contains(filepath.ToSlash(exe), ".app/Contents/MacOS/")
+	}
+	var iconPNG []byte
+	if !inAppBundle {
+		var iconErr error
+		iconPNG, iconErr = loadAppIcon()
+		if iconErr != nil {
+			log.Printf("desktop: no app icon found (run: node scripts/visual-check/export-logo-png.mjs): %v", iconErr)
+		}
 	}
 	trayPNG, trayIsTemplate, trayErr := loadTrayIcon()
 	if trayErr != nil {
@@ -252,9 +270,7 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		if _, err := mygo.NewTray(mygo.TrayOptions{
 			ID:   "zy-drive",
 			Icon: trayPNG,
-			// Black silhouette: let macOS tint it for the menu
-			// bar (light/dark). False only for the colour
-			// app-icon fallback.
+			// Colour cloud: never template (see loadTrayIcon).
 			IconIsTemplate: trayIsTemplate,
 			// No Title: menu bar shows the icon only (user
 			// 2026-12-19). ToolTip still names the app on hover.

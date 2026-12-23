@@ -260,8 +260,8 @@ mkdir -p "$APP_DIR/Contents/Resources/frontend"
 rm -rf "$APP_DIR/Contents/Resources/frontend/dist"
 ditto frontend/dist "$APP_DIR/Contents/Resources/frontend/dist"
 # 菜单栏图标（桌面按 Contents/Resources/tray-icon.png 查找，
-# 缺失时回退 app 图标；mygo build 只带 icon.png）。tray 为黑色
-# 剪影透明底模板图，桌面以 IconIsTemplate 交系统着色。
+# 缺失时回退 app 图标；mygo build 只带 icon.png）。tray 为
+# 彩色云朵透明底，不用模板图（v0.73.6 模板在 macOS 26 菜单栏成白矩形）。
 if [ -f resources/tray-icon.png ]; then
   ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
 fi

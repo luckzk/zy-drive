@@ -16,10 +16,10 @@
 //     White background chosen by the user 2026-12-23.
 //   - resources/tray-icon.png: menu-bar icon, 64x64 square
 //     (32x32pt @2x is mygo's stated ideal; 64px canvas with the
-//     cloud at 60x42 keeps it legible), BLACK silhouette on
-//     transparent background — a macOS template image, tinted by
-//     the system to match the menu bar (IconIsTemplate in
-//     cmd/desktop/mygo.go).
+//     cloud at 60x42 keeps it legible), COLOUR cloud on
+//     transparent background, not a template image: the
+//     v0.73.6 black-silhouette template showed as a solid white
+//     rectangle in the macOS 26 menu bar (2026-12-23).
 // Both are rendered from frontend/public/logo.svg, never from the
 // webp reference image.
 import { chromium } from 'playwright-core'
@@ -50,12 +50,11 @@ await page.setContent(`<body style="margin:0;background:#ffffff;display:flex;ali
 await page.waitForTimeout(300)
 await page.screenshot({ path: path.join(ROOT, 'resources/icon.png') })
 
-// 3. tray-icon.png — 64x64 square canvas, cloud nearly full-bleed
-// (60x42) so it stays readable at menu-bar size, rendered as a
-// black silhouette (brightness(0) keeps the alpha shape) for use
-// as a macOS template image.
+// 3. tray-icon.png — 64x64 square canvas, colour cloud nearly
+// full-bleed (60x42) on transparency so it stays readable at
+// menu-bar size on light and dark bars.
 await page.setViewportSize({ width: 64, height: 64 })
-await page.setContent(`<body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;height:100vh">${svg.replace('<svg ', '<svg style="width:60px;height:42px;display:block;filter:brightness(0)" ')}</body>`)
+await page.setContent(`<body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;height:100vh">${svg.replace('<svg ', '<svg style="width:60px;height:42px;display:block;" ')}</body>`)
 await page.waitForTimeout(300)
 await page.screenshot({ path: path.join(ROOT, 'resources/tray-icon.png'), omitBackground: true })
 

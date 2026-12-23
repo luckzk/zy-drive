@@ -107,8 +107,9 @@ jobs:
       # 白底满幅、云朵 640x452 居中（非正方形会被 mygo 拉进方形
       # .icns 槽位压扁，2026-12-19 实测；透明底在 macOS 26 被
       # 圆角方块补浅绿底并放大裁切，2026-12-22 实测，白底为
-      # 用户 2026-12-23 选定）；tray 64x64、云朵 60x42、黑色
-      # 剪影透明底（macOS 模板图，系统按菜单栏深浅着色）。
+      # 用户 2026-12-23 选定）；tray 64x64、彩色云朵 60x42 透明底
+      # （不用模板图：v0.73.6 黑剪影模板在 macOS 26 菜单栏显示为
+      # 白色实心矩形，2026-12-23 用户截图）。
       - name: 生成图标（logo.svg → icon.png / tray-icon.png）
         run: |
           set -euo pipefail
@@ -120,18 +121,17 @@ jobs:
             resources/icon.png
           magick -background none -density 384 frontend/public/logo.svg \
             -resize 60x42 -gravity center -extent 64x64 \
-            -channel RGB -evaluate set 0 +channel \
             resources/tray-icon.png
-          # 底色/模板校验：icon 四角须白底不透明，tray 角须透明、
-          # 云朵中心须黑色不透明，任一不对停住不发坏图标。
+          # 底色校验：icon 四角须白底不透明，tray 角须透明、
+          # 云朵中心须彩色（绿通道高于红通道）不透明。
           icon_corner="$(magick resources/icon.png -format '%[fx:p{0,0}.r],%[fx:p{0,0}.g],%[fx:p{0,0}.b]' info:)"
           echo "icon corner rgb: $icon_corner"
           [ "$icon_corner" = "1,1,1" ] || { echo "icon.png 不是白底满幅"; exit 1; }
           tray_corner_a="$(magick resources/tray-icon.png -format '%[fx:p{0,0}.a]' info:)"
-          tray_center="$(magick resources/tray-icon.png -format '%[fx:p{32,32}.r],%[fx:p{32,32}.a]' info:)"
-          echo "tray corner alpha: $tray_corner_a center r,a: $tray_center"
+          tray_center="$(magick resources/tray-icon.png -format '%[fx:p{32,32}.g>p{32,32}.r],%[fx:p{32,32}.a]' info:)"
+          echo "tray corner alpha: $tray_corner_a center g>r,a: $tray_center"
           [ "$tray_corner_a" = "0" ] || { echo "tray-icon.png 角不透明"; exit 1; }
-          [ "$tray_center" = "0,1" ] || { echo "tray-icon.png 不是黑色剪影"; exit 1; }
+          [ "$tray_center" = "1,1" ] || { echo "tray-icon.png 中心不是彩色云朵"; exit 1; }
           for f in resources/icon.png resources/tray-icon.png; do
             w="$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')"
             h="$(sips -g pixelHeight "$f" | awk '/pixelHeight/{print $2}')"
