@@ -158,7 +158,15 @@ jobs:
             go install github.com/egoist/mygo/cmd/mygo@v0.10.0
             export PATH="$HOME/go/bin:$PATH"
           fi
-          bash scripts/package-macos.sh --adhoc --skip-frontend --shell="$SHELL_KIND"
+          set +e
+          bash scripts/package-macos.sh --adhoc --skip-frontend --shell="$SHELL_KIND" > package.log 2>&1
+          rc=$?
+          set -e
+          tail -60 package.log
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::package-macos failed rc=$rc: $(tail -c 2500 package.log | tr '\n' ' ')"
+            exit "$rc"
+          fi
           ZIP="ZyDrive-$VERSION-macos-arm64.zip"
           ls -lh "build/$ZIP" "build/$ZIP.sha256"
           cat "build/$ZIP.sha256"

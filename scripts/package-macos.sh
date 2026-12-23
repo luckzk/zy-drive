@@ -251,7 +251,7 @@ step="3/6 swiftc 编扩展/小助手/桥 + go build fpdaemon"
 APPEX="$APP_DIR/Contents/PlugIns/$APPEX_NAME"
 rm -rf "$APPEX"
 mkdir -p "$APPEX/Contents/MacOS"
-swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -O -parse-as-library \
+swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -swift-version 5 -O -parse-as-library \
   -module-name ZyDriveFileProvider \
   -target arm64-apple-macos14.0 \
   -framework FileProvider -framework UniformTypeIdentifiers \
@@ -279,7 +279,7 @@ plutil -extract LSMinimumSystemVersion raw "$APPEX/Contents/Info.plist" >/dev/nu
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 14.0" "$APPEX/Contents/Info.plist"
 plutil -lint "$APPEX/Contents/Info.plist"
 
-swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -O -target arm64-apple-macos14.0 -framework FileProvider \
+swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -swift-version 5 -O -target arm64-apple-macos14.0 -framework FileProvider \
   -o "$APP_DIR/Contents/Helpers/zydrive-fphelper" \
   ZyDriveFileProvider/Shared/DTO.swift \
   ZyDriveFileProvider/Shared/Descriptor.swift \
@@ -290,7 +290,7 @@ chmod +x "$APP_DIR/Contents/Helpers/zydrive-fphelper"
 # domain 管理桥 dylib：宿主 App 主进程 dlopen 进程内调用
 # （子进程调 NSFileProviderManager 必失败，2026-12-17 实测；
 # Swift 壳模式下由 core 进程 dlopen，同理）。
-swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -O -emit-library -target arm64-apple-macos14.0 \
+swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -swift-version 5 -O -emit-library -target arm64-apple-macos14.0 \
   -framework FileProvider \
   -o "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib" \
   ZyDriveFileProvider/Helper/Bridge.swift
