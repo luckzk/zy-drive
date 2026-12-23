@@ -505,3 +505,26 @@ fpapi/fileops/changefeed：
   21 个文件夹/273 项。接电源后后台 BFS 应自动续暖
   全树，`[fp-cache-summary]` 命中率待用户 10 盘测试
   时一并看。
+
+## 桌面 SIGTRAP 崩溃取证（2026-12-22）
+
+- 2026-12-22 00:36:43 v0.73.6（pid 87421，12-21 22:32
+  启动）EXC_BREAKPOINT/SIGTRAP，故障线程 JSC Heap
+  Collector Thread，栈顶 raise ← runtime.raise_trampoline
+  ← runtime.asmcgocall（旧版符号化）；desktop-stderr.log
+  无 Go fatal/panic 文本（fd2 捕获已生效），desktop.log
+  崩溃前后无异常，fpdaemon/扩展/三盘挂载不受影响，
+  轮询持续。桌面已于 07:11 重新打开，helper 单实例。
+- 同签名已 4 次：12-18 15:24/22:51（v0.73.0）、
+  12-20 09:04（v0.73.3）、12-22 00:36（v0.73.6）。
+  早于目录全树预取/自定义下拉/license A 期，与
+  App.agents 竞态无关（无 fatal 文本）。定性：Go
+  runtime 与 JavaScriptCore 信号机制（JSC VM traps 用
+  SIGUSR1+SIGTRAP）相互作用的推测，未证；吞 SIGTRAP/
+  SIGUSR1 会破坏 JSC trap，不做。
+- 仪器化：crashlog.Open 加 debug.SetTraceback("crash")，
+  下次死亡先把全 goroutine 栈落 desktop-stderr.log。
+  本地已改+crashlog 测试/vet 过，未升版本未推送；
+  部署随下一批整包（桌面+dist+fpdaemon 一起换），
+  本次未单独替换二进制（本地交叉编译与已装包大小/
+  构建方式不一致，防降级）。

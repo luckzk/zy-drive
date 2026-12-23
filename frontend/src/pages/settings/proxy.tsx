@@ -7,6 +7,7 @@ import { t, type Lang } from '../../lib/i18n'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import { IconPencil, IconRefresh, IconTrash } from '../../components/icons'
 import { SectionHead, Row, type QuickAddCandidate } from './shared'
+import ZySelect from '../../components/ZySelect'
 
 export function ProxySection({
   changeMountProxy,
@@ -196,22 +197,20 @@ export function ProxySection({
                 <label htmlFor={`mount-proxy-${m.id}`} style={{ fontSize: 13 }}>
                   代理
                 </label>
-                <select
+                <ZySelect
+                  fit
                   id={`mount-proxy-${m.id}`}
-                  className="select"
-                  style={{ width: 'auto', minWidth: 140, maxWidth: 220 }}
+                  ariaLabel={`${m.displayName} 的代理`}
+                  style={{ minWidth: 140, maxWidth: 220 }}
                   disabled={mountProxyBusy[m.id]}
                   value={mountProxyDraft[m.id] ?? proxySelectValue(m)}
-                  onChange={(e) => void changeMountProxy(m, e.target.value)}
-                >
-                  <option value="">跟随全局</option>
-                  <option value="direct">直连</option>
-                  {proxies.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(v) => void changeMountProxy(m, v)}
+                  options={[
+                    { value: '', label: '跟随全局' },
+                    { value: 'direct', label: '直连' },
+                    ...proxies.map((p) => ({ value: p.id, label: p.name })),
+                  ]}
+                />
                 {mountProxyBusy[m.id] && (
                   <span className="muted" style={{ fontSize: 13 }}>
                     保存中…
@@ -307,18 +306,20 @@ export function ProxyDialog({
           </div>
           <div className="field">
             <label>类型</label>
-            <select
-              className="select"
-              style={{ width: 'auto', maxWidth: 220 }}
+            <ZySelect
+              fit
+              ariaLabel="代理类型"
+              style={{ minWidth: 160, maxWidth: 220 }}
               value={proxyDialogType}
-              onChange={(e) => {
-                setProxyDialogType(e.target.value)
+              onChange={(v) => {
+                setProxyDialogType(v)
                 setProxyDialogTestResult(null)
               }}
-            >
-              <option value="http">http</option>
-              <option value="socks5">socks5</option>
-            </select>
+              options={[
+                { value: 'http', label: 'http' },
+                { value: 'socks5', label: 'socks5' },
+              ]}
+            />
           </div>
           <div className="field">
             <label>地址</label>

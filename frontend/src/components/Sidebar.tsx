@@ -25,6 +25,7 @@ import { mountStatusLabel, providerLabel } from '../lib/format'
 import type { VaultInfo } from '../lib/vault'
 import QuotaBar from './QuotaBar'
 import VaultSection from './VaultSection'
+import ZySelect from './ZySelect'
 
 export type Page = 'browse' | 'sync' | 'agents' | 'shares' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'settings'
 
@@ -975,17 +976,18 @@ export default function Sidebar({
                     <p className="muted" style={{ margin: '0 0 8px' }}>
                       里面有 {members.length} 个网盘（{members.map((m) => m.displayName).join('、')}），先选一个去处，网盘本身不会被删除：
                     </p>
-                    <select className="select" value={migrateTo} onChange={(e) => setMigrateTo(e.target.value)}>
-                      <option value="__ungrouped__">移到“未分组”</option>
-                      {orderedGroups
-                        .filter((x) => x !== g && x !== UNGROUPED)
-                        .map((x) => (
-                          <option key={x} value={x}>
-                            移到“{x}”
-                          </option>
-                        ))}
-                      <option value="__new__">新建一个分组…</option>
-                    </select>
+                    <ZySelect
+                      ariaLabel="网盘移到哪个分组"
+                      value={migrateTo}
+                      onChange={setMigrateTo}
+                      options={[
+                        { value: '__ungrouped__', label: '移到“未分组”' },
+                        ...orderedGroups
+                          .filter((x) => x !== g && x !== UNGROUPED)
+                          .map((x) => ({ value: x, label: `移到“${x}”` })),
+                        { value: '__new__', label: '新建一个分组…' },
+                      ]}
+                    />
                     {migrateTo === '__new__' && (
                       <input
                         className="input"

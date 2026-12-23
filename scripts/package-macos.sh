@@ -103,7 +103,9 @@ if [ "$SKIP_MYGO" -eq 0 ]; then
   # 与 Makefile 的 check-icon 同口径：没有图标 .app 会用通用图标。
   [ -f resources/icon.png ] || { echo "resources/icon.png 不存在，.app 会用通用图标。先重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
   # 图标必须正方形：非正方形源图会被 mygo 拉进方形的 .icns/Dock
-  # 槽位压扁（2026-12-19 用户截图，源图曾是 1024x723）。
+  # 槽位压扁（2026-12-19 用户截图，源图曾是 1024x723）。口径为
+  # 1024x1024 白底满幅、云朵 640x452 居中：透明底在 macOS 26
+  # 被圆角方块补浅绿底并放大裁切（2026-12-22 用户截图）。
   ICON_W="$(sips -g pixelWidth resources/icon.png 2>/dev/null | awk '/pixelWidth/{print $2}')"
   ICON_H="$(sips -g pixelHeight resources/icon.png 2>/dev/null | awk '/pixelHeight/{print $2}')"
   [ -n "$ICON_W" ] && [ "$ICON_W" = "$ICON_H" ] || { echo "resources/icon.png 不是正方形（${ICON_W}x${ICON_H}），Dock 图标会被压扁。重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
@@ -258,7 +260,8 @@ mkdir -p "$APP_DIR/Contents/Resources/frontend"
 rm -rf "$APP_DIR/Contents/Resources/frontend/dist"
 ditto frontend/dist "$APP_DIR/Contents/Resources/frontend/dist"
 # 菜单栏图标（桌面按 Contents/Resources/tray-icon.png 查找，
-# 缺失时回退 app 图标；mygo build 只带 icon.png）。
+# 缺失时回退 app 图标；mygo build 只带 icon.png）。tray 为黑色
+# 剪影透明底模板图，桌面以 IconIsTemplate 交系统着色。
 if [ -f resources/tray-icon.png ]; then
   ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
 fi

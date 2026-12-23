@@ -2,6 +2,7 @@
 import type { Dispatch, SetStateAction } from 'react'
 import type { CustomOAuthApp, ProxyEntry, ProviderKind } from '../../mygo'
 import { OAUTH_HELP, OAUTH_JUMPBACK_NOTE, OAuthCodeFlow, OwnAppSecretField } from './oauth'
+import ZySelect from '../ZySelect'
 
 export function TokenFields({
   accessToken,
@@ -29,9 +30,10 @@ export function TokenFields({
 }
 
 // v0.18.0: per-mount proxy picker, shared by the key-form
-// and OAuth step-2 branches (a <select>, not an <input>, so
-// the harness's `.dialog input` indices do not shift). Empty
-// list = only 跟随全局 / 直连, never invented entries.
+// and OAuth step-2 branches (a ZySelect button, not an <input>,
+// so the harness's `.dialog input` indices do not shift; native
+// <select> retired v0.73.6). Empty list = only 跟随全局 / 直连,
+// never invented entries.
 export function ProxyField({
   step,
   proxyRef,
@@ -46,15 +48,16 @@ export function ProxyField({
   return (
     <div className="field">
       <label>代理</label>
-      <select className="select" value={proxyRef} onChange={(e) => setProxyRef(e.target.value)}>
-        <option value="">跟随全局</option>
-        <option value="direct">直连</option>
-        {proxies.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.name}
-          </option>
-        ))}
-      </select>
+      <ZySelect
+        ariaLabel="代理"
+        value={proxyRef}
+        onChange={setProxyRef}
+        options={[
+          { value: '', label: '跟随全局' },
+          { value: 'direct', label: '直连' },
+          ...proxies.map((p) => ({ value: p.id, label: p.name })),
+        ]}
+      />
       <div className="hint">这个网盘走哪个代理：跟随全局就是设置 → 网络里的代理；直连是不走任何代理。授权换 Token 也走这里选的代理。</div>
     </div>
   )
@@ -469,11 +472,16 @@ export function SelfBuiltForm({
           </div>
           <div className="field">
             <label>账号所在区</label>
-            <select className="select" value={pcloudRegion} onChange={(e) => setPcloudRegion(e.target.value)}>
-              <option value="auto">自动（先试美区）</option>
-              <option value="us">美国（api.pcloud.com）</option>
-              <option value="eu">欧洲（eapi.pcloud.com）</option>
-            </select>
+            <ZySelect
+              ariaLabel="账号所在区"
+              value={pcloudRegion}
+              onChange={setPcloudRegion}
+              options={[
+                { value: 'auto', label: '自动（先试美区）' },
+                { value: 'us', label: '美国（api.pcloud.com）' },
+                { value: 'eu', label: '欧洲（eapi.pcloud.com）' },
+              ]}
+            />
           </div>
           <p className="muted">pCloud 账号分美区 / 欧区两个数据中心：自动会先按美区授权；如果你的账号在欧洲，换 Token 时会失败，改选“欧洲”再重新生成链接。换 Token 必须带 Client Secret，Redirect URI 填 http://localhost:57104。</p>
           <OAuthCodeFlow

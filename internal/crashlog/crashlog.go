@@ -115,6 +115,15 @@ func Open(logDir, version string) (*Sink, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Recurring EXC_BREAKPOINT/SIGTRAP on the JSC heap
+	// collector thread (2026-12-18/20/22, v0.73.0–0.73.6)
+	// left no fatal text even with fd 2 captured: the Go
+	// runtime re-raised the signal (runtime.raise via
+	// asmcgocall) without a traceback. "crash" traceback
+	// makes the next fatal/signal death dump every
+	// goroutine into this file first, so the dying state
+	// is on record instead of only the .ips signature.
+	debug.SetTraceback("crash")
 	// An existing file may predate the 0600 policy.
 	_ = f.Chmod(0o600)
 	fmt.Fprintf(f, "=== zy-drive desktop %s pid %d started %s (stderr + crash capture) ===\n",

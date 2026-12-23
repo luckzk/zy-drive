@@ -41,6 +41,7 @@ import type { ToastAction } from './Toasts'
 import { isVaultMountId } from '../lib/vault'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
+import ZySelect from './ZySelect'
 
 // Failure panel: reason + Download + system-open (+ retry when
 // the failure was a fetch, not a broken file). Never a blank area.
@@ -680,19 +681,16 @@ export default function PreviewOverlay({
                   <label className="preview-tb-label" htmlFor="preview-speed">
                     倍速
                   </label>
-                  <select
+                  <ZySelect
+                    fit
+                    tone="dark"
                     id="preview-speed"
-                    className="preview-speed"
-                    value={mediaSpeed}
-                    aria-label="播放速度"
-                    onChange={(e) => setMediaSpeed(parseFloat(e.target.value))}
-                  >
-                    {SPEEDS.map((s) => (
-                      <option key={s} value={s}>
-                        {s}x
-                      </option>
-                    ))}
-                  </select>
+                    ariaLabel="播放速度"
+                    menuMinWidth={120}
+                    value={String(mediaSpeed)}
+                    onChange={(v) => setMediaSpeed(parseFloat(v))}
+                    options={SPEEDS.map((s) => ({ value: String(s), label: `${s}x` }))}
+                  />
                   {tier === 'video' && (
                     <button
                       type="button"

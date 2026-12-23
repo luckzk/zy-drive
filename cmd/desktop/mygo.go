@@ -105,15 +105,18 @@ func runDesktop(application *app.App, addr string, devShell bool, frontendDir st
 func loadAppIcon() ([]byte, error) { return loadIconFile("icon.png") }
 
 // loadTrayIcon reads the menu-bar icon (resources/tray-icon.png,
-// 64x64): the app icon's ~80%-width artwork on a 1024 canvas is
-// mostly padding at menu-bar size, so the tray gets its own
-// near-full-bleed render. Falls back to the app icon when the
-// tray render is absent (older package).
-func loadTrayIcon() ([]byte, error) {
+// 64x64): a black-silhouette template image the system tints to
+// match the menu bar (the colour cloud rendered wrong on
+// macOS 26, 2026-12-22). The second result reports whether the
+// bytes are that template; the app-icon fallback (older package,
+// white plate with the colour cloud) must NOT be marked template
+// or macOS would tint it into a solid blob.
+func loadTrayIcon() ([]byte, bool, error) {
 	if b, err := loadIconFile("tray-icon.png"); err == nil {
-		return b, nil
+		return b, true, nil
 	}
-	return loadAppIcon()
+	b, err := loadAppIcon()
+	return b, false, err
 }
 
 func loadIconFile(name string) ([]byte, error) {
@@ -225,15 +228,16 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 			log.Printf("desktop: exit-request: %v", err)
 		}
 	}
-	// The menu-bar tray icon and the Dock icon come from the same
-	// PNG (the user's cloud). Both are best-effort: on a machine
-	// without resources/icon.png the app still runs — the tray
-	// shows its title only, the Dock keeps the generic icon.
+	// Dock icon: the colour cloud on a white plate (icon.png).
+	// Menu-bar icon: its black-silhouette template render
+	// (tray-icon.png). Both are best-effort: on a machine without
+	// resources/icon.png the app still runs — the tray shows its
+	// title only, the Dock keeps the generic icon.
 	iconPNG, iconErr := loadAppIcon()
 	if iconErr != nil {
 		log.Printf("desktop: no app icon found (run: node scripts/visual-check/export-logo-png.mjs): %v", iconErr)
 	}
-	trayPNG, trayErr := loadTrayIcon()
+	trayPNG, trayIsTemplate, trayErr := loadTrayIcon()
 	if trayErr != nil {
 		log.Printf("desktop: no tray icon found: %v", trayErr)
 	}
@@ -248,6 +252,10 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		if _, err := mygo.NewTray(mygo.TrayOptions{
 			ID:   "zy-drive",
 			Icon: trayPNG,
+			// Black silhouette: let macOS tint it for the menu
+			// bar (light/dark). False only for the colour
+			// app-icon fallback.
+			IconIsTemplate: trayIsTemplate,
 			// No Title: menu bar shows the icon only (user
 			// 2026-12-19). ToolTip still names the app on hover.
 			ToolTip: "ZyDrive",

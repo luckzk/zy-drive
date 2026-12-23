@@ -6,6 +6,7 @@ import { api, friendlyError } from '../../api/client'
 import { formatSize } from '../../lib/format'
 import type { ToastAction } from '../Toasts'
 import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from '../icons'
+import ZySelect from '../ZySelect'
 import type { Crumb } from './utils'
 
 // ViewToggle — the list/grid segmented control (v0.13.0).
@@ -116,23 +117,27 @@ export function Cloud189SpaceSwitcher({
       setBusy(false)
     }
   }
+  // v0.73.6：ZySelect 自定义下拉，不用原生 <select>——原生
+  // 菜单是 macOS 画的蓝色高亮，跟 ZyDrive 风格不搭（用户
+  // 2026-12-21 截图指出）。菜单比触发器宽，家庭名（含手机号
+  // 那种长名）尽量一行看全，实在太长省略 + title 看全名。
   return (
-    <select
-      className="select"
-      aria-label="切换个人云 / 家庭云"
-      title="切换个人云 / 家庭云"
-      style={{ width: 'auto', maxWidth: 200, flexShrink: 0 }}
+    <ZySelect
+      fit
+      ariaLabel="切换个人云 / 家庭云"
+      style={{ maxWidth: 200, flexShrink: 0 }}
+      menuMinWidth={240}
       value={current}
-      disabled={busy}
-      onChange={(e) => void switchTo(e.target.value)}
-    >
-      <option value="personal">个人云</option>
-      {families.map((f) => (
-        <option key={f.familyId} value={f.familyId}>
-          {f.name ? `家庭云·${f.name}` : '家庭云'}
-        </option>
-      ))}
-    </select>
+      busy={busy}
+      onChange={(v) => void switchTo(v)}
+      options={[
+        { value: 'personal', label: '个人云' },
+        ...families.map((f) => ({
+          value: f.familyId,
+          label: f.name ? `家庭云·${f.name}` : '家庭云',
+        })),
+      ]}
+    />
   )
 }
 
