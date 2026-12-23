@@ -4,17 +4,15 @@
 // about:blank page does not load reliably), then screenshotted with a
 // transparent background.
 //   - frontend/public/logo.png: the logo at native aspect, 1024x723 (user-supplied artwork, 398:281, viewBox cropped per user).
-//   - resources/icon.png: the app icon — 1024x1024 square canvas,
-//     WHITE ROUNDED-RECT plate (824x824 at 100,100, radius 185,
-//     Apple's Big Sur icon grid) on TRANSPARENT margins, logo
-//     centred at 600x424. MUST stay square (a non-square source
-//     gets stretched into the square .icns/Dock slot, squeezing
-//     the cloud, 2026-12-19) and the plate MUST carry its own
-//     rounded corners + transparent margin: macOS does not mask
-//     .icns artwork, so the previous full-bleed white square
-//     showed as a sharp-cornered white block in the Dock on both
-//     macOS 26 and 14 (2026-12-23 user screenshot). White plate
-//     chosen by the user 2026-12-23.
+//   - resources/icon.png: the app icon — 1024x1024 FULLY
+//     TRANSPARENT canvas, green cloud only (the user's own
+//     green-cloud-icon.svg artwork, frontend/public/logo.svg),
+//     centred at 824x582 (Apple grid width, 100px side margins).
+//     No background plate: the white-plate scheme was dropped by
+//     the user 2026-12-23 ("图标就用只有绿云的，不要白色底板").
+//     MUST stay square: a non-square source gets stretched into
+//     the square .icns/Dock slot, squeezing the cloud
+//     (2026-12-19 user screenshot).
 //   - resources/tray-icon.png: menu-bar icon, 64x64 square
 //     (32x32pt @2x is mygo's stated ideal; 64px canvas with the
 //     cloud at 60x42 keeps it legible), COLOUR cloud on
@@ -42,14 +40,11 @@ await page.setContent(`<body style="margin:0;background:transparent">${svg.repla
 await page.waitForTimeout(300)
 await page.screenshot({ path: path.join(ROOT, 'frontend/public/logo.png'), omitBackground: true })
 
-// 2. icon.png — 1024x1024 transparent canvas, white rounded-rect
-// plate 824x824 (100px margin, 185px radius), logo centred at
-// 600x424 inside it. omitBackground keeps the margins and the
-// corners outside the plate transparent — that transparency is
-// what makes the Dock icon a rounded squircle like its
-// neighbours instead of a sharp white square.
+// 2. icon.png — 1024x1024 transparent canvas, green cloud only,
+// centred at 824x582 (398:281 aspect). omitBackground keeps the
+// whole canvas outside the cloud transparent — no plate.
 await page.setViewportSize({ width: 1024, height: 1024 })
-await page.setContent(`<body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;height:100vh"><div style="width:824px;height:824px;background:#ffffff;border-radius:185px;display:flex;align-items:center;justify-content:center">${svg.replace('<svg ', '<svg style="width:600px;height:424px;display:block" ')}</div></body>`)
+await page.setContent(`<body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;height:100vh">${svg.replace('<svg ', '<svg style="width:824px;height:582px;display:block" ')}</body>`)
 await page.waitForTimeout(300)
 await page.screenshot({ path: path.join(ROOT, 'resources/icon.png'), omitBackground: true })
 

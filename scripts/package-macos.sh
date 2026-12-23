@@ -210,7 +210,7 @@ if [ "$SHELL_KIND" = "swift" ]; then
 </plist>
 PLIST
   plutil -lint "$APP_DIR/Contents/Info.plist"
-  # icns：icon.png（1024 透明画布+白色圆角底板）→ iconset → AppIcon.icns。
+  # icns：icon.png（1024 透明画布+纯绿云）→ iconset → AppIcon.icns。
   ICONSET="$(mktemp -d)/AppIcon.iconset"
   mkdir -p "$ICONSET"
   for size in 16 32 128 256 512; do

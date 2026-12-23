@@ -106,11 +106,9 @@ jobs:
       # 仓库里（PNG 二进制不进推送批次），checkout 后不存在，必须
       # 现场从 frontend/public/logo.svg 生成。尺寸口径与
       # scripts/visual-check/export-logo-png.mjs 一致：icon 1024x1024
-      # 透明画布 + 白色圆角底板 824x824（边距 100、圆角 185，
-      # Apple 图标网格）、云朵 600x424 居中（非正方形会被拉进
-      # 方形 .icns 槽位压扁，2026-12-19 实测；macOS 不给 .icns
-      # 图稿套圆角遮罩，此前白底满幅在 macOS 26/14 的 Dock 里
-      # 都是直角白方块，2026-12-23 用户截图；白底为用户选定）；
+      # 全透明画布、纯绿云 824x582 居中、无底板（用户 2026-12-23
+      # 定版，白底板方案作废；非正方形会被拉进方形 .icns 槽位
+      # 压扁，2026-12-19 实测）；
       # tray 64x64、彩色云朵 60x42 透明底
       # （不用模板图：v0.73.6 黑剪影模板在 macOS 26 菜单栏显示为
       # 白色实心矩形，2026-12-23 用户截图）。
@@ -119,34 +117,30 @@ jobs:
           set -euo pipefail
           brew install librsvg imagemagick
           mkdir -p resources
-          # 分步生成再合成，不要用 magick 括号分组：v0.73.9 的
-          # 括号写法在 CI 里把云朵缩成约 100px 塞在左上（绿 bbox
-          # 300,300-388,376），Dock 里只剩一个绿点（2026-12-23
-          # 用户 macOS 14 截图）。rsvg-convert 直接定尺寸最稳。
-          rsvg-convert -w 600 -h 424 frontend/public/logo.svg -o /tmp/zy-cloud.png
-          magick -size 1024x1024 xc:none -fill white \
-            -draw 'roundrectangle 100,100 923,923 185,185' /tmp/zy-plate.png
-          magick /tmp/zy-plate.png /tmp/zy-cloud.png \
-            -gravity center -composite resources/icon.png
+          # 纯绿云图标（用户 2026-12-23 定版，不要白色底板）：
+          # rsvg-convert 直接定尺寸出云朵 824x582，再 extent 到
+          # 1024x1024 透明画布居中。不要用 magick 括号分组：
+          # v0.73.9 的括号写法在 CI 里把云朵缩成约 100px 塞在
+          # 左上（绿 bbox 300,300-388,376），Dock 里只剩绿点。
+          rsvg-convert -w 824 -h 582 frontend/public/logo.svg -o /tmp/zy-cloud.png
+          magick /tmp/zy-cloud.png -background none -gravity center \
+            -extent 1024x1024 resources/icon.png
           magick -background none -density 384 frontend/public/logo.svg \
             -resize 60x42 -gravity center -extent 64x64 \
             resources/tray-icon.png
-          # 底板校验：icon 四角须透明（圆角外）、底板上边中点须
-          # 白底不透明；tray 角须透明、云朵中心须彩色不透明。
+          # 图标校验：四角与上边中点须透明（纯绿云、无底板，
+          # 底板回来会在 512,120 留下白色）；云朵须居中够大，
+          # 中心与左右点（200/824,512，云朵 824 宽居中时落在
+          # 云内）须绿色——只查底板曾放过云朵缩成绿点（v0.73.9）。
           icon_corner_a="$(magick resources/icon.png -format '%[fx:p{0,0}.a]' info:)"
-          icon_plate="$(magick resources/icon.png -format '%[fx:p{512,120}.r],%[fx:p{512,120}.g],%[fx:p{512,120}.b],%[fx:p{512,120}.a]' info:)"
-          echo "icon corner alpha: $icon_corner_a plate rgba: $icon_plate"
-          [ "$icon_corner_a" = "0" ] || { echo "icon.png 四角不透明，Dock 里会是直角方块"; exit 1; }
-          [ "$icon_plate" = "1,1,1,1" ] || { echo "icon.png 底板不是白色圆角底板"; exit 1; }
-          # 云朵必须居中且够大：中心像素须绿色不透明，左右四分
-          # 点（x=300/724,y=512，云朵 600 宽居中时落在云内）也须
-          # 绿色——只查底板会放过云朵缩成绿点的坏图（v0.73.9）。
+          icon_top_a="$(magick resources/icon.png -format '%[fx:p{512,120}.a]' info:)"
           icon_center="$(magick resources/icon.png -format '%[fx:p{512,512}.g>p{512,512}.r],%[fx:p{512,512}.a]' info:)"
-          icon_left="$(magick resources/icon.png -format '%[fx:p{300,512}.g>p{300,512}.r]' info:)"
-          icon_right="$(magick resources/icon.png -format '%[fx:p{724,512}.g>p{724,512}.r]' info:)"
-          echo "icon center g>r,a: $icon_center left/right green: $icon_left/$icon_right"
+          icon_left="$(magick resources/icon.png -format '%[fx:p{200,512}.g>p{200,512}.r]' info:)"
+          icon_right="$(magick resources/icon.png -format '%[fx:p{824,512}.g>p{824,512}.r]' info:)"
+          echo "icon corner/top alpha: $icon_corner_a/$icon_top_a center g>r,a: $icon_center left/right green: $icon_left/$icon_right"
+          [ "$icon_corner_a" = "0" ] && [ "$icon_top_a" = "0" ] || { echo "icon.png 不是纯绿云透明底（有底板？）"; exit 1; }
           [ "$icon_center" = "1,1" ] || { echo "icon.png 中心不是云朵，云朵没居中或太小"; exit 1; }
-          [ "$icon_left" = "1" ] && [ "$icon_right" = "1" ] || { echo "icon.png 云朵宽度不够（应 600 宽居中）"; exit 1; }
+          [ "$icon_left" = "1" ] && [ "$icon_right" = "1" ] || { echo "icon.png 云朵宽度不够（应 824 宽居中）"; exit 1; }
           tray_corner_a="$(magick resources/tray-icon.png -format '%[fx:p{0,0}.a]' info:)"
           tray_center="$(magick resources/tray-icon.png -format '%[fx:p{32,32}.g>p{32,32}.r],%[fx:p{32,32}.a]' info:)"
           echo "tray corner alpha: $tray_corner_a center g>r,a: $tray_center"
