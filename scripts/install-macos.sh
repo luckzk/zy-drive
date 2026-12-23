@@ -64,7 +64,7 @@ while [ $# -gt 0 ]; do
 done
 
 step=""
-trap 'code=$?; echo "安装失败：第 [$step] 步出错（退出码 $code）。已装好的旧版不会被动过（覆盖发生在最后一步）。" >&2; exit $code' ERR
+trap 'code=$?; echo "安装失败：第 [$step] 步出错（退出码 ${code}）。已装好的旧版不会被动过（覆盖发生在最后一步）。" >&2; exit $code' ERR
 
 step="前置检查：macOS、芯片、系统版本、工具"
 [ "$(uname -s)" = "Darwin" ] || { echo "本脚本只能在 Mac 上跑。" >&2; exit 1; }
@@ -73,12 +73,12 @@ step="前置检查：macOS、芯片、系统版本、工具"
   exit 1
 }
 for c in curl ditto xattr shasum plutil; do
-  command -v "$c" >/dev/null || { echo "缺工具：$c（macOS 自带，缺了说明系统环境异常）。" >&2; exit 1; }
+  command -v "$c" >/dev/null || { echo "缺工具：${c}（macOS 自带，缺了说明系统环境异常）。" >&2; exit 1; }
 done
 MACOS_VERSION="$(sw_vers -productVersion 2>/dev/null || echo 0)"
 MACOS_MAJOR="${MACOS_VERSION%%.*}"
 if [ "${MACOS_MAJOR:-0}" -lt 14 ] 2>/dev/null; then
-  echo "提醒：你的 macOS 是 $MACOS_VERSION，Finder 挂载（File Provider）需要 macOS 14+。"
+  echo "提醒：你的 macOS 是 ${MACOS_VERSION}，Finder 挂载（File Provider）需要 macOS 14+。"
   echo "      桌面本体照常能用，只是没有 Finder 边栏里的网盘入口。继续安装。"
 fi
 [ -w "$DEST_DIR" ] || { echo "$DEST_DIR 不可写。需要管理员权限的话：sudo bash install-macos.sh …（参数照旧）。" >&2; exit 1; }
@@ -163,17 +163,17 @@ echo "签名完整性校验通过。"
 step="校验包结构与版本"
 APP_VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_SRC/Contents/Info.plist" 2>/dev/null || echo 未知)"
 MAIN_EXEC="$(plutil -extract CFBundleExecutable raw "$APP_SRC/Contents/Info.plist" 2>/dev/null || echo ZyDrive)"
-[ -x "$APP_SRC/Contents/MacOS/$MAIN_EXEC" ] || { echo "包里缺主程序 Contents/MacOS/$MAIN_EXEC，包不完整，停住不装。" >&2; exit 1; }
+[ -x "$APP_SRC/Contents/MacOS/$MAIN_EXEC" ] || { echo "包里缺主程序 Contents/MacOS/${MAIN_EXEC}，包不完整，停住不装。" >&2; exit 1; }
 [ -d "$APP_SRC/Contents/PlugIns/ZyDriveFileProvider.appex" ] || { echo "包里缺 File Provider 扩展（Contents/PlugIns/ZyDriveFileProvider.appex），Finder 挂载会用不了，停住不装。" >&2; exit 1; }
 [ -x "$APP_SRC/Contents/Helpers/zydrive-fpdaemon" ] || { echo "包里缺常驻挂载后台（Contents/Helpers/zydrive-fpdaemon），包不完整，停住不装。" >&2; exit 1; }
 APPEX_VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_SRC/Contents/PlugIns/ZyDriveFileProvider.appex/Contents/Info.plist" 2>/dev/null || echo 未知)"
 if [ -x "$APP_SRC/Contents/Helpers/zydrive-core" ]; then
-  echo "包结构：Swift 壳 + Go 核心，版本 $APP_VERSION（扩展 $APPEX_VERSION）。"
+  echo "包结构：Swift 壳 + Go 核心，版本 ${APP_VERSION}（扩展 ${APPEX_VERSION}）。"
 else
-  echo "包结构：旧版桌面本体，版本 $APP_VERSION（扩展 $APPEX_VERSION）。"
+  echo "包结构：旧版桌面本体，版本 ${APP_VERSION}（扩展 ${APPEX_VERSION}）。"
 fi
 if [ "$APPEX_VERSION" != "$APP_VERSION" ]; then
-  echo "提醒：扩展版本与应用版本不一致（$APPEX_VERSION vs $APP_VERSION），更新后若 Finder 边栏网盘不见了，"
+  echo "提醒：扩展版本与应用版本不一致（$APPEX_VERSION vs ${APP_VERSION}），更新后若 Finder 边栏网盘不见了，"
   echo "      在 ZyDrive 设置里关开一次该网盘的 Finder 挂载即可。"
 fi
 

@@ -164,7 +164,7 @@ jobs:
           set -e
           tail -60 package.log
           if [ "$rc" -ne 0 ]; then
-            echo "::error::package-macos failed rc=$rc: $(tail -c 2500 package.log | tr '\n' ' ')"
+            echo "::error::package-macos failed rc=$rc: $(grep -aE 'error:|失败|不一致|unbound|readonly|line [0-9]+:' package.log | tail -c 2000 | tr '\n' ' ') || tail: $(tail -c 800 package.log | tr '\n' ' ')"
             exit "$rc"
           fi
           ZIP="ZyDrive-$VERSION-macos-arm64.zip"

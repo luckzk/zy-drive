@@ -56,7 +56,7 @@ DRY_RUN=0
 for arg in "$@"; do
   case "$arg" in
     --shell=swift|--shell=mygo) SHELL_KIND="${arg#--shell=}" ;;
-    --shell=*) echo "不认识的壳：$arg（可用 --shell=swift 或 --shell=mygo）" >&2; exit 1 ;;
+    --shell=*) echo "不认识的壳：${arg}（可用 --shell=swift 或 --shell=mygo）" >&2; exit 1 ;;
     --pro) PRO=1 ;;
     --adhoc) ADHOC=1 ;;
     --skip-frontend) SKIP_FRONTEND=1 ;;
@@ -68,14 +68,14 @@ for arg in "$@"; do
       exit 0
       ;;
     *)
-      echo "不认识的选项：$arg（可用：--shell=swift|mygo --pro --adhoc --skip-frontend --skip-mygo --dry-run -h）" >&2
+      echo "不认识的选项：${arg}（可用：--shell=swift|mygo --pro --adhoc --skip-frontend --skip-mygo --dry-run -h）" >&2
       exit 1
       ;;
   esac
 done
 
 step=""
-trap 'code=$?; echo "打包失败：第 [$step] 步出错（退出码 $code）。已完成的步骤不会自动回滚，修好原因后重跑本脚本即可。" >&2; exit $code' ERR
+trap 'code=$?; echo "打包失败：第 [$step] 步出错（退出码 ${code}）。已完成的步骤不会自动回滚，修好原因后重跑本脚本即可。" >&2; exit $code' ERR
 
 VERSION="$(tr -d '[:space:]' < VERSION)"
 [ -n "$VERSION" ] || { echo "VERSION 文件为空，定不了包版本。" >&2; exit 1; }
@@ -115,15 +115,15 @@ if [ "$DRY_RUN" -eq 1 ]; then
   else
     echo "干跑提示：resources/icon.png 不存在（打包机/CI 现场生成），正式打包前必须有。"
   fi
-  echo "干跑通过：将打包 ZyDrive $VERSION（shell=$SHELL_KIND pro=$PRO adhoc=$ADHOC）"
-  echo "  1. 前端构建（skip=$SKIP_FRONTEND）"
+  echo "干跑通过：将打包 ZyDrive ${VERSION}（shell=$SHELL_KIND pro=$PRO adhoc=${ADHOC}）"
+  echo "  1. 前端构建（skip=${SKIP_FRONTEND}）"
   if [ "$SHELL_KIND" = "swift" ]; then
-    echo "  2. swiftc 编 Swift 壳 + go build zydrive-core（$GO_TAGS）组装 .app 骨架（Info.plist/icns 版本=$VERSION）"
+    echo "  2. swiftc 编 Swift 壳 + go build zydrive-core（${GO_TAGS}）组装 .app 骨架（Info.plist/icns 版本=${VERSION}）"
   else
-    echo "  2. mygo build 桌面本体（skip=$SKIP_MYGO）"
+    echo "  2. mygo build 桌面本体（skip=${SKIP_MYGO}）"
   fi
-  echo "  3. swiftc 直编 appex（Info.plist 版本=$VERSION）+ 小助手 + 桥 dylib；go build fpdaemon"
-  echo "  4. 注入 dist/tray 图标；版本同包校验（app/appex/core/fpdaemon=$VERSION）"
+  echo "  3. swiftc 直编 appex（Info.plist 版本=${VERSION}）+ 小助手 + 桥 dylib；go build fpdaemon"
+  echo "  4. 注入 dist/tray 图标；版本同包校验（app/appex/core/fpdaemon=${VERSION}）"
   echo "  5. 分层签名内层先签（appex→小助手→fpdaemon→core→桥→主程序→app，禁只 --deep）"
   echo "  6. codesign --verify --deep --strict 自检 + ditto 打 $ZIP_PATH"
   exit 0
@@ -136,7 +136,7 @@ if [ "$(uname -m)" != "arm64" ]; then
   echo "警告：这台 Mac 是 $(uname -m)，不是 Apple Silicon。本脚本固定打 arm64 包。" >&2
 fi
 for c in swiftc codesign ditto security shasum go plutil sips iconutil; do
-  command -v "$c" >/dev/null || { echo "缺工具：$c。swiftc 需要 Xcode 或 Command Line Tools；go 需要 Go 工具链；其余是 macOS 自带。" >&2; exit 1; }
+  command -v "$c" >/dev/null || { echo "缺工具：${c}。swiftc 需要 Xcode 或 Command Line Tools；go 需要 Go 工具链；其余是 macOS 自带。" >&2; exit 1; }
 done
 if [ "$SHELL_KIND" = "mygo" ] && [ "$SKIP_MYGO" -eq 0 ]; then
   command -v mygo >/dev/null || { echo "mygo CLI 不在 PATH。安装：go install github.com/egoist/mygo/cmd/mygo@v0.10.0" >&2; exit 1; }
@@ -161,7 +161,7 @@ else
     exit 1
   }
   if ! security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$IDENTITY\""; then
-    echo "钥匙串里找不到可用的代码签名身份：「$IDENTITY」" >&2
+    echo "钥匙串里找不到可用的代码签名身份：「${IDENTITY}」" >&2
     security find-identity -v -p codesigning 2>/dev/null | sed 's/^/  /' >&2 || true
     echo "还没生成证书就跑：bash scripts/make-signing-cert.sh" >&2
     exit 1
@@ -238,7 +238,7 @@ else
     step="2/6 跳过 mygo build（--skip-mygo），检查已有 .app"
     echo "跳过 mygo build，复用已有 $APP_DIR"
   fi
-  [ -d "$APP_DIR" ] || { echo "mygo 没产出 $APP_DIR（或 --skip-mygo 时它不存在）。" >&2; exit 1; }
+  [ -d "$APP_DIR" ] || { echo "mygo 没产出 ${APP_DIR}（或 --skip-mygo 时它不存在）。" >&2; exit 1; }
   mkdir -p "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/PlugIns" \
            "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/frontend"
   # mygo 包版本对齐 VERSION（mygo.json version 应已一致，这里强制同源）。
@@ -308,21 +308,21 @@ fi
 echo "已组装：MacOS 主程序、Helpers（core/fpdaemon/小助手）、PlugIns/appex、Frameworks/桥"
 
 # ---- 4. 版本同包校验 ----
-step="4/6 版本同包校验（app/appex/core/fpdaemon=$VERSION）"
+step="4/6 版本同包校验（app/appex/core/fpdaemon=${VERSION}）"
 check_plist_version() {
   local plist="$1" label="$2" v
   v="$(plutil -extract CFBundleShortVersionString raw "$plist")"
-  [ "$v" = "$VERSION" ] || { echo "版本不一致：$label=$v，VERSION=$VERSION。停住不打 zip（防半更新）。" >&2; exit 1; }
+  [ "$v" = "$VERSION" ] || { echo "版本不一致：$label=${v}，VERSION=${VERSION}。停住不打 zip（防半更新）。" >&2; exit 1; }
   echo "  $label=$v"
 }
 check_plist_version "$APP_DIR/Contents/Info.plist" "app"
 check_plist_version "$APPEX/Contents/Info.plist" "appex"
 FPDAEMON_V="$("$APP_DIR/Contents/Helpers/zydrive-fpdaemon" --version | awk '{print $2}')"
-[ "$FPDAEMON_V" = "$VERSION" ] || { echo "版本不一致：fpdaemon=$FPDAEMON_V，VERSION=$VERSION。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
+[ "$FPDAEMON_V" = "$VERSION" ] || { echo "版本不一致：fpdaemon=${FPDAEMON_V}，VERSION=${VERSION}。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
 echo "  fpdaemon=$FPDAEMON_V"
 if [ "$SHELL_KIND" = "swift" ]; then
   CORE_V="$("$APP_DIR/Contents/Helpers/zydrive-core" --version | awk '{print $2}')"
-  [ "$CORE_V" = "$VERSION" ] || { echo "版本不一致：core=$CORE_V，VERSION=$VERSION。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
+  [ "$CORE_V" = "$VERSION" ] || { echo "版本不一致：core=${CORE_V}，VERSION=${VERSION}。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
   echo "  core=$CORE_V"
 fi
 
@@ -356,7 +356,7 @@ step="6/6 ditto 打 zip 到 $ZIP_PATH"
 rm -f "$ZIP_PATH" "$ZIP_PATH.sha256"
 ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
 (cd build && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$ZIP_PATH").sha256")
-echo "完成：$APP_DIR（shell=$SHELL_KIND pro=$PRO）"
+echo "完成：${APP_DIR}（shell=$SHELL_KIND pro=${PRO}）"
 echo "  $ZIP_PATH"
 echo "  $ZIP_PATH.sha256（$(awk '{print $1}' "$ZIP_PATH.sha256")）"
 if [ "$ADHOC" -eq 1 ]; then
