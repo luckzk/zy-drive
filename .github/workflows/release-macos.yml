@@ -164,8 +164,18 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           SHELL_KIND: ${{ inputs.shell || 'swift' }}
+          # macOS 26 图标 Assets.car 必须编入（actool 26+），缺了
+          # 打包脚本直接停，不发带系统浅绿底板的包。
+          REQUIRE_ASSETS_CAR: "1"
         run: |
           set -euo pipefail
+          # 选 Xcode 26（macos-15 镜像带 26.x，默认 16.4 的 actool
+          # 编不了 .icon）。找不到就报错停住，不静默降级。
+          XCODE26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
+          [ -n "$XCODE26" ] || { echo "::error::runner 上没有 Xcode 26，编不了 Assets.car"; ls /Applications | grep -i xcode; exit 1; }
+          sudo xcode-select -s "$XCODE26"
+          xcodebuild -version
+          xcrun actool --version
           if [ "$SHELL_KIND" = "mygo" ]; then
             go install github.com/egoist/mygo/cmd/mygo@v0.10.0
             export PATH="$HOME/go/bin:$PATH"

@@ -203,6 +203,7 @@ if [ "$SHELL_KIND" = "swift" ]; then
 	<key>CFBundleVersion</key><string>$VERSION</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundleIconName</key><string>AppIcon</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
@@ -306,6 +307,37 @@ if [ -f resources/tray-icon.png ]; then
   ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
 fi
 echo "已组装：MacOS 主程序、Helpers（core/fpdaemon/小助手）、PlugIns/appex、Frameworks/桥"
+
+# macOS 26 图标：旧式透明底 icns 会被系统缩进采样底色的浅绿底板
+# （squircle jail，2026-12-23 用户截图）。正路是 Icon Composer
+# .icon（resources/AppIcon.icon，fill:none 无背景、只有绿云层）经
+# Xcode 26 actool 编成 Assets.car，macOS 26 按 CFBundleIconName 读
+# 它；旧系统忽略 Assets.car、继续用 AppIcon.icns。actool 须 Xcode
+# 26+：CI 选 Xcode_26 并设 REQUIRE_ASSETS_CAR=1 强制产出，本地
+# 只有 CLT 的编译机跳过并警告（那台是 macOS 14，看 icns 即可）。
+ICON_TMP="$(mktemp -d)"
+if xcrun --find actool >/dev/null 2>&1 && xcrun actool --version 2>/dev/null | grep -qE 'actool version (2[6-9]|[3-9][0-9])'; then
+  xcrun actool resources/AppIcon.icon \
+    --compile "$ICON_TMP" \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 26.0 \
+    --platform macosx \
+    --output-partial-info-plist "$ICON_TMP/partial.plist"
+  [ -f "$ICON_TMP/Assets.car" ] || { echo "actool 没产出 Assets.car（退出码不可信，以文件为准），停住" >&2; exit 1; }
+  ditto "$ICON_TMP/Assets.car" "$APP_DIR/Contents/Resources/Assets.car"
+  plutil -replace CFBundleIconName -string AppIcon "$APP_DIR/Contents/Info.plist"
+  echo "Assets.car 已编入（macOS 26 图标：无背景绿云）"
+elif [ "${REQUIRE_ASSETS_CAR:-0}" = "1" ]; then
+  echo "REQUIRE_ASSETS_CAR=1 但没有 Xcode 26 actool：$(xcrun actool --version 2>&1 | head -1)，停住不发无 Assets.car 的包" >&2
+  exit 1
+else
+  echo "警告：无 Xcode 26 actool，跳过 Assets.car（macOS 26 图标会带系统底板；CI 包不受影响）" >&2
+fi
+rm -rf "$ICON_TMP"
 
 # ---- 4. 版本同包校验 ----
 step="4/6 版本同包校验（app/appex/core/fpdaemon=${VERSION}）"

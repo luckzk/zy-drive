@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<g transform="translate(55.72 55.13) scale(2.01005)">
+<defs>
+<linearGradient id="a" x1=".7" y1="0" x2=".2" y2="1"><stop stop-color="#b9f3bf"/><stop offset="1" stop-color="#16964e"/></linearGradient>
+<linearGradient id="b" x1=".7" y1="0" x2=".2" y2="1"><stop stop-color="#d0f8b4"/><stop offset="1" stop-color="#48b96b"/></linearGradient>
+<linearGradient id="c" x1=".6" y1="0" x2=".3" y2="1"><stop stop-color="#a4ec9b"/><stop offset="1" stop-color="#159b49"/></linearGradient>
+<linearGradient id="d" x1=".8" y1="0" x2=".1" y2="1"><stop stop-color="#d0fa9f"/><stop offset="1" stop-color="#35b94f"/></linearGradient>
+<linearGradient id="e" x1=".8" y1="0" x2=".1" y2="1"><stop stop-color="#85e66b"/><stop offset=".55" stop-color="#24ad4d"/><stop offset="1" stop-color="#08783a"/></linearGradient>
+<clipPath id="cloud"><path d="M118 364C70 364 32 326 32 278C32 239 56 206 90 194C87 137 131 91 186 91C229 91 264 116 278 143C313 116 364 141 364 191C399 204 422 237 422 278C422 326 389 364 344 364Z"/></clipPath>
+</defs>
+<g clip-path="url(#cloud)">
+<path fill="url(#b)" d="M0 0H454V454H0Z"/>
+<circle cx="186" cy="188" r="97" fill="url(#a)"/>
+<ellipse cx="307" cy="278" rx="117" ry="100" fill="url(#c)"/>
+<path fill="url(#d)" d="M174 364V283C203 209 301 208 346 276C382 245 422 257 439 289V364Z"/>
+<ellipse cx="130" cy="297" rx="99" ry="106" fill="url(#e)"/>
+</g>
+</g>
+</svg>
