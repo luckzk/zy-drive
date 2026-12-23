@@ -208,18 +208,12 @@ func (db *DB) ListMounts() ([]PersistedMount, error) {
 		if cfg == nil {
 			cfg = map[string]string{}
 		}
-		// FUSE mount switch (v0.19.0): persisted in the config
-		// map as "mount_enabled" ("1"/"0", missing = off) —
-		// the ProxyRef / "proxy_ref" precedent. Filled here
-		// so every load path (startup, TestMount, timeout
-		// copies) sees the same value.
-		m.MountEnabled = cfg["mount_enabled"] == "1"
 		// File Provider switch (v0.73.0): config map
 		// "fp_enabled" ("1"/"0", missing = off), same precedent.
 		m.FPEnabled = cfg["fp_enabled"] == "1"
 		// Per-mount live-search switch (§21, v0.21.0):
 		// persisted as "search_live" ("1"/"0", missing = on)
-		// — the same config-map precedent as MountEnabled.
+		// — the same config-map precedent as ProxyRef.
 		// Filled here so every load path sees the same value.
 		m.SearchLive = cfg["search_live"] != "0"
 		m.CreatedAt, _ = time.Parse(time.RFC3339, created)

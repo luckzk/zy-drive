@@ -1499,7 +1499,7 @@ func TestNewSessionRestoreAndProbe(t *testing.T) {
 		t.Fatalf("Phase 3: Copier.Copy landed, Caps must claim it: %+v", caps)
 	}
 	if caps.SupportsVersions || caps.SupportsShare || caps.SupportsSearch ||
-		caps.SupportsDelta || caps.SupportsMount ||
+		caps.SupportsDelta ||
 		caps.SupportsPresignedURL || caps.SupportsEncryption || caps.SupportsStorageClass {
 		t.Fatalf("v1 Caps must not claim unimplemented capabilities: %+v", caps)
 	}

@@ -174,17 +174,10 @@ type Mount struct {
 	// Persisted in the mount's config map as "proxy_ref", never
 	// as a mounts-table column.
 	ProxyRef string `json:"proxyRef"`
-	// MountEnabled is the FUSE mount switch (v0.19.0): whether
-	// this mount is exposed as a folder under ~/ZyDrive.
-	// Persisted in the mount's config map as "mount_enabled"
-	// ("1"/"0", missing = off), never as a mounts-table
-	// column — the same precedent as ProxyRef / "proxy_ref".
-	// Memory-only, filled from the config map on load.
-	MountEnabled bool `json:"mountEnabled"`
 	// FPEnabled is the Apple File Provider switch (v0.73.0):
 	// whether this mount is registered as a Finder location.
 	// Persisted in the mount's config map as "fp_enabled"
-	// ("1"/"0", missing = off), same precedent as MountEnabled.
+	// ("1"/"0", missing = off), same precedent as ProxyRef.
 	// Memory-only, filled from the config map on load.
 	FPEnabled bool `json:"fpEnabled"`
 	// SearchLive is the per-mount live-search switch (§21,
@@ -192,7 +185,7 @@ type Mount struct {
 	// (server-side) by cross-mount search. Persisted in the
 	// mount's config map as "search_live" ("1"/"0", missing =
 	// on), never as a mounts-table column — the same
-	// precedent as MountEnabled / "mount_enabled".
+	// precedent as ProxyRef / "proxy_ref".
 	// Memory-only, filled from the config map on load; the
 	// Settings page reads it straight off the Mount, so the
 	// switch it shows is the persisted value, never a guess.

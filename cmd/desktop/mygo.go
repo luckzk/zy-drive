@@ -43,12 +43,12 @@ import (
 	"github.com/luckzk/zy-drive/internal/version"
 )
 
-// exitRequestEvent asks the main window to show the exit dialog
-// (v0.19.0, FUSE mount volume): the frontend subscribes with
+// exitRequestEvent asks the main window to show the exit
+// confirmation dialog: the frontend subscribes with
 // mygoEvent('zydrive:exit-request') and answers through the
 // ConfirmExit Bind. Declared once here — NewEvent panics on a
-// duplicate name — with an empty payload; the frontend reads the
-// dirty/open counts itself via GetMountExitState.
+// duplicate name — with an empty payload; the frontend reads
+// the running sync/transfer counts itself via GetExitSummary.
 var exitRequestEvent = mygo.NewEvent[struct{}]("zydrive:exit-request")
 
 // appEvent forwards the in-process EventBus to the frontend
@@ -207,7 +207,7 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 			}
 		}()
 	}
-	// Exit confirmation (v0.19.0): the hook ConfirmExit calls
+	// Exit confirmation: the hook ConfirmExit calls
 	// back into when the user chose "直接退出" in the dialog.
 	application.SetQuitHook(func() { mygo.App.Quit() })
 
@@ -293,7 +293,7 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 			Width: 1280, Height: 800, MinWidth: 960, MinHeight: 600,
 			StateKey: "main",
 		})
-		// Red-X close (v0.19.0): the window is destroyed before
+		// Red-X close: the window is destroyed before
 		// OnBeforeQuit ever runs — close() -> destroy() ->
 		// lastWindowClosed -> OnWindowAllClosed -> Quit() — so by
 		// the time OnBeforeQuit fires there is no window left to
@@ -301,7 +301,7 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		// unasked. Intercept here instead, while the window is
 		// still alive: PreventDefault keeps it open and the same
 		// exit-request event asks the frontend (which reuses its
-		// "no dirty/open, quit at once" fast path, so a clean
+		// "nothing running, quit at once" fast path, so a clean
 		// close costs the user nothing). A confirmed exit
 		// (ExitConfirmed, set by ConfirmExit(true) before the
 		// quit hook runs) passes straight through — otherwise
@@ -321,10 +321,10 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		})
 	})
 	mygo.App.OnWindowAllClosed(func() { mygo.App.Quit() })
-	// Exit dialog (v0.19.0, FUSE mount volume): intercept Quit,
-	// ask the frontend, and only quit on the user's word. The
-	// frontend shows the dialog (dirty/open counts from
-	// GetMountExitState) and answers through the ConfirmExit Bind.
+	// Exit confirmation: intercept Quit, ask the frontend, and
+	// only quit on the user's word. The frontend shows the
+	// dialog (running sync/transfer counts from GetExitSummary)
+	// and answers through the ConfirmExit Bind.
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		// 系统登出/关机不可取消，直接放行；已确认的退出也不
 		// 再拦，否则 ConfirmExit(true) 触发的第二次 Quit 会
@@ -334,8 +334,7 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		}
 		// 没有可问的主窗口（还没打开，或窗口已被 OnClose 拦不住
 		// 的路径销毁——系统登出/关机时 PreventDefault 无效，
-		// 见 mainWin.OnClose 的注释）：问无可问，直接放行，
-		// 行为与改动前一致——ShutdownMounts 仍会 30 秒刷盘。
+		// 见 mainWin.OnClose 的注释）：问无可问，直接放行。
 		// 点红叉不再走这里：OnClose 在窗口销毁前就拦下了。
 		if mainWin == nil || mainWin.IsDestroyed() {
 			return

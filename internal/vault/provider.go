@@ -84,7 +84,7 @@ func (p *Provider) locked() error {
 // delete-to-trash; everything that would need the cloud to see
 // plaintext (share, search, delta, thumbnail, versions,
 // server-side copy, resumable upload, trash list, presigned URL,
-// FUSE mount) is off.
+// Finder mount) is off.
 func (p *Provider) Caps() domain.Caps {
 	c := p.under.Caps()
 	return domain.Caps{

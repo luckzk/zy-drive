@@ -50,8 +50,8 @@ func rpc(t *testing.T, s *Server, body string, token string) (int, map[string]an
 // optional leading context.Context (plan §4.1).
 func TestAllMethodShapesDispatchable(t *testing.T) {
 	s := newTestServer(t)
-	if s.MethodCount() < 200 {
-		t.Fatalf("MethodCount = %d, want >= 200", s.MethodCount())
+	if s.MethodCount() < 198 {
+		t.Fatalf("MethodCount = %d, want >= 198", s.MethodCount())
 	}
 	for name, fn := range s.methods {
 		typ := fn.Type()

@@ -29,6 +29,19 @@
 	<string>$(PRODUCT_NAME)</string>
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
+	<!-- Finder 边栏图标：File Provider 只认扩展 Info.plist 里的
+	     CFBundleSymbolName（SF Symbol），一个扩展一个图标，
+	     不能按 domain/网盘分别给图标（2026-12-23 核 Apple
+	     文档「Setting the Finder Sidebar Icon」）。缺此键时
+	     边栏是通用文件夹图标。 -->
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleSymbolName</key>
+			<string>cloud.fill</string>
+		</dict>
+	</dict>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>

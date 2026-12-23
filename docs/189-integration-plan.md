@@ -834,9 +834,9 @@ SupportsResumableUpload: false, // Phase 4 改为 true
 SupportsEncryption:    false,
 SupportsStorageClass:  false,
 SupportsPresignedURL:  false,   // 直链走 DirectURLer，不是 Presigner
-SupportsMount:         false,   // FUSE P0 只有 Google Drive/Dropbox/OneDrive 三家
+SupportsFileProvider:  false,   // Finder 挂载仅 OneDrive/Google Drive/Dropbox 三家
                                  //（internal/domain/caps.go 注释）；MEGA/Drime/Box/pCloud
-                                 // 均为 false，189 同样 false，FUSE 扩盘时再议
+                                 // 均为 false，189 同样 false，FP 扩盘时再议
 IDBased:               true,    // 数字 id；StableID 即 id（见 §3.0）
 MaxFileSize:           2 << 30, // 2 GiB，免费账号口径（§2.10）
 MinPartSize:           0,       // v1 为 0；Phase 4 接 ResumableUploader 时改为 10<<20
@@ -962,7 +962,7 @@ A–G 各表与 §4.1/§4.2/§4.3，结论分三类：**做**（已在计划内�
 | 能力矩阵项 | 189 结论 | Phase |
 |---|---|---|
 | `Searcher` 服务端搜索 | v1 不做（D5；Phase 7：网页版范围搜索，限定父目录+类型+名称，非全局） | Phase 7 |
-| `DeltaSource` 增量变更 | v1 不做（Phase 7；且仅 FUSE watcher 消费，同步引擎不用，见 Phase 7 增量项） | Phase 7 |
+| `DeltaSource` 增量变更 | v1 不做（Phase 7；持续同步/Finder 挂载变更流消费，同步引擎不用，见 Phase 7 增量项） | Phase 7 |
 | `Sharer` / `ShareRevoker` / `ShareLister` 分享 | v1 不做（D5；Phase 7 研究网页版分享接口） | Phase 7 |
 | `Presigner` 预签名直链 | 不做：直链走 `DirectURLer`，不冒充 `Presigner`（矩阵 §4.3 的坑） | — |
 | `Copier` 服务端复制 | 做：批量任务服务端复制，同盘 | Phase 3 |
@@ -972,7 +972,7 @@ A–G 各表与 §4.1/§4.2/§4.3，结论分三类：**做**（已在计划内�
 | `QuotaSource` 容量 | 做：`getUserSizeInfo.action` | Phase 2 |
 | `DirectURLer` 预览直链 | 做：每次预览现取，不缓存 | Phase 2 |
 | `SessionExporter` 会话导出 | 做：Phase 1（存 accessToken + refreshToken；sessionKey/secret/DEVICEID 走 blob 字段，不走 `Extra`） | Phase 1 |
-| `SupportsMount` 挂载 | false：FUSE P0 仅 Google Drive/Dropbox/OneDrive 三家；进挂载名单是产品决定，v1 不做 | — |
+| `SupportsFileProvider` 挂载 | false：Finder 挂载仅 OneDrive/Google Drive/Dropbox 三家；进挂载名单是产品决定，v1 不做 | — |
 
 #### §4.3 不要做的（逐项确认已遵守）
 
@@ -980,7 +980,7 @@ A–G 各表与 §4.1/§4.2/§4.3，结论分三类：**做**（已在计划内�
 - 不把客户端遍历标 `SupportsSearch=true`——189 v1 无搜索，`SupportsSearch=false`。
 - 不把预览内部链接冒充 `Presigner`——`DirectURLer` 与 `Presigner` 分明（§3.2）。
 - 不在 `Share` 里加过期/密码参数——v1 无 `Share`。
-- 不同步引擎接 `DeltaSource`——Phase 7 增量项已写明仅 FUSE watcher 消费。
+- 不同步引擎接 `DeltaSource`——Phase 7 增量项已写明由持续同步/Finder 挂载变更流消费。
 - 不把 `hash` 字段当内容哈希——189 列表字段就叫 `md5`，是内容 MD5（G11 实测是否总有值）。
 
 #### 表 F 未接入项（记录，不做）
@@ -1006,7 +1006,7 @@ A–G 各表与 §4.1/§4.2/§4.3，结论分三类：**做**（已在计划内�
 分享接口，Phase 7 研究网页版）；服务端搜索（189pc 无，Phase 7）；
 `DeltaSource`（Phase 7）；版本历史（未发现版本接口）；回收站列表/还原
 （无列表接口，Phase 7）；家庭云（D2，Phase 7 第二 Mount）；
-`Presigner`（直链走 `DirectURLer`，不冒充）；`SupportsMount`（FUSE P0
+`Presigner`（直链走 `DirectURLer`，不冒充）；`SupportsFileProvider`（Finder 挂载
 仅三家，产品决定）。
 
 ---
@@ -2052,7 +2052,7 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   两条候选线索：① 会话响应里的 `getFileDiffSpan` 字段（快照 `types.go` 的
   `UserSessionResp`，v1 不用）；② 旧版 `getFileInfo.action` 一类端点是否
   能拼出变更流。注意能力矩阵 §4.2 已写明：同步引擎**不用** Delta，
-  Delta 只服务 FUSE watcher（60 秒轮询）与文件夹任务增量预览——
+  Delta 服务持续同步监听、Finder 挂载变更流与文件夹任务增量预览——
   接 Delta 的收益在预览与挂载，不在同步，不要为同步做 Delta。
 - **`StatByID`**：在 `id→父目录` 缓存落地后评估是否补（`Stat` 的父目录匹配
   需要父 id，`StatByID` 同理；见 §3.2 的 v1 不实现及后果）。
@@ -2340,7 +2340,7 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   `internal/app/accounts.go`、`frontend/src/components/AddMountDialog.tsx`、
   `frontend/src/mygo.ts`）。更正三处错误：① 分片不是固定 10 MB，
   按文件大小取 10/20/50+ MiB；② Provider 边界 ref 是逻辑路径不是 189 id，
-  须加 `idMap` + `resolve` 层；③ `SupportsMount` 应为 false（FUSE P0 仅三家）。
+  须加 `idMap` + `resolve` 层；③ `SupportsFileProvider` 应为 false（Finder 挂载仅三家）。
   新增：§0.5 路线总览（阶段总表 + Go/No-Go + 日历排期）、§3.0 Ref 语义、
   §7.3 拆天表、D 表“选另一项的后果 / 卡住哪个阶段”两列。
   仍待实测（不得凭本文档臆断）：0 字节文件服务端是否接受；`getFileInfo.action`
@@ -2366,7 +2366,7 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   验收（若不递归，驱动内先 List 展开再逐项删，照矩阵 §5.1 的 S3 缺口修法）；
   ② Phase 5 文档同步明确化为能力矩阵表 A–G 加 189 列 + 验证矩阵加 189 列。
   其余逐项确认已覆盖或明确记为 v1 不做：分享三件套/服务端搜索/Delta/
-  版本/回收站列表/家庭云/`Presigner`/`SupportsMount`（原因见 §3.6 末尾汇总）。
+  版本/回收站列表/家庭云/`Presigner`/`SupportsFileProvider`（原因见 §3.6 末尾汇总）。
   Phase 1 自身范围不变（无新增代码）。
 - 2026-12-02（Phase 3，已完成，见 §5 Phase 3 完成记录）：写路径
   `Mkdir`/`Rename`/`Delete`/`Upload`/`Copier` 全部落地并测通（驱动新增 27 个

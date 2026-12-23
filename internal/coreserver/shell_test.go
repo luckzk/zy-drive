@@ -90,7 +90,7 @@ func TestExitStateShape(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("exit-state json: %v", err)
 	}
-	for _, k := range []string{"dirtyCount", "dirtyBytes", "openFiles", "runningSyncJobs", "activeTransfers"} {
+	for _, k := range []string{"runningSyncJobs", "activeTransfers"} {
 		if _, ok := out[k]; !ok {
 			t.Fatalf("exit-state missing %q: %v", k, out)
 		}

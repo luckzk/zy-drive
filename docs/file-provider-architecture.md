@@ -95,13 +95,13 @@ FreeMount 用 rclone 当后端只是因为作者没有自己的驱动，ZyDrive 
 
 ### 1.3 与 FUSE 挂载的关系：FP 替代 FUSE，不共存（用户 2026-11-30 定）
 
-| 维度 | FUSE 挂载（v0.19.0 已实现） | File Provider（本文档） |
+| 维度 | FUSE 挂载（v0.19.0 实现，v0.73.9 已移除） | File Provider（本文档） |
 |---|---|---|
 | 呈现 | 一个虚拟盘 `~/ZyDrive`，每盘一个顶层文件夹 | Finder 边栏每（云盘，账号）一个位置条目 |
 | 驱动 | macFUSE（系统扩展审批）或 FUSE-T（go-fuse 不兼容，见下） | 无驱动，系统自带 |
 | 本地副本 | `~/Library/Caches/com.luckzk.zy-drive/mount`，应用自管 | `~/Library/CloudStorage/<domain>/`，系统自管 |
 | 适用 | 要真盘符、要自定义缓存位置、CLI/git 用户 | 怕装驱动、怕系统升级、只想在 Finder 里随手改文件的用户 |
-| 状态 | P0 已实现，未在真机上验证通过；**FP 原型验通后移除** | 设计稿 + 原型待做 |
+| 状态 | P0 已实现、未真机验通；**v0.73.9 已移除** | 已落地（OneDrive/Google Drive/Dropbox） |
 
 **替代的落地点（已定方向）：**
 
@@ -109,9 +109,8 @@ FreeMount 用 rclone 当后端只是因为作者没有自己的驱动，ZyDrive 
   （见 §4.3），缺省关；不再有“FUSE 开关与 FP 开关互相独立、同一盘可双开”
   的双模式设计。
 - FUSE 后端（`internal/mount`、挂载开关五态、缓存档位、退出未上传提示）
-  在 FP 原型通过 §9.4 验收后移除，不是现在删：原型之前 FUSE 是唯一已
-  实现的挂载形态，删早了等于没挂载可用。移除时连同设置页“挂载”专页里的
-  FUSE 开关一起下掉，只留 FP 开关。
+  已于 v0.73.9 移除（2026-12-23 用户下令一次删干净），设置页“挂载”
+  专页只留 FP 开关。本文其余 FUSE 对照为设计历史。
 - 本地文件夹不参与（它本身就在磁盘上，没有 FP domain 的意义）。
 - 用户 2026-11-27 定的“FUSE 先行、File Provider 以后”中的“以后”就是现在；
   “先行”的 FUSE 在 FP 接手后退役，不再安排真机验证。
@@ -401,17 +400,17 @@ Nextcloud/Dropbox 的做法也是保留。）
 ### 4.3 开关与存储（沿用 config map 先例）
 
 - **新键 `fp_enabled`，值 `"1"`/`"0"`，缺省 `"0"`（关）。**
-  存在 mount 的 config map 里，与 `proxy_ref` / `mount_enabled` /
+  存在 mount 的 config map 里，与 `proxy_ref` /
   `search_live` 同款做法（`internal/domain/mount.go` 的注释已写明该先例；
   加载时由 `internal/cache/mounts.go` 的 `ListMounts` 填充到 `domain.Mount`
   的内存字段，不新增 mounts 表列、不新增迁移）。
 - `domain.Mount` 加内存字段 `FPEnabled bool`（`json:"fpEnabled"`），
-  与 `MountEnabled` 同款。
+  （`MountEnabled` 已随 FUSE 移除）。
 - **新 Bind：** `SetFPEnabled(ctx, mountID, enabled)`（`internal/app/bind.go`，
-  与 `SetMountEnabled` 并列，`bind.go:644`）；`GetFPStatus()` 返回
+  `bind.go`）；`GetFPStatus()` 返回
   每 domain 的状态（在线 / 同步中 / 掉线 / 需重新授权 / 未开启）。
 - **开关位置：** 设置 → 挂载专页（`Settings.tsx` 已有 `'mount'` 专页），
-  每盘一行：FUSE 开关与 FP 开关并排（或上下两行），状态词保留。
+  每盘一行 FP 开关，状态词保留（FUSE 开关已移除）。
   主页面侧栏卡片不放 FP 开关（与 v0.26.0 把 FUSE 开关移出侧栏的决定一致：
   开关归设置页，侧栏只留状态词）。
 
@@ -1131,7 +1130,7 @@ Drive 也能做，但第一版第一个里程碑就要同时啃原生文档，�
 - Developer ID 签名与公证（用户 2026-12-17 定不开付费账号，§8.2；
   自签分发 + 手动放行是既定形态，§8.7）。
 - App Store 上架、检查更新接线。
-- FUSE 挂载的任何改动（第一版不动 `internal/mount`，见 §9.6 并存呈现）。
+- FUSE 挂载（已于 v0.73.9 整包移除）。
 
 ### 9.6 第一版发布口径
 
@@ -1153,11 +1152,8 @@ Drive 也能做，但第一版第一个里程碑就要同时啃原生文档，�
   中显示、删除本地副本、重置 FP 数据、桌面退出不能传的明示文案；
   其余各盘不显示 FP 开关（能力缺失隐藏，不置灰），只在专页顶部
   一句「其余网盘陆续支持」。
-- **FUSE 与 FP 并存呈现**：第一版两者都在设置页挂载专页，但分开
-  两组并标注：FP 组「Finder 挂载（OneDrive / Google Drive）」、
-  FUSE 组「旧版挂载（需要 macFUSE）」；同一盘不许双开（开 FP 时
-  若该盘 FUSE 开着，提示先关 FUSE，反之亦然），避免两个入口改
-  同一份文件互相打架。FUSE 移除时点见 §10.1/实施计划 §13.1。
+- **设置页呈现**：挂载专页只有 FP 组「Finder 挂载」；FUSE 组已随
+  v0.73.9 移除（见实施计划 §13.1）。
 - **官网功能表**：第一版发布时同步标注「Finder 挂载：OneDrive、
   Google Drive（Pro）」，其余各家不标；下载页与购买页提前告知
   Gatekeeper 放行步骤（§8.7，付款前告知）；本文只标注口径，
@@ -1303,21 +1299,20 @@ File Provider 以后只换表面（同一套核心 + 同一个缓存 + 同一套
 - `internal/storage/upload/session.go`：`Session`（RemoteID/RemoteKey/
   Provider/ExpiresAt/Fingerprint/Meta）与 `Store` 接口。
 - `internal/domain/mount.go`：Mount 全部字段；config map 先例
-  （`proxy_ref`/`mount_enabled`/`search_live`）。
+  （`proxy_ref`/`search_live`；`mount_enabled` 已随 FUSE 移除）。
 - `internal/domain/node.go`：Node 全部字段；StableID 的语义与 S3/本地的例外。
-- `internal/domain/caps.go`：Caps 全部字段；`SupportsMount` 仅 3 家。
+- `internal/domain/caps.go`：Caps 全部字段；`SupportsFileProvider` 仅 3 家。
 - `internal/cache/migrate.go`：55 个迁移（v1–v55，以 `migrate_test.go` 断言的
   `SchemaVersion() == 55` 为准；其中 v54 favorites、v55 recents 系 v0.32.0 新增）；全部表名。下一个迁移（`fp_items` /
   `fp_domains`）是 v56（同一迁移建两表）。
 - `internal/cache/nodes.go`：`nodes`/`idmap`/`cursors` 三张表的读写函数
   （`UpsertNodes/ListCached/SaveCursor/LoadCursor/PutIDMap/RefForPath`）。
 - `internal/cache/mounts.go`：`SaveMountAndSecret`、换凭证清游标、
-  `DeleteMount` 删游标、config map 填充 `MountEnabled`。
+  `DeleteMount` 删游标、config map 填充 `FPEnabled`。
 - `internal/app/mountload.go`：`buildPersistedMount` 的凭证解密与
   `storage.Config` 填充；`LoadMountsAsync`。
 - `internal/app/mounts.go:26`：`ProviderFor`（按 Mount 建实例的唯一入口）。
-- `internal/app/bind.go:636-682`：`GetMountStatus/SetMountEnabled/
-  GetMountCacheInfo/ClearMountCache/RetryMount`。
+- `internal/app/bind.go`：Finder 挂载开关 `GetFPStatus/SetFPEnabled`。
 - `internal/app/settings.go`：全部设置键与默认值。
 - `internal/app/events.go`：`EventBus` 与已有事件类型。
 - `internal/storage/oauth/token.go`：`TokenSource` 单飞 + 60 秒余量；
@@ -1327,11 +1322,7 @@ File Provider 以后只换表面（同一套核心 + 同一个缓存 + 同一套
 - `internal/sync/conflict.go`：冲突规则与 `ConflictCopyName`；
   `internal/sync/deletegate.go`：20 / 10% 阈值与“恰好等于不触发”。
 - `internal/sync/state.go`：`Baseline` 与 `BaselineStore`。
-- `internal/mount/mount.go`：`Service`/`Deps`/`dirListing`；
-  `internal/mount/watcher.go:39,48`：60 秒 / 5 分钟轮询；
-  `internal/mount/cache.go`：挂载缓存实现；
-  `internal/mount/driver.go`：驱动检测与错误分类；
-  `internal/mount/fs.go`：`volumeServer`/`volumeBackend` 抽象。
+- `internal/mount/`（FUSE 后端）：已于 v0.73.9 整包删除。
 - `cmd/desktop/main.go:144,151,171,186`：启动顺序。
 - `Makefile` + `mygo.json`：`make app` 流程、identifier、Go 1.27.3、mygo v0.10.0。
 - `frontend/src/pages/Settings.tsx:1112`：设置页已有 `'mount'` 专页。
@@ -1352,7 +1343,7 @@ File Provider 以后只换表面（同一套核心 + 同一个缓存 + 同一套
   FP 的代价（`~/Library/CloudStorage`、Time Machine 不备份、云端文件不进
   Spotlight、非真 POSIX 卷、元数据重负载慢）；Mountain Duck 双模式；
   ExpanDrive 从 MacFUSE 切 FP；Air Live Drive 一次性开关。
-- `docs/fuse-mount-design.md`（2026-11-27）：FUSE 的全部设计基线、
+- `docs/fuse-mount-design.md`（2026-11-27，v0.73.9 随 FUSE 移除删除）：FUSE 的全部设计基线、
   §3 的“只换表面”原话（本文档附录 A 已修正）、§11 的轮询规则、
   §14 的各家差异约束、§16 的删除语义。
 - `docs/cloud-sync-design.md`（2026-11-27）：凭证模型（只同步长效凭证、

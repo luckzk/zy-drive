@@ -1,6 +1,6 @@
-# Swift 壳阶段 1：205 方法逐页点验清单
+# Swift 壳阶段 1：198 方法逐页点验清单
 
-> 生成日期 2026-12-23，脚本化提取（只读分析，未改代码）。计划见 `docs/swift-shell-plan.md` 阶段 1：205 方法全量回归（反射分发单测枚举＋前端逐页点验），验收「前端每页功能与 mygo 版一致，清单逐项过」。
+> 生成日期 2026-12-23，脚本化提取（只读分析，未改代码）。计划见 `docs/swift-shell-plan.md` 阶段 1：198 方法全量回归（反射分发单测枚举＋前端逐页点验），验收「前端每页功能与 mygo 版一致，清单逐项过」。
 
 ## 提取方法与口径
 
@@ -8,19 +8,19 @@
 - 生成客户端：`frontend/src/mygo.ts` 中 `bind<...>("DesktopService.X", ...)` 条目。
 - api 封装：`frontend/src/api/client.ts` 的 `api` 对象逐键解析其调用的 `DesktopService.*`（`api.xxx -> DesktopService.Yyy`）。
 - 前端实际调用：`frontend/src/**`（除 `mygo.ts`、`api/client.ts`）中 `api.xxx(` 调用点，含跨行 `api\n .xxx()` 写法；注释已剔除。前端无绕过 api 层直调 `DesktopService.*` 的代码（仅注释提及）。
-- 同一方法在多页出现时每页各列一行（逐页点验）；附录 A 给 205 方法全量索引去重。
+- 同一方法在多页出现时每页各列一行（逐页点验）；附录 A 给 198 方法全量索引去重。
 - 分类：只读＝不改本地/远端/会话状态（联网读、铸短期链、读文件内容仍记只读，但在验证方式里降级）；写＝改状态；特殊通道＝原生对话框/系统打开/退出握手。
-- 验证方式：形状单测＝反射分发枚举签名形状（全部 205 方法基线）；安全只读探针＝无副作用且无参或参数可由前置只读结果构造，可自动跑；需用户点验＝只读但联网较重/铸链/读内容/含 secret/原生通道；写操作（阶段 3 补强）＝隔离环境契约测试真跑成功路径或错误形状，真实成功路径仍需用户点验的在「阶段 3」节逐条给步骤。
+- 验证方式：形状单测＝反射分发枚举签名形状（全部 198 方法基线）；安全只读探针＝无副作用且无参或参数可由前置只读结果构造，可自动跑；需用户点验＝只读但联网较重/铸链/读内容/含 secret/原生通道；写操作（阶段 3 补强）＝隔离环境契约测试真跑成功路径或错误形状，真实成功路径仍需用户点验的在「阶段 3」节逐条给步骤。
 
 ## 覆盖汇总
 
-- DesktopService 方法（Go）：**205**；mygo.ts 客户端条目：**205**；差集：Go 有 mygo 无 **0**，mygo 有 Go 无 **0**（同名同形，参数个数逐一一致）。
-- api 封装键：**204** 个，其中 `api.health` 走 HTTP `/api/health`、不对应 DesktopService；其余 203 键各映射恰好 1 个 DesktopService 方法，覆盖 **203** 个方法。
-- 无 api 封装的 DesktopService 方法：**2** 个——`CancelMount`、`CleanupIncompleteUploads`（前端无从调用，Swift 壳只需形状单测覆盖）。
-- 前端实际调用：api 键 **198** 个、调用点 **290** 处，对应 DesktopService 方法 **198 / 205**。
-- 前端未用方法：**7** 个（见下「未被前端调用」节逐行列）。其中有 api 封装但从未调用 5 个 api 键（`api.deletePolicyForJob`、`api.exportAgentTaskBundle`、`api.pushTaskBundleToAgent`、`api.retryMount`、`api.runSync`），加无封装 2 个。
-- 分类分布：只读 71、写 127、特殊通道 7。安全只读探针 53 个（见下节清单）。
-- 写操作自动化（阶段 3，2026-12-23）：写 127 中 **79 成功路径隔离真跑**（临时目录本地盘/假凭证/mock Agent·S3·OAuth，`internal/coreserver/write_contract_test.go`）、**46 仅错误形状真跑**（本地拒绝发生在联网/真实副作用之前）、**2 完全用户点验**（`BeginCloud189QRCode` 直连天翼登录服务、`ResetFPData` 启 FP runtime/helper）。自动化覆盖口径＝RPC 契约形状 125/127；46＋2＝**48 个方法的真实成功路径仍需用户点验**，步骤见「阶段 3」节。79 个成功真跑不证明真实云端/真实凭证/真实 Agent 行为，那部分仍以逐页清单为准。
+- DesktopService 方法（Go）：**198**；mygo.ts 客户端条目：**198**；差集：Go 有 mygo 无 **0**，mygo 有 Go 无 **0**（同名同形，参数个数逐一一致）。
+- api 封装键：**198** 个，其中 `api.health` 走 HTTP `/api/health`、不对应 DesktopService；其余 197 键各映射恰好 1 个 DesktopService 方法，覆盖 **197** 个方法。
+- 无 api 封装的 DesktopService 方法：**1** 个——`CleanupIncompleteUploads`（前端无从调用，Swift 壳只需形状单测覆盖）。
+- 前端实际调用：api 键 **193** 个、调用点 **283** 处，对应 DesktopService 方法 **193 / 198**。
+- 前端未用方法：**5** 个（见下「未被前端调用」节逐行列）。其中有 api 封装但从未调用 4 个 api 键（`api.deletePolicyForJob`、`api.exportAgentTaskBundle`、`api.pushTaskBundleToAgent`、`api.runSync`），加无封装 1 个。
+- 分类分布：只读 69、写 122、特殊通道 7。安全只读探针 51 个（见下节清单）。
+- 写操作自动化（阶段 3，2026-12-23）：写 122 中 **75 成功路径隔离真跑**（临时目录本地盘/假凭证/mock Agent·S3·OAuth，`internal/coreserver/write_contract_test.go`）、**45 仅错误形状真跑**（本地拒绝发生在联网/真实副作用之前）、**2 完全用户点验**（`BeginCloud189QRCode` 直连天翼登录服务、`ResetFPData` 启 FP runtime/helper）。自动化覆盖口径＝RPC 契约形状 120/122；45＋2＝**47 个方法的真实成功路径仍需用户点验**，步骤见「阶段 3」节。75 个成功真跑不证明真实云端/真实凭证/真实 Agent 行为，那部分仍以逐页清单为准。
 
 ## 安全只读探针清单（可自动跑）
 
@@ -47,9 +47,7 @@
 | ☑ | `GetFPStatus` | `api.getFPStatus` | 无参 |
 | ☑ | `GetJobRunDetail` | `api.getJobRunDetail` | jobID+runID←ListJobRuns 首项（无 run 跳过） |
 | ☑ | `GetLastActiveMount` | `api.getLastActiveMount` | 无参 |
-| ☑ | `GetMountCacheInfo` | `api.getMountCacheInfo` | 无参 |
-| ☑ | `GetMountExitState` | `api.getMountExitState` | 无参 |
-| ☑ | `GetMountStatus` | `api.getMountStatus` | 无参 |
+| ☑ | `GetExitSummary` | `api.getExitSummary` | 无参 |
 | ☑ | `GetOpenAtLogin` | `api.getOpenAtLogin` | 无参（特殊通道，只读） |
 | ☑ | `GetSettings` | `api.getSettings` | 无参 |
 | ☑ | `GetSystemProxy` | `api.getSystemProxy` | 无参 |
@@ -90,7 +88,7 @@
 
 ## 阶段 3：写操作用户点验步骤（48 个真实成功路径）
 
-> 口径：写 127 中 79 个成功路径已在隔离环境真跑（临时目录本地盘、假凭证、mock Agent/S3/OAuth，见 `internal/coreserver/write_contract_test.go` 的 `TestWriteSuccessChain`），46 个只真跑了错误形状（`TestWriteErrorShapes`：本地拒绝发生在联网/真实副作用之前），2 个完全没自动跑。下面 48 条＝46＋2 的**真实成功路径**点验步骤，按页分组；每条给前置条件、操作、预期结果。79 个隔离真跑证明的是 RPC 形状与本地逻辑，真实云盘/真实凭证/真实 Agent 的行为仍以逐页清单点验为准，不在此重复。
+> 口径：写 122 中 75 个成功路径已在隔离环境真跑（临时目录本地盘、假凭证、mock Agent/S3/OAuth，见 `internal/coreserver/write_contract_test.go` 的 `TestWriteSuccessChain`），45 个只真跑了错误形状（`TestWriteErrorShapes`：本地拒绝发生在联网/真实副作用之前），2 个完全没自动跑。下面 47 条＝45＋2 的**真实成功路径**点验步骤，按页分组；每条给前置条件、操作、预期结果。75 个隔离真跑证明的是 RPC 形状与本地逻辑，真实云盘/真实凭证/真实 Agent 的行为仍以逐页清单点验为准，不在此重复。
 > 安全：涉及删除/清空/重置的一律用可丢弃的测试文件、测试任务；更新 Agent 前先确认无同步在跑。
 
 ### 2. 文件浏览（网盘页）
@@ -178,7 +176,6 @@
 | 方法 | 前置条件 | 操作 | 预期结果 |
 |---|---|---|---|
 | ☐ `CleanupIncompleteUploads` | 前端无入口（无 api 封装） | 无前台操作可走 | 现阶段记「无入口，跳过」；将来接入口时用有未完成分片上传的测试盘验清理计数 |
-| ☐ `RetryMount` | 前端无入口（api 封装未被调用）；FUSE 挂载已按产品决定不用 | 无前台操作可走 | 现阶段记「无入口，跳过」；Finder 挂载走 `SetFPEnabled` 那条 |
 
 ## 逐页点验
 
@@ -191,10 +188,8 @@
 | ☐ | `AddCloud189FamilyMount` | `api.addCloud189FamilyMount` | `components/Sidebar.tsx`:1432 | 2（sourceMountID, familyID） | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `AgentStatus` | `api.agentStatus` | `App.tsx`:425 | 0 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `ConfirmExit` | `api.confirmExit` | `App.tsx`:309 | 1（quit） | 特殊通道 | 形状单测＋需用户点验（原生通道） |
-| ☐ | `FlushMountDirty` | `api.flushMountDirty` | `App.tsx`:330 | 0 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `GetLastActiveMount` | `api.getLastActiveMount` | `App.tsx`:516 | 0 | 只读 | 形状单测＋安全只读探针 |
-| ☐ | `GetMountExitState` | `api.getMountExitState` | `App.tsx`:279,334 | 0 | 只读 | 形状单测＋安全只读探针 |
-| ☐ | `GetMountStatus` | `api.getMountStatus` | `App.tsx`:131 | 0 | 只读 | 形状单测＋安全只读探针 |
+| ☐ | `GetExitSummary` | `api.getExitSummary` | `App.tsx` | 0 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetSettings` | `api.getSettings` | `App.tsx`:500 | 0 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `ListAgents` | `api.listAgents` | `App.tsx`:424 | 0 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `ListCloud189Families` | `api.listCloud189Families` | `components/Sidebar.tsx`:1471 | 1（sourceMountID） | 只读 | 形状单测＋安全只读探针 |
@@ -419,17 +414,13 @@
 | ☐ | DesktopService 方法 | api 封装 | 调用文件:行 | 参数个数（名） | 分类 | 验证方式 |
 |---|---|---|---|---|---|---|
 | ☐ | `ClearFPCache` | `api.clearFPCache` | `pages/Settings.tsx`:560 | 1（mountID） | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
-| ☐ | `ClearMountCache` | `api.clearMountCache` | `pages/Settings.tsx`:588 | 0 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `DeleteFPLocalCopies` | `api.deleteFPLocalCopies` | `pages/Settings.tsx`:556 | 1（mountID） | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `GetFPHelperStatus` | `api.getFPHelperStatus` | `pages/Settings.tsx`:505 | 0 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetFPStatus` | `api.getFPStatus` | `pages/Settings.tsx`:500 | 0 | 只读 | 形状单测＋安全只读探针 |
-| ☐ | `GetMountCacheInfo` | `api.getMountCacheInfo` | `pages/Settings.tsx`:576 | 0 | 只读 | 形状单测＋安全只读探针 |
-| ☐ | `GetMountStatus` | `api.getMountStatus` | `pages/Settings.tsx`:448 | 0 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `ResetFPData` | `api.resetFPData` | `pages/Settings.tsx`:564 | 0 | 写 | 形状单测；用户点验（见阶段 3 节） |
 | ☐ | `RevealFPDomainInFinder` | `api.revealFPDomainInFinder` | `pages/Settings.tsx`:554 | 1（mountID） | 特殊通道 | 形状单测＋需用户点验（原生通道） |
 | ☐ | `SetFPEnabled` | `api.setFPEnabled` | `pages/Settings.tsx`:536 | 2（mountID, enabled） | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `SetFPHelperEnabled` | `api.setFPHelperEnabled` | `pages/Settings.tsx`:514 | 1（enabled） | 写 | 形状单测＋写契约成功（隔离环境真跑） |
-| ☐ | `SetMountEnabled` | `api.setMountEnabled` | `pages/Settings.tsx`:475 | 2（mountID, enabled） | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 
 ### 7.10 设置·Agent
 
@@ -623,12 +614,10 @@
 
 | ☐ | DesktopService 方法 | api 封装 | 调用文件:行 | 参数个数（名） | 分类 | 验证方式 |
 |---|---|---|---|---|---|---|
-| ☐ | `CancelMount` | —（无 api 封装） | — | 0 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `CleanupIncompleteUploads` | —（无 api 封装） | — | 2（mountID, olderThanDays） | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `DeletePolicyForJob` | `api.deletePolicyForJob` | — | 1（job） | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `ExportAgentTaskBundle` | `api.exportAgentTaskBundle` | — | 3（agentID, jobID, passphrase） | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `PushTaskBundleToAgent` | `api.pushTaskBundleToAgent` | — | 1（jobID） | 写 | 形状单测＋写契约成功（隔离环境真跑） |
-| ☐ | `RetryMount` | `api.retryMount` | — | 1（mountID） | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `RunSync` | `api.runSync` | — | 2（job, plan） | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 
 ## 特殊通道单列
@@ -647,8 +636,7 @@
 
 ### 退出握手与挂载脏数据
 
-- ☐ `GetMountExitState`（`api.getMountExitState`，0 参，只读）：调用点 `App.tsx`:279,334。只读，可安全探针；点验退出对话框计数与真实脏文件一致。
-- ☐ `FlushMountDirty`（`api.flushMountDirty`，0 参，写）：调用点 `App.tsx`:330。写（30 秒限时上传脏文件），不自动跑；点验「不退出继续等待」路径。
+- ☐ `GetExitSummary`（`api.getExitSummary`，0 参，只读）：调用点 `App.tsx`。只读，可安全探针；点验退出对话框计数与在跑同步/传输一致。
 - ☐ `ConfirmExit`（`api.confirmExit`，1 参，特殊通道）：调用点 `App.tsx`:309。特殊通道；点验 quit=true/false 两条路、关窗隐藏不退与托盘退出不绕过握手。
 - ☐ 退出请求事件本身（mygo 事件 `zydrive:exit-request`，App.tsx 监听）：Swift 壳关窗/托盘退出须经 SSE 桥发出同名事件，前端 ExitDialog 才能弹出。
 
@@ -685,7 +673,7 @@
   - ☐ 复制：`components/InspectorInfo.tsx`:253、`components/InspectorInfo.tsx`:318、`components/InspectorInfo.tsx`:331、`components/PreviewOverlay.tsx`:307、`components/VaultDialogs.tsx`:71、`components/file-browser/dialogs.tsx`:291、`pages/ImageHost.tsx`:258、`pages/ImageHost.tsx`:291、`pages/Settings.tsx`:250、`pages/Shares.tsx`:113（分享链、图床链、预签名链、恢复码、brew 命令等复制后能粘到外部应用）。
   - ☐ 粘贴：图床页 Ctrl+V 粘贴剪贴板图片上传（`pages/ImageHost.tsx` paste 事件读 `clipboardData.files`）；文本输入框粘贴不被拦截。
 
-## 附录 A：205 方法全量索引
+## 附录 A：198 方法全量索引
 
 | ☐ | DesktopService 方法 | api 封装 | 前端调用点数 | 分类 | 验证方式 |
 |---|---|---|---|---|---|
@@ -715,7 +703,6 @@
 | ☐ | `BrowseCached` | `api.browseCached` | 2 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `BuiltinOAuthClientID` | `api.builtinOAuthClientID` | 1 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `CancelCloud189QRCode` | `api.cancelCloud189QRCode` | 2 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
-| ☐ | `CancelMount` | — | 0 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `CancelOAuth` | `api.cancelOAuth` | 3 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `CancelTransfer` | `api.cancelTransfer` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `ChangeVaultPassphrase` | `api.changeVaultPassphrase` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
@@ -725,7 +712,6 @@
 | ☐ | `CleanupInvalidFavorites` | `api.cleanupInvalidFavorites` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `CleanupInvalidRecents` | `api.cleanupInvalidRecents` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `ClearFPCache` | `api.clearFPCache` | 1 | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
-| ☐ | `ClearMountCache` | `api.clearMountCache` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `ClearPreviewCache` | `api.clearPreviewCache` | 2 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `ConfirmExit` | `api.confirmExit` | 1 | 特殊通道 | 形状单测＋需用户点验（原生通道） |
 | ☐ | `ControlSyncJob` | `api.controlSyncJob` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
@@ -747,16 +733,13 @@
 | ☐ | `ExportAgentBundle` | `api.exportAgentBundle` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `ExportAgentTaskBundle` | `api.exportAgentTaskBundle` | 0 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `Favorite` | `api.favorite` | 2 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
-| ☐ | `FlushMountDirty` | `api.flushMountDirty` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `GetBrowseState` | `api.getBrowseState` | 2 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetCustomOAuthApp` | `api.getCustomOAuthApp` | 2 | 只读 | 形状单测＋需用户点验（只读但联网/铸链/读内容/含 secret，不自动探针） |
 | ☐ | `GetFPHelperStatus` | `api.getFPHelperStatus` | 1 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetFPStatus` | `api.getFPStatus` | 1 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetJobRunDetail` | `api.getJobRunDetail` | 2 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetLastActiveMount` | `api.getLastActiveMount` | 1 | 只读 | 形状单测＋安全只读探针 |
-| ☐ | `GetMountCacheInfo` | `api.getMountCacheInfo` | 1 | 只读 | 形状单测＋安全只读探针 |
-| ☐ | `GetMountExitState` | `api.getMountExitState` | 2 | 只读 | 形状单测＋安全只读探针 |
-| ☐ | `GetMountStatus` | `api.getMountStatus` | 2 | 只读 | 形状单测＋安全只读探针 |
+| ☐ | `GetExitSummary` | `api.getExitSummary` | 2 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetOpenAtLogin` | `api.getOpenAtLogin` | 1 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetSettings` | `api.getSettings` | 7 | 只读 | 形状单测＋安全只读探针 |
 | ☐ | `GetSystemProxy` | `api.getSystemProxy` | 1 | 只读 | 形状单测＋安全只读探针 |
@@ -846,7 +829,6 @@
 | ☐ | `RestoreTrash` | `api.restoreTrash` | 1 | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `RestoreVersion` | `api.restoreVersion` | 1 | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `RetryFailedTransfers` | `api.retryFailedTransfers` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
-| ☐ | `RetryMount` | `api.retryMount` | 0 | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `RetryTransfer` | `api.retryTransfer` | 2 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `RevealFPDomainInFinder` | `api.revealFPDomainInFinder` | 1 | 特殊通道 | 形状单测＋需用户点验（原生通道） |
 | ☐ | `RevealInFinder` | `api.revealInFinder` | 3 | 特殊通道 | 形状单测＋需用户点验（原生通道） |
@@ -867,7 +849,6 @@
 | ☐ | `SetFPEnabled` | `api.setFPEnabled` | 1 | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `SetFPHelperEnabled` | `api.setFPHelperEnabled` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `SetLastActiveMount` | `api.setLastActiveMount` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
-| ☐ | `SetMountEnabled` | `api.setMountEnabled` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `SetMountSearchLive` | `api.setMountSearchLive` | 1 | 写 | 形状单测＋写契约成功（隔离环境真跑） |
 | ☐ | `SetOpenAtLogin` | `api.setOpenAtLogin` | 1 | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
 | ☐ | `ShareLink` | `api.shareLink` | 1 | 写 | 形状单测＋写契约错误形状；成功路径用户点验（见阶段 3 节） |
@@ -933,7 +914,6 @@
 - `api.cleanupInvalidFavorites` -> `DesktopService.CleanupInvalidFavorites`（client.ts:322）
 - `api.cleanupInvalidRecents` -> `DesktopService.CleanupInvalidRecents`（client.ts:330）
 - `api.clearFPCache` -> `DesktopService.ClearFPCache`（client.ts:564）
-- `api.clearMountCache` -> `DesktopService.ClearMountCache`（client.ts:576）
 - `api.clearPreviewCache` -> `DesktopService.ClearPreviewCache`（client.ts:483）
 - `api.confirmExit` -> `DesktopService.ConfirmExit`（client.ts:579）
 - `api.controlSyncJob` -> `DesktopService.ControlSyncJob`（client.ts:283）
@@ -955,16 +935,13 @@
 - `api.exportAgentBundle` -> `DesktopService.ExportAgentBundle`（client.ts:470）
 - `api.exportAgentTaskBundle` -> `DesktopService.ExportAgentTaskBundle`（client.ts:471）
 - `api.favorite` -> `DesktopService.Favorite`（client.ts:318）
-- `api.flushMountDirty` -> `DesktopService.FlushMountDirty`（client.ts:578）
 - `api.getBrowseState` -> `DesktopService.GetBrowseState`（client.ts:252）
 - `api.getCustomOAuthApp` -> `DesktopService.GetCustomOAuthApp`（client.ts:395）
 - `api.getFPHelperStatus` -> `DesktopService.GetFPHelperStatus`（client.ts:562）
 - `api.getFPStatus` -> `DesktopService.GetFPStatus`（client.ts:560）
 - `api.getJobRunDetail` -> `DesktopService.GetJobRunDetail`（client.ts:465）
 - `api.getLastActiveMount` -> `DesktopService.GetLastActiveMount`（client.ts:254）
-- `api.getMountCacheInfo` -> `DesktopService.GetMountCacheInfo`（client.ts:575）
-- `api.getMountExitState` -> `DesktopService.GetMountExitState`（client.ts:577）
-- `api.getMountStatus` -> `DesktopService.GetMountStatus`（client.ts:557）
+- `api.getExitSummary` -> `DesktopService.GetExitSummary`（client.ts:577）
 - `api.getOpenAtLogin` -> `DesktopService.GetOpenAtLogin`（client.ts:500）
 - `api.getSettings` -> `DesktopService.GetSettings`（client.ts:404）
 - `api.getSystemProxy` -> `DesktopService.GetSystemProxy`（client.ts:488）
@@ -1054,7 +1031,6 @@
 - `api.restoreTrash` -> `DesktopService.RestoreTrash`（client.ts:311）
 - `api.restoreVersion` -> `DesktopService.RestoreVersion`（client.ts:426）
 - `api.retryFailedTransfers` -> `DesktopService.RetryFailedTransfers`（client.ts:454）
-- `api.retryMount` -> `DesktopService.RetryMount`（client.ts:568）
 - `api.retryTransfer` -> `DesktopService.RetryTransfer`（client.ts:451）
 - `api.revealFPDomainInFinder` -> `DesktopService.RevealFPDomainInFinder`（client.ts:566）
 - `api.revealInFinder` -> `DesktopService.RevealInFinder`（client.ts:481）
@@ -1075,7 +1051,6 @@
 - `api.setFPEnabled` -> `DesktopService.SetFPEnabled`（client.ts:561）
 - `api.setFPHelperEnabled` -> `DesktopService.SetFPHelperEnabled`（client.ts:563）
 - `api.setLastActiveMount` -> `DesktopService.SetLastActiveMount`（client.ts:255）
-- `api.setMountEnabled` -> `DesktopService.SetMountEnabled`（client.ts:558）
 - `api.setMountSearchLive` -> `DesktopService.SetMountSearchLive`（client.ts:274）
 - `api.setOpenAtLogin` -> `DesktopService.SetOpenAtLogin`（client.ts:501）
 - `api.shareLink` -> `DesktopService.ShareLink`（client.ts:433）

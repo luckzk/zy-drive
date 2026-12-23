@@ -358,7 +358,6 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:       false,
 		SupportsStorageClass:     false,
 		SupportsPresignedURL:     false, // @microsoft.graph.downloadUrl is preview-internal via DirectURLer: short-lived, but Graph reports no expiry for it, so it cannot back the user-facing PresignedURL (which must show a real expiry)
-		SupportsMount:            true,  // v0.19.0, FUSE P0
 		SupportsFileProvider:     true,  // v0.73.0, FP 第一版（先行）
 		SupportsConditionalWrite: true,  // v0.73.0: eTag If-Match on PUT /content (真账号待验)
 		SupportsPreserveModTime:  true,  // v0.72.56: fileSystemInfo.lastModifiedDateTime (session item / PATCH after simple PUT); node() prefers it over the server lastModifiedDateTime

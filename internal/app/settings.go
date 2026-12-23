@@ -70,13 +70,6 @@ type Settings struct {
 	// main runs it after App.Run returns); default off.
 	PreviewCacheLimitMB     int  `json:"previewCacheLimitMB"`
 	PreviewCacheClearOnExit bool `json:"previewCacheClearOnExit"`
-	// Mount cache (Settings → 挂载， v0.19.0): the cap for the
-	// FUSE write-back cache (~/ZyDrive working set), in GB —
-	// one of 2 / 5 / 10 / 20, default 5. Stored as the
-	// "mount.cache_gb" key; the preview cache keeps its own
-	// MB-denominated key and directory — the two caches never
-	// share a limit, a table or a folder.
-	MountCacheLimitGB int `json:"mountCacheLimitGB"`
 	// Cross-mount live search (Settings → 搜索， v0.21.0,
 	// roadmap §21): the master switch for live (server-side)
 	// search across mounts. Off means every mount searches
@@ -120,7 +113,6 @@ func DefaultSettings() Settings {
 		ProxySOCKS5:              "",
 		PreviewCacheLimitMB:      previewCacheLimitDefaultMB,
 		PreviewCacheClearOnExit:  false,
-		MountCacheLimitGB:        5,
 		SearchCrossMountLive:     true,
 		MpvPath:                  "",
 		PlayerBuiltinOSC:         false,
@@ -216,14 +208,6 @@ func (a *App) GetSettings() (Settings, error) {
 	if v, ok := a.getSetting("preview.cache_clear_on_exit"); ok {
 		s.PreviewCacheClearOnExit = v == "1"
 	}
-	if v, ok := a.getSetting("mount.cache_gb"); ok {
-		if n, err := strconv.Atoi(v); err == nil {
-			switch n {
-			case 2, 5, 10, 20:
-				s.MountCacheLimitGB = n
-			}
-		}
-	}
 	if v, ok := a.getSetting("search.cross_mount_live"); ok {
 		s.SearchCrossMountLive = v == "1"
 	}
@@ -309,15 +293,6 @@ func (a *App) SaveSettings(s Settings) error {
 	default:
 		return fmt.Errorf("app: 预览缓存上限只能是 500 MB、1 GB、2 GB 或 5 GB")
 	}
-	switch s.MountCacheLimitGB {
-	case 0:
-		// An empty value (old clients, hand-built structs) is the
-		// default, not an error.
-		s.MountCacheLimitGB = 5
-	case 2, 5, 10, 20:
-	default:
-		return fmt.Errorf("app: 挂载缓存上限只能是 2 GB、5 GB、10 GB 或 20 GB")
-	}
 	// An empty mode (old clients, hand-built structs) is the
 	// system default, not an error.
 	if s.ProxyMode == "" {
@@ -371,7 +346,6 @@ func (a *App) SaveSettings(s Settings) error {
 		"proxy.http":                   s.ProxyHTTP,
 		"proxy.socks5":                 s.ProxySOCKS5,
 		"preview.cache_limit_mb":       strconv.Itoa(s.PreviewCacheLimitMB),
-		"mount.cache_gb":               strconv.Itoa(s.MountCacheLimitGB),
 		"preview.cache_clear_on_exit": func() string {
 			if s.PreviewCacheClearOnExit {
 				return "1"
@@ -417,10 +391,6 @@ func (a *App) SaveSettings(s Settings) error {
 		_ = pc.trimLocked(s.PreviewCacheLimitMB)
 		pc.mu.Unlock()
 	}
-	// And the mount cache (v0.19.0): same rule, own cap — a
-	// shrink trims to the new GB cap right away, dirty and open
-	// files are never evicted by the trim.
-	a.trimMountCacheBestEffort()
 	return nil
 }
 
@@ -608,7 +578,7 @@ func (a *App) PickFolders(ctx context.Context) ([]string, error) {
 	return a.pickFolders(ctx)
 }
 
-// --- Exit confirmation (mygo, v0.19.0) ---
+// --- Exit confirmation ---
 //
 // Same hook shape as the picker above: internal/app must not
 // import mygo, so cmd/desktop installs a hook that calls
@@ -644,21 +614,16 @@ func (a *App) ConfirmExit(quit bool) {
 }
 
 // ExitSummary aggregates everything an exit confirmation must
-// warn about: FUSE-mount dirty/open files (the page dialog's
-// scope) plus sync runs and transfers in flight on this process
-// (the Swift shell's native fallback alert, plan stage 2). Agent
-// runs are not counted: they keep running on the Agent.
+// warn about: sync runs and transfers in flight on this
+// process. Agent runs are not counted: they keep running on
+// the Agent.
 type ExitSummary struct {
-	DirtyCount      int   `json:"dirtyCount"`
-	DirtyBytes      int64 `json:"dirtyBytes"`
-	OpenFiles       int   `json:"openFiles"`
-	RunningSyncJobs int   `json:"runningSyncJobs"`
-	ActiveTransfers int   `json:"activeTransfers"`
+	RunningSyncJobs int `json:"runningSyncJobs"`
+	ActiveTransfers int `json:"activeTransfers"`
 }
 
 // ExitSummary reports the aggregate exit state.
 func (a *App) ExitSummary() ExitSummary {
-	ms := a.GetMountExitState()
 	a.runningMu.Lock()
 	jobs := len(a.runningJobs)
 	a.runningMu.Unlock()
@@ -671,8 +636,7 @@ func (a *App) ExitSummary() ExitSummary {
 		}
 	}
 	return ExitSummary{
-		DirtyCount: ms.DirtyCount, DirtyBytes: ms.DirtyBytes,
-		OpenFiles: ms.OpenFiles, RunningSyncJobs: jobs,
+		RunningSyncJobs: jobs,
 		ActiveTransfers: transfers,
 	}
 }

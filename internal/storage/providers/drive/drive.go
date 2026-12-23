@@ -312,7 +312,6 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
-		SupportsMount:           true, // v0.19.0, FUSE P0
 		SupportsFileProvider:    true, // v0.73.0, FP 第一版（紧随 OneDrive）
 		// No real upload precondition: files.update has no
 		// documented If-Match on headRevisionId, so FP upload

@@ -55,7 +55,6 @@ func main() {
 	frontendDir := flag.String("frontend-dir", "frontend/dist", "built frontend directory")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	noFP := flag.Bool("no-fp", false, "skip File Provider init (prototype against a copied config)")
-	noRestore := flag.Bool("no-mount-restore", false, "skip FUSE mount-switch restore (prototype)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("zydrive-core %s (protocol %s)\n", version.AppVersion, version.ProtocolVersion)
@@ -168,18 +167,6 @@ func main() {
 	// the server exists (plan §4.4, stage 2).
 
 	go application.LoadMountsAsync()
-	if err := application.InitMountService(); err != nil {
-		log.Printf("core: mount service: %v", err)
-	}
-	if !*noRestore {
-		go func() {
-			deadline := time.Now().Add(150 * time.Second)
-			for application.MountsLoading() && time.Now().Before(deadline) {
-				time.Sleep(500 * time.Millisecond)
-			}
-			application.RestoreMounts()
-		}()
-	}
 	if err := application.InitPreviewCache(); err != nil {
 		log.Printf("core: preview cache: %v", err)
 	}
@@ -248,9 +235,6 @@ func main() {
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
 	application.ShutdownPlayer()
-	if err := application.ShutdownMounts(); err != nil {
-		log.Printf("core: shutdown mounts: %v", err)
-	}
 	if err := application.ClearPreviewCacheOnExit(); err != nil {
 		log.Printf("core: clear preview cache on exit: %v", err)
 	}

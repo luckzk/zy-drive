@@ -207,7 +207,6 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:       false,
 		SupportsStorageClass:     false,
 		SupportsPresignedURL:     false,   // Dropbox uses temporary links instead
-		SupportsMount:            true,    // v0.19.0, FUSE P0
 		SupportsFileProvider:     true,    // v0.73.0 P1: Finder 挂载第三家（list_folder cursor + longpoll 变更、rev 条件写）
 		SupportsConditionalWrite: true,    // v0.73.0 P1: WriteMode.update{rev} + autorename:false + strict_conflict:true，rev 不符报错不覆盖
 		SupportsPreserveModTime:  true,    // v0.72.56: client_modified on upload / session-finish commit; node() reads it back as ModTime

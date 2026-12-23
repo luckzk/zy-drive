@@ -95,7 +95,7 @@ const searchAllTimeout = 120 * time.Second
 
 // searchLiveConfigKey is the per-mount live-search switch in the
 // mount's config map ("1"/"0", missing = on), stored like
-// mount_enabled — no new mounts-table column, no migration.
+// proxy_ref — no new mounts-table column, no migration.
 const searchLiveConfigKey = "search_live"
 
 // searchCall is one in-flight live query for a mount. Followers
@@ -513,7 +513,7 @@ func (a *App) mountSearchLive(mountID string) (bool, error) {
 
 // SetMountSearchLive flips one mount's live-search switch and
 // persists it in the mount's config map (key "search_live",
-// "1"/"0" — the mount_enabled precedent, no new column). A
+// "1"/"0" — the proxy_ref precedent, no new column). A
 // mount that was rate-limited this session stays rate-limited
 // until restart: flipping the switch back on must not resume
 // hammering a server that just throttled us.

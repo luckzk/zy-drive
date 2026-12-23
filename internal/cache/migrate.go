@@ -745,6 +745,11 @@ var migrations = []string{
 		cached_at TEXT NOT NULL,
 		PRIMARY KEY (domain_id, parent_id)
 	)`,
+	// v82 (v0.73.9, FUSE 挂载移除): the FUSE write-back cache
+	// manifest is gone with internal/mount; File Provider is
+	// the only mount form. The on-disk cache directory is left
+	// untouched (user data, not ours to delete).
+	`DROP TABLE IF EXISTS mount_cache`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

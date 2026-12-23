@@ -20,7 +20,6 @@ import (
 	"github.com/luckzk/zy-drive/internal/auth"
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
-	"github.com/luckzk/zy-drive/internal/mount"
 	"github.com/luckzk/zy-drive/internal/player"
 	"github.com/luckzk/zy-drive/internal/storage"
 	syncengine "github.com/luckzk/zy-drive/internal/sync"
@@ -213,12 +212,6 @@ type App struct {
 	ploopAddr   string
 	ploopServer *http.Server
 	ploopMu     sync.Mutex
-	// mountSvc is the FUSE volume service (v0.19.0): the
-	// ~/ZyDrive volume, per-mount switches, write-back cache
-	// and upload worker. Built lazily by mountService() so
-	// tests and the Agent (which never mounts) pay nothing.
-	mountSvc   *mount.Service
-	mountSvcMu sync.Mutex
 	// fp is the File Provider runtime (v0.73.0): fpapi server
 	// + change feed, built lazily by fpRuntime(). Guarded by
 	// fpMu. With the resident helper (2026-12-18) the runtime

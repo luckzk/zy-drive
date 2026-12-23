@@ -176,7 +176,7 @@ final class CoreProcess {
 
     func stop() {
         guard let p = process, p.isRunning else { return }
-        p.terminate() // SIGTERM: core flushes mounts/cache then exits
+        p.terminate() // SIGTERM: core shuts down gracefully then exits
         let deadline = Date().addingTimeInterval(10)
         while p.isRunning && Date() < deadline {
             Thread.sleep(forTimeInterval: 0.1)
@@ -683,8 +683,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     // MARK: Quit flow
     //
-    // Cmd+Q / tray quit -> ask the page first (existing dirty
-    // dialog via zydrive:exit-request; decision returns as
+    // Cmd+Q / tray quit -> ask the page first (exit dialog
+    // via zydrive:exit-request; decision returns as
     // shell:exit-decision through the bridge). If no decision
     // arrives in 5s (page dead / not loaded), fall back to a
     // native alert fed by /api/exit-state, which also covers
@@ -727,19 +727,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         quitWaitingDecision = false
         core.api("GET", "/api/exit-state") { [weak self] state in
             guard let self = self else { return }
-            let dirty = (state?["dirtyCount"] as? NSNumber)?.intValue ?? 0
-            let open = (state?["openFiles"] as? NSNumber)?.intValue ?? 0
             let jobs = (state?["runningSyncJobs"] as? NSNumber)?.intValue ?? 0
             let transfers = (state?["activeTransfers"] as? NSNumber)?.intValue ?? 0
-            if dirty == 0 && open == 0 && jobs == 0 && transfers == 0 {
+            if jobs == 0 && transfers == 0 {
                 self.forceQuit()
                 return
             }
             var lines: [String] = []
             if jobs > 0 { lines.append("有 \(jobs) 个同步任务正在运行，退出会中断（下次打开可续跑）。") }
             if transfers > 0 { lines.append("有 \(transfers) 个传输正在进行，退出会中断（已传部分保留）。") }
-            if dirty > 0 { lines.append("挂载盘有 \(dirty) 个文件还没上传完。") }
-            if open > 0 { lines.append("挂载盘有 \(open) 个文件正被打开。") }
             let alert = NSAlert()
             alert.messageText = "确定要退出 ZyDrive？"
             alert.informativeText = lines.joined(separator: "\n")
@@ -837,7 +833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         case "register", "rename":
             NSFileProviderManager.add(domain) { error in
                 if let error { fail("注册 domain 失败", error) }
-                else { shellLog("fp-domain \(cmd) ok"); reply([:]) }
+                else { shellLog("fp-domain \(cmd) ok name=\(displayName) id=\(domainID)"); reply([:]) }
             }
         case "remove":
             NSFileProviderManager.remove(domain, mode: .preserveDownloadedUserData) { _, error in

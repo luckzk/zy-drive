@@ -14,7 +14,7 @@ package coreserver
 // (BeginCloud189QRCode, ResetFPData) stay user point-verify
 // only — see docs/swift-shell-checklist.md.
 //
-// Coverage口径 (127 write methods in the checklist):
+// Coverage口径 (122 write methods in the checklist):
 //   - writeSuccessMethods: success result shape真跑 in isolation
 //   - writeErrorOnlyMethods: only the {"error": ...} shape真跑
 //     (local rejection: unsupported on a local mount, no player
@@ -56,7 +56,7 @@ var writeSuccessMethods = []string{
 	"AddMount", "RemoveMount", "MoveMount", "UpdateMountGroup",
 	"UpdateMountMeta", "UpdateMountProxy", "UpdateMountCredentials",
 	"UpdateMountRoot", "TestMount", "SetMountSearchLive",
-	"SetBrowseState", "SetLastActiveMount", "SetMountEnabled",
+	"SetBrowseState", "SetLastActiveMount",
 	"Mkdir", "RenameNode", "MoveNodes", "DeleteNodes",
 	"BatchCopy", "BatchDownload", "UploadFiles",
 	"Favorite", "Unfavorite", "CleanupInvalidFavorites",
@@ -77,8 +77,7 @@ var writeSuccessMethods = []string{
 	"ImportGPGKeyFile", "ImportGPGKeyText", "DeleteGPGKey",
 	"RenameGPGKey", "SetDefaultGPGKey", "UnlockGPGKey",
 	"LockGPGKey", "DecryptDownload", "DecryptLocalFile",
-	"ClearPreviewCache", "ClearMountCache", "CancelMount",
-	"FlushMountDirty", "SetFPHelperEnabled",
+	"ClearPreviewCache", "SetFPHelperEnabled",
 	"DeleteImageHostRecord", "PlayerVisualizerStop",
 }
 
@@ -96,7 +95,7 @@ var writeErrorOnlyMethods = []string{
 	"PlayerResume", "PlayerSeek", "PlayerSetAudioDevice",
 	"PlayerSetLoop", "PlayerSetMuted", "PlayerSetVolume",
 	"PlayerShuffle", "PlayerStop", "PlayerVisualizerStart",
-	"ResolveSyncConfirm", "RestoreVersion", "RetryMount",
+	"ResolveSyncConfirm", "RestoreVersion",
 	"RevokeImageHostRecord", "RevokeShare", "ShareLink",
 	"RunSync", "StartSync", "StartSyncIncremental",
 	"SetFPEnabled", "SetOpenAtLogin",
@@ -108,7 +107,7 @@ var writeUserOnlyMethods = []string{
 	"ResetFPData",         // starts the FP runtime/helper machinery
 }
 
-// The three lists must partition the checklist's 127 write
+// The three lists must partition the checklist's 122 write
 // methods exactly (appendix A, 分类=写).
 func TestWriteCoverageMatchesChecklist(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "swift-shell-checklist.md"))
@@ -126,8 +125,8 @@ func TestWriteCoverageMatchesChecklist(t *testing.T) {
 	for _, m := range re.FindAllStringSubmatch(text[start:end], -1) {
 		checklist[m[1]] = true
 	}
-	if len(checklist) != 127 {
-		t.Fatalf("checklist write methods = %d, want 127", len(checklist))
+	if len(checklist) != 122 {
+		t.Fatalf("checklist write methods = %d, want 122", len(checklist))
 	}
 	seen := map[string]string{}
 	for name, list := range map[string][]string{
@@ -388,8 +387,8 @@ func TestRPCProtocolShapes(t *testing.T) {
 		}
 	}
 	// Void success still carries "result": null.
-	if res := env.ok(t, "CancelMount"); res != nil {
-		t.Fatalf("CancelMount result = %v, want null", res)
+	if res := env.ok(t, "ConfirmExit", false); res != nil {
+		t.Fatalf("ConfirmExit result = %v, want null", res)
 	}
 }
 
@@ -453,7 +452,6 @@ func TestWriteSuccessChain(t *testing.T) {
 	env.ok(t, "SetLastActiveMount", local1)
 	env.ok(t, "TestMount", local1)
 	env.ok(t, "UpdateMountProxy", local1, "direct")
-	env.ok(t, "SetMountEnabled", local1, false)
 	env.ok(t, "UpdateMountCredentials", s3Mount, map[string]any{
 		"displayName": "fake-s3", "provider": "s3",
 		"endpoint": mockS3(t), "region": "us-east-1",
@@ -665,8 +663,6 @@ func TestWriteSuccessChain(t *testing.T) {
 	if _, has := clearPreview["freedBytes"]; !has {
 		t.Fatalf("ClearPreviewCache result = %v", clearPreview)
 	}
-	env.ok(t, "ClearMountCache")
-	env.ok(t, "FlushMountDirty")
 	env.ok(t, "SetFPHelperEnabled", true)
 	env.ok(t, "DeleteImageHostRecord", "no-such-record")
 	env.ok(t, "PlayerVisualizerStop")
@@ -797,7 +793,6 @@ func TestWriteErrorShapes(t *testing.T) {
 	env.errShape(t, "RevokeShare", local1, "a.txt")
 	env.errShape(t, "RevokeImageHostRecord", "no-such-record")
 	env.errShape(t, "RestoreVersion", local1, "a.txt", "v1")
-	env.errShape(t, "RetryMount", local1)
 	env.errShape(t, "SetFPEnabled", local1, true)
 	env.errShape(t, "SetOpenAtLogin", true)
 	env.errShape(t, "ResolveSyncConfirm", "no-such-job", "confirm")

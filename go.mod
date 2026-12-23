@@ -13,7 +13,6 @@ require (
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v0.10.0
 	github.com/fsnotify/fsnotify v1.9.0
-	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/t3rm1n4l/go-mega v0.0.0-20260717075258-c6acd6a5bd04
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.62.0

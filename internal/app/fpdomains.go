@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,6 +173,109 @@ func (a *App) fpRuntime() (*fpRuntime, error) {
 	return rt, nil
 }
 
+// fpDomainName is the Finder-sidebar name for one mount:
+// the mount's own display name, nothing else (2026-12-23
+// user feedback: sidebar entries must be tellable apart by
+// drive name, no ZyDrive prefix). "/" and ":" cannot appear
+// in a Finder location name, so they become "-".
+func fpDomainName(m *domain.Mount) string {
+	name := strings.TrimSpace(m.DisplayName)
+	name = strings.NewReplacer("/", "-", ":", "-").Replace(name)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = m.Provider.Label()
+	}
+	return name
+}
+
+// fpDesiredDisplayNames computes the sidebar name for every
+// registered (non-off) domain. Apple requires domain names
+// to be unique — a clash fails registration — so duplicate
+// mount names get a provider suffix first ("工作（OneDrive）"),
+// then a numeric suffix ("工作（OneDrive）2"). Ordering is by
+// domain creation time so the first-registered mount keeps
+// the plain name across restarts.
+func fpDesiredDisplayNames(domains []*cache.FPDomain, mounts map[string]*domain.Mount) map[string]string {
+	type entry struct {
+		mountID string
+		base    string
+		label   string
+		created time.Time
+	}
+	var entries []entry
+	for _, d := range domains {
+		if d.State == "off" {
+			continue
+		}
+		m := mounts[d.MountID]
+		if m == nil {
+			continue
+		}
+		entries = append(entries, entry{d.MountID, fpDomainName(m), m.Provider.Label(), d.CreatedAt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].created.Equal(entries[j].created) {
+			return entries[i].created.Before(entries[j].created)
+		}
+		return entries[i].mountID < entries[j].mountID
+	})
+	baseCount := map[string]int{}
+	for _, e := range entries {
+		baseCount[e.base]++
+	}
+	out := map[string]string{}
+	taken := map[string]bool{}
+	for _, e := range entries {
+		name := e.base
+		if baseCount[e.base] > 1 {
+			name = e.base + "（" + e.label + "）"
+		}
+		if taken[name] {
+			for n := 2; ; n++ {
+				cand := name + " " + strconv.Itoa(n)
+				if !taken[cand] {
+					name = cand
+					break
+				}
+			}
+		}
+		taken[name] = true
+		out[e.mountID] = name
+	}
+	return out
+}
+
+// syncFPDomainNames rewrites each domain row's DisplayName
+// to the desired sidebar name (mount renamed since the row
+// was created, duplicate names, pre-0.73.9 rows). The next
+// register/re-register add with the same domain identifier
+// updates the system-side name in place — no toggle needed.
+func (a *App) syncFPDomainNames(domains []*cache.FPDomain) {
+	mounts := map[string]*domain.Mount{}
+	for _, m := range a.ListMounts() {
+		mounts[m.ID] = m
+	}
+	desired := fpDesiredDisplayNames(domains, mounts)
+	for _, d := range domains {
+		name, ok := desired[d.MountID]
+		if !ok {
+			if m := mounts[d.MountID]; m != nil {
+				name = fpDomainName(m)
+			} else {
+				continue
+			}
+		}
+		if d.DisplayName != name {
+			d.DisplayName = name
+			if a.DB != nil {
+				if err := a.DB.UpsertFPDomain(d); err != nil {
+					log.Printf("fp: sync domain name %s: %v", d.DomainID, err)
+				}
+			}
+		}
+	}
+}
+
 func (a *App) fpMountInfo(mountID string) (fpapi.MountInfo, error) {
 	m, err := a.MountByID(mountID)
 	if err != nil {
@@ -208,6 +312,11 @@ func (a *App) InitFileProvider() error {
 	if !anyOn {
 		return nil
 	}
+	// Sidebar names follow the mounts' current display
+	// names (rename migration, 2026-12-23): sync the rows
+	// first so the re-register below carries the new name;
+	// re-adding the same identifier updates it in place.
+	a.syncFPDomainNames(domains)
 	if !a.fpHelperProc {
 		// Re-register on every desktop startup (idempotent
 		// add): after an app update/reinstall the system may
@@ -310,6 +419,9 @@ func (a *App) writeFPDescriptor(rt *fpRuntime) error {
 	if err != nil {
 		return err
 	}
+	// Root-item filename in Finder comes from the
+	// descriptor name; keep it in step with mount renames.
+	a.syncFPDomainNames(domains)
 	desc := fpDescriptor{
 		Protocol: fpapi.Protocol, Port: rt.server.Port(),
 		StagingDir: rt.stagingRoot,
@@ -525,9 +637,6 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 		if err := a.checkFPEnableAllowed(mountID); err != nil {
 			return err
 		}
-		if m.MountEnabled {
-			return fmt.Errorf("这个网盘已开启 FUSE 挂载，请先关闭 FUSE 挂载再开启 Finder 挂载")
-		}
 		if m.Status == domain.MountAuthExpired {
 			return fmt.Errorf("这个网盘的授权已过期，请先在设置 → 网盘里重新授权")
 		}
@@ -546,7 +655,33 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 			DisplayName: m.DisplayName, State: "off", Token: newFPToken(),
 		}
 	}
-	dom.DisplayName = m.DisplayName
+	dom.DisplayName = fpDomainName(m)
+	if enabled {
+		// Unique sidebar name across registered domains:
+		// compute with this mount counted as on, and sync
+		// the other rows too (a duplicate may need its
+		// suffix added/removed by this toggle).
+		if all, err := a.DB.ListFPDomains(); err == nil {
+			found := false
+			for _, d := range all {
+				if d.MountID == mountID {
+					d.State = "on"
+					found = true
+				}
+			}
+			if !found {
+				probe := *dom
+				probe.State = "on"
+				all = append(all, &probe)
+			}
+			a.syncFPDomainNames(all)
+			for _, d := range all {
+				if d.MountID == mountID {
+					dom.DisplayName = d.DisplayName
+				}
+			}
+		}
+	}
 	if dom.Token == "" {
 		dom.Token = newFPToken()
 	}
@@ -565,11 +700,16 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 		}
 		if err := a.runFPHelper(ctx, "register",
 			"--domain-id", dom.DomainID, "--display-name", dom.DisplayName); err != nil {
+			// Registration failed: the switch must fall back
+			// to off (2026-12-23 user screenshot: switch stayed
+			// green on failure), so clear the persisted flag
+			// too, not just the domain state.
 			dom.State = "error"
-			dom.LastError = err.Error()
+			dom.LastError = fpHumanErrorText(err.Error())
 			_ = a.DB.UpsertFPDomain(dom)
+			_ = a.saveFPEnabledFlag(mountID, false)
 			_ = a.fpAfterDomainChange(rt)
-			return err
+			return fmt.Errorf("%s", dom.LastError)
 		}
 		// Consumer offset starts at the log tail: no history
 		// replay on first enable (plan §6.3 step 4).
@@ -664,7 +804,7 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 				st.DomainID = dom.DomainID
 				st.State = dom.State
 				st.LastError = dom.LastError
-				st.Enabled = dom.State != "off"
+				st.Enabled = fpSwitchOn(dom.State)
 				if stats, err := a.DB.FPDirCacheStats(dom.DomainID); err == nil {
 					st.CacheDirs = stats.Dirs
 					st.CacheItems = stats.Items
@@ -697,6 +837,36 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 	return out
 }
 
+// fpSwitchOn is what the Settings switch shows: on only
+// when the domain is actually registered (or on its way).
+// An "error" domain is off — the user can flip it on again
+// to retry (2026-12-23: switch stayed green after a failed
+// enable because error counted as enabled).
+func fpSwitchOn(state string) bool {
+	switch state {
+	case "enabling", "on", "on_readonly", "system_disabled", "auth_expired":
+		return true
+	}
+	return false
+}
+
+// fpHumanErrorText translates raw system registration
+// errors into the action the user should take. Applied
+// both when storing LastError and when rendering old rows,
+// so an error recorded by an older build also reads as an
+// instruction after upgrade.
+func fpHumanErrorText(s string) string {
+	// App Translocation: launched from Downloads without
+	// being moved, macOS runs the app from a quarantined
+	// read-only path and File Provider refuses to register
+	// domains from there (user hit this 2026-12-23; moving
+	// the app into /Applications fixed it).
+	if strings.Contains(s, "cannot be used from this location") {
+		return "ZyDrive 现在的位置不能开启挂载：请先退出 ZyDrive，把 ZyDrive.app 移到「应用程序」文件夹，再从那里打开后重试"
+	}
+	return s
+}
+
 func fpStateText(state, lastError string) string {
 	switch state {
 	case "enabling":
@@ -706,14 +876,14 @@ func fpStateText(state, lastError string) string {
 	case "on_readonly":
 		return "已开启 · 只读（免费版前 3 个挂载可读写，升级 Pro 不限）"
 	case "system_disabled":
-		return "已注册，但系统里还没启用：" + fpEnableGuide()
+		return "已注册，还没启用：" + fpEnableGuide()
 	case "auth_expired":
 		return "授权已过期，文件暂时打不开"
 	case "daemon_offline":
 		return "ZyDrive 未运行，打开应用后恢复"
 	case "error":
 		if lastError != "" {
-			return "开启失败：" + lastError
+			return "开启失败：" + fpHumanErrorText(lastError)
 		}
 		return "开启失败"
 	default:
@@ -721,17 +891,18 @@ func fpStateText(state, lastError string) string {
 	}
 }
 
-// fpEnableGuide is the per-macOS-version path to enable the
-// provider in System Settings. The Login Items & Extensions
-// pane only exists on macOS 15+; Sonoma (14) keeps extension
-// toggles under Privacy & Security (verified by user
-// screenshot 2026-12-17: no extension area on the 14 login
-// items page).
+// fpEnableGuide: the main path is Finder itself — click
+// the drive in the sidebar under Locations and accept the
+// enable prompt (user-verified 2026-12-23). System Settings
+// stays as a one-line fallback; its pane differs by macOS
+// version (Login Items & Extensions is 15+; Sonoma 14 keeps
+// extension toggles under Privacy & Security, verified by
+// user screenshot 2026-12-17).
 func fpEnableGuide() string {
 	if macOSMajorVersion() >= 15 {
-		return "到「系统设置 → 通用 → 登录项与扩展 → File Provider」打开 ZyDrive 开关"
+		return "在 Finder 边栏「位置」里点这个网盘，按提示点「启用」即可（找不到时到「系统设置 → 通用 → 登录项与扩展 → File Provider」打开 ZyDrive 开关）"
 	}
-	return "到「系统设置 → 隐私与安全性 → 扩展 → File Provider」打开 ZyDrive，或在 Finder 设置「边栏 → 位置」勾选 ZyDrive"
+	return "在 Finder 边栏「位置」里点这个网盘，按提示点「启用」即可（找不到时到「系统设置 → 隐私与安全性 → 扩展 → File Provider」打开 ZyDrive）"
 }
 
 var macOSMajorOnce sync.Once

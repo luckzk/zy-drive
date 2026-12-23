@@ -123,8 +123,7 @@ func (a *App) LoadMountsAsync() {
 // stopped polling, leaving the sidebar short until a manual
 // refresh. mountsLoadDone is false until the first load
 // completes, so the answer is true until loading has really
-// finished. The RestoreMounts waiter in main shares the same
-// fix: it no longer risks exiting before the load starts.
+// finished.
 func (a *App) MountsLoading() bool {
 	a.mountsMu.RLock()
 	defer a.mountsMu.RUnlock()

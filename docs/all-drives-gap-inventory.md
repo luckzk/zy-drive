@@ -35,7 +35,7 @@
 | 缩略图 | ⚙️ | Thumber 在，无真账号验 |
 | 断点续传恢复分支 | ⚙️ | ResumableUploader 在（`resume.go`）；恢复分支全 mock |
 | 作同步源真跑 | ✕ 待做 | 从未真账号跑过（P0） |
-| FUSE 挂载 | ⚙️代码在/✕真机未验 | `internal/mount/` v0.19.0 已实现，仅 Drive/Dropbox/OneDrive；Mac 真机未验；且方向已改为 File Provider 替代 FUSE，FUSE 的 ❌ 可能永不再打勾 |
+| Finder 挂载 | ⚙️代码在 | File Provider 唯一挂载形态（OneDrive/Google Drive/Dropbox）；FUSE 已于 v0.73.9 移除 |
 | 原生文档恢复 | ✕ 明确做不了 | Google 原生文档类文件无字节，恢复不了（协议限制） |
 
 ### 2. Dropbox
@@ -63,7 +63,7 @@
 | 断点续传恢复分支 | ⚙️ | ResumableUploader 在；135 MB .dmg 上传 409 Stat-then-resume 恢复分支仅 mock |
 | 作同步源真跑 | ✕ 待做 | 认证 ✅ 是“2026-11-27 Agent 同步跑通”的目标侧证据，源侧读 ❌ 未跑（P0） |
 | 容量 | ✅ 但证据薄 | 2026-11-30 工作/学校账号 25 TB 单次日志所见，单一账号类型 |
-| FUSE 挂载 | 同 Drive | 代码在，Mac 未验，方向已转 FP |
+| Finder 挂载 | 同 Drive | File Provider，FUSE 已移除 |
 
 ### 4. S3/R2
 | 功能 | 状态 | 备注 |
@@ -114,7 +114,7 @@
 | 缩略图 | ✕ 待查 | Box/pCloud 缩略图 API 仍是“待查”未闭环 |
 | 断点续传恢复分支 | ⚙️ | ResumableUploader 在（会话 8 MiB，`box/resume.go:79`），恢复分支 mock |
 | 作同步源真跑 | ✕ 待做 | 从未跑过（P0） |
-| Delta | ⚙️ | DeltaSource 在，但同步引擎不用 Delta（消费方仅 `internal/mount/watcher.go:93`） |
+| Delta | ⚙️ | DeltaSource 在，同步引擎不用 Delta（消费方：持续同步监听 + Finder 挂载变更流） |
 
 ### 8. pCloud
 | 功能 | 状态 | 备注 |
@@ -194,7 +194,7 @@
 | 项 | 状态 | 来源 |
 |---|---|---|
 | WebDAV 客户端驱动＋Agent 上 WebDAV 服务 | ✕ 方向已定，0 行代码 | roadmap #16；全仓库 grep 0 命中 |
-| FUSE / File Provider | FUSE 代码在（v0.19.0，仅三盘），FP 仅设计稿；用户 2026-11-30 定 FP 替代 FUSE、不共存，FP 原型暂不做，先完善文档 | `docs/file-provider-architecture.md` 头注；FUSE-T 与 go-fuse v2.12.1 不兼容，只有 macFUSE 能走通 |
+| Finder 挂载（File Provider） | FP 已落地（三盘）；FUSE 已于 v0.73.9 移除，用户 2026-11-30 定 FP 替代 FUSE、不共存 | `docs/file-provider-architecture.md` |
 | 手机版 | ✕ 已搁置（用户 2026-11-27 定） | 只做查看/下载/上传，不加网盘；`docs/mobile-app.md:9` |
 | 云同步设计稿 | ✕ 搁置，仅文档 | `docs/cloud-sync-design.md`，无实现代码 |
 | Web 部署 | ✕ 暂缓 | 已确认可行，暂缓；无 `deploy/web` 代码 |
@@ -215,7 +215,7 @@
 | 缩略图 | 5 盘有 Thumber（Drive/Dropbox/OneDrive/Drime/189）；Box/pCloud 待查未闭环；MEGA/S3/本地无 |
 | 断点续传恢复分支 | 7 盘有 ResumableUploader（Drive/Dropbox/OneDrive/S3/Drime/Box/189）；**恢复分支全 mock**；pCloud 未接；MEGA 已验证不可行 |
 | 同步作源真跑 | 只跑通过 S3/R2、MEGA（部分）；Drive/Dropbox/OneDrive/Drime/Box/pCloud/189 从未真跑 |
-| FUSE/File Provider | FUSE 代码在仅三盘、Mac 未验；FP 仅设计稿，用户已定 FP 替代 FUSE、原型暂不做 |
+| Finder 挂载（File Provider） | FP 已落地三盘；FUSE 已移除（v0.73.9） |
 | 手机版 | 已搁置（2026-11-27），不重提议 |
 
 ---
@@ -244,5 +244,5 @@
 - **验证矩阵：**`~/workspace/zy-drive/docs/verification-matrix.md`（§1–§4，§2 统计经按盘重数复核：MEGA 9、S3/R2 8、本地 8、OneDrive 4、Drime 2、Dropbox 2、189 2、Drive 1、Box 0、pCloud 0，合计 36 一致）
 - **roadmap：**`~/workspace/zy-drive/docs/roadmap-next.md`（§2 #1–#22、§4 待拍板 6 项、附录 v0.9.0–v0.24.0）
 - **189 对标：**`~/workspace/zy-drive/docs/189-competitor-comparison.md`（2026-12-04 版，已部分过时，见 §五第 6 条）
-- **代码核对点：**`internal/storage/contracttest/contract.go:126`（8 项断言）；`internal/sync/run.go:322/337/342`（续传路由：`size > MinPartSize` 严格大于）；`internal/mount/uploader.go:316`（挂载写回不走续传）；`internal/storage/providers/*/` 各 `resume.go` 与 `var _ storage.RangedReader` 断言（10 盘全有）；`frontend/src/pages/Settings.tsx:15,2566`（检查更新未接线）；`frontend/src/lib/i18n.ts` 38 行（英文未做完）；`frontend/src/components/TransferDock.tsx:184`、`internal/sync/run.go:365`（实时速度已做，总量无代码）
+- **代码核对点：**`internal/storage/contracttest/contract.go:126`（8 项断言）；`internal/sync/run.go:322/337/342`（续传路由：`size > MinPartSize` 严格大于）；`internal/storage/providers/*/` 各 `resume.go` 与 `var _ storage.RangedReader` 断言（10 盘全有）；`frontend/src/pages/Settings.tsx:15,2566`（检查更新未接线）；`frontend/src/lib/i18n.ts` 38 行（英文未做完）；`frontend/src/components/TransferDock.tsx:184`、`internal/sync/run.go:365`（实时速度已做，总量无代码）
 - **未改动：**本轮只读盘点，未写实现代码、未改仓库任何文件。

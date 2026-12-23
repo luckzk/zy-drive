@@ -106,10 +106,12 @@ jobs:
       # 仓库里（PNG 二进制不进推送批次），checkout 后不存在，必须
       # 现场从 frontend/public/logo.svg 生成。尺寸口径与
       # scripts/visual-check/export-logo-png.mjs 一致：icon 1024x1024
-      # 白底满幅、云朵 640x452 居中（非正方形会被 mygo 拉进方形
-      # .icns 槽位压扁，2026-12-19 实测；透明底在 macOS 26 被
-      # 圆角方块补浅绿底并放大裁切，2026-12-22 实测，白底为
-      # 用户 2026-12-23 选定）；tray 64x64、彩色云朵 60x42 透明底
+      # 透明画布 + 白色圆角底板 824x824（边距 100、圆角 185，
+      # Apple 图标网格）、云朵 600x424 居中（非正方形会被拉进
+      # 方形 .icns 槽位压扁，2026-12-19 实测；macOS 不给 .icns
+      # 图稿套圆角遮罩，此前白底满幅在 macOS 26/14 的 Dock 里
+      # 都是直角白方块，2026-12-23 用户截图；白底为用户选定）；
+      # tray 64x64、彩色云朵 60x42 透明底
       # （不用模板图：v0.73.6 黑剪影模板在 macOS 26 菜单栏显示为
       # 白色实心矩形，2026-12-23 用户截图）。
       - name: 生成图标（logo.svg → icon.png / tray-icon.png）
@@ -117,18 +119,21 @@ jobs:
           set -euo pipefail
           brew install librsvg imagemagick
           mkdir -p resources
-          magick -background none -density 384 frontend/public/logo.svg \
-            -resize 640x452 -background white -gravity center \
-            -extent 1024x1024 -alpha remove -alpha off \
-            resources/icon.png
+          magick \( -size 1024x1024 xc:none -fill white \
+              -draw 'roundrectangle 100,100 923,923 185,185' \) \
+            \( -background none -density 384 frontend/public/logo.svg \
+              -resize 600x424 -gravity center -extent 1024x1024 \) \
+            -composite resources/icon.png
           magick -background none -density 384 frontend/public/logo.svg \
             -resize 60x42 -gravity center -extent 64x64 \
             resources/tray-icon.png
-          # 底色校验：icon 四角须白底不透明，tray 角须透明、
-          # 云朵中心须彩色（绿通道高于红通道）不透明。
-          icon_corner="$(magick resources/icon.png -format '%[fx:p{0,0}.r],%[fx:p{0,0}.g],%[fx:p{0,0}.b]' info:)"
-          echo "icon corner rgb: $icon_corner"
-          [ "$icon_corner" = "1,1,1" ] || { echo "icon.png 不是白底满幅"; exit 1; }
+          # 底板校验：icon 四角须透明（圆角外）、底板上边中点须
+          # 白底不透明；tray 角须透明、云朵中心须彩色不透明。
+          icon_corner_a="$(magick resources/icon.png -format '%[fx:p{0,0}.a]' info:)"
+          icon_plate="$(magick resources/icon.png -format '%[fx:p{512,120}.r],%[fx:p{512,120}.g],%[fx:p{512,120}.b],%[fx:p{512,120}.a]' info:)"
+          echo "icon corner alpha: $icon_corner_a plate rgba: $icon_plate"
+          [ "$icon_corner_a" = "0" ] || { echo "icon.png 四角不透明，Dock 里会是直角方块"; exit 1; }
+          [ "$icon_plate" = "1,1,1,1" ] || { echo "icon.png 底板不是白色圆角底板"; exit 1; }
           tray_corner_a="$(magick resources/tray-icon.png -format '%[fx:p{0,0}.a]' info:)"
           tray_center="$(magick resources/tray-icon.png -format '%[fx:p{32,32}.g>p{32,32}.r],%[fx:p{32,32}.a]' info:)"
           echo "tray corner alpha: $tray_corner_a center g>r,a: $tray_center"

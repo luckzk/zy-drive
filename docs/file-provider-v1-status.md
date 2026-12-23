@@ -16,7 +16,7 @@
 | WP-05 fpapi | `internal/fpapi` 全接口：health/domains/root/children/item/changes/download/upload/mkdir/rename/delete/thumbnail/refresh/tasks/ack；鉴权、分页 token、任务模型+幂等、暂存登记与路径校验、并发上限、错误码表。mock provider 契约测试覆盖枚举/下载/上传/冲突副本/改名保 ID/删除墓碑/同名拒绝/原生只读/Pro 过期只读/路径穿越 |
 | WP-06/07/08 Swift | `ZyDriveFileProvider/` 扩展+小助手。**2026-12-17 已在用户 Mac 用 swiftc 编译通过**（CLT Swift 6.0.3/SDK 15.2，arm64/macOS 14；appex 组装+ad-hoc 签名 verify 过），编译期 API 修正 6 处见该目录 README；未真机运行，M0 未做 |
 | WP-09 打包 | `scripts/package-macos.sh`（自签、内层先签、zip+sha256）、`scripts/make-signing-cert.sh`、`scripts/install-macos.sh`（脚本安装主路径）、`docs/macos-install.md`；Makefile 加 `package`/`package-adhoc`，`make app` 不变 |
-| WP-10 设置页 | 设置→挂载页新增「Finder 挂载（Pro）」组：OneDrive/Google Drive 每盘开关+状态词+Pro 标记、共享盘不做文案、Gatekeeper 放行提示、在 Finder 中显示、删除本地副本、重置 FP 数据；FUSE 组并存、同盘双开后端拦截 |
+| WP-10 设置页 | 设置→挂载页新增「Finder 挂载（Pro）」组：OneDrive/Google Drive 每盘开关+状态词+Pro 标记、共享盘不做文案、Gatekeeper 放行提示、在 Finder 中显示、删除本地副本、重置 FP 数据；FUSE 组并存、同盘双开后端拦截（FUSE 已于 v0.73.9 移除） |
 | WP-11 OneDrive | delta 发现器接线、懒枚举、暂存下载/上传、eTag 解析（itemFields 加 eTag/cTag）、`UploadConditional`（PUT If-Match，≤4MiB；大文件回退 Stat+sha1）、路径 400/非法字符/保留名校验 |
 | WP-12 Google Drive | changes 发现器接线、ID 映射+同名共存后缀、原生文档只读物化（导出名带扩展名、保存报 read_only_native）、新建同名拒绝、headRevisionId 解析、条件写无真实前置条件→Stat+md5 兜底（Caps 如实声明 false）、403 限额映射 rate_limited |
 | WP-13 Token 写回 | `oauth.TokenSource.SetOnRefreshed` + `storage.Config.OnTokenRefreshed`；OneDrive/Google Drive/Dropbox/Box/Drime 驱动接线；桌面与 Agent 共用 `mountRuntime` 写回加密 secret（失败不丢旧 token、只记日志） |
@@ -113,7 +113,7 @@ Pro 接线：公开仓库只有接口（`internal/app/progate.go` 的
 `app.db.pre-fp-test`）；OneDrive 用 sp@sdyun、Google Drive
 hub@inc.mba。开挂载无 GUI 入口，种子 fp_domains state=on
 后重启走 InitFileProvider 注册（与 GUI 开关的差别：未走
-SetFPEnabled 的 Pro/FUSE/授权前置检查，fp_enabled 标志未写）。
+SetFPEnabled 的 Pro/授权前置检查（当时含 FUSE 双开拦截，v0.73.9 已删），fp_enabled 标志未写）。
 两 domain 均已注册但 **user-disabled**（系统设置 File
 Provider 开关未开，待用户 GUI 打开）；CloudStorage 只有官方
 OneDrive 的「OneDrive-个人」，与 ZyDrive domain 共存无冲突

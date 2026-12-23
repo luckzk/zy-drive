@@ -292,7 +292,7 @@ func (s *Service) uploadPlain(ctx context.Context, p storage.Provider, ref, loca
 
 // uploadConflictCopy uploads under "name (conflict copy from
 // this Mac <date>).ext" — the same format as
-// internal/sync.ConflictCopyName so Finder, sync and FUSE
+// internal/sync.ConflictCopyName so Finder and sync
 // copies read identically.
 func (s *Service) uploadConflictCopy(ctx context.Context, p storage.Provider, ref, localPath string, size int64, opts UploadOpts) (UploadResult, error) {
 	copyRef := ConflictCopyRef(ref, time.Now())

@@ -284,22 +284,6 @@ export interface BrowseState {
   path: string;
 }
 
-/** CacheCleared is the single return value of ClearMountCache. */
-export interface CacheCleared {
-  freedBytes: number;
-  fileCount: number;
-}
-
-/** CacheInfo is the single return value of GetMountCacheInfo. */
-export interface CacheInfo {
-  sizeBytes: number;
-  fileCount: number;
-  limitGB: number;
-  dirtyCount: number;
-  dirtyBytes: number;
-  dir: string;
-}
-
 /**
  * Caps is the capability table. UI and the sync engine decide what to
  * show and what to do by reading Caps only — e.g. a menu item is hidden
@@ -371,13 +355,6 @@ export interface Caps {
   supportsEncryption: boolean;
   supportsStorageClass: boolean;
   supportsPresignedUrl: boolean;
-  /**
-   * SupportsMount is whether the mount can be exposed as a
-   * folder in the FUSE volume ~/ZyDrive (v0.19.0, P0: only
-   * Drive, Dropbox and OneDrive set it — the rest get the
-   * switch hidden, never greyed-out, per project rules).
-   */
-  supportsMount: boolean;
   /**
    * SupportsFileProvider is whether this mount can be exposed
    * in Finder via Apple File Provider (v0.73.0: OneDrive and
@@ -592,18 +569,6 @@ export interface DrimeWorkspace {
   role?: string;
 }
 
-/** DriverStatus is the FUSE driver state for Settings / status. */
-export interface DriverStatus {
-  /** "fuse-t" | "macfuse" | "fuse" | "missing" */
-  kind: string;
-  installed: boolean;
-  /**
-   * Detail is the human guidance shown when the driver is
-   * missing (install instructions). Empty when installed.
-   */
-  detail?: string;
-}
-
 /** Event is one UI-facing progress notification. It carries no secrets. */
 export interface Event {
   type: EventType;
@@ -623,13 +588,14 @@ export interface Event {
 export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress" | "job.done" | "job.failed";
 
 /**
- * ExitState is the single return value of GetMountExitState
- * (what the exit dialog shows before quitting).
+ * ExitSummary aggregates everything an exit confirmation must
+ * warn about: sync runs and transfers in flight on this
+ * process. Agent runs are not counted: they keep running on
+ * the Agent.
  */
-export interface ExitState {
-  dirtyCount: number;
-  dirtyBytes: number;
-  openFiles: number;
+export interface ExitSummary {
+  runningSyncJobs: number;
+  activeTransfers: number;
 }
 
 /**
@@ -750,13 +716,6 @@ export interface FileOpResult {
   done: string[];
   failed: UploadSkipped[];
   transfers: (Transfer | null)[];
-}
-
-/** FlushResult is the single return value of FlushMountDirty. */
-export interface FlushResult {
-  flushed: number;
-  remaining: number;
-  timedOut: boolean;
 }
 
 /**
@@ -1216,19 +1175,10 @@ export interface Mount {
    */
   proxyRef: string;
   /**
-   * MountEnabled is the FUSE mount switch (v0.19.0): whether
-   * this mount is exposed as a folder under ~/ZyDrive.
-   * Persisted in the mount's config map as "mount_enabled"
-   * ("1"/"0", missing = off), never as a mounts-table
-   * column — the same precedent as ProxyRef / "proxy_ref".
-   * Memory-only, filled from the config map on load.
-   */
-  mountEnabled: boolean;
-  /**
    * FPEnabled is the Apple File Provider switch (v0.73.0):
    * whether this mount is registered as a Finder location.
    * Persisted in the mount's config map as "fp_enabled"
-   * ("1"/"0", missing = off), same precedent as MountEnabled.
+   * ("1"/"0", missing = off), same precedent as ProxyRef.
    * Memory-only, filled from the config map on load.
    */
   fpEnabled: boolean;
@@ -1238,7 +1188,7 @@ export interface Mount {
    * (server-side) by cross-mount search. Persisted in the
    * mount's config map as "search_live" ("1"/"0", missing =
    * on), never as a mounts-table column — the same
-   * precedent as MountEnabled / "mount_enabled".
+   * precedent as ProxyRef / "proxy_ref".
    * Memory-only, filled from the config map on load; the
    * Settings page reads it straight off the Mount, so the
    * switch it shows is the persisted value, never a guess.
@@ -1256,47 +1206,6 @@ export interface Mount {
   verified: boolean;
   createdAt: string;
   updatedAt: string;
-}
-
-/** MountEntryStatus is one mount's state inside GetMountStatus. */
-export interface MountEntryStatus {
-  mountId: string;
-  displayName: string;
-  /**
-   * FolderName is the top-level folder name under ~/ZyDrive
-   * (DisplayName cleaned, deduped with -2/-3). "" while the
-   * mount is disabled.
-   */
-  folderName?: string;
-  /**
-   * Enabled is the switch position (the persisted
-   * mount_enabled value), not the live state: a mount can be
-   * enabled-but-failed (switch stays on, card red).
-   */
-  enabled: boolean;
-  /** State is one of the State* constants. */
-  state: string;
-  /**
-   * Error is the human reason when State is "failed", in
-   * Chinese, never a raw stack.
-   */
-  error?: string;
-  /**
-   * Notice is a non-fatal note, e.g. the latest conflict-copy
-   * message ("另一台电脑也改了…，你的版本已另存为…").
-   */
-  notice?: string;
-  /**
-   * OpenFiles is how many files of this mount are open right
-   * now (handles keep working after the switch is turned
-   * off, until closed).
-   */
-  openFiles: number;
-  /**
-   * FailedUploads lists the files whose write-back upload
-   * failed after all retries (names only, for the card).
-   */
-  failedUploads?: string[];
 }
 
 /**
@@ -2215,15 +2124,6 @@ export interface Settings {
   previewCacheLimitMB: number;
   previewCacheClearOnExit: boolean;
   /**
-   * Mount cache (Settings → 挂载， v0.19.0): the cap for the
-   * FUSE write-back cache (~/ZyDrive working set), in GB —
-   * one of 2 / 5 / 10 / 20, default 5. Stored as the
-   * "mount.cache_gb" key; the preview cache keeps its own
-   * MB-denominated key and directory — the two caches never
-   * share a limit, a table or a folder.
-   */
-  mountCacheLimitGB: number;
-  /**
    * Cross-mount live search (Settings → 搜索， v0.21.0,
    * roadmap §21): the master switch for live (server-side)
    * search across mounts. Off means every mount searches
@@ -2717,24 +2617,6 @@ export interface VisualizerState {
   updatedAt: number;
 }
 
-/**
- * VolumeStatus is the single return value of GetMountStatus:
- * volume state + driver + every mountable mount.
- */
-export interface VolumeStatus {
-  state: string;
-  mountPoint: string;
-  /** Error is the human reason when State is "failed". */
-  error?: string;
-  driver: DriverStatus;
-  mounts: MountEntryStatus[];
-  /**
-   * OpenFiles is the total open-file count across mounts
-   * (what the exit dialog needs).
-   */
-  openFiles: number;
-}
-
 // ---- Services ----
 
 /** DesktopService is the mygo.Bind service for the desktop frontend. */
@@ -2862,17 +2744,6 @@ export const DesktopService = {
    */
   cancelCloud189QRCode: bind<[string], void>("DesktopService.CancelCloud189QRCode", (loginID: string) => [loginID]),
   /**
-   * CancelMount aborts an in-flight mount ("挂载中") and switches
-   * every mount it was mounting off, so the volume lands in
-   * "未挂载" and the switches can be turned on again. No-op when
-   * nothing is mounting or the volume is already mounted. This
-   * is what the frontend's cancel button calls — the switch
-   * itself is disabled while mounting, so SetMountEnabled cannot
-   * cancel. (mygo.ts is regenerated from this type by the
-   * coordinator; do not hand-edit the generated client.)
-   */
-  cancelMount: bind<[], void>("DesktopService.CancelMount", () => []),
-  /**
    * CancelOAuth drops a pending authorization and frees its loopback
    * port at once (dialog closed, user gave up).
    */
@@ -2922,20 +2793,15 @@ export const DesktopService = {
    */
   clearFPCache: bind<[string], void>("DesktopService.ClearFPCache", (mountID: string) => [mountID]),
   /**
-   * ClearMountCache deletes cached files that are neither dirty
-   * nor pinned and reports the freed bytes.
-   */
-  clearMountCache: bind<[], CacheCleared | null>("DesktopService.ClearMountCache", () => []),
-  /**
    * ClearPreviewCache deletes every cached preview copy. The cloud
    * originals are untouched, so nothing is lost.
    */
   clearPreviewCache: bind<[], PreviewCacheCleared | null>("DesktopService.ClearPreviewCache", () => []),
   /**
-   * ConfirmExit receives the exit dialog's decision (v0.19.0):
-   * quit=true means the user chose "直接退出，下次续传" — or
-   * there was nothing dirty/open, so the frontend decided at
-   * once — and the app then quits for real. quit=false means
+   * ConfirmExit receives the exit dialog's decision:
+   * quit=true means the user chose "直接退出" — or nothing was
+   * running, so the frontend decided at once — and the app
+   * then quits for real. quit=false means
    * "留在应用里": nothing happens, the dialog is already closed
    * on the frontend side. The quit itself runs through the hook
    * cmd/desktop installs (mygo.App.Quit); without it (dev shell,
@@ -3044,11 +2910,6 @@ export const DesktopService = {
    */
   favorite: bind<[string, string], void>("DesktopService.Favorite", (mountID: string, ref: string) => [mountID, ref]),
   /**
-   * FlushMountDirty uploads dirty files within 30s (exit path:
-   * best-effort, leftovers stay cached for next start).
-   */
-  flushMountDirty: bind<[], FlushResult | null>("DesktopService.FlushMountDirty", () => []),
-  /**
    * GetBrowseState returns the directory a mount should open at:
    * the remembered one, validated against the live provider, or
    * nil for the root (no row, or the remembered directory is
@@ -3063,6 +2924,11 @@ export const DesktopService = {
    * to the exchange; it is never logged or written out unencrypted.
    */
   getCustomOAuthApp: bind<[ProviderKind], CustomOAuthApp | null>("DesktopService.GetCustomOAuthApp", (provider: ProviderKind) => [provider]),
+  /**
+   * GetExitSummary reports running sync jobs + active transfers
+   * for the exit confirmation dialog.
+   */
+  getExitSummary: bind<[], ExitSummary>("DesktopService.GetExitSummary", () => []),
   /**
    * GetFPHelperStatus reports the resident mount helper
    * (running/version/mode) for Settings → 挂载.
@@ -3080,22 +2946,6 @@ export const DesktopService = {
    * startup reopens it instead of the first mount in the list.
    */
   getLastActiveMount: bind<[], string>("DesktopService.GetLastActiveMount", () => []),
-  /**
-   * GetMountCacheInfo reports the mount cache (size, file count,
-   * dirty files/bytes, limit) for Settings → 挂载.
-   */
-  getMountCacheInfo: bind<[], CacheInfo | null>("DesktopService.GetMountCacheInfo", () => []),
-  /**
-   * GetMountExitState reports dirty files/bytes + open files for
-   * the exit dialog ("仍有 N 个文件没上传 / M 个文件正打开").
-   */
-  getMountExitState: bind<[], ExitState>("DesktopService.GetMountExitState", () => []),
-  /**
-   * GetMountStatus snapshots the volume state, the FUSE driver
-   * state and every mountable mount (Drive / Dropbox / OneDrive
-   * in P0 — other mounts have no switch).
-   */
-  getMountStatus: bind<[], VolumeStatus>("DesktopService.GetMountStatus", () => []),
   /**
    * GetOpenAtLogin reports whether the app starts at login (mygo).
    * Errors in the dev shell / non-packaged runs, where mygo cannot
@@ -3547,11 +3397,6 @@ export const DesktopService = {
    */
   retryFailedTransfers: bind<[], number>("DesktopService.RetryFailedTransfers", () => []),
   /**
-   * RetryMount re-enables a mount ("关→开": same validation and
-   * mount path as a switch tap).
-   */
-  retryMount: bind<[string], void>("DesktopService.RetryMount", (mountID: string) => [mountID]),
-  /**
    * RetryTransfer re-queues one failed/cancelled transfer; finished
    * files are never re-done (batch-level resume, V0.9.0).
    */
@@ -3626,13 +3471,6 @@ export const DesktopService = {
   setFPHelperEnabled: bind<[boolean], void>("DesktopService.SetFPHelperEnabled", (enabled: boolean) => [enabled]),
   /** SetLastActiveMount records the regular mount being browsed. */
   setLastActiveMount: bind<[string], void>("DesktopService.SetLastActiveMount", (mountID: string) => [mountID]),
-  /**
-   * SetMountEnabled flips one mount's FUSE switch. Enabling a
-   * mount that is not loaded (or auth-expired) is refused with a
-   * human reason; disabling removes its folder from the volume
-   * at once (already-open files keep working until closed).
-   */
-  setMountEnabled: bind<[string, boolean], void>("DesktopService.SetMountEnabled", (mountID: string, enabled: boolean) => [mountID, enabled]),
   /**
    * SetMountSearchLive flips one mount's live-search switch
    * (Settings → 搜索 → "支持实时搜索的云盘", §21, v0.21.0). The
@@ -3782,12 +3620,12 @@ export const DesktopService = {
 /** Events sent by the Go side. Subscribe with `events.name.on(listener)`. */
 export const events = {
   /**
-   * exitRequestEvent asks the main window to show the exit dialog
-   * (v0.19.0, FUSE mount volume): the frontend subscribes with
+   * exitRequestEvent asks the main window to show the exit
+   * confirmation dialog: the frontend subscribes with
    * mygoEvent('zydrive:exit-request') and answers through the
    * ConfirmExit Bind. Declared once here — NewEvent panics on a
-   * duplicate name — with an empty payload; the frontend reads the
-   * dirty/open counts itself via GetMountExitState.
+   * duplicate name — with an empty payload; the frontend reads
+   * the running sync/transfer counts itself via GetExitSummary.
    */
   zydriveExitRequest: event<{}>("zydrive:exit-request"),
   /**

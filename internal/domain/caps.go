@@ -58,11 +58,6 @@ type Caps struct {
 	SupportsEncryption      bool `json:"supportsEncryption"` // SSE / SSE-KMS / SSE-C (S3)
 	SupportsStorageClass    bool `json:"supportsStorageClass"`
 	SupportsPresignedURL    bool `json:"supportsPresignedUrl"`
-	// SupportsMount is whether the mount can be exposed as a
-	// folder in the FUSE volume ~/ZyDrive (v0.19.0, P0: only
-	// Drive, Dropbox and OneDrive set it — the rest get the
-	// switch hidden, never greyed-out, per project rules).
-	SupportsMount bool `json:"supportsMount"`
 	// SupportsFileProvider is whether this mount can be exposed
 	// in Finder via Apple File Provider (v0.73.0: OneDrive and
 	// Google Drive first, Dropbox joined in P1). The Settings page shows

@@ -15,7 +15,7 @@
 // cloud files are never touched.
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import type { AgentStatus, Cloud189Family, Mount, MountEntryStatus, MountQuota, MountSummary, VolumeStatus } from '../mygo'
+import type { AgentStatus, Cloud189Family, Mount, MountQuota, MountSummary } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
@@ -54,11 +54,6 @@ export default function Sidebar({
   onMountsReordered,
   syncJobCount,
   onToast,
-  // v0.19.0：FUSE 挂载卷状态（App 每 2 秒轮询 GetMountStatus）。
-  // 为 null 时（开发壳里没后端）卡片 meta 行只显示授权状态，
-  // 不写挂载态。v0.26.0：挂载开关搬去设置页后，Sidebar 不再
-  // 调 setMountEnabled，volumeStatus 只给状态词用。
-  volumeStatus,
   runningTransfers,
   onManageAgents,
   // v0.26.0：分享页只列支持列分享的盘（caps.supportsShareList）。
@@ -109,7 +104,6 @@ export default function Sidebar({
   // 密码；现在改名直接调 UpdateMountMeta，换凭证走设置 →
   // “重新授权”，两者分开。
   onToast?: (message: string, tone?: 'ok' | 'error') => void
-  volumeStatus?: VolumeStatus | null
   // v0.54.0: 进行中的传输数（running + queued），Agent 卡片
   // 有在跑任务时显示“在跑 N 个任务”。
   runningTransfers?: number
@@ -677,13 +671,6 @@ export default function Sidebar({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  // v0.19.0：卷状态里的这一盘（没有卷状态时为 undefined）。
-  // v0.26.0：挂载开关搬去了设置 → 挂载专页；v0.33.0：主页卡片
-  // 连挂载状态词也不写了（状态与开关只在挂载专页看），
-  // mountEntry 只给挂载失败红字行用。
-  const mountEntry = (id: string): MountEntryStatus | undefined =>
-    volumeStatus?.mounts?.find((e) => e.mountId === id)
-
   // v0.26.0：mountFilter 生效时只渲染通过的盘；分组、计数、
   // 分组头点选都按可见的算。空的 session-only 分组在过滤时
   // 不占位置（只留有可见成员的分组）。
@@ -1038,12 +1025,10 @@ export default function Sidebar({
               }
               const m = row.mount
               const st = mountStatusLabel(m.status, m.provider)
-              // v0.33.0：主页卡片不再写挂载状态词（· 已挂载 /
-              // 挂载中… / 未挂载）。st 只剩授权/离线/出错这类
+              // 主页卡片不写挂载状态词。st 只剩授权/离线/出错这类
               // 异常提示（ok 时为空），照常保留；v0.52.0：未验
               // 证的盘只留“未验证”徽章，状态词不再并排出现——
               // 具体原因仍在设置 → 网盘列表里看得到。
-              const entry = mountEntry(m.id)
               return (
                 <div key={m.id}>
                   <div
@@ -1089,34 +1074,6 @@ export default function Sidebar({
                           title={m.loadError}
                         >
                           加载失败：{m.loadError}
-                        </div>
-                      )}
-                      {/* v0.19.0 挂载失败：红字人话原因写在卡片上
-                          （开关保持开位，重试就是关→开）；只有失败
-                          态才多这一行，平时卡片高度不变。 */}
-                      {entry?.state === 'failed' && (
-                        <div
-                          style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                          title={entry.error ?? '原因未知'}
-                        >
-                          挂载失败：{entry.error ?? '原因未知'}
-                        </div>
-                      )}
-                      {entry?.notice && (
-                        <div
-                          style={{ fontSize: 12, marginTop: 2, color: 'var(--ink-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                          title={entry.notice}
-                        >
-                          {entry.notice}
-                        </div>
-                      )}
-                      {entry?.failedUploads && entry.failedUploads.length > 0 && (
-                        <div
-                          style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                          title={entry.failedUploads.join('、')}
-                        >
-                          {entry.failedUploads.length} 个文件没传上去：{entry.failedUploads.slice(0, 2).join('、')}
-                          {entry.failedUploads.length > 2 ? '…' : ''}
                         </div>
                       )}
                       <QuotaBar quota={quotas?.[m.id]} compact />

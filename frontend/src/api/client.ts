@@ -11,9 +11,9 @@ import { DesktopService } from '../mygo'
 import type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo } from '../lib/vault'
 
 export type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo }
-import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus } from '../mygo'
+import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
 
-export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, CacheCleared, CacheInfo, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, DriverStatus, ExitState, ExportResult, FavoriteItem, FileOpResult, FlushResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountEntryStatus, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState, VolumeStatus }
+export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -550,12 +550,6 @@ export const api = {
   playerVisualizerStart: () => DesktopService.playerVisualizerStart(),
   playerVisualizerStop: () => DesktopService.playerVisualizerStop(),
   playerVisualizerState: async (): Promise<VisualizerState> => await DesktopService.playerVisualizerState(),
-  // v0.19.0: FUSE 挂载 ~/ZyDrive — 开关、卷状态、缓存、退出。
-  // GetMountStatus / GetMountExitState 返回非指针（后端直接给
-  // 值，null 只表示没接上后端）；其余返回指针 + error，null
-  // 是后端没返回数据，按 bug 处理。
-  getMountStatus: () => DesktopService.getMountStatus(),
-  setMountEnabled: (mountID: string, enabled: boolean) => DesktopService.setMountEnabled(mountID, enabled),
   // Finder 挂载（File Provider，v0.73.0）
   getFPStatus: () => DesktopService.getFPStatus(),
   setFPEnabled: (mountID: string, enabled: boolean) => DesktopService.setFPEnabled(mountID, enabled),
@@ -565,17 +559,13 @@ export const api = {
   resetFPData: () => DesktopService.resetFPData(),
   revealFPDomainInFinder: (mountID: string) => DesktopService.revealFPDomainInFinder(mountID),
   deleteFPLocalCopies: (mountID: string) => DesktopService.deleteFPLocalCopies(mountID),
-  retryMount: (mountID: string) => DesktopService.retryMount(mountID),
   // Pro 激活（v0.73.5）：公开构建 licenseStatus 返回
   // state=unavailable，三个动作返回「此构建不含 Pro 激活」。
   licenseStatus: async (): Promise<ProStatus> => nonNullOne(await DesktopService.licenseStatus()),
   activateLicense: async (ticket: string): Promise<ProStatus> => nonNullOne(await DesktopService.activateLicense(ticket)),
   deactivateLicense: async (): Promise<ProStatus> => nonNullOne(await DesktopService.deactivateLicense()),
   refreshLicense: async (): Promise<ProStatus> => nonNullOne(await DesktopService.refreshLicense()),
-  getMountCacheInfo: async () => nonNullOne(await DesktopService.getMountCacheInfo()),
-  clearMountCache: async () => nonNullOne(await DesktopService.clearMountCache()),
-  getMountExitState: () => DesktopService.getMountExitState(),
-  flushMountDirty: async () => nonNullOne(await DesktopService.flushMountDirty()),
+  getExitSummary: () => DesktopService.getExitSummary(),
   confirmExit: (quit: boolean) => DesktopService.confirmExit(quit),
   // v0.69.0: GPG 内置私钥解密。私钥加密存在本机（master.key
   // 体系），解锁状态与记住时长由后端管；前端只负责选钥与

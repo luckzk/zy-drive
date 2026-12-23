@@ -4,16 +4,17 @@
 // about:blank page does not load reliably), then screenshotted with a
 // transparent background.
 //   - frontend/public/logo.png: the logo at native aspect, 1024x723 (user-supplied artwork, 398:281, viewBox cropped per user).
-//   - resources/icon.png: the mygo app icon — 1024x1024 square,
-//     FULL-BLEED WHITE background, logo centred at 640x452
-//     (~62% width, inside the safe area). MUST stay square and
-//     opaque: mygo stretches a non-square source into the square
-//     .icns/Dock slot, which visibly squeezes the cloud
-//     (2026-12-19 user screenshot), and macOS 26 forces every
-//     icon into a squircle plate — a transparent background gets
-//     filled light-green and the ~80%-width cloud is scaled up
-//     and cropped (2026-12-22 user screenshot on macOS 26).
-//     White background chosen by the user 2026-12-23.
+//   - resources/icon.png: the app icon — 1024x1024 square canvas,
+//     WHITE ROUNDED-RECT plate (824x824 at 100,100, radius 185,
+//     Apple's Big Sur icon grid) on TRANSPARENT margins, logo
+//     centred at 600x424. MUST stay square (a non-square source
+//     gets stretched into the square .icns/Dock slot, squeezing
+//     the cloud, 2026-12-19) and the plate MUST carry its own
+//     rounded corners + transparent margin: macOS does not mask
+//     .icns artwork, so the previous full-bleed white square
+//     showed as a sharp-cornered white block in the Dock on both
+//     macOS 26 and 14 (2026-12-23 user screenshot). White plate
+//     chosen by the user 2026-12-23.
 //   - resources/tray-icon.png: menu-bar icon, 64x64 square
 //     (32x32pt @2x is mygo's stated ideal; 64px canvas with the
 //     cloud at 60x42 keeps it legible), COLOUR cloud on
@@ -41,14 +42,16 @@ await page.setContent(`<body style="margin:0;background:transparent">${svg.repla
 await page.waitForTimeout(300)
 await page.screenshot({ path: path.join(ROOT, 'frontend/public/logo.png'), omitBackground: true })
 
-// 2. icon.png — 1024x1024 square canvas, white background,
-// logo centred at 640x452 (398:281 aspect, ~62% width so the
-// macOS 26 squircle mask never crops it). No omitBackground:
-// the white plate is part of the icon.
+// 2. icon.png — 1024x1024 transparent canvas, white rounded-rect
+// plate 824x824 (100px margin, 185px radius), logo centred at
+// 600x424 inside it. omitBackground keeps the margins and the
+// corners outside the plate transparent — that transparency is
+// what makes the Dock icon a rounded squircle like its
+// neighbours instead of a sharp white square.
 await page.setViewportSize({ width: 1024, height: 1024 })
-await page.setContent(`<body style="margin:0;background:#ffffff;display:flex;align-items:center;justify-content:center;height:100vh">${svg.replace('<svg ', '<svg style="width:640px;height:452px;display:block" ')}</body>`)
+await page.setContent(`<body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;height:100vh"><div style="width:824px;height:824px;background:#ffffff;border-radius:185px;display:flex;align-items:center;justify-content:center">${svg.replace('<svg ', '<svg style="width:600px;height:424px;display:block" ')}</div></body>`)
 await page.waitForTimeout(300)
-await page.screenshot({ path: path.join(ROOT, 'resources/icon.png') })
+await page.screenshot({ path: path.join(ROOT, 'resources/icon.png'), omitBackground: true })
 
 // 3. tray-icon.png — 64x64 square canvas, colour cloud nearly
 // full-bleed (60x42) on transparency so it stays readable at

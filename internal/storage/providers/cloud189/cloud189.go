@@ -420,7 +420,6 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,
 		SupportsPresignedURL:    false,
-		SupportsMount:           false,
 		// SupportsPreserveModTime stays false (v0.72.56): the PC
 		// protocol's upload init/commit params carry no
 		// client-specified time field, and lastOpTime (reported

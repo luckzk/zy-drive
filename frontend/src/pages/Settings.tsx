@@ -23,7 +23,7 @@
 // （tokens.css），否则每次回切都会重播。加载态是 skeleton 块
 // （no "加载中…" text, no spinner）。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, CacheInfo, FPDomainStatus, Mount, MountEntryStatus, MountQuota, PlayerMpvStatus, ProxyEntry, Settings, SystemProxyInfo, VersionInfo, VolumeStatus } from '../mygo'
+import type { Agent, FPDomainStatus, Mount, MountQuota, PlayerMpvStatus, ProxyEntry, Settings, SystemProxyInfo, VersionInfo } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, newId } from '../lib/format'
 import { t, type Lang } from '../lib/i18n'
@@ -67,13 +67,6 @@ export default function SettingsPage({
   // 页里切走后、再点一次按钮还能重新切过来。
   initialTab,
   onInitialTabConsumed,
-  // v0.26.0：挂载开关搬到这里后，卷状态读 App 的 2 秒轮询
-  // （同一来源，本页不另起轮询）；点开关后调
-  // onVolumeStatusRefresh 立即重读。没传这两个 prop 时
-  // （独立渲染）回退到本页自己拉一次 GetMountStatus。
-  // onToast 是开关失败时的人话提示。
-  volumeStatus: volumeStatusProp,
-  onVolumeStatusRefresh,
   onToast,
 }: {
   lang: Lang
@@ -93,8 +86,6 @@ export default function SettingsPage({
   // Agent 卡片与同步任务下拉都读 App 的 state——所以每次
   // Agent 变更后都要调 onAgentsChanged 通知 App 重拉。
   onAgentsChanged: () => void
-  volumeStatus?: VolumeStatus | null
-  onVolumeStatusRefresh?: () => Promise<void> | void
   onToast?: (message: string, tone?: 'ok' | 'error') => void
   initialTab?: SettingsSection | null
   onInitialTabConsumed?: () => void
@@ -425,70 +416,8 @@ export default function SettingsPage({
     }
   }
 
-  // ---- 挂载（v0.19.0 FUSE 卷 ~/ZyDrive） ----
-  // volumeStatus 是卷快照（驱动 + 每盘状态），mountCacheInfo
-  // 是写回缓存的占用 / 未上传数。v0.26.0：开关搬到这里后卷
-  // 状态优先读 App 传进来的 2 秒轮询快照（同一来源，本页不
-  // 另起轮询）；没传 prop 时回退到进页读一次、操作后重读。
-  const [fallbackVolumeStatus, setFallbackVolumeStatus] = useState<VolumeStatus | null>(null)
-  const volumeStatus = volumeStatusProp ?? fallbackVolumeStatus
-  const [volumeLoading, setVolumeLoading] = useState(false)
-  const [mountCacheInfo, setMountCacheInfo] = useState<CacheInfo | null>(null)
-  const [mountCacheLoading, setMountCacheLoading] = useState(false)
-  const [mountError, setMountError] = useState<string | null>(null)
-  const [clearingMountCache, setClearingMountCache] = useState(false)
-
-  const loadVolumeStatus = useCallback(async () => {
-    if (onVolumeStatusRefresh) {
-      await onVolumeStatusRefresh()
-      return
-    }
-    setVolumeLoading(true)
-    try {
-      setFallbackVolumeStatus(await api.getMountStatus())
-    } catch {
-      setFallbackVolumeStatus(null)
-    } finally {
-      setVolumeLoading(false)
-    }
-  }, [onVolumeStatusRefresh])
-
-  // v0.26.0：每盘的挂载开关。mountToggling 是正在点开关的那
-  // 一盘：后端没回之前开关禁用（转圈），绝不出现点了没反应
-  // 的静默状态；挂载中 / 卸载中不禁用——关断就是取消进行中
-  // 的挂载（后端状态机在修关断中断），点下去才有取消的入口。
-  // 失败态开关保持开位（entry.enabled 是持久化的开关位），
-  // 重试就是关→开。SetMountEnabled 拒绝时（盘还没加载好、
-  // 授权过期）后端给人话原因：只留行内红字，不再另弹 Toast
-  // （v0.52.0：同一句话出现两处，删 Toast 那一处）。
-  const [mountToggling, setMountToggling] = useState<Record<string, boolean>>({})
-  const [mountToggleError, setMountToggleError] = useState<Record<string, string>>({})
-  const toggleMount = async (entry: MountEntryStatus, next: boolean) => {
-    if (mountToggling[entry.mountId]) return
-    setMountToggling((prev) => ({ ...prev, [entry.mountId]: true }))
-    setMountToggleError((prev) => {
-      const nextErrors = { ...prev }
-      delete nextErrors[entry.mountId]
-      return nextErrors
-    })
-    try {
-      await api.setMountEnabled(entry.mountId, next)
-      await loadVolumeStatus()
-    } catch (e) {
-      const msg = friendlyError(e)
-      setMountToggleError((prev) => ({ ...prev, [entry.mountId]: msg }))
-    } finally {
-      setMountToggling((prev) => {
-        const nextToggling = { ...prev }
-        delete nextToggling[entry.mountId]
-        return nextToggling
-      })
-    }
-  }
-
   // v0.73.0 Finder 挂载（File Provider）：每盘状态 + 开关。
-  // 状态进页拉一次、操作后重拉；失败原因行内红字（与 FUSE
-  // 开关同口径），成功走 Toast。Pro 未购时点开启后端返回
+  // 状态进页拉一次、操作后重拉；失败原因行内红字，成功走 Toast。Pro 未购时点开启后端返回
   // 升级文案，行内展示即升级引导。
   const [fpStatus, setFpStatus] = useState<FPDomainStatus[] | null>(null)
   const [fpToggling, setFpToggling] = useState<Record<string, boolean>>({})
@@ -570,46 +499,6 @@ export default function SettingsPage({
     }
   }
 
-  const loadMountCacheInfo = useCallback(async () => {
-    setMountCacheLoading(true)
-    try {
-      setMountCacheInfo(await api.getMountCacheInfo())
-    } catch {
-      setMountCacheInfo(null)
-    } finally {
-      setMountCacheLoading(false)
-    }
-  }, [])
-
-  const clearMountCache = async () => {
-    setClearingMountCache(true)
-    setMountError(null)
-    try {
-      const r = await api.clearMountCache()
-      // v0.31.0：清理成功走右上角 Toast；失败留行内 error-box。
-      onToast?.(`已清理挂载缓存，释放了 ${formatSize(r.freedBytes)}（${r.fileCount} 个文件）。还没上传的文件和正在打开的文件不受影响。`)
-      await loadMountCacheInfo()
-    } catch (e) {
-      setMountError(friendlyError(e))
-    } finally {
-      setClearingMountCache(false)
-    }
-  }
-
-  const mountStateLabel = (state: string): string =>
-    state === 'mounted'
-      ? '已挂载'
-      : state === 'mounting'
-        ? '挂载中…'
-        : state === 'unmounting'
-          ? '卸载中…'
-          : state === 'failed'
-            ? '挂载失败'
-            : '未挂载'
-
-  const driverLabel = (kind: string): string =>
-    kind === 'fuse-t' ? 'FUSE-T' : kind === 'macfuse' ? 'macFUSE' : kind === 'fuse' ? 'FUSE' : '未安装'
-
   const loadSystemProxy = useCallback(async () => {
     try {
       setSystemProxy(await api.getSystemProxy())
@@ -673,8 +562,6 @@ export default function SettingsPage({
     void loadSystemProxy()
     void loadCacheInfo()
     void loadProxies()
-    void loadVolumeStatus()
-    void loadMountCacheInfo()
     void api
       .getVersions()
       .then(setVersions)
@@ -691,7 +578,7 @@ export default function SettingsPage({
         setOpenAtLogin(null)
         setLoginNote(friendlyError(e))
       })
-  }, [loadSettings, loadMounts, loadSystemProxy, loadCacheInfo, loadProxies, loadVolumeStatus, loadMountCacheInfo])
+  }, [loadSettings, loadMounts, loadSystemProxy, loadCacheInfo, loadProxies])
 
   // v0.54.0: 字段校验（原 saveDraft 里的同一套规则，改成纯函数，
   // 供 saveFields 在保存前调用）。返回人话原因，null = 合法。
@@ -1640,21 +1527,15 @@ export default function SettingsPage({
           cacheInfo={cacheInfo}
           cacheLoading={cacheLoading}
           clearCache={clearCache}
-          clearMountCache={clearMountCache}
           clearingCache={clearingCache}
-          clearingMountCache={clearingMountCache}
           loadCacheInfo={loadCacheInfo}
-          loadMountCacheInfo={loadMountCacheInfo}
-          mountCacheInfo={mountCacheInfo}
-          mountCacheLoading={mountCacheLoading}
-          mountError={mountError}
           saveFields={saveFields}
           saved={saved}
           settingsLoading={settingsLoading}
         />
       </div>
 
-      {/* ---- 挂载（v0.19.0 FUSE 卷 ~/ZyDrive） ---- */}
+      {/* ---- 挂载（Finder / File Provider） ---- */}
       <div
         className={panelClass('mount')}
         role="tabpanel"
@@ -1663,14 +1544,8 @@ export default function SettingsPage({
         aria-hidden={activeTab !== 'mount'}
       >
         <MountSection
-          driverLabel={driverLabel}
-          mountStateLabel={mountStateLabel}
-          mountToggleError={mountToggleError}
-          mountToggling={mountToggling}
-          mounts={mounts}
           saved={saved}
           settingsLoading={settingsLoading}
-          toggleMount={toggleMount}
           fpStatus={fpStatus}
           fpToggling={fpToggling}
           fpError={fpError}
@@ -1679,8 +1554,6 @@ export default function SettingsPage({
           fpHelper={fpHelper}
           fpHelperToggling={fpHelperToggling}
           toggleFPHelper={toggleFPHelper}
-          volumeLoading={volumeLoading}
-          volumeStatus={volumeStatus}
         />
       </div>
 

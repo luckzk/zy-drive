@@ -87,7 +87,7 @@
 |---|---|---|---|---|---|
 | 14 | **开源 vs 商业 / 许可证定夺**：定 LICENSE、定 README 里的定位 | 仓库现在无 LICENSE，法律上等于“保留所有权利”；不做决定就没法公开推广、也没法收钱 | S（决策重、代码轻） | 用户拍板 | 选错难回头：MIT/Apache 易推广但难商业化；闭源则失去社区；与内置共享 OAuth 客户端的风险有关（公开客户端被滥用时，闭源/开源的应对不同） |
 | 15 | **域名策略**：zydrive.com 已被占，定官网/文档/更新 feed 用什么域名 | 检查更新、Google 发布验证、官网都需要域名；没有域名这些都卡着 | S（决策重） | 用户拍板；可注册性需在注册商处核实（本机 dig 不可信） | 不要在没核实的情况下宣布域名；.com 之外的后缀（.app/.cloud）要与品牌一致 |
-| 16 | **挂载 / WebDAV**（分两个方向，2026-11-25 用户定）：① WebDAV 服务端放 Agent 上——服务器常驻，把挂的网盘通过 WebDAV 暴露给其他机器的 Finder、Infuse 等；桌面版开个本机 WebDAV 服务没什么用（本机用户直接在 ZyDrive 界面里操作，绕一圈没意义）。② 桌面端做 WebDAV 客户端驱动——把 Nextcloud、NAS、Alist 的 /dav 这类 WebDAV 服务当成一个网盘接进来，等于不写新驱动就多了一类云。③ 系统级挂载（2026-11-27 用户定：FUSE 先行、File Provider 以后；v0.19.0 P0 已实现、未推）：FUSE 走 FUSE-T/FSKit，不用内核扩展；挂载点 ~/ZyDrive，每网盘一个顶层文件夹；按需核心先行（占位符/拉取/缓存/写回），File Provider 以后只换表面；每盘开关在侧栏网盘列表自选（常显、五态展示：未挂载/挂载中/已挂载/挂载失败/卸载中）；缓存默认 5 GB、档位 2/5/10/20；目录列表 30 秒按目录懒刷新；退出有未上传弹对话框由用户选等还是直接退下次续传；挂载免费；P0 只做 Drive/Dropbox/OneDrive | 服务器常驻才有意义的 WebDAV 服务 vs 桌面端接 WebDAV 云 | L | Provider 接口已抽象；WebDAV 服务层与客户端驱动都是标准协议（Go 有标准 webdav 包） | 认证、权限、性能（WebDAV 客户端爱发大量小请求）都要设计；Drime 没有 delta，WebDAV 的 PROPFIND 会很慢；分界线待定（免费还是 Pro 未定） |
+| 16 | **挂载 / WebDAV**（分两个方向，2026-11-25 用户定）：① WebDAV 服务端放 Agent 上——服务器常驻，把挂的网盘通过 WebDAV 暴露给其他机器的 Finder、Infuse 等；桌面版开个本机 WebDAV 服务没什么用（本机用户直接在 ZyDrive 界面里操作，绕一圈没意义）。② 桌面端做 WebDAV 客户端驱动——把 Nextcloud、NAS、Alist 的 /dav 这类 WebDAV 服务当成一个网盘接进来，等于不写新驱动就多了一类云。③ 系统级挂载：File Provider 已落地（OneDrive/Google Drive/Dropbox，Finder 边栏位置、按需下载）；FUSE 后端已于 v0.73.9 移除 | 服务器常驻才有意义的 WebDAV 服务 vs 桌面端接 WebDAV 云 | L | Provider 接口已抽象；WebDAV 服务层与客户端驱动都是标准协议（Go 有标准 webdav 包） | 认证、权限、性能（WebDAV 客户端爱发大量小请求）都要设计；Drime 没有 delta，WebDAV 的 PROPFIND 会很慢；分界线待定（免费还是 Pro 未定） |
 
 | 19 | **客户端加密**（低优先级，P3，2026-11-25 用户定）：上传前在本机用密码加密（AES-256，内容+文件名），云端只看到密文，下载时解密；rclone crypt / Air Explorer Pro / Cryptomator 同款。密码学参考与已定方案见 `docs/client-encryption.md`：对照见第一至四节，给 ZyDrive 的建议见第五节，文件名变长方案见第七节（按云选编码 + shortening + 目录名可选不加密 + 文件名加密可关），本地解密索引见第八节（上传时顺手建索引、SQLite 加密存放），待决策问题见第九节（格式自研还是兼容 Cryptomator、主密钥备份、恢复码、解密永远免费等 12 条） | 备份场景的用户在意“云厂商也看不到内容” | M | 加密原语标准（AES-256-GCM + PBKDF2 派生密钥），只差密钥管理与各驱动的接线 | 密钥管理是难点：丢了密码文件永远打不开；加密后云端搜不到内容、缩略图与去重失效（本地索引补回来，见第八节）；分界线待定（Air Explorer 放 Pro；但解密永远免费，见第九节第 11 条） |
 | 17 | **分组持久化**：分组不再 session-only，重启后还在 | 现在分组重启就丢，用户分好组下次打开没了 | S | Mount 已有 Group 字段，只差持久化 + 迁移 | 旧数据（已有分组但未持久化的）要不要迁移，需先定 |
@@ -590,7 +590,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 - `mygo generate` 重跑：`frontend/src/mygo.ts is up to date`，校验和不变，零 diff。
 - visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1`），同步默认新断言在其中：总开关行存在且 `aria-checked=false`（默认关），数量上限 20、比例上限 10。
 - 回归测试（全部 PASS）：`TestGateBoundaries`（20/21 个、恰好 10%/11%、目标未知时只看数量）、`TestApplyDeletePolicySwitchOff`（开关关时删除剥离、上传保留）、`TestApplyDeletePolicySwitchOnGate`、`TestApplyDeletePolicyCopyUnaffected`、`TestWithoutDeletes`、`TestJobDeletesAllowed`、`TestExecuteRefusesDeletesWhenSwitchOff`、`TestExecuteRechecksDeletesNotFlag`、`TestExecuteGateRefusesUnconfirmed`、`TestExecuteGateBelowThresholdRuns`、`TestRunnerDeleteSuspendedByDefault`、`TestRunnerDeleteGateSuspended`、`TestRunnerDeleteAllowedSmall`、`TestPreviewAndRunMirrorDeleteDefaultOff`、`TestPreviewAndRunMirrorDeleteJobOn`、`TestPreviewMirrorDeleteGateTrips`、`TestSyncJobsDeleteEnabledRoundTrip`（v28 字段往返）、`TestConflictCopyNameFormat`、`TestBidirectionalConflictLocalNoNewer`、`TestBidirectionalConflictCloudOffersNewer`、`TestExecuteConflictKeepBothDefault`、`TestExecuteConflictChoices`、`TestExecuteConflictKeepNewerLocalRejected`、`TestExecuteConflictKeepNewerCloud`。
-- 诚实缺口（只能在用户 Mac 上验）：闸对话框三条路真走一遍（确认删除 / 只同步非删除部分 / 取消）；真实双向冲突（两台云盘 + 本地文件夹各一例）；Agent 闸触发后回桌面确认的整条路；v0.13.0–v0.19.0 的缺口（拖拽真机手感、OneDrive 409 真账号、版本恢复真账号、PDF.js 真机、FUSE 真挂载）原样保留。
+- 诚实缺口（只能在用户 Mac 上验）：闸对话框三条路真走一遍（确认删除 / 只同步非删除部分 / 取消）；真实双向冲突（两台云盘 + 本地文件夹各一例）；Agent 闸触发后回桌面确认的整条路；v0.13.0–v0.19.0 的缺口（拖拽真机手感、OneDrive 409 真账号、版本恢复真账号、PDF.js 真机）原样保留。
 
 ## 附：v0.21.0（2026-11-28，跨云搜索：第 21 项；未推）
 
@@ -780,7 +780,7 @@ Agent 按任务分包（设计稿 `~/workspace/zydrive-agent-deploy/agent-per-ta
 
 - **许可证（2026-11-25，用户定）**：核心 MPL-2.0、界面 frontend/ MIT、Pro 模块与 Agent 服务端专有（§2 #14 已决）；私有仓库 luckzk/zy-drive-pro 骨架已推。
 - **收费（2026-11-25，用户定，Air Explorer 式）**：免费版每云 1 账号、只读同步、2 路并发；Pro $21/年、$42 终身、按设备激活码；Agent 定时跑包含在 Pro 里，不另按月收费；批量传输、单文件断点续传、冲突可视化、文件预览全部免费。
-- **挂载方向（2026-11-30，用户定）**：FUSE → File Provider——有了 File Provider 就不需要 FUSE，不共存；FUSE 后端在 FP 原型验通后移除；FP 暂不做，先完善文档（`docs/file-provider-architecture.md`）。FUSE-T 与 go-fuse 不兼容（用户 2026-11-30 Mac 实测），当前唯一能走通的是 macFUSE。
+- **挂载方向（2026-11-30，用户定）**：FUSE → File Provider——有了 File Provider 就不需要 FUSE，不共存；FP 已落地，FUSE 后端已于 v0.73.9 移除（2026-12-23 用户下令删干净）。
 - **手机版搁置（2026-11-27，用户定）**：只做查看、下载、上传，不做添加网盘；设计稿 `docs/mobile-app.md` 留档待重启；手机首页 700 字重是用户拍板的例外，仅限 .mhome。
 - **云同步搁置（2026-11-27，用户定）**：设计稿 `docs/cloud-sync-design.md` 留档暂不实现（载体默认 OneDrive、只同步长效凭证已定；口令、免费/Pro、轮询、首次接入传输方式未定）；iCloud 方案已放下（需付费开发者账号且 Android 用不了）。
 - **天翼云盘接入（v0.57.0–v0.67.0）**：逆向 PC 客户端协议（AGPL 只重写不抄），扫码登录为主、密码备用；v0.59.0 修 18 位 id float64 精度 bug（`Str` 原样保留数字字面量）；v0.65.0 修信封形态 InvalidSessionKey 不刷新；v0.66.0 补 Phase 6 探针 + >2 GB 事前拒绝 + ListSorted 三档；v0.67.0 家庭云（免费，第二 Mount + 转存）。真账号证据仍只有扫码登录、根目录、容量三项，Phase 6 探针 0 项完成。
