@@ -124,14 +124,14 @@ jobs:
             resources/tray-icon.png
           # 底色/模板校验：icon 四角须白底不透明，tray 角须透明、
           # 云朵中心须黑色不透明，任一不对停住不发坏图标。
-          icon_corner="$(magick resources/icon.png -format '%[pixel:p{0,0}]' info:)"
-          echo "icon corner: $icon_corner"
-          [ "$icon_corner" = "srgb(255,255,255)" ] || { echo "icon.png 不是白底满幅"; exit 1; }
-          tray_corner="$(magick resources/tray-icon.png -format '%[pixel:p{0,0}]' info:)"
-          tray_center="$(magick resources/tray-icon.png -format '%[pixel:p{32,32}]' info:)"
-          echo "tray corner: $tray_corner center: $tray_center"
-          [ "$tray_corner" = "srgba(0,0,0,0)" ] || { echo "tray-icon.png 角不透明"; exit 1; }
-          [ "$tray_center" = "srgba(0,0,0,1)" ] || { echo "tray-icon.png 不是黑色剪影"; exit 1; }
+          icon_corner="$(magick resources/icon.png -format '%[fx:p{0,0}.r],%[fx:p{0,0}.g],%[fx:p{0,0}.b]' info:)"
+          echo "icon corner rgb: $icon_corner"
+          [ "$icon_corner" = "1,1,1" ] || { echo "icon.png 不是白底满幅"; exit 1; }
+          tray_corner_a="$(magick resources/tray-icon.png -format '%[fx:p{0,0}.a]' info:)"
+          tray_center="$(magick resources/tray-icon.png -format '%[fx:p{32,32}.r],%[fx:p{32,32}.a]' info:)"
+          echo "tray corner alpha: $tray_corner_a center r,a: $tray_center"
+          [ "$tray_corner_a" = "0" ] || { echo "tray-icon.png 角不透明"; exit 1; }
+          [ "$tray_center" = "0,1" ] || { echo "tray-icon.png 不是黑色剪影"; exit 1; }
           for f in resources/icon.png resources/tray-icon.png; do
             w="$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')"
             h="$(sips -g pixelHeight "$f" | awk '/pixelHeight/{print $2}')"
