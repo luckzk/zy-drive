@@ -40,6 +40,17 @@ export function AboutSection({
     <section className="settings-card">
     <SectionHead section="about" title={t(lang, 'about')} desc="版本信息。" />
     <Row title="后端版本" control={<span>{versions?.backend ?? '—'}</span>} />
+    {(() => {
+      // Swift 壳构建标识：桥注入 window.__zyShell（mygo 版无此值，不显示）。
+      const shell = (window as unknown as { __zyShell?: { kind?: string; version?: string } }).__zyShell
+      return shell?.kind ? (
+        <Row
+          title="桌面壳"
+          desc="Swift 壳 + Go 核心构建（去 mygo 路线）。"
+          control={<span>{shell.kind}{shell.version ? ` ${shell.version}` : ''}</span>}
+        />
+      ) : null
+    })()}
     <Row title="前端版本" control={<span>{FRONTEND_VERSION}</span>} />
     <Row
       title="协议版本"

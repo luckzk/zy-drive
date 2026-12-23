@@ -39,6 +39,7 @@ import (
 	"github.com/egoist/mygo"
 
 	"github.com/luckzk/zy-drive/internal/app"
+	"github.com/luckzk/zy-drive/internal/coldstart"
 	"github.com/luckzk/zy-drive/internal/version"
 )
 
@@ -283,8 +284,12 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		}); err != nil {
 			log.Printf("desktop: tray unavailable: %v", err)
 		}
+		winURL := "/"
+		if coldstart.Enabled() {
+			winURL = "/?coldstart=1"
+		}
 		mainWin = mygo.NewWindow(mygo.WindowOptions{
-			Title: "ZyDrive", URL: "/",
+			Title: "ZyDrive", URL: winURL,
 			Width: 1280, Height: 800, MinWidth: 960, MinHeight: 600,
 			StateKey: "main",
 		})
@@ -306,6 +311,7 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 		// no check here: CloseEvent carries no SessionEnding
 		// field, and mygo ignores PreventDefault then anyway
 		// (see Window.OnClose, window.go:2100).
+		coldstart.Mark("window-created")
 		mainWin.OnClose(func(e *mygo.CloseEvent) {
 			if application.ExitConfirmed() {
 				return

@@ -1,60 +1,43 @@
 #!/usr/bin/env bash
-# package-macos.sh — ZyDrive macOS 打包（File Provider 第一版，自签分发）
+# package-macos.sh — ZyDrive macOS 打包（Swift 壳阶段 3，docs/swift-shell-plan.md）
 #
-# 一条命令出含 File Provider 扩展的自签 .app 并打 zip：
-#   mygo build（桌面本体）→ xcodebuild（扩展 + 小助手，未签名）
-#   → 注入 PlugIns/ 与 Helpers/ → 自签证书内层先签 → 自检 → ditto 打 zip。
+# 默认打 Swift 壳包：Swift 壳（Contents/MacOS/ZyDrive）+ Go 核心
+# zydrive-core（Contents/Helpers/）+ 常驻 fpdaemon + File Provider
+# 扩展 appex + 诊断小助手 + 桥 dylib，swiftc 直编（与 GitHub CI
+# release-macos.yml 同一条已实测路线，不依赖 Xcode 工程 scheme），
+# 分层签名内层先签（绝不能只 codesign --deep，会剥 appex
+# entitlements 并丢扩展注册，2026-12-17/18 教训）。
+# --shell=mygo 打旧 mygo 桌面包（保留一个大版本可切回，计划 §7）。
 #
-# 口径（docs/file-provider-architecture.md §8.2/§8.4/§8.7，用户 2026-12-17 定）：
-#   不开 Apple Developer Program：无 Developer ID、无公证、不进 App Store。
-#   用自签代码签名证书签名（身份稳定，更新后 TCC 权限与扩展注册不丢），
-#   用户首次打开手动放行 Gatekeeper（引导见 docs/macos-install.md）。
-#   不改 `make app` 默认行为：make app 仍产出不含扩展的包，含扩展的自签包
-#   只走本脚本。
+# 口径（docs/file-provider-architecture.md §8，用户 2026-12-17 定）：
+#   不开 Apple Developer Program：无 Developer ID、无公证。
+#   自签证书签名（身份稳定）或 --adhoc 本机测试；用户首次打开
+#   手动放行 Gatekeeper（引导见 docs/macos-install.md）。
 #
-# 用法（在 Mac 上、仓库根目录或任意目录均可）：
+# 用法（在 Mac 上）：
 #   export ZYDRIVE_SIGN_IDENTITY="ZyDrive Self-Signed Code Signing"
-#   bash scripts/package-macos.sh
-#
-#   证书还没有？先跑 scripts/make-signing-cert.sh 生成并备份私钥，
-#   它会打印要 export 的身份名。私钥只在本机钥匙串 + 离线备份里，
-#   不进仓库、不进本脚本、不进日志（架构 §8.4）。
+#   bash scripts/package-macos.sh [--shell=swift|mygo] [--pro]
+#   bash scripts/package-macos.sh --adhoc            # 本机测试
+#   bash scripts/package-macos.sh --dry-run          # 只校验+打印计划（Linux 可跑）
 #
 # 选项：
-#   --adhoc          ad-hoc 签名（identity -），仅本机测试。
-#                    警告：ad-hoc 无身份、每版 code hash 都变，更新后
-#                    TCC 权限/扩展注册/domain 关联可能要重走（§8.4），
-#                    绝不能拿 ad-hoc 包当正式分发包发给用户。
-#   --skip-mygo      跳过 mygo build（复用 build/darwin-arm64/ZyDrive.app），
-#                    M0 反复试签名/entitlements 变体时省时间。
-#   --skip-xcodebuild 跳过 xcodebuild（复用上次编出的 .appex 与小助手）。
-#   -h, --help       显示本说明。
+#   --shell=swift|mygo  桌面壳，默认 swift（阶段 3 切换；mygo 保留切回）。
+#   --pro               官方包：core/desktop 带 -tags pro（私有模块
+#                       zy-drive-pro 须已 replace 到本地检出，见私有
+#                       仓库 CI 口径；公开构建不要加）。
+#   --adhoc             ad-hoc 签名，仅本机测试，不能分发。
+#   --skip-frontend     跳过前端构建（复用 frontend/dist）。
+#   --skip-mygo         仅 --shell=mygo：复用已有 build/darwin-arm64/ZyDrive.app。
+#   --dry-run           校验参数/文件并打印将执行的步骤，不构建。
+#   -h, --help          显示本说明。
 #
-# 可调环境变量（默认按 WP-06 的工程约定，工程落地后对不上就改这里，
-# 不要改脚本逻辑）：
-#   ZYDRIVE_SIGN_IDENTITY  自签证书身份名（必填，除非 --adhoc）。
-#   XCODE_PROJECT          默认 ZyDriveFileProvider/ZyDriveFileProvider.xcodeproj
-#                          （仓库根 ZyDriveFileProvider/ 下，架构 §8.7）。
-#   FP_SCHEME              扩展 scheme，默认 ZyDriveFileProvider。
-#   HELPER_SCHEME          小助手 scheme，默认 zydrive-fphelper；
-#                          设为空字符串表示扩展 scheme 已连带编出小助手、
-#                          不再单独编。
-#   APP_ENTITLEMENTS       桌面 .app 的 entitlements；不设则在
-#                          ZyDriveFileProvider/ 下找 App.entitlements。
-#   EXTENSION_ENTITLEMENTS 扩展的 entitlements；不设则同上找
-#                          Extension.entitlements。
-#   HELPER_ENTITLEMENTS    小助手的 entitlements（可选）；不设则找
-#                          Helper.entitlements，找不到就无 entitlements 签。
-#   M0 回退阶梯（架构 §8.3）试不同 entitlement 组合时，用上面三个变量
-#   指向变体文件即可，不用改脚本。
+# 版本同包校验（计划 §5 防半更新）：VERSION 文件 = app Info.plist =
+# appex Info.plist = zydrive-core --version = fpdaemon --version，
+# 任一不一致停住不打 zip。壳运行时再校验 core 版本（main.swift）。
 #
 # 产物：
-#   build/darwin-arm64/ZyDrive.app           （含扩展、已签名）
-#   build/ZyDrive-<版本>-macos-arm64.zip     （分发包，版本读 VERSION 文件）
-#   build/ZyDrive-<版本>-macos-arm64.zip.sha256  （校验和，给安装脚本用）
-#
-# 失败时停住并打印失败步骤；已完成的步骤不自动回滚（重跑本脚本即可，
-# 每一步都可重入：注入前先删旧 .appex/小助手，签名用 --force 覆盖）。
+#   build/darwin-arm64/ZyDrive.app
+#   build/ZyDrive-<版本>-macos-arm64.zip + .sha256
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,25 +45,30 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
 APP_DIR="build/darwin-arm64/ZyDrive.app"
-DERIVED_DATA="build/xcode-derived"
-PRODUCTS_DIR="$DERIVED_DATA/Build/Products/Release"
 APPEX_NAME="ZyDriveFileProvider.appex"
-HELPER_NAME="zydrive-fphelper"
 
+SHELL_KIND="swift"
 ADHOC=0
+PRO=0
+SKIP_FRONTEND=0
 SKIP_MYGO=0
-SKIP_XCODEBUILD=0
+DRY_RUN=0
 for arg in "$@"; do
   case "$arg" in
+    --shell=swift|--shell=mygo) SHELL_KIND="${arg#--shell=}" ;;
+    --shell=*) echo "不认识的壳：$arg（可用 --shell=swift 或 --shell=mygo）" >&2; exit 1 ;;
+    --pro) PRO=1 ;;
     --adhoc) ADHOC=1 ;;
+    --skip-frontend) SKIP_FRONTEND=1 ;;
     --skip-mygo) SKIP_MYGO=1 ;;
-    --skip-xcodebuild) SKIP_XCODEBUILD=1 ;;
+    --skip-xcodebuild) echo "提示：--skip-xcodebuild 已废弃（扩展改 swiftc 直编），忽略。" >&2 ;;
+    --dry-run) DRY_RUN=1 ;;
     -h|--help)
       sed -n '2,/^set -euo pipefail/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//; /^set -euo pipefail/d'
       exit 0
       ;;
     *)
-      echo "不认识的选项：$arg（可用：--adhoc --skip-mygo --skip-xcodebuild -h）" >&2
+      echo "不认识的选项：$arg（可用：--shell=swift|mygo --pro --adhoc --skip-frontend --skip-mygo --dry-run -h）" >&2
       exit 1
       ;;
   esac
@@ -89,248 +77,290 @@ done
 step=""
 trap 'code=$?; echo "打包失败：第 [$step] 步出错（退出码 $code）。已完成的步骤不会自动回滚，修好原因后重跑本脚本即可。" >&2; exit $code' ERR
 
-# ---- 前置检查（全过才动手，避免编了半天才发现没证书） ----
-step="前置检查：macOS、工具、图标、Xcode 工程、entitlements、签名身份"
-[ "$(uname -s)" = "Darwin" ] || { echo "本脚本只能在 Mac 上跑（xcodebuild/codesign/ditto 都是 macOS 工具）。" >&2; exit 1; }
+VERSION="$(tr -d '[:space:]' < VERSION)"
+[ -n "$VERSION" ] || { echo "VERSION 文件为空，定不了包版本。" >&2; exit 1; }
+ZIP_PATH="build/ZyDrive-$VERSION-macos-arm64.zip"
+GO_TAGS=""
+# 编译机 CLT 残留 module.modulemap 绕法（~/TOOLS.md）：克隆工具链在
+# ~/zydrive-fp-build/clt-fix 时给所有 swiftc 传 -resource-dir 指过去；
+# CI/正常 Mac 无此目录，不传。SWIFT_RESOURCE_DIR 可显式指定。
+SWIFT_ARGS=()
+if [ -n "${SWIFT_RESOURCE_DIR:-}" ]; then
+  SWIFT_ARGS=(-resource-dir "$SWIFT_RESOURCE_DIR")
+else
+  for cand in "$HOME/zydrive-fp-build/clt-fix/usr/lib/swift" \
+              "$HOME/zydrive-fp-build/clt-fix/lib/swift"; do
+    if [ -d "$cand" ]; then SWIFT_ARGS=(-resource-dir "$cand"); break; fi
+  done
+fi
+[ "$PRO" -eq 1 ] && GO_TAGS="-tags pro"
+
+APP_ENTITLEMENTS="${APP_ENTITLEMENTS:-ZyDriveFileProvider/App.entitlements}"
+EXTENSION_ENTITLEMENTS="${EXTENSION_ENTITLEMENTS:-ZyDriveFileProvider/Extension/Extension.entitlements}"
+HELPER_ENTITLEMENTS="${HELPER_ENTITLEMENTS:-ZyDriveFileProvider/Helper/Helper.entitlements}"
+
+# ---- 干跑：校验仓库侧文件 + 打印计划（Linux/CI 语法门） ----
+if [ "$DRY_RUN" -eq 1 ]; then
+  step="干跑校验"
+  for f in "$APP_ENTITLEMENTS" "$EXTENSION_ENTITLEMENTS" "$HELPER_ENTITLEMENTS" \
+           ZyDriveFileProvider/Extension/Info.plist \
+           ZyDriveFileProvider/Helper/Bridge.swift \
+           ZyDriveShell/main.swift cmd/core/main.go cmd/fphelper \
+           scripts/install-macos.sh docs/macos-install.md; do
+    [ -e "$f" ] || { echo "干跑校验失败：缺 $f" >&2; exit 1; }
+  done
+  if [ -f resources/icon.png ]; then
+    python3 -c "import struct,sys; d=open('resources/icon.png','rb').read(24); w,h=struct.unpack('>II',d[16:24]); sys.exit(0 if w==h else 1)" \
+      || { echo "干跑校验失败：resources/icon.png 不是正方形，Dock 图标会被压扁。重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
+  else
+    echo "干跑提示：resources/icon.png 不存在（打包机/CI 现场生成），正式打包前必须有。"
+  fi
+  echo "干跑通过：将打包 ZyDrive $VERSION（shell=$SHELL_KIND pro=$PRO adhoc=$ADHOC）"
+  echo "  1. 前端构建（skip=$SKIP_FRONTEND）"
+  if [ "$SHELL_KIND" = "swift" ]; then
+    echo "  2. swiftc 编 Swift 壳 + go build zydrive-core（$GO_TAGS）组装 .app 骨架（Info.plist/icns 版本=$VERSION）"
+  else
+    echo "  2. mygo build 桌面本体（skip=$SKIP_MYGO）"
+  fi
+  echo "  3. swiftc 直编 appex（Info.plist 版本=$VERSION）+ 小助手 + 桥 dylib；go build fpdaemon"
+  echo "  4. 注入 dist/tray 图标；版本同包校验（app/appex/core/fpdaemon=$VERSION）"
+  echo "  5. 分层签名内层先签（appex→小助手→fpdaemon→core→桥→主程序→app，禁只 --deep）"
+  echo "  6. codesign --verify --deep --strict 自检 + ditto 打 $ZIP_PATH"
+  exit 0
+fi
+
+# ---- 前置检查 ----
+step="前置检查：macOS、工具、图标、entitlements、签名身份"
+[ "$(uname -s)" = "Darwin" ] || { echo "本脚本只能在 Mac 上跑（swiftc/codesign/ditto 都是 macOS 工具）。Linux 上用 --dry-run 校验。" >&2; exit 1; }
 if [ "$(uname -m)" != "arm64" ]; then
-  echo "警告：这台 Mac 是 $(uname -m)，不是 Apple Silicon。本脚本固定打 arm64 包（架构 §8.7），Intel 包不在第一版范围。" >&2
+  echo "警告：这台 Mac 是 $(uname -m)，不是 Apple Silicon。本脚本固定打 arm64 包。" >&2
 fi
-for c in xcodebuild codesign ditto security shasum; do
-  command -v "$c" >/dev/null || { echo "缺工具：$c。xcodebuild 需要装 Xcode（不只是 Command Line Tools）；其余是 macOS 自带，缺了说明系统环境异常。" >&2; exit 1; }
+for c in swiftc codesign ditto security shasum go plutil sips iconutil; do
+  command -v "$c" >/dev/null || { echo "缺工具：$c。swiftc 需要 Xcode 或 Command Line Tools；go 需要 Go 工具链；其余是 macOS 自带。" >&2; exit 1; }
 done
-if [ "$SKIP_MYGO" -eq 0 ]; then
-  command -v mygo >/dev/null || { echo "mygo CLI 不在 PATH。安装：go install github.com/egoist/mygo/cmd/mygo@v0.10.0（与 Makefile 的 app 目标同口径）。" >&2; exit 1; }
-  # 与 Makefile 的 check-icon 同口径：没有图标 .app 会用通用图标。
-  [ -f resources/icon.png ] || { echo "resources/icon.png 不存在，.app 会用通用图标。先重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
-  # 图标必须正方形：非正方形源图会被 mygo 拉进方形的 .icns/Dock
-  # 槽位压扁（2026-12-19 用户截图，源图曾是 1024x723）。口径为
-  # 1024x1024 白底满幅、云朵 640x452 居中：透明底在 macOS 26
-  # 被圆角方块补浅绿底并放大裁切（2026-12-22 用户截图）。
-  ICON_W="$(sips -g pixelWidth resources/icon.png 2>/dev/null | awk '/pixelWidth/{print $2}')"
-  ICON_H="$(sips -g pixelHeight resources/icon.png 2>/dev/null | awk '/pixelHeight/{print $2}')"
-  [ -n "$ICON_W" ] && [ "$ICON_W" = "$ICON_H" ] || { echo "resources/icon.png 不是正方形（${ICON_W}x${ICON_H}），Dock 图标会被压扁。重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
+if [ "$SHELL_KIND" = "mygo" ] && [ "$SKIP_MYGO" -eq 0 ]; then
+  command -v mygo >/dev/null || { echo "mygo CLI 不在 PATH。安装：go install github.com/egoist/mygo/cmd/mygo@v0.10.0" >&2; exit 1; }
 fi
-
-XCODE_PROJECT="${XCODE_PROJECT:-ZyDriveFileProvider/ZyDriveFileProvider.xcodeproj}"
-# 架构 §8.7 流程图里写的是 ZyDriveFileProvider.xcodeproj、文字说工程放
-# 仓库根 ZyDriveFileProvider/；两个位置都认，默认先找目录内那个。
-if [ ! -d "$XCODE_PROJECT" ] && [ -d "ZyDriveFileProvider.xcodeproj" ]; then
-  XCODE_PROJECT="ZyDriveFileProvider.xcodeproj"
-fi
-[ -d "$XCODE_PROJECT" ] || {
-  echo "找不到 Xcode 工程：$XCODE_PROJECT" >&2
-  echo "File Provider 扩展工程（WP-06）还没落地，或路径与约定不一致。" >&2
-  echo "工程在别处时用 XCODE_PROJECT=<路径> 指定后重跑。" >&2
-  exit 1
-}
-FP_SCHEME="${FP_SCHEME:-ZyDriveFileProvider}"
-HELPER_SCHEME="${HELPER_SCHEME-zydrive-fphelper}"
-
-# entitlements：env 指定优先；否则在工程目录下按约定文件名找。
-# 确切 key 以 WP-06 工程为准（架构 §8.2 表格：待核实、M0 回填），
-# 本脚本只负责把文件传给 codesign，不生成、不改内容。
-find_entitlements() {
-  # $1 = 文件名；找到打印路径，找不到打印空。
-  find ZyDriveFileProvider -maxdepth 3 -name "$1" -type f 2>/dev/null | sort | head -n 1
-}
-APP_ENTITLEMENTS="${APP_ENTITLEMENTS:-$(find_entitlements App.entitlements)}"
-EXTENSION_ENTITLEMENTS="${EXTENSION_ENTITLEMENTS:-$(find_entitlements Extension.entitlements)}"
-HELPER_ENTITLEMENTS="${HELPER_ENTITLEMENTS:-$(find_entitlements Helper.entitlements)}"
-[ -n "$APP_ENTITLEMENTS" ] && [ -f "$APP_ENTITLEMENTS" ] || {
-  echo "找不到桌面 .app 的 entitlements（App.entitlements）。" >&2
-  echo "WP-06 落地后应在 ZyDriveFileProvider/ 下；或用 APP_ENTITLEMENTS=<路径> 指定。" >&2
-  exit 1
-}
-[ -n "$EXTENSION_ENTITLEMENTS" ] && [ -f "$EXTENSION_ENTITLEMENTS" ] || {
-  echo "找不到扩展的 entitlements（Extension.entitlements）。" >&2
-  echo "WP-06 落地后应在 ZyDriveFileProvider/ 下；或用 EXTENSION_ENTITLEMENTS=<路径> 指定。" >&2
-  exit 1
-}
-if [ -n "$HELPER_ENTITLEMENTS" ] && [ ! -f "$HELPER_ENTITLEMENTS" ]; then
-  echo "HELPER_ENTITLEMENTS 指向的文件不存在：$HELPER_ENTITLEMENTS" >&2
-  exit 1
-fi
-
-# 签名身份：自签证书名从环境变量读；缺失就停住并指引生成流程，
-# 绝不默默退回 ad-hoc（那会打出一个身份不稳定的“正式包”，§8.4）。
+[ -f resources/icon.png ] || { echo "resources/icon.png 不存在，.app 会用通用图标。先重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
+ICON_W="$(sips -g pixelWidth resources/icon.png 2>/dev/null | awk '/pixelWidth/{print $2}')"
+ICON_H="$(sips -g pixelHeight resources/icon.png 2>/dev/null | awk '/pixelHeight/{print $2}')"
+[ -n "$ICON_W" ] && [ "$ICON_W" = "$ICON_H" ] || { echo "resources/icon.png 不是正方形（${ICON_W}x${ICON_H}），Dock 图标会被压扁。重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
+for f in "$APP_ENTITLEMENTS" "$EXTENSION_ENTITLEMENTS" "$HELPER_ENTITLEMENTS"; do
+  [ -f "$f" ] || { echo "找不到 entitlements：$f" >&2; exit 1; }
+done
 if [ "$ADHOC" -eq 1 ]; then
   IDENTITY="-"
   echo "警告：--adhoc 模式，仅本机测试。ad-hoc 无签名身份、每版 code hash 都变，"
-  echo "      更新后 TCC 权限/扩展注册/domain 关联可能要重走（架构 §8.4）。"
-  echo "      这个包不要发给用户、不要上传 Release。"
+  echo "      更新后 TCC 权限/扩展注册/domain 关联可能要重走。这个包不要发给用户。"
 else
   IDENTITY="${ZYDRIVE_SIGN_IDENTITY:-}"
   [ -n "$IDENTITY" ] || {
     echo "没给签名身份：环境变量 ZYDRIVE_SIGN_IDENTITY 为空。" >&2
-    echo "自签证书生成（只需一次，私钥务必离线备份）：" >&2
-    echo "  bash scripts/make-signing-cert.sh" >&2
-    echo "然后按它打印的命令 export ZYDRIVE_SIGN_IDENTITY 再重跑本脚本。" >&2
+    echo "自签证书生成（只需一次，私钥务必离线备份）：bash scripts/make-signing-cert.sh" >&2
     echo "只想本机试打包流程可用 --adhoc（仅测试，不能分发）。" >&2
     exit 1
   }
   if ! security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$IDENTITY\""; then
     echo "钥匙串里找不到可用的代码签名身份：「$IDENTITY」" >&2
-    echo "当前钥匙串里的代码签名身份：" >&2
     security find-identity -v -p codesigning 2>/dev/null | sed 's/^/  /' >&2 || true
     echo "还没生成证书就跑：bash scripts/make-signing-cert.sh" >&2
-    echo "换了新 Mac 就从离线备份恢复：bash scripts/make-signing-cert.sh restore <备份.p12>" >&2
-    echo "证书在但不在上面列表里，多半是信任设置没开：钥匙串访问 → 找到该证书 →" >&2
-    echo "信任 → 代码签名选「始终信任」（make-signing-cert.sh 的说明里有细节）。" >&2
     exit 1
   fi
 fi
 
-VERSION="$(tr -d '[:space:]' < VERSION)"
-[ -n "$VERSION" ] || { echo "VERSION 文件为空，定不了 zip 文件名。" >&2; exit 1; }
-ZIP_PATH="build/ZyDrive-$VERSION-macos-arm64.zip"
-
-echo "版本：$VERSION"
+echo "版本：$VERSION  壳：$SHELL_KIND  pro：$PRO"
 echo "签名身份：$([ "$ADHOC" -eq 1 ] && echo 'ad-hoc（仅本机测试）' || echo "$IDENTITY")"
-echo "Xcode 工程：$XCODE_PROJECT（scheme：$FP_SCHEME${HELPER_SCHEME:+ + $HELPER_SCHEME}）"
-echo "entitlements：app=$APP_ENTITLEMENTS extension=$EXTENSION_ENTITLEMENTS helper=${HELPER_ENTITLEMENTS:-（无）}"
 echo "产物：$APP_DIR → $ZIP_PATH"
 
-# ---- 1. 桌面本体 ----
-if [ "$SKIP_MYGO" -eq 0 ]; then
-  step="1/6 mygo build 桌面本体（darwin/arm64，-skip-dmg）"
-  # 与 Makefile 的 app 目标同一条命令；mygo 会先跑 mygo.json 里的
-  # buildCommand（前端 npm run build），所以这一步慢是正常的。
-  mygo build -platform darwin/arm64 -skip-dmg
+# ---- 1. 前端 ----
+if [ "$SKIP_FRONTEND" -eq 0 ]; then
+  step="1/6 前端构建"
+  (cd frontend && npm run build)
 else
-  step="1/6 跳过 mygo build（--skip-mygo），检查已有 .app"
-  echo "跳过 mygo build，复用已有 $APP_DIR"
+  step="1/6 跳过前端构建（--skip-frontend）"
 fi
-[ -d "$APP_DIR" ] || { echo "mygo 没产出 $APP_DIR（或 --skip-mygo 时它不存在）。先去掉 --skip-mygo 跑一遍，或查 mygo 输出。" >&2; exit 1; }
+[ -f frontend/dist/index.html ] || { echo "frontend/dist/index.html 不存在，打包版会无 UI。先 cd frontend && npm run build，或去掉 --skip-frontend。" >&2; exit 1; }
 
-# ---- 2. 扩展 + 小助手（先不签，注入后再统一内层先签） ----
-if [ "$SKIP_XCODEBUILD" -eq 0 ]; then
-  step="2/6 xcodebuild 编扩展（$FP_SCHEME，Release，未签名）"
-  # CODE_SIGNING_ALLOWED=NO：构建期不签，签名统一在第 4 步做——
-  # 这样签名身份/entitlements 只在一个地方决定，M0 试回退阶梯
-  # （架构 §8.3）换 entitlements 变体不用改 Xcode 工程设置。
-  xcodebuild -project "$XCODE_PROJECT" -scheme "$FP_SCHEME" \
-    -configuration Release -derivedDataPath "$DERIVED_DATA" \
-    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-    build
-  if [ -n "$HELPER_SCHEME" ]; then
-    step="2/6 xcodebuild 编小助手（$HELPER_SCHEME，Release，未签名）"
-    xcodebuild -project "$XCODE_PROJECT" -scheme "$HELPER_SCHEME" \
-      -configuration Release -derivedDataPath "$DERIVED_DATA" \
-      ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-      build
+# ---- 2. 桌面本体 ----
+mkdir -p build/darwin-arm64
+if [ "$SHELL_KIND" = "swift" ]; then
+  step="2/6 组装 Swift 壳 .app 骨架 + 编壳/core"
+  rm -rf "$APP_DIR"
+  mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" \
+           "$APP_DIR/Contents/PlugIns" "$APP_DIR/Contents/Frameworks" \
+           "$APP_DIR/Contents/Resources/frontend"
+  # Info.plist：版本与 VERSION 同源（版本同包校验第 4 步核）。
+  cat > "$APP_DIR/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>ZyDrive</string>
+	<key>CFBundleDisplayName</key><string>ZyDrive</string>
+	<key>CFBundleExecutable</key><string>ZyDrive</string>
+	<key>CFBundleIdentifier</key><string>com.luckzk.zy-drive</string>
+	<key>CFBundleShortVersionString</key><string>$VERSION</string>
+	<key>CFBundleVersion</key><string>$VERSION</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+  plutil -lint "$APP_DIR/Contents/Info.plist"
+  # icns：icon.png（1024 正方形白底）→ iconset → AppIcon.icns。
+  ICONSET="$(mktemp -d)/AppIcon.iconset"
+  mkdir -p "$ICONSET"
+  for size in 16 32 128 256 512; do
+    sips -z $size $size resources/icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    sips -z $((size*2)) $((size*2)) resources/icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+  # Swift 壳（build.sh 处理编译机 CLT 残留绕法）。
+  bash ZyDriveShell/build.sh "$APP_DIR/Contents/MacOS/ZyDrive"
+  chmod +x "$APP_DIR/Contents/MacOS/ZyDrive"
+  # Go 核心。
+  # shellcheck disable=SC2086
+  GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath $GO_TAGS \
+    -o "$APP_DIR/Contents/Helpers/zydrive-core" ./cmd/core
+  chmod +x "$APP_DIR/Contents/Helpers/zydrive-core"
+else
+  if [ "$SKIP_MYGO" -eq 0 ]; then
+    step="2/6 mygo build 桌面本体（darwin/arm64，-skip-dmg）"
+    if [ "$PRO" -eq 1 ]; then
+      GOFLAGS="-tags=pro ${GOFLAGS:-}" mygo build -platform darwin/arm64 -skip-dmg
+    else
+      mygo build -platform darwin/arm64 -skip-dmg
+    fi
+  else
+    step="2/6 跳过 mygo build（--skip-mygo），检查已有 .app"
+    echo "跳过 mygo build，复用已有 $APP_DIR"
   fi
-else
-  step="2/6 跳过 xcodebuild（--skip-xcodebuild），检查已有产物"
-  echo "跳过 xcodebuild，复用 $PRODUCTS_DIR 里的产物"
+  [ -d "$APP_DIR" ] || { echo "mygo 没产出 $APP_DIR（或 --skip-mygo 时它不存在）。" >&2; exit 1; }
+  mkdir -p "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/PlugIns" \
+           "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/frontend"
+  # mygo 包版本对齐 VERSION（mygo.json version 应已一致，这里强制同源）。
+  plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP_DIR/Contents/Info.plist"
+  plutil -replace CFBundleVersion -string "$VERSION" "$APP_DIR/Contents/Info.plist"
 fi
 
-APPEX_SRC="$PRODUCTS_DIR/$APPEX_NAME"
-[ -d "$APPEX_SRC" ] || APPEX_SRC="$(find "$DERIVED_DATA" -name "$APPEX_NAME" -type d 2>/dev/null | sort | head -n 1)"
-[ -n "$APPEX_SRC" ] && [ -d "$APPEX_SRC" ] || {
-  echo "xcodebuild 产物里找不到 $APPEX_NAME（在 $DERIVED_DATA 下找过）。" >&2
-  echo "多半是 FP_SCHEME 与工程里的 scheme 名对不上（当前：$FP_SCHEME），" >&2
-  echo "用 xcodebuild -project $XCODE_PROJECT -list 看真实 scheme 名后以 FP_SCHEME= 指定。" >&2
-  exit 1
-}
-HELPER_SRC="$PRODUCTS_DIR/$HELPER_NAME"
-[ -f "$HELPER_SRC" ] || HELPER_SRC="$(find "$DERIVED_DATA" -name "$HELPER_NAME" -type f 2>/dev/null | sort | head -n 1)"
-[ -n "$HELPER_SRC" ] && [ -f "$HELPER_SRC" ] || {
-  echo "xcodebuild 产物里找不到小助手 $HELPER_NAME（在 $DERIVED_DATA 下找过）。" >&2
-  echo "多半是 HELPER_SCHEME 与工程里的 scheme 名对不上（当前：${HELPER_SCHEME:-空}），" >&2
-  echo "或小助手 target 的产物名不是 $HELPER_NAME。用 xcodebuild -list 核对后以 HELPER_SCHEME= 指定。" >&2
-  exit 1
-}
+# ---- 3. 扩展 + 小助手 + 桥 + fpdaemon（swiftc 直编，CI 同路线） ----
+step="3/6 swiftc 编扩展/小助手/桥 + go build fpdaemon"
+APPEX="$APP_DIR/Contents/PlugIns/$APPEX_NAME"
+rm -rf "$APPEX"
+mkdir -p "$APPEX/Contents/MacOS"
+swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -O -parse-as-library \
+  -module-name ZyDriveFileProvider \
+  -target arm64-apple-macos14.0 \
+  -framework FileProvider -framework UniformTypeIdentifiers \
+  -Xlinker -e -Xlinker _NSExtensionMain \
+  -o "$APPEX/Contents/MacOS/ZyDriveFileProvider" \
+  ZyDriveFileProvider/Shared/DTO.swift \
+  ZyDriveFileProvider/Shared/Descriptor.swift \
+  ZyDriveFileProvider/Shared/DaemonClient.swift \
+  ZyDriveFileProvider/Extension/Extension.swift \
+  ZyDriveFileProvider/Extension/Enumerator.swift \
+  ZyDriveFileProvider/Extension/Item.swift \
+  ZyDriveFileProvider/Extension/Staging.swift \
+  ZyDriveFileProvider/Extension/Progress.swift
+cp ZyDriveFileProvider/Extension/Info.plist "$APPEX/Contents/Info.plist"
+/usr/libexec/PlistBuddy \
+  -c "Set :CFBundleExecutable ZyDriveFileProvider" \
+  -c "Set :CFBundleIdentifier com.luckzk.zy-drive.fileprovider" \
+  -c "Set :CFBundleName ZyDriveFileProvider" \
+  -c "Set :CFBundleDevelopmentRegion en" \
+  -c "Set :CFBundleShortVersionString $VERSION" \
+  -c "Set :CFBundleVersion $VERSION" \
+  -c "Set :NSExtension:NSExtensionPrincipalClass ZyDriveFileProvider.ZyDriveFileProviderExtension" \
+  "$APPEX/Contents/Info.plist"
+plutil -extract LSMinimumSystemVersion raw "$APPEX/Contents/Info.plist" >/dev/null 2>&1 || \
+  /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 14.0" "$APPEX/Contents/Info.plist"
+plutil -lint "$APPEX/Contents/Info.plist"
 
-# ---- 3. 注入 .app ----
-step="3/6 注入扩展与小助手到 $APP_DIR"
-# .appex 位置是苹果规范：宿主应用 Contents/PlugIns/（架构 §8.2）。
-# 小助手放 Contents/Helpers/，Go 侧按这个相对路径找它调 addDomain 等。
-mkdir -p "$APP_DIR/Contents/PlugIns" "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/Frameworks"
-# domain 管理桥 dylib（2026-12-17 编译机实测：add/remove/getDomains
-# 必须宿主 App 主进程调用，小助手子进程不行；桌面 dlopen 本 dylib
-# 进程内调用，见 ZyDriveFileProvider/Helper/Bridge.swift）。
-swiftc -emit-library -o "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib" \
-  ZyDriveFileProvider/Helper/Bridge.swift -framework FileProvider \
-  -target arm64-apple-macos14.0
-# 前端 dist 随包（桌面按 Contents/Resources/frontend/dist 查找，
-# 不带则打包版无 UI 回落 dev shell，M0 冒烟发现）。
-mkdir -p "$APP_DIR/Contents/Resources/frontend"
-rm -rf "$APP_DIR/Contents/Resources/frontend/dist"
-ditto frontend/dist "$APP_DIR/Contents/Resources/frontend/dist"
-# 菜单栏图标（桌面按 Contents/Resources/tray-icon.png 查找，
-# 缺失时回退 app 图标；mygo build 只带 icon.png）。tray 为
-# 彩色云朵透明底，不用模板图（v0.73.6 模板在 macOS 26 菜单栏成白矩形）。
-if [ -f resources/tray-icon.png ]; then
-  ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
-fi
-rm -rf "$APP_DIR/Contents/PlugIns/$APPEX_NAME"
-ditto "$APPEX_SRC" "$APP_DIR/Contents/PlugIns/$APPEX_NAME"
-rm -f "$APP_DIR/Contents/Helpers/$HELPER_NAME"
-ditto "$HELPER_SRC" "$APP_DIR/Contents/Helpers/$HELPER_NAME"
-chmod +x "$APP_DIR/Contents/Helpers/$HELPER_NAME"
-# 常驻 helper daemon（2026-12-18）：Go 二进制，LaunchAgent 拉起，
-# 桌面退出后挂载后台继续。交叉编译 arm64 注入 Helpers/。
+swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -O -target arm64-apple-macos14.0 -framework FileProvider \
+  -o "$APP_DIR/Contents/Helpers/zydrive-fphelper" \
+  ZyDriveFileProvider/Shared/DTO.swift \
+  ZyDriveFileProvider/Shared/Descriptor.swift \
+  ZyDriveFileProvider/Shared/DaemonClient.swift \
+  ZyDriveFileProvider/Helper/main.swift
+chmod +x "$APP_DIR/Contents/Helpers/zydrive-fphelper"
+
+# domain 管理桥 dylib：宿主 App 主进程 dlopen 进程内调用
+# （子进程调 NSFileProviderManager 必失败，2026-12-17 实测；
+# Swift 壳模式下由 core 进程 dlopen，同理）。
+swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -O -emit-library -target arm64-apple-macos14.0 \
+  -framework FileProvider \
+  -o "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib" \
+  ZyDriveFileProvider/Helper/Bridge.swift
+
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
   -o "$APP_DIR/Contents/Helpers/zydrive-fpdaemon" ./cmd/fphelper
 chmod +x "$APP_DIR/Contents/Helpers/zydrive-fpdaemon"
-echo "已注入：Contents/PlugIns/$APPEX_NAME、Contents/Helpers/$HELPER_NAME、Contents/Helpers/zydrive-fpdaemon"
 
-# ---- 4. 签名：内层先签，最后签整个 .app ----
-step="4/6 签名（内层先签：扩展 → 小助手 → 整个 .app）"
-# 顺序不能反：签 .app 会把内层代码的签名封进外层封印里，内层后改
-# （含重签）会让外层封印失效。所以扩展、小助手先签，.app 最后签。
-#
-# 不加 --options runtime（hardened runtime）：架构 §8.7 口径——
-# hardened runtime 是公证的前提，本项目不做公证、没有强制要求；
-# 开了反而要为 Go 二进制/扩展逐项配 hardened-runtime 专用
-# entitlements（allow-jit、disable-library-validation 等），
-# 第一版不引入这个变量。M0 若发现某 macOS 版本对自签包有额外
-# 要求，再按实测回填本节。
-# --timestamp=none：自签证书没有苹果时间戳服务背书，签名有效性
-# 跟证书有效期走（证书设 10 年，见 make-signing-cert.sh）；显式关掉
-# 也让打包不依赖网络、结果可复现。
-codesign --force --sign "$IDENTITY" --timestamp=none \
-  --entitlements "$EXTENSION_ENTITLEMENTS" \
-  "$APP_DIR/Contents/PlugIns/$APPEX_NAME"
-if [ -n "$HELPER_ENTITLEMENTS" ]; then
-  codesign --force --sign "$IDENTITY" --timestamp=none \
-    --entitlements "$HELPER_ENTITLEMENTS" \
-    "$APP_DIR/Contents/Helpers/$HELPER_NAME"
-else
-  codesign --force --sign "$IDENTITY" --timestamp=none \
-    "$APP_DIR/Contents/Helpers/$HELPER_NAME"
+# 前端 dist + 菜单栏彩色云朵图标随包。
+rm -rf "$APP_DIR/Contents/Resources/frontend/dist"
+ditto frontend/dist "$APP_DIR/Contents/Resources/frontend/dist"
+if [ -f resources/tray-icon.png ]; then
+  ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
 fi
+echo "已组装：MacOS 主程序、Helpers（core/fpdaemon/小助手）、PlugIns/appex、Frameworks/桥"
+
+# ---- 4. 版本同包校验 ----
+step="4/6 版本同包校验（app/appex/core/fpdaemon=$VERSION）"
+check_plist_version() {
+  local plist="$1" label="$2" v
+  v="$(plutil -extract CFBundleShortVersionString raw "$plist")"
+  [ "$v" = "$VERSION" ] || { echo "版本不一致：$label=$v，VERSION=$VERSION。停住不打 zip（防半更新）。" >&2; exit 1; }
+  echo "  $label=$v"
+}
+check_plist_version "$APP_DIR/Contents/Info.plist" "app"
+check_plist_version "$APPEX/Contents/Info.plist" "appex"
+FPDAEMON_V="$("$APP_DIR/Contents/Helpers/zydrive-fpdaemon" --version | awk '{print $2}')"
+[ "$FPDAEMON_V" = "$VERSION" ] || { echo "版本不一致：fpdaemon=$FPDAEMON_V，VERSION=$VERSION。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
+echo "  fpdaemon=$FPDAEMON_V"
+if [ "$SHELL_KIND" = "swift" ]; then
+  CORE_V="$("$APP_DIR/Contents/Helpers/zydrive-core" --version | awk '{print $2}')"
+  [ "$CORE_V" = "$VERSION" ] || { echo "版本不一致：core=$CORE_V，VERSION=$VERSION。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
+  echo "  core=$CORE_V"
+fi
+
+# ---- 5. 签名：内层先签，最后签整个 .app（禁只 --deep） ----
+step="5/6 分层签名（appex→小助手→fpdaemon→core→桥→主程序→app）"
+codesign --force --sign "$IDENTITY" --timestamp=none \
+  --entitlements "$EXTENSION_ENTITLEMENTS" "$APPEX"
+codesign --force --sign "$IDENTITY" --timestamp=none \
+  --entitlements "$HELPER_ENTITLEMENTS" \
+  "$APP_DIR/Contents/Helpers/zydrive-fphelper"
 codesign --force --sign "$IDENTITY" --timestamp=none \
   "$APP_DIR/Contents/Helpers/zydrive-fpdaemon"
+if [ "$SHELL_KIND" = "swift" ]; then
+  codesign --force --sign "$IDENTITY" --timestamp=none \
+    "$APP_DIR/Contents/Helpers/zydrive-core"
+fi
 codesign --force --sign "$IDENTITY" --timestamp=none \
   "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib"
+MAIN_EXEC="$(plutil -extract CFBundleExecutable raw "$APP_DIR/Contents/Info.plist")"
 codesign --force --sign "$IDENTITY" --timestamp=none \
-  --entitlements "$APP_ENTITLEMENTS" \
-  "$APP_DIR"
-
-# ---- 5. 自检 ----
-step="5/6 codesign --verify --deep --strict 自检"
+  "$APP_DIR/Contents/MacOS/$MAIN_EXEC"
+codesign --force --sign "$IDENTITY" --timestamp=none \
+  --entitlements "$APP_ENTITLEMENTS" "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
-echo "签名自检通过。签名信息（存档备查，换证/排障时对照）："
+echo "签名自检通过。"
 codesign -dvv "$APP_DIR" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature)=' | sed 's/^/  app: /' || true
-codesign -dvv "$APP_DIR/Contents/PlugIns/$APPEX_NAME" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature)=' | sed 's/^/  appex: /' || true
+codesign -dvv "$APPEX" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature)=' | sed 's/^/  appex: /' || true
 
 # ---- 6. 打 zip ----
 step="6/6 ditto 打 zip 到 $ZIP_PATH"
 rm -f "$ZIP_PATH" "$ZIP_PATH.sha256"
-# ditto -c -k --keepParent：保住 .app 的资源叉/签名结构，
-# zip 里顶层就是 ZyDrive.app，解压即拖进 /Applications。
 ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
 (cd build && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$ZIP_PATH").sha256")
-echo "完成："
-echo "  $APP_DIR"
+echo "完成：$APP_DIR（shell=$SHELL_KIND pro=$PRO）"
 echo "  $ZIP_PATH"
 echo "  $ZIP_PATH.sha256（$(awk '{print $1}' "$ZIP_PATH.sha256")）"
 if [ "$ADHOC" -eq 1 ]; then
   echo "提醒：这是 ad-hoc 测试包，不要上传 Release、不要发给用户。"
 else
   echo "发布时把 zip 与 .sha256 一起传 GitHub Release；安装引导见 docs/macos-install.md。"
-  echo "干净 Mac 验证（架构 §8.3 清单）没过之前，这个包只能算 M0 测试包。"
 fi

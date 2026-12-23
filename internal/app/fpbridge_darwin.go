@@ -68,26 +68,15 @@ func loadFPBridge() (fpBridgeFunc, error) {
 	return fpBridgeFn, fpBridgeErr
 }
 
-// fpSystemDomain is one domain as the system reports it
-// (bridge "list" command). UserEnabled=false means the
-// user has not enabled the provider in macOS yet — the
-// Settings page must not claim the mount is live.
-type fpSystemDomain struct {
-	ID           string `json:"id"`
-	DisplayName  string `json:"displayName"`
-	UserEnabled  bool   `json:"userEnabled"`
-	Disconnected bool   `json:"disconnected"`
-}
-
-// fpSystemDomains returns the system's view of our domains,
+// fpBridgeSystemDomains returns the system's view of our domains,
 // or nil when the bridge is unavailable (dev builds).
-func fpSystemDomains() []fpSystemDomain {
+func fpBridgeSystemDomains() []FPSystemDomain {
 	raw, handled, err := callFPBridge([]string{"list"})
 	if !handled || err != nil {
 		return nil
 	}
 	var res struct {
-		Domains []fpSystemDomain `json:"domains"`
+		Domains []FPSystemDomain `json:"domains"`
 	}
 	if json.Unmarshal(raw, &res) != nil {
 		return nil

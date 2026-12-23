@@ -1,7 +1,7 @@
 GO ?= go
 GOFLAGS ?= -trimpath
 
-.PHONY: all tidy vet test build build-frontend build-desktop build-agent build-cli clean run-desktop run-agent app package package-adhoc check-icon lint lint-go lint-frontend fmt fmt-check
+.PHONY: all tidy vet test build build-frontend build-desktop build-agent build-cli build-core build-fphelper clean run-desktop run-agent app package package-adhoc check-icon lint lint-go lint-frontend fmt fmt-check
 
 all: tidy vet test build
 
@@ -43,7 +43,7 @@ fmt-check:
 fmt:
 	gofmt -w cmd internal
 
-build: build-frontend build-desktop build-agent build-cli build-fphelper
+build: build-frontend build-desktop build-agent build-cli build-fphelper build-core
 
 build-frontend:
 	cd frontend && npm install && npm run build
@@ -56,6 +56,12 @@ build-agent:
 
 build-cli:
 	$(GO) build $(GOFLAGS) -o build/zy-drive ./cmd/cli
+
+# Go core for the Swift shell (docs/swift-shell-plan.md).
+# Official pro build: make build-core GOFLAGS="-trimpath -tags pro"
+# with zy-drive-pro replaced to the local checkout.
+build-core:
+	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -o build/zydrive-core ./cmd/core
 
 build-fphelper:
 	CGO_ENABLED=0 $(GO) build $(GOFLAGS) -o build/zydrive-fpdaemon ./cmd/fphelper
@@ -88,11 +94,12 @@ app: check-icon
 # 含 File Provider 扩展的自签包（架构 §8.7）：make app 不变，
 # 正式包走 package（需先 export ZYDRIVE_SIGN_IDENTITY，证书见
 # scripts/make-signing-cert.sh）；package-adhoc 仅本机测试、不能分发。
+# 默认 Swift 壳（阶段 3），切回 mygo：make package PACKAGE_ARGS=--shell=mygo
 package:
-	bash scripts/package-macos.sh
+	bash scripts/package-macos.sh $(PACKAGE_ARGS)
 
 package-adhoc:
-	bash scripts/package-macos.sh --adhoc
+	bash scripts/package-macos.sh --adhoc $(PACKAGE_ARGS)
 
 clean:
 	rm -rf build

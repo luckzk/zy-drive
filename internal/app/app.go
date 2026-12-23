@@ -227,6 +227,7 @@ type App struct {
 	// fpHelperProc marks "this process IS the helper".
 	// configDir is set by the entry points (SetConfigDir).
 	fp           *fpRuntime
+	fpDomainHook func(ctx context.Context, cmd, domainID, displayName string) ([]FPSystemDomain, error)
 	fpMu         sync.Mutex
 	fpExternal   bool
 	fpHelperProc bool

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/luckzk/zy-drive/internal/coldstart"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/netproxy"
 	"github.com/luckzk/zy-drive/internal/sync"
@@ -560,6 +561,7 @@ type VersionInfo struct {
 
 // GetVersions returns the backend's own versions.
 func (a *App) GetVersions() VersionInfo {
+	coldstart.Mark("first-rpc")
 	return VersionInfo{
 		Backend:  version.AppVersion,
 		Protocol: version.ProtocolVersion,
@@ -638,6 +640,40 @@ func (a *App) ConfirmExit(quit bool) {
 	a.exitMu.Unlock()
 	if hook != nil {
 		hook()
+	}
+}
+
+// ExitSummary aggregates everything an exit confirmation must
+// warn about: FUSE-mount dirty/open files (the page dialog's
+// scope) plus sync runs and transfers in flight on this process
+// (the Swift shell's native fallback alert, plan stage 2). Agent
+// runs are not counted: they keep running on the Agent.
+type ExitSummary struct {
+	DirtyCount      int   `json:"dirtyCount"`
+	DirtyBytes      int64 `json:"dirtyBytes"`
+	OpenFiles       int   `json:"openFiles"`
+	RunningSyncJobs int   `json:"runningSyncJobs"`
+	ActiveTransfers int   `json:"activeTransfers"`
+}
+
+// ExitSummary reports the aggregate exit state.
+func (a *App) ExitSummary() ExitSummary {
+	ms := a.GetMountExitState()
+	a.runningMu.Lock()
+	jobs := len(a.runningJobs)
+	a.runningMu.Unlock()
+	transfers := 0
+	if a.Queue != nil {
+		for _, t := range a.Queue.List() {
+			if t.Status == domain.TransferRunning || t.Status == domain.TransferQueued {
+				transfers++
+			}
+		}
+	}
+	return ExitSummary{
+		DirtyCount: ms.DirtyCount, DirtyBytes: ms.DirtyBytes,
+		OpenFiles: ms.OpenFiles, RunningSyncJobs: jobs,
+		ActiveTransfers: transfers,
 	}
 }
 

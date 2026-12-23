@@ -21,6 +21,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/app"
 	"github.com/luckzk/zy-drive/internal/auth"
 	"github.com/luckzk/zy-drive/internal/cache"
+	"github.com/luckzk/zy-drive/internal/coldstart"
 	"github.com/luckzk/zy-drive/internal/crashlog"
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/logredact"
@@ -45,6 +46,7 @@ func main() {
 	// errors embed delta/page tokens and presigned URLs,
 	// and the log file is what users paste into bug reports.
 	log.SetOutput(logredact.NewWriter(os.Stderr))
+	coldstart.Start("mygo")
 	configDir := flag.String("config-dir", "", "configuration directory (default ~/.config/zy-drive)")
 	addr := flag.String("addr", "127.0.0.1:18080", "dev-shell listen address")
 	frontendDir := flag.String("frontend-dir", "frontend/dist", "built frontend directory served by mygo/dev shell")
@@ -120,6 +122,7 @@ func main() {
 			log.SetOutput(logredact.NewWriter(io.MultiWriter(termStderr, lf)))
 			log.SetFlags(log.LstdFlags)
 			log.Printf("desktop: log file %s", logPath)
+			coldstart.LogProcessStart()
 		}
 	}
 

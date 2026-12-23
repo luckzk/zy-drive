@@ -219,7 +219,7 @@ func (a *App) InitFileProvider() error {
 			if d.State == "off" {
 				continue
 			}
-			if err := runFPHelper(context.Background(), "register",
+			if err := a.runFPHelper(context.Background(), "register",
 				"--domain-id", d.DomainID,
 				"--display-name", d.DisplayName); err != nil {
 				log.Printf("fp: re-register domain %s: %v", d.DomainID, err)
@@ -373,12 +373,60 @@ func fpHelperPath() (string, error) {
 
 // runFPHelper invokes the Swift helper; it answers one JSON
 // line {"ok":bool,"error":"..."}.
-func runFPHelper(ctx context.Context, args ...string) error {
+// FPSystemDomain is the system's view of one of our File
+// Provider domains (bridge/hook "list" command).
+// UserEnabled=false means the user has not enabled the
+// provider in macOS yet — the Settings page must not claim
+// the mount is live.
+type FPSystemDomain struct {
+	ID           string `json:"id"`
+	DisplayName  string `json:"displayName"`
+	UserEnabled  bool   `json:"userEnabled"`
+	Disconnected bool   `json:"disconnected"`
+}
+
+// SetFPDomainHook installs the Swift-shell domain channel
+// (stage 3 compile-Mac finding 2026-12-23): in the shell
+// architecture the Go core is a Helpers/ child process, and
+// NSFileProviderManager add/remove/getDomains from it fail
+// with "no valid file provider (null)" — only the containing
+// app's main process may manage domains. cmd/core wires this
+// hook to the shell broker so the Swift shell performs the
+// operation; mygo (desktop process IS the app) leaves it nil
+// and uses the in-process bridge dylib.
+func (a *App) SetFPDomainHook(hook func(ctx context.Context, cmd, domainID, displayName string) ([]FPSystemDomain, error)) {
+	a.fpDomainHook = hook
+}
+
+// fpSystemDomains returns the system's view of our domains,
+// via the shell hook when installed, else the bridge.
+func (a *App) fpSystemDomains() []FPSystemDomain {
+	if a.fpDomainHook != nil {
+		domains, err := a.fpDomainHook(context.Background(), "list", "", "")
+		if err != nil {
+			return nil
+		}
+		return domains
+	}
+	return fpBridgeSystemDomains()
+}
+
+func (a *App) runFPHelper(ctx context.Context, args ...string) error {
 	if runtime.GOOS != "darwin" {
 		// Dev/test machines have no File Provider; the state
 		// machine still runs so the whole stack is testable.
 		log.Printf("fp: helper %v skipped on %s (dev mode)", args, runtime.GOOS)
 		return nil
+	}
+	// Swift shell: domain ops go to the shell main process
+	// via the broker hook (see SetFPDomainHook). Signal stays
+	// best-effort on the bridge/helper path — it is coalesced
+	// change notification, not domain management, and must
+	// not depend on the page being open.
+	if a.fpDomainHook != nil && len(args) > 0 && args[0] != "signal" {
+		cmd, domainID, displayName := parseFPHelperArgs(args)
+		_, err := a.fpDomainHook(ctx, cmd, domainID, displayName)
+		return err
 	}
 	// Domain management must run in the containing app's
 	// main process (verified 2026-12-17 on the compile
@@ -437,7 +485,7 @@ func (a *App) fpSignalEnumerator(rt *fpRuntime, domainID string) {
 		// effort (domain management is host-app-only; signal
 		// may or may not be). Log the first failure per
 		// process so the truth is in the log, not assumed.
-		if err := runFPHelper(context.Background(), "signal", "--domain-id", domainID); err != nil {
+		if err := a.runFPHelper(context.Background(), "signal", "--domain-id", domainID); err != nil {
 			fpSignalErrOnce.Do(func() {
 				log.Printf("fp: signal enumerator failed (helper=%v): %v", a.fpHelperProc, err)
 			})
@@ -515,7 +563,7 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 		if err := a.fpAfterDomainChange(rt); err != nil {
 			log.Printf("fp: write descriptor: %v", err)
 		}
-		if err := runFPHelper(ctx, "register",
+		if err := a.runFPHelper(ctx, "register",
 			"--domain-id", dom.DomainID, "--display-name", dom.DisplayName); err != nil {
 			dom.State = "error"
 			dom.LastError = err.Error()
@@ -542,7 +590,7 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 	if rt != nil {
 		rt.feed.Stop(mountID)
 	}
-	_ = runFPHelper(ctx, "remove", "--domain-id", dom.DomainID)
+	_ = a.runFPHelper(ctx, "remove", "--domain-id", dom.DomainID)
 	dom.State = "off"
 	dom.LastError = ""
 	if err := a.DB.UpsertFPDomain(dom); err != nil {
@@ -601,8 +649,8 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 	// 系统真实状态为准：domain 注册了但用户没在 macOS 里
 	// 启用（userEnabled=false）时不能假报「已开启」
 	// （2026-12-17 编译机实测假阳性）。
-	sysByID := map[string]fpSystemDomain{}
-	for _, d := range fpSystemDomains() {
+	sysByID := map[string]FPSystemDomain{}
+	for _, d := range a.fpSystemDomains() {
 		sysByID[d.ID] = d
 	}
 	for _, m := range mounts {
@@ -739,7 +787,7 @@ func (a *App) ResetFPData(ctx context.Context) error {
 		if rt != nil {
 			rt.feed.Stop(d.MountID)
 		}
-		_ = runFPHelper(ctx, "remove", "--domain-id", d.DomainID)
+		_ = a.runFPHelper(ctx, "remove", "--domain-id", d.DomainID)
 		if err := a.DB.DeleteFPDataForMount(d.MountID); err != nil {
 			return err
 		}
@@ -821,7 +869,31 @@ func (a *App) fpOnMountRemoved(mountID string) {
 	if rt != nil {
 		rt.feed.Stop(mountID)
 	}
-	_ = runFPHelper(context.Background(), "remove", "--domain-id", dom.DomainID)
+	_ = a.runFPHelper(context.Background(), "remove", "--domain-id", dom.DomainID)
 	_ = a.DB.DeleteFPDataForMount(mountID)
 	_ = a.fpAfterDomainChange(rt)
+}
+
+// parseFPHelperArgs splits runFPHelper's argv shape
+// (cmd --domain-id X --display-name Y) for the shell hook.
+func parseFPHelperArgs(args []string) (cmd, domainID, displayName string) {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--domain-id":
+			if i+1 < len(args) {
+				i++
+				domainID = args[i]
+			}
+		case "--display-name":
+			if i+1 < len(args) {
+				i++
+				displayName = args[i]
+			}
+		default:
+			if cmd == "" {
+				cmd = args[i]
+			}
+		}
+	}
+	return cmd, domainID, displayName
 }
