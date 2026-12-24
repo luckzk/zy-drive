@@ -83,6 +83,13 @@ type Server struct {
 	ln    net.Listener
 	sems  sync.Map // domainID -> *domainSems
 	tasks sync.Map // taskID -> context.CancelFunc
+	// uploadLocks serialises uploads to the same ref:
+	// rapid editor saves can reach the daemon as concurrent
+	// modifyItem calls carrying the same baseVersion, and
+	// without serialisation the second conditional write
+	// fails against the first save's new version and lands
+	// as a spurious conflict copy (2026-12-24 audit).
+	uploadLocks sync.Map // domainID+"\x00"+ref -> *sync.Mutex
 
 	// Directory-metadata cache + prefetch (dircache.go,
 	// prefetch.go).
@@ -992,6 +999,22 @@ func (s *Server) handleTask(w http.ResponseWriter, rc *requestCtx, taskID string
 	}
 	dto := taskDTO{TaskID: t.TaskID, State: t.State, BytesDone: t.BytesDone,
 		BytesTotal: t.BytesTotal, Skipped: t.Skipped}
+	if t.State == "done" && t.Direction == "download" {
+		// The .done file must still exist when the extension
+		// polls: ack-delayed delete, the 24h sweep, or a
+		// staging-root change can remove it under a done row.
+		// Report a retryable failure (and log it) instead of
+		// handing over a path that no longer exists.
+		abs, ok := s.stagingAbs(t.StagingPath)
+		if !ok {
+			log.Printf("[fp-fetch] task=%s result=missing-done stage=path", shortTaskID(t.TaskID))
+			return &apiError{"internal", 500, "下载暂存已失效，请重试", true, 0}
+		}
+		if _, err := os.Stat(abs); err != nil {
+			log.Printf("[fp-fetch] task=%s result=missing-done stage=stat", shortTaskID(t.TaskID))
+			return &apiError{"internal", 500, "下载暂存已失效，请重试", true, 0}
+		}
+	}
 	if t.State == "done" {
 		dto.StagingPath = t.StagingPath
 		if t.ItemID != "" {
@@ -1268,6 +1291,22 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 		s.failTask(task, aerr)
 		return
 	}
+	// Empty-body guard: a provider returning 200 with no
+	// bytes for a non-empty file must fail the task, never
+	// hand the system a 0-byte .done (Sublime would open an
+	// empty file while Finder keeps the downloading badge).
+	// Size mismatch above zero is allowed: native-document
+	// export legitimately differs from the enumerated size.
+	if it.Size > 0 {
+		if st, serr := os.Stat(partPath); serr == nil && st.Size() == 0 {
+			_ = os.Remove(partPath)
+			log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=internal stage=empty-body dur=%s",
+				rc.mount.DisplayName, rc.mount.Provider, it.Size,
+				shortTaskID(task.TaskID), time.Since(started).Round(time.Millisecond))
+			s.failTask(task, &apiError{"internal", 500, "下载到的文件为空，请重试", true, 0})
+			return
+		}
+	}
 	if err := os.Rename(partPath, donePath); err != nil {
 		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=internal stage=rename dur=%s",
 			rc.mount.DisplayName, rc.mount.Provider, it.Size,
@@ -1406,10 +1445,53 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 	return nil
 }
 
+// lockUpload serialises uploads to one ref (see uploadLocks).
+func (s *Server) lockUpload(domainID, ref string) func() {
+	v, _ := s.uploadLocks.LoadOrStore(domainID+"\x00"+ref, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// effectiveBaseVersion picks the conditional-write base for
+// an upload. The extension echoes the item's contentVersion
+// back as baseVersion, but contentVersion falls back to the
+// content hash (or size-mtime) when the provider gave no
+// version — feeding that back as an ETag would make every
+// save look like a remote change and conflict-copy. When
+// the echoed value is recognisably not a version, keep the
+// stored materialisation base instead.
+func effectiveBaseVersion(it *cache.FPItem, echoed string) string {
+	if it != nil && it.BaseVersion != "" {
+		// The stored base is authoritative: remote changes
+		// never move it (handleChanges keeps base_* intact),
+		// while our own previous save does — so a queued
+		// second save echoing the pre-save version must not
+		// override it and conflict against itself.
+		return it.BaseVersion
+	}
+	if it != nil && (echoed == it.BaseHash || echoed == it.Hash ||
+		echoed == fmt.Sprintf("%d-%s", it.Size, it.ModTime)) {
+		return ""
+	}
+	return echoed
+}
+
 func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem,
 	ref, parentID, parentRef, name, abs string, body uploadBody, task *cache.FPStagingTask) {
 	defer s.tasks.Delete(task.TaskID)
 	defer func() { _ = os.Remove(abs) }()
+	unlock := s.lockUpload(rc.domain.DomainID, ref)
+	defer unlock()
+	// Re-read the item row after queueing: a save that ran
+	// ahead of this one updated base_version/base_hash, and
+	// this save must compare against that, not the stale
+	// row captured in handleUpload.
+	if it != nil {
+		if fresh, err := s.deps.DB.FPItemByID(rc.domain.DomainID, it.ItemID); err == nil && fresh != nil {
+			it = fresh
+		}
+	}
 	started := time.Now()
 	ctx, watch, stop := watchStall(ctx, fpUploadStallAfter)
 	defer stop()
@@ -1421,10 +1503,7 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 		},
 	}
 	if it != nil {
-		opts.BaseVersion = it.BaseVersion
-		if body.BaseVersion != "" {
-			opts.BaseVersion = body.BaseVersion
-		}
+		opts.BaseVersion = effectiveBaseVersion(it, body.BaseVersion)
 		opts.BaseHash = it.BaseHash
 		opts.HashKind = it.HashKind
 	}
@@ -1459,8 +1538,35 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	// one, and re-resolving would write the old parent ref
 	// back, sending the next save to the old path (a
 	// conflict copy resurrecting it on path-based drives).
-	stored, err := s.ensureItem(rc.domain, node, parentID, parentRef)
-	if err == nil {
+	if res.ConflictCopy && it != nil {
+		// Keep the surrogate ID the system already knows:
+		// modifyItem's completion item must be the same item,
+		// now carrying the conflict copy's name/ref/version
+		// so Finder renames the local file to the copy and
+		// the editor keeps editing the preserved version.
+		// Returning a freshly minted ID for the copy (the
+		// old ensureItem path) risks the system rejecting
+		// the modify and retrying into more copies. The
+		// remote original reappears as its own item on the
+		// next enumeration/change round. Any pre-existing
+		// row for the copy (retry) is tombstoned so two
+		// rows never share the copy's stable ID.
+		if dup, _ := s.deps.DB.FPItemByStableIDAny(rc.domain.DomainID, node.StableID); dup != nil && dup.ItemID != it.ItemID {
+			dup.Deleted = true
+			_ = s.deps.DB.UpsertFPItem(dup)
+		}
+		it.Name, it.Ref, it.StableID = node.Name, node.Ref, node.StableID
+		it.Size, it.Hash, it.HashKind = node.Size, node.Hash, node.HashKind
+		it.Version = node.Version
+		it.BaseVersion, it.BaseHash = node.Version, node.Hash
+		it.KnownScope = "materialized"
+		it.Deleted = false
+		if !node.ModTime.IsZero() {
+			it.ModTime = node.ModTime.UTC().Format(time.RFC3339)
+		}
+		_ = s.deps.DB.UpsertFPItem(it)
+		task.ItemID = it.ItemID
+	} else if stored, err := s.ensureItem(rc.domain, node, parentID, parentRef); err == nil {
 		stored.BaseVersion = node.Version
 		stored.BaseHash = node.Hash
 		stored.KnownScope = "materialized"
@@ -1471,9 +1577,9 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	task.Skipped = res.Skipped
 	task.BytesDone = body.Size
 	_ = s.deps.DB.UpdateFPStagingTask(task)
-	log.Printf("[fp-upload] mount=%q kind=%s size=%d task=%s result=done skipped=%v dur=%s",
+	log.Printf("[fp-upload] mount=%q kind=%s size=%d task=%s result=done skipped=%v conflict=%v dur=%s",
 		rc.mount.DisplayName, rc.mount.Provider, body.Size,
-		shortTaskID(task.TaskID), res.Skipped,
+		shortTaskID(task.TaskID), res.Skipped, res.ConflictCopy,
 		time.Since(started).Round(time.Millisecond))
 	if s.deps.Feed != nil && !res.Skipped {
 		_, _ = s.deps.Feed.RecordLocal(rc.domain.MountID,

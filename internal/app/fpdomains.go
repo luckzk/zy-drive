@@ -80,6 +80,14 @@ type FPDomainStatus struct {
 	CachePendingDirs int    `json:"cachePendingDirs"`
 	CacheComplete    bool   `json:"cacheComplete"`
 	CacheWarning     string `json:"cacheWarning,omitempty"`
+	// LocalCopiesExist is verified against the actual
+	// ~/Library/CloudStorage entries (incl. timestamped
+	// preserved variants) so the Settings page only shows
+	// 删本地副本 while a copy really is on disk — after a
+	// successful delete the refreshed status hides it
+	// (2026-12-24 user report: button stayed and re-click
+	// errored "可能已经被删除").
+	LocalCopiesExist bool `json:"localCopiesExist"`
 }
 
 type fpRuntime struct {
@@ -91,21 +99,39 @@ type fpRuntime struct {
 }
 
 // fpStagingCandidates returns descriptor/staging roots in
-// fallback-ladder order.
+// fallback-ladder order. On macOS the extension's own
+// sandbox container comes FIRST (ladder rung ②): without
+// a Developer Program provisioning profile the app-group
+// entitlement is not authorised, and macOS 15+ protects
+// group containers, so the sandboxed extension may be
+// unable to read the .done file the daemon wrote there
+// even though the daemon (unsandboxed) wrote it fine —
+// fetchContents then throws, the system retries, and
+// Finder sits in "downloading" forever while Sublime
+// sees an empty placeholder (2026-12-24 user report:
+// daemon log result=done bytes=2127 twice, file never
+// materialised). The daemon can write the extension
+// container path directly, and the extension always has
+// full access to its own container. The group container
+// stays as descriptor-copy fallback only.
 func fpStagingCandidates() []string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil
 	}
 	if runtime.GOOS == "darwin" {
-		return []string{
-			filepath.Join(home, "Library", "Group Containers", fpAppGroupID),
-			filepath.Join(home, "Library", "Containers", fpExtensionID, "Data"),
-		}
+		return fpStagingCandidatesDarwin(home)
 	}
 	// Non-macOS (dev/tests): config-dir staging so the whole
 	// stack is exercisable without Finder.
 	return []string{filepath.Join(home, ".config", "zy-drive", "fp-staging")}
+}
+
+func fpStagingCandidatesDarwin(home string) []string {
+	return []string{
+		filepath.Join(home, "Library", "Containers", fpExtensionID, "Data"),
+		filepath.Join(home, "Library", "Group Containers", fpAppGroupID),
+	}
 }
 
 func (a *App) fpRuntime() (*fpRuntime, error) {
@@ -413,6 +439,43 @@ func fpCloudStorageFolderMatches(entry, displayName string) bool {
 	return entry == base || strings.HasPrefix(entry, base+" (")
 }
 
+// fpLocalCopiesExistIn reports whether any CloudStorage
+// entry is this domain's local copy (active root or a
+// timestamped preserved variant).
+func fpLocalCopiesExistIn(entryNames []string, displayName string) bool {
+	if displayName == "" {
+		return false
+	}
+	for _, name := range entryNames {
+		if fpCloudStorageFolderMatches(name, displayName) {
+			return true
+		}
+	}
+	return false
+}
+
+// fpCloudStorageEntryNames lists ~/Library/CloudStorage
+// once per status call; nil off macOS or on read failure
+// (existence then reads false rather than guessing).
+func fpCloudStorageEntryNames() []string {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(home, "Library", "CloudStorage"))
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
 // ShutdownFileProvider is desktop exit: with the resident
 // helper the backend keeps running (that is the point);
 // embedded mode stops discoverers and the server (domains
@@ -634,7 +697,26 @@ func (a *App) runFPHelper(ctx context.Context, args ...string) error {
 // 2026-12-18; was 5s trailing debounce).
 const fpSignalCoalesce = time.Second
 
-var fpSignalErrOnce sync.Once
+// Signal failures were logged once per process, which hid
+// a permanently broken signal path (cloud changes then
+// never reach Finder until re-enumeration) behind one
+// startup line. Log at most once per fpSignalLogEvery.
+const fpSignalLogEvery = 5 * time.Minute
+
+var (
+	fpSignalLogMu   sync.Mutex
+	fpSignalLogLast time.Time
+)
+
+func fpSignalLogDue(now time.Time) bool {
+	fpSignalLogMu.Lock()
+	defer fpSignalLogMu.Unlock()
+	if now.Sub(fpSignalLogLast) < fpSignalLogEvery {
+		return false
+	}
+	fpSignalLogLast = now
+	return true
+}
 
 // fpSignalEnumerator coalesces enumerator signals and asks
 // the bridge/helper to signal the domain.
@@ -650,12 +732,13 @@ func (a *App) fpSignalEnumerator(rt *fpRuntime, domainID string) {
 		rt.signalMu.Unlock()
 		// Signal from the resident helper process is best
 		// effort (domain management is host-app-only; signal
-		// may or may not be). Log the first failure per
-		// process so the truth is in the log, not assumed.
+		// may or may not be). Log failures (throttled) so a
+		// permanently broken signal path is visible, not
+		// assumed away after one startup line.
 		if err := a.runFPHelper(context.Background(), "signal", "--domain-id", domainID); err != nil {
-			fpSignalErrOnce.Do(func() {
-				log.Printf("fp: signal enumerator failed (helper=%v): %v", a.fpHelperProc, err)
-			})
+			if fpSignalLogDue(time.Now()) {
+				log.Printf("[fp-signal] result=failed helper=%v err=%v (cloud changes will not reach Finder until re-enumeration)", a.fpHelperProc, err)
+			}
 		}
 	})
 }
@@ -850,6 +933,7 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 	for _, d := range a.fpSystemDomains() {
 		sysByID[d.ID] = d
 	}
+	cloudStorageNames := fpCloudStorageEntryNames()
 	for _, m := range mounts {
 		st := FPDomainStatus{
 			MountID: m.ID, DisplayName: m.DisplayName,
@@ -863,6 +947,7 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 				st.State = dom.State
 				st.LastError = dom.LastError
 				st.Enabled = fpSwitchOn(dom.State)
+				st.LocalCopiesExist = fpLocalCopiesExistIn(cloudStorageNames, dom.DisplayName)
 				if stats, err := a.DB.FPDirCacheStats(dom.DomainID); err == nil {
 					st.CacheDirs = stats.Dirs
 					st.CacheItems = stats.Items

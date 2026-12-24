@@ -149,7 +149,7 @@ export function MountSection({
                       </button>
                     </div>
                   )}
-                  {!e.enabled && e.state === 'off' && e.domainId && (
+                  {!e.enabled && e.state === 'off' && e.domainId && e.localCopiesExist && (
                     <button
                       className="btn btn-sm btn-danger"
                       style={{ flexShrink: 0 }}

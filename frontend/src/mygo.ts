@@ -650,6 +650,8 @@ export interface FPDomainStatus {
   cachePendingDirs: number;
   cacheComplete: boolean;
   cacheWarning?: string;
+  /** Verified on disk (CloudStorage entries); gates 删本地副本. */
+  localCopiesExist: boolean;
 }
 
 /**

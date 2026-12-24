@@ -496,6 +496,10 @@ export default function SettingsPage({
       await loadFPStatus()
     } catch (e) {
       onToast?.(friendlyError(e), 'error')
+      // Re-verify against disk so a stale button (e.g.
+      // 删本地副本 after the copy is already gone) hides
+      // instead of erroring again on the next click.
+      await loadFPStatus()
     }
   }
 

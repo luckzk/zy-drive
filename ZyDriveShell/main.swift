@@ -863,7 +863,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
             manager.signalEnumerator(for: .workingSet) { error in
                 if let error { fail("通知系统刷新失败", error) }
-                else { reply([:]) }
+                else {
+                    // Match the bridge/helper signal: root too,
+                    // so an open Finder window re-enumerates.
+                    manager.signalEnumerator(for: .rootContainer) { _ in }
+                    reply([:])
+                }
             }
         default:
             reply(["error": "未知命令：\(cmd)"])

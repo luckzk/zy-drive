@@ -124,3 +124,39 @@ func TestFPCloudStorageFolderMatches(t *testing.T) {
 		}
 	}
 }
+
+func TestFPLocalCopiesExistIn(t *testing.T) {
+	entries := []string{"ExpanDrive", "ZyDrive-zk-dropbox", "ZyDrive-hub@inc.mba (2026-12-24 13/08)"}
+	if !fpLocalCopiesExistIn(entries, "hub@inc.mba") {
+		t.Error("timestamped preserved variant should count as existing copy")
+	}
+	if !fpLocalCopiesExistIn(entries, "zk-dropbox") {
+		t.Error("active root should count as existing copy")
+	}
+	if fpLocalCopiesExistIn(entries, "sp@sdyun") {
+		t.Error("absent drive must read as no copy (button hidden)")
+	}
+	if fpLocalCopiesExistIn(nil, "hub@inc.mba") || fpLocalCopiesExistIn(entries, "") {
+		t.Error("nil entries / empty name must read as no copy")
+	}
+}
+
+// The extension's own sandbox container must be the staging
+// root: without a provisioning profile the app-group
+// entitlement is unauthorised and macOS 15+ protects group
+// containers, so the extension may not read .done files the
+// daemon wrote there (2026-12-24: download done in daemon
+// log, Finder never materialised).
+func TestFPStagingCandidatesDarwinExtensionContainerFirst(t *testing.T) {
+	got := fpStagingCandidatesDarwin("/Users/x")
+	if len(got) != 2 {
+		t.Fatalf("candidates = %v, want 2", got)
+	}
+	wantFirst := "/Users/x/Library/Containers/" + fpExtensionID + "/Data"
+	if got[0] != wantFirst {
+		t.Errorf("first candidate = %q, want extension container %q", got[0], wantFirst)
+	}
+	if !strings.Contains(got[1], "Group Containers") {
+		t.Errorf("second candidate = %q, want group container fallback", got[1])
+	}
+}

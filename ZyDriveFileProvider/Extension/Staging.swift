@@ -15,6 +15,7 @@
 //
 
 import Foundation
+import os.log
 
 public enum Staging {
 
@@ -134,6 +135,15 @@ public enum Staging {
                           message: "下载暂存路径无效，请重试", retryable: true)
         }
         guard fileManager.fileExists(atPath: url.path) else {
+            // Daemon reported done but the extension cannot see
+            // the .done file: staging root unreachable from the
+            // sandbox (app-group container without authorised
+            // entitlement, macOS 15+ protection) or the file
+            // was cleaned early. Log it — this failure used to
+            // be invisible while Finder retried forever
+            // (2026-12-24). No filename/path in the log.
+            os_log("fp fetch handoff missing staging file",
+                   log: fpLog, type: .error)
             throw FPError(code: .internal,
                           message: "下载文件不存在，请重试", retryable: true)
         }

@@ -364,9 +364,18 @@ func TestFPContractFlow(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("conflict upload: %d %v", code, out)
 	}
-	env.waitTask(t, out["taskId"].(string))
+	done = env.waitTask(t, out["taskId"].(string))
 	if got := string(env.mock.content["f1"]); got != "remote edit" {
 		t.Fatalf("remote overwritten: %q", got)
+	}
+	// The modify result must keep the surrogate ID the
+	// system knows, renamed to the conflict copy — a fresh
+	// ID risks the system rejecting the modify and
+	// retrying into more copies (2026-12-24 audit).
+	if item, ok := done["item"].(map[string]any); !ok ||
+		item["id"] != docID ||
+		!strings.Contains(item["name"].(string), "conflict copy") {
+		t.Fatalf("conflict result item = %v, want id=%s conflict-copy name", done["item"], docID)
 	}
 	foundCopy := false
 	for _, node := range env.mock.nodes {
@@ -548,5 +557,27 @@ func TestStallWatch(t *testing.T) {
 		}
 		watch2.touch()
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestEffectiveBaseVersion(t *testing.T) {
+	it := &cache.FPItem{BaseVersion: "v2", BaseHash: "abc", Hash: "abc",
+		Size: 5, ModTime: "2026-12-24T00:00:00Z"}
+	// Stored base wins over a queued save echoing the
+	// pre-save version, and over hash/size fallbacks.
+	for _, echoed := range []string{"v1", "abc", "5-2026-12-24T00:00:00Z", ""} {
+		if got := effectiveBaseVersion(it, echoed); got != "v2" {
+			t.Fatalf("echoed %q: got %q, want v2", echoed, got)
+		}
+	}
+	// No stored base: hash/size fallbacks are not versions.
+	it.BaseVersion = ""
+	for _, echoed := range []string{"abc", "5-2026-12-24T00:00:00Z"} {
+		if got := effectiveBaseVersion(it, echoed); got != "" {
+			t.Fatalf("echoed %q: got %q, want empty", echoed, got)
+		}
+	}
+	if got := effectiveBaseVersion(it, "v9"); got != "v9" {
+		t.Fatalf("real version echo: got %q, want v9", got)
 	}
 }
