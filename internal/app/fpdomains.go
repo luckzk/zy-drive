@@ -9,13 +9,19 @@ package app
 // Signing reality (architecture §8.3): without a paid Apple
 // account the App Group / shared Keychain may be
 // unavailable, so the descriptor (which carries the
-// loopback token, fallback rung ①) is written to every
-// candidate location the extension checks, each 0600:
-//   1. ~/Library/Group Containers/group.com.luckzk.zy-drive/
-//   2. ~/Library/Containers/com.luckzk.zy-drive.fileprovider/Data/
-// Staging lives under the first writable candidate. Which
-// rung actually works is decided by the M0 clean-Mac
-// verification; the code does not pretend to know.
+// loopback token) is written to every candidate location
+// the extension checks, each 0600:
+//   1. ~/Library/Containers/com.luckzk.zy-drive.fileprovider/Data/
+//      (extension's own sandbox container; staging root and
+//      descriptor Documents/ copy — v0.73.18, the group
+//      container proved unreadable from the extension)
+//   2. ~/Library/Group Containers/group.com.luckzk.zy-drive/
+//      (descriptor-copy fallback; staging only if the
+//      extension container is not writable by the daemon)
+// The descriptor carries writtenAt and the extension picks
+// the newest copy it can read, so a stale copy in a
+// location the daemon can no longer write (TCC denial)
+// cannot shadow the fresh one.
 
 import (
 	"context"
@@ -134,6 +140,129 @@ func fpStagingCandidatesDarwin(home string) []string {
 	}
 }
 
+// fpStagingRootKind names a candidate for logs without
+// printing the home path.
+func fpStagingRootKind(cand string) string {
+	switch {
+	case strings.Contains(cand, "Group Containers"):
+		return "group-container"
+	case strings.Contains(cand, filepath.Join("Containers", fpExtensionID)):
+		return "extension-container"
+	default:
+		return "config-dir"
+	}
+}
+
+// fpProbeStagingRoot reports whether the daemon can really
+// write under cand. MkdirAll succeeding proves nothing:
+// the extension container directory already exists once
+// the extension has run, so MkdirAll returns nil even when
+// TCC denies this process write access to it — the root
+// then looks chosen while every download fails creating
+// its .part (2026-12-24 audit). A real create/write/remove
+// probe is the only honest test; it may surface the macOS
+// permission prompt at startup, which is when the user can
+// still act on it.
+func fpProbeStagingRoot(cand string) error {
+	if err := os.MkdirAll(filepath.Join(cand, "staging"), 0o700); err != nil {
+		return err
+	}
+	probe := filepath.Join(cand, "staging", ".fp-write-probe")
+	if fi, err := os.Lstat(probe); err == nil {
+		if fi.IsDir() {
+			return fmt.Errorf("staging probe path is a directory")
+		}
+		_ = os.Remove(probe) // stale probe from a crashed run
+	}
+	f, err := os.OpenFile(probe, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write([]byte{0}); err != nil {
+		_ = f.Close()
+		_ = os.Remove(probe)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(probe)
+		return err
+	}
+	return os.Remove(probe)
+}
+
+// fpPickStagingRoot returns the first candidate the daemon
+// can actually write. Falling back to the group container
+// re-opens the v0.73.18 handoff risk (extension may not
+// read .done files there), but a backend that runs with a
+// logged fallback beats one that picks an unwritable root
+// and fails every transfer — and the descriptor copy in
+// the extension's Documents still points at the live port.
+func fpPickStagingRoot(cands []string) (string, error) {
+	var lastErr error
+	for i, cand := range cands {
+		if err := fpProbeStagingRoot(cand); err != nil {
+			log.Printf("fp: staging root %s not writable (%v), trying next candidate",
+				fpStagingRootKind(cand), err)
+			lastErr = err
+			continue
+		}
+		if i > 0 {
+			log.Printf("fp: staging root fell back to %s — downloads may not materialise if the extension cannot read it; check the macOS permission prompt for ZyDrive",
+				fpStagingRootKind(cand))
+		}
+		return cand, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no candidates")
+	}
+	return "", lastErr
+}
+
+// fpSweepOldStagingRoots removes day-old .done/.part files
+// from staging roots that are no longer chosen (the
+// v0.73.18 root switch orphaned whatever the group
+// container held; the DB sweep only cleans paths under the
+// current root). The 24h age guard matches the terminal
+// task sweep and keeps a still-running second backend's
+// in-flight files untouched.
+func fpSweepOldStagingRoots(cands []string, keepRoot string, cutoff time.Time) int {
+	removed := 0
+	for _, cand := range cands {
+		if cand == keepRoot {
+			continue
+		}
+		base := filepath.Join(cand, "staging")
+		domains, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, d := range domains {
+			if !d.IsDir() {
+				continue
+			}
+			files, err := os.ReadDir(filepath.Join(base, d.Name()))
+			if err != nil {
+				continue
+			}
+			for _, f := range files {
+				if f.IsDir() ||
+					(!strings.HasSuffix(f.Name(), ".done") &&
+						!strings.HasSuffix(f.Name(), ".part")) {
+					continue
+				}
+				info, err := f.Info()
+				if err != nil || !info.ModTime().Before(cutoff) {
+					continue
+				}
+				if os.Remove(filepath.Join(base, d.Name(), f.Name())) == nil {
+					removed++
+				}
+			}
+		}
+	}
+	return removed
+}
+
 func (a *App) fpRuntime() (*fpRuntime, error) {
 	a.fpMu.Lock()
 	defer a.fpMu.Unlock()
@@ -143,15 +272,13 @@ func (a *App) fpRuntime() (*fpRuntime, error) {
 	if a.DB == nil {
 		return nil, fmt.Errorf("app: 本地数据库还没初始化")
 	}
-	root := ""
-	for _, cand := range fpStagingCandidates() {
-		if err := os.MkdirAll(cand, 0o700); err == nil {
-			root = cand
-			break
-		}
+	cands := fpStagingCandidates()
+	root, err := fpPickStagingRoot(cands)
+	if err != nil {
+		return nil, fmt.Errorf("app: 找不到可写的挂载暂存目录：%w", err)
 	}
-	if root == "" {
-		return nil, fmt.Errorf("app: 找不到可写的挂载暂存目录")
+	if n := fpSweepOldStagingRoots(cands, root, time.Now().Add(-24*time.Hour)); n > 0 {
+		log.Printf("fp: swept %d orphaned staging files from the previous staging root", n)
 	}
 	rt := &fpRuntime{stagingRoot: root, signalTimer: map[string]*time.Timer{}}
 	rt.feed = changefeed.New(a.DB, a.ProviderFor, func(mountID string, tail int64) {
@@ -281,6 +408,15 @@ func fpDesiredDisplayNames(domains []*cache.FPDomain, mounts map[string]*domain.
 // was created, duplicate names, pre-0.73.9 rows). The next
 // register/re-register add with the same domain identifier
 // updates the system-side name in place — no toggle needed.
+//
+// Off domains are skipped on purpose: their stored name is
+// the name the CloudStorage local-copy folder was created
+// under, and 删本地副本 matches folders by it. Renaming
+// the row while off (mount renamed, or a duplicate-name
+// suffix appearing/disappearing) orphaned the preserved
+// folder — the delete button then hid and the copy became
+// undeletable from the UI (2026-12-24 audit). Re-enabling
+// re-derives the name in SetFPEnabled.
 func (a *App) syncFPDomainNames(domains []*cache.FPDomain) {
 	mounts := map[string]*domain.Mount{}
 	for _, m := range a.ListMounts() {
@@ -288,6 +424,9 @@ func (a *App) syncFPDomainNames(domains []*cache.FPDomain) {
 	}
 	desired := fpDesiredDisplayNames(domains, mounts)
 	for _, d := range domains {
+		if d.State == "off" {
+			continue
+		}
 		name, ok := desired[d.MountID]
 		if !ok {
 			if m := mounts[d.MountID]; m != nil {
@@ -439,6 +578,40 @@ func fpCloudStorageFolderMatches(entry, displayName string) bool {
 	return entry == base || strings.HasPrefix(entry, base+" (")
 }
 
+// fpLocalCopyFolderMatches is fpCloudStorageFolderMatches
+// plus the duplicate-name suffixed preserved variant:
+// a domain that ran as "工作（OneDrive）" leaves
+// "ZyDrive-工作（OneDrive） (2026-12-24 13/08)" behind, which
+// the plain-name row no longer matches exactly. Only the
+// timestamped preserved shape matches this way — an active
+// suffixed root may belong to a sibling domain that is
+// still on, and must never be deleted from here.
+func fpLocalCopyFolderMatches(entry, displayName string) bool {
+	if fpCloudStorageFolderMatches(entry, displayName) {
+		return true
+	}
+	base := "ZyDrive-" + displayName + "（"
+	if !strings.HasPrefix(entry, base) {
+		return false
+	}
+	rest := entry[len(base):]
+	// "<provider>） (<timestamp>)" or, with the numeric
+	// dedupe suffix, "<provider>） 2 (<timestamp>)".
+	if strings.Contains(rest, "） (") {
+		return true
+	}
+	i := strings.Index(rest, "） ")
+	if i < 0 {
+		return false
+	}
+	tail := rest[i+len("） "):]
+	j := 0
+	for j < len(tail) && tail[j] >= '0' && tail[j] <= '9' {
+		j++
+	}
+	return j > 0 && strings.HasPrefix(tail[j:], " (")
+}
+
 // fpLocalCopiesExistIn reports whether any CloudStorage
 // entry is this domain's local copy (active root or a
 // timestamped preserved variant).
@@ -447,7 +620,7 @@ func fpLocalCopiesExistIn(entryNames []string, displayName string) bool {
 		return false
 	}
 	for _, name := range entryNames {
-		if fpCloudStorageFolderMatches(name, displayName) {
+		if fpLocalCopyFolderMatches(name, displayName) {
 			return true
 		}
 	}
@@ -455,25 +628,30 @@ func fpLocalCopiesExistIn(entryNames []string, displayName string) bool {
 }
 
 // fpCloudStorageEntryNames lists ~/Library/CloudStorage
-// once per status call; nil off macOS or on read failure
-// (existence then reads false rather than guessing).
-func fpCloudStorageEntryNames() []string {
+// once per status call. ok=false means existence is
+// unknown (read failure on macOS): the delete button is
+// the only entry point for removing a local copy, so
+// unknown must not hide it — the click then surfaces the
+// real error instead of leaving the user no way in
+// (2026-12-24 audit). Off macOS there is nothing to
+// delete, so ok=true with no entries.
+func fpCloudStorageEntryNames() (names []string, ok bool) {
 	if runtime.GOOS != "darwin" {
-		return nil
+		return nil, true
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	entries, err := os.ReadDir(filepath.Join(home, "Library", "CloudStorage"))
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	names := make([]string, 0, len(entries))
+	names = make([]string, 0, len(entries))
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	return names
+	return names, true
 }
 
 // ShutdownFileProvider is desktop exit: with the resident
@@ -519,10 +697,18 @@ func (a *App) fpAfterDomainChange(rt *fpRuntime) error {
 // (fallback rung ①), so the file is 0600 and treated as a
 // secret: never logged, never in diagnostics exports.
 type fpDescriptor struct {
-	Protocol   int                  `json:"protocol"`
-	Port       int                  `json:"port"`
-	StagingDir string               `json:"stagingDir"`
-	Domains    []fpDescriptorDomain `json:"domains"`
+	Protocol   int    `json:"protocol"`
+	Port       int    `json:"port"`
+	StagingDir string `json:"stagingDir"`
+	// WrittenAt (unix nano) lets the extension pick the
+	// newest descriptor copy it can read. Copies live in
+	// two containers; if one becomes unwritable by the
+	// daemon (TCC denial after the v0.73.18 root switch)
+	// its stale copy — old port, old staging root — must
+	// not shadow the fresh one. Pre-v0.73.19 copies have
+	// no writtenAt and read as 0, i.e. always older.
+	WrittenAt int64                `json:"writtenAt"`
+	Domains   []fpDescriptorDomain `json:"domains"`
 }
 
 type fpDescriptorDomain struct {
@@ -542,7 +728,7 @@ func (a *App) writeFPDescriptor(rt *fpRuntime) error {
 	a.syncFPDomainNames(domains)
 	desc := fpDescriptor{
 		Protocol: fpapi.Protocol, Port: rt.server.Port(),
-		StagingDir: rt.stagingRoot,
+		StagingDir: rt.stagingRoot, WrittenAt: time.Now().UnixNano(),
 	}
 	for _, d := range domains {
 		if d.State == "off" {
@@ -557,12 +743,28 @@ func (a *App) writeFPDescriptor(rt *fpRuntime) error {
 	if err != nil {
 		return err
 	}
+	return writeFPDescriptorCopies(fpStagingCandidates(), raw)
+}
+
+// writeFPDescriptorCopies writes the descriptor to every
+// candidate (root and Documents/ under it). Success means
+// at least one location the extension actually reads got
+// the fresh copy: the extension container's Documents/ or
+// the group container root (DescriptorLoader.candidateURLs).
+// The old code returned the last error seen even when a
+// readable copy landed, so a TCC-denied group container
+// logged "write descriptor" forever while everything
+// worked — and, worse, nobody could tell from the log
+// whether any readable copy was fresh.
+func writeFPDescriptorCopies(cands []string, raw []byte) error {
+	readableOK := false
 	var lastErr error
-	for _, cand := range fpStagingCandidates() {
-		// The extension checks <root>/descriptor.json and,
-		// for its own sandbox container, Documents/ under it
-		// (Descriptor.swift fallback rung ②) — write both.
+	for _, cand := range cands {
 		for _, dir := range []string{cand, filepath.Join(cand, "Documents")} {
+			readable := dir == filepath.Join(cand, "Documents") &&
+				strings.Contains(cand, filepath.Join("Containers", fpExtensionID)) ||
+				dir == cand && strings.Contains(cand, "Group Containers") ||
+				!strings.Contains(cand, "Containers") // dev config-dir root
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				lastErr = err
 				continue
@@ -575,10 +777,20 @@ func (a *App) writeFPDescriptor(rt *fpRuntime) error {
 			}
 			if err := os.Rename(tmp, path); err != nil {
 				lastErr = err
+				continue
+			}
+			if readable {
+				readableOK = true
 			}
 		}
 	}
-	return lastErr
+	if readableOK {
+		return nil
+	}
+	if lastErr != nil {
+		return fmt.Errorf("descriptor 写不到扩展能读的位置：%w", lastErr)
+	}
+	return fmt.Errorf("descriptor 写不到扩展能读的位置")
 }
 
 // fpHelperPath locates the Swift helper inside the app
@@ -642,21 +854,33 @@ func (a *App) fpSystemDomains() []FPSystemDomain {
 }
 
 func (a *App) runFPHelper(ctx context.Context, args ...string) error {
+	// Swift shell: domain ops go to the shell main process
+	// via the broker hook (see SetFPDomainHook). Signal
+	// tries the hook first too: NSFileProviderManager from
+	// the core/helper child process is exactly what failed
+	// for add/remove/getDomains, and the shell's signal
+	// handler (workingSet + rootContainer) was dead code
+	// while signal was excluded here (2026-12-24 audit).
+	// The broker rides the page connection, so a closed
+	// window makes the hook wait — callers pass a short
+	// timeout for signal and any hook failure falls back
+	// to the bridge/helper path below instead of dropping
+	// the notification.
+	if a.fpDomainHook != nil && len(args) > 0 {
+		cmd, domainID, displayName := parseFPHelperArgs(args)
+		_, err := a.fpDomainHook(ctx, cmd, domainID, displayName)
+		if err == nil || cmd != "signal" {
+			return err
+		}
+		if runtime.GOOS != "darwin" {
+			return err
+		}
+	}
 	if runtime.GOOS != "darwin" {
 		// Dev/test machines have no File Provider; the state
 		// machine still runs so the whole stack is testable.
 		log.Printf("fp: helper %v skipped on %s (dev mode)", args, runtime.GOOS)
 		return nil
-	}
-	// Swift shell: domain ops go to the shell main process
-	// via the broker hook (see SetFPDomainHook). Signal stays
-	// best-effort on the bridge/helper path — it is coalesced
-	// change notification, not domain management, and must
-	// not depend on the page being open.
-	if a.fpDomainHook != nil && len(args) > 0 && args[0] != "signal" {
-		cmd, domainID, displayName := parseFPHelperArgs(args)
-		_, err := a.fpDomainHook(ctx, cmd, domainID, displayName)
-		return err
 	}
 	// Domain management must run in the containing app's
 	// main process (verified 2026-12-17 on the compile
@@ -734,8 +958,13 @@ func (a *App) fpSignalEnumerator(rt *fpRuntime, domainID string) {
 		// effort (domain management is host-app-only; signal
 		// may or may not be). Log failures (throttled) so a
 		// permanently broken signal path is visible, not
-		// assumed away after one startup line.
-		if err := a.runFPHelper(context.Background(), "signal", "--domain-id", domainID); err != nil {
+		// assumed away after one startup line. The short
+		// timeout bounds the shell-broker wait when the
+		// desktop window is closed; runFPHelper then falls
+		// back to the bridge path.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := a.runFPHelper(ctx, "signal", "--domain-id", domainID); err != nil {
 			if fpSignalLogDue(time.Now()) {
 				log.Printf("[fp-signal] result=failed helper=%v err=%v (cloud changes will not reach Finder until re-enumeration)", a.fpHelperProc, err)
 			}
@@ -933,7 +1162,7 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 	for _, d := range a.fpSystemDomains() {
 		sysByID[d.ID] = d
 	}
-	cloudStorageNames := fpCloudStorageEntryNames()
+	cloudStorageNames, cloudStorageKnown := fpCloudStorageEntryNames()
 	for _, m := range mounts {
 		st := FPDomainStatus{
 			MountID: m.ID, DisplayName: m.DisplayName,
@@ -947,7 +1176,15 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 				st.State = dom.State
 				st.LastError = dom.LastError
 				st.Enabled = fpSwitchOn(dom.State)
-				st.LocalCopiesExist = fpLocalCopiesExistIn(cloudStorageNames, dom.DisplayName)
+				copyName := dom.DisplayName
+				if copyName == "" {
+					copyName = fpDomainName(m)
+				}
+				// Unknown (CloudStorage unreadable) keeps
+				// the button: it is the only way in, and
+				// the click reports the real error.
+				st.LocalCopiesExist = !cloudStorageKnown ||
+					fpLocalCopiesExistIn(cloudStorageNames, copyName)
 				if stats, err := a.DB.FPDirCacheStats(dom.DomainID); err == nil {
 					st.CacheDirs = stats.Dirs
 					st.CacheItems = stats.Items
@@ -1152,10 +1389,16 @@ func (a *App) DeleteFPLocalCopies(mountID string) error {
 	}
 	home, _ := os.UserHomeDir()
 	dir := filepath.Join(home, "Library", "CloudStorage")
-	entries, _ := os.ReadDir(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		// Do not report "可能已经被删除" for a folder we
+		// could not even list (TCC denial looks identical
+		// from here, and the remedy differs).
+		return fmt.Errorf("读不到本地副本目录（%s），请在系统设置 → 隐私与安全性里允许 ZyDrive 访问后重试：%w", dir, err)
+	}
 	removed := false
 	for _, e := range entries {
-		if fpCloudStorageFolderMatches(e.Name(), dom.DisplayName) {
+		if fpLocalCopyFolderMatches(e.Name(), dom.DisplayName) {
 			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
 				return err
 			}

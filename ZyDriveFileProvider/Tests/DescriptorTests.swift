@@ -53,6 +53,24 @@ final class DescriptorTests: XCTestCase {
         XCTAssertEqual(descriptor.port, 54321)
     }
 
+    // 多份副本取 writtenAt 最新：组容器里写不进时留下的旧
+    // 副本（旧端口/旧暂存根、无 writtenAt）不能遮蔽扩展
+    // 容器里的新副本，哪怕旧副本排在候选第一位。
+    func testNewestDescriptorCopyWins() throws {
+        let stale = try writeTemp(validJSON) // 无 writtenAt，port 54321
+        let fresh = try writeTemp("""
+        {"protocol":1,"port":60001,"writtenAt":1766534400000000000,
+         "stagingDir":"/Users/x/Library/Containers/com.luckzk.zy-drive.fileprovider/Data",
+         "domains":[{"domainId":"d1","mountId":"m1",
+                     "displayName":"工作","token":"tok-1"}]}
+        """)
+        let descriptor = try DescriptorLoader.load(from: [stale, fresh])
+        XCTAssertEqual(descriptor.port, 60001)
+        // 顺序反过来结论不变。
+        let reversed = try DescriptorLoader.load(from: [fresh, stale])
+        XCTAssertEqual(reversed.port, 60001)
+    }
+
     // 两处都读不到 → daemon_offline（不是授权错误）。
     func testMissingDescriptorIsDaemonOffline() {
         let missing = FileManager.default.temporaryDirectory

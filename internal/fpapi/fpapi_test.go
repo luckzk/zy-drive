@@ -581,3 +581,93 @@ func TestEffectiveBaseVersion(t *testing.T) {
 		t.Fatalf("real version echo: got %q, want v9", got)
 	}
 }
+
+func TestUploadLockRefcountAndItemKey(t *testing.T) {
+	s := New(Deps{})
+	it := &cache.FPItem{ItemID: "item-1"}
+	// Same item, different refs (rename/conflict copy
+	// between queued saves) must serialise on one key.
+	k1 := uploadLockKey("dom-1", it, "旧名.txt")
+	k2 := uploadLockKey("dom-1", it, "新名.txt")
+	if k1 != k2 {
+		t.Fatalf("item lock keys differ across rename: %q vs %q", k1, k2)
+	}
+	if uploadLockKey("dom-1", nil, "a.txt") == uploadLockKey("dom-1", nil, "b.txt") {
+		t.Fatal("new-file locks must differ by ref")
+	}
+	unlock := s.lockUpload(k1)
+	acquired := make(chan func(), 1)
+	go func() { acquired <- s.lockUpload(k2) }()
+	select {
+	case <-acquired:
+		t.Fatal("second lock acquired while first held")
+	case <-time.After(50 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case release := <-acquired:
+		release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("second lock never acquired after release")
+	}
+	// Entry deleted when the last holder releases: the
+	// helper runs for months, locks must not accumulate.
+	s.uploadMu.Lock()
+	n := len(s.uploadLocks)
+	s.uploadMu.Unlock()
+	if n != 0 {
+		t.Fatalf("uploadLocks holds %d entries after release, want 0", n)
+	}
+}
+
+func TestDownloadEmptyBodyGuardUsesFreshSize(t *testing.T) {
+	env := newTestEnv(t)
+	items := childrenItems(t, env)
+	doc := findItem(items, "报告.docx")
+	if doc == nil {
+		t.Fatalf("children missing doc: %v", items)
+	}
+	docID := doc["id"].(string)
+
+	// Remote still reports size 5 but the body is empty:
+	// the guard must fail the task, never hand over a
+	// 0-byte .done.
+	env.mock.mu.Lock()
+	env.mock.content["f1"] = []byte{}
+	env.mock.mu.Unlock()
+	code, out := env.do(t, "POST", "/dom-1/download", map[string]any{"id": docID})
+	if code != 200 {
+		t.Fatalf("download: %d %v", code, out)
+	}
+	taskID := out["taskId"].(string)
+	failed := false
+	for i := 0; i < 250 && !failed; i++ {
+		code, _ = env.do(t, "GET", "/dom-1/tasks/"+taskID, nil)
+		if code != 200 {
+			failed = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !failed {
+		t.Fatal("empty body for a size-5 file must fail the task")
+	}
+
+	// File legitimately emptied remotely since enumeration
+	// (fresh Stat size 0): download succeeds with a
+	// 0-byte .done instead of retrying forever.
+	env.mock.mu.Lock()
+	n := env.mock.nodes["f1"]
+	n.Size = 0
+	env.mock.nodes["f1"] = n
+	env.mock.mu.Unlock()
+	code, out = env.do(t, "POST", "/dom-1/download", map[string]any{"id": docID})
+	if code != 200 {
+		t.Fatalf("download emptied: %d %v", code, out)
+	}
+	done := env.waitTask(t, out["taskId"].(string))
+	data, err := os.ReadFile(filepath.Join(env.staging, done["stagingPath"].(string)))
+	if err != nil || len(data) != 0 {
+		t.Fatalf("emptied staging content: %q %v, want empty file", data, err)
+	}
+}

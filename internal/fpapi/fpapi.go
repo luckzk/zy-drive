@@ -83,13 +83,18 @@ type Server struct {
 	ln    net.Listener
 	sems  sync.Map // domainID -> *domainSems
 	tasks sync.Map // taskID -> context.CancelFunc
-	// uploadLocks serialises uploads to the same ref:
-	// rapid editor saves can reach the daemon as concurrent
-	// modifyItem calls carrying the same baseVersion, and
-	// without serialisation the second conditional write
-	// fails against the first save's new version and lands
-	// as a spurious conflict copy (2026-12-24 audit).
-	uploadLocks sync.Map // domainID+"\x00"+ref -> *sync.Mutex
+	// uploadLocks serialises uploads (and renames) of the
+	// same item: rapid editor saves can reach the daemon
+	// as concurrent modifyItem calls carrying the same
+	// baseVersion, and without serialisation the second
+	// conditional write fails against the first save's new
+	// version and lands as a spurious conflict copy
+	// (2026-12-24 audit). Entries are refcounted and
+	// deleted when the last holder releases — the helper
+	// runs for months and a lock per file ever edited
+	// would grow without bound.
+	uploadMu    sync.Mutex
+	uploadLocks map[string]*uploadLockEntry
 
 	// Directory-metadata cache + prefetch (dircache.go,
 	// prefetch.go).
@@ -120,7 +125,13 @@ type domainSems struct {
 }
 
 func New(deps Deps) *Server {
-	return &Server{deps: deps, ops: fileops.New(deps.ProviderFor)}
+	return &Server{deps: deps, ops: fileops.New(deps.ProviderFor),
+		uploadLocks: map[string]*uploadLockEntry{}}
+}
+
+type uploadLockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // Start binds 127.0.0.1 on an ephemeral port and serves.
@@ -1295,13 +1306,20 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 	// bytes for a non-empty file must fail the task, never
 	// hand the system a 0-byte .done (Sublime would open an
 	// empty file while Finder keeps the downloading badge).
+	// The comparison is against node.Size — the fresh Stat
+	// fileops.Download just did — not the enumerated
+	// it.Size: a file legitimately emptied remotely since
+	// enumeration downloads as 0 bytes and must succeed,
+	// or every retry fails the same way until the change
+	// feed happens to refresh the row (2026-12-24 audit).
 	// Size mismatch above zero is allowed: native-document
-	// export legitimately differs from the enumerated size.
-	if it.Size > 0 {
+	// export legitimately differs from the enumerated size,
+	// and a size-unknown (0) file with content passes.
+	if node.Size > 0 {
 		if st, serr := os.Stat(partPath); serr == nil && st.Size() == 0 {
 			_ = os.Remove(partPath)
 			log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=internal stage=empty-body dur=%s",
-				rc.mount.DisplayName, rc.mount.Provider, it.Size,
+				rc.mount.DisplayName, rc.mount.Provider, node.Size,
 				shortTaskID(task.TaskID), time.Since(started).Round(time.Millisecond))
 			s.failTask(task, &apiError{"internal", 500, "下载到的文件为空，请重试", true, 0})
 			return
@@ -1320,6 +1338,9 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 	it.BaseHash = node.Hash
 	it.Version = node.Version
 	it.Hash, it.HashKind = node.Hash, node.HashKind
+	if node.Size >= 0 {
+		it.Size = node.Size
+	}
 	it.KnownScope = "materialized"
 	_ = s.deps.DB.UpsertFPItem(it)
 	if st, err := os.Stat(donePath); err == nil {
@@ -1445,12 +1466,43 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 	return nil
 }
 
-// lockUpload serialises uploads to one ref (see uploadLocks).
-func (s *Server) lockUpload(domainID, ref string) func() {
-	v, _ := s.uploadLocks.LoadOrStore(domainID+"\x00"+ref, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+// uploadLockKey keys serialisation by surrogate item ID
+// when there is one: a rename or conflict copy between two
+// queued saves changes the ref, and ref-keyed locks would
+// let those saves run concurrently against the same file.
+// Brand-new files have no item yet and key by target ref.
+func uploadLockKey(domainID string, it *cache.FPItem, ref string) string {
+	if it != nil && it.ItemID != "" {
+		return domainID + "\x00item\x00" + it.ItemID
+	}
+	return domainID + "\x00ref\x00" + ref
+}
+
+// lockUpload serialises uploads/renames of one item (see
+// uploadLocks). The returned release deletes the entry
+// when the last holder/waiter is done.
+func (s *Server) lockUpload(key string) func() {
+	s.uploadMu.Lock()
+	if s.uploadLocks == nil {
+		s.uploadLocks = map[string]*uploadLockEntry{}
+	}
+	e := s.uploadLocks[key]
+	if e == nil {
+		e = &uploadLockEntry{}
+		s.uploadLocks[key] = e
+	}
+	e.refs++
+	s.uploadMu.Unlock()
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		s.uploadMu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(s.uploadLocks, key)
+		}
+		s.uploadMu.Unlock()
+	}
 }
 
 // effectiveBaseVersion picks the conditional-write base for
@@ -1481,15 +1533,20 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	ref, parentID, parentRef, name, abs string, body uploadBody, task *cache.FPStagingTask) {
 	defer s.tasks.Delete(task.TaskID)
 	defer func() { _ = os.Remove(abs) }()
-	unlock := s.lockUpload(rc.domain.DomainID, ref)
+	unlock := s.lockUpload(uploadLockKey(rc.domain.DomainID, it, ref))
 	defer unlock()
 	// Re-read the item row after queueing: a save that ran
 	// ahead of this one updated base_version/base_hash, and
 	// this save must compare against that, not the stale
-	// row captured in handleUpload.
+	// row captured in handleUpload. A rename or conflict
+	// copy ahead in the queue also changed name/parent, so
+	// the target ref is recomputed from the fresh row —
+	// uploading to the captured old ref would recreate the
+	// old name on path drives.
 	if it != nil {
 		if fresh, err := s.deps.DB.FPItemByID(rc.domain.DomainID, it.ItemID); err == nil && fresh != nil {
 			it = fresh
+			ref, parentID, parentRef, name = joinRef(it.ParentRef, it.Name), it.ParentID, it.ParentRef, it.Name
 		}
 	}
 	started := time.Now()
@@ -1695,6 +1752,17 @@ func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *htt
 	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
 	if err != nil || it == nil || it.Deleted {
 		return errNotFound
+	}
+	// Same lock as uploads of this item: a save queued
+	// behind a rename must upload to the new ref (it
+	// re-reads the row after queueing), and a rename
+	// queued behind a save must not move the file out
+	// from under the conditional write — on path drives
+	// the save would recreate the old name.
+	unlock := s.lockUpload(uploadLockKey(rc.domain.DomainID, it, ""))
+	defer unlock()
+	if fresh, ferr := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID); ferr == nil && fresh != nil && !fresh.Deleted {
+		it = fresh
 	}
 	newName := body.NewName
 	if newName == "" {

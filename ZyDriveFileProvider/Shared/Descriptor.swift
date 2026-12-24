@@ -8,9 +8,13 @@
 //  架构 §8.3：无付费账号时共享 Keychain 可能不可用，描述符文件
 //  0600 权限保护）。云盘凭证永远不进描述符。
 //
-//  落点顺序（回退阶梯）：
+//  落点（两处都写、都读，取 writtenAt 最新的一份）：
 //    ① App Group 容器 group.com.luckzk.zy-drive 下 descriptor.json
 //    ② 扩展自身沙箱容器 Documents/descriptor.json
+//  v0.73.18 起暂存根在扩展容器，daemon 可能写不进组容器
+//  （TCC 拒绝）而扩展仍读得到那里的旧副本——按顺序取第一份
+//  会被旧端口/旧暂存根遮蔽，故按 writtenAt 选新（旧版描述符
+//  无此字段，按 0 计，恒比新版旧）。
 //  两处都读不到 → 抛 daemonOffline（Finder 里报「请打开 ZyDrive」）。
 //
 
@@ -72,18 +76,23 @@ public struct Descriptor: Codable, Equatable, Sendable {
     public var port: Int
     /// 暂存根目录绝对路径。
     public var stagingDir: String
+    /// 写入时刻（unix 纳秒，v0.73.19 起）；旧版描述符无此
+    /// 字段，解码为 nil 并按 0 计——多份副本取最新。
+    public var writtenAt: Int64?
     public var domains: [DescriptorDomain]
 
     private enum CodingKeys: String, CodingKey {
-        case port, stagingDir, domains
+        case port, stagingDir, writtenAt, domains
         case protocolVersion = "protocol"
     }
 
     public init(protocolVersion: Int, port: Int,
-                stagingDir: String, domains: [DescriptorDomain]) {
+                stagingDir: String, domains: [DescriptorDomain],
+                writtenAt: Int64? = nil) {
         self.protocolVersion = protocolVersion
         self.port = port
         self.stagingDir = stagingDir
+        self.writtenAt = writtenAt
         self.domains = domains
     }
 
@@ -138,30 +147,41 @@ public enum DescriptorLoader {
         return urls
     }
 
-    /// 从候选落点依次读，第一个读到且解析成功的为准。
-    /// 全部失败抛 daemonOffline。解析失败不静默跳到下一落点假装没事：
-    /// 第一处文件存在但坏了，说明 daemon 写了一半或版本对不上，
-    /// 继续试第二处（可能是旧副本）只会更难查——但阶梯切换期两处
-    /// 可能并存，故仍继续试，最后把首个错误细节带进报错文案。
+    /// 从候选落点全部读一遍，取 writtenAt 最新且解析成功的
+    /// 一份。两份副本可能一份新一份旧（daemon 写不进其中
+    /// 一个容器时旧副本留在原地，端口/暂存根都是旧的），
+    /// 按落点顺序取第一份会被旧副本遮蔽（2026-12-24 审计）。
+    /// 全部失败抛 daemonOffline；只有协议不匹配且无可用
+    /// 副本时才抛 versionMismatch。错误细节带首个问题。
     public static func load(
         from urls: [URL] = DescriptorLoader.candidateURLs()
     ) throws -> Descriptor {
+        var best: Descriptor?
         var firstProblem: String?
+        var sawVersionMismatch = false
         for url in urls {
             guard let data = try? Data(contentsOf: url) else { continue }
             do {
                 let descriptor = try JSONDecoder().decode(Descriptor.self, from: data)
                 try descriptor.validate()
-                return descriptor
+                if best == nil
+                    || (descriptor.writtenAt ?? 0) > (best!.writtenAt ?? 0) {
+                    best = descriptor
+                }
             } catch let error as FPError {
-                // 版本不匹配是确定性结论，不再试其他落点。
-                if error.code == .versionMismatch { throw error }
+                if error.code == .versionMismatch {
+                    sawVersionMismatch = true
+                }
                 if firstProblem == nil { firstProblem = error.message }
             } catch {
                 if firstProblem == nil {
                     firstProblem = "描述符解析失败（\(url.lastPathComponent)）"
                 }
             }
+        }
+        if let best { return best }
+        if sawVersionMismatch {
+            throw FPError.versionMismatch(firstProblem ?? "描述符协议版本不匹配")
         }
         throw FPError.daemonOffline(firstProblem ?? "描述符不存在，ZyDrive 可能未运行")
     }
