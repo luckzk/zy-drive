@@ -303,9 +303,11 @@ chmod +x "$APP_DIR/Contents/Helpers/zydrive-fpdaemon"
 # 前端 dist + 菜单栏彩色云朵图标随包。
 rm -rf "$APP_DIR/Contents/Resources/frontend/dist"
 ditto frontend/dist "$APP_DIR/Contents/Resources/frontend/dist"
-if [ -f resources/tray-icon.png ]; then
-  ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
-fi
+# 菜单栏图标必须随包且只能是这张纯绿云透明图；缺失就停住，
+# 不许壳在运行时拿应用图标/杂文件顶替（2026-12-24 用户截图：
+# 菜单栏白底方块）。生成：node scripts/visual-check/export-logo-png.mjs
+[ -f resources/tray-icon.png ] || { echo "resources/tray-icon.png 不存在，菜单栏图标会缺失。先重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
+ditto resources/tray-icon.png "$APP_DIR/Contents/Resources/tray-icon.png"
 echo "已组装：MacOS 主程序、Helpers（core/fpdaemon/小助手）、PlugIns/appex、Frameworks/桥"
 
 # macOS 26 图标：旧式透明底 icns 会被系统缩进采样底色的浅绿底板

@@ -13,12 +13,15 @@
 //     MUST stay square: a non-square source gets stretched into
 //     the square .icns/Dock slot, squeezing the cloud
 //     (2026-12-19 user screenshot).
-//   - resources/tray-icon.png: menu-bar icon, 64x64 square
-//     (32x32pt @2x is mygo's stated ideal; 64px canvas with the
-//     cloud at 60x42 keeps it legible), COLOUR cloud on
-//     transparent background, not a template image: the
+//   - resources/tray-icon.png: menu-bar icon, 144x102 canvas
+//     with the cloud nearly full-bleed (140x99), COLOUR cloud
+//     on transparent background, not a template image: the
 //     v0.73.6 black-silhouette template showed as a solid white
-//     rectangle in the macOS 26 menu bar (2026-12-23).
+//     rectangle in the macOS 26 menu bar (2026-12-23). NOT
+//     square: the old 64x64 canvas squeezed the wide cloud to
+//     ~12pt tall at 18pt display size and read as a cropped
+//     plate icon (2026-12-24 user screenshot); the shell now
+//     displays it 25.5x18pt (18pt tall, width by cloud aspect).
 // Both are rendered from frontend/public/logo.svg, never from the
 // webp reference image.
 import { chromium } from 'playwright-core'
@@ -48,11 +51,11 @@ await page.setContent(`<body style="margin:0;background:transparent;display:flex
 await page.waitForTimeout(300)
 await page.screenshot({ path: path.join(ROOT, 'resources/icon.png'), omitBackground: true })
 
-// 3. tray-icon.png — 64x64 square canvas, colour cloud nearly
-// full-bleed (60x42) on transparency so it stays readable at
-// menu-bar size on light and dark bars.
-await page.setViewportSize({ width: 64, height: 64 })
-await page.setContent(`<body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;height:100vh">${svg.replace('<svg ', '<svg style="width:60px;height:42px;display:block;" ')}</body>`)
+// 3. tray-icon.png — 144x102 canvas (cloud aspect, not square),
+// colour cloud nearly full-bleed (140x99) on transparency so it
+// stays readable at menu-bar size on light and dark bars.
+await page.setViewportSize({ width: 144, height: 102 })
+await page.setContent(`<body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;height:100vh">${svg.replace('<svg ', '<svg style="width:140px;height:99px;display:block;" ')}</body>`)
 await page.waitForTimeout(300)
 await page.screenshot({ path: path.join(ROOT, 'resources/tray-icon.png'), omitBackground: true })
 

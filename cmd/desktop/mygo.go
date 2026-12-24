@@ -107,7 +107,8 @@ func runDesktop(application *app.App, addr string, devShell bool, frontendDir st
 func loadAppIcon() ([]byte, error) { return loadIconFile("icon.png") }
 
 // loadTrayIcon reads the menu-bar icon (resources/tray-icon.png,
-// 64x64): the colour cloud on a transparent background, NOT a
+// 144x102 cloud aspect): the colour cloud on a transparent
+// background, NOT a
 // template image. The v0.73.6 black-silhouette template render
 // showed as a solid white rectangle in the macOS 26 menu bar
 // (2026-12-23 user screenshot; the shipped PNG's alpha is the
@@ -116,15 +117,18 @@ func loadAppIcon() ([]byte, error) { return loadIconFile("icon.png") }
 // go wrong and reads on light and dark bars. The second result
 // is kept for the TrayOptions wiring and is always false now.
 func loadTrayIcon() ([]byte, bool, error) {
-	if b, err := loadIconFile("tray-icon.png"); err == nil {
-		return b, false, nil
-	}
-	b, err := loadAppIcon()
+	// No app-icon fallback: substituting icon.png put a white
+	// plate square in the menu bar (2026-12-24 user screenshot).
+	// Missing tray icon = no tray icon, logged by the caller.
+	b, err := loadIconFile("tray-icon.png")
 	return b, false, err
 }
 
 func loadIconFile(name string) ([]byte, error) {
-	candidates := []string{filepath.Join("resources", name)}
+	// Bundle Resources first; the cwd-relative resources/ path is
+	// a dev-only last resort and must never shadow the shipped
+	// icon (2026-12-24 menu-bar white-plate screenshot).
+	var candidates []string
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		candidates = append(candidates,
@@ -132,6 +136,7 @@ func loadIconFile(name string) ([]byte, error) {
 			filepath.Join(dir, name),
 		)
 	}
+	candidates = append(candidates, filepath.Join("resources", name))
 	var lastErr error
 	for _, p := range candidates {
 		if b, err := os.ReadFile(p); err == nil {

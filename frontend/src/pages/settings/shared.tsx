@@ -39,7 +39,8 @@ export function SectionHead({
 
 // Switch — Drime 式开关（灰底关 / 品牌绿底开，白圆钮，44×24）。
 // disabled 只在开关自己的后端调用在途时用（点下去没回之前不
-// 让连点）；busy 在外面画一圈转动的绿环（.switch-busy）。
+// 让连点）；busy 时旋钮里转小圈、开关不褪色（.switch-busy，
+// 不要旋转药丸描边，会倾斜重影）。
 export function Switch({
   checked,
   onChange,
@@ -58,6 +59,7 @@ export function Switch({
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-busy={busy || undefined}
       aria-label={label}
       className={`switch${checked ? ' switch-on' : ''}${busy ? ' switch-busy' : ''}`}
       disabled={disabled}
@@ -76,7 +78,8 @@ export function Row({
   control,
   children,
 }: {
-  title: string
+  // title 可带「?」悬停（HelpTip）等节点，长说明收进悬停不占行高。
+  title: React.ReactNode
   desc?: string
   control?: React.ReactNode
   children?: React.ReactNode

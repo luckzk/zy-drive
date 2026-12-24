@@ -401,6 +401,9 @@ button {
 .switch-knob { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2); transition: transform 200ms var(--ease); }
 .switch-on .switch-knob { transform: translateX(20px); }
 .switch:disabled { opacity: 0.45; cursor: not-allowed; }
+/* busy 时不褪色：开关状态（绿/灰）必须一眼可辨，半透明发白
+   看起来像坏了（2026-12-24 真机录屏）。只换光标示意等待。 */
+.switch-busy:disabled { opacity: 1; cursor: wait; }
 
 /* 复选框（Drime 式，v0.52.0）：全站原生方框到此为止——
    input[type='checkbox'] 全局走这套样式（文件列表全选/行选、
@@ -452,13 +455,22 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 
 /* 挂载开关（v0.19.0）：设置页 Switch 的缩小版，36×20，常显在
    侧栏卡片右端——不沿用删除按钮的“悬停才出现”规则。开 = 品牌绿。
-   挂载中 / 卸载中：开关禁用，外面一圈转动的绿环（.switch-busy），
-   不占布局、不增高卡片。 */
+   挂载中 / 卸载中（.switch-busy）：开关禁用，旋钮里转小圈。
+   不要旋转开关外面的药丸形描边——非正方形一转就倾斜重影
+   （2026-12-24 真机录屏实测）；圆形旋钮内转圈才是正圆。 */
 .switch-sm { width: 36px; height: 20px; }
 .switch-sm .switch-knob { width: 16px; height: 16px; }
 .switch-sm.switch-on .switch-knob { transform: translateX(16px); }
-.switch-busy { position: relative; }
-.switch-busy::after { content: ''; position: absolute; inset: -4px; border-radius: 999px; border: 2px solid transparent; border-top-color: var(--brand); animation: spin 800ms linear infinite; }
+.switch-busy .switch-knob::after {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--brand) 25%, transparent);
+  border-top-color: var(--brand);
+  animation: spin 700ms linear infinite;
+}
+.switch-sm.switch-busy .switch-knob::after { inset: 2px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 /* 图标按钮里的转圈（v0.33.0：刷新按钮 loading 态）：复用上面的
    spin 关键帧；图标按钮禁用态置灰、不上浮。 */

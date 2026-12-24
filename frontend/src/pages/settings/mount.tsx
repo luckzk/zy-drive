@@ -1,11 +1,61 @@
 // SPDX-License-Identifier: MIT
 // Settings mount 节（2026-12-17 从 Settings.tsx 拆出，纯机械搬移：
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
+// 2026-12-24 紧凑化（用户反馈）：长说明与目录缓存数字进「?」悬停
+// （复用站内 HelpTip），行内只留短状态；失败原因、未启用引导、
+// 门控提示这类必须看见的仍留行内。常驻后台收成一行开关。
 import type { FPDomainStatus, FPHelperStatus, ProviderKind, Settings } from '../../mygo'
 import { BrandLogo } from '../../components/icons'
-import { Skeleton, staggerStyle } from '../../components/motion'
+import { HelpTip } from '../../components/AddMountDialog'
+import { Skeleton } from '../../components/motion'
 import { SectionHead, Switch, Row } from './shared'
 import { formatSize } from '../../lib/format'
+
+// 行内短状态：正常态一词带过，细节在「?」里；需要用户动作的
+// 状态（失败/未启用/授权过期/后台离线）由 alertLine 给全文。
+function shortState(e: FPDomainStatus): string {
+  switch (e.state) {
+    case 'on':
+      return '已开启'
+    case 'on_readonly':
+      return '已开启 · 只读'
+    case 'enabling':
+      return '正在开启…'
+    case 'system_disabled':
+      return '已注册 · 未启用'
+    case 'auth_expired':
+      return '授权已过期'
+    case 'daemon_offline':
+      return '后台未运行'
+    case 'error':
+      return '开启失败'
+    default:
+      return '未开启'
+  }
+}
+
+function alertLine(e: FPDomainStatus, fpError: Record<string, string>): string | null {
+  // state=error 时 stateText 已带失败原因；门控类错误（Pro/授权
+  // 过期）不进 error 状态，靠 fpError 展示（2026-12-23 实测去重）。
+  if (e.state === 'error' || e.state === 'system_disabled' || e.state === 'auth_expired' || e.state === 'daemon_offline') {
+    return e.stateText
+  }
+  if (e.state === 'on_readonly') {
+    // 免费版门控必须明说，不藏「?」。
+    return '免费版前 3 个挂载可读写，这个盘只读；升级 Pro 不限挂载。'
+  }
+  return fpError[e.mountId] ?? null
+}
+
+function cacheTip(e: FPDomainStatus): string {
+  return (
+    `目录缓存：已缓存 ${e.cacheDirs} 个文件夹 · ${e.cacheItems} 项 · 约 ${formatSize(e.cacheBytes)}` +
+    (e.cacheComplete
+      ? ' · 全部目录已缓存'
+      : ` · 还在后台获取目录（已知待获取 ${e.cachePendingDirs} 个文件夹，大盘需要些时间）`) +
+    '。只存目录信息，文件按需下载，不会预先全量下载。'
+  )
+}
 
 export function MountSection({
   saved,
@@ -30,6 +80,15 @@ export function MountSection({
   fpHelperToggling: boolean
   toggleFPHelper: (next: boolean) => Promise<void>
 }) {
+  const helperShort = !fpHelper
+    ? '状态读取中…'
+    : fpHelper.running
+      ? '运行中'
+      : fpHelper.enabled
+        ? '未运行'
+        : '已关闭'
+  const helperAlert =
+    fpHelper && fpHelper.enabled && !fpHelper.running && fpHelper.mode === 'embedded' ? fpHelper.stateText : null
   return (
     <section className="settings-card">
     <SectionHead section="mount" title="挂载" desc="把网盘挂到 Finder 边栏「位置」里，每个网盘一个位置，文件按需下载。" />
@@ -41,50 +100,65 @@ export function MountSection({
     ) : (
       <>
         <Row
-          title="Finder 挂载"
-          desc="免费版可挂载 3 个网盘（可读写），Pro 不限挂载；Pro 状态与激活在设置 → Pro。OneDrive、Google Drive 和 Dropbox 开启后出现在 Finder 边栏「位置」里，名字就是网盘名，文件按需下载、改完自动传回，不用装驱动。首次开启后在 Finder 边栏点这个网盘，按提示点「启用」即可。目录信息缓存在本机并在后台更新，文件内容按需下载，不会预先全量下载。Google 共享盘暂不支持挂载；Dropbox 删除的文件进 Dropbox 回收站（30 天内可恢复），挂载里不显示回收站。"
+          title={
+            <>
+              Finder 挂载
+              <HelpTip
+                portal
+                text="免费版可挂载 3 个网盘（可读写），Pro 不限挂载；Pro 状态与激活在设置 → Pro。OneDrive、Google Drive 和 Dropbox 开启后出现在 Finder 边栏「位置」里，名字就是网盘名，文件按需下载、改完自动传回，不用装驱动。首次开启后在 Finder 边栏点这个网盘，按提示点「启用」即可。目录信息缓存在本机并在后台更新，文件内容按需下载，不会预先全量下载。Google 共享盘暂不支持挂载；Dropbox 删除的文件进 Dropbox 回收站（30 天内可恢复），挂载里不显示回收站。"
+              />
+            </>
+          }
         >
           {fpStatus && fpStatus.filter((e) => e.supported).length > 0 ? (
             <div style={{ display: 'grid', gap: 6 }}>
-              {fpStatus.filter((e) => e.supported).map((e) => (
-                <div key={e.mountId} className="agent-row">
-                  <div className="agent-main">
-                    <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span className={e.state === 'on' ? 'dot dot-green' : e.state === 'error' || e.state === 'auth_expired' || e.state === 'system_disabled' ? 'dot dot-red' : 'dot dot-grey'} />
+              {fpStatus.filter((e) => e.supported).map((e) => {
+                const alert = alertLine(e, fpError)
+                return (
+                <div key={e.mountId} className="agent-row" style={{ padding: '8px 12px' }}>
+                  <div className="agent-main" style={{ minWidth: 0 }}>
+                    <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className={e.state === 'on' || e.state === 'on_readonly' ? 'dot dot-green' : e.state === 'error' || e.state === 'auth_expired' || e.state === 'system_disabled' ? 'dot dot-red' : 'dot dot-grey'} />
                       <BrandLogo provider={e.provider as ProviderKind} size={18} />
-                      {e.displayName}
-                      {e.state === 'on_readonly' && <span className="muted"> · 只读</span>}
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.displayName}</span>
+                      <span className="muted" style={{ fontSize: 12 }}>{shortState(e)}</span>
+                      {e.enabled && <HelpTip portal text={cacheTip(e)} />}
                     </div>
-                    <div className="agent-meta">{e.stateText}</div>
-                    {/* state=error 时 stateText 已带失败原因，这里再显示就是重复两行（2026-12-23 实测）；
-                        门控类错误（Pro/授权过期）不进 error 状态，仍靠这行展示。 */}
-                    {fpError[e.mountId] && e.state !== 'error' && (
-                      <div style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)' }}>{fpError[e.mountId]}</div>
+                    {alert && (
+                      <div style={{ fontSize: 12, marginTop: 2, color: e.state === 'on_readonly' ? 'var(--ink-secondary)' : 'var(--danger)' }}>{alert}</div>
                     )}
-                    {e.enabled && (
-                      <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-                        <button className="btn" onClick={() => void fpAction(e.mountId, 'reveal')}>在 Finder 中显示</button>
-                        <button className="btn" onClick={() => void fpAction(e.mountId, 'clearCache')}>清除目录缓存</button>
-                      </div>
-                    )}
-                    {e.enabled && (
-                      <div className="agent-meta">
-                        目录缓存：已缓存 {e.cacheDirs} 个文件夹 · {e.cacheItems} 项 · 约 {formatSize(e.cacheBytes)}
-                        {e.cacheComplete
-                          ? ' · 全部目录已缓存'
-                          : ` · 还在后台获取目录（已知待获取 ${e.cachePendingDirs} 个文件夹，大盘需要些时间）`}
-                        （只存目录信息，文件按需下载）
-                        {e.cacheWarning && (
-                          <span style={{ display: 'block', color: 'var(--danger)' }}>{e.cacheWarning}</span>
-                        )}
-                      </div>
-                    )}
-                    {e.state === 'off' && e.domainId && (
-                      <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-                        <button className="btn" onClick={() => void fpAction(e.mountId, 'deleteCopies')}>删除本地副本</button>
-                      </div>
+                    {e.cacheWarning && (
+                      <div style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)' }}>{e.cacheWarning}</div>
                     )}
                   </div>
+                  {e.enabled && (
+                    <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                      <button
+                        className="btn btn-sm"
+                        title="在 Finder 中显示这个网盘"
+                        onClick={() => void fpAction(e.mountId, 'reveal')}
+                      >
+                        Finder 显示
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        title="清除本机缓存的目录信息，下次打开重新获取；云端文件不受影响"
+                        onClick={() => void fpAction(e.mountId, 'clearCache')}
+                      >
+                        清缓存
+                      </button>
+                    </div>
+                  )}
+                  {!e.enabled && e.state === 'off' && e.domainId && (
+                    <button
+                      className="btn btn-sm btn-danger"
+                      style={{ flexShrink: 0 }}
+                      title="删除这个网盘已下载到本机的文件副本；云端原件不受影响"
+                      onClick={() => void fpAction(e.mountId, 'deleteCopies')}
+                    >
+                      删本地副本
+                    </button>
+                  )}
                   <Switch
                     checked={e.enabled}
                     disabled={fpToggling[e.mountId]}
@@ -93,13 +167,21 @@ export function MountSection({
                     label={`${e.displayName} Finder 挂载开关`}
                   />
                 </div>
-              ))}
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button className="btn" onClick={() => void fpAction('', 'reset')}>重置 Finder 挂载数据</button>
+                )
+              })}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  className="btn btn-sm"
+                  title="重置全部 Finder 挂载数据（注册信息与本地副本），网盘配置和云端文件不受影响"
+                  onClick={() => void fpAction('', 'reset')}
+                >
+                  重置挂载数据
+                </button>
+                <HelpTip
+                  portal
+                  text="macOS 首次打开 ZyDrive 时可能提示「无法验证开发者」：右键点应用选「打开」，或在「系统设置 → 隐私与安全性」里点「仍要打开」。"
+                />
               </div>
-              <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-                macOS 首次打开 ZyDrive 时可能提示「无法验证开发者」：右键点应用选「打开」，或在「系统设置 → 隐私与安全性」里点「仍要打开」。
-              </p>
             </div>
           ) : (
             <p className="muted" style={{ margin: 0 }}>
@@ -108,16 +190,21 @@ export function MountSection({
           )}
         </Row>
         <Row
-          title="挂载常驻后台"
-          desc="开启后挂载后台独立常驻：退出 ZyDrive，Finder 里的网盘照常能打开、保存和刷新，开机自动启动。关闭后挂载后台回到 ZyDrive 本体，退出应用后 Finder 里文件暂时打不开。只在有网盘开启 Finder 挂载时运行。"
-        >
-          <div className="agent-row">
-            <div className="agent-main">
-              <div className="agent-name">
-                <span className={fpHelper?.running ? 'dot dot-green' : 'dot dot-grey'} />{' '}
-                {fpHelper ? fpHelper.stateText : '状态读取中…'}
-              </div>
-            </div>
+          title={
+            <>
+              <span className={fpHelper?.running ? 'dot dot-green' : 'dot dot-grey'} style={{ marginRight: 6 }} />
+              挂载常驻后台
+              <span className="muted" style={{ fontSize: 12, marginLeft: 8 }}>{helperShort}</span>
+              <HelpTip
+                portal
+                text={
+                  '开启后挂载后台独立常驻：退出 ZyDrive，Finder 里的网盘照常能打开、保存和刷新，开机自动启动。关闭后挂载后台回到 ZyDrive 本体，退出应用后 Finder 里文件暂时打不开。只在有网盘开启 Finder 挂载时运行。' +
+                  (fpHelper ? `当前状态：${fpHelper.stateText}` : '')
+                }
+              />
+            </>
+          }
+          control={
             <Switch
               checked={fpHelper?.enabled ?? true}
               disabled={fpHelperToggling || !fpHelper}
@@ -125,7 +212,11 @@ export function MountSection({
               onChange={(next) => void toggleFPHelper(next)}
               label="挂载常驻后台开关"
             />
-          </div>
+          }
+        >
+          {helperAlert && (
+            <div style={{ fontSize: 12, color: 'var(--danger)' }}>{helperAlert}</div>
+          )}
         </Row>
       </>
     )}

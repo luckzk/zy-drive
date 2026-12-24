@@ -109,9 +109,11 @@ jobs:
       # 全透明画布、纯绿云 824x582 居中、无底板（用户 2026-12-23
       # 定版，白底板方案作废；非正方形会被拉进方形 .icns 槽位
       # 压扁，2026-12-19 实测）；
-      # tray 64x64、彩色云朵 60x42 透明底
-      # （不用模板图：v0.73.6 黑剪影模板在 macOS 26 菜单栏显示为
-      # 白色实心矩形，2026-12-23 用户截图）。
+      # tray 144x102（云比例、非正方形）、彩色云朵 140x99 透明底，
+      # 壳按 25.5x18pt 显示（18pt 高）。旧 64x64 方形画布把宽云
+      # 压到约 12pt 高、像带底板的应用图标被裁切（2026-12-24
+      # 用户截图）。不用模板图：v0.73.6 黑剪影模板在 macOS 26
+      # 菜单栏显示为白色实心矩形（2026-12-23 用户截图）。
       - name: 生成图标（logo.svg → icon.png / tray-icon.png）
         run: |
           set -euo pipefail
@@ -125,9 +127,9 @@ jobs:
           rsvg-convert -w 824 -h 582 frontend/public/logo.svg -o /tmp/zy-cloud.png
           magick /tmp/zy-cloud.png -background none -gravity center \
             -extent 1024x1024 resources/icon.png
-          magick -background none -density 384 frontend/public/logo.svg \
-            -resize 60x42 -gravity center -extent 64x64 \
-            resources/tray-icon.png
+          rsvg-convert -w 140 -h 99 frontend/public/logo.svg -o /tmp/zy-tray-cloud.png
+          magick /tmp/zy-tray-cloud.png -background none -gravity center \
+            -extent 144x102 resources/tray-icon.png
           # 图标校验：四角与上边中点须透明（纯绿云、无底板，
           # 底板回来会在 512,120 留下白色）；云朵须居中够大，
           # 中心与左右点（200/824,512，云朵 824 宽居中时落在
@@ -142,16 +144,22 @@ jobs:
           [ "$icon_center" = "1,1" ] || { echo "icon.png 中心不是云朵，云朵没居中或太小"; exit 1; }
           [ "$icon_left" = "1" ] && [ "$icon_right" = "1" ] || { echo "icon.png 云朵宽度不够（应 824 宽居中）"; exit 1; }
           tray_corner_a="$(magick resources/tray-icon.png -format '%[fx:p{0,0}.a]' info:)"
-          tray_center="$(magick resources/tray-icon.png -format '%[fx:p{32,32}.g>p{32,32}.r],%[fx:p{32,32}.a]' info:)"
-          echo "tray corner alpha: $tray_corner_a center g>r,a: $tray_center"
+          tray_center="$(magick resources/tray-icon.png -format '%[fx:p{72,51}.g>p{72,51}.r],%[fx:p{72,51}.a]' info:)"
+          # 白底板检测：纯白不透明像素数须为 0（云渐变最亮处是
+          # 浅绿 #d0f8b4，不会出纯白；带白框/底板会在这里露馅）。
+          tray_white="$(magick resources/tray-icon.png -format %c histogram:info: | grep -c '#FFFFFFFF' || true)"
+          echo "tray corner alpha: $tray_corner_a center g>r,a: $tray_center white px: $tray_white"
           [ "$tray_corner_a" = "0" ] || { echo "tray-icon.png 角不透明"; exit 1; }
           [ "$tray_center" = "1,1" ] || { echo "tray-icon.png 中心不是彩色云朵"; exit 1; }
-          for f in resources/icon.png resources/tray-icon.png; do
-            w="$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')"
-            h="$(sips -g pixelHeight "$f" | awk '/pixelHeight/{print $2}')"
-            echo "$f: ${w}x${h}"
-            [ "$w" = "$h" ] || { echo "$f 不是正方形"; exit 1; }
-          done
+          [ "$tray_white" = "0" ] || { echo "tray-icon.png 有纯白像素（白底板/白框？）"; exit 1; }
+          icon_w="$(sips -g pixelWidth resources/icon.png | awk '/pixelWidth/{print $2}')"
+          icon_h="$(sips -g pixelHeight resources/icon.png | awk '/pixelHeight/{print $2}')"
+          echo "resources/icon.png: ${icon_w}x${icon_h}"
+          [ "$icon_w" = "$icon_h" ] || { echo "icon.png 不是正方形"; exit 1; }
+          tray_w="$(sips -g pixelWidth resources/tray-icon.png | awk '/pixelWidth/{print $2}')"
+          tray_h="$(sips -g pixelHeight resources/tray-icon.png | awk '/pixelHeight/{print $2}')"
+          echo "resources/tray-icon.png: ${tray_w}x${tray_h}"
+          [ "$tray_w" = "144" ] && [ "$tray_h" = "102" ] || { echo "tray-icon.png 应为 144x102（云比例）"; exit 1; }
 
       # mygo CLI 版本与 go.mod 里 github.com/egoist/mygo 及
       # 组装/签名/打 zip 统一走 scripts/package-macos.sh（阶段 3：

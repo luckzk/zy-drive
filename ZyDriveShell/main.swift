@@ -648,24 +648,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func buildTray() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        // Variable length: the cloud is wide (398:281), a square
+        // slot squeezed it to ~12pt tall and it read as a cropped
+        // plate icon (2026-12-24 user screenshot). Display 18pt
+        // tall, width by cloud aspect.
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            let env = ProcessInfo.processInfo.environment
-            let exeDir = (Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "."
-            let candidates = [
-                env["ZYDRIVE_TRAY_ICON"] ?? "",
-                (exeDir as NSString).appendingPathComponent("../Resources/tray-icon.png"),
-                "resources/tray-icon.png",
-            ]
-            for c in candidates where !c.isEmpty {
-                if let img = NSImage(contentsOfFile: c) {
-                    img.size = NSSize(width: 18, height: 18)
-                    img.isTemplate = false // colour cloud, never template (macOS 26 white-block lesson)
-                    button.image = img
-                    break
-                }
+            // Only the bundled tray-icon.png (pure colour cloud,
+            // transparent, from frontend/public/logo.svg). No env
+            // or cwd candidates: a stray file must never become
+            // the menu-bar icon, and the app icon (plate) must
+            // never be substituted here.
+            if let url = Bundle.main.url(forResource: "tray-icon", withExtension: "png"),
+               let img = NSImage(contentsOf: url) {
+                img.size = NSSize(width: 25.5, height: 18)
+                img.isTemplate = false // colour cloud, never template (macOS 26 white-block lesson)
+                button.image = img
+                shellLog("tray icon loaded: \(url.path)")
+            } else {
+                shellLog("tray icon missing in bundle Resources, falling back to title")
+                button.title = "Zy"
             }
-            if button.image == nil { button.title = "Zy" }
             button.toolTip = "ZyDrive"
         }
         let menu = NSMenu()
