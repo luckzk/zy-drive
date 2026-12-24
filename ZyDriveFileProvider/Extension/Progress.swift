@@ -26,18 +26,35 @@ public enum TaskProgress {
     /// 轮询任务直到终态。done 返回最终 TaskInfo；
     /// failed 抛任务携带的 FPError（无信封时合成 internal）。
     /// progress 可为 nil（不需要向系统报告时）。
+    /// 无字节进展上限：daemon 侧有停滞看门狗（下载 120s），
+    /// 这里是兜底——daemon 任务若 wedged 在 running，扩展
+    /// 不能无限轮询让 Finder 永远显示「下载中」
+    /// （2026-12-24 真机反馈）。
+    static let noProgressLimit: TimeInterval = 300
+
     public static func waitForTask(
         client: DaemonClient,
         taskId: String,
         progress: Progress?
     ) async throws -> TaskInfo {
         var step = 0
+        var lastBytes: Int64 = -1
+        var lastProgressAt = Date()
         while true {
             try Task.checkCancellation()
             if progress?.isCancelled == true { throw CancellationError() }
 
             let info = try await client.task(taskId: taskId)
             report(info, to: progress)
+            if info.bytesDone != lastBytes {
+                lastBytes = info.bytesDone
+                lastProgressAt = Date()
+            } else if info.state == .running,
+                      Date().timeIntervalSince(lastProgressAt) > noProgressLimit {
+                throw FPError(code: .internal,
+                              message: "下载长时间无进展，请重试",
+                              retryable: true)
+            }
 
             switch info.state {
             case .done:

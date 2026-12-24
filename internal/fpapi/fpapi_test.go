@@ -485,3 +485,68 @@ func TestChangesAnchorExpired(t *testing.T) {
 		t.Fatalf("expired anchor = %d %v, want 410", code, out)
 	}
 }
+
+// A "running" download row orphaned by a dead process must
+// not capture retries forever (2026-12-24: Finder stuck on
+// "downloading" for a 1 KB file): handleDownload reclaims
+// it and starts a fresh task.
+func TestDownloadReclaimsStaleRunningTask(t *testing.T) {
+	env := newTestEnv(t)
+	items := childrenItems(t, env)
+	docID := findItem(items, "报告.docx")["id"].(string)
+
+	stale := &cache.FPStagingTask{
+		TaskID: "stale-task", DomainID: "dom-1", ItemID: docID,
+		Direction: "download", BytesTotal: 5,
+	}
+	if err := env.db.InsertFPStagingTask(stale); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)
+	if _, err := env.db.SQL.Exec(
+		`UPDATE fp_staging SET updated_at = ? WHERE task_id = 'stale-task'`,
+		old); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out := env.do(t, "POST", "/dom-1/download", map[string]any{"id": docID})
+	if code != 200 {
+		t.Fatalf("download: %d %v", code, out)
+	}
+	if out["taskId"] == "stale-task" {
+		t.Fatal("download joined the stale running task instead of reclaiming it")
+	}
+	env.waitTask(t, out["taskId"].(string))
+	row, err := env.db.FPStagingTaskByID("stale-task")
+	if err != nil || row == nil || row.State != "failed" {
+		t.Fatalf("stale task state = %+v err=%v, want failed", row, err)
+	}
+}
+
+// The stall watchdog cancels a transfer with no progress
+// and stays quiet while progress touches it.
+func TestStallWatch(t *testing.T) {
+	ctx, watch, stop := watchStall(context.Background(), 60*time.Millisecond)
+	defer stop()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog did not cancel a stalled transfer")
+	}
+	if !watch.stalled.Load() {
+		t.Fatal("stalled flag not set")
+	}
+
+	ctx2, watch2, stop2 := watchStall(context.Background(), 60*time.Millisecond)
+	defer stop2()
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx2.Done():
+			t.Fatal("watchdog cancelled despite progress touches")
+		default:
+		}
+		watch2.touch()
+		time.Sleep(20 * time.Millisecond)
+	}
+}

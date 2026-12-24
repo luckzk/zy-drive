@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1082,6 +1083,74 @@ func (s *Server) failTask(t *cache.FPStagingTask, e *apiError) {
 	_ = s.deps.DB.UpdateFPStagingTask(t)
 }
 
+// Materialisation stall guards (2026-12-24 user report: a
+// 1 KB Drive file sat in Finder "downloading" forever with
+// nothing in desktop.log). The download goroutine ran on
+// context.Background() and the Drive download client has
+// no total timeout by design (large files), so any stall
+// — proxy half-open, server stops sending — wedged the
+// task in "running" permanently, and the dedupe in
+// handleDownload then handed every retry the same dead
+// task. Three defences: log every fetch outcome, cancel
+// a transfer with no byte progress for fpFetchStallAfter,
+// and reclaim a "running" row whose goroutine is gone and
+// whose row has not been touched for fpFetchStaleAfter.
+var (
+	fpFetchStallAfter = 120 * time.Second
+	fpFetchStaleAfter = 2 * time.Minute
+	// Upload progress granularity is coarser (some drivers
+	// report per chunk, a few only at completion), so the
+	// upload stall window is wider.
+	fpUploadStallAfter = 10 * time.Minute
+)
+
+// stallWatch cancels ctx when touch() has not been called
+// for the stall window. Progress callbacks touch it; the
+// pre-first-byte phase (stat / open) counts from start.
+type stallWatch struct {
+	last    atomic.Int64 // unix nano of last progress
+	stalled atomic.Bool
+	done    chan struct{}
+}
+
+func watchStall(ctx context.Context, after time.Duration) (context.Context, *stallWatch, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	w := &stallWatch{done: make(chan struct{})}
+	w.touch()
+	go func() {
+		tick := after / 10
+		if tick < 10*time.Millisecond {
+			tick = 10 * time.Millisecond
+		}
+		if tick > 10*time.Second {
+			tick = 10 * time.Second
+		}
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		for {
+			select {
+			case <-w.done:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-t.C:
+				if now.Sub(time.Unix(0, w.last.Load())) >= after {
+					w.stalled.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	stop := func() {
+		close(w.done)
+		cancel()
+	}
+	return ctx, w, stop
+}
+
+func (w *stallWatch) touch() { w.last.Store(time.Now().UnixNano()) }
+
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
 	var body struct {
 		ID string `json:"id"`
@@ -1091,6 +1160,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 	}
 	it, err := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
 	if err != nil || it == nil || it.Deleted {
+		log.Printf("[fp-fetch] mount=%q kind=%s result=reject code=not_found",
+			rc.mount.DisplayName, rc.mount.Provider)
 		return errNotFound
 	}
 	if it.IsDir {
@@ -1103,9 +1174,25 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 		return nil
 	}
 	if running, _ := s.deps.DB.FPRunningDownload(rc.domain.DomainID, it.ItemID); running != nil {
-		s.writeJSON(w, taskDTO{TaskID: running.TaskID, State: "running",
-			BytesDone: running.BytesDone, BytesTotal: running.BytesTotal})
-		return nil
+		// Join the in-flight task only while it is plausibly
+		// alive: its goroutine runs in this process, or its
+		// row was touched recently (progress writes). A row
+		// left "running" by a dead process that the startup
+		// sweep missed must not capture every retry forever.
+		_, alive := s.tasks.Load(running.TaskID)
+		if alive || time.Since(running.UpdatedAt) < fpFetchStaleAfter {
+			log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=dedupe bytes=%d",
+				rc.mount.DisplayName, rc.mount.Provider, it.Size,
+				shortTaskID(running.TaskID), running.BytesDone)
+			s.writeJSON(w, taskDTO{TaskID: running.TaskID, State: "running",
+				BytesDone: running.BytesDone, BytesTotal: running.BytesTotal})
+			return nil
+		}
+		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=reclaimed stale=%s",
+			rc.mount.DisplayName, rc.mount.Provider, it.Size,
+			shortTaskID(running.TaskID),
+			time.Since(running.UpdatedAt).Round(time.Second))
+		s.failTask(running, &apiError{"internal", 500, "操作中断，请重试", true, 0})
 	}
 	// Disk precheck (plan §4.3).
 	if it.Size > 0 {
@@ -1124,24 +1211,42 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.tasks.Store(task.TaskID, cancel)
+	log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=start",
+		rc.mount.DisplayName, rc.mount.Provider, it.Size, shortTaskID(task.TaskID))
 	go s.runDownload(ctx, rc, it, task)
 	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: it.Size})
 	return nil
 }
 
+// shortTaskID keeps fetch logs correlatable without
+// printing whole task IDs.
+func shortTaskID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
 func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPItem, task *cache.FPStagingTask) {
 	defer s.tasks.Delete(task.TaskID)
+	started := time.Now()
+	ctx, watch, stop := watchStall(ctx, fpFetchStallAfter)
+	defer stop()
 	dir := filepath.Join(s.deps.StagingRoot, "staging", rc.domain.DomainID)
 	_ = os.MkdirAll(dir, 0o700)
 	partPath := filepath.Join(dir, task.TaskID+".part")
 	donePath := filepath.Join(dir, task.TaskID+".done")
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
+		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=internal stage=staging dur=%s",
+			rc.mount.DisplayName, rc.mount.Provider, it.Size,
+			shortTaskID(task.TaskID), time.Since(started).Round(time.Millisecond))
 		s.failTask(task, errInternal)
 		return
 	}
 	node, err := s.ops.Download(ctx, rc.domain.MountID, it.Ref, f,
 		func(done, total int64) {
+			watch.touch()
 			task.BytesDone = done
 			if total > 0 {
 				task.BytesTotal = total
@@ -1151,10 +1256,22 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 	_ = f.Close()
 	if err != nil {
 		_ = os.Remove(partPath)
-		s.failTask(task, mapProviderError(err, rc.mount.DisplayName))
+		aerr := mapProviderError(err, rc.mount.DisplayName)
+		if watch.stalled.Load() {
+			aerr = &apiError{"internal", 500,
+				"下载长时间无进展，已中断，请重试", true, 0}
+		}
+		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=%s stalled=%v bytes=%d dur=%s",
+			rc.mount.DisplayName, rc.mount.Provider, it.Size,
+			shortTaskID(task.TaskID), aerr.code, watch.stalled.Load(),
+			task.BytesDone, time.Since(started).Round(time.Millisecond))
+		s.failTask(task, aerr)
 		return
 	}
 	if err := os.Rename(partPath, donePath); err != nil {
+		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=internal stage=rename dur=%s",
+			rc.mount.DisplayName, rc.mount.Provider, it.Size,
+			shortTaskID(task.TaskID), time.Since(started).Round(time.Millisecond))
 		s.failTask(task, errInternal)
 		return
 	}
@@ -1171,6 +1288,10 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 	}
 	task.State = "done"
 	_ = s.deps.DB.UpdateFPStagingTask(task)
+	log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=done bytes=%d dur=%s",
+		rc.mount.DisplayName, rc.mount.Provider, it.Size,
+		shortTaskID(task.TaskID), task.BytesDone,
+		time.Since(started).Round(time.Millisecond))
 }
 
 type uploadBody struct {
@@ -1278,6 +1399,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.tasks.Store(task.TaskID, cancel)
+	log.Printf("[fp-upload] mount=%q kind=%s size=%d task=%s result=start",
+		rc.mount.DisplayName, rc.mount.Provider, body.Size, shortTaskID(task.TaskID))
 	go s.runUpload(ctx, rc, it, ref, parentID, parentRef, name, abs, body, task)
 	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: body.Size})
 	return nil
@@ -1287,8 +1410,12 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	ref, parentID, parentRef, name, abs string, body uploadBody, task *cache.FPStagingTask) {
 	defer s.tasks.Delete(task.TaskID)
 	defer func() { _ = os.Remove(abs) }()
+	started := time.Now()
+	ctx, watch, stop := watchStall(ctx, fpUploadStallAfter)
+	defer stop()
 	opts := fileops.UploadOpts{
 		Progress: func(done, total int64) {
+			watch.touch()
 			task.BytesDone = done
 			_ = s.deps.DB.UpdateFPStagingTask(task)
 		},
@@ -1308,7 +1435,16 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	}
 	res, err := s.ops.UploadFile(ctx, rc.domain.MountID, ref, abs, body.Size, opts)
 	if err != nil {
-		s.failTask(task, mapProviderError(err, rc.mount.DisplayName))
+		aerr := mapProviderError(err, rc.mount.DisplayName)
+		if watch.stalled.Load() {
+			aerr = &apiError{"internal", 500,
+				"上传长时间无进展，已中断，请重试", true, 0}
+		}
+		log.Printf("[fp-upload] mount=%q kind=%s size=%d task=%s result=failed code=%s stalled=%v bytes=%d dur=%s",
+			rc.mount.DisplayName, rc.mount.Provider, body.Size,
+			shortTaskID(task.TaskID), aerr.code, watch.stalled.Load(),
+			task.BytesDone, time.Since(started).Round(time.Millisecond))
+		s.failTask(task, aerr)
 		return
 	}
 	node := res.Node
@@ -1335,6 +1471,10 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	task.Skipped = res.Skipped
 	task.BytesDone = body.Size
 	_ = s.deps.DB.UpdateFPStagingTask(task)
+	log.Printf("[fp-upload] mount=%q kind=%s size=%d task=%s result=done skipped=%v dur=%s",
+		rc.mount.DisplayName, rc.mount.Provider, body.Size,
+		shortTaskID(task.TaskID), res.Skipped,
+		time.Since(started).Round(time.Millisecond))
 	if s.deps.Feed != nil && !res.Skipped {
 		_, _ = s.deps.Feed.RecordLocal(rc.domain.MountID,
 			changefeed.EntryFromNode(node, "fp"))
