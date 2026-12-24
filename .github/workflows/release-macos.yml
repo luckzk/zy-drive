@@ -54,7 +54,9 @@ concurrency:
 jobs:
   package:
     name: 打包 ZyDrive.app (arm64, ad-hoc)
-    runs-on: macos-26
+    # macos-26 池 2026-12-24 两次排队 15 分钟未获 runner 被取消；
+    # macos-15 镜像带 Xcode 26.x（下方步骤显式选），actool 照编。
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout
