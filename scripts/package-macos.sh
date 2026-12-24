@@ -316,7 +316,15 @@ echo "已组装：MacOS 主程序、Helpers（core/fpdaemon/小助手）、PlugI
 # 26+：CI 选 Xcode_26 并设 REQUIRE_ASSETS_CAR=1 强制产出，本地
 # 只有 CLT 的编译机跳过并警告（那台是 macOS 14，看 icns 即可）。
 ICON_TMP="$(mktemp -d)"
-if xcrun --find actool >/dev/null 2>&1 && xcrun actool --version 2>/dev/null | grep -qE 'actool version (2[6-9]|[3-9][0-9])'; then
+# actool --version 输出 XML plist（com.apple.actool.version →
+# short-bundle-version，如 26.0），不是一行文本——v0.73.12 CI
+# 就是 grep 文本永远匹配不上、被 REQUIRE 门误停的。按 plist 抽。
+ACTOOL_MAJOR=""
+if xcrun --find actool >/dev/null 2>&1; then
+  ACTOOL_MAJOR="$(xcrun actool --version 2>/dev/null | tr -d '\n' | sed -n 's:.*<key>short-bundle-version</key>[[:space:]]*<string>\([0-9][0-9]*\).*:\1:p' | head -1)"
+fi
+echo "actool 主版本：${ACTOOL_MAJOR:-未识别}"
+if [ -n "$ACTOOL_MAJOR" ] && [ "$ACTOOL_MAJOR" -ge 26 ]; then
   xcrun actool resources/AppIcon.icon \
     --compile "$ICON_TMP" \
     --app-icon AppIcon \
@@ -332,7 +340,7 @@ if xcrun --find actool >/dev/null 2>&1 && xcrun actool --version 2>/dev/null | g
   plutil -replace CFBundleIconName -string AppIcon "$APP_DIR/Contents/Info.plist"
   echo "Assets.car 已编入（macOS 26 图标：无背景绿云）"
 elif [ "${REQUIRE_ASSETS_CAR:-0}" = "1" ]; then
-  echo "REQUIRE_ASSETS_CAR=1 但没有 Xcode 26 actool：$(xcrun actool --version 2>&1 | head -1)，停住不发无 Assets.car 的包" >&2
+  echo "REQUIRE_ASSETS_CAR=1 但 actool 主版本是 ${ACTOOL_MAJOR:-未识别}（须 ≥26），停住不发无 Assets.car 的包" >&2
   exit 1
 else
   echo "警告：无 Xcode 26 actool，跳过 Assets.car（macOS 26 图标会带系统底板；CI 包不受影响）" >&2
