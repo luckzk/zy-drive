@@ -162,11 +162,12 @@ func cmdRemove(_ args: Args) -> Never {
     let domain = makeDomain(id: id, displayName: "")
     // Mac 核实（2026-12-17）：remove 有 mode 版
     // （removeAll/preserveDirtyUserData/preserveDownloadedUserData）。
-    // 已定口径保留本地副本（架构 §4.2 Q5），用
-    // preserveDownloadedUserData；preservedLocation 暂不回传 Go 侧。
+    // 口径（2026-12-24 用户定）：只保留未上传的本地修改
+    // （preserveDirtyUserData），已下载的干净副本随注销清掉，
+    // 否则每次关开关都留一个带时间戳的 preserved 文件夹累积。
     if let error = waitFor({ done in
         NSFileProviderManager.remove(
-            domain, mode: .preserveDownloadedUserData
+            domain, mode: .preserveDirtyUserData
         ) { _, error in done(error) }
     }) {
         fail("注销 domain 失败：\(error.localizedDescription)")

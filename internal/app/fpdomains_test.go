@@ -100,3 +100,27 @@ func TestFPHumanErrorTranslocation(t *testing.T) {
 		t.Fatalf("unknown error should pass through, got %q", got)
 	}
 }
+
+func TestOrphanFPSystemDomains(t *testing.T) {
+	known := []*cache.FPDomain{{DomainID: "a"}, {DomainID: "b"}}
+	system := []FPSystemDomain{{ID: "a"}, {ID: "x", DisplayName: "hub@inc.mba"}, {ID: ""}, {ID: "b"}}
+	got := orphanFPSystemDomains(system, known)
+	if len(got) != 1 || got[0].ID != "x" {
+		t.Fatalf("orphans = %+v, want only x", got)
+	}
+}
+
+func TestFPCloudStorageFolderMatches(t *testing.T) {
+	cases := map[string]bool{
+		"ZyDrive-hub@inc.mba":                    true,
+		"ZyDrive-hub@inc.mba (2026-12-24 13/08)": true,
+		"ZyDrive-hub@inc.mba2":                   false,
+		"hub@inc.mba":                            false,
+		"ZyDrive-zk-dropbox":                     false,
+	}
+	for entry, want := range cases {
+		if got := fpCloudStorageFolderMatches(entry, "hub@inc.mba"); got != want {
+			t.Errorf("match(%q) = %v, want %v", entry, got, want)
+		}
+	}
+}

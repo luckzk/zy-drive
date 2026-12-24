@@ -55,7 +55,7 @@ private func runBridge(cmd: String, domainId: String,
         let domain = bridgeDomain(domainId, "")
         if let error = waitBridge({ done in
             NSFileProviderManager.remove(
-                domain, mode: .preserveDownloadedUserData
+                domain, mode: .preserveDirtyUserData
             ) { _, error in done(error) }
         }) {
             return (false, "注销 domain 失败：\(error.localizedDescription)")

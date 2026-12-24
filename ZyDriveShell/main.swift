@@ -839,9 +839,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 else { shellLog("fp-domain \(cmd) ok name=\(displayName) id=\(domainID)"); reply([:]) }
             }
         case "remove":
-            NSFileProviderManager.remove(domain, mode: .preserveDownloadedUserData) { _, error in
+            NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData) { preserved, error in
                 if let error { fail("注销 domain 失败", error) }
-                else { shellLog("fp-domain remove ok"); reply([:]) }
+                else {
+                    shellLog("fp-domain remove ok preserved=\(preserved?.path ?? "-")")
+                    reply([:])
+                }
             }
         case "list":
             NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in

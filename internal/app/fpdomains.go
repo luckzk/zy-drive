@@ -307,6 +307,9 @@ func (a *App) InitFileProvider() error {
 	if err != nil {
 		return err
 	}
+	if !a.fpHelperProc {
+		a.cleanupOrphanFPDomains(domains)
+	}
 	anyOn := false
 	for _, d := range domains {
 		if d.State != "off" {
@@ -361,6 +364,53 @@ func (a *App) InitFileProvider() error {
 		rt.feed.Start(d.MountID)
 	}
 	return nil
+}
+
+// orphanFPSystemDomains picks system-registered domains
+// whose identifier is unknown to our DB (left behind by a
+// config reset, a copied config, or an old install).
+func orphanFPSystemDomains(system []FPSystemDomain, known []*cache.FPDomain) []FPSystemDomain {
+	ids := map[string]bool{}
+	for _, d := range known {
+		ids[d.DomainID] = true
+	}
+	var out []FPSystemDomain
+	for _, sd := range system {
+		if sd.ID != "" && !ids[sd.ID] {
+			out = append(out, sd)
+		}
+	}
+	return out
+}
+
+// cleanupOrphanFPDomains unregisters system domains we no
+// longer know about (2026-12-24 user screenshot: duplicate
+// timestamped CloudStorage folders accumulating). Removal
+// goes through the normal remove path, which preserves
+// unsynced local edits (preserveDirtyUserData) — cloud
+// data is never touched. A nil system list means the
+// query failed; skip rather than guess.
+func (a *App) cleanupOrphanFPDomains(known []*cache.FPDomain) {
+	system := a.fpSystemDomains()
+	if system == nil {
+		return
+	}
+	for _, sd := range orphanFPSystemDomains(system, known) {
+		log.Printf("fp: removing orphan domain id=%s name=%q", sd.ID, sd.DisplayName)
+		if err := a.runFPHelper(context.Background(), "remove", "--domain-id", sd.ID); err != nil {
+			log.Printf("fp: remove orphan domain %s: %v", sd.ID, err)
+		}
+	}
+}
+
+// fpCloudStorageFolderMatches reports whether a
+// ~/Library/CloudStorage entry belongs to a domain. macOS
+// names the root "<AppName>-<displayName>" and appends a
+// timestamp to preserved copies ("ZyDrive-hub@inc.mba
+// (2026-12-24 13/08)").
+func fpCloudStorageFolderMatches(entry, displayName string) bool {
+	base := "ZyDrive-" + displayName
+	return entry == base || strings.HasPrefix(entry, base+" (")
 }
 
 // ShutdownFileProvider is desktop exit: with the resident
@@ -730,8 +780,10 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 		return a.fpAfterDomainChange(rt)
 	}
 
-	// Disable: stop discoverer, unregister (local copies are
-	// kept, Q5), keep the row + surrogate IDs for re-enable.
+	// Disable: stop discoverer, unregister (only unsynced
+	// local edits are preserved by the system; downloaded
+	// clean copies go away, 2026-12-24 user decision), keep
+	// the row + surrogate IDs for re-enable.
 	if rt != nil {
 		rt.feed.Stop(mountID)
 	}
@@ -992,7 +1044,7 @@ func (a *App) RevealFPDomainInFinder(mountID string) error {
 	dir := filepath.Join(home, "Library", "CloudStorage")
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if strings.Contains(e.Name(), dom.DomainID) || strings.HasPrefix(e.Name(), dom.DisplayName) {
+		if fpCloudStorageFolderMatches(e.Name(), dom.DisplayName) && !strings.Contains(e.Name(), " (") {
 			return exec.Command("open", filepath.Join(dir, e.Name())).Run()
 		}
 	}
@@ -1018,7 +1070,7 @@ func (a *App) DeleteFPLocalCopies(mountID string) error {
 	entries, _ := os.ReadDir(dir)
 	removed := false
 	for _, e := range entries {
-		if strings.Contains(e.Name(), dom.DomainID) {
+		if fpCloudStorageFolderMatches(e.Name(), dom.DisplayName) {
 			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
 				return err
 			}
