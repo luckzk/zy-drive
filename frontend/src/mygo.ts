@@ -625,6 +625,8 @@ export interface FPDomainStatus {
   domainId?: string;
   displayName: string;
   provider: string;
+  /** Host-only S3 endpoint, for the R2/S3 brand mark. */
+  endpointHost?: string;
   supported: boolean;
   enabled: boolean;
   state: string;

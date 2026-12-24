@@ -119,7 +119,7 @@ export function MountSection({
                   <div className="agent-main" style={{ minWidth: 0 }}>
                     <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span className={e.state === 'on' || e.state === 'on_readonly' ? 'dot dot-green' : e.state === 'error' || e.state === 'auth_expired' || e.state === 'system_disabled' ? 'dot dot-red' : 'dot dot-grey'} />
-                      <BrandLogo provider={e.provider as ProviderKind} size={18} />
+                      <BrandLogo provider={e.provider as ProviderKind} endpointHost={e.endpointHost} size={18} />
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.displayName}</span>
                       <span className="muted" style={{ fontSize: 12 }}>{shortState(e)}</span>
                       {e.enabled && <HelpTip portal text={cacheTip(e)} />}

@@ -3,6 +3,7 @@
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
 import type { Mount, Settings } from '../../mygo'
 import { Skeleton, staggerStyle } from '../../components/motion'
+import { BrandLogo } from '../../components/icons'
 import { SectionHead, Switch, Row } from './shared'
 
 export function SearchSection({
@@ -75,7 +76,10 @@ export function SearchSection({
                 return (
                   <div key={m.id} className="agent-row">
                     <div className="agent-main">
-                      <div className="agent-name">{m.displayName}</div>
+                      <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
+                        {m.displayName}
+                      </div>
                       {indexOnly ? (
                         <div className="agent-meta">仅本地索引（没有服务端搜索）</div>
                       ) : (

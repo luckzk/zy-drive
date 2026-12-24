@@ -6,7 +6,7 @@ import { formatSize, isOAuthProvider, mountStatusLabel, providerLabel } from '..
 import { t, type Lang } from '../../lib/i18n'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import QuotaBar from '../../components/QuotaBar'
-import { IconPencil, IconRefresh, IconRotate, IconTrash } from '../../components/icons'
+import { BrandLogo, IconPencil, IconRefresh, IconRotate, IconTrash } from '../../components/icons'
 import { SectionHead } from './shared'
 
 export function DrivesSection({
@@ -91,8 +91,9 @@ export function DrivesSection({
       mounts.map((m, i) => (
         <div key={m.id} className="agent-row stagger-item" style={staggerStyle(i)}>
           <div className="agent-main">
-            <div className="agent-name">
+            <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <span className={m.status === 'ok' ? 'dot dot-green' : 'dot dot-red'} />
+              <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
               {m.displayName}
               <span className="badge" style={{ marginLeft: 8 }}>
                 {providerLabel(m.provider)}

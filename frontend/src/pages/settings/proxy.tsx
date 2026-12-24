@@ -5,7 +5,7 @@ import type { Mount, ProxyEntry } from '../../mygo'
 import { providerLabel } from '../../lib/format'
 import { t, type Lang } from '../../lib/i18n'
 import { Skeleton, staggerStyle } from '../../components/motion'
-import { IconPencil, IconRefresh, IconTrash } from '../../components/icons'
+import { BrandLogo, IconPencil, IconRefresh, IconTrash } from '../../components/icons'
 import { SectionHead, Row, type QuickAddCandidate } from './shared'
 import ZySelect from '../../components/ZySelect'
 
@@ -187,7 +187,8 @@ export function ProxySection({
         {mounts.map((m) => (
           <div key={m.id} className="agent-row">
             <div className="agent-main">
-              <div className="agent-name">
+              <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
                 {m.displayName}
                 <span className="badge" style={{ marginLeft: 8 }}>
                   {providerLabel(m.provider)}

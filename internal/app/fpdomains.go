@@ -56,12 +56,17 @@ type FPDomainStatus struct {
 	DomainID    string `json:"domainId,omitempty"`
 	DisplayName string `json:"displayName"`
 	Provider    string `json:"provider"`
-	Supported   bool   `json:"supported"`
-	Enabled     bool   `json:"enabled"`
-	State       string `json:"state"`
-	StateText   string `json:"stateText"`
-	LastError   string `json:"lastError,omitempty"`
-	ProEntitled bool   `json:"proEntitled"`
+	// EndpointHost is the host-only S3 endpoint (same
+	// display-only derivation as Mount.EndpointHost) so the
+	// mount page picks the R2 or S3 brand mark like the
+	// sidebar does. Never a full endpoint URL or credential.
+	EndpointHost string `json:"endpointHost,omitempty"`
+	Supported    bool   `json:"supported"`
+	Enabled      bool   `json:"enabled"`
+	State        string `json:"state"`
+	StateText    string `json:"stateText"`
+	LastError    string `json:"lastError,omitempty"`
+	ProEntitled  bool   `json:"proEntitled"`
 	// Directory-metadata cache footprint (folders/items
 	// cached locally, approximate bytes). File contents
 	// are not part of it.
@@ -796,8 +801,9 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 	for _, m := range mounts {
 		st := FPDomainStatus{
 			MountID: m.ID, DisplayName: m.DisplayName,
-			Provider: string(m.Provider), Supported: m.Caps.SupportsFileProvider,
-			Enabled: m.FPEnabled, State: "off", ProEntitled: pro,
+			Provider: string(m.Provider), EndpointHost: m.EndpointHost,
+			Supported: m.Caps.SupportsFileProvider,
+			Enabled:   m.FPEnabled, State: "off", ProEntitled: pro,
 		}
 		if a.DB != nil {
 			if dom, _ := a.DB.FPDomainByMount(m.ID); dom != nil {
