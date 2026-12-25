@@ -59,7 +59,7 @@ type ExportResult struct {
 func (a *App) ExportAgentBundle(ctx context.Context, agentID, passphrase string) (*ExportResult, error) {
 	ag := a.agentSnapshot(agentID)
 	if ag == nil {
-		return nil, fmt.Errorf("app: unknown agent %q", agentID)
+		return nil, errUnknownAgent
 	}
 	if a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
@@ -99,7 +99,7 @@ func (a *App) ExportAgentBundle(ctx context.Context, agentID, passphrase string)
 	for id := range mountIDs {
 		h, ok := a.Mount(id)
 		if !ok {
-			return nil, fmt.Errorf("app: 任务用到的网盘 %q 在本机上找不到，先检查它还在不在", id)
+			return nil, fmt.Errorf("app: 任务用到的网盘在本机上找不到，先检查它还在不在")
 		}
 		pm, ok := persisted[id]
 		if !ok {
@@ -212,7 +212,7 @@ func (a *App) buildAgentTaskBundle(agentID, jobID string) (*agentapi.Bundle, err
 		}
 	}
 	if job == nil {
-		return nil, fmt.Errorf("app: 找不到同步任务 %q", jobID)
+		return nil, errUnknownJob
 	}
 	if job.RunOn == domain.RunOnLocal {
 		return nil, fmt.Errorf("app: 任务 %q 在本机上跑，不用导出到 Agent", job.Name)
@@ -233,7 +233,7 @@ func (a *App) buildAgentTaskBundle(agentID, jobID string) (*agentapi.Bundle, err
 	}
 	ag := a.agentSnapshot(target)
 	if ag == nil {
-		return nil, fmt.Errorf("app: unknown agent %q", target)
+		return nil, errUnknownAgent
 	}
 	if a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
@@ -254,7 +254,7 @@ func (a *App) buildAgentTaskBundle(agentID, jobID string) (*agentapi.Bundle, err
 	for id := range mountIDs {
 		h, ok := a.Mount(id)
 		if !ok {
-			return nil, fmt.Errorf("app: 任务用到的网盘 %q 在本机上找不到，先检查它还在不在", id)
+			return nil, fmt.Errorf("app: 任务用到的网盘在本机上找不到，先检查它还在不在")
 		}
 		pm, ok := persisted[id]
 		if !ok {
@@ -396,7 +396,7 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 	// reject a crafted bundle whose job ID could escape bundles/.
 	for _, j := range bundle.Jobs {
 		if !agentapi.ValidJobID(j.ID) {
-			return nil, fmt.Errorf("app: 配置包里的任务 ID %q 不合法，导不了", j.ID)
+			return nil, fmt.Errorf("app: 配置包里的任务不合法，导不了")
 		}
 	}
 	// A job that runs on the desktop can never run on an Agent

@@ -1610,3 +1610,46 @@ func TestLoadMountsMegaSessionFailureMarksAuthExpired(t *testing.T) {
 		t.Fatalf("error should point at re-auth, got: %v", err)
 	}
 }
+
+// ProviderFor failures are shown verbatim in the UI (browse error
+// box, quota line): they must name the drive by DisplayName and
+// never carry the internal mount ID (2026-12-25 screenshot:
+// mount "mnt-…" 的授权已过期).
+func TestProviderForErrorsNameTheDriveNotTheID(t *testing.T) {
+	a := newTestApp(t)
+	a.mounts["mnt-abc123"] = MountHandle{Mount: &domain.Mount{
+		ID: "mnt-abc123", DisplayName: "zk-dropbox",
+		Provider: domain.ProviderDropbox, Status: domain.MountAuthExpired,
+	}}
+	_, err := a.ProviderFor("mnt-abc123")
+	if err == nil || !strings.Contains(err.Error(), "「zk-dropbox」的授权已过期") {
+		t.Fatalf("auth-expired error should name the drive, got %v", err)
+	}
+	if strings.Contains(err.Error(), "mnt-abc123") {
+		t.Fatalf("auth-expired error leaks mount ID: %v", err)
+	}
+
+	a.mounts["mnt-def456"] = MountHandle{Mount: &domain.Mount{
+		ID: "mnt-def456", DisplayName: "没加载上的盘",
+		Provider: domain.ProviderDrive, Status: domain.MountError,
+	}}
+	_, err = a.ProviderFor("mnt-def456")
+	if err == nil || !strings.Contains(err.Error(), "「没加载上的盘」未能加载") || strings.Contains(err.Error(), "mnt-def456") {
+		t.Fatalf("unloadable error should name the drive, got %v", err)
+	}
+
+	// No display name: neutral phrase, still no ID.
+	a.mounts["mnt-ghi789"] = MountHandle{Mount: &domain.Mount{
+		ID: "mnt-ghi789", Provider: domain.ProviderDrive, Status: domain.MountAuthExpired,
+	}}
+	_, err = a.ProviderFor("mnt-ghi789")
+	if err == nil || !strings.Contains(err.Error(), "这个网盘的授权已过期") || strings.Contains(err.Error(), "mnt-ghi789") {
+		t.Fatalf("nameless mount should use the neutral phrase, got %v", err)
+	}
+
+	// Unknown mount: plain language, no ID echo.
+	_, err = a.ProviderFor("mnt-nope")
+	if err == nil || !strings.Contains(err.Error(), "找不到这个网盘") || strings.Contains(err.Error(), "mnt-nope") {
+		t.Fatalf("unknown mount error should be plain language, got %v", err)
+	}
+}

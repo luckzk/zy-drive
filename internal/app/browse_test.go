@@ -92,6 +92,7 @@ func TestHumanCloudError(t *testing.T) {
 		{"GET https://cdn.example.com/timeout.pdf: 500 internal error", "失败，请重试"},
 		{"dial tcp: i/o timeout", "网络不通"},
 		// Mount-lookup and local-disk signals (batch / worker paths).
+		{"app: 找不到这个网盘，它可能已被删除，请重新添加后再试", "找不到这个网盘"},
 		{"app: unknown mount \"m-nope\"", "找不到这个网盘"},
 		{"open /x: permission denied", "没有权限"},
 		{"open /x: is a directory", "目标位置是个文件夹"},

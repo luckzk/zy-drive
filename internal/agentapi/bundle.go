@@ -124,7 +124,7 @@ func ValidateTaskBundle(b *Bundle) error {
 	switch scope {
 	case "agent", "task":
 	default:
-		return fmt.Errorf("agentapi: 配置包的范围 %q 不合法（只能是整包 agent 或单任务 task），导不了", b.Scope)
+		return fmt.Errorf("agentapi: 配置包的范围不合法，导不了")
 	}
 	if scope != "task" {
 		return nil
@@ -154,7 +154,7 @@ func ValidateTaskBundle(b *Bundle) error {
 	}
 	for _, id := range []string{job.SrcMount, job.DstMount} {
 		if id != "" && id != domain.LocalMountID && !have[id] {
-			return fmt.Errorf("agentapi: 任务包缺少任务用到的网盘 %q", id)
+			return fmt.Errorf("agentapi: 任务包缺少任务用到的网盘")
 		}
 	}
 	// (B6b) No spare mounts: every mount in the bundle must be
@@ -169,7 +169,7 @@ func ValidateTaskBundle(b *Bundle) error {
 	}
 	for _, m := range b.Mounts {
 		if !used[m.Mount.ID] {
-			return fmt.Errorf("agentapi: 任务包里有多余的网盘 %q（%s），任务没用到它，导不了", m.Mount.DisplayName, m.Mount.ID)
+			return fmt.Errorf("agentapi: 任务包里有多余的网盘「%s」，任务没用到它，导不了", m.Mount.DisplayName)
 		}
 	}
 	return nil

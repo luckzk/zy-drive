@@ -627,7 +627,7 @@ func (a *App) ExecuteTransfer(ctx context.Context, t *domain.Transfer, report fu
 	case domain.TransferDownload:
 		return a.executeDownload(ctx, t, report)
 	default:
-		return fmt.Errorf("app: 不支持的传输类型 %q", t.Kind)
+		return fmt.Errorf("app: 不支持这个传输类型")
 	}
 }
 

@@ -448,7 +448,7 @@ func (a *App) previewCacheEnsure(ctx context.Context, mountID, ref string) (stri
 	}
 	h, ok := a.Mount(mountID)
 	if !ok {
-		return "", fmt.Errorf("app: 未知的网盘 %q", mountID)
+		return "", errUnknownMount
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {

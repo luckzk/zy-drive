@@ -534,8 +534,8 @@ func TestAddCloud189FamilyMount(t *testing.T) {
 		t.Fatalf("add from a family mount must fail, got %v", err)
 	}
 	// Non-189 mounts cannot spawn a family mount either.
-	if _, err := a.AddCloud189FamilyMount(ctx, "mnt-nope", ""); err == nil || !strings.Contains(err.Error(), "unknown mount") {
-		t.Fatalf("add from unknown mount must fail with unknown mount, got %v", err)
+	if _, err := a.AddCloud189FamilyMount(ctx, "mnt-nope", ""); err == nil || !strings.Contains(err.Error(), "找不到这个网盘") || strings.Contains(err.Error(), "mnt-nope") {
+		t.Fatalf("add from unknown mount must fail in plain language, got %v", err)
 	}
 }
 

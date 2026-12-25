@@ -259,7 +259,7 @@ func (a *App) applyTokenRefresh(mountID, accessToken, refreshToken string) {
 // point used by the UI.
 func (a *App) AddMount(ctx context.Context, m *domain.Mount, cfg storage.Config) error {
 	if m.ID == "" {
-		return fmt.Errorf("app: mount id is required")
+		return fmt.Errorf("app: 请先选一个网盘")
 	}
 	p, err := a.Registry.New(m.Provider, cfg)
 	if err != nil {
@@ -657,7 +657,7 @@ func exportMegaSession(ctx context.Context, p storage.Provider, creds *mountCred
 	}
 	sid, secret, err := se.ExportSession(ctx)
 	if err != nil {
-		return fmt.Errorf("app: MEGA 登录成功了，但没能保存会话（%v），请重试", err)
+		return fmt.Errorf("app: MEGA 登录成功了，但没能保存会话，请重试")
 	}
 	creds.MegaSession = sid
 	creds.MegaMasterKey = secret
@@ -954,7 +954,7 @@ func (a *App) MountSummaries() []*domain.MountSummary {
 func (a *App) RemoveMount(id string) error {
 	h, ok := a.Mount(id)
 	if !ok {
-		return fmt.Errorf("app: unknown mount %q", id)
+		return errUnknownMount
 	}
 	group, sortOrder := h.Mount.Group, h.Mount.SortOrder
 	a.fpOnMountRemoved(id)
@@ -991,7 +991,7 @@ func (a *App) RemoveMount(id string) error {
 func (a *App) UpdateMountRoot(ctx context.Context, id, bucket, prefix string) (*domain.Mount, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	if h.Mount.Provider != domain.ProviderS3 {
 		return nil, fmt.Errorf("app: 只有 S3 网盘能改桶 / 前缀")
@@ -1106,7 +1106,7 @@ func credentialsEmpty(in AddMountInput) bool {
 func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in AddMountInput) (*domain.Mount, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	cfgMap, err := a.persistedConfig(id)
 	if err != nil {
@@ -1272,10 +1272,10 @@ func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in
 func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMountInput) (*domain.Mount, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	if in.Provider != h.Mount.Provider {
-		return nil, fmt.Errorf("app: 这个网盘是 %s，不能用 %s 的凭证重新授权", h.Mount.Provider, in.Provider)
+		return nil, fmt.Errorf("app: 这个网盘的类型和所选凭证类型对不上，不能这样重新授权")
 	}
 	if in.Provider == domain.ProviderLocal {
 		return nil, fmt.Errorf("app: 本地文件夹没有凭证可以更新")
@@ -1414,7 +1414,7 @@ func (a *App) persistedConfig(id string) (map[string]string, error) {
 			return cfg, nil
 		}
 	}
-	return nil, fmt.Errorf("app: unknown mount %q", id)
+	return nil, errUnknownMount
 }
 
 // decryptMountCreds decrypts one mount's stored credential blob.
@@ -1446,7 +1446,7 @@ func (a *App) decryptMountCreds(accountID string) (mountCredentials, bool, error
 func (a *App) UpdateMountGroup(id, group string) error {
 	h, ok := a.Mount(id)
 	if !ok {
-		return fmt.Errorf("app: unknown mount %q", id)
+		return errUnknownMount
 	}
 	if h.Mount.Group == group {
 		return nil
@@ -1489,7 +1489,7 @@ func (a *App) UpdateMountMeta(id, displayName, group string) (*domain.Mount, err
 	}
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	group = strings.TrimSpace(group)
 	if name == h.Mount.DisplayName && group == h.Mount.Group {
@@ -1545,7 +1545,7 @@ func (a *App) MoveMount(ctx context.Context, id, group string, index int) (*doma
 	h, ok := a.mounts[id]
 	if !ok {
 		a.mountsMu.Unlock()
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	// Current members per group, in sort_order order.
 	members := map[string][]*domain.Mount{}
@@ -1563,7 +1563,7 @@ func (a *App) MoveMount(ctx context.Context, id, group string, index int) (*doma
 	}
 	if cur < 0 {
 		a.mountsMu.Unlock()
-		return nil, fmt.Errorf("app: mount %q not in its group", id)
+		return nil, fmt.Errorf("app: 这个网盘不在它的分组里，请刷新后再试")
 	}
 	dst := members[group]
 	if group == srcGroup {
@@ -1775,7 +1775,7 @@ func (a *App) testedRecently(provider domain.ProviderKind, cfg storage.Config, c
 func (a *App) storedConfig(id string, cfgMap map[string]string) (storage.Config, mountCredentials, bool, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return storage.Config{}, mountCredentials{}, false, fmt.Errorf("app: unknown mount %q", id)
+		return storage.Config{}, mountCredentials{}, false, errUnknownMount
 	}
 	cfg := storage.Config{
 		Endpoint: cfgMap["endpoint"],
@@ -1856,7 +1856,7 @@ func (a *App) storedConfig(id string, cfgMap map[string]string) (storage.Config,
 func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map[string]string) (storage.Provider, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	cfg, _, _, err := a.storedConfig(id, cfgMap)
 	if err != nil {
@@ -1886,7 +1886,7 @@ func (a *App) buildSavedMountProvider(ctx context.Context, id string, cfgMap map
 func (a *App) TestMount(ctx context.Context, id string) (*domain.Mount, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	if a.DB == nil {
 		return nil, fmt.Errorf("app: 本地数据库还没初始化，测不了这个网盘")

@@ -76,7 +76,7 @@ func (a *App) PreviewHandler() http.Handler { return a.previewProxy() }
 func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLResult, error) {
 	h, ok := a.Mount(mountID)
 	if !ok {
-		return nil, fmt.Errorf("app: 未知的网盘 %q", mountID)
+		return nil, errUnknownMount
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
@@ -122,7 +122,7 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 func (a *App) PlaybackURL(ctx context.Context, mountID, ref string) (url, token string, err error) {
 	h, ok := a.Mount(mountID)
 	if !ok {
-		return "", "", fmt.Errorf("app: 未知的网盘 %q", mountID)
+		return "", "", errUnknownMount
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
@@ -182,7 +182,7 @@ func (a *App) RevokePlaybackToken(tok string) {
 func (a *App) PreviewText(ctx context.Context, mountID, ref string) (*PreviewTextResult, error) {
 	h, ok := a.Mount(mountID)
 	if !ok {
-		return nil, fmt.Errorf("app: 未知的网盘 %q", mountID)
+		return nil, errUnknownMount
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {

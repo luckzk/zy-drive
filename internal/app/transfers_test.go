@@ -1051,7 +1051,7 @@ func TestExecuteTransferLocalDiskErrorsAreHuman(t *testing.T) {
 		DstMount: domain.LocalMountID, DstRef: filepath.Join(t.TempDir(), "a.txt"),
 	}
 	err := a.ExecuteTransfer(ctx, tr, report)
-	assertHumanError(t, buf, err, "unknown mount", "下载失败")
+	assertHumanError(t, buf, err, "mnt-nope", "下载失败")
 	if strings.Contains(err.Error(), "app:") || strings.Contains(err.Error(), "unknown mount") {
 		t.Fatalf("Transfer.Error must not carry \"app:\" or raw text, got %q", err.Error())
 	}
@@ -1068,7 +1068,7 @@ func TestExecuteTransferLocalDiskErrorsAreHuman(t *testing.T) {
 		DstMount: "mnt-nope", DstRef: "a.txt", Size: 5,
 	}
 	err = a.ExecuteTransfer(ctx, up, report)
-	assertHumanError(t, buf2, err, "unknown mount", "上传失败")
+	assertHumanError(t, buf2, err, "mnt-nope", "上传失败")
 	if !strings.Contains(err.Error(), "找不到这个网盘") {
 		t.Fatalf("upload to an unknown mount: got %q", err.Error())
 	}
@@ -1078,7 +1078,7 @@ func TestExecuteTransferLocalDiskErrorsAreHuman(t *testing.T) {
 		DstMount: domain.LocalMountID, DstRef: "a.txt",
 	}
 	err = a.ExecuteTransfer(ctx, cp, report)
-	assertHumanError(t, buf3, err, "unknown mount", "复制失败")
+	assertHumanError(t, buf3, err, "mnt-nope", "复制失败")
 	if !strings.Contains(err.Error(), "找不到这个网盘") {
 		t.Fatalf("copy from an unknown mount: got %q", err.Error())
 	}

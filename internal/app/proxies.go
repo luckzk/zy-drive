@@ -167,7 +167,7 @@ func (a *App) DeleteProxy(id string) error {
 		kept = append(kept, e)
 	}
 	if !found {
-		return fmt.Errorf("app: 找不到代理 %q", id)
+		return fmt.Errorf("app: 找不到这个代理，它可能已被删除")
 	}
 	return a.saveProxies(kept)
 }
@@ -215,7 +215,7 @@ func (a *App) resolveMountProxyConfig(proxyRef string) netproxy.Config {
 func (a *App) UpdateMountProxy(id, proxyRef string) (*domain.Mount, error) {
 	h, ok := a.Mount(id)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", id)
+		return nil, errUnknownMount
 	}
 	proxyRef = strings.TrimSpace(proxyRef)
 	switch proxyRef {

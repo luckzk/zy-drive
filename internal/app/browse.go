@@ -264,7 +264,7 @@ func humanCloudError(what string, provider domain.ProviderKind, err error) strin
 		strings.Contains(msg, "not_found"), strings.Contains(msg, "path/not_found"),
 		strings.Contains(msg, "itemNotFound"), strings.Contains(msg, "no such file"):
 		return what + "失败：找不到这个位置，该文件可能已被删除或移动"
-	case strings.Contains(msg, "unknown mount"):
+	case strings.Contains(msg, "unknown mount"), strings.Contains(msg, "找不到这个网盘"):
 		return what + "失败：找不到这个网盘，它可能已被删除，请重新添加后再试"
 	case strings.Contains(msg, "未能加载"):
 		return what + "失败：网盘没能加载，可能是网络问题，请重试，不行再重新授权"

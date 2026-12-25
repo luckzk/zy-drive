@@ -503,7 +503,7 @@ func (a *App) buildCloud189FamilyProvider(sourceMountID, mountID, familyID strin
 func (a *App) ListCloud189Families(ctx context.Context, sourceMountID string) ([]Cloud189Family, error) {
 	src, ok := a.Mount(sourceMountID)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", sourceMountID)
+		return nil, errUnknownMount
 	}
 	if src.Mount.Provider != domain.ProviderCloud189 || src.Mount.FamilyCloud {
 		return nil, fmt.Errorf("app: 家庭云只能从天翼云盘个人挂载添加")
@@ -560,7 +560,7 @@ func familyMountDisplayName(sourceName, familyName string) string {
 func (a *App) AddCloud189FamilyMount(ctx context.Context, sourceMountID, familyID string) (*domain.Mount, error) {
 	src, ok := a.Mount(sourceMountID)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", sourceMountID)
+		return nil, errUnknownMount
 	}
 	if src.Mount.Provider != domain.ProviderCloud189 {
 		return nil, fmt.Errorf("app: 家庭云只能从天翼云盘挂载添加")
@@ -726,7 +726,7 @@ type cloud189FamilyTransferer interface {
 func (a *App) TransferCloud189FamilyToPersonal(ctx context.Context, familyMountID, srcRef, dstRef string) (string, error) {
 	fh, ok := a.Mount(familyMountID)
 	if !ok {
-		return "", fmt.Errorf("app: unknown mount %q", familyMountID)
+		return "", errUnknownMount
 	}
 	if fh.Mount.Provider != domain.ProviderCloud189 || !fh.Mount.FamilyCloud {
 		return "", fmt.Errorf("app: 转存只能从家庭云挂载发起")

@@ -38,7 +38,7 @@ func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
 		return nil, err
 	}
 	if h.ProtocolVersion != ProtocolVersion {
-		return nil, fmt.Errorf("agentapi: protocol mismatch: agent=%s, desktop=%s — Agent needs upgrade",
+		return nil, fmt.Errorf("agentapi: Agent 协议版本对不上（Agent %s、桌面 %s），请升级 Agent",
 			h.ProtocolVersion, ProtocolVersion)
 	}
 	return &h, nil

@@ -170,7 +170,7 @@ func (a *App) RemoveAgent(id string) error {
 	a.agentsMu.Lock()
 	if _, ok := a.agents[id]; !ok {
 		a.agentsMu.Unlock()
-		return fmt.Errorf("app: unknown agent %q", id)
+		return errUnknownAgent
 	}
 	delete(a.agents, id)
 	a.agentsMu.Unlock()
@@ -207,7 +207,7 @@ func (a *App) SetDefaultAgent(id string) error {
 	a.agentsMu.Lock()
 	if _, ok := a.agents[id]; !ok {
 		a.agentsMu.Unlock()
-		return fmt.Errorf("app: unknown agent %q", id)
+		return errUnknownAgent
 	}
 	for key, other := range a.agents {
 		next := cloneAgent(other)
@@ -247,11 +247,11 @@ func (a *App) AgentStatus() domain.AgentStatus {
 func (a *App) TestAgent(ctx context.Context, id string) (*AgentTestResult, error) {
 	ag := a.agentSnapshot(id)
 	if ag == nil {
-		return nil, fmt.Errorf("app: unknown agent %q", id)
+		return nil, errUnknownAgent
 	}
 	addr := strings.TrimSpace(ag.Address)
 	if addr == "" {
-		return nil, fmt.Errorf("app: agent %q has no address", ag.Name)
+		return nil, fmt.Errorf("app: Agent「%s」还没有填地址", ag.Name)
 	}
 	if !strings.Contains(addr, "://") {
 		addr = "http://" + addr
@@ -348,7 +348,7 @@ func normalizeAgentToken(token string) string {
 // value is normalized first (env-line prefix / quotes stripped).
 func (a *App) SaveAgentToken(agentID, token string) error {
 	if a.agentSnapshot(agentID) == nil {
-		return fmt.Errorf("app: unknown agent %q", agentID)
+		return errUnknownAgent
 	}
 	if a.secrets == nil {
 		return fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
@@ -378,7 +378,7 @@ func (a *App) SaveAgentToken(agentID, token string) error {
 		next.UpdatedAt = time.Now().UTC()
 	})
 	if ag == nil {
-		return fmt.Errorf("app: unknown agent %q", agentID)
+		return errUnknownAgent
 	}
 	if a.DB != nil {
 		return a.DB.SaveAgent(ag)
@@ -391,7 +391,7 @@ func (a *App) SaveAgentToken(agentID, token string) error {
 func (a *App) AgentToken(agentID string) (string, error) {
 	ag := a.agentSnapshot(agentID)
 	if ag == nil {
-		return "", fmt.Errorf("app: unknown agent %q", agentID)
+		return "", errUnknownAgent
 	}
 	if ag.TokenRef == "" || a.DB == nil || a.secrets == nil {
 		return "", nil
@@ -447,7 +447,7 @@ func (a *App) PushJobToAgent(ctx context.Context, jobID string) error {
 		}
 	}
 	if job == nil {
-		return fmt.Errorf("app: unknown job %q", jobID)
+		return errUnknownJob
 	}
 	ag, err := a.AgentForJob(job)
 	if err != nil {
@@ -483,7 +483,7 @@ func (a *App) PushTaskBundleToAgent(ctx context.Context, jobID string) error {
 		}
 	}
 	if job == nil {
-		return fmt.Errorf("app: unknown job %q", jobID)
+		return errUnknownJob
 	}
 	ag, err := a.AgentForJob(job)
 	if err != nil {
@@ -568,7 +568,7 @@ func (a *App) ControlSyncJob(ctx context.Context, jobID, action string) error {
 		}
 	}
 	if job == nil {
-		return fmt.Errorf("app: unknown job %q", jobID)
+		return errUnknownJob
 	}
 	if job.RunOn == domain.RunOnLocal {
 		return a.ControlLocalJob(jobID, action)
@@ -599,7 +599,7 @@ func (a *App) ListJobRuns(ctx context.Context, jobID string) ([]agentapi.RunResp
 		}
 	}
 	if job == nil {
-		return nil, fmt.Errorf("app: unknown job %q", jobID)
+		return nil, errUnknownJob
 	}
 	if job.RunOn == domain.RunOnLocal || a.DB == nil {
 		if a.DB == nil {
@@ -765,20 +765,20 @@ func (a *App) AgentForJob(job *domain.SyncJob) (*domain.Agent, error) {
 	case domain.RunOnAgent:
 		ag := a.agentSnapshot(job.AgentID)
 		if ag == nil {
-			return nil, fmt.Errorf("app: job %q names unknown agent %q", job.Name, job.AgentID)
+			return nil, fmt.Errorf("app: 任务「%s」指定的 Agent 找不到，它可能已被删除", job.Name)
 		}
 		return ag, nil
 	case domain.RunOnServer:
 		if job.AgentID != "" {
 			ag := a.agentSnapshot(job.AgentID)
 			if ag == nil {
-				return nil, fmt.Errorf("app: job %q names unknown agent %q", job.Name, job.AgentID)
+				return nil, fmt.Errorf("app: 任务「%s」指定的 Agent 找不到，它可能已被删除", job.Name)
 			}
 			return ag, nil
 		}
 		return a.DefaultAgent(), nil
 	default:
-		return nil, fmt.Errorf("app: unknown runOn %q", job.RunOn)
+		return nil, fmt.Errorf("app: 执行位置不对，请重新选一次")
 	}
 }
 
@@ -820,7 +820,7 @@ func (a *App) GetJobRunDetail(ctx context.Context, jobID, runID string) (*agenta
 		}
 	}
 	if job == nil {
-		return nil, fmt.Errorf("app: unknown job %q", jobID)
+		return nil, errUnknownJob
 	}
 	if job.RunOn == domain.RunOnLocal {
 		if a.DB == nil {

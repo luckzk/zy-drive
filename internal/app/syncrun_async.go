@@ -46,12 +46,12 @@ func (a *App) StartSyncJobAsyncMode(job *domain.SyncJob, plan *sync.Plan, requir
 		return err
 	}
 	if job.RunOn != domain.RunOnLocal {
-		return fmt.Errorf("app: job %q runs on an Agent; start it on the Agent", job.Name)
+		return fmt.Errorf("app: 任务「%s」在 Agent 上运行，请到 Agent 上启动它", job.Name)
 	}
 	a.runningMu.Lock()
 	if p, ok := a.localProgress[job.ID]; ok && !p.finished {
 		a.runningMu.Unlock()
-		return fmt.Errorf("app: job %q is already running", job.Name)
+		return fmt.Errorf("app: 任务「%s」已经在运行了", job.Name)
 	}
 	a.localProgress[job.ID] = &localLiveProgress{
 		runID:     fmt.Sprintf("run-%d", time.Now().UnixNano()),
@@ -79,19 +79,19 @@ func (a *App) ResolveSyncConfirm(jobID, choice string) error {
 	switch choice {
 	case "confirm", "non-deletes", "cancel":
 	default:
-		return fmt.Errorf("app: unknown confirm choice %q", choice)
+		return fmt.Errorf("app: 这个确认选项不对，请重新选一次")
 	}
 	a.runningMu.Lock()
 	p, ok := a.localProgress[jobID]
 	a.runningMu.Unlock()
 	if !ok || p.confirmCh == nil {
-		return fmt.Errorf("app: job %q is not waiting for confirmation", jobID)
+		return fmt.Errorf("app: 这个任务没有在等确认")
 	}
 	select {
 	case p.confirmCh <- choice:
 		return nil
 	default:
-		return fmt.Errorf("app: job %q already has a confirmation answer", jobID)
+		return fmt.Errorf("app: 这个任务已经确认过了")
 	}
 }
 

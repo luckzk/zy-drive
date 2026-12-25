@@ -222,7 +222,7 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
                             时回退到 srcRef。目标路径移到下面的
                             细行里。 */}
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {kindLabel(t)} · {t.displayName || t.srcRef || t.srcMount}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
+                          {kindLabel(t)} · {t.displayName || t.srcRef}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
                         </span>
                         <span style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}>
                           <span className="muted">
@@ -275,7 +275,7 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
                   <div key={t.id} className="transfer-row stagger-item" style={staggerStyle(i)}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {kindLabel(t)} · {t.displayName || t.srcRef || t.srcMount}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
+                        {kindLabel(t)} · {t.displayName || t.srcRef}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
                       </span>
                       <span className="muted" style={{ whiteSpace: 'nowrap' }}>
                         {transferStatusLabel(t.status)} · {formatTime(t.updatedAt)}

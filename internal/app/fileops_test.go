@@ -98,8 +98,8 @@ func TestDeleteNodesLocal(t *testing.T) {
 	if _, err := a.DeleteNodes(ctx, m.ID, nil); err == nil {
 		t.Fatal("DeleteNodes with no refs must fail")
 	}
-	if _, err := a.DeleteNodes(ctx, "mnt-nope", []string{"a.txt"}); err == nil || !strings.Contains(err.Error(), "unknown mount") {
-		t.Fatalf("DeleteNodes on an unknown mount: got %v, want unknown mount", err)
+	if _, err := a.DeleteNodes(ctx, "mnt-nope", []string{"a.txt"}); err == nil || !strings.Contains(err.Error(), "找不到这个网盘") || strings.Contains(err.Error(), "mnt-nope") {
+		t.Fatalf("DeleteNodes on an unknown mount: got %v, want plain-language error", err)
 	}
 }
 

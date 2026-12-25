@@ -2,12 +2,33 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/providers/local"
 )
+
+// User-facing lookup failures never carry internal IDs
+// (mnt-…/agent/job ids): the UI shows these sentences verbatim,
+// so they name the thing in plain language or stay neutral.
+// Diagnosis with IDs stays in the logs.
+var (
+	errUnknownMount = errors.New("app: 找不到这个网盘，它可能已被删除，请重新添加后再试")
+	errUnknownAgent = errors.New("app: 找不到这个 Agent，它可能已被删除，请重新添加后再试")
+	errUnknownJob   = errors.New("app: 找不到这个同步任务，它可能已被删除")
+)
+
+// mountDisplayName is the name shown to the user for a mount,
+// falling back to a neutral phrase when the row has no name —
+// never the internal mount ID.
+func mountDisplayName(m *domain.Mount) string {
+	if m != nil && m.DisplayName != "" {
+		return "「" + m.DisplayName + "」"
+	}
+	return "这个网盘"
+}
 
 // Mounts returns the mount management helpers. (The core Add/List/
 // Remove operations live in accounts.go; this file holds mount-scoped
@@ -45,13 +66,13 @@ func (a *App) ProviderFor(mountID string) (storage.Provider, error) {
 	}
 	h, ok := a.Mount(mountID)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", mountID)
+		return nil, errUnknownMount
 	}
 	if h.Provider == nil {
 		if h.Mount.Status == domain.MountAuthExpired {
-			return nil, fmt.Errorf("app: mount %q 的授权已过期，请在设置 → 网盘里点“重新授权”", mountID)
+			return nil, fmt.Errorf("app: %s的授权已过期，请在设置 → 网盘里点“重新授权”", mountDisplayName(h.Mount))
 		}
-		return nil, fmt.Errorf("app: mount %q 未能加载（可能是网络问题），请点“重试”，不行再在设置 → 网盘里重新授权", mountID)
+		return nil, fmt.Errorf("app: %s未能加载（可能是网络问题），请点“重试”，不行再在设置 → 网盘里重新授权", mountDisplayName(h.Mount))
 	}
 	return h.Provider, nil
 }
@@ -90,7 +111,7 @@ func (a *App) MountByID(mountID string) (*domain.Mount, error) {
 	}
 	h, ok := a.Mount(mountID)
 	if !ok {
-		return nil, fmt.Errorf("app: unknown mount %q", mountID)
+		return nil, errUnknownMount
 	}
 	return h.Mount, nil
 }

@@ -224,7 +224,7 @@ func (a *App) SetLastActiveMount(mountID string) error {
 		return err
 	}
 	if !exists {
-		return fmt.Errorf("app: unknown mount %q", mountID)
+		return errUnknownMount
 	}
 	if err := a.DB.SetSetting(lastActiveMountKey, mountID); err != nil {
 		return err

@@ -747,7 +747,7 @@ func (a *App) StartContinuousWatchers() {
 		a.continuous = NewContinuousWatcher(a,
 			func(job *domain.SyncJob, incremental bool) error {
 				if job.RunOn != domain.RunOnLocal {
-					return fmt.Errorf("app: job %q runs on an Agent", job.Name)
+					return fmt.Errorf("app: 任务「%s」在 Agent 上运行", job.Name)
 				}
 				// requireDeleteConfirm=false: unattended rounds
 				// follow the mode + safety gate exactly like

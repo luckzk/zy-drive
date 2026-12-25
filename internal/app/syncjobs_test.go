@@ -138,7 +138,7 @@ func TestPreviewFolderSourceFileTarget(t *testing.T) {
 	if err == nil {
 		t.Fatal("PreviewJob folder-into-file must error, got a plan")
 	}
-	if !strings.Contains(err.Error(), "single file") {
+	if !strings.Contains(err.Error(), "目标选的是单个文件") {
 		t.Fatalf("error %q must say the target is a single file", err)
 	}
 }

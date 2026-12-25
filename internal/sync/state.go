@@ -49,7 +49,7 @@ func (s *MemoryBaselineStore) SaveBaseline(_ context.Context, b *Baseline) error
 func (s *MemoryBaselineStore) LoadBaseline(_ context.Context, jobID, side string) (*Baseline, error) {
 	b, ok := s.m[jobID+"/"+side]
 	if !ok {
-		return nil, fmt.Errorf("sync: no baseline for job %s side %s (run a Resync first)", jobID, side)
+		return nil, fmt.Errorf("sync: 这个任务还没有同步基线，请先完整同步一次")
 	}
 	return b, nil
 }

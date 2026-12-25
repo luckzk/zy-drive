@@ -111,7 +111,7 @@ func (a *App) ControlLocalJob(jobID, action string) error {
 		c.gate.SetPaused(false)
 		a.appendRunLog(jobID, "正在取消…")
 	default:
-		return fmt.Errorf("app: unknown control action %q", action)
+		return fmt.Errorf("app: 这个操作不对，请刷新后再试")
 	}
 	return nil
 }

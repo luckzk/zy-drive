@@ -43,7 +43,9 @@ export function friendlyError(e: unknown): string {
   const translated = friendlyErrorOrNull(e)
   if (translated !== null) return translated
   const raw = e instanceof Error ? e.message : String(e)
-  const stripped = raw.replace(/^(app|cache|sync|transfer|storage):\s*/g, '')
+  // Internal mount IDs (mnt-…) must never reach the screen,
+  // even if a backend sentence slips one through.
+  const stripped = raw.replace(/^(app|cache|sync|transfer|storage):\s*/g, '').replace(/mnt-[0-9a-f]+/gi, '这个网盘')
   return stripped || '操作失败，请重试。'
 }
 
@@ -97,6 +99,11 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   // 别落到“同步失败。+原始错误”那条路。
   if (/重启中断/.test(m)) return m
   if (/unknown mount/i.test(m)) return '找不到这个网盘，它可能已被移除。'
+  // Backend already-human sentences naming the drive/agent/job
+  // (「zk-dropbox」的授权已过期… / 找不到这个网盘…): show as-is
+  // instead of collapsing to the caller's generic line.
+  if (/找不到这个(网盘|Agent|同步任务|代理|传输)/.test(m)) return m.replace(/mnt-[0-9a-f]+/gi, '这个网盘')
+  if (/的授权已过期|未能加载（可能是网络问题）/.test(m)) return m.replace(/mnt-[0-9a-f]+/gi, '这个网盘')
   if (/unknown agent/i.test(m)) return '找不到这个 Agent，它可能已被删除。'
   if (/connection refused/i.test(m)) return '连接被拒绝：对方服务没在运行，或地址/端口不对。'
   if (/i\/o timeout|timeout|deadline exceeded/i.test(m)) return '连接超时：网络不通或对方没有响应。'

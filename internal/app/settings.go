@@ -231,15 +231,15 @@ func (a *App) GetSettings() (Settings, error) {
 // it must exist and be a directory, so a typo never gets saved.
 func (a *App) SaveSettings(s Settings) error {
 	if s.Theme != "light" && s.Theme != "dark" {
-		return fmt.Errorf("app: 未知的主题 %q", s.Theme)
+		return fmt.Errorf("app: 主题不对，请重新选一次")
 	}
 	if s.Language != "zh" && s.Language != "en" {
-		return fmt.Errorf("app: 未知的语言 %q", s.Language)
+		return fmt.Errorf("app: 语言不对，请重新选一次")
 	}
 	switch s.SyncCompare {
 	case domain.CompareSizeTime, domain.CompareSize, domain.CompareChecksum:
 	default:
-		return fmt.Errorf("app: 未知的比较方式 %q", s.SyncCompare)
+		return fmt.Errorf("app: 比较方式不对，请重新选一次")
 	}
 	if s.SyncConcurrency < 1 || s.SyncConcurrency > 16 {
 		return fmt.Errorf("app: 并发数要在 1–16 之间")

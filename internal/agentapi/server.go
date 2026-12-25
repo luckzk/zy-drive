@@ -382,7 +382,7 @@ func (s *Server) mountsExist(job domain.SyncJob) error {
 			continue
 		}
 		if !have[id] {
-			return fmt.Errorf("%w：网盘 %q 不在 Agent 上，先导入含这个网盘的配置包，再推任务", ErrMountMissing, id)
+			return fmt.Errorf("%w：任务用到的网盘不在 Agent 上，先导入含这个网盘的配置包，再推任务", ErrMountMissing)
 		}
 	}
 	return nil

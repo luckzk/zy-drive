@@ -520,7 +520,7 @@ func (a *App) mountSearchLive(mountID string) (bool, error) {
 func (a *App) SetMountSearchLive(mountID string, enabled bool) error {
 	h, ok := a.Mount(mountID)
 	if !ok {
-		return fmt.Errorf("app: unknown mount %q", mountID)
+		return errUnknownMount
 	}
 	if a.DB == nil {
 		return fmt.Errorf("app: 本地数据库还没初始化，开关保存不了")

@@ -85,12 +85,12 @@ func (q *Queue) Requeue(id string) (*domain.Transfer, error) {
 	defer q.mu.Unlock()
 	t, ok := q.items[id]
 	if !ok {
-		return nil, fmt.Errorf("transfer: unknown transfer %q", id)
+		return nil, fmt.Errorf("transfer: 找不到这个传输，它可能已被清理")
 	}
 	switch t.Status {
 	case domain.TransferFailed, domain.TransferCancelled, domain.TransferInterrupted:
 	default:
-		return nil, fmt.Errorf("transfer: %s is %q, only failed/cancelled/interrupted transfers can be retried", id, t.Status)
+		return nil, fmt.Errorf("transfer: 只有失败、已取消或被中断的传输才能重试")
 	}
 	t.Status = domain.TransferQueued
 	t.Error = ""

@@ -62,7 +62,9 @@ func (a *App) mountQuota(ctx context.Context, m *domain.Mount) *domain.MountQuot
 	}
 	p, err := a.ProviderFor(m.ID)
 	if err != nil {
-		q.Error = err.Error()
+		// ProviderFor already words this with the mount's
+		// display name; only the internal "app:" prefix goes.
+		q.Error = strings.TrimPrefix(err.Error(), "app: ")
 		return q
 	}
 	qs, ok := p.(storage.QuotaSource)

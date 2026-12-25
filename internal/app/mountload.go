@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
@@ -234,7 +235,8 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 		if ct, err := a.DB.LoadSecret(m.AccountID); err == nil {
 			plain, err := a.secrets.Decrypt(ct)
 			if err != nil {
-				return fail(domain.MountError, fmt.Sprintf("保存的凭证解不开：%v", err))
+				log.Printf("mounts: mount=%s provider=%s: decrypt credentials: %v", m.ID, m.Provider, err)
+				return fail(domain.MountError, "保存的凭证解不开，请重新授权这个网盘")
 			}
 			var creds mountCredentials
 			if err := json.Unmarshal(plain, &creds); err != nil {
@@ -281,7 +283,8 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 				cfg.Extra["cloud189_user_finger"] = creds.Cloud189UserFinger
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return fail(domain.MountError, fmt.Sprintf("读保存的凭证失败：%v", err))
+			log.Printf("mounts: mount=%s provider=%s: read credentials: %v", m.ID, m.Provider, err)
+			return fail(domain.MountError, "读保存的凭证失败，请重新授权这个网盘")
 		}
 		// No secret row: a local mount (no credentials). Fine.
 	} else if m.Provider != domain.ProviderLocal {
@@ -312,12 +315,13 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 		log.Printf("mounts: mount=%s provider=%s: %v", m.ID, m.Provider, err)
 		if errors.Is(err, storage.ErrSessionExpired) {
 			// The stored session is dead; only a fresh
-			// login revives the mount. The UI already
-			// renders this status as "授权过期了，重新授权
-			// 后就能继续浏览。"
-			return fail(domain.MountAuthExpired, err.Error())
+			// login revives the mount. LoadError is shown
+			// verbatim in the sidebar/settings, so it is a
+			// plain sentence, never the raw driver error
+			// (already logged above with the mount ID).
+			return fail(domain.MountAuthExpired, "授权已过期，请在设置 → 网盘里重新授权")
 		}
-		return fail(domain.MountError, err.Error())
+		return fail(domain.MountError, humanLoadError(m.Provider, err))
 	}
 	m.Caps = p.Caps()
 	if m.Status != domain.MountOK {
@@ -325,4 +329,14 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 	}
 	m.LoadError = ""
 	return MountHandle{Mount: &m, Provider: p}
+}
+
+// humanLoadError words a startup mount-load failure for the
+// sidebar/settings LoadError line (shown verbatim): reuse the
+// cloud-error mapping and drop its "加载失败：" lead-in, which
+// the sidebar already prints. The raw error stays in the log.
+func humanLoadError(provider domain.ProviderKind, err error) string {
+	msg := humanCloudError("加载", provider, err)
+	msg = strings.TrimPrefix(msg, "加载失败：")
+	return msg
 }

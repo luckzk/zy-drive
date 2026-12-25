@@ -137,7 +137,7 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 	dstIsFile := dstErr == nil && !dstRoot.IsDir
 	if dstIsFile && !srcIsFile {
 		// A whole folder cannot sync into one file.
-		return nil, fmt.Errorf("app: preview: target %q is a single file but the source is a folder — pick a folder as the target, or a single file as the source", dstRef)
+		return nil, fmt.Errorf("app: 目标选的是单个文件、源选的是文件夹，请把目标换成文件夹，或把源换成单个文件")
 	}
 	// Both sides scan concurrently (v0.72.33): the serial
 	// source-then-target walk doubled the preview wait on
@@ -203,7 +203,7 @@ func (a *App) PreviewJobWithProgress(ctx context.Context, job *domain.SyncJob, p
 		// Scan seeds a file root whenever Stat sees it, so an
 		// empty snapshot for a file root means the scan itself
 		// could not read it — never silently plan zero items.
-		return nil, fmt.Errorf("app: preview: source %q is a single file but the scan found nothing under it — it may have been deleted, or the drive could not read it; no plan was built", job.SrcRef)
+		return nil, fmt.Errorf("app: 源文件扫不到，它可能已被删除，或网盘读不到它；没有生成同步计划")
 	}
 	if srcIsFile && dstIsFile {
 		// File-to-file: the target file receives the source file's
@@ -300,7 +300,7 @@ func (a *App) RunJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan) 
 		return nil, err
 	}
 	if job.RunOn != domain.RunOnLocal {
-		return nil, fmt.Errorf("app: job %q runs on an Agent; run it from the Agent (or push it there first)", job.Name)
+		return nil, fmt.Errorf("app: 任务「%s」在 Agent 上运行，请到 Agent 上启动它（或先推送过去）", job.Name)
 	}
 	return a.runJob(ctx, job, plan, true)
 }
@@ -349,7 +349,7 @@ func (a *App) RunJobAsAgent(ctx context.Context, job *domain.SyncJob, plan *sync
 		return nil, err
 	}
 	if job.RunOn == domain.RunOnLocal {
-		return nil, fmt.Errorf("app: job %q runs locally; it cannot run on this Agent", job.Name)
+		return nil, fmt.Errorf("app: 任务「%s」在本机运行，不能在 Agent 上跑", job.Name)
 	}
 	return a.runJob(ctx, job, plan, false)
 }
@@ -603,12 +603,12 @@ func ValidateJob(job *domain.SyncJob) error {
 	switch job.Direction {
 	case domain.DirectionCopy, domain.DirectionMirror, domain.DirectionBidirectional:
 	default:
-		return fmt.Errorf("app: unknown sync direction %q", job.Direction)
+		return fmt.Errorf("app: 同步方向不对，请重新选一次")
 	}
 	switch job.RunOn {
 	case domain.RunOnLocal, domain.RunOnServer, domain.RunOnAgent:
 	default:
-		return fmt.Errorf("app: unknown runOn %q", job.RunOn)
+		return fmt.Errorf("app: 执行位置不对，请重新选一次")
 	}
 	if job.SrcMount == domain.LocalMountID || job.DstMount == domain.LocalMountID {
 		if job.RunOn != domain.RunOnLocal {

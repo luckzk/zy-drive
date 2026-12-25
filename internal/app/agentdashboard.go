@@ -112,7 +112,7 @@ func humanAgentError(ag *domain.Agent, err error) string {
 		return fmt.Sprintf("找不到 Agent「%s」的主机：检查地址是否写对", ag.Name)
 	case strings.Contains(msg, "timeout"), strings.Contains(msg, "deadline"):
 		return fmt.Sprintf("连 Agent「%s」超时：地址不可达或网络不通", ag.Name)
-	case strings.Contains(msg, "protocol mismatch"):
+	case strings.Contains(msg, "协议版本对不上") || strings.Contains(msg, "protocol mismatch"):
 		return fmt.Sprintf("Agent「%s」协议版本不一致，请升级 Agent", ag.Name)
 	default:
 		return fmt.Sprintf("Agent「%s」请求失败，请检查地址、令牌和网络后重试", ag.Name)
