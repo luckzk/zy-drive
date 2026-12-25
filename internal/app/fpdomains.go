@@ -568,6 +568,29 @@ func (a *App) cleanupOrphanFPDomains(known []*cache.FPDomain) {
 	}
 }
 
+// fpPreservedSuffix reports whether s is the timestamp
+// suffix macOS appends to preserved copies:
+// " (2026-12-24 13/08)". Requiring the timestamp shape —
+// not just " (" — is load-bearing: a sibling drive named
+// "hub (备份)" has the ACTIVE root "ZyDrive-hub (备份)",
+// which the old prefix match claimed as hub's preserved
+// copy, so deleting hub's local copies RemoveAll'd the
+// sibling's live mount root with its dirty edits
+// (2026-12-25 audit).
+func fpPreservedSuffix(s string) bool {
+	// " (YYYY-MM-DD " is 13 bytes.
+	if len(s) < 13 || s[0] != ' ' || s[1] != '(' || s[6] != '-' ||
+		s[9] != '-' || s[12] != ' ' {
+		return false
+	}
+	for _, i := range []int{2, 3, 4, 5, 7, 8, 10, 11} {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // fpCloudStorageFolderMatches reports whether a
 // ~/Library/CloudStorage entry belongs to a domain. macOS
 // names the root "<AppName>-<displayName>" and appends a
@@ -575,7 +598,8 @@ func (a *App) cleanupOrphanFPDomains(known []*cache.FPDomain) {
 // (2026-12-24 13/08)").
 func fpCloudStorageFolderMatches(entry, displayName string) bool {
 	base := "ZyDrive-" + displayName
-	return entry == base || strings.HasPrefix(entry, base+" (")
+	return entry == base ||
+		(strings.HasPrefix(entry, base) && fpPreservedSuffix(entry[len(base):]))
 }
 
 // fpLocalCopyFolderMatches is fpCloudStorageFolderMatches
@@ -596,8 +620,11 @@ func fpLocalCopyFolderMatches(entry, displayName string) bool {
 	}
 	rest := entry[len(base):]
 	// "<provider>） (<timestamp>)" or, with the numeric
-	// dedupe suffix, "<provider>） 2 (<timestamp>)".
-	if strings.Contains(rest, "） (") {
+	// dedupe suffix, "<provider>） 2 (<timestamp>)". The
+	// timestamp shape is required (see fpPreservedSuffix):
+	// "工作（OneDrive） (备份)" is a sibling's active root.
+	if i := strings.Index(rest, "）"); i >= 0 &&
+		fpPreservedSuffix(rest[i+len("）"):]) {
 		return true
 	}
 	i := strings.Index(rest, "） ")
@@ -609,7 +636,7 @@ func fpLocalCopyFolderMatches(entry, displayName string) bool {
 	for j < len(tail) && tail[j] >= '0' && tail[j] <= '9' {
 		j++
 	}
-	return j > 0 && strings.HasPrefix(tail[j:], " (")
+	return j > 0 && fpPreservedSuffix(tail[j:])
 }
 
 // fpLocalCopiesExistIn reports whether any CloudStorage
@@ -1008,9 +1035,22 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 			return fmt.Errorf("这个网盘的授权已过期，请先在设置 → 网盘里重新授权")
 		}
 	}
-	rt, err := a.fpEnsureBackend()
-	if err != nil {
-		return err
+	// Only enabling needs the backend up. Disabling must
+	// work even when the backend cannot start (staging
+	// root unwritable, helper down): otherwise the switch
+	// is stuck on with no way to unregister the domain
+	// (2026-12-25 audit).
+	var rt *fpRuntime
+	if enabled {
+		var err error
+		rt, err = a.fpEnsureBackend()
+		if err != nil {
+			return err
+		}
+	} else {
+		a.fpMu.Lock()
+		rt = a.fp
+		a.fpMu.Unlock()
 	}
 	dom, err := a.DB.FPDomainByMount(mountID)
 	if err != nil {
@@ -1022,7 +1062,14 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 			DisplayName: m.DisplayName, State: "off", Token: newFPToken(),
 		}
 	}
-	dom.DisplayName = fpDomainName(m)
+	if enabled {
+		dom.DisplayName = fpDomainName(m)
+	}
+	// Disabling keeps the registered DisplayName: the
+	// preserved local-copy folder carries that name, and
+	// overwriting it with a rename made while the mount
+	// was on orphaned the copy — 删本地副本 matched by
+	// the new name and never found it (2026-12-25 audit).
 	if enabled {
 		// Unique sidebar name across registered domains:
 		// compute with this mount counted as on, and sync
@@ -1099,7 +1146,32 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 	if rt != nil {
 		rt.feed.Stop(mountID)
 	}
-	_ = a.runFPHelper(ctx, "remove", "--domain-id", dom.DomainID)
+	if err := a.runFPHelper(ctx, "remove", "--domain-id", dom.DomainID); err != nil {
+		// Do not fake "off": if the system still has the
+		// domain, files stay editable/uploadable while the
+		// UI shows 未开启 and offers 删本地副本 against
+		// the live root (2026-12-25 audit). Only proceed
+		// when the system list confirms the domain is
+		// really gone (e.g. it was never registered).
+		log.Printf("fp: remove domain %s: %v", dom.DomainID, err)
+		gone := false
+		if system := a.fpSystemDomains(); system != nil {
+			gone = true
+			for _, sd := range system {
+				if sd.ID == dom.DomainID {
+					gone = false
+				}
+			}
+		}
+		if !gone {
+			dom.LastError = "关闭挂载失败：" + fpHumanErrorText(err.Error())
+			_ = a.DB.UpsertFPDomain(dom)
+			if rt != nil {
+				rt.feed.Start(mountID)
+			}
+			return fmt.Errorf("%s", dom.LastError)
+		}
+	}
 	dom.State = "off"
 	dom.LastError = ""
 	if err := a.DB.UpsertFPDomain(dom); err != nil {
@@ -1396,16 +1468,20 @@ func (a *App) DeleteFPLocalCopies(mountID string) error {
 		// from here, and the remedy differs).
 		return fmt.Errorf("读不到本地副本目录（%s），请在系统设置 → 隐私与安全性里允许 ZyDrive 访问后重试：%w", dir, err)
 	}
-	removed := false
+	removed := 0
 	for _, e := range entries {
 		if fpLocalCopyFolderMatches(e.Name(), dom.DisplayName) {
 			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
-				return err
+				if removed > 0 {
+					return fmt.Errorf("已删除 %d 个本地副本文件夹，%s 删除失败：%w",
+						removed, e.Name(), err)
+				}
+				return fmt.Errorf("删除本地副本 %s 失败：%w", e.Name(), err)
 			}
-			removed = true
+			removed++
 		}
 	}
-	if !removed {
+	if removed == 0 {
 		return fmt.Errorf("没找到这个网盘的本地副本，可能已经被删除")
 	}
 	return nil

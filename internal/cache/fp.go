@@ -406,8 +406,24 @@ func originOr(o string) string {
 	return o
 }
 
+// ParentRefUnknown is the change_log parent_ref sentinel
+// for "the delta feed could not place this item" (Drive
+// parent chain gone, OneDrive item without
+// parentReference). It must stay distinct from "" (the
+// mount root): consumers keep the item's known parent
+// instead of re-parenting it to the root (2026-12-25
+// audit — EntryFromNode used to collapse both to "").
+const ParentRefUnknown = "\x00path-unknown"
+
 // ChangesAfter returns entries with seq > afterSeq (oldest
-// first, capped at limit) plus the current tail seq.
+// first, capped at limit) plus the safe anchor to resume
+// from: the last returned entry's seq, or afterSeq when
+// the page is empty. It deliberately does NOT return the
+// log tail: with more than limit entries pending, jumping
+// the anchor to the tail silently dropped every entry
+// past the first page — deletions included (2026-12-25
+// audit). The caller pages with the returned anchor until
+// a short page comes back.
 func (db *DB) ChangesAfter(mountID string, afterSeq int64, limit int) ([]ChangeEntry, int64, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
@@ -437,8 +453,10 @@ func (db *DB) ChangesAfter(mountID string, afterSeq int64, limit int) ([]ChangeE
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	tail, err := db.ChangeLogTail(mountID)
-	return out, tail, err
+	if len(out) > 0 {
+		return out, out[len(out)-1].Seq, nil
+	}
+	return out, afterSeq, nil
 }
 
 // ChangeLogTail is the highest seq for a mount (0 = empty).

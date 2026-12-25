@@ -4,6 +4,7 @@
 // 2026-12-24 紧凑化（用户反馈）：长说明与目录缓存数字进「?」悬停
 // （复用站内 HelpTip），行内只留短状态；失败原因、未启用引导、
 // 门控提示这类必须看见的仍留行内。常驻后台收成一行开关。
+import { useState } from 'react'
 import type { FPDomainStatus, FPHelperStatus, ProviderKind, Settings } from '../../mygo'
 import { BrandLogo } from '../../components/icons'
 import { HelpTip } from '../../components/AddMountDialog'
@@ -88,7 +89,17 @@ export function MountSection({
         ? '未运行'
         : '已关闭'
   const helperAlert =
-    fpHelper && fpHelper.enabled && !fpHelper.running && fpHelper.mode === 'embedded' ? fpHelper.stateText : null
+    fpHelper && fpHelper.enabled && !fpHelper.running && fpHelper.mode === 'embedded'
+      ? fpHelper.stateText
+      : fpHelper?.mode === 'helper_outdated'
+        ? fpHelper.stateText
+        : null
+  // 删本地副本 two-step confirm: the preserved folder can
+  // hold edits that never reached the cloud (that is what
+  // preserveDirtyUserData keeps), so one click must not
+  // delete it under a "云端原件不受影响" title
+  // (2026-12-25 audit).
+  const [confirmDeleteCopies, setConfirmDeleteCopies] = useState<string | null>(null)
   return (
     <section className="settings-card">
     <SectionHead section="mount" title="挂载" desc="把网盘挂到 Finder 边栏「位置」里，每个网盘一个位置，文件按需下载。" />
@@ -150,14 +161,34 @@ export function MountSection({
                     </div>
                   )}
                   {!e.enabled && e.state === 'off' && e.domainId && e.localCopiesExist && (
-                    <button
-                      className="btn btn-sm btn-danger"
-                      style={{ flexShrink: 0 }}
-                      title="删除这个网盘已下载到本机的文件副本；云端原件不受影响"
-                      onClick={() => void fpAction(e.mountId, 'deleteCopies')}
-                    >
-                      删本地副本
-                    </button>
+                    confirmDeleteCopies === e.mountId ? (
+                      <span style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
+                        <span style={{ fontSize: 12, color: 'var(--danger)' }}>
+                          里面可能有没传到云端的修改，删了找不回
+                        </span>
+                        <button
+                          className="btn btn-sm btn-danger"
+                          onClick={() => {
+                            setConfirmDeleteCopies(null)
+                            void fpAction(e.mountId, 'deleteCopies')
+                          }}
+                        >
+                          确认删除
+                        </button>
+                        <button className="btn btn-sm" onClick={() => setConfirmDeleteCopies(null)}>
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        className="btn btn-sm btn-danger"
+                        style={{ flexShrink: 0 }}
+                        title="删除这个网盘已下载到本机的文件副本；云端文件不受影响，但没传到云端的本地修改会一起删掉"
+                        onClick={() => setConfirmDeleteCopies(e.mountId)}
+                      >
+                        删本地副本
+                      </button>
+                    )
                   )}
                   <Switch
                     checked={e.enabled}

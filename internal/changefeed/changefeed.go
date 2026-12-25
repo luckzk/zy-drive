@@ -694,9 +694,11 @@ func (f *Feed) roundPaged(ctx context.Context, mountID string, ls *lease) (round
 // EntryFromNode converts a delta node into a log entry.
 // Removed/trashed nodes (Extra["removed"]) become delete
 // tombstones matched by stable ID; pathUnknown live items
-// are recorded as upserts with an empty parent ref — the FP
-// layer skips pushing those to Finder and re-enumerates the
-// directory instead of guessing a parent (plan §8.1).
+// (and live items with no Path at all) are recorded with
+// the cache.ParentRefUnknown sentinel — the FP layer keeps
+// the item's known parent/ref instead of guessing the root
+// (plan §8.1; the sentinel keeps "unknown" distinct from
+// "" = mount root, 2026-12-25 audit).
 func EntryFromNode(n domain.Node, origin string) cache.ChangeEntry {
 	e := cache.ChangeEntry{
 		Ref: n.Ref, StableID: n.StableID, Kind: "upsert",
@@ -710,8 +712,9 @@ func EntryFromNode(n domain.Node, origin string) cache.ChangeEntry {
 	if n.Extra["removed"] == "true" {
 		e.Kind = "delete"
 	}
-	if n.Extra["pathUnknown"] == "true" {
-		e.ParentRef = ""
+	if n.Extra["pathUnknown"] == "true" ||
+		(n.Path == "" && e.Kind != "delete") {
+		e.ParentRef = cache.ParentRefUnknown
 	} else {
 		e.ParentRef = ParentRefOf(n.Path)
 	}

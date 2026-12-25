@@ -159,10 +159,14 @@ func (s *Server) InvalidateForChanges(mountID string, entries []cache.ChangeEntr
 	}
 	parents := map[string]bool{}
 	for _, e := range entries {
-		// Parent named by ref/display path.
-		_ = s.deps.DB.FPDirCacheMarkStaleByParentRef(dom.DomainID, e.ParentRef)
-		if e.ParentRef == "" {
-			parents[""] = true
+		// Parent named by ref/display path. The unknown
+		// sentinel names no folder — the known item's parent
+		// below is the precise invalidation.
+		if e.ParentRef != cache.ParentRefUnknown {
+			_ = s.deps.DB.FPDirCacheMarkStaleByParentRef(dom.DomainID, e.ParentRef)
+			if e.ParentRef == "" {
+				parents[""] = true
+			}
 		}
 		// Parent of the known item row, when we have one.
 		it, _ := s.deps.DB.FPItemByStableIDAny(dom.DomainID, e.StableID)

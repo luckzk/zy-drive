@@ -31,6 +31,30 @@ public enum Staging {
         public let fileURL: URL
     }
 
+    /// Staging failure translation: only a real out-of-space
+    /// error reports diskFull. Sandbox/TCC denial of the
+    /// staging root used to surface as「本地磁盘空间不足」
+    /// (non-retryable), sending diagnosis in the wrong
+    /// direction for exactly the container-permission class
+    /// of failure (2026-12-25 audit).
+    static func stagingError(_ error: Error) -> FPError {
+        let ns = error as NSError
+        let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+        let outOfSpace = ns.code == NSFileWriteOutOfSpaceError
+            || (ns.domain == NSPOSIXErrorDomain && ns.code == 28)
+            || (underlying?.domain == NSPOSIXErrorDomain && underlying?.code == 28)
+        if outOfSpace {
+            return FPError(code: .diskFull,
+                           message: "本地磁盘空间不足，无法暂存这个文件",
+                           retryable: false)
+        }
+        os_log("fp staging failed: %{public}@",
+               log: fpLog, type: .error, ns.localizedDescription)
+        return FPError(code: .internal,
+                       message: "暂存文件失败，请重试",
+                       retryable: true)
+    }
+
     /// 把本地文件放进暂存区。localURL 是系统在 createItem/modifyItem
     /// 回调里给的本地副本 URL；扩展只读它，不改它。
     public static func stageIn(
@@ -46,9 +70,7 @@ public enum Staging {
                 at: destURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
         } catch {
-            throw FPError(code: .diskFull,
-                          message: "本地磁盘空间不足或暂存目录不可写",
-                          retryable: false)
+            throw stagingError(error)
         }
 
         let linkMode: FPLinkMode
@@ -66,15 +88,23 @@ public enum Staging {
                 linkMode = .copy
             } catch {
                 try? fileManager.removeItem(at: destURL)
-                throw FPError(code: .diskFull,
-                              message: "本地磁盘空间不足，无法暂存这个文件",
-                              retryable: false)
+                throw stagingError(error)
             }
         }
 
-        let attrs = try? fileManager.attributesOfItem(atPath: destURL.path)
-        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
-        let mtimeDate = (attrs?[.modificationDate] as? Date) ?? Date()
+        let attrs: [FileAttributeKey: Any]
+        do {
+            attrs = try fileManager.attributesOfItem(atPath: destURL.path)
+        } catch {
+            try? fileManager.removeItem(at: destURL)
+            throw stagingError(error)
+        }
+        guard let size = (attrs[.size] as? NSNumber)?.int64Value else {
+            try? fileManager.removeItem(at: destURL)
+            throw FPError(code: .internal,
+                          message: "暂存文件失败，请重试", retryable: true)
+        }
+        let mtimeDate = (attrs[.modificationDate] as? Date) ?? Date()
         return StagedUpload(
             stagingRelPath: relPath,
             linkMode: linkMode,
@@ -97,16 +127,14 @@ public enum Staging {
                 at: destURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
             guard fileManager.createFile(atPath: destURL.path, contents: nil) else {
-                throw FPError(code: .diskFull,
-                              message: "本地磁盘空间不足或暂存目录不可写",
-                              retryable: false)
+                throw FPError(code: .internal,
+                              message: "暂存文件失败，请重试",
+                              retryable: true)
             }
         } catch let error as FPError {
             throw error
         } catch {
-            throw FPError(code: .diskFull,
-                          message: "本地磁盘空间不足或暂存目录不可写",
-                          retryable: false)
+            throw stagingError(error)
         }
         return StagedUpload(
             stagingRelPath: relPath,

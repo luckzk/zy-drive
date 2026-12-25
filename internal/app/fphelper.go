@@ -366,6 +366,21 @@ func (a *App) stopFPHelper() {
 	a.fpExternal = false
 }
 
+// fpHelperLiveModeText distinguishes a current helper
+// from a stale one left running by an older app version:
+// the status page used to report any answering helper as
+// plain 运行中， so a downgraded daemon (old fixes missing)
+// was invisible and the user had no cue to restart the
+// app to update it (2026-12-25 audit).
+func fpHelperLiveModeText(liveVersion string) (mode, stateText string) {
+	if liveVersion != version.AppVersion {
+		return "helper_outdated", fmt.Sprintf(
+			"常驻组件还是旧版本 %s（应用 %s），重启 ZyDrive 会自动更新它；更新前挂载按旧版本运行",
+			liveVersion, version.AppVersion)
+	}
+	return "helper", fmt.Sprintf("运行中（版本 %s）· ZyDrive 退出后挂载照常可用", liveVersion)
+}
+
 // GetFPHelperStatus reports the resident helper truthfully
 // for the Settings page.
 func (a *App) GetFPHelperStatus() FPHelperStatus {
@@ -389,8 +404,7 @@ func (a *App) GetFPHelperStatus() FPHelperStatus {
 		st.Running = true
 		st.Installed = true
 		st.Version = live.Version
-		st.Mode = "helper"
-		st.StateText = fmt.Sprintf("运行中（版本 %s）· ZyDrive 退出后挂载照常可用", live.Version)
+		st.Mode, st.StateText = fpHelperLiveModeText(live.Version)
 		return st
 	}
 	switch {

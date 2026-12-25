@@ -60,15 +60,16 @@ final class ItemMappingTests: XCTestCase {
         XCTAssertNotNil(item.contentModificationDate)
     }
 
-    // 只读文件（Google 原生文档）：只能读与逐出。
+    // 只读文件（Google 原生文档）：内容不可写，但改名/移动/
+    // 删除是 daemon 允许的元数据操作（2026-12-25 审计）。
     func testReadOnlyFileCapabilities() {
         let item = FileProviderItem(
             dto: dto(name: "报告.docx", readOnly: true))
         XCTAssertTrue(item.capabilities.contains(.allowsReading))
         XCTAssertTrue(item.capabilities.contains(.allowsEvicting))
         XCTAssertFalse(item.capabilities.contains(.allowsWriting))
-        XCTAssertFalse(item.capabilities.contains(.allowsRenaming))
-        XCTAssertFalse(item.capabilities.contains(.allowsDeleting))
+        XCTAssertTrue(item.capabilities.contains(.allowsRenaming))
+        XCTAssertTrue(item.capabilities.contains(.allowsDeleting))
     }
 
     func testFolderCapabilities() {

@@ -51,8 +51,11 @@ public enum TaskProgress {
                 lastProgressAt = Date()
             } else if info.state == .running,
                       Date().timeIntervalSince(lastProgressAt) > noProgressLimit {
+                // waitForTask serves uploads too; keep the
+                // wording direction-neutral (2026-12-25 audit:
+                // a stalled save reported「下载」).
                 throw FPError(code: .internal,
-                              message: "下载长时间无进展，请重试",
+                              message: "传输长时间无进展，请重试",
                               retryable: true)
             }
 

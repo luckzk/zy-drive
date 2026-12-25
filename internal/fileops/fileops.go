@@ -168,8 +168,18 @@ func (s *Service) UploadFile(ctx context.Context, mountID, ref, localPath string
 		if herr == nil && strings.EqualFold(localHash, opts.BaseHash) {
 			node, serr := p.Stat(ctx, ref)
 			if serr != nil {
+				if !IsNotFound(serr) {
+					// Transient Stat failure (429/5xx/auth):
+					// content is unchanged locally, so there
+					// is nothing to upload — falling through
+					// would re-upload stale bytes over a
+					// possibly-changed remote (2026-12-25
+					// audit). Fail retryable instead.
+					return UploadResult{}, serr
+				}
 				// Remote vanished but content unchanged:
-				// fall through and re-upload as new.
+				// fall through; the base comparison below
+				// conflict-copies rather than resurrecting.
 				goto upload
 			}
 			return UploadResult{Node: node, Skipped: true}, nil
@@ -186,7 +196,8 @@ upload:
 			if err != nil {
 				return UploadResult{}, err
 			}
-			node, uerr := cu.UploadConditional(ctx, ref, s.limit(f), size, opts.BaseVersion)
+			node, uerr := cu.UploadConditional(ctx, ref,
+				newCountingReader(s.limit(f), size, opts.Progress), size, opts.BaseVersion)
 			_ = f.Close()
 			if uerr == nil {
 				if opts.Progress != nil {
@@ -235,14 +246,21 @@ upload:
 			if changed {
 				return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
 			}
-		} else {
+		} else if IsNotFound(serr) {
 			// Remote deleted while editing locally: keep the
 			// local version as a conflict copy in place
 			// (plan §10 matrix), do not silently resurrect
-			// under the original name.
-			if IsNotFound(serr) && opts.BaseHash != "" {
-				return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
-			}
+			// under the original name. Applies with a
+			// version-only base too — the conditional path
+			// already conflict-copies on not-found.
+			return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
+		} else {
+			// Stat failed transiently: the remote may have
+			// changed since materialisation and we cannot
+			// tell. Falling through to a plain upload would
+			// silently overwrite that change (2026-12-25
+			// audit). Fail; the system retries the save.
+			return UploadResult{}, serr
 		}
 	}
 
@@ -252,6 +270,101 @@ upload:
 		return UploadResult{}, err
 	}
 	return UploadResult{Node: node}, nil
+}
+
+// countingReader reports upload progress as the driver
+// pulls bytes. No driver interface carries a progress
+// callback, so without this the FP task's bytesDone stayed
+// 0 for the whole upload: the extension's 300s no-progress
+// guard killed every save taking over 5 minutes and the
+// daemon's 10-minute stall watchdog cancelled the rest —
+// large-file saves through the mount could never succeed
+// (2026-12-25 audit). Reports are throttled (256 KiB or
+// 5s) because the FP callback writes the task row.
+type countingReader struct {
+	r        io.Reader
+	total    int64
+	progress func(done, total int64)
+	done     int64
+	reported int64
+	lastAt   time.Time
+}
+
+func newCountingReader(r io.Reader, total int64, progress func(done, total int64)) io.Reader {
+	if progress == nil {
+		return r
+	}
+	return &countingReader{r: r, total: total, progress: progress, lastAt: time.Now()}
+}
+
+func (c *countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	if n > 0 {
+		c.done += int64(n)
+		c.maybeReport()
+	}
+	return n, err
+}
+
+func (c *countingReader) maybeReport() {
+	now := time.Now()
+	if c.done-c.reported < 256<<10 && now.Sub(c.lastAt) < 5*time.Second {
+		return
+	}
+	c.reported = c.done
+	c.lastAt = now
+	done := c.done
+	if c.total > 0 && done > c.total {
+		done = c.total
+	}
+	c.progress(done, c.total)
+}
+
+// countingSeekable is the resumable-upload counterpart:
+// drivers read parts through SectionReader (ReadAt), while
+// Seek+Read is hashing/verification and must not count
+// (the same convention as the app layer's resumableReader).
+// Part retries re-read bytes, so the reported count is
+// capped at the file size. Stat forwards so drivers can
+// fingerprint the source mtime.
+type countingSeekable struct {
+	rs       storage.SeekableSource
+	total    int64
+	progress func(done, total int64)
+	done     int64
+	reported int64
+	lastAt   time.Time
+}
+
+func (c *countingSeekable) Read(b []byte) (int, error) { return c.rs.Read(b) }
+func (c *countingSeekable) Seek(off int64, whence int) (int64, error) {
+	return c.rs.Seek(off, whence)
+}
+func (c *countingSeekable) Stat() (os.FileInfo, error) {
+	if st, ok := c.rs.(interface{ Stat() (os.FileInfo, error) }); ok {
+		return st.Stat()
+	}
+	return nil, fmt.Errorf("fileops: underlying source cannot Stat")
+}
+func (c *countingSeekable) ReadAt(b []byte, off int64) (int, error) {
+	n, err := c.rs.ReadAt(b, off)
+	if n > 0 && c.progress != nil {
+		if c.lastAt.IsZero() {
+			c.lastAt = time.Now()
+		}
+		c.done += int64(n)
+		now := time.Now()
+		if c.done-c.reported >= 256<<10 || now.Sub(c.lastAt) >= 5*time.Second {
+			c.reported = c.done
+			c.lastAt = now
+			done := c.done
+			if c.total > 0 && done > c.total {
+				done = c.total
+			}
+			c.progress(done, c.total)
+		}
+	}
+	return n, err
 }
 
 func (s *Service) limit(r io.Reader) io.Reader {
@@ -265,7 +378,8 @@ func (s *Service) uploadPlain(ctx context.Context, p storage.Provider, ref, loca
 	if ru, ok := p.(storage.ResumableUploader); ok && size > 0 {
 		src, err := os.Open(localPath) // *os.File is a SeekableSource
 		if err == nil {
-			node, uerr := ru.UploadResumable(ctx, ref, src, size)
+			node, uerr := ru.UploadResumable(ctx, ref,
+				&countingSeekable{rs: src, total: size, progress: opts.Progress}, size)
 			_ = src.Close()
 			if uerr == nil {
 				if opts.Progress != nil {
@@ -283,7 +397,7 @@ func (s *Service) uploadPlain(ctx context.Context, p storage.Provider, ref, loca
 		return domain.Node{}, err
 	}
 	defer func() { _ = f.Close() }()
-	node, err := p.Upload(ctx, ref, s.limit(f), size)
+	node, err := p.Upload(ctx, ref, newCountingReader(s.limit(f), size, opts.Progress), size)
 	if err == nil && opts.Progress != nil {
 		opts.Progress(size, size)
 	}

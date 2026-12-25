@@ -436,11 +436,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) semFor(domainID, action string) chan struct{} {
-	v, _ := s.sems.LoadOrStore(domainID, &domainSems{
-		meta: make(chan struct{}, 4), download: make(chan struct{}, 2),
-		upload: make(chan struct{}, 2),
-	})
-	sems := v.(*domainSems)
+	sems := s.semsFor(domainID)
 	switch action {
 	case "download":
 		return nil // task model: cap enforced at task start
@@ -450,6 +446,35 @@ func (s *Server) semFor(domainID, action string) chan struct{} {
 		return nil // polling must never be busy-rejected
 	default:
 		return sems.meta
+	}
+}
+
+func (s *Server) semsFor(domainID string) *domainSems {
+	v, _ := s.sems.LoadOrStore(domainID, &domainSems{
+		meta: make(chan struct{}, 4), download: make(chan struct{}, 2),
+		upload: make(chan struct{}, 2),
+	})
+	return v.(*domainSems)
+}
+
+// acquireTaskSlot enforces the per-domain download/upload
+// concurrency cap (plan §2.1: 2 each, over-limit is busy
+// and the extension backs off). The channels existed since
+// v0.73.0 but nothing ever acquired them — Finder copying
+// a folder out of the mount started unbounded concurrent
+// transfers against the provider (2026-12-25 audit).
+// Returns nil when full.
+func (s *Server) acquireTaskSlot(domainID, direction string) func() {
+	sems := s.semsFor(domainID)
+	ch := sems.download
+	if direction == "upload" {
+		ch = sems.upload
+	}
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }
+	default:
+		return nil
 	}
 }
 
@@ -932,14 +957,21 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *reque
 		oldRef, wasDir := it.Ref, it.IsDir || e.IsDir
 		it.Name, it.Size, it.Hash, it.HashKind = e.Name, e.Size, e.Hash, e.HashKind
 		it.Mime, it.Version, it.ModTime = e.Mime, e.Version, e.ModTime
-		if e.Ref != "" {
+		// pathUnknown entries carry a degraded ref (OneDrive:
+		// the bare name) and no trustworthy parent: keep the
+		// known ref/parent, only the content fields move.
+		// Collapsing unknown to "" re-parented the item to
+		// the Finder root and the next save uploaded there
+		// (2026-12-25 audit).
+		pathUnknown := e.ParentRef == cache.ParentRefUnknown
+		if e.Ref != "" && !pathUnknown {
 			it.Ref = e.Ref
 		}
 		// Remote move/rename: follow the parent too, or the
 		// item keeps reporting its old folder to Finder
 		// (path-based drives like Dropbox report a move as
 		// delete-old + upsert-new with the same stable ID).
-		if e.ParentRef != it.ParentRef {
+		if !pathUnknown && e.ParentRef != it.ParentRef {
 			it.ParentRef = e.ParentRef
 			if e.ParentRef == "" {
 				it.ParentID = RootID(rc.domain.DomainID)
@@ -981,9 +1013,18 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, rc *reque
 		items = append(items, seen[id])
 	}
 	_ = s.deps.DB.SetConsumerOffset(rc.domain.MountID, "fp:"+rc.domain.DomainID, tail)
-	s.writeJSON(w, map[string]any{
+	resp := map[string]any{
 		"items": items, "newAnchor": strconv.FormatInt(tail, 10),
-	})
+	}
+	if len(entries) == 500 {
+		// Full page: more entries may follow. The extension
+		// loops on nextPageToken with the new anchor until a
+		// short page; without this the rest waited for the
+		// next signal — and before the safe-anchor fix they
+		// were skipped entirely (2026-12-25 audit).
+		resp["nextPageToken"] = "more"
+	}
+	s.writeJSON(w, resp)
 	return nil
 }
 
@@ -1005,8 +1046,15 @@ func (s *Server) handleTask(w http.ResponseWriter, rc *requestCtx, taskID string
 		return errNotFound
 	}
 	if t.State == "failed" {
+		// Terminal: retryable=false even for internal /
+		// rate_limited. The extension's generic request
+		// retry re-polled the same dead task for 1+4+15s
+		// before surfacing the failure, so every failed
+		// download hung in Finder "下载中" an extra 20
+		// seconds (2026-12-25 audit). A fresh fetch/save
+		// creates a fresh task; that is the retry.
 		return &apiError{t.ErrorCode, statusForCode(t.ErrorCode), t.ErrorMessage,
-			t.ErrorCode == "internal" || t.ErrorCode == "rate_limited", 0}
+			false, 0}
 	}
 	dto := taskDTO{TaskID: t.TaskID, State: t.State, BytesDone: t.BytesDone,
 		BytesTotal: t.BytesTotal, Skipped: t.Skipped}
@@ -1019,11 +1067,11 @@ func (s *Server) handleTask(w http.ResponseWriter, rc *requestCtx, taskID string
 		abs, ok := s.stagingAbs(t.StagingPath)
 		if !ok {
 			log.Printf("[fp-fetch] task=%s result=missing-done stage=path", shortTaskID(t.TaskID))
-			return &apiError{"internal", 500, "下载暂存已失效，请重试", true, 0}
+			return &apiError{"internal", 500, "下载暂存已失效，请重试", false, 0}
 		}
 		if _, err := os.Stat(abs); err != nil {
 			log.Printf("[fp-fetch] task=%s result=missing-done stage=stat", shortTaskID(t.TaskID))
-			return &apiError{"internal", 500, "下载暂存已失效，请重试", true, 0}
+			return &apiError{"internal", 500, "下载暂存已失效，请重试", false, 0}
 		}
 	}
 	if t.State == "done" {
@@ -1235,19 +1283,29 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 			return &apiError{"disk_full", 507, "本地磁盘空间不足，无法下载这个文件", false, 0}
 		}
 	}
+	release := s.acquireTaskSlot(rc.domain.DomainID, "download")
+	if release == nil {
+		log.Printf("[fp-fetch] mount=%q kind=%s size=%d result=busy",
+			rc.mount.DisplayName, rc.mount.Provider, it.Size)
+		return errBusy
+	}
 	task := &cache.FPStagingTask{
 		TaskID: newID(), DomainID: rc.domain.DomainID, ItemID: it.ItemID,
 		Direction: "download", BytesTotal: it.Size, IdempotencyKey: idem,
 	}
 	task.StagingPath = filepath.Join("staging", rc.domain.DomainID, task.TaskID+".done")
 	if err := s.deps.DB.InsertFPStagingTask(task); err != nil {
+		release()
 		return errInternal
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.tasks.Store(task.TaskID, cancel)
 	log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=start",
 		rc.mount.DisplayName, rc.mount.Provider, it.Size, shortTaskID(task.TaskID))
-	go s.runDownload(ctx, rc, it, task)
+	go func() {
+		defer release()
+		s.runDownload(ctx, rc, it, task)
+	}()
 	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: it.Size})
 	return nil
 }
@@ -1446,6 +1504,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 		return &apiError{"too_large", 413, "文件超过该网盘的单文件上限", false, 0}
 	}
 
+	release := s.acquireTaskSlot(rc.domain.DomainID, "upload")
+	if release == nil {
+		log.Printf("[fp-upload] mount=%q kind=%s size=%d result=busy",
+			rc.mount.DisplayName, rc.mount.Provider, body.Size)
+		return errBusy
+	}
 	task := &cache.FPStagingTask{
 		TaskID: newID(), DomainID: rc.domain.DomainID, Direction: "upload",
 		StagingPath: body.StagingRelPath, BytesTotal: body.Size,
@@ -1455,13 +1519,17 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 		task.ItemID = it.ItemID
 	}
 	if err := s.deps.DB.InsertFPStagingTask(task); err != nil {
+		release()
 		return errInternal
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.tasks.Store(task.TaskID, cancel)
 	log.Printf("[fp-upload] mount=%q kind=%s size=%d task=%s result=start",
 		rc.mount.DisplayName, rc.mount.Provider, body.Size, shortTaskID(task.TaskID))
-	go s.runUpload(ctx, rc, it, ref, parentID, parentRef, name, abs, body, task)
+	go func() {
+		defer release()
+		s.runUpload(ctx, rc, it, ref, parentID, parentRef, name, abs, body, task)
+	}()
 	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: body.Size})
 	return nil
 }

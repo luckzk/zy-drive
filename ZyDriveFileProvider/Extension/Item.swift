@@ -93,7 +93,13 @@ public final class FileProviderItem: NSObject, NSFileProviderItem {
             return [.allowsReading, .allowsWriting, .allowsContentEnumerating]
         }
         if dto.readOnly && !dto.isDir {
-            return [.allowsReading, .allowsEvicting]
+            // Content read-only (Google native doc): no
+            // writing, but rename/move/trash/delete are
+            // metadata operations the daemon allows — the
+            // old capability set removed them from Finder
+            // entirely (2026-12-25 audit).
+            return [.allowsReading, .allowsEvicting, .allowsRenaming,
+                    .allowsReparenting, .allowsTrashing, .allowsDeleting]
         }
         var caps: NSFileProviderItemCapabilities = [
             .allowsReading, .allowsWriting, .allowsRenaming,
