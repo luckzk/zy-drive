@@ -14,8 +14,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/player"
+	"github.com/luckzk/zy-drive/internal/storage"
 )
 
 // external_player.go — play a cloud video in an external player
@@ -230,6 +232,10 @@ func (a *App) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, pl
 	if err != nil {
 		return "", err
 	}
+	// Warm the provider's download path (OneDrive Graph item +
+	// CDN) while the player is still launching, so its first
+	// Range probe does not pay the whole cold-open cost.
+	go prewarmExternal(h, ref, st.Size)
 	target := streamURL
 	if playerID == "infuse" {
 		target = a.infusePlayURL(ctx, mountID, ref, dirRef, st.Name, streamURL)
@@ -329,4 +335,27 @@ func (a *App) infuseSubtitleURL(ctx context.Context, mountID, dirRef, videoName 
 		return ""
 	}
 	return u
+}
+
+// prewarmExternal opens (and immediately closes) a 1-byte head
+// and tail ranged read. Head warms metadata/download-URL caches;
+// tail covers moov-at-end files players probe first. Failures
+// only log — playback itself will surface any real error.
+func prewarmExternal(h MountHandle, ref string, size int64) {
+	rr, ok := h.Provider.(storage.RangedReader)
+	if !ok || size <= 0 {
+		return
+	}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for _, offset := range []int64{0, size - 1} {
+		rc, err := rr.OpenReadRange(ctx, ref, offset, 1)
+		if err != nil {
+			log.Printf("extplay: prewarm offset=%d failed after %s: %v", offset, time.Since(started).Round(time.Millisecond), err)
+			return
+		}
+		_ = rc.Close()
+	}
+	log.Printf("extplay: prewarm done in %s", time.Since(started).Round(time.Millisecond))
 }

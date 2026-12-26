@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 )
 
 // rangeContent is the deterministic 100-byte file the range tests
@@ -133,5 +134,41 @@ func TestOpenReadRangeContentFallback(t *testing.T) {
 	}
 	if got := m.lastRange; got != "bytes=40-54" {
 		t.Fatalf("Range header: got %q, want %q", got, "bytes=40-54")
+	}
+}
+
+// Repeated ranged reads within the cache TTL must not refetch
+// the Graph item (players probe many ranges; a Graph GET per
+// probe — 429 waits 60s — made playback start minutes late).
+func TestDownloadItemCacheHitSkipsGraph(t *testing.T) {
+	p, _ := newTestProvider(t, seedRangeFile)
+	p.dlCache = map[string]dlCacheEntry{
+		"/big.bin": {
+			item:    driveItem{ID: "1", Size: 100, DownloadURL: "http://127.0.0.1.invalid/dl"},
+			expires: time.Now().Add(time.Minute),
+		},
+	}
+	it, err := p.downloadItem(context.Background(), "OpenReadRange", "big.bin")
+	if err != nil {
+		t.Fatalf("downloadItem cached: %v", err)
+	}
+	if it.DownloadURL != "http://127.0.0.1.invalid/dl" {
+		t.Fatalf("cached item = %+v", it)
+	}
+	p.evictDownloadItem("big.bin")
+	if _, ok := p.dlCache["/big.bin"]; ok {
+		t.Fatal("evictDownloadItem left the entry")
+	}
+	// Expired entries are not served.
+	p.dlCache["/big.bin"] = dlCacheEntry{
+		item:    driveItem{ID: "1", Size: 100, DownloadURL: "http://127.0.0.1.invalid/dl"},
+		expires: time.Now().Add(-time.Minute),
+	}
+	it, err = p.downloadItem(context.Background(), "OpenReadRange", "big.bin")
+	if err != nil {
+		t.Fatalf("downloadItem after expiry: %v", err)
+	}
+	if it.DownloadURL == "http://127.0.0.1.invalid/dl" {
+		t.Fatal("expired cache entry was served")
 	}
 }

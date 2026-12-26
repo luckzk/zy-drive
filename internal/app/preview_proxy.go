@@ -216,8 +216,9 @@ func uaClass(ua string) string {
 
 type countingWriter struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status    int
+	bytes     int64
+	firstByte time.Time
 }
 
 func (c *countingWriter) WriteHeader(status int) {
@@ -230,6 +231,9 @@ func (c *countingWriter) Write(b []byte) (int, error) {
 		c.status = http.StatusOK
 	}
 	n, err := c.ResponseWriter.Write(b)
+	if n > 0 && c.firstByte.IsZero() {
+		c.firstByte = time.Now()
+	}
 	c.bytes += int64(n)
 	return n, err
 }
@@ -285,9 +289,17 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("extplay: request method=%s range=%q ua=%s size=%d name=%q",
 			r.Method, r.Header.Get("Range"), uaClass(r.UserAgent()), t.size, fileName)
 		defer func() {
-			log.Printf("extplay: done method=%s range=%q ua=%s status=%d bytes=%d open=%s dur=%s stage=%s",
+			firstByte := time.Duration(-1)
+			if !cw.firstByte.IsZero() {
+				firstByte = cw.firstByte.Sub(started).Round(time.Millisecond)
+			}
+			limit := int64(0)
+			if t.limiter != nil {
+				limit = t.limiter.Rate()
+			}
+			log.Printf("extplay: done method=%s range=%q ua=%s status=%d bytes=%d open=%s firstbyte=%s dur=%s limit=%dB/s stage=%s",
 				r.Method, r.Header.Get("Range"), uaClass(r.UserAgent()), cw.status, cw.bytes,
-				openDur.Round(time.Millisecond), time.Since(started).Round(time.Millisecond), stage)
+				openDur.Round(time.Millisecond), firstByte, time.Since(started).Round(time.Millisecond), limit, stage)
 		}()
 	}
 	start, end, ranged, unsatisfiable := parseRange(r.Header.Get("Range"), t.size)

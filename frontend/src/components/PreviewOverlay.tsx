@@ -38,7 +38,8 @@ import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
 import { DesignCoverBig, stripExt, useAudioCover } from './musicShared'
 import type { ToastFn } from './Toasts'
-import { startSystemOpen } from '../lib/openActions'
+import { openInExternalPlayer, startSystemOpen } from '../lib/openActions'
+import { decideVideoOpen } from '../lib/playerDefaults'
 import { isVaultMountId } from '../lib/vault'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
@@ -262,6 +263,37 @@ export default function PreviewOverlay({
     })
   }
 
+  // v0.73.24: normal-drive video plays in an external player
+  // (default, else first detected); builtin mpv is only the
+  // vault / no-external-player fallback.
+  const handlePlayVideo = async () => {
+    if (busy || playerStarting) return
+    if (isVaultMountId(mount.id)) {
+      await handlePlayInPlayer()
+      return
+    }
+    const [players, def] = await Promise.all([
+      api.listExternalPlayers().catch(() => []),
+      api.getSettings().then((st) => st.defaultPlayer ?? '').catch(() => ''),
+    ])
+    const decision = decideVideoOpen({ defaultPlayer: def, players, isVault: false, fileName: node.name })
+    if (decision.kind === 'external') {
+      if (decision.note) onToast?.(decision.note)
+      const player = players.find((pl) => pl.id === decision.player.id)
+      if (player) {
+        const ok = await openInExternalPlayer(onToast, mount.id, node.ref, dirRef ?? '', node.name, player)
+        if (ok) requestClose()
+        return
+      }
+    }
+    onToast?.(
+      decision.kind === 'builtin' && decision.reason === 'quicktime-format'
+        ? 'QuickTime Player 打不开这个格式，已用内置播放器播放。'
+        : '没有检测到外部播放器，已用内置播放器播放。装好 Movist Pro / Infuse / IINA / VLC 后会自动改用它。',
+    )
+    await handlePlayInPlayer()
+  }
+
   // v0.62.0 (M1): 内置音乐播放器 — play this audio file in
   // the music session (from the start; the resume prompt lives
   // on the right-click path, not here — same rule as video).
@@ -369,7 +401,7 @@ export default function PreviewOverlay({
 
   const failReason =
     tier === 'video-unplayable'
-      ? `浏览器打不开 .${node.name.split('.').pop() ?? ''} 这种格式，可以用内置播放器播放，或用系统应用打开。`
+      ? `浏览器打不开 .${node.name.split('.').pop() ?? ''} 这种格式，点播放用外部播放器打开，或用系统应用打开。`
       : tier === 'system'
         ? '应用内预览不了这种格式：先下载到本地预览缓存，再用系统默认应用打开。'
         : tier === 'image'
@@ -418,10 +450,10 @@ export default function PreviewOverlay({
           <button
             type="button"
             className="preview-icon-btn"
-            aria-label="用内置播放器播放"
-            title="用内置播放器播放"
+            aria-label="播放"
+            title="播放"
             disabled={busy || playerStarting}
-            onClick={() => void handlePlayInPlayer()}
+            onClick={() => void handlePlayVideo()}
           >
             {playerStarting ? <span className="player-starting-spinner" aria-hidden="true" /> : <IconPlay size={18} />}
           </button>

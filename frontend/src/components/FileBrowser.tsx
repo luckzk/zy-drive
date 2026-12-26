@@ -315,16 +315,15 @@ export default function FileBrowser({
     const decision = decideVideoOpen({
       defaultPlayer: def, players, isVault: isVaultMountId(mount.id), fileName: n.name,
     })
-    if (decision.kind === 'preview') {
-      openOverlay(n)
-    } else if (decision.kind === 'external') {
+    if (decision.kind === 'external') {
+      if (decision.note) onToast?.(decision.note)
       const player = players.find((pl) => pl.id === decision.player.id)
       if (player) void openExternal(n, player)
     } else if (decision.reason === 'vault') {
       onToast?.('保险库文件不能用外部播放器打开，已用内置播放器播放。')
       void playInPlayer(n)
-    } else if (decision.reason === 'not-detected') {
-      onToast?.(`默认播放器 ${decision.playerName} 没有检测到，已用内置播放器播放。`)
+    } else if (decision.reason === 'no-external') {
+      onToast?.('没有检测到外部播放器，已用内置播放器播放。装好 Movist Pro / Infuse / IINA / VLC 后会自动改用它。')
       void playInPlayer(n)
     } else {
       onToast?.('QuickTime Player 打不开这个格式，已用内置播放器播放。')
@@ -761,7 +760,11 @@ export default function FileBrowser({
     // v0.60.0: builtin player — a video file is either tier
     // 'video' (browser-playable) or 'video-unplayable' (mkv et
     // al.): both play in mpv, which is the point of the player.
-    const canPlayInPlayer = single ? tierOf(single) === 'video' || tierOf(single) === 'video-unplayable' : false
+    const isVideoSingle = single ? tierOf(single) === 'video' || tierOf(single) === 'video-unplayable' : false
+    // v0.73.24: builtin mpv entry hidden for normal drives;
+    // vault video keeps it (external would leak plaintext).
+    const canPlayInPlayer = isVideoSingle && isVaultMountId(mount.id)
+    const canPlayExternal = isVideoSingle && !isVaultMountId(mount.id)
     // v0.62.0 (M1): audio files get the plain "播放" entry
     // (music session), video keeps "用内置播放器播放". A file
     // is exactly one tier, so the two never appear together.
@@ -782,6 +785,7 @@ export default function FileBrowser({
       canDelete: mount.caps.canDelete,
       supportsVersions: mount.caps.supportsVersions,
       canPlayInPlayer,
+      canPlayExternal,
       canPlayAudio,
       canTransferToPersonal,
       canSystemOpen: !isVaultMountId(mount.id),
@@ -1371,12 +1375,7 @@ export default function FileBrowser({
           // No external default set -> preview overlay, except
           // browser-unplayable formats keep the system-open
           // route they had before external players existed.
-          void (async () => {
-            const { defaultPlayer: def } = await awaitPlayerReady()
-            if (def) await openVideoWithDefault(hit)
-            else if (tierOf(hit) === 'video-unplayable') void handleSystemOpen(hit)
-            else openOverlay(hit)
-          })()
+          void openVideoWithDefault(hit)
         }
         else if (tierOf(hit) === 'system') void handleSystemOpen(hit)
         else openOverlay(hit)

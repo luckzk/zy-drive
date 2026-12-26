@@ -398,3 +398,29 @@ test('external players: m2ts submenu without QuickTime', () => {
     assert.deepEqual(sub.children.map((c) => c.label), ['Infuse'], name)
   }
 })
+
+test('builtin entry hidden for normal video, kept for vault video', () => {
+  const normal = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
+    canPlayInPlayer: false,
+    canPlayExternal: true,
+    externalPlayers: [{ id: 'infuse', name: 'Infuse' }],
+    externalPlayersReady: true,
+    actions: { ...actions, openExternal: noop },
+  })
+  assert.ok(!labels(normal).includes('用内置播放器播放'))
+  assert.ok(labels(normal).includes('用其他播放器打开'))
+  const vault = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
+    canPlayInPlayer: true,
+    canPlayExternal: false,
+    canSystemOpen: false,
+    externalPlayers: [{ id: 'infuse', name: 'Infuse' }],
+    externalPlayersReady: true,
+    actions: { ...actions, openExternal: noop },
+  })
+  assert.ok(labels(vault).includes('用内置播放器播放'))
+  assert.ok(!labels(vault).includes('用其他播放器打开'))
+})

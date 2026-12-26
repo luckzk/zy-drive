@@ -74,6 +74,9 @@ export function buildFileContextMenuItems(opts: {
   supportsVersions: boolean
   /** v0.60.0: the single target is a video file (VIDEO_EXT or VIDEO_UNPLAYABLE_EXT) — the builtin player entry shows. */
   canPlayInPlayer: boolean
+  /** v0.73.24: normal-drive video — external submenu shows
+      even though the builtin entry is hidden. */
+  canPlayExternal?: boolean
   /** v0.62.0 (M1): the single target is an audio file — the plain "播放" entry shows. Optional, defaults to false. */
   canPlayAudio?: boolean
   /** v0.67.0 (Phase 7): the current mount is a 189 family mount
@@ -100,7 +103,7 @@ export function buildFileContextMenuItems(opts: {
   externalPlayersReady?: boolean
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, externalPlayers, externalPlayersReady, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayExternal, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, externalPlayers, externalPlayersReady, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -109,8 +112,8 @@ export function buildFileContextMenuItems(opts: {
     // v0.60.0: builtin player — single video file only, directly
     // after "预览" (the file's own playback entry, before the
     // transfer actions).
-    if (!single.isDir && canPlayInPlayer) {
-      items.push({ label: '用内置播放器播放', onClick: a.playInPlayer })
+    if (!single.isDir && (canPlayInPlayer || canPlayExternal)) {
+      if (canPlayInPlayer) items.push({ label: '用内置播放器播放', onClick: a.playInPlayer })
       // External players stream the file over a loopback Range
       // link (no whole-file download). Only installed players
       // are listed; QuickTime only appears for mp4/mov/m4v (the

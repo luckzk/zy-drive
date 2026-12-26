@@ -23,11 +23,11 @@ const players = [
   { id: 'quicktime', name: 'QuickTime Player' },
 ]
 
-test('decideVideoOpen: no default -> preview', () => {
-  assert.deepEqual(
-    decideVideoOpen({ defaultPlayer: '', players, isVault: false, fileName: 'a.mkv' }),
-    { kind: 'preview' },
-  )
+test('decideVideoOpen: no default -> first detected external', () => {
+  const d = decideVideoOpen({ defaultPlayer: '', players, isVault: false, fileName: 'a.mkv' })
+  assert.equal(d.kind, 'external')
+  assert.equal(d.player.id, 'infuse')
+  assert.equal(d.note, undefined)
 })
 
 test('decideVideoOpen: detected default -> external (incl. new formats)', () => {
@@ -38,22 +38,31 @@ test('decideVideoOpen: detected default -> external (incl. new formats)', () => 
   }
 })
 
-test('decideVideoOpen: default not in detected list -> builtin + named reason', () => {
+test('decideVideoOpen: default not detected -> first external with note, not builtin', () => {
   const d = decideVideoOpen({ defaultPlayer: 'movist-pro', players, isVault: false, fileName: 'a.mkv' })
-  assert.deepEqual(d, { kind: 'builtin', reason: 'not-detected', playerName: 'Movist Pro' })
+  assert.equal(d.kind, 'external')
+  assert.equal(d.player.id, 'infuse')
+  assert.match(d.note, /Movist Pro 没有检测到/)
 })
 
-test('decideVideoOpen: QuickTime default + mkv/m2ts -> builtin; + mov -> external', () => {
-  for (const name of ['a.mkv', 'a.m2ts', 'a.vob']) {
-    assert.deepEqual(
-      decideVideoOpen({ defaultPlayer: 'quicktime', players, isVault: false, fileName: name }),
-      { kind: 'builtin', reason: 'quicktime-format' },
-      name,
-    )
-  }
+test('decideVideoOpen: QuickTime default + mkv -> other external; only QuickTime -> builtin', () => {
+  const d = decideVideoOpen({ defaultPlayer: 'quicktime', players, isVault: false, fileName: 'a.mkv' })
+  assert.equal(d.kind, 'external')
+  assert.equal(d.player.id, 'infuse')
+  assert.deepEqual(
+    decideVideoOpen({ defaultPlayer: 'quicktime', players: [players[1]], isVault: false, fileName: 'a.m2ts' }),
+    { kind: 'builtin', reason: 'quicktime-format' },
+  )
   assert.equal(
-    decideVideoOpen({ defaultPlayer: 'quicktime', players, isVault: false, fileName: 'a.mov' }).kind,
-    'external',
+    decideVideoOpen({ defaultPlayer: 'quicktime', players, isVault: false, fileName: 'a.mov' }).player.id,
+    'quicktime',
+  )
+})
+
+test('decideVideoOpen: no external installed -> builtin fallback', () => {
+  assert.deepEqual(
+    decideVideoOpen({ defaultPlayer: '', players: [], isVault: false, fileName: 'a.mkv' }),
+    { kind: 'builtin', reason: 'no-external' },
   )
 })
 

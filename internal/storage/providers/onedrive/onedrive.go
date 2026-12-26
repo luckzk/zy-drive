@@ -194,6 +194,16 @@ type Provider struct {
 	mu    sync.Mutex
 	idMap map[string]string // display path ("/a/b") -> driveItem id
 
+	// dlCache caches downloadItem (incl. the short-lived
+	// downloadUrl) for downloadItemCacheTTL. Players probe with
+	// many Range requests; each one used to cost a Graph GET
+	// (429s there wait 60s per retry), which made external
+	// playback start minutes late (2026-12-26 real-device).
+	// The URL is pre-authenticated, so it is only ever held in
+	// memory, briefly, and evicted+refetched on any failed use.
+	dlMu    sync.Mutex
+	dlCache map[string]dlCacheEntry
+
 	// driveMu guards driveID: the drive's id, cached from the
 	// quota call (GET /me/drive?$select=id,quota returns it —
 	// v0.33.0). The recycle-bin calls are drive-scoped
@@ -843,6 +853,19 @@ func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
 	return it.node(ref), nil
 }
 
+const downloadItemCacheTTL = 2 * time.Minute
+
+type dlCacheEntry struct {
+	item    driveItem
+	expires time.Time
+}
+
+func (p *Provider) evictDownloadItem(ref string) {
+	p.dlMu.Lock()
+	delete(p.dlCache, cleanRef(ref))
+	p.dlMu.Unlock()
+}
+
 // downloadItem fetches one item's metadata including
 // @microsoft.graph.downloadUrl — a pre-authenticated short-lived
 // URL. Shared by OpenRead / DirectURL (which use the URL) and
@@ -853,6 +876,12 @@ func (p *Provider) downloadItem(ctx context.Context, op, ref string) (driveItem,
 	if err := checkPath(ref); err != nil {
 		return driveItem{}, p.wrap(op, err)
 	}
+	p.dlMu.Lock()
+	if e, ok := p.dlCache[cleanRef(ref)]; ok && time.Now().Before(e.expires) {
+		p.dlMu.Unlock()
+		return e.item, nil
+	}
+	p.dlMu.Unlock()
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
 		return driveItem{}, err
@@ -870,6 +899,14 @@ func (p *Provider) downloadItem(ctx context.Context, op, ref string) (driveItem,
 	}
 	if it.Folder != nil {
 		return driveItem{}, p.wrap(op, fmt.Errorf("onedrive: %s is a folder, not a file", ref))
+	}
+	if it.DownloadURL != "" {
+		p.dlMu.Lock()
+		if p.dlCache == nil {
+			p.dlCache = map[string]dlCacheEntry{}
+		}
+		p.dlCache[cleanRef(ref)] = dlCacheEntry{item: it, expires: time.Now().Add(downloadItemCacheTTL)}
+		p.dlMu.Unlock()
 	}
 	return it, nil
 }
@@ -955,42 +992,59 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 
 // OpenReadRange implements storage.RangedReader: exactly
 // [offset, offset+length) bytes, via one GET with a Range header.
-// The item's downloadUrl is fetched fresh on every call and used
-// immediately — it is a short-lived pre-authenticated URL that
-// must never be cached or reused across calls. When the item
-// carries no download URL, the range goes to the Graph
-// .../content endpoint instead. A 200 (server ignored Range) or
+// The item (incl. its short-lived downloadUrl) is cached in
+// memory for downloadItemCacheTTL — players issue many Range
+// probes and a Graph GET per probe (429 = 60s waits) made
+// playback start minutes late; a failed use evicts and retries
+// once fresh. When the item carries no download URL, the range
+// goes to the Graph .../content endpoint instead. A 200 (server ignored Range) or
 // a Content-Range that does not start at offset is an error,
 // never a misaligned stream.
 func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
 	if offset < 0 || length <= 0 {
 		return nil, p.wrap("OpenReadRange", fmt.Errorf("onedrive: invalid range offset=%d length=%d", offset, length))
 	}
-	it, err := p.downloadItem(ctx, "OpenReadRange", ref)
-	if err != nil {
-		return nil, err
-	}
-	if offset >= it.Size {
-		return nil, p.wrap("OpenReadRange", fmt.Errorf("onedrive: range offset %d beyond file size %d", offset, it.Size))
-	}
-	if length > it.Size-offset {
-		length = it.Size - offset
-	}
-	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
-	if it.DownloadURL != "" {
+	for attempt := 0; ; attempt++ {
+		it, err := p.downloadItem(ctx, "OpenReadRange", ref)
+		if err != nil {
+			return nil, err
+		}
+		if offset >= it.Size {
+			return nil, p.wrap("OpenReadRange", fmt.Errorf("onedrive: range offset %d beyond file size %d", offset, it.Size))
+		}
+		clamped := length
+		if clamped > it.Size-offset {
+			clamped = it.Size - offset
+		}
+		rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+clamped-1)
+		if it.DownloadURL == "" {
+			length = clamped
+			// fall through to the /content endpoint below
+			return p.openReadRangeContent(ctx, it, rangeHeader, offset, length)
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, it.DownloadURL, nil)
 		if err != nil {
 			return nil, p.wrap("OpenReadRange", err)
 		}
 		req.Header.Set("Range", rangeHeader)
 		resp, err := p.download.Do(req)
-		if err != nil {
+		if err == nil {
+			var body io.ReadCloser
+			body, err = p.rangedBody(resp, offset, clamped)
+			if err == nil {
+				return body, nil
+			}
+		}
+		// Cached downloadUrl may have expired: evict and retry
+		// once with a fresh Graph fetch.
+		p.evictDownloadItem(ref)
+		if attempt >= 1 || ctx.Err() != nil {
 			return nil, p.wrap("OpenReadRange", err)
 		}
-		return p.rangedBody(resp, offset, length)
 	}
-	// No download URL: fall back to the Graph .../content
-	// endpoint, reusing the item ID downloadItem already fetched.
+}
+
+func (p *Provider) openReadRangeContent(ctx context.Context, it driveItem, rangeHeader string, offset, length int64) (io.ReadCloser, error) {
 	req, err := p.newRequest(ctx, http.MethodGet, p.apiBase+"/me/drive/items/"+url.PathEscape(it.ID)+"/content", nil)
 	if err != nil {
 		return nil, p.wrap("OpenReadRange", err)
