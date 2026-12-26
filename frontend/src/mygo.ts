@@ -585,7 +585,7 @@ export interface Event {
 }
 
 /** EventType classifies progress events pushed to the UI. */
-export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress" | "job.done" | "job.failed";
+export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress" | "job.done" | "job.failed" | "system-open.progress" | "system-open.done" | "system-open.failed";
 
 /**
  * ExitSummary aggregates everything an exit confirmation must
@@ -616,6 +616,15 @@ export interface ExportResult {
 }
 
 /**
+ * ExternalPlayer is one detected external player, as the
+ * frontend menu / Settings picker reads it.
+ */
+export interface ExternalPlayer {
+  id: string;
+  name: string;
+}
+
+/**
  * FPDomainStatus is the Settings-page view of one mount's
  * FP state (plan §6.2). State is the state-machine value;
  * StateText is the human status word.
@@ -625,7 +634,12 @@ export interface FPDomainStatus {
   domainId?: string;
   displayName: string;
   provider: string;
-  /** Host-only S3 endpoint, for the R2/S3 brand mark. */
+  /**
+   * EndpointHost is the host-only S3 endpoint (same
+   * display-only derivation as Mount.EndpointHost) so the
+   * mount page picks the R2 or S3 brand mark like the
+   * sidebar does. Never a full endpoint URL or credential.
+   */
   endpointHost?: string;
   supported: boolean;
   enabled: boolean;
@@ -650,7 +664,15 @@ export interface FPDomainStatus {
   cachePendingDirs: number;
   cacheComplete: boolean;
   cacheWarning?: string;
-  /** Verified on disk (CloudStorage entries); gates 删本地副本. */
+  /**
+   * LocalCopiesExist is verified against the actual
+   * ~/Library/CloudStorage entries (incl. timestamped
+   * preserved variants) so the Settings page only shows
+   * 删本地副本 while a copy really is on disk — after a
+   * successful delete the refreshed status hides it
+   * (2026-12-24 user report: button stayed and re-click
+   * errored "可能已经被删除").
+   */
   localCopiesExist: boolean;
 }
 
@@ -2155,6 +2177,17 @@ export interface Settings {
    * the per-session command line; see player.spawnArgs).
    */
   playerReplayGain: string;
+  /**
+   * DefaultPlayer is the video double-click / "打开" target:
+   * "" = the built-in mpv player (the default, unchanged
+   * behaviour), otherwise an external player ID
+   * (movist-pro / infuse / iina / vlc / quicktime, see
+   * external_player.go). Stored as "player.default". A
+   * default whose player is not installed, or that cannot
+   * play the format (QuickTime + mkv), falls back to the
+   * built-in player with a Toast — never a silent failure.
+   */
+  defaultPlayer: string;
 }
 
 /**
@@ -2363,6 +2396,17 @@ export interface SystemInfo {
    */
   updateVersion?: string;
   rollbackVersion?: string;
+}
+
+/**
+ * SystemOpenResult is the immediate return of OpenWithSystemApp
+ * / RevealInFinder: the background download has started (or was
+ * already running). Completion arrives as an event.
+ */
+export interface SystemOpenResult {
+  started: boolean;
+  already: boolean;
+  name: string;
 }
 
 /** SystemProxyInfo is what GetSystemProxy returns for display. */
@@ -3028,6 +3072,12 @@ export const DesktopService = {
    */
   listDrimeWorkspaces: bind<[string], DrimeWorkspace[]>("DesktopService.ListDrimeWorkspaces", (accessToken: string) => [accessToken]),
   /**
+   * ListExternalPlayers returns the external video players
+   * detected on this machine (Movist Pro / Infuse / IINA / VLC /
+   * QuickTime Player), in menu order. Empty = none detected.
+   */
+  listExternalPlayers: bind<[], ExternalPlayer[]>("DesktopService.ListExternalPlayers", () => []),
+  /**
    * ListFavorites returns every starred file, newest first
    * (v0.32.0). Each row carries Valid: false means the live Stat
    * proved the file gone ("原文件已不在").
@@ -3136,12 +3186,20 @@ export const DesktopService = {
    */
   moveNodes: bind<[string, string[], string, string], FileOpResult | null>("DesktopService.MoveNodes", (srcMount: string, refs: string[], dstMount: string, dstRef: string) => [srcMount, refs, dstMount, dstRef]),
   /**
-   * OpenWithSystemApp downloads a file to the preview cache (or
-   * reuses the cached copy) and opens it with the system default
-   * app — macOS prefers Quick Look. It returns the local cached
-   * path.
+   * OpenInExternalPlayer streams one cloud video in the named
+   * external player via a loopback Range link (no whole-file
+   * download) and returns the player's display name. dirRef is
+   * the containing directory (Infuse sidecar-subtitle lookup).
    */
-  openWithSystemApp: bind<[string, string], string>("DesktopService.OpenWithSystemApp", (mountID: string, ref: string) => [mountID, ref]),
+  openInExternalPlayer: bind<[string, string, string, string], string>("DesktopService.OpenInExternalPlayer", (mountID: string, ref: string, dirRef: string, playerID: string) => [mountID, ref, dirRef, playerID]),
+  /**
+   * OpenWithSystemApp starts the async download-to-preview-cache
+   * and opens the copy with the system default app when ready
+   * (macOS prefers Quick Look). It returns immediately; progress
+   * and completion arrive as system-open events. name is the
+   * display name for Toast wording.
+   */
+  openWithSystemApp: bind<[string, string, string], SystemOpenResult | null>("DesktopService.OpenWithSystemApp", (mountID: string, ref: string, name: string) => [mountID, ref, name]),
   /**
    * PickFiles opens the system's file picker (native dialog via the
    * cmd/desktop hook) and returns the chosen absolute paths, or nil
@@ -3408,11 +3466,10 @@ export const DesktopService = {
   /** RevealFPDomainInFinder opens the mount's Finder location. */
   revealFPDomainInFinder: bind<[string], void>("DesktopService.RevealFPDomainInFinder", (mountID: string) => [mountID]),
   /**
-   * RevealInFinder downloads a file to the preview cache (or reuses
-   * the cached copy) and shows it in the system file manager. It
-   * returns the local cached path.
+   * RevealInFinder is the same async download, then shows the
+   * cached copy in the system file manager.
    */
-  revealInFinder: bind<[string, string], string>("DesktopService.RevealInFinder", (mountID: string, ref: string) => [mountID, ref]),
+  revealInFinder: bind<[string, string, string], SystemOpenResult | null>("DesktopService.RevealInFinder", (mountID: string, ref: string, name: string) => [mountID, ref, name]),
   /**
    * RevokeImageHostRecord revokes the share behind one 图床
    * history row and marks it 已失效 (v0.72.24).

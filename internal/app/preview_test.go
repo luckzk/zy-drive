@@ -178,21 +178,29 @@ func TestParseRange(t *testing.T) {
 		start int64
 		end   int64
 		rng   bool
+		unsat bool
 	}{
-		{"", 10, 0, 9, false},
-		{"bytes=0-", 10, 0, 9, true},
-		{"bytes=4-", 10, 4, 9, true},
-		{"bytes=2-5", 10, 2, 5, true},
-		{"bytes=0-99", 10, 0, 9, true},     // clamped to the file end
-		{"bytes=-5", 10, 0, 9, false},      // suffix ranges are not served
-		{"bytes=5-2", 10, 0, 9, false},     // inverted
-		{"bytes=0-1,4-5", 10, 0, 9, false}, // multi-range not served
-		{"bytes=abc-", 10, 0, 9, false},
+		{"", 10, 0, 9, false, false},
+		{"bytes=0-", 10, 0, 9, true, false},
+		{"bytes=4-", 10, 4, 9, true, false},
+		{"bytes=2-5", 10, 2, 5, true, false},
+		{"bytes=0-99", 10, 0, 9, true, false}, // clamped to the file end
+		{"bytes=-5", 10, 5, 9, true, false},   // suffix: last 5 bytes
+		{"bytes=-50", 10, 0, 9, true, false},  // suffix longer than the file: whole file, still ranged
+		{"bytes=-0", 10, 0, 9, true, true},    // suffix length 0 cannot be satisfied
+		{"bytes=10-", 10, 10, 9, true, true},  // start at EOF
+		{"bytes=99-100", 10, 99, 9, true, true},
+		{"bytes=0-", 0, 0, -1, true, true}, // any range on an empty file
+		{"bytes=-5", 0, 0, -1, true, true},
+		{"bytes=5-2", 10, 0, 9, false, false},     // inverted: ignored, whole file
+		{"bytes=0-1,4-5", 10, 0, 9, false, false}, // multi-range not served
+		{"bytes=abc-", 10, 0, 9, false, false},
+		{"bytes=-", 10, 0, 9, false, false},
 	}
 	for _, c := range cases {
-		s, e, r := parseRange(c.h, c.size)
-		if s != c.start || e != c.end || r != c.rng {
-			t.Fatalf("parseRange(%q, %d) = (%d, %d, %v), want (%d, %d, %v)", c.h, c.size, s, e, r, c.start, c.end, c.rng)
+		s, e, r, u := parseRange(c.h, c.size)
+		if s != c.start || e != c.end || r != c.rng || u != c.unsat {
+			t.Fatalf("parseRange(%q, %d) = (%d, %d, %v, %v), want (%d, %d, %v, %v)", c.h, c.size, s, e, r, u, c.start, c.end, c.rng, c.unsat)
 		}
 	}
 }

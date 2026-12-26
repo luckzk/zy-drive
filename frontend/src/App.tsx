@@ -19,6 +19,7 @@
 // skeleton blocks shaped like the real content, never "加载中…" text.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Agent, AgentStatus, ExitSummary, Mount, MountQuota, MountSummary, PlayerState, Settings, Transfer } from './mygo'
+import { events } from './mygo'
 import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
@@ -113,10 +114,51 @@ export default function App() {
   // v0.61.0: optional third arg is one action button on the toast
   // ("查看安装指引" jumps to the Settings player section); call
   // sites that don't need it pass nothing, as before.
-  const pushToast = useCallback((message: string, tone?: ToastTone, action?: ToastAction) => {
-    const id = ++toastId.current
-    setToasts((prev) => [...prev.slice(-2), { id, message, tone: tone ?? 'ok', action }])
+  const pushToast = useCallback((message: string, tone?: ToastTone, action?: ToastAction, key?: string) => {
+    setToasts((prev) => {
+      // Keyed toast (loading -> progress -> done/failed): update
+      // in place, same slot, so a long download is one toast
+      // that changes its words, not a stack of lines.
+      if (key) {
+        const i = prev.findIndex((t) => t.key === key)
+        if (i >= 0) {
+          const next = [...prev]
+          next[i] = { ...next[i], message, tone: tone ?? 'ok', action }
+          return next
+        }
+      }
+      const id = ++toastId.current
+      const item: ToastItem = { id, message, tone: tone ?? 'ok', action, key }
+      // At most three at once; a loading toast is never the one
+      // dropped to make room (its done/failed update needs it).
+      let next = [...prev, item]
+      while (next.length > 3) {
+        const drop = next.findIndex((t) => t.tone !== 'loading' && t.id !== id)
+        if (drop < 0) break
+        next = next.filter((_, j) => j !== drop)
+      }
+      return next
+    })
   }, [])
+  // Async system-open events (用系统应用打开 / 在 Finder 中显示):
+  // the click put up a loading toast keyed sysopen:<jobId>;
+  // progress/done/failed update that same toast. Subscribed at
+  // App level so the result lands even if the user navigated
+  // away from the folder mid-download.
+  useEffect(() => {
+    let off: (() => void) | undefined
+    try {
+      off = events.zydriveAppEvent.on((ev) => {
+        if (!ev.type.startsWith('system-open.') || !ev.message) return
+        const tone: ToastTone =
+          ev.type === 'system-open.failed' ? 'error' : ev.type === 'system-open.done' ? 'ok' : 'loading'
+        pushToast(ev.message, tone, undefined, ev.jobId ? `sysopen:${ev.jobId}` : undefined)
+      })
+    } catch {
+      // No event source outside the desktop window.
+    }
+    return () => off?.()
+  }, [pushToast])
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])

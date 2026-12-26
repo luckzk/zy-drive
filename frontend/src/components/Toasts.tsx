@@ -17,7 +17,13 @@ import { IconAlert, IconClose } from './icons'
 // error 用红色左沿 + 错误图标，且不自动消失（必须点 X 关掉，
 // 失败原因不能 5 秒后就无处可查）。调用方传第二个参数选 tone，
 // 不传默认 ok；旧的单参数调用全部仍是 ok，不用改。
-export type ToastTone = 'ok' | 'error'
+export type ToastTone = 'ok' | 'error' | 'loading'
+
+/** The one Toast callback shape used across the app. key, when
+ * given, identifies a long-running toast (system-open download,
+ * external-player launch): a later call with the same key
+ * updates that toast in place instead of stacking a new one. */
+export type ToastFn = (message: string, tone?: ToastTone, action?: ToastAction, key?: string) => void
 
 // v0.61.0 (Phase 3): Toast 里的一个可点动作，例如 mpv 未安装
 // 时的“查看安装指引”——点下跳到设置页播放器一节，同时关掉
@@ -33,6 +39,8 @@ export interface ToastItem {
   message: string
   tone?: ToastTone
   action?: ToastAction
+  /** Update-in-place identity for loading -> done/failed flows. */
+  key?: string
 }
 
 const TOAST_DURATION_MS = 5000
@@ -43,6 +51,7 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
   const startedAtRef = useRef(0)
   const [paused, setPaused] = useState(false)
   const isError = toast.tone === 'error'
+  const isLoading = toast.tone === 'loading'
 
   const clearTimer = () => {
     if (timerRef.current !== null) {
@@ -57,15 +66,18 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
     timerRef.current = setTimeout(() => onDismiss(toast.id), ms)
   }
 
-  // Error toasts never auto-dismiss: the failure reason must stay
-  // on screen until the user closes it (v0.54.0). Ok toasts keep
-  // the 5s countdown, pausable on hover.
+  // Error and loading toasts never auto-dismiss: the failure
+  // reason must stay on screen until the user closes it
+  // (v0.54.0), and a loading toast stays until its operation
+  // reports done/failed and updates it in place. When a loading
+  // toast becomes ok, the 5s countdown starts from then.
   useEffect(() => {
-    if (isError) return clearTimer
+    if (isError || isLoading) return clearTimer
+    remainingRef.current = TOAST_DURATION_MS
     startTimer(remainingRef.current)
     return clearTimer
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [toast.tone])
 
   const onMouseEnter = () => {
     if (isError) return
@@ -90,6 +102,7 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
+      {isLoading && <span className="toast-spinner" aria-hidden="true" />}
       {isError && (
         <span className="toast-icon" aria-hidden="true">
           <IconAlert size={16} />

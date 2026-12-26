@@ -29,6 +29,8 @@ import { DesignCoverBig, stripExt, useAudioCover } from './musicShared'
 import { usePlayerStarting } from './PlayerStarting'
 import { Skeleton } from './motion'
 import { isVaultMountId } from '../lib/vault'
+import type { ToastFn } from './Toasts'
+import { startSystemOpen } from '../lib/openActions'
 
 // revealLabel is the OS-appropriate wording for "show in the
 // system file manager": the desktop runs on the user's machine,
@@ -41,7 +43,7 @@ export function revealLabel(): string {
   return '在文件管理器中显示'
 }
 
-export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountID: string; node: Node; dirRef?: string; onToast?: (message: string) => void }) {
+export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountID: string; node: Node; dirRef?: string; onToast?: ToastFn }) {
   const tier = tierOf(node)
   const [retry, setRetry] = useState(0)
   // v0.62.0 (M1): the audio tier no longer fetches a preview URL
@@ -49,10 +51,9 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
   // session, so the source is 'system' (nothing to fetch).
   const source = usePreviewSource(mountID, node.ref, tier === 'audio' ? 'system' : tier, retry)
   const [mediaFailed, setMediaFailed] = useState(false)
-  const [opening, setOpening] = useState(false)
   const coverUrl = useAudioCover(tier === 'audio' ? mountID : '', tier === 'audio' ? node.ref : '')
   const { starting: playerStarting, run: runPlayerStart } = usePlayerStarting(() =>
-    onToast?.('播放器启动超时，请再试一次；如果一直这样，检查 mpv 是否能正常打开。'),
+    onToast?.('播放器启动超时，请再试一次；如果一直这样，检查 mpv 是否能正常打开。', 'error'),
   )
   // System-open / reveal failures surface here (the preview
   // source itself is fine — the file just wouldn't open).
@@ -79,32 +80,15 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
     setMediaFailed(false)
   }, [node.ref])
 
+  // Async system-open with a spinning loading Toast from the
+  // click; progress/done/failed update that same Toast. No
+  // inline error box under the preview any more.
   const openSystem = async () => {
-    setOpening(true)
-    try {
-      await api.openWithSystemApp(mountID, node.ref)
-      // v0.52.0: 成功走右上角 Toast（与“在 Finder 中显示”、
-      // 全屏浮层同一路），不再留行内灰字、也不写缓存副本路径。
-      onToast?.(`已用系统应用打开 ${node.name}。`)
-    } catch (e) {
-      setOpenError(friendlyError(e))
-    } finally {
-      setOpening(false)
-    }
+    await startSystemOpen(onToast, 'open', mountID, node.ref, node.name)
   }
 
   const reveal = async () => {
-    setOpening(true)
-    try {
-      await api.revealInFinder(mountID, node.ref)
-      // v0.13.0: this confirmation is a top-right toast now, not
-      // an inline message under the preview.
-      onToast?.('已在文件管理器中打开所在位置。')
-    } catch (e) {
-      setOpenError(friendlyError(e))
-    } finally {
-      setOpening(false)
-    }
+    await startSystemOpen(onToast, 'reveal', mountID, node.ref, node.name)
   }
 
   // v0.62.0 (M1): the Inspector glance plays audio in the music
@@ -129,10 +113,10 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
     <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>保险库文件不能用系统应用打开，请用应用内预览，或先下载到本地再打开。</p>
   ) : (
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-      <button className="btn btn-sm" disabled={opening} onClick={() => void openSystem()}>
-        {opening ? '打开中…' : '用系统应用打开'}
+      <button className="btn btn-sm" onClick={() => void openSystem()}>
+        用系统应用打开
       </button>
-      <button className="btn btn-sm" disabled={opening} onClick={() => void reveal()}>
+      <button className="btn btn-sm" onClick={() => void reveal()}>
         {revealLabel()}
       </button>
     </div>

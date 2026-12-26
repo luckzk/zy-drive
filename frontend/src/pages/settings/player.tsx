@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Settings player 节（2026-12-17 从 Settings.tsx 拆出，纯机械搬移：
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
-import type { PlayerMpvStatus, Settings } from '../../mygo'
+import { useEffect, useState } from 'react'
+import type { ExternalPlayer, PlayerMpvStatus, Settings } from '../../mygo'
+import { api } from '../../api/client'
+import ZySelect from '../../components/ZySelect'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import Segmented from '../../components/Segmented'
 import { SectionHead, Switch, Row } from './shared'
@@ -33,6 +36,29 @@ export function PlayerSection({
   saved: Settings | null
   settingsLoading: boolean
 }) {
+  // Detected external players for the default-player picker.
+  // Loaded here (not threaded from SettingsPage) and refreshable:
+  // installing a player while Settings is open should not need
+  // an app restart to appear.
+  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayer[]>([])
+  const loadExternalPlayers = () => {
+    void api.listExternalPlayers().then(setExternalPlayers).catch(() => setExternalPlayers([]))
+  }
+  useEffect(loadExternalPlayers, [])
+  const savedDefault = saved?.defaultPlayer ?? ''
+  const knownNames: Record<string, string> = {
+    'movist-pro': 'Movist Pro', infuse: 'Infuse', iina: 'IINA', vlc: 'VLC', quicktime: 'QuickTime Player',
+  }
+  const defaultOptions = [
+    { value: '', label: '内置播放器（mpv）' },
+    ...externalPlayers.map((pl) => ({ value: pl.id, label: pl.name })),
+    // A saved default that is not detected right now stays
+    // visible (labelled), never a blank picker that silently
+    // rewrites the setting.
+    ...(savedDefault && !externalPlayers.some((pl) => pl.id === savedDefault)
+      ? [{ value: savedDefault, label: `${knownNames[savedDefault] ?? savedDefault}（未检测到）` }]
+      : []),
+  ]
   return (
     <section className="settings-card">
     <SectionHead section="player" title="播放器" desc="内置播放器用 mpv 播视频：mkv 这类浏览器打不开的格式也能播。画面在 mpv 自己的窗口里，控制条画在画面上；ZyDrive 窗口只留一条正在播放条。" />
@@ -87,6 +113,30 @@ export function PlayerSection({
               {mpvChecking ? '检测中…' : '重新检测'}
             </button>
           </div>
+        )}
+        <Row
+          title="默认播放器"
+          desc="视频双击或点「打开」时用哪个播放器。选外部播放器会把文件以流式链接交给它播（不用整文件下载，拖动进度即时响应）；右键「用其他播放器打开」随时可以临时换一个。默认播放器没装好或打不开这个格式（比如 QuickTime 遇 mkv）时，会自动改用内置播放器并提示。音乐播放不受影响。"
+          control={
+            <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+              <ZySelect
+                fit
+                ariaLabel="默认播放器"
+                style={{ minWidth: 180, maxWidth: 260 }}
+                value={savedDefault}
+                onChange={(v) => void saveFields({ defaultPlayer: v })}
+                options={defaultOptions}
+              />
+              <button className="btn" type="button" onClick={loadExternalPlayers}>
+                重新检测
+              </button>
+            </span>
+          }
+        />
+        {externalPlayers.length === 0 && (
+          <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>
+            没有检测到外部播放器（Movist Pro / Infuse / IINA / VLC / QuickTime Player）。装好后点「重新检测」就能选。
+          </p>
         )}
         <Row title="mpv 路径" desc="留空自动查找：mpv、/opt/homebrew/bin/mpv、/usr/local/bin/mpv。没装 mpv 时播放会提示安装（brew install mpv）。离开输入框后自动保存。">
           <input

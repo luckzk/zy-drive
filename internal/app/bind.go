@@ -104,19 +104,34 @@ func (s *DesktopService) AudioCover(ctx context.Context, mountID, ref string) (*
 	return s.app.AudioCover(ctx, mountID, ref)
 }
 
-// OpenWithSystemApp downloads a file to the preview cache (or
-// reuses the cached copy) and opens it with the system default
-// app — macOS prefers Quick Look. It returns the local cached
-// path.
-func (s *DesktopService) OpenWithSystemApp(ctx context.Context, mountID, ref string) (string, error) {
-	return s.app.OpenWithSystemApp(ctx, mountID, ref)
+// OpenWithSystemApp starts the async download-to-preview-cache
+// and opens the copy with the system default app when ready
+// (macOS prefers Quick Look). It returns immediately; progress
+// and completion arrive as system-open events. name is the
+// display name for Toast wording.
+func (s *DesktopService) OpenWithSystemApp(ctx context.Context, mountID, ref, name string) (*SystemOpenResult, error) {
+	return s.app.OpenWithSystemApp(ctx, mountID, ref, name)
 }
 
-// RevealInFinder downloads a file to the preview cache (or reuses
-// the cached copy) and shows it in the system file manager. It
-// returns the local cached path.
-func (s *DesktopService) RevealInFinder(ctx context.Context, mountID, ref string) (string, error) {
-	return s.app.RevealInFinder(ctx, mountID, ref)
+// RevealInFinder is the same async download, then shows the
+// cached copy in the system file manager.
+func (s *DesktopService) RevealInFinder(ctx context.Context, mountID, ref, name string) (*SystemOpenResult, error) {
+	return s.app.RevealInFinder(ctx, mountID, ref, name)
+}
+
+// ListExternalPlayers returns the external video players
+// detected on this machine (Movist Pro / Infuse / IINA / VLC /
+// QuickTime Player), in menu order. Empty = none detected.
+func (s *DesktopService) ListExternalPlayers() []ExternalPlayer {
+	return s.app.ListExternalPlayers()
+}
+
+// OpenInExternalPlayer streams one cloud video in the named
+// external player via a loopback Range link (no whole-file
+// download) and returns the player's display name. dirRef is
+// the containing directory (Infuse sidecar-subtitle lookup).
+func (s *DesktopService) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, playerID string) (string, error) {
+	return s.app.OpenInExternalPlayer(ctx, mountID, ref, dirRef, playerID)
 }
 
 // PreviewCacheInfo reports the preview cache as it stands on disk

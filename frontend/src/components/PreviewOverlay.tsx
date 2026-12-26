@@ -37,7 +37,8 @@ import {
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
 import { DesignCoverBig, stripExt, useAudioCover } from './musicShared'
-import type { ToastAction } from './Toasts'
+import type { ToastFn } from './Toasts'
+import { startSystemOpen } from '../lib/openActions'
 import { isVaultMountId } from '../lib/vault'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
@@ -101,7 +102,7 @@ export default function PreviewOverlay({
   dirRef?: string
   onNavigate: (i: number) => void
   onClose: () => void
-  onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
+  onToast?: ToastFn
   // v0.61.0 (Phase 3): 同 FileBrowser——mpv 未安装的 Toast 带
   // “查看安装指引”，跳到设置页播放器一节。
   onOpenMpvGuide?: () => void
@@ -203,16 +204,9 @@ export default function PreviewOverlay({
   }
 
   const handleReveal = async () => {
-    if (busy) return
-    setBusy(true)
-    try {
-      await api.revealInFinder(mount.id, node.ref)
-      onToast?.('已在文件管理器中打开所在位置。')
-    } catch (e) {
-      onToast?.(friendlyError(e), 'error')
-    } finally {
-      setBusy(false)
-    }
+    // Loading Toast at once; the download finishes in the
+    // background and the same Toast reports the result.
+    await startSystemOpen(onToast, 'reveal', mount.id, node.ref, node.name)
   }
 
   const handleDownload = async () => {
@@ -236,17 +230,10 @@ export default function PreviewOverlay({
   }
 
   const handleSystemOpen = async () => {
-    if (busy) return
-    setBusy(true)
-    try {
-      await api.openWithSystemApp(mount.id, node.ref)
-      onToast?.(`已用系统应用打开 ${node.name}。`)
+    const started = await startSystemOpen(onToast, 'open', mount.id, node.ref, node.name)
+    if (started) {
       // v0.32.0 最近文件：亲手打开算一条（失败静默）。
       void api.recordRecent(mount.id, node.ref, node.name, 'open', node.size, node.isDir).catch(() => {})
-    } catch (e) {
-      onToast?.(friendlyError(e), 'error')
-    } finally {
-      setBusy(false)
     }
   }
 

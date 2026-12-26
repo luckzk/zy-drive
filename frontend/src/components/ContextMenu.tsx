@@ -12,6 +12,9 @@ export interface ContextMenuItem {
   disabled?: boolean
   hint?: string
   onClick: () => void
+  /** Hover submenu (用其他播放器打开 -> 已装播放器). The parent
+   * item itself does not fire onClick. */
+  children?: ContextMenuItem[]
 }
 
 export type ContextMenuEntry = ContextMenuItem | 'sep'
@@ -53,27 +56,46 @@ export default function ContextMenu({
       window.removeEventListener('keydown', onKey)
     }
   }, [onClose])
+  const renderItem = (it: ContextMenuItem) => (
+    <button
+      key={it.label}
+      role="menuitem"
+      className={it.danger ? 'danger' : undefined}
+      disabled={it.disabled}
+      title={it.disabled ? it.hint : undefined}
+      onClick={() => {
+        if (it.disabled || it.children) return
+        onClose()
+        it.onClick()
+      }}
+    >
+      {it.label}
+      {it.disabled && it.hint && <span className="muted">（{it.hint}）</span>}
+      {it.children && <span className="context-menu-arrow" aria-hidden>›</span>}
+    </button>
+  )
+  // A submenu opens to the right unless the menu already sits
+  // near the right edge, then it flips to the left.
+  const flip = pos.left > window.innerWidth - 440
   return (
-    <div ref={ref} className="context-menu" role="menu" style={{ left: pos.left, top: pos.top }}>
+    <div
+      ref={ref}
+      className={flip ? 'context-menu context-menu-flip' : 'context-menu'}
+      role="menu"
+      style={{ left: pos.left, top: pos.top }}
+    >
       {items.map((it, i) =>
         it === 'sep' ? (
           <div key={`sep-${i}`} className="context-menu-sep" aria-hidden />
+        ) : it.children ? (
+          <div key={it.label} className="context-menu-subwrap">
+            {renderItem(it)}
+            <div className="context-menu context-menu-sub" role="menu">
+              {it.children.map((child) => renderItem(child))}
+            </div>
+          </div>
         ) : (
-          <button
-            key={it.label}
-            role="menuitem"
-            className={it.danger ? 'danger' : undefined}
-            disabled={it.disabled}
-            title={it.disabled ? it.hint : undefined}
-            onClick={() => {
-              if (it.disabled) return
-              onClose()
-              it.onClick()
-            }}
-          >
-            {it.label}
-            {it.disabled && it.hint && <span className="muted">（{it.hint}）</span>}
-          </button>
+          renderItem(it)
         ),
       )}
     </div>

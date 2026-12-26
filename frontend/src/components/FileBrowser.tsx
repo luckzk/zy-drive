@@ -17,7 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isMyGo, onFileDrop } from 'mygo-runtime'
 import type { Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
 import { events } from '../mygo'
-import { api, friendlyError, isMpvMissingError, type UploadSkipped } from '../api/client'
+import { api, friendlyError, isMpvMissingError, type ExternalPlayer, type UploadSkipped } from '../api/client'
 import { providerLabel } from '../lib/format'
 import { Skeleton, useClosing } from './motion'
 import ContextMenu, { type ContextMenuEntry } from './ContextMenu'
@@ -27,7 +27,8 @@ import Inspector from './Inspector'
 import PreviewOverlay from './PreviewOverlay'
 import ContinueWatching from './ContinueWatching'
 import ResumePrompt from './ResumePrompt'
-import type { ToastAction } from './Toasts'
+import type { ToastFn } from './Toasts'
+import { openInExternalPlayer, quickTimeCanPlay, startSystemOpen } from '../lib/openActions'
 import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
@@ -58,7 +59,7 @@ export default function FileBrowser({
 }: {
   mount: Mount
   mounts: Mount[]
-  onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
+  onToast?: ToastFn
   // v0.61.0 (Phase 3): mpv 未安装时，播放入口的 Toast 带“查看
   // 安装指引”——App 把它接到设置页播放器一节。
   onOpenMpvGuide?: () => void
@@ -247,6 +248,61 @@ export default function FileBrowser({
     setResumePrompt(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mount.id, crumbs.length])
+
+  // External players + the default-player setting: detected
+  // list feeds the right-click submenu; defaultPlayer ('' =
+  // builtin mpv) decides where a video double-click / "打开"
+  // goes. Reloaded per mount switch and on page entry (the
+  // browse page remounts after Settings), so a just-changed
+  // default or a just-installed player shows up.
+  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayer[]>([])
+  const [defaultPlayer, setDefaultPlayer] = useState('')
+  useEffect(() => {
+    let cancelled = false
+    void api.listExternalPlayers().then((ps) => { if (!cancelled) setExternalPlayers(ps) }).catch(() => {})
+    void api.getSettings().then((st) => { if (!cancelled) setDefaultPlayer(st.defaultPlayer ?? '') }).catch(() => {})
+    return () => { cancelled = true }
+  }, [mount.id])
+  const extInFlight = useRef<Set<string>>(new Set())
+  const openExternal = async (n: Node, player: ExternalPlayer) => {
+    const key = nodeKey(n)
+    if (extInFlight.current.has(key)) return
+    extInFlight.current.add(key)
+    try {
+      const ok = await openInExternalPlayer(onToast, mount.id, key, ref, n.name, player)
+      if (ok) void api.recordRecent(mount.id, key, n.name, 'open', n.size, n.isDir).catch(() => {})
+    } finally {
+      extInFlight.current.delete(key)
+    }
+  }
+  const isVideoNode = (n: Node) => tierOf(n) === 'video' || tierOf(n) === 'video-unplayable'
+  // Double-click / "打开" on a video when an external default is
+  // set. Unusable default (not detected, QuickTime + mkv, vault
+  // file) falls back to the builtin player with a Toast saying
+  // why — never a silent failure, never the preview overlay the
+  // user opted out of by setting a default.
+  const openVideoWithDefault = (n: Node) => {
+    const knownNames: Record<string, string> = {
+      'movist-pro': 'Movist Pro', infuse: 'Infuse', iina: 'IINA', vlc: 'VLC', quicktime: 'QuickTime Player',
+    }
+    const player = externalPlayers.find((pl) => pl.id === defaultPlayer)
+    if (isVaultMountId(mount.id)) {
+      onToast?.('保险库文件不能用外部播放器打开，已用内置播放器播放。')
+      void playInPlayer(n)
+    } else if (!player) {
+      onToast?.(`默认播放器 ${knownNames[defaultPlayer] ?? defaultPlayer} 没有检测到，已用内置播放器播放。`)
+      void playInPlayer(n)
+    } else if (player.id === 'quicktime' && !quickTimeCanPlay(n.name)) {
+      onToast?.('QuickTime Player 打不开这个格式，已用内置播放器播放。')
+      void playInPlayer(n)
+    } else {
+      void openExternal(n, player)
+    }
+  }
+  const openFileDefault = (n: Node) => {
+    if (isVideoNode(n) && defaultPlayer) openVideoWithDefault(n)
+    else openOverlay(n)
+  }
 
   // v0.60.0: builtin player entry points. mpv missing is the
   // one failure with its own wording (install guidance, not the
@@ -697,13 +753,14 @@ export default function FileBrowser({
       canSystemOpen: !isVaultMountId(mount.id),
       canImageHost: !!mount.caps.supportsImageHost && !!single && !single.isDir && tierOf(single) === 'image',
       revealLabel: revealLabel(),
+      externalPlayers,
       actions: {
         open: () => {
           if (!single) return
           // v0.53.0：右键“打开”对文件开全屏预览，与双击一致；
           // “详情”仍只选中（见下面的 details）。
           if (single.isDir) openDir(single)
-          else openOverlay(single)
+          else openFileDefault(single)
         },
         preview: () => {
           if (single) openOverlay(single)
@@ -713,6 +770,10 @@ export default function FileBrowser({
         },
         playAudio: () => {
           if (single) void playInPlayer(single)
+        },
+        openExternal: (playerID: string) => {
+          const player = externalPlayers.find((pl) => pl.id === playerID)
+          if (single && player) void openExternal(single, player)
         },
         download: () => void handleBatchDownload(refs),
         webOpen: () => {
@@ -772,27 +833,20 @@ export default function FileBrowser({
     })
   }
 
+  // Async system-open: a spinning loading Toast appears the
+  // moment of the click, progress updates it, and the done /
+  // failed event turns it into the result line (App listener).
+  // No inline red box at the list bottom any more (2026-12-26
+  // user report: click -> nothing -> red box a minute later).
   const handleReveal = async (n: Node) => {
-    setBatchError(null)
-    try {
-      await api.revealInFinder(mount.id, nodeKey(n))
-      // v0.13.0: this confirmation is a top-right toast now, not
-      // an inline notice — the inline box pushed the file list down.
-      onToast?.(`已在文件管理器中打开 ${n.name} 所在位置。`)
-    } catch (e) {
-      setBatchError(friendlyError(e))
-    }
+    await startSystemOpen(onToast, 'reveal', mount.id, nodeKey(n), n.name)
   }
 
   const handleSystemOpen = async (n: Node) => {
-    setBatchError(null)
-    try {
-      await api.openWithSystemApp(mount.id, nodeKey(n))
-      onToast?.(`已用系统应用打开 ${n.name}。`)
+    const started = await startSystemOpen(onToast, 'open', mount.id, nodeKey(n), n.name)
+    if (started) {
       // v0.32.0 最近文件：亲手打开算一条（失败静默，不打扰）。
       void api.recordRecent(mount.id, nodeKey(n), n.name, 'open', n.size, n.isDir).catch(() => {})
-    } catch (e) {
-      setBatchError(friendlyError(e))
     }
   }
 
@@ -1276,6 +1330,7 @@ export default function FileBrowser({
       setSelected(hit)
       if (open) {
         if (hit.isDir) openDir(hit)
+        else if (isVideoNode(hit) && defaultPlayer) openVideoWithDefault(hit)
         else if (tierOf(hit) === 'system' || tierOf(hit) === 'video-unplayable') void handleSystemOpen(hit)
         else openOverlay(hit)
       }
@@ -1530,7 +1585,7 @@ export default function FileBrowser({
     // Inspector still call openOverlay directly.
     onPreview: (n: Node) => {
       if (tierOf(n) === 'audio') void playInPlayer(n)
-      else openOverlay(n)
+      else openFileDefault(n)
     },
     // v0.62.0 (M1): the playing audio row + its ▶ button.
     playingRef: playingAudioRef,
@@ -1742,7 +1797,7 @@ export default function FileBrowser({
           // handler。打开：文件夹进目录、文件开全屏预览。
           onOpen={() => {
             if (selected.isDir) openDir(selected)
-            else openOverlay(selected)
+            else openFileDefault(selected)
           }}
           onDownload={() => void handleBatchDownload([nodeKey(selected)])}
           // 没有别的网盘时不传 onCopyTo，按钮直接不出现——

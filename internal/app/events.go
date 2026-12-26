@@ -12,6 +12,15 @@ const (
 	EventTransferProgress EventType = "transfer.progress"
 	EventJobDone          EventType = "job.done"
 	EventJobFailed        EventType = "job.failed"
+	// Async "用系统应用打开" / "在 Finder 中显示" (preview_open.go):
+	// the RPC returns at once, the download runs in the
+	// background, and these events carry the human sentence for
+	// the Toast. JobID is the dedupe key (action+mount+ref) so
+	// the frontend can update one Toast per file instead of
+	// stacking progress lines.
+	EventSystemOpenProgress EventType = "system-open.progress"
+	EventSystemOpenDone     EventType = "system-open.done"
+	EventSystemOpenFailed   EventType = "system-open.failed"
 )
 
 // Event is one UI-facing progress notification. It carries no secrets.

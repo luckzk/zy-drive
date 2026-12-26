@@ -111,12 +111,55 @@ func previewCacheFilename(key, name string) string {
 }
 
 // previewCache is one App's cache manager. All methods are safe
-// for concurrent use (one mutex serializes downloads; the
-// manifest itself is SQLite).
+// for concurrent use. Locking: mu is a RWMutex — a download
+// holds the read side plus its own per-file lock, so downloads
+// of different files run in parallel (one big "用系统应用打开"
+// no longer blocks subtitle downloads or other files), while
+// clear/reconcile/trim take the write side and wait for
+// in-flight downloads instead of deleting under them. The
+// manifest itself is SQLite.
 type previewCache struct {
-	mu  sync.Mutex
-	dir string
-	db  *cache.DB
+	mu      sync.RWMutex
+	dir     string
+	db      *cache.DB
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex
+}
+
+// fileLock returns the per-cache-key download lock, creating it
+// on first use. Entries are never removed (one small mutex per
+// file ever previewed; bounded by the manifest's own scale).
+func (pc *previewCache) fileLock(key string) *sync.Mutex {
+	pc.locksMu.Lock()
+	defer pc.locksMu.Unlock()
+	if pc.locks == nil {
+		pc.locks = map[string]*sync.Mutex{}
+	}
+	l, ok := pc.locks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		pc.locks[key] = l
+	}
+	return l
+}
+
+// countingReader reports bytes read so far (preview-cache
+// download progress for the async system-open Toast).
+type countingReader struct {
+	r      io.Reader
+	done   int64
+	report func(done int64)
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.done += int64(n)
+		if c.report != nil {
+			c.report(c.done)
+		}
+	}
+	return n, err
 }
 
 // previewCacheManager returns the App's cache manager, creating
@@ -246,9 +289,26 @@ func (pc *previewCache) trimLocked(limitMB int) error {
 // downloading it (through the shared limiter, atomically) when
 // the cache has no fresh copy. reused reports a cache hit.
 func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, limiter *transfer.Limiter, mountID, ref string, size int64, mtime time.Time) (path string, reused bool, err error) {
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
+	return pc.ensureWithProgress(ctx, provider, limiter, mountID, ref, size, mtime, nil)
+}
+
+// ensureWithProgress is ensure plus a progress callback
+// (bytes downloaded so far; nil = no reporting). The download
+// is verified against the expected size before it is renamed
+// into the cache: a truncated stream is an error, never a
+// "complete" copy the system app then chokes on. size <= 0
+// (unknown) skips the check — there is nothing to check
+// against.
+func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage.Provider, limiter *transfer.Limiter, mountID, ref string, size int64, mtime time.Time, onProgress func(done, total int64)) (path string, reused bool, err error) {
 	key := previewCacheKey(mountID, ref)
+	// Per-file lock first (same file: one download, the second
+	// caller reuses the result), then the shared read lock so
+	// clear/reconcile/trim wait for us.
+	fl := pc.fileLock(key)
+	fl.Lock()
+	defer fl.Unlock()
+	pc.mu.RLock()
+	defer pc.mu.RUnlock()
 	name := filepath.Base(ref)
 	filename := previewCacheFilename(key, name)
 	full := filepath.Join(pc.dir, filename)
@@ -274,6 +334,9 @@ func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, l
 	if limiter != nil {
 		body = transfer.NewLimitedReader(rc, limiter)
 	}
+	if onProgress != nil {
+		body = &countingReader{r: body, report: func(done int64) { onProgress(done, size) }}
+	}
 	var randBytes [3]byte
 	_, _ = rand.Read(randBytes[:])
 	tmp := full + ".part-" + hex.EncodeToString(randBytes[:])
@@ -282,8 +345,13 @@ func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, l
 		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
-	_, copyErr := io.Copy(f, body)
+	written, copyErr := io.Copy(f, body)
 	closeErr := f.Close()
+	if copyErr == nil && size > 0 && written != size {
+		_ = os.Remove(tmp)
+		log.Printf("preview: cache download mount=%s ref=%s: size mismatch got %d want %d", mountID, logRef(mountID, ref), written, size)
+		return "", false, fmt.Errorf("app: 下载到的文件不完整（大小对不上），请重试")
+	}
 	if copyErr != nil {
 		_ = os.Remove(tmp)
 		log.Printf("preview: cache download mount=%s ref=%s: %v", mountID, logRef(mountID, ref), copyErr)
@@ -437,13 +505,35 @@ func (a *App) ClearPreviewCacheOnExit() error {
 }
 
 // previewCacheEnsure resolves a file and returns its cached local
-// path, downloading it on a miss. Used by "系统应用打开" and
-// "在 Finder 中显示".
+// path, downloading it on a miss. Used by the built-in player's
+// subtitle download (small, synchronous is fine there); the
+// system-open path uses previewCacheEnsureProgress in the
+// background instead.
 func (a *App) previewCacheEnsure(ctx context.Context, mountID, ref string) (string, error) {
+	return a.previewCacheEnsureProgress(ctx, mountID, ref, nil)
+}
+
+// trimPreviewCacheBestEffort trims the cache to its limit when
+// no download is in flight. A download may have pushed the
+// cache over the limit, but trimming must never stall an open
+// behind another file's download — if the write lock is busy,
+// skip; the next cache use (or startup) trims again. The file
+// just written was accessed just now, so the recent guard
+// never evicts it either way.
+func (a *App) trimPreviewCacheBestEffort(pc *previewCache) {
+	if !pc.mu.TryLock() {
+		return
+	}
+	defer pc.mu.Unlock()
+	if err := pc.trimLocked(a.previewCacheLimitMB()); err != nil {
+		log.Printf("preview: trim: %v", err)
+	}
+}
+
+// previewCacheEnsureProgress is previewCacheEnsure with a
+// download-progress callback, for the async system-open path.
+func (a *App) previewCacheEnsureProgress(ctx context.Context, mountID, ref string, onProgress func(done, total int64)) (string, error) {
 	if isVaultMountID(mountID) {
-		// v0.71.0: never decrypt a vault file into the preview
-		// cache for a system app — that would land plaintext on
-		// disk. In-app preview / player stream-decrypt instead.
 		return "", fmt.Errorf("app: 保险库文件不能用系统应用打开，请用应用内预览，或先下载到本地再打开")
 	}
 	h, ok := a.Mount(mountID)
@@ -462,19 +552,10 @@ func (a *App) previewCacheEnsure(ctx context.Context, mountID, ref string) (stri
 	if err != nil {
 		return "", err
 	}
-	path, _, err := pc.ensure(ctx, h.Provider, a.transferLimiter, mountID, ref, st.Size, st.ModTime)
+	path, _, err := pc.ensureWithProgress(ctx, h.Provider, a.transferLimiter, mountID, ref, st.Size, st.ModTime, onProgress)
 	if err != nil {
 		return "", err
 	}
-	// A download may have pushed the cache over the limit:
-	// trim now (the file just written was accessed just now,
-	// so the recent guard never evicts it).
-	if err := func() error {
-		pc.mu.Lock()
-		defer pc.mu.Unlock()
-		return pc.trimLocked(a.previewCacheLimitMB())
-	}(); err != nil {
-		return "", err
-	}
+	a.trimPreviewCacheBestEffort(pc)
 	return path, nil
 }

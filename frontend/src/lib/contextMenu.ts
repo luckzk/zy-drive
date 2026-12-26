@@ -39,6 +39,9 @@ export interface FileMenuActions {
   playInPlayer: () => void
   /** v0.62.0 (M1): play one audio file in the music session. Optional: callers without an audio path pass nothing and the item never appears. */
   playAudio?: () => void
+  /** External-player streaming open by player ID. Optional:
+      callers without detected players pass nothing. */
+  openExternal?: (playerID: string) => void
   download: () => void
   /** v0.72.10: 在网盘网页中打开（Google Drive / OneDrive webUrl）。
       Optional: 无 webUrl 时不传，菜单项不出现。 */
@@ -87,9 +90,13 @@ export function buildFileContextMenuItems(opts: {
   webOpenLabel?: string
   /** OS-appropriate "show in file manager" wording (PreviewPane.revealLabel()); passed in so the builder stays pure. */
   revealLabel: string
+  /** Detected external players (menu order). QuickTime is
+      filtered out here for formats it cannot open; an empty
+      list (or a vault file) hides the submenu entirely. */
+  externalPlayers?: { id: string; name: string }[]
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, externalPlayers, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -100,6 +107,24 @@ export function buildFileContextMenuItems(opts: {
     // transfer actions).
     if (!single.isDir && canPlayInPlayer) {
       items.push({ label: '用内置播放器播放', onClick: a.playInPlayer })
+      // External players stream the file over a loopback Range
+      // link (no whole-file download). Only installed players
+      // are listed; QuickTime only appears for mp4/mov/m4v (the
+      // formats it can open); vault files never get the entry
+      // (canSystemOpen === false), same as system-open.
+      const players = (externalPlayers ?? []).filter(
+        (pl) => pl.id !== 'quicktime' || /\.(mp4|mov|m4v)$/i.test(single.name),
+      )
+      if (canSystemOpen !== false && players.length > 0 && a.openExternal) {
+        items.push({
+          label: '用其他播放器打开',
+          onClick: () => {},
+          children: players.map((pl) => ({
+            label: pl.name,
+            onClick: () => a.openExternal?.(pl.id),
+          })),
+        })
+      }
     }
     // v0.62.0 (M1): music session — single audio file only,
     // same slot as the video entry (a file is exactly one

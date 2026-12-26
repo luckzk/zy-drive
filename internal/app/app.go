@@ -212,6 +212,23 @@ type App struct {
 	ploopAddr   string
 	ploopServer *http.Server
 	ploopMu     sync.Mutex
+	// extPlayersDetect / extPlayerLaunch are the external-player
+	// detection and launch hooks (external_player.go). Nil in
+	// production (real detection / real `open`); tests inject
+	// fakes so no player process is ever started.
+	extPlayersDetect func() []ExternalPlayer
+	extPlayerLaunch  func(playerID, target string) error
+	// sysOpenJobs dedupes in-flight async "用系统应用打开" /
+	// "在 Finder 中显示" downloads (preview_open.go): key is
+	// action + mount + ref, value present while the background
+	// download runs. Guarded by sysOpenMu.
+	sysOpenMu   sync.Mutex
+	sysOpenJobs map[string]bool
+	// openSystemAppFn / revealInFinderFn are the OS-open hooks
+	// for the async system-open path. Nil in production; tests
+	// inject fakes.
+	openSystemAppFn  func(path string) error
+	revealInFinderFn func(path string) error
 	// fp is the File Provider runtime (v0.73.0): fpapi server
 	// + change feed, built lazily by fpRuntime(). Guarded by
 	// fpMu. With the resident helper (2026-12-18) the runtime

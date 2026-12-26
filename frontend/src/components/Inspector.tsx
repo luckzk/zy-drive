@@ -21,6 +21,7 @@ import { FileTypeIcon, IconClose } from './icons'
 import StarButton from './StarButton'
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import PreviewPane from './PreviewPane'
+import type { ToastFn } from './Toasts'
 
 export default function Inspector({
   node,
@@ -56,7 +57,7 @@ export default function Inspector({
   autoLoadVersions?: boolean
   onVersionsAutoLoaded?: () => void
   onChanged?: () => void
-  onToast?: (message: string) => void
+  onToast?: ToastFn
   // v0.14.0: open the fullscreen overlay for this file. Files
   // only — folders have no preview.
   onFullscreen?: () => void

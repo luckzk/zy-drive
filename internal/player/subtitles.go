@@ -39,11 +39,12 @@ func isVideoFile(name string) bool {
 	return videoExts[strings.ToLower(path.Ext(name))]
 }
 
-// subtitleCandidates returns the sidecar subtitle entries for
+// SubtitleCandidates returns the sidecar subtitle entries for
 // one video, from a directory listing: same stem as the video,
 // subtitle extension, under the size cap. Directories never
-// match.
-func subtitleCandidates(videoName string, entries []DirEntry) []DirEntry {
+// match. Exported so the external-player handoff (Infuse sub=)
+// uses the exact same rule as the built-in player.
+func SubtitleCandidates(videoName string, entries []DirEntry) []DirEntry {
 	stem := strings.TrimSuffix(videoName, path.Ext(videoName))
 	var out []DirEntry
 	for _, e := range entries {
@@ -80,7 +81,7 @@ func (s *Service) loadSubtitles(ctx context.Context, mountID, dirRef, videoName 
 		s.logf("player: 字幕列表失败 %s: %v", dirRef, err)
 		return
 	}
-	for _, sub := range subtitleCandidates(videoName, entries) {
+	for _, sub := range SubtitleCandidates(videoName, entries) {
 		if !s.sameGen(gen) {
 			return
 		}

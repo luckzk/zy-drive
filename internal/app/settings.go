@@ -92,6 +92,15 @@ type Settings struct {
 	// playback, not the running one (the flag is baked into
 	// the per-session command line; see player.spawnArgs).
 	PlayerReplayGain string `json:"playerReplayGain"`
+	// DefaultPlayer is the video double-click / "打开" target:
+	// "" = the built-in mpv player (the default, unchanged
+	// behaviour), otherwise an external player ID
+	// (movist-pro / infuse / iina / vlc / quicktime, see
+	// external_player.go). Stored as "player.default". A
+	// default whose player is not installed, or that cannot
+	// play the format (QuickTime + mkv), falls back to the
+	// built-in player with a Toast — never a silent failure.
+	DefaultPlayer string `json:"defaultPlayer"`
 }
 
 // DefaultSettings is what a fresh install (or a missing key) gets.
@@ -117,6 +126,7 @@ func DefaultSettings() Settings {
 		MpvPath:                  "",
 		PlayerBuiltinOSC:         false,
 		PlayerReplayGain:         "track",
+		DefaultPlayer:            "",
 	}
 }
 
@@ -223,6 +233,9 @@ func (a *App) GetSettings() (Settings, error) {
 			s.PlayerReplayGain = v
 		}
 	}
+	if v, ok := a.getSetting("player.default"); ok && validDefaultPlayer(v) {
+		s.DefaultPlayer = v
+	}
 	return s, nil
 }
 
@@ -262,6 +275,9 @@ func (a *App) SaveSettings(s Settings) error {
 	case "track", "album", "off":
 	default:
 		return fmt.Errorf("app: 音量归一只能是“单曲”、“专辑”或“关”")
+	}
+	if !validDefaultPlayer(s.DefaultPlayer) {
+		return fmt.Errorf("app: 默认播放器不对，请重新选一次")
 	}
 	// A zero gate value (old clients, hand-built structs) is the
 	// default, not an error — same rule as the cache limits above.
@@ -360,6 +376,7 @@ func (a *App) SaveSettings(s Settings) error {
 		}(),
 		"player.mpv_path":   s.MpvPath,
 		"player.replaygain": s.PlayerReplayGain,
+		"player.default":    s.DefaultPlayer,
 		"player.builtin_osc": func() string {
 			if s.PlayerBuiltinOSC {
 				return "1"

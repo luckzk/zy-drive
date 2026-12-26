@@ -88,7 +88,7 @@ func TestVaultLocalRecordsSealedAndPlaceholder(t *testing.T) {
 		t.Fatalf("BrowseCached %+v, %v", cached, err)
 	}
 	// System-app open is a human refusal, never plaintext cache.
-	if _, err := a.OpenWithSystemApp(ctx, vmount, needle+".txt"); err == nil ||
+	if _, err := a.OpenWithSystemApp(ctx, vmount, needle+".txt", needle+".txt"); err == nil ||
 		!strings.Contains(err.Error(), "保险库文件不能用系统应用打开") {
 		t.Fatalf("OpenWithSystemApp vault err = %v", err)
 	}

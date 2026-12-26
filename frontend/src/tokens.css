@@ -767,6 +767,23 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .context-menu button:disabled { color: var(--ink-secondary); cursor: not-allowed; }
 .context-menu button:disabled:hover { background: none; }
 .context-menu .context-menu-sep { height: 1px; background: var(--border); margin: 4px 8px; }
+/* Hover submenu (用其他播放器打开): same card, opens beside the
+   parent item; .context-menu-flip opens it to the left near the
+   right edge. The 4px bridge keeps hover alive crossing the gap. */
+.context-menu-subwrap { position: relative; }
+.context-menu .context-menu-arrow { float: right; color: var(--ink-secondary); }
+.context-menu-sub {
+  display: none;
+  position: absolute; left: calc(100% + 2px); top: -4px;
+  min-width: 170px;
+}
+.context-menu-sub::before {
+  content: ''; position: absolute; left: -6px; top: 0; bottom: 0; width: 6px;
+}
+.context-menu-flip .context-menu-sub { left: auto; right: calc(100% + 2px); }
+.context-menu-flip .context-menu-sub::before { left: auto; right: -6px; }
+.context-menu-subwrap:hover .context-menu-sub,
+.context-menu-subwrap:focus-within .context-menu-sub { display: block; }
 
 /* ---- 文件表 ---- */
 .file-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
@@ -929,6 +946,17 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    reason stays until the user closes it. Dark theme keeps the light
    pill, only the icon red deepens. */
 .toast-error { border-left: 4px solid var(--danger); }
+/* Loading toast spinner (system-open download / external
+   player launch): a small ring in the toast's own ink colour,
+   same spin keyframes as the player-starting pill. */
+.toast-spinner {
+  flex-shrink: 0; width: 14px; height: 14px; margin-top: 1px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: currentColor;
+  animation: spin 0.8s linear infinite;
+}
+[data-theme='dark'] .toast-spinner { border-color: rgba(13, 19, 15, 0.25); border-top-color: currentColor; }
 .toast-error .toast-icon { color: #f87171; flex-shrink: 0; display: inline-flex; margin-top: 1px; }
 [data-theme='dark'] .toast { background: #e8f2eb; color: #0d130f; }
 [data-theme='dark'] .toast .toast-close { color: #0d130f; }

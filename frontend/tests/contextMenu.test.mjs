@@ -311,3 +311,54 @@ test('v0.72.10: not-downloadable single file gets disabled download with hint', 
   const dlMulti = multi.find((it) => it !== 'sep' && it.label === '下载')
   assert.notEqual(dlMulti.disabled, true)
 })
+
+test('external players: submenu lists installed players, QuickTime gated by format', () => {
+  const players = [
+    { id: 'movist-pro', name: 'Movist Pro' },
+    { id: 'infuse', name: 'Infuse' },
+    { id: 'quicktime', name: 'QuickTime Player' },
+  ]
+  const picked = []
+  const mkv = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
+    canPlayInPlayer: true,
+    externalPlayers: players,
+    actions: { ...actions, openExternal: (id) => picked.push(id) },
+  })
+  const sub = mkv.find((it) => it !== 'sep' && it.label === '用其他播放器打开')
+  assert.ok(sub, 'menu lacks 用其他播放器打开')
+  assert.deepEqual(sub.children.map((c) => c.label), ['Movist Pro', 'Infuse'])
+  sub.children[1].onClick()
+  assert.deepEqual(picked, ['infuse'])
+  const mov = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.mov', isDir: false }],
+    canPlayInPlayer: true,
+    externalPlayers: players,
+    actions: { ...actions, openExternal: noop },
+  })
+  const subMov = mov.find((it) => it !== 'sep' && it.label === '用其他播放器打开')
+  assert.deepEqual(subMov.children.map((c) => c.label), ['Movist Pro', 'Infuse', 'QuickTime Player'])
+})
+
+test('external players: no submenu for vault files or when none installed', () => {
+  const players = [{ id: 'infuse', name: 'Infuse' }]
+  const vault = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
+    canPlayInPlayer: true,
+    canSystemOpen: false,
+    externalPlayers: players,
+    actions: { ...actions, openExternal: noop },
+  })
+  assert.ok(!labels(vault).includes('用其他播放器打开'))
+  const none = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
+    canPlayInPlayer: true,
+    externalPlayers: [],
+    actions: { ...actions, openExternal: noop },
+  })
+  assert.ok(!labels(none).includes('用其他播放器打开'))
+})
