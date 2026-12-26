@@ -24,7 +24,7 @@ import (
 //     OpenRead. Text/Markdown go through PreviewText instead (the
 //     frontend renders them; nothing is downloaded to disk).
 //   - System-app open (Office, PSD, anything the webview cannot
-//     render): OpenWithSystemApp downloads to the preview cache
+//     render): OpenWithApp downloads to the preview cache
 //     (preview_cache.go) and opens the copy with the OS default
 //     app — macOS prefers Quick Look. See preview_open.go.
 //

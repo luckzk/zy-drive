@@ -26,11 +26,12 @@ type shellResult struct {
 	On      *bool                `json:"on"`
 	Error   string               `json:"error"`
 	Domains []app.FPSystemDomain `json:"domains"`
+	Apps    []app.OpenWithApp    `json:"apps"`
 }
 
 type shellRequest struct {
 	ID   string `json:"id"`
-	Kind string `json:"kind"` // pick-files | pick-folders | login-get | login-set | fp-domain
+	Kind string `json:"kind"` // pick-files | pick-folders | login-get | login-set | fp-domain | open-with-apps
 	On   bool   `json:"on,omitempty"`
 	// fp-domain payload: the shell main process performs the
 	// NSFileProviderManager operation (core is a Helpers/
@@ -38,6 +39,9 @@ type shellRequest struct {
 	Cmd         string `json:"cmd,omitempty"`
 	DomainID    string `json:"domainID,omitempty"`
 	DisplayName string `json:"displayName,omitempty"`
+	// open-with-apps payload: the file name whose type the
+	// shell asks LaunchServices about.
+	FileName string `json:"fileName,omitempty"`
 }
 
 // RequestShell sends one shell:* request and waits for the
@@ -91,7 +95,7 @@ func (s *Server) requestShell(ctx context.Context, req shellRequest) (shellResul
 	}
 	s.broadcast(sseEvent{name: "shell:" + kind, data: req})
 	timeout := 5 * time.Minute // a human is looking at a panel
-	if kind == "login-get" || kind == "login-set" {
+	if kind == "login-get" || kind == "login-set" || kind == "open-with-apps" {
 		timeout = 15 * time.Second
 	}
 	if kind == "fp-domain" {
@@ -190,4 +194,15 @@ func (s *Server) FPDomainHook(ctx context.Context, cmd, domainID, displayName st
 		return nil, err
 	}
 	return r.Domains, nil
+}
+
+// OpenWithAppsHook adapts requestShell to
+// app.SetOpenWithAppsHook: the shell asks LaunchServices
+// (NSWorkspace) which apps can open the file's type.
+func (s *Server) OpenWithAppsHook(ctx context.Context, fileName string) ([]app.OpenWithApp, error) {
+	r, err := s.requestShell(ctx, shellRequest{Kind: "open-with-apps", FileName: fileName})
+	if err != nil {
+		return nil, err
+	}
+	return r.Apps, nil
 }

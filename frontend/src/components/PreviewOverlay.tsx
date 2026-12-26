@@ -10,7 +10,7 @@
 // base curve cubic-bezier(0.22,1,0.36,1), transform/opacity only.
 //
 // Shell owns: navigation, keyboard, focus trap, toolbar state,
-// download / system-open. Viewers (PreviewViewers) own only
+// download / open-with-app. Viewers (PreviewViewers) own only
 // rendering. No share button here: sharing lives in the
 // Inspector details (v0.22.0 wired shareLink/revokeShare there);
 // the overlay stays a viewer. No comments, no Markup,
@@ -38,25 +38,27 @@ import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import { tierOf, usePreviewSource } from './previewShared'
 import { DesignCoverBig, stripExt, useAudioCover } from './musicShared'
 import type { ToastFn } from './Toasts'
-import { openInExternalPlayer, startSystemOpen } from '../lib/openActions'
+import { openInExternalPlayer, startReveal } from '../lib/openActions'
+import OpenWithButton from './OpenWithButton'
 import { decideVideoOpen } from '../lib/playerDefaults'
 import { isVaultMountId } from '../lib/vault'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { ImageViewer, MediaViewer, PdfViewer, SystemViewer, TextViewer, type PdfApi } from './PreviewViewers'
 import ZySelect from './ZySelect'
 
-// Failure panel: reason + Download + system-open (+ retry when
+// Failure panel: reason + Download + open-with-app (+ retry when
 // the failure was a fetch, not a broken file). Never a blank area.
 function PreviewFail({
   reason,
   onDownload,
-  onSystemOpen,
+  openWith,
   onRetry,
   busy,
 }: {
   reason: string
   onDownload: () => void
-  onSystemOpen: () => void
+  /** 用其他应用打开 button (absent for video / vault). */
+  openWith?: React.ReactNode
   onRetry?: () => void
   busy: boolean
 }) {
@@ -74,9 +76,7 @@ function PreviewFail({
         <button className="btn" disabled={busy} onClick={onDownload}>
           下载
         </button>
-        <button className="btn" disabled={busy} onClick={onSystemOpen}>
-          用系统应用打开
-        </button>
+        {openWith}
       </div>
     </div>
   )
@@ -207,7 +207,7 @@ export default function PreviewOverlay({
   const handleReveal = async () => {
     // Loading Toast at once; the download finishes in the
     // background and the same Toast reports the result.
-    await startSystemOpen(onToast, 'reveal', mount.id, node.ref, node.name)
+    await startReveal(onToast, mount.id, node.ref, node.name)
   }
 
   const handleDownload = async () => {
@@ -227,14 +227,6 @@ export default function PreviewOverlay({
       onToast?.(friendlyError(e), 'error')
     } finally {
       setBusy(false)
-    }
-  }
-
-  const handleSystemOpen = async () => {
-    const started = await startSystemOpen(onToast, 'open', mount.id, node.ref, node.name)
-    if (started) {
-      // v0.32.0 最近文件：亲手打开算一条（失败静默）。
-      void api.recordRecent(mount.id, node.ref, node.name, 'open', node.size, node.isDir).catch(() => {})
     }
   }
 
@@ -401,9 +393,9 @@ export default function PreviewOverlay({
 
   const failReason =
     tier === 'video-unplayable'
-      ? `浏览器打不开 .${node.name.split('.').pop() ?? ''} 这种格式，点播放用外部播放器打开，或用系统应用打开。`
+      ? `浏览器打不开 .${node.name.split('.').pop() ?? ''} 这种格式，点播放用外部播放器打开。`
       : tier === 'system'
-        ? '应用内预览不了这种格式：先下载到本地预览缓存，再用系统默认应用打开。'
+        ? '应用内预览不了这种格式：点「用其他应用打开」选个应用，先下载到本地预览缓存再打开。'
         : tier === 'image'
           ? '这张图片在应用内打不开（文件可能已损坏）。'
           : tier === 'video'
@@ -423,7 +415,7 @@ export default function PreviewOverlay({
     >
       {playerStarting && <PlayerStartingPill />}
       {/* Top bar: info toggle left, filename centered (ellipsis),
-          download / system-open / close right. No share button —
+          download / open-with-app / close right. No share button —
           there is no Share wiring behind it (provider-todo §0.2). */}
       <div className="preview-topbar">
         <button
@@ -458,17 +450,18 @@ export default function PreviewOverlay({
             {playerStarting ? <span className="player-starting-spinner" aria-hidden="true" /> : <IconPlay size={18} />}
           </button>
         )}
-        {!isVaultMountId(mount.id) && (
-          <button
-            type="button"
-            className="preview-icon-btn"
-            aria-label="用系统应用打开"
-            title="用系统应用打开"
+        {!isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' && (
+          <OpenWithButton
+            mountID={mount.id}
+            nodeRef={node.ref}
+            name={node.name}
+            size={node.size}
+            onToast={onToast}
+            variant="icon"
             disabled={busy}
-            onClick={() => void handleSystemOpen()}
           >
             <IconOpenExternal size={18} />
-          </button>
+          </OpenWithButton>
         )}
         <button type="button" className="preview-icon-btn" aria-label="关闭预览" title="关闭 (Esc)" onClick={requestClose}>
           <IconXLine size={18} />
@@ -502,7 +495,11 @@ export default function PreviewOverlay({
             <PreviewFail
               reason={source.error}
               onDownload={() => void handleDownload()}
-              onSystemOpen={() => void handleSystemOpen()}
+              openWith={
+                !isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
+                  <OpenWithButton mountID={mount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
+                ) : undefined
+              }
               onRetry={() => setRetry((r) => r + 1)}
               busy={busy}
             />
@@ -511,7 +508,11 @@ export default function PreviewOverlay({
             <PreviewFail
               reason={failReason}
               onDownload={() => void handleDownload()}
-              onSystemOpen={() => void handleSystemOpen()}
+              openWith={
+                !isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
+                  <OpenWithButton mountID={mount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
+                ) : undefined
+              }
               busy={busy}
             />
           )}
@@ -586,7 +587,11 @@ export default function PreviewOverlay({
               node={node}
               reason={failReason}
               onDownload={() => void handleDownload()}
-              onSystemOpen={() => void handleSystemOpen()}
+              openWith={
+                !isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
+                  <OpenWithButton mountID={mount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
+                ) : undefined
+              }
               onReveal={() => void handleReveal()}
               busy={busy}
             />

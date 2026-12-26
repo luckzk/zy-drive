@@ -1456,6 +1456,13 @@ export interface OAuthTokens {
   refreshToken?: string;
 }
 
+export interface OpenWithApp {
+  name: string;
+  /** "" = the OS default app */
+  path: string;
+  isDefault: boolean;
+}
+
 /**
  * Plan is the full, user-confirmable result of scan+compare. Mirror and
  * bidirectional plans may contain deletions; they must be confirmed by
@@ -2399,7 +2406,7 @@ export interface SystemInfo {
 }
 
 /**
- * SystemOpenResult is the immediate return of OpenWithSystemApp
+ * SystemOpenResult is the immediate return of OpenWithApp
  * / RevealInFinder: the background download has started (or was
  * already running). Completion arrives as an event.
  */
@@ -3106,6 +3113,12 @@ export const DesktopService = {
   listJobRuns: bind<[string], RunResponse[]>("DesktopService.ListJobRuns", (jobID: string) => [jobID]),
   /** ListMounts returns mounts for the sidebar. */
   listMounts: bind<[], (Mount | null)[]>("DesktopService.ListMounts", () => []),
+  /**
+   * ListOpenWithApps returns the apps that can open a file with
+   * this name (default first, ZyDrive excluded) for the
+   * "用其他应用打开" submenu. Empty = the OS knows no app.
+   */
+  listOpenWithApps: bind<[string], OpenWithApp[]>("DesktopService.ListOpenWithApps", (fileName: string) => [fileName]),
   /** ListProxies returns the saved per-mount proxy list (v0.18.0). */
   listProxies: bind<[], ProxyEntry[]>("DesktopService.ListProxies", () => []),
   /**
@@ -3193,13 +3206,13 @@ export const DesktopService = {
    */
   openInExternalPlayer: bind<[string, string, string, string], string>("DesktopService.OpenInExternalPlayer", (mountID: string, ref: string, dirRef: string, playerID: string) => [mountID, ref, dirRef, playerID]),
   /**
-   * OpenWithSystemApp starts the async download-to-preview-cache
-   * and opens the copy with the system default app when ready
-   * (macOS prefers Quick Look). It returns immediately; progress
-   * and completion arrive as system-open events. name is the
-   * display name for Toast wording.
+   * OpenWithApp starts the async download-to-preview-cache and
+   * opens the copy with the chosen app when ready (appPath "" =
+   * OS default). It returns immediately; progress and completion
+   * arrive as system-open events. name / appName are display
+   * names for Toast wording.
    */
-  openWithSystemApp: bind<[string, string, string], SystemOpenResult | null>("DesktopService.OpenWithSystemApp", (mountID: string, ref: string, name: string) => [mountID, ref, name]),
+  openWithApp: bind<[string, string, string, string, string], SystemOpenResult | null>("DesktopService.OpenWithApp", (mountID: string, ref: string, name: string, appPath: string, appName: string) => [mountID, ref, name, appPath, appName]),
   /**
    * PickFiles opens the system's file picker (native dialog via the
    * cmd/desktop hook) and returns the chosen absolute paths, or nil

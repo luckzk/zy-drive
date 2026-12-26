@@ -113,7 +113,7 @@ func previewCacheFilename(key, name string) string {
 // previewCache is one App's cache manager. All methods are safe
 // for concurrent use. Locking: mu is a RWMutex — a download
 // holds the read side plus its own per-file lock, so downloads
-// of different files run in parallel (one big "用系统应用打开"
+// of different files run in parallel (one big "用其他应用打开"
 // no longer blocks subtitle downloads or other files), while
 // clear/reconcile/trim take the write side and wait for
 // in-flight downloads instead of deleting under them. The
@@ -534,7 +534,7 @@ func (a *App) trimPreviewCacheBestEffort(pc *previewCache) {
 // download-progress callback, for the async system-open path.
 func (a *App) previewCacheEnsureProgress(ctx context.Context, mountID, ref string, onProgress func(done, total int64)) (string, error) {
 	if isVaultMountID(mountID) {
-		return "", fmt.Errorf("app: 保险库文件不能用系统应用打开，请用应用内预览，或先下载到本地再打开")
+		return "", fmt.Errorf("app: 保险库文件不能用其他应用打开，请用应用内预览，或先下载到本地再打开")
 	}
 	h, ok := a.Mount(mountID)
 	if !ok {
@@ -546,7 +546,7 @@ func (a *App) previewCacheEnsureProgress(ctx context.Context, mountID, ref strin
 		return "", fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
 	}
 	if st.IsDir {
-		return "", fmt.Errorf("app: 文件夹不能用系统应用打开")
+		return "", fmt.Errorf("app: 文件夹不能用其他应用打开")
 	}
 	pc, err := a.previewCacheManager()
 	if err != nil {

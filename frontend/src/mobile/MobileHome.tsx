@@ -616,7 +616,7 @@ function SettingsView() {
                 ? `预览缓存：${formatSize(cache.sizeBytes)}（${cache.fileCount} 个文件），上限 ${limitLabel(cache.limitMB)}。`
                 : '正在读取缓存占用…'}
             </div>
-            <div className="mhome-row-sub">用系统应用打开文件时下载下来的副本，云端有原件，清理不会丢东西。</div>
+            <div className="mhome-row-sub">用其他应用打开文件时下载下来的副本，云端有原件，清理不会丢东西。</div>
             <div className="mhome-seg" role="group" aria-label="缓存上限">
               {limits.map((mb) => (
                 <button

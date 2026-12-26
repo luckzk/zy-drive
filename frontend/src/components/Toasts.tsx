@@ -21,7 +21,7 @@ import { toastAutoDismisses, toastHoverPauses } from '../lib/toastTiming'
 export type ToastTone = 'ok' | 'error' | 'loading'
 
 /** The one Toast callback shape used across the app. key, when
- * given, identifies a long-running toast (system-open download,
+ * given, identifies a long-running toast (open-with download,
  * external-player launch): a later call with the same key
  * updates that toast in place instead of stacking a new one. */
 export type ToastFn = (message: string, tone?: ToastTone, action?: ToastAction, key?: string) => void

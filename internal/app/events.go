@@ -12,7 +12,7 @@ const (
 	EventTransferProgress EventType = "transfer.progress"
 	EventJobDone          EventType = "job.done"
 	EventJobFailed        EventType = "job.failed"
-	// Async "用系统应用打开" / "在 Finder 中显示" (preview_open.go):
+	// Async "用其他应用打开" / "在 Finder 中显示" (preview_open.go):
 	// the RPC returns at once, the download runs in the
 	// background, and these events carry the human sentence for
 	// the Toast. JobID is the dedupe key (action+mount+ref) so

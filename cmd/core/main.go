@@ -208,6 +208,7 @@ func main() {
 		}()
 		defer application.ShutdownFileProvider()
 	}
+	application.SetOpenWithAppsHook(coreSrv.OpenWithAppsHook)
 	application.SetPickFilesHook(coreSrv.PickFilesHook)
 	application.SetPickFoldersHook(coreSrv.PickFoldersHook)
 	loginGet, loginSet := coreSrv.LoginHooks()

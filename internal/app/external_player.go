@@ -26,7 +26,7 @@ import (
 // streaming link the built-in mpv player uses. The player pulls
 // bytes on demand (seek = a new Range request), so nothing is
 // downloaded whole first — unlike the Finder mount (File
-// Provider materialises the whole file) and "用系统应用打开"
+// Provider materialises the whole file) and "用其他应用打开"
 // (downloads to the preview cache).
 //
 // Per-player handoff:

@@ -87,10 +87,10 @@ func TestVaultLocalRecordsSealedAndPlaceholder(t *testing.T) {
 	if err != nil || len(cached) != 2 {
 		t.Fatalf("BrowseCached %+v, %v", cached, err)
 	}
-	// System-app open is a human refusal, never plaintext cache.
-	if _, err := a.OpenWithSystemApp(ctx, vmount, needle+".txt", needle+".txt"); err == nil ||
-		!strings.Contains(err.Error(), "保险库文件不能用系统应用打开") {
-		t.Fatalf("OpenWithSystemApp vault err = %v", err)
+	// Open-with-app is a human refusal, never plaintext cache.
+	if _, err := a.OpenWithApp(ctx, vmount, needle+".txt", needle+".txt", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "保险库文件不能用其他应用打开") {
+		t.Fatalf("OpenWithApp vault err = %v", err)
 	}
 
 	// Lock: placeholders only, no name/path anywhere.

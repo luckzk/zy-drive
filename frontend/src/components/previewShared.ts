@@ -134,7 +134,7 @@ export async function highlightCode(code: string, ext: string): Promise<string> 
 // else the zydrive-preview:// proxy); text/markdown through
 // previewText (head, at most 512 KiB — the backend truncates).
 // system / video-unplayable never fetch: there is nothing to
-// render, only the download / system-open buttons.
+// render, only the download / open-with buttons.
 export type PreviewSource =
   | { status: 'loading' }
   | { status: 'idle' }

@@ -104,13 +104,20 @@ func (s *DesktopService) AudioCover(ctx context.Context, mountID, ref string) (*
 	return s.app.AudioCover(ctx, mountID, ref)
 }
 
-// OpenWithSystemApp starts the async download-to-preview-cache
-// and opens the copy with the system default app when ready
-// (macOS prefers Quick Look). It returns immediately; progress
-// and completion arrive as system-open events. name is the
-// display name for Toast wording.
-func (s *DesktopService) OpenWithSystemApp(ctx context.Context, mountID, ref, name string) (*SystemOpenResult, error) {
-	return s.app.OpenWithSystemApp(ctx, mountID, ref, name)
+// ListOpenWithApps returns the apps that can open a file with
+// this name (default first, ZyDrive excluded) for the
+// "用其他应用打开" submenu. Empty = the OS knows no app.
+func (s *DesktopService) ListOpenWithApps(ctx context.Context, fileName string) ([]OpenWithApp, error) {
+	return s.app.ListOpenWithApps(ctx, fileName)
+}
+
+// OpenWithApp starts the async download-to-preview-cache and
+// opens the copy with the chosen app when ready (appPath "" =
+// OS default). It returns immediately; progress and completion
+// arrive as system-open events. name / appName are display
+// names for Toast wording.
+func (s *DesktopService) OpenWithApp(ctx context.Context, mountID, ref, name, appPath, appName string) (*SystemOpenResult, error) {
+	return s.app.OpenWithApp(ctx, mountID, ref, name, appPath, appName)
 }
 
 // RevealInFinder is the same async download, then shows the

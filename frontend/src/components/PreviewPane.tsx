@@ -13,10 +13,11 @@
 //     right here in the webview. Audio is NOT in this tier since
 //     v0.62.0 (M1): it plays in the built-in music session, never
 //     in a webview <audio> element.
-//   - System-app open: everything else (Office, PSD, formats the
-//     browser cannot render). Downloads to the preview cache first,
-//     then opens with the OS default app (macOS prefers Quick
-//     Look); plus a "在 Finder 中显示" entry.
+//   - Open-with-app: everything else (Office, PSD, formats the
+//     browser cannot render). Pick an app from the OS list
+//     (default first); the file downloads to the preview cache
+//     first, then opens in that app. Plus a "在 Finder 中显示"
+//     entry. Video never gets it — external players stream it.
 // Tier is decided by extension, like the backend's previewMime
 // table. A video format browsers cannot play (mkv, avi, …) is
 // honestly tier 2 with the reason stated — never a broken player.
@@ -30,7 +31,8 @@ import { usePlayerStarting } from './PlayerStarting'
 import { Skeleton } from './motion'
 import { isVaultMountId } from '../lib/vault'
 import type { ToastFn } from './Toasts'
-import { startSystemOpen } from '../lib/openActions'
+import { startReveal } from '../lib/openActions'
+import OpenWithButton from './OpenWithButton'
 
 // revealLabel is the OS-appropriate wording for "show in the
 // system file manager": the desktop runs on the user's machine,
@@ -55,7 +57,7 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
   const { starting: playerStarting, run: runPlayerStart } = usePlayerStarting(() =>
     onToast?.('播放器启动超时，请再试一次；如果一直这样，检查 mpv 是否能正常打开。', 'error'),
   )
-  // System-open / reveal failures surface here (the preview
+  // Open-with / reveal failures surface here (the preview
   // source itself is fine — the file just wouldn't open).
   const [openError, setOpenError] = useState<string | null>(null)
   // Markdown is rendered by marked + DOMPurify (shared with the
@@ -80,15 +82,11 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
     setMediaFailed(false)
   }, [node.ref])
 
-  // Async system-open with a spinning loading Toast from the
+  // Async reveal with a spinning loading Toast from the
   // click; progress/done/failed update that same Toast. No
   // inline error box under the preview any more.
-  const openSystem = async () => {
-    await startSystemOpen(onToast, 'open', mountID, node.ref, node.name)
-  }
-
   const reveal = async () => {
-    await startSystemOpen(onToast, 'reveal', mountID, node.ref, node.name)
+    await startReveal(onToast, mountID, node.ref, node.name)
   }
 
   // v0.62.0 (M1): the Inspector glance plays audio in the music
@@ -109,13 +107,14 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
     })
   }
 
+  const isVideo = tier === 'video' || tier === 'video-unplayable'
   const systemButtons = isVaultMountId(mountID) ? (
-    <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>保险库文件不能用系统应用打开，请用应用内预览，或先下载到本地再打开。</p>
+    <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>保险库文件不能用其他应用打开，请用应用内预览，或先下载到本地再打开。</p>
   ) : (
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-      <button className="btn btn-sm" onClick={() => void openSystem()}>
-        用系统应用打开
-      </button>
+      {!isVideo && (
+        <OpenWithButton mountID={mountID} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} variant="btn-sm" />
+      )}
       <button className="btn btn-sm" onClick={() => void reveal()}>
         {revealLabel()}
       </button>
@@ -227,7 +226,7 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
           {tier === 'video-unplayable' && (
             <>
               <p className="muted">
-                浏览器打不开 .{extOf(node.name)} 这种格式（{formatSize(node.size)}），请用系统应用打开。
+                浏览器打不开 .{extOf(node.name)} 这种格式（{formatSize(node.size)}），请右键用其他播放器打开。
               </p>
               {systemButtons}
             </>
@@ -235,7 +234,7 @@ export default function PreviewPane({ mountID, node, dirRef, onToast }: { mountI
           {tier === 'system' && (
             <>
               <p className="muted">
-                应用内预览不了这种格式（{formatSize(node.size)}）：先下载到本地预览缓存，再用系统默认应用打开。
+                应用内预览不了这种格式（{formatSize(node.size)}）：点「用其他应用打开」选个应用，先下载到本地预览缓存再打开。
               </p>
               {systemButtons}
             </>

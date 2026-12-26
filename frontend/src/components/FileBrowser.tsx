@@ -28,11 +28,11 @@ import PreviewOverlay from './PreviewOverlay'
 import ContinueWatching from './ContinueWatching'
 import ResumePrompt from './ResumePrompt'
 import type { ToastFn } from './Toasts'
-import { openInExternalPlayer, startSystemOpen } from '../lib/openActions'
+import { openInExternalPlayer, startOpenWithApp, startReveal } from '../lib/openActions'
 import { decideVideoOpen } from '../lib/playerDefaults'
 import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
-import { buildFileContextMenuItems } from '../lib/contextMenu'
+import { buildFileContextMenuItems, type OpenWithMenuApp } from '../lib/contextMenu'
 import { validateName } from '../lib/nameRules'
 import { isVaultMountId } from '../lib/vault'
 import UploadTargetDialog from './UploadTargetDialog'
@@ -569,6 +569,11 @@ export default function FileBrowser({
   const [transferRefs, setTransferRefs] = useState<string[]>([])
   // 右键菜单（v0.10.0）：菜单坐标 + 作用的目标（已选集合或单行）。
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; nodes: Node[] } | null>(null)
+  // 用其他应用打开 submenu apps for the current right-click
+  // target (null = still looking up). Cached per extension so
+  // repeat right-clicks on the same type answer at once.
+  const [openWithApps, setOpenWithApps] = useState<OpenWithMenuApp[] | null>(null)
+  const openWithCache = useRef<Map<string, OpenWithMenuApp[]>>(new Map())
   // v0.69.0: GPG 解密下载对话框的目标文件（右键菜单打开）。
   const [decryptTargets, setDecryptTargets] = useState<Node[] | null>(null)
   // v0.72.19: 图床直链弹窗（OneDrive 试点）：目标图片 + 生成结果。
@@ -745,6 +750,28 @@ export default function FileBrowser({
       setSelected(n)
     }
     setCtxMenu({ x: e.clientX, y: e.clientY, nodes: targets })
+    // Non-video single file: look up the apps that can open
+    // its type for the 用其他应用打开 submenu. The menu shows
+    // a 正在查找 disabled entry until this lands, then
+    // re-renders in place.
+    const single = targets.length === 1 ? targets[0] : null
+    if (single && !single.isDir && !isVideoNode(single) && !isVaultMountId(mount.id)) {
+      const ext = single.name.split('.').pop()?.toLowerCase() ?? ''
+      const cached = openWithCache.current.get(ext)
+      if (cached) {
+        setOpenWithApps(cached)
+      } else {
+        setOpenWithApps(null)
+        const forName = single.name
+        void api
+          .listOpenWithApps(forName)
+          .then((apps) => {
+            openWithCache.current.set(ext, apps)
+            setOpenWithApps(apps)
+          })
+          .catch(() => setOpenWithApps([]))
+      }
+    }
   }
 
   // 菜单项按 Caps 显隐（domain/caps.go 的规则：不支持的能力
@@ -788,7 +815,9 @@ export default function FileBrowser({
       canPlayExternal,
       canPlayAudio,
       canTransferToPersonal,
-      canSystemOpen: !isVaultMountId(mount.id),
+      canOpenWithApp: !isVaultMountId(mount.id),
+      isVideo: isVideoSingle,
+      openWithApps,
       canImageHost: !!mount.caps.supportsImageHost && !!single && !single.isDir && tierOf(single) === 'image',
       revealLabel: revealLabel(),
       externalPlayers: externalPlayers ?? [],
@@ -857,8 +886,8 @@ export default function FileBrowser({
         reveal: () => {
           if (single) void handleReveal(single)
         },
-        systemOpen: () => {
-          if (single) void handleSystemOpen(single)
+        openWithApp: (app) => {
+          if (single) void handleOpenWithApp(single, app)
         },
         details: () => {
           if (single) setSelected(single)
@@ -872,17 +901,17 @@ export default function FileBrowser({
     })
   }
 
-  // Async system-open: a spinning loading Toast appears the
+  // Async open-with: a spinning loading Toast appears the
   // moment of the click, progress updates it, and the done /
   // failed event turns it into the result line (App listener).
   // No inline red box at the list bottom any more (2026-12-26
   // user report: click -> nothing -> red box a minute later).
   const handleReveal = async (n: Node) => {
-    await startSystemOpen(onToast, 'reveal', mount.id, nodeKey(n), n.name)
+    await startReveal(onToast, mount.id, nodeKey(n), n.name)
   }
 
-  const handleSystemOpen = async (n: Node) => {
-    const started = await startSystemOpen(onToast, 'open', mount.id, nodeKey(n), n.name)
+  const handleOpenWithApp = async (n: Node, app: OpenWithMenuApp) => {
+    const started = await startOpenWithApp(onToast, mount.id, nodeKey(n), n.name, app)
     if (started) {
       // v0.32.0 最近文件：亲手打开算一条（失败静默，不打扰）。
       void api.recordRecent(mount.id, nodeKey(n), n.name, 'open', n.size, n.isDir).catch(() => {})
@@ -1358,8 +1387,8 @@ export default function FileBrowser({
   // A miss (stale local result, or a Drive file that is not at
   // the root) gives up silently — the user is already looking at
   // the right mount, and a toast here would cry wolf.
-  // v0.32.0: openFile 标记时选中后直接打开文件（可预览的开
-  // 全屏预览，其余走系统应用；文件夹则进入目录）。
+  // v0.32.0: openFile 标记时选中后直接打开文件（开全屏
+  // 预览，视频走外部播放器；文件夹则进入目录）。
   useEffect(() => {
     if (!pendingSelectRef || loading) return
     const hit = nodes.find((n) => nodeKey(n) === pendingSelectRef)
@@ -1373,11 +1402,13 @@ export default function FileBrowser({
           // Same readiness wait as double-click: deciding on
           // half-loaded state sent mkv to whole-file download.
           // No external default set -> preview overlay, except
-          // browser-unplayable formats keep the system-open
+          // browser-unplayable formats keep the open-with
           // route they had before external players existed.
           void openVideoWithDefault(hit)
         }
-        else if (tierOf(hit) === 'system') void handleSystemOpen(hit)
+        // System tier opens the overlay too: its 用其他应用
+        // 打开 button lets the user pick the app instead of
+        // silently downloading to the old default-app open.
         else openOverlay(hit)
       }
     }

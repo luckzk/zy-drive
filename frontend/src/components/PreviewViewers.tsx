@@ -223,7 +223,7 @@ export function MediaViewer({
 // navigation / zoom / fit-width are driven by the shell toolbar
 // through this imperative handle; the viewer reports the current
 // page/total/scale back for the toolbar display. Load failure
-// reports upward — the shell shows Download + system-open.
+// reports upward — the shell shows Download + open-with-app.
 export interface PdfApi {
   prevPage: () => void
   nextPage: () => void
@@ -460,7 +460,7 @@ export function TextViewer({
 
 // ---------------------------------------------------------------- system
 // Formats the app cannot render in-house: file icon + size +
-// reason, then Download + system-open. Never a blank area, never
+// reason, then Download + open-with-app. Never a blank area, never
 // a broken player pretending to work.
 // v0.53.0: third button "在 Finder 中显示" — the same reveal
 // entry PreviewPane's systemButtons has (revealLabel + the
@@ -469,14 +469,15 @@ export function SystemViewer({
   node,
   reason,
   onDownload,
-  onSystemOpen,
+  openWith,
   onReveal,
   busy,
 }: {
   node: Node
   reason: string
   onDownload: () => void
-  onSystemOpen: () => void
+  /** 用其他应用打开 button (absent for video / vault). */
+  openWith?: React.ReactNode
   onReveal?: () => void
   busy: boolean
 }) {
@@ -491,9 +492,7 @@ export function SystemViewer({
         <button className="btn-primary" disabled={busy} onClick={onDownload}>
           下载
         </button>
-        <button className="btn" disabled={busy} onClick={onSystemOpen}>
-          用系统应用打开
-        </button>
+        {openWith}
         {onReveal && (
           <button className="btn" disabled={busy} onClick={onReveal}>
             {revealLabel()}

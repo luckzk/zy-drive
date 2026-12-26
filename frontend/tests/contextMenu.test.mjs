@@ -23,7 +23,7 @@ const actions = {
   toggleFavorite: noop,
   remove: noop,
   reveal: noop,
-  systemOpen: noop,
+  openWithApp: noop,
   details: noop,
   versions: noop,
 }
@@ -264,18 +264,69 @@ test('GPG: no encrypted file, no 解密下载 item', () => {
   assert.ok(!labels(items).includes('解密下载'))
 })
 
-test('vault file: system-open items disabled with reason (v0.71.0)', () => {
+test('vault file: open-with items disabled with reason (v0.71.0)', () => {
   const items = buildFileContextMenuItems({
     ...base,
-    canSystemOpen: false,
+    canOpenWithApp: false,
     targets: [{ ref: 'a.txt', name: 'a.txt', isDir: false }],
   })
-  const sys = items.find((it) => it !== 'sep' && it.label === '用系统应用打开')
-  assert.ok(sys, 'menu lacks 用系统应用打开')
+  const sys = items.find((it) => it !== 'sep' && it.label === '用其他应用打开')
+  assert.ok(sys, 'menu lacks 用其他应用打开')
   assert.equal(sys.disabled, true)
   assert.match(sys.hint, /保险库/)
   const reveal = items.find((it) => it !== 'sep' && it.label === '在 Finder 中显示')
   assert.equal(reveal.disabled, true)
+})
+
+test('open-with: document gets app submenu, default marked, pick fires', () => {
+  const picked = []
+  const apps = [
+    { name: 'Pages', path: '/Applications/Pages.app', isDefault: true },
+    { name: 'Word', path: '/Applications/Word.app', isDefault: false },
+  ]
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'a.docx', isDir: false }],
+    openWithApps: apps,
+    actions: { ...actions, openWithApp: (app) => picked.push(app.name) },
+  })
+  const sub = items.find((it) => it !== 'sep' && it.label === '用其他应用打开')
+  assert.ok(sub, 'menu lacks 用其他应用打开')
+  assert.deepEqual(sub.children.map((c) => c.label), ['Pages（默认）', 'Word'])
+  sub.children[1].onClick()
+  assert.deepEqual(picked, ['Word'])
+  assert.ok(!labels(items).includes('用系统应用打开'))
+})
+
+test('open-with: video never gets the app submenu (player submenu instead)', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
+    canPlayExternal: true,
+    isVideo: true,
+    externalPlayers: [{ id: 'infuse', name: 'Infuse' }],
+    openWithApps: [{ name: 'VLC', path: '/Applications/VLC.app', isDefault: true }],
+    actions: { ...actions, openExternal: noop },
+  })
+  assert.ok(labels(items).includes('用其他播放器打开'))
+  assert.ok(!labels(items).includes('用其他应用打开'))
+})
+
+test('open-with: loading and no-app states are disabled items, not missing', () => {
+  const loading = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'a.docx', isDir: false }],
+    openWithApps: null,
+  })
+  const l = loading.find((it) => it !== 'sep' && it.label === '用其他应用打开')
+  assert.ok(l && l.disabled && /正在查找/.test(l.hint))
+  const none = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'a.xyz', isDir: false }],
+    openWithApps: [],
+  })
+  const n = none.find((it) => it !== 'sep' && it.label === '用其他应用打开')
+  assert.ok(n && n.disabled && /没有找到/.test(n.hint))
 })
 
 test('v0.72.10: web open item appears only with label + action', () => {
@@ -348,7 +399,7 @@ test('external players: no submenu for vault files or when none installed', () =
     ...base,
     targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
     canPlayInPlayer: true,
-    canSystemOpen: false,
+    canOpenWithApp: false,
     externalPlayers: players,
     actions: { ...actions, openExternal: noop },
   })
@@ -416,7 +467,7 @@ test('builtin entry hidden for normal video, kept for vault video', () => {
     targets: [{ ref: 'id1', name: 'movie.mkv', isDir: false }],
     canPlayInPlayer: true,
     canPlayExternal: false,
-    canSystemOpen: false,
+    canOpenWithApp: false,
     externalPlayers: [{ id: 'infuse', name: 'Infuse' }],
     externalPlayersReady: true,
     actions: { ...actions, openExternal: noop },

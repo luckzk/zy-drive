@@ -30,7 +30,7 @@ export function CacheSection({
 }) {
   return (
     <section className="settings-card">
-    <SectionHead section="cache" title="缓存" desc="用系统应用打开文件时下载的副本缓存在本机。清理只清缓存副本，云端有原件，不会丢东西。" />
+    <SectionHead section="cache" title="缓存" desc="用其他应用打开文件时下载的副本缓存在本机。清理只清缓存副本，云端有原件，不会丢东西。" />
     {settingsLoading || !saved ? (
       <div style={{ display: 'grid', gap: 12 }} aria-label="正在加载缓存设置">
         <Skeleton height={36} width="60%" />
@@ -50,7 +50,7 @@ export function CacheSection({
         />
         <Row
           title="预览缓存上限"
-          desc="用系统应用打开文件时下载下来的副本；应用内直接预览不进缓存。超上限时按最后访问时间淘汰最久没用的文件；最近 5 分钟内打开过的文件不会被淘汰。改小上限保存后立即裁剪。"
+          desc="用其他应用打开文件时下载下来的副本；应用内直接预览不进缓存。超上限时按最后访问时间淘汰最久没用的文件；最近 5 分钟内打开过的文件不会被淘汰。改小上限保存后立即裁剪。"
           control={
             <Segmented
               ariaLabel="预览缓存上限"

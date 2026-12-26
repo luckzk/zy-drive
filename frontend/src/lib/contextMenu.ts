@@ -31,6 +31,15 @@ export interface FileMenuTarget {
   notDownloadable?: boolean
 }
 
+/** One app in the 用其他应用打开 submenu (mirrors the backend
+ * OpenWithApp; declared here so this builder stays loadable by
+ * the Node tests without the generated bindings). */
+export interface OpenWithMenuApp {
+  name: string
+  path: string
+  isDefault: boolean
+}
+
 /** One callback per menu action; the caller wires them to its own handlers. */
 export interface FileMenuActions {
   open: () => void
@@ -60,7 +69,9 @@ export interface FileMenuActions {
   toggleFavorite: () => void
   remove: () => void
   reveal: () => void
-  systemOpen: () => void
+  /** 用其他应用打开: open in the picked app (non-video files;
+      video uses openExternal's streaming submenu instead). */
+  openWithApp?: (app: OpenWithMenuApp) => void
   details: () => void
   versions: () => void
 }
@@ -83,9 +94,18 @@ export function buildFileContextMenuItems(opts: {
       with a sibling personal mount — "转存到个人云…" shows.
       Optional, defaults to false. */
   canTransferToPersonal?: boolean
-  /** v0.71.0: vault files cannot open in a system app (that
+  /** v0.71.0: vault files cannot open in another app (that
       would land plaintext on disk) — items show disabled. */
-  canSystemOpen?: boolean
+  canOpenWithApp?: boolean
+  /** Single target is a video file: it already has the
+      streaming 用其他播放器打开 submenu, so 用其他应用打开
+      never appears for it. */
+  isVideo?: boolean
+  /** Apps that can open the single target's type, default
+      first. null/undefined = still looking them up (the entry
+      shows disabled with a 正在查找 hint); [] = the OS knows
+      no app (disabled explanation, never a vanished entry). */
+  openWithApps?: OpenWithMenuApp[] | null
   /** v0.72.19: 单选图片且挂载支持图床直链（caps.supportsImageHost）。Optional, defaults to false. */
   canImageHost?: boolean
   /** v0.72.10: 「在 Google Drive 中打开」文案（调用方按厂商拼，
@@ -103,7 +123,7 @@ export function buildFileContextMenuItems(opts: {
   externalPlayersReady?: boolean
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayExternal, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, externalPlayers, externalPlayersReady, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayExternal, canPlayAudio, canTransferToPersonal, canOpenWithApp, isVideo, openWithApps, canImageHost, webOpenLabel, revealLabel, externalPlayers, externalPlayersReady, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -118,11 +138,11 @@ export function buildFileContextMenuItems(opts: {
       // link (no whole-file download). Only installed players
       // are listed; QuickTime only appears for mp4/mov/m4v (the
       // formats it can open); vault files never get the entry
-      // (canSystemOpen === false), same as system-open.
+      // (canOpenWithApp === false), same as open-with-app.
       const players = (externalPlayers ?? []).filter(
         (pl) => pl.id !== 'quicktime' || /\.(mp4|mov|m4v)$/i.test(single.name),
       )
-      if (canSystemOpen !== false && a.openExternal) {
+      if (canOpenWithApp !== false && a.openExternal) {
         if (externalPlayersReady === false) {
           items.push({ label: '用其他播放器打开', disabled: true, hint: '正在检测播放器…', onClick: () => {} })
         } else if (players.length > 0) {
@@ -193,12 +213,30 @@ export function buildFileContextMenuItems(opts: {
   }
   if (single && !single.isDir) {
     items.push('sep')
-    if (canSystemOpen === false) {
-      items.push({ label: revealLabel, disabled: true, hint: '保险库文件不能用系统应用打开', onClick: a.reveal })
-      items.push({ label: '用系统应用打开', disabled: true, hint: '保险库文件不能用系统应用打开', onClick: a.systemOpen })
+    if (canOpenWithApp === false) {
+      items.push({ label: revealLabel, disabled: true, hint: '保险库文件不能用其他应用打开', onClick: a.reveal })
+      items.push({ label: '用其他应用打开', disabled: true, hint: '保险库文件不能用其他应用打开', onClick: () => {} })
     } else {
       items.push({ label: revealLabel, onClick: a.reveal })
-      items.push({ label: '用系统应用打开', onClick: a.systemOpen })
+      // Video already has the streaming player submenu above;
+      // everything else picks from the apps the OS lists for
+      // its type (default first, marked 默认).
+      if (!isVideo && a.openWithApp) {
+        if (openWithApps == null) {
+          items.push({ label: '用其他应用打开', disabled: true, hint: '正在查找应用…', onClick: () => {} })
+        } else if (openWithApps.length === 0) {
+          items.push({ label: '用其他应用打开', disabled: true, hint: '没有找到能打开它的应用', onClick: () => {} })
+        } else {
+          items.push({
+            label: '用其他应用打开',
+            onClick: () => {},
+            children: openWithApps.map((app) => ({
+              label: app.isDefault ? `${app.name}（默认）` : app.name,
+              onClick: () => a.openWithApp?.(app),
+            })),
+          })
+        }
+      }
     }
   }
   if (single) {

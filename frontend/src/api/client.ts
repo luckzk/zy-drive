@@ -14,9 +14,9 @@ export { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExi
 import type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo } from '../lib/vault'
 
 export type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo }
-import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
+import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
 
-export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
+export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -351,17 +351,20 @@ export const api = {
   exportAgentTaskBundle: (agentID: string, jobID: string, passphrase: string) => DesktopService.exportAgentTaskBundle(agentID, jobID, passphrase),
   saveAgentToken: (agentID: string, token: string) => DesktopService.saveAgentToken(agentID, token),
   // V0.9.1 file preview: in-app URL / text head for the renderable
-  // tier, system-app open + reveal for the rest, cache info/clear
+  // tier, open-with-app + reveal for the rest, cache info/clear
   // for Settings → 缓存. previewURL/previewText return null only
   // when the backend returns nothing (a bug) — errors surface as
   // thrown errors, like every other call here.
   previewURL: async (mountID: string, ref: string) => nonNullOne(await DesktopService.previewURL(mountID, ref)),
   previewText: async (mountID: string, ref: string) => nonNullOne(await DesktopService.previewText(mountID, ref)),
-  // Async system-open: returns at once (started/already), the
-  // download + open finish in the background and report via
-  // system-open events -> the loading Toast updates in place.
-  openWithSystemApp: async (mountID: string, ref: string, name: string): Promise<SystemOpenResult> =>
-    nonNullOne(await DesktopService.openWithSystemApp(mountID, ref, name)),
+  // "用其他应用打开": apps that can open the file type (default
+  // first), then the async download + open in the chosen app —
+  // returns at once, progress/completion arrive as open-with
+  // events and update the loading Toast in place.
+  listOpenWithApps: async (fileName: string): Promise<OpenWithApp[]> =>
+    nonNull(await DesktopService.listOpenWithApps(fileName)),
+  openWithApp: async (mountID: string, ref: string, name: string, appPath: string, appName: string): Promise<SystemOpenResult> =>
+    nonNullOne(await DesktopService.openWithApp(mountID, ref, name, appPath, appName)),
   revealInFinder: async (mountID: string, ref: string, name: string): Promise<SystemOpenResult> =>
     nonNullOne(await DesktopService.revealInFinder(mountID, ref, name)),
   // External players (Movist Pro / Infuse / IINA / VLC /

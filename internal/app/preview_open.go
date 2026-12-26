@@ -12,17 +12,14 @@ import (
 	"time"
 )
 
-// preview_open.go — the "open with system app" tier of file
-// preview (v0.9.1). The file is first downloaded to the preview
-// cache (preview_cache.go — the cloud original is never touched,
-// the copy is read-only), then opened with the OS default app:
-//   - macOS: Quick Look first (`qlmanage -p`), because it previews
-//     without starting the full app; when Quick Look cannot open
-//     the format, fall back to `open` (the default app). Whether
-//     Quick Look can open it is probed with `qlmanage -t`
-//     (thumbnail generation, exit 0 = supported).
-//   - Windows: ShellExecute via `cmd /c start`.
-//   - Linux: `xdg-open`.
+// preview_open.go — the "用其他应用打开" / reveal tier of file
+// preview (v0.9.1; open-with-app list added 2026-12-26, replacing
+// the old default-app-only "用系统应用打开"). The file is first
+// downloaded to the preview cache (preview_cache.go — the cloud
+// original is never touched, the copy is read-only), then opened
+// with the app the user picked (`open -a <App>` on macOS, the OS
+// default when no app was picked; `cmd /c start` on Windows,
+// `xdg-open` on Linux — see open_with.go).
 // "在 Finder/资源管理器中显示" reveals the cached copy: macOS
 // `open -R` (selects the file), Windows `explorer /select,`
 // (selects it), Linux `xdg-open` on the parent folder (no
@@ -41,7 +38,7 @@ import (
 // transfers with pause/retry/resume semantics, and a preview
 // copy is none of those.
 
-// SystemOpenResult is the immediate return of OpenWithSystemApp
+// SystemOpenResult is the immediate return of OpenWithApp
 // / RevealInFinder: the background download has started (or was
 // already running). Completion arrives as an event.
 type SystemOpenResult struct {
@@ -50,18 +47,10 @@ type SystemOpenResult struct {
 	Name    string `json:"name"`
 }
 
-// OpenWithSystemApp starts downloading a file to the preview
-// cache (or reusing the cached copy) in the background and
-// opens it with the system default app when ready. name is the
-// display name for Toast wording (refs are IDs on some drives).
-func (a *App) OpenWithSystemApp(ctx context.Context, mountID, ref, name string) (*SystemOpenResult, error) {
-	return a.startSystemOpen("open", mountID, ref, name)
-}
-
-// RevealInFinder is OpenWithSystemApp's sibling: same async
+// RevealInFinder is OpenWithApp's sibling: same async
 // download, then shows the cached copy in the file manager.
 func (a *App) RevealInFinder(ctx context.Context, mountID, ref, name string) (*SystemOpenResult, error) {
-	return a.startSystemOpen("reveal", mountID, ref, name)
+	return a.startSystemOpen("reveal", mountID, ref, name, "", "")
 }
 
 // startSystemOpen validates synchronously (vault / unknown
@@ -69,9 +58,9 @@ func (a *App) RevealInFinder(ctx context.Context, mountID, ref, name string) (*S
 // download. The background context is detached from the RPC:
 // the fetch that started it returns immediately, and its
 // cancellation must not kill the download.
-func (a *App) startSystemOpen(action, mountID, ref, name string) (*SystemOpenResult, error) {
+func (a *App) startSystemOpen(action, mountID, ref, name, appPath, appName string) (*SystemOpenResult, error) {
 	if isVaultMountID(mountID) {
-		return nil, fmt.Errorf("app: 保险库文件不能用系统应用打开，请用应用内预览，或先下载到本地再打开")
+		return nil, fmt.Errorf("app: 保险库文件不能用其他应用打开，请用应用内预览，或先下载到本地再打开")
 	}
 	if _, ok := a.Mount(mountID); !ok {
 		return nil, errUnknownMount
@@ -84,6 +73,12 @@ func (a *App) startSystemOpen(action, mountID, ref, name string) (*SystemOpenRes
 	// before the RPC returns, and progress/done/failed events
 	// update that same Toast in place.
 	key := action + ":" + mountID + ":" + ref
+	if action == "openwith" {
+		// Same file, different app = a different job (the
+		// preview cache serialises the download itself); the
+		// frontend constructs the same key for its Toast.
+		key += ":" + appPath
+	}
 	a.sysOpenMu.Lock()
 	if a.sysOpenJobs == nil {
 		a.sysOpenJobs = map[string]bool{}
@@ -94,7 +89,7 @@ func (a *App) startSystemOpen(action, mountID, ref, name string) (*SystemOpenRes
 	}
 	a.sysOpenJobs[key] = true
 	a.sysOpenMu.Unlock()
-	go a.runSystemOpen(action, key, mountID, ref, name)
+	go a.runSystemOpen(action, key, mountID, ref, name, appPath, appName)
 	return &SystemOpenResult{Started: true, Already: false, Name: name}, nil
 }
 
@@ -102,7 +97,7 @@ func (a *App) startSystemOpen(action, mountID, ref, name string) (*SystemOpenRes
 // cache with throttled progress events, then open/reveal and
 // report done, or report the human failure. It always clears
 // the dedupe key, success or failure.
-func (a *App) runSystemOpen(action, key, mountID, ref, name string) {
+func (a *App) runSystemOpen(action, key, mountID, ref, name, appPath, appName string) {
 	defer func() {
 		a.sysOpenMu.Lock()
 		delete(a.sysOpenJobs, key)
@@ -144,18 +139,22 @@ func (a *App) runSystemOpen(action, key, mountID, ref, name string) {
 		})
 		return
 	}
-	openFn := a.openSystemAppFn
+	var openErr error
 	if action == "reveal" {
-		openFn = a.revealInFinderFn
-	}
-	if openFn == nil {
-		if action == "reveal" {
-			openFn = revealInFinder
-		} else {
-			openFn = openWithSystemApp
+		fn := a.revealInFinderFn
+		if fn == nil {
+			fn = revealInFinder
 		}
+		openErr = fn(path)
+	} else {
+		fn := a.openWithAppFn
+		if fn == nil {
+			fn = openWithAppFile
+		}
+		openErr = fn(path, appPath)
 	}
-	if err := openFn(path); err != nil {
+	if openErr != nil {
+		err := openErr
 		log.Printf("preview: %s mount=%s ref=%s path=%s: %v", action, mountID, logRef(mountID, ref), path, err)
 		a.Events().Publish(Event{
 			Type: EventSystemOpenFailed, MountID: mountID, JobID: key,
@@ -163,7 +162,7 @@ func (a *App) runSystemOpen(action, key, mountID, ref, name string) {
 		})
 		return
 	}
-	doneMsg := fmt.Sprintf("已用系统应用打开「%s」。", name)
+	doneMsg := fmt.Sprintf("已用 %s 打开「%s」。", appName, name)
 	if action == "reveal" {
 		doneMsg = fmt.Sprintf("已在文件管理器中打开「%s」所在位置。", name)
 	}
@@ -172,35 +171,9 @@ func (a *App) runSystemOpen(action, key, mountID, ref, name string) {
 	})
 }
 
-func openWithSystemApp(path string) error {
-	switch runtime.GOOS {
-	case "darwin":
-		// Quick Look first: a fast preview without starting the
-		// full app. qlmanage -p blocks while its window is open,
-		// so it is Started, never Waited on.
-		if quickLookCanOpen(path) {
-			cmd := exec.Command("qlmanage", "-p", path)
-			if err := cmd.Start(); err == nil {
-				return nil
-			}
-			// Start failed (no qlmanage?): fall through to open.
-		}
-		return exec.Command("open", path).Start()
-	case "windows":
-		return exec.Command("cmd", "/c", "start", "", path).Start()
-	default:
-		return exec.Command("xdg-open", path).Start()
-	}
-}
-
-// quickLookCanOpen probes whether Quick Look can preview a file:
-// `qlmanage -t` generates a thumbnail and exits 0 when the format
-// is supported. 15 seconds is generous; a slow first thumbnail
-// still beats opening the wrong app.
-func quickLookCanOpen(path string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, "qlmanage", "-t", path).Run() == nil
+func openWithAppFile(path, appPath string) error {
+	name, args := openWithCommand(runtime.GOOS, path, appPath)
+	return exec.Command(name, args...).Start()
 }
 
 func revealInFinder(path string) error {

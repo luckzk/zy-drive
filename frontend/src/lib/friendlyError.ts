@@ -49,7 +49,7 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   // mygo runtime is absent), (2) a request to a live backend
   // that was interrupted or timed out mid-flight (WKWebView
   // "Load failed" after ~1 minute — the old synchronous
-  // system-open download hit exactly this and was misreported
+  // open-with download hit exactly this and was misreported
   // as "not connected"). They need different words: (1) is a
   // wrong-window problem, (2) is a retry problem.
   if (/mygo\s*:\s*runtime|runtime not found|not in a mygo|mygo runtime/i.test(msg)) {

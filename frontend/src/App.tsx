@@ -140,7 +140,7 @@ export default function App() {
       return next
     })
   }, [])
-  // Async system-open events (用系统应用打开 / 在 Finder 中显示):
+  // Async open-with events (用其他应用打开 / 在 Finder 中显示):
   // the click put up a loading toast keyed sysopen:<jobId>;
   // progress/done/failed update that same toast. Subscribed at
   // App level so the result lands even if the user navigated
@@ -797,7 +797,7 @@ export default function App() {
   // 目录；ID 型盘（Drive/OneDrive）没有父路径可推，只能回
   // 根目录再按 ref 选中；路径型盘按显示路径取父目录。
   // openFile 时选中后直接打开（FileBrowser 的 pendingSelect
-  // 认领：可预览的开全屏预览，其余走系统应用）。
+  // 认领：开全屏预览，视频走外部播放器）。
   const locateFile = useCallback(
     (item: LocateTarget, openFile: boolean) => {
       const m = mounts.find((x) => x.id === item.mountId)

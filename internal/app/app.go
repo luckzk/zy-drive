@@ -218,17 +218,22 @@ type App struct {
 	// fakes so no player process is ever started.
 	extPlayersDetect func() []ExternalPlayer
 	extPlayerLaunch  func(playerID, target string) error
-	// sysOpenJobs dedupes in-flight async "用系统应用打开" /
+	// sysOpenJobs dedupes in-flight async "用其他应用打开" /
 	// "在 Finder 中显示" downloads (preview_open.go): key is
-	// action + mount + ref, value present while the background
-	// download runs. Guarded by sysOpenMu.
+	// action + mount + ref (+ app path for open-with), value
+	// present while the background download runs. Guarded by
+	// sysOpenMu.
 	sysOpenMu   sync.Mutex
 	sysOpenJobs map[string]bool
-	// openSystemAppFn / revealInFinderFn are the OS-open hooks
-	// for the async system-open path. Nil in production; tests
+	// openWithAppFn / revealInFinderFn are the OS-open hooks
+	// for the async open-with path. Nil in production; tests
 	// inject fakes.
-	openSystemAppFn  func(path string) error
+	openWithAppFn    func(path, appPath string) error
 	revealInFinderFn func(path string) error
+	// openWithAppsHook asks the Swift shell (LaunchServices)
+	// which apps can open a file name (open_with.go). Nil
+	// without the shell: the list degrades to the OS default.
+	openWithAppsHook func(ctx context.Context, fileName string) ([]OpenWithApp, error)
 	// fp is the File Provider runtime (v0.73.0): fpapi server
 	// + change feed, built lazily by fpRuntime(). Guarded by
 	// fpMu. With the resident helper (2026-12-18) the runtime

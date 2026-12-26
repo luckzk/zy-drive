@@ -799,6 +799,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                      cmd: payload["cmd"] as? String ?? "",
                      domainID: payload["domainID"] as? String ?? "",
                      displayName: payload["displayName"] as? String ?? "")
+        case "shell:open-with-apps":
+            openWithApps(id: id, fileName: payload["fileName"] as? String ?? "")
         case "shell:login-get":
             core.api("POST", "/api/shell-result", body: ["id": id, "on": LoginItem.isEnabled]) { _ in }
         case "shell:login-set":
@@ -873,6 +875,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         default:
             reply(["error": "未知命令：\(cmd)"])
         }
+    }
+
+    // "用其他应用打开" app list: LaunchServices decides which
+    // apps can open the file's type. The probe URL is a
+    // same-named path in the temp dir — only the extension
+    // matters, the file never has to exist.
+    func openWithApps(id: String, fileName: String) {
+        let base = (fileName as NSString).lastPathComponent
+        let probe = FileManager.default.temporaryDirectory.appendingPathComponent(base)
+        let ws = NSWorkspace.shared
+        let def = ws.urlForApplication(toOpen: probe)
+        let apps = ws.urlsForApplications(toOpen: probe).map { url -> [String: Any] in
+            var name = url.deletingPathExtension().lastPathComponent
+            if let bundle = Bundle(url: url),
+               let display = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+               !display.isEmpty {
+                name = display
+            }
+            return ["name": name, "path": url.path, "isDefault": url == def]
+        }
+        core.api("POST", "/api/shell-result", body: ["id": id, "apps": apps]) { _ in }
     }
 
     func pickPaths(id: String, folders: Bool) {

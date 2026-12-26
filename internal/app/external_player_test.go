@@ -425,21 +425,21 @@ func TestSystemOpenAsyncDedupeAndEvents(t *testing.T) {
 	a.pcache = &previewCache{dir: t.TempDir(), db: a.DB}
 	var opened []string
 	var mu sync.Mutex
-	a.openSystemAppFn = func(path string) error {
+	a.openWithAppFn = func(path, appPath string) error {
 		mu.Lock()
-		opened = append(opened, path)
+		opened = append(opened, path+"|"+appPath)
 		mu.Unlock()
 		return nil
 	}
 	events := a.Events().Subscribe()
 	defer a.Events().Unsubscribe(events)
 	ctx := context.Background()
-	res, err := a.OpenWithSystemApp(ctx, "m1", "doc.pdf", "doc.pdf")
+	res, err := a.OpenWithApp(ctx, "m1", "doc.pdf", "doc.pdf", "/Applications/Preview.app", "Preview")
 	if err != nil || !res.Started || res.Already {
 		t.Fatalf("first open = %+v, %v; want started", res, err)
 	}
 	// Second click joins the in-flight download.
-	res2, err := a.OpenWithSystemApp(ctx, "m1", "doc.pdf", "doc.pdf")
+	res2, err := a.OpenWithApp(ctx, "m1", "doc.pdf", "doc.pdf", "/Applications/Preview.app", "Preview")
 	if err != nil || res2.Started || !res2.Already {
 		t.Fatalf("second open = %+v, %v; want already", res2, err)
 	}
@@ -450,7 +450,7 @@ func TestSystemOpenAsyncDedupeAndEvents(t *testing.T) {
 		select {
 		case ev := <-events:
 			if ev.Type == EventSystemOpenDone {
-				if !strings.Contains(ev.Message, "已用系统应用打开") {
+				if !strings.Contains(ev.Message, "已用 Preview 打开") {
 					t.Fatalf("done message = %q", ev.Message)
 				}
 				sawDone = true
@@ -468,8 +468,8 @@ func TestSystemOpenAsyncDedupeAndEvents(t *testing.T) {
 		t.Fatalf("opened %v, want exactly one open", opened)
 	}
 	// Vault refusal is synchronous.
-	if _, err := a.OpenWithSystemApp(ctx, "vault:abc", "doc.pdf", "doc.pdf"); err == nil ||
-		!strings.Contains(err.Error(), "保险库文件不能用系统应用打开") {
+	if _, err := a.OpenWithApp(ctx, "vault:abc", "doc.pdf", "doc.pdf", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "保险库文件不能用其他应用打开") {
 		t.Fatalf("vault open err = %v", err)
 	}
 }
