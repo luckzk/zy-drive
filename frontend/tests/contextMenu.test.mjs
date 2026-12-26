@@ -362,3 +362,39 @@ test('external players: no submenu for vault files or when none installed', () =
   })
   assert.ok(!labels(none).includes('用其他播放器打开'))
 })
+
+test('external players: detection in flight shows disabled 检测中 entry, not missing', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: 'id1', name: 'movie.m2ts', isDir: false }],
+    canPlayInPlayer: true,
+    externalPlayers: [],
+    externalPlayersReady: false,
+    actions: { ...actions, openExternal: noop },
+  })
+  const entry = items.find((it) => it !== 'sep' && it.label === '用其他播放器打开')
+  assert.ok(entry, 'menu lacks 用其他播放器打开 while detecting')
+  assert.equal(entry.disabled, true)
+  assert.match(entry.hint, /检测/)
+  assert.equal(entry.children, undefined)
+})
+
+test('external players: m2ts submenu without QuickTime', () => {
+  const players = [
+    { id: 'infuse', name: 'Infuse' },
+    { id: 'quicktime', name: 'QuickTime Player' },
+  ]
+  for (const name of ['movie.m2ts', 'movie.mpg', 'movie.mpeg', 'movie.3gp', 'movie.vob']) {
+    const items = buildFileContextMenuItems({
+      ...base,
+      targets: [{ ref: 'id1', name, isDir: false }],
+      canPlayInPlayer: true,
+      externalPlayers: players,
+      externalPlayersReady: true,
+      actions: { ...actions, openExternal: noop },
+    })
+    const sub = items.find((it) => it !== 'sep' && it.label === '用其他播放器打开')
+    assert.ok(sub, `${name} lacks 用其他播放器打开`)
+    assert.deepEqual(sub.children.map((c) => c.label), ['Infuse'], name)
+  }
+})

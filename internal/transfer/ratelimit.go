@@ -76,12 +76,22 @@ func (l *Limiter) Wait(n int64) {
 			l.tokens = l.bytesPerSec
 		}
 		l.lastFill = now
-		if l.tokens >= n {
+		// A chunk larger than the per-second rate must not
+		// wait forever: tokens cap at bytesPerSec, so requiring
+		// tokens >= n deadlocks when n > rate (a 32 KiB copy
+		// chunk under a <32 KiB/s sync limit hung playback
+		// streams indefinitely). Let it through on a full
+		// bucket and carry the debt in negative tokens.
+		need := n
+		if need > l.bytesPerSec {
+			need = l.bytesPerSec
+		}
+		if l.tokens >= need {
 			l.tokens -= n
 			l.mu.Unlock()
 			return
 		}
-		deficit := n - l.tokens
+		deficit := need - l.tokens
 		wait := time.Duration(float64(deficit) / float64(l.bytesPerSec) * float64(time.Second))
 		l.mu.Unlock()
 		time.Sleep(wait)

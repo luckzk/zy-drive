@@ -12,6 +12,7 @@
 // receive pointer events.
 import { useEffect, useRef, useState } from 'react'
 import { IconAlert, IconClose } from './icons'
+import { toastAutoDismisses, toastHoverPauses } from '../lib/toastTiming'
 
 // v0.54.0: Toast 分 tone——ok 是原来的深色 pill，5 秒自动消失；
 // error 用红色左沿 + 错误图标，且不自动消失（必须点 X 关掉，
@@ -72,7 +73,7 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
   // reports done/failed and updates it in place. When a loading
   // toast becomes ok, the 5s countdown starts from then.
   useEffect(() => {
-    if (isError || isLoading) return clearTimer
+    if (!toastAutoDismisses(toast.tone)) return clearTimer
     remainingRef.current = TOAST_DURATION_MS
     startTimer(remainingRef.current)
     return clearTimer
@@ -80,7 +81,9 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
   }, [toast.tone])
 
   const onMouseEnter = () => {
-    if (isError) return
+    // Loading toasts never count down (toastTiming): hovering
+    // one must not arm a timer that dismisses it mid-download.
+    if (!toastHoverPauses(toast.tone)) return
     // Pause: stop the clock and remember what's left.
     remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current))
     clearTimer()
@@ -88,7 +91,7 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
   }
 
   const onMouseLeave = () => {
-    if (isError) return
+    if (!toastHoverPauses(toast.tone)) return
     // Resume from the remaining time, not from scratch.
     setPaused(false)
     startTimer(remainingRef.current)

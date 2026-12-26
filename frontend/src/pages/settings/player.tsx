@@ -40,7 +40,9 @@ export function PlayerSection({
   // Loaded here (not threaded from SettingsPage) and refreshable:
   // installing a player while Settings is open should not need
   // an app restart to appear.
-  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayer[]>([])
+  // null = detection still in flight: don't flash 未检测到 /
+  // 没有检测到 before the answer arrives (v0.73.23 audit).
+  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayer[] | null>(null)
   const loadExternalPlayers = () => {
     void api.listExternalPlayers().then(setExternalPlayers).catch(() => setExternalPlayers([]))
   }
@@ -51,11 +53,11 @@ export function PlayerSection({
   }
   const defaultOptions = [
     { value: '', label: '内置播放器（mpv）' },
-    ...externalPlayers.map((pl) => ({ value: pl.id, label: pl.name })),
+    ...(externalPlayers ?? []).map((pl) => ({ value: pl.id, label: pl.name })),
     // A saved default that is not detected right now stays
     // visible (labelled), never a blank picker that silently
     // rewrites the setting.
-    ...(savedDefault && !externalPlayers.some((pl) => pl.id === savedDefault)
+    ...(savedDefault && externalPlayers !== null && !externalPlayers.some((pl) => pl.id === savedDefault)
       ? [{ value: savedDefault, label: `${knownNames[savedDefault] ?? savedDefault}（未检测到）` }]
       : []),
   ]
@@ -133,7 +135,7 @@ export function PlayerSection({
             </span>
           }
         />
-        {externalPlayers.length === 0 && (
+        {externalPlayers !== null && externalPlayers.length === 0 && (
           <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>
             没有检测到外部播放器（Movist Pro / Infuse / IINA / VLC / QuickTime Player）。装好后点「重新检测」就能选。
           </p>

@@ -28,7 +28,8 @@ import PreviewOverlay from './PreviewOverlay'
 import ContinueWatching from './ContinueWatching'
 import ResumePrompt from './ResumePrompt'
 import type { ToastFn } from './Toasts'
-import { openInExternalPlayer, quickTimeCanPlay, startSystemOpen } from '../lib/openActions'
+import { openInExternalPlayer, startSystemOpen } from '../lib/openActions'
+import { decideVideoOpen } from '../lib/playerDefaults'
 import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems } from '../lib/contextMenu'
@@ -255,14 +256,40 @@ export default function FileBrowser({
   // goes. Reloaded per mount switch and on page entry (the
   // browse page remounts after Settings), so a just-changed
   // default or a just-installed player shows up.
-  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayer[]>([])
-  const [defaultPlayer, setDefaultPlayer] = useState('')
+  // null = not loaded yet. Open actions await playerReadyRef
+  // instead of deciding on half-loaded state: deciding early
+  // opened the preview / whole-file download the user opted
+  // out of, or misreported the default as not detected when
+  // the setting arrived before detection (v0.73.23 audit).
+  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayer[] | null>(null)
+  const [defaultPlayer, setDefaultPlayer] = useState<string | null>(null)
+  const playerReadyRef = useRef<Promise<{ players: ExternalPlayer[]; defaultPlayer: string }> | null>(null)
+  const mountIdRef = useRef(mount.id)
+  mountIdRef.current = mount.id
   useEffect(() => {
     let cancelled = false
-    void api.listExternalPlayers().then((ps) => { if (!cancelled) setExternalPlayers(ps) }).catch(() => {})
-    void api.getSettings().then((st) => { if (!cancelled) setDefaultPlayer(st.defaultPlayer ?? '') }).catch(() => {})
+    setExternalPlayers(null)
+    setDefaultPlayer(null)
+    const ready = Promise.all([
+      api.listExternalPlayers().catch(() => [] as ExternalPlayer[]),
+      api.getSettings().then((st) => st.defaultPlayer ?? '').catch(() => ''),
+    ]).then(([players, def]) => {
+      if (!cancelled) {
+        setExternalPlayers(players)
+        setDefaultPlayer(def)
+      }
+      return { players, defaultPlayer: def }
+    })
+    playerReadyRef.current = ready
     return () => { cancelled = true }
   }, [mount.id])
+  /** Resolved setting + detection, waiting for both if needed. */
+  const awaitPlayerReady = async () => {
+    if (externalPlayers !== null && defaultPlayer !== null) {
+      return { players: externalPlayers, defaultPlayer }
+    }
+    return playerReadyRef.current ?? { players: [] as ExternalPlayer[], defaultPlayer: '' }
+  }
   const extInFlight = useRef<Set<string>>(new Set())
   const openExternal = async (n: Node, player: ExternalPlayer) => {
     const key = nodeKey(n)
@@ -281,26 +308,33 @@ export default function FileBrowser({
   // file) falls back to the builtin player with a Toast saying
   // why — never a silent failure, never the preview overlay the
   // user opted out of by setting a default.
-  const openVideoWithDefault = (n: Node) => {
-    const knownNames: Record<string, string> = {
-      'movist-pro': 'Movist Pro', infuse: 'Infuse', iina: 'IINA', vlc: 'VLC', quicktime: 'QuickTime Player',
-    }
-    const player = externalPlayers.find((pl) => pl.id === defaultPlayer)
-    if (isVaultMountId(mount.id)) {
+  const openVideoWithDefault = async (n: Node) => {
+    const forMount = mount.id
+    const { players, defaultPlayer: def } = await awaitPlayerReady()
+    if (mountIdRef.current !== forMount) return
+    const decision = decideVideoOpen({
+      defaultPlayer: def, players, isVault: isVaultMountId(mount.id), fileName: n.name,
+    })
+    if (decision.kind === 'preview') {
+      openOverlay(n)
+    } else if (decision.kind === 'external') {
+      const player = players.find((pl) => pl.id === decision.player.id)
+      if (player) void openExternal(n, player)
+    } else if (decision.reason === 'vault') {
       onToast?.('保险库文件不能用外部播放器打开，已用内置播放器播放。')
       void playInPlayer(n)
-    } else if (!player) {
-      onToast?.(`默认播放器 ${knownNames[defaultPlayer] ?? defaultPlayer} 没有检测到，已用内置播放器播放。`)
-      void playInPlayer(n)
-    } else if (player.id === 'quicktime' && !quickTimeCanPlay(n.name)) {
-      onToast?.('QuickTime Player 打不开这个格式，已用内置播放器播放。')
+    } else if (decision.reason === 'not-detected') {
+      onToast?.(`默认播放器 ${decision.playerName} 没有检测到，已用内置播放器播放。`)
       void playInPlayer(n)
     } else {
-      void openExternal(n, player)
+      onToast?.('QuickTime Player 打不开这个格式，已用内置播放器播放。')
+      void playInPlayer(n)
     }
   }
   const openFileDefault = (n: Node) => {
-    if (isVideoNode(n) && defaultPlayer) openVideoWithDefault(n)
+    // Video waits for setting + detection (fast local calls);
+    // everything else opens at once as before.
+    if (isVideoNode(n)) void openVideoWithDefault(n)
     else openOverlay(n)
   }
 
@@ -753,7 +787,8 @@ export default function FileBrowser({
       canSystemOpen: !isVaultMountId(mount.id),
       canImageHost: !!mount.caps.supportsImageHost && !!single && !single.isDir && tierOf(single) === 'image',
       revealLabel: revealLabel(),
-      externalPlayers,
+      externalPlayers: externalPlayers ?? [],
+      externalPlayersReady: externalPlayers !== null,
       actions: {
         open: () => {
           if (!single) return
@@ -772,7 +807,7 @@ export default function FileBrowser({
           if (single) void playInPlayer(single)
         },
         openExternal: (playerID: string) => {
-          const player = externalPlayers.find((pl) => pl.id === playerID)
+          const player = (externalPlayers ?? []).find((pl) => pl.id === playerID)
           if (single && player) void openExternal(single, player)
         },
         download: () => void handleBatchDownload(refs),
@@ -1330,8 +1365,20 @@ export default function FileBrowser({
       setSelected(hit)
       if (open) {
         if (hit.isDir) openDir(hit)
-        else if (isVideoNode(hit) && defaultPlayer) openVideoWithDefault(hit)
-        else if (tierOf(hit) === 'system' || tierOf(hit) === 'video-unplayable') void handleSystemOpen(hit)
+        else if (isVideoNode(hit)) {
+          // Same readiness wait as double-click: deciding on
+          // half-loaded state sent mkv to whole-file download.
+          // No external default set -> preview overlay, except
+          // browser-unplayable formats keep the system-open
+          // route they had before external players existed.
+          void (async () => {
+            const { defaultPlayer: def } = await awaitPlayerReady()
+            if (def) await openVideoWithDefault(hit)
+            else if (tierOf(hit) === 'video-unplayable') void handleSystemOpen(hit)
+            else openOverlay(hit)
+          })()
+        }
+        else if (tierOf(hit) === 'system') void handleSystemOpen(hit)
         else openOverlay(hit)
       }
     }

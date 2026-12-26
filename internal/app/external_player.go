@@ -277,9 +277,11 @@ func (a *App) infusePlayURL(ctx context.Context, mountID, ref, dirRef, name, str
 		b.WriteString("&sub=")
 		b.WriteString(url.QueryEscape(subURL))
 	}
-	if info, err := a.player().ResumeInfo(ctx, mountID, ref); err == nil && info != nil && info.Position > 0 {
+	// Infuse documents position as integer seconds; a float
+	// may be ignored (plays from the start).
+	if info, err := a.player().ResumeInfo(ctx, mountID, ref); err == nil && info != nil && info.Position >= 1 {
 		b.WriteString("&position=")
-		b.WriteString(strconv.FormatFloat(info.Position, 'f', -1, 64))
+		b.WriteString(strconv.FormatInt(int64(info.Position), 10))
 	}
 	return b.String()
 }

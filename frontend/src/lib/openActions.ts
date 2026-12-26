@@ -7,6 +7,9 @@
 // becomes the success / failure line. No inline error boxes.
 import { api, friendlyError, type ExternalPlayer } from '../api/client'
 import type { ToastFn } from '../components/Toasts'
+import { quickTimeCanPlay } from './videoExt'
+
+export { quickTimeCanPlay }
 
 /** Toast identity for one async system-open download. The
  * backend event JobID is "<action>:<mountID>:<ref>" and App
@@ -69,12 +72,4 @@ export async function openInExternalPlayer(
     onToast?.(friendlyError(e), 'error', undefined, key)
     return false
   }
-}
-
-/** QuickTime can only open these; the menu hides QuickTime for
- * anything else and a QuickTime default falls back to mpv. */
-export function quickTimeCanPlay(name: string): boolean {
-  const i = name.lastIndexOf('.')
-  if (i < 0) return false
-  return ['mp4', 'mov', 'm4v'].includes(name.slice(i + 1).toLowerCase())
 }

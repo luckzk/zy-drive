@@ -210,6 +210,8 @@ func TestPreviewMime(t *testing.T) {
 		"a.png": "image/png", "a.jpg": "image/jpeg", "a.jpeg": "image/jpeg",
 		"a.gif": "image/gif", "a.webp": "image/webp", "a.svg": "image/svg+xml",
 		"a.mp4": "video/mp4", "a.webm": "video/webm", "a.mov": "video/quicktime",
+		"a.m2ts": "video/mp2t", "a.mpg": "video/mpeg", "a.mpeg": "video/mpeg",
+		"a.3gp": "video/3gpp", "a.vob": "video/dvd", "a.mkv": "video/x-matroska",
 		"a.mp3": "audio/mpeg", "a.m4a": "audio/mp4", "a.flac": "audio/flac",
 		"a.pdf": "application/pdf", "a.md": "text/markdown", "a.txt": "text/plain",
 		"a.go": "text/plain", "a.py": "text/plain", "a.json": "text/plain",

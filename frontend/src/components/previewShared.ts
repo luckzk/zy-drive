@@ -15,12 +15,12 @@
 import { useEffect, useState } from 'react'
 import type { Node } from '../mygo'
 import { api, friendlyError } from '../api/client'
+import { VIDEO_EXT, VIDEO_UNPLAYABLE_EXT } from '../lib/videoExt'
 
 export type PreviewTier = 'image' | 'video' | 'audio' | 'pdf' | 'text' | 'markdown' | 'video-unplayable' | 'system'
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'])
-const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'm4v'])
-const VIDEO_UNPLAYABLE_EXT = new Set(['mkv', 'avi', 'wmv', 'flv', 'rmvb', 'rm'])
+// Video sets live in lib/videoExt (node:test-covered there).
 // v0.62.0 (M1 music player, design §5): the audio set is the
 // mpv-playable set, kept in sync with the backend's isAudioFile
 // (internal/player) — one place changes, both change, and the

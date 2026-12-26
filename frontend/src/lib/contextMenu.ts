@@ -94,9 +94,13 @@ export function buildFileContextMenuItems(opts: {
       filtered out here for formats it cannot open; an empty
       list (or a vault file) hides the submenu entirely. */
   externalPlayers?: { id: string; name: string }[]
+  /** False while installed-player detection is still in
+      flight: the entry shows disabled with a 检测中 hint
+      instead of silently missing (v0.73.23). Defaults true. */
+  externalPlayersReady?: boolean
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, externalPlayers, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayAudio, canTransferToPersonal, canSystemOpen, canImageHost, webOpenLabel, revealLabel, externalPlayers, externalPlayersReady, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
@@ -115,15 +119,19 @@ export function buildFileContextMenuItems(opts: {
       const players = (externalPlayers ?? []).filter(
         (pl) => pl.id !== 'quicktime' || /\.(mp4|mov|m4v)$/i.test(single.name),
       )
-      if (canSystemOpen !== false && players.length > 0 && a.openExternal) {
-        items.push({
-          label: '用其他播放器打开',
-          onClick: () => {},
-          children: players.map((pl) => ({
-            label: pl.name,
-            onClick: () => a.openExternal?.(pl.id),
-          })),
-        })
+      if (canSystemOpen !== false && a.openExternal) {
+        if (externalPlayersReady === false) {
+          items.push({ label: '用其他播放器打开', disabled: true, hint: '正在检测播放器…', onClick: () => {} })
+        } else if (players.length > 0) {
+          items.push({
+            label: '用其他播放器打开',
+            onClick: () => {},
+            children: players.map((pl) => ({
+              label: pl.name,
+              onClick: () => a.openExternal?.(pl.id),
+            })),
+          })
+        }
       }
     }
     // v0.62.0 (M1): music session — single audio file only,

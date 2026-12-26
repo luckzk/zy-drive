@@ -2,12 +2,14 @@
 package app
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -189,11 +191,67 @@ func (p *previewProxy) lookup(tok string) (*previewToken, bool) {
 // previews. The scheme is registered in cmd/desktop/mygo.go.
 const previewSchemeBase = "zydrive-preview://localhost/preview/"
 
+// externalOpenTimeout bounds how long an external-player
+// request may wait for the provider stream to open (OneDrive
+// downloadItem + downloadUrl GET can hang on a bad network path
+// with no client timeout). Past it the request is cut and
+// logged instead of leaving the player on 获取 URL forever.
+// A var so tests can shrink it.
+var externalOpenTimeout = 30 * time.Second
+
+// uaClass buckets a User-Agent for diagnostics without logging
+// the raw string.
+func uaClass(ua string) string {
+	ua = strings.ToLower(ua)
+	for _, k := range []string{"movist", "infuse", "vlc", "iina", "quicktime", "applecoremedia", "ffmpeg", "mpv", "mozilla"} {
+		if strings.Contains(ua, k) {
+			return k
+		}
+	}
+	if ua == "" {
+		return "none"
+	}
+	return "other"
+}
+
+type countingWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (c *countingWriter) WriteHeader(status int) {
+	c.status = status
+	c.ResponseWriter.WriteHeader(status)
+}
+
+func (c *countingWriter) Write(b []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	n, err := c.ResponseWriter.Write(b)
+	c.bytes += int64(n)
+	return n, err
+}
+
+func (c *countingWriter) Flush() {
+	if f, ok := c.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 // ServeHTTP streams one token's file. Only GET/HEAD; the path is
 // /preview/<token> or /preview/<token>/<filename> (the scheme
 // host is "localhost", ignored). The filename segment is display
 // only — external players show it as the title and sniff the
 // format from it — the token alone decides what is served.
+//
+// External-player requests are logged start-to-finish (method,
+// Range, UA class, provider-open time, status, bytes; never the
+// token) and get their response headers immediately, before the
+// provider stream opens: a slow OneDrive open otherwise leaves
+// Movist/Infuse sitting on 获取 URL with no answer at all
+// (2026-12-26 real-device report, both players, 3 minutes).
 func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -202,8 +260,12 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/preview/")
 	tok := rest
+	fileName := ""
 	if i := strings.Index(rest, "/"); i >= 0 {
 		tok = rest[:i]
+		if un, err := url.PathUnescape(rest[i+1:]); err == nil {
+			fileName = un
+		}
 	}
 	if tok == "" || rest == r.URL.Path {
 		http.Error(w, "preview: bad URL", http.StatusBadRequest)
@@ -214,80 +276,150 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "preview: link expired or unknown — open the preview again", http.StatusGone)
 		return
 	}
+	external := t.kind == "external"
+	cw := &countingWriter{ResponseWriter: w}
+	started := time.Now()
+	openDur := time.Duration(-1)
+	stage := "range"
+	if external {
+		log.Printf("extplay: request method=%s range=%q ua=%s size=%d name=%q",
+			r.Method, r.Header.Get("Range"), uaClass(r.UserAgent()), t.size, fileName)
+		defer func() {
+			log.Printf("extplay: done method=%s range=%q ua=%s status=%d bytes=%d open=%s dur=%s stage=%s",
+				r.Method, r.Header.Get("Range"), uaClass(r.UserAgent()), cw.status, cw.bytes,
+				openDur.Round(time.Millisecond), time.Since(started).Round(time.Millisecond), stage)
+		}()
+	}
 	start, end, ranged, unsatisfiable := parseRange(r.Header.Get("Range"), t.size)
 	if unsatisfiable || (ranged && (start < 0 || start >= t.size)) {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", t.size))
-		http.Error(w, "preview: range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+		stage = "range-unsatisfiable"
+		cw.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", t.size))
+		http.Error(cw, "preview: range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	length := t.size
+	length := t.size - start
 	if ranged {
 		length = end - start + 1
+	}
+	status := http.StatusOK
+	if ranged {
+		status = http.StatusPartialContent
+	}
+	setHeaders := func() {
+		cw.Header().Set("Content-Type", t.mime)
+		cw.Header().Set("Accept-Ranges", "bytes")
+		cw.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		if ranged {
+			cw.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, t.size))
+		}
+		if external && fileName != "" {
+			// Say plainly this is a media file, not a web page
+			// to extract from (Movist internet-video path).
+			cw.Header().Set("Content-Disposition",
+				"inline; filename*=UTF-8''"+url.PathEscape(fileName))
+		}
 	}
 	if r.Method == http.MethodHead {
 		// Headers only: never open the provider stream for a
 		// HEAD probe (players send one before the first GET).
-		w.Header().Set("Content-Type", t.mime)
-		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-		if ranged {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, t.size))
-			w.WriteHeader(http.StatusPartialContent)
-		}
+		stage = "head"
+		setHeaders()
+		cw.WriteHeader(status)
 		return
 	}
-	var rc io.ReadCloser
-	if ranged {
-		if rr, ok := t.provider.(storage.RangedReader); ok {
-			var err error
-			rc, err = rr.OpenReadRange(r.Context(), t.ref, start, end-start+1)
-			if err != nil {
-				log.Printf("preview: ranged read failed (%v), falling back to discard", err)
-				rc = nil
-			}
-		} else {
-			log.Printf("preview: provider has no ranged reads, discarding %d bytes", start)
-		}
+	if external {
+		// Headers first, provider open second (see func doc).
+		// If the open then fails the body is truncated; the
+		// player retries and the log says why.
+		setHeaders()
+		cw.WriteHeader(status)
+		cw.Flush()
 	}
-	if rc == nil {
-		var err error
-		rc, err = t.provider.OpenRead(r.Context(), t.ref)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("preview: cannot open file: %v", err), http.StatusBadGateway)
+	stage = "provider-open"
+	openStarted := time.Now()
+	ctx := r.Context()
+	cancel := context.CancelFunc(func() {})
+	var timer *time.Timer
+	if external {
+		ctx, cancel = context.WithCancel(ctx)
+		timer = time.AfterFunc(externalOpenTimeout, cancel)
+	}
+	rc, openErr := p.openStream(ctx, t, start, end, ranged)
+	if timer != nil {
+		timer.Stop()
+	}
+	openDur = time.Since(openStarted)
+	if openErr != nil {
+		cancel()
+		stage = "provider-open-failed"
+		if external {
+			log.Printf("extplay: provider open failed after %s: %v", openDur.Round(time.Millisecond), openErr)
 			return
 		}
-		// Discard to the offset (slow seek — see the file header).
-		// Not limiter-counted: see the header note.
-		if start > 0 {
-			if _, err := io.CopyN(io.Discard, rc, start); err != nil {
-				_ = rc.Close()
-				http.Error(w, fmt.Sprintf("preview: seek failed: %v", err), http.StatusBadGateway)
-				return
-			}
-		}
+		http.Error(cw, fmt.Sprintf("preview: cannot open file: %v", openErr), http.StatusBadGateway)
+		return
 	}
-	defer rc.Close()
-
+	defer func() { _ = rc.Close(); cancel() }()
+	stage = "streaming"
 	body := io.Reader(rc)
 	if t.limiter != nil {
 		body = transfer.NewLimitedReader(rc, t.limiter)
 	}
-	if !ranged {
-		length = t.size - start
-	}
-	w.Header().Set("Content-Type", t.mime)
-	w.Header().Set("Accept-Ranges", "bytes")
-	if ranged {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, t.size))
-		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	if !external {
+		setHeaders()
+		cw.WriteHeader(status)
 	}
 	// Always cap the copy at the announced length: for a closed
 	// range (bytes=2-5) the stream must stop at byte 5, not run
 	// to the end of the file.
-	_, _ = io.Copy(w, io.LimitReader(body, length))
+	written, copyErr := io.Copy(cw, io.LimitReader(body, length))
+	if copyErr != nil {
+		stage = "stream-error"
+		if external {
+			log.Printf("extplay: stream error after %d bytes: %v", written, copyErr)
+		}
+		return
+	}
+	if written < length {
+		stage = "stream-short"
+	} else {
+		stage = "complete"
+	}
+}
+
+// openStream opens the provider stream for [start, end],
+// preferring a true ranged read and falling back to
+// OpenRead + discard-to-offset.
+func (p *previewProxy) openStream(ctx context.Context, t *previewToken, start, end int64, ranged bool) (io.ReadCloser, error) {
+	if ranged {
+		if rr, ok := t.provider.(storage.RangedReader); ok {
+			rc, err := rr.OpenReadRange(ctx, t.ref, start, end-start+1)
+			if err == nil {
+				return rc, nil
+			}
+			if ctx.Err() != nil {
+				// Open timeout / client gone: a fallback open
+				// would just hang or fail the same way.
+				return nil, err
+			}
+			log.Printf("preview: ranged read failed (%v), falling back to discard", err)
+		} else {
+			log.Printf("preview: provider has no ranged reads, discarding %d bytes", start)
+		}
+	}
+	rc, err := t.provider.OpenRead(ctx, t.ref)
+	if err != nil {
+		return nil, err
+	}
+	// Discard to the offset (slow seek — see the file header).
+	// Not limiter-counted: see the header note.
+	if start > 0 {
+		if _, err := io.CopyN(io.Discard, rc, start); err != nil {
+			_ = rc.Close()
+			return nil, fmt.Errorf("seek failed: %w", err)
+		}
+	}
+	return rc, nil
 }
 
 // parseRange parses "bytes=<start>-" / "bytes=<start>-<end>" /
@@ -393,6 +525,12 @@ func previewMime(name string) string {
 		return "application/vnd.rn-realmedia-vbr"
 	case "m2ts":
 		return "video/mp2t"
+	case "mpg", "mpeg":
+		return "video/mpeg"
+	case "3gp":
+		return "video/3gpp"
+	case "vob":
+		return "video/dvd"
 	case "srt":
 		return "application/x-subrip"
 	case "ass", "ssa":

@@ -192,7 +192,7 @@ func TestOpenInExternalPlayerInfuseSubtitleAndPosition(t *testing.T) {
 	}
 	if _, err := a.DB.SQL.Exec(`INSERT INTO playback_progress
 		(mount_id, ref, position_ms, duration_ms, size, mtime, dir_ref, updated_at)
-		VALUES ('m1', 'movie.mkv', 123000, 3600000, 10, ?, '', ?)`,
+		VALUES ('m1', 'movie.mkv', 123456, 3600000, 10, ?, '', ?)`,
 		mod.UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatalf("insert progress: %v", err)
 	}
@@ -221,7 +221,7 @@ func TestOpenInExternalPlayerInfuseSubtitleAndPosition(t *testing.T) {
 		t.Fatalf("sub param = %q, want the same-stem subtitle link", q.Get("sub"))
 	}
 	if q.Get("position") != "123" {
-		t.Fatalf("position param = %q, want 123 (saved breakpoint)", q.Get("position"))
+		t.Fatalf("position param = %q, want 123 (integer seconds, Infuse docs)", q.Get("position"))
 	}
 }
 
