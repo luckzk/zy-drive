@@ -957,6 +957,19 @@ func (a *App) RemoveMount(id string) error {
 		return errUnknownMount
 	}
 	group, sortOrder := h.Mount.Group, h.Mount.SortOrder
+	// Gallery sources of this drive (rows go with DeleteMount
+	// in the DB transaction): remember ids to drop their
+	// thumbnail cache buckets afterwards.
+	var gallerySourceIDs []string
+	if a.DB != nil {
+		if rows, err := a.DB.ListGallerySources(); err == nil {
+			for _, r := range rows {
+				if r.MountID == id {
+					gallerySourceIDs = append(gallerySourceIDs, r.ID)
+				}
+			}
+		}
+	}
 	a.fpOnMountRemoved(id)
 	a.mountsMu.Lock()
 	delete(a.mounts, id)
@@ -967,6 +980,13 @@ func (a *App) RemoveMount(id string) error {
 		}
 		// Best effort: a local mount has no secret row.
 		_ = a.DB.DeleteSecret(secretIDFor(id))
+	}
+	if len(gallerySourceIDs) > 0 {
+		if svc, err := a.galleryThumbs(); err == nil {
+			for _, sid := range gallerySourceIDs {
+				svc.deleteBucket(galleryThumbBucket(sid))
+			}
+		}
 	}
 	// Close ranks in memory under the write lock: SortOrder is
 	// mutated in place, so no ListMounts reader may run

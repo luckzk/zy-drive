@@ -44,6 +44,14 @@ type Node struct {
 	// fall back to Stat+hash comparison, never invent one.
 	Version string `json:"version,omitempty"`
 	Mime    string `json:"mime,omitempty"`
+	// Width/Height/DurationSec are media metadata when the
+	// provider's listing carries it (Google Drive
+	// imageMediaMetadata / videoMediaMetadata). 0 = unknown,
+	// never invented. The gallery index copies them so video
+	// cards can show a real duration badge.
+	Width       int     `json:"width,omitempty"`
+	Height      int     `json:"height,omitempty"`
+	DurationSec float64 `json:"durationSec,omitempty"`
 	// StorageClass is the provider's storage tier, display-only
 	// (S3/R2: STANDARD, STANDARD_IA, GLACIER, ...). Empty when
 	// the provider has no such concept. ZyDrive never changes

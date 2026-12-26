@@ -209,6 +209,8 @@ export const api = {
   setGallerySourceEnabled: (id: string, enabled: boolean) =>
     DesktopService.setGallerySourceEnabled(id, enabled),
   rescanGallerySource: (id: string) => DesktopService.rescanGallerySource(id),
+  // 进画廊保鲜：超 30 分钟没扫的启用来源后台增量重扫，无变化不打扰。
+  maybeRefreshGallerySources: () => DesktopService.maybeRefreshGallerySources(),
   listGalleryItems: async (sourceID: string, limit: number, offset: number): Promise<GalleryItemsPage> => {
     const page = nonNullOne(await DesktopService.listGalleryItems(sourceID, limit, offset))
     return { items: nonNull(page.items), total: page.total }

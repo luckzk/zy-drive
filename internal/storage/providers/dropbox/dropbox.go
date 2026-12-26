@@ -1260,8 +1260,9 @@ func (p *Provider) DirectURL(ctx context.Context, ref string) (string, error) {
 	return p.tempLink(ctx, "DirectURL", ref)
 }
 
-// tempLink is the shared get_temporary_link call behind Thumbnail
-// and DirectURL. op names the caller for error context.
+// tempLink is the get_temporary_link call behind DirectURL.
+// op names the caller for error context. Thumbnails do NOT
+// use it — that link is the original file (see thumb.go).
 func (p *Provider) tempLink(ctx context.Context, op, ref string) (string, error) {
 	var resp struct {
 		Link string `json:"link"`
@@ -1274,11 +1275,6 @@ func (p *Provider) tempLink(ctx context.Context, op, ref string) (string, error)
 		return "", p.wrap(op, fmt.Errorf("dropbox: get_temporary_link returned no link for %q", ref))
 	}
 	return resp.Link, nil
-}
-
-// Thumbnail implements storage.Thumber via get_temporary_link.
-func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
-	return p.tempLink(ctx, "Thumbnail", ref)
 }
 
 // Quota implements storage.QuotaSource via POST
@@ -1334,7 +1330,7 @@ var (
 	_ storage.DeltaWaiter       = (*Provider)(nil)
 	_ storage.Searcher          = (*Provider)(nil)
 	_ storage.Sharer            = (*Provider)(nil)
-	_ storage.Thumber           = (*Provider)(nil)
+	_ storage.ThumbnailByter    = (*Provider)(nil)
 	_ storage.QuotaSource       = (*Provider)(nil)
 	_ storage.Versioner         = (*Provider)(nil)
 	_ storage.Copier            = (*Provider)(nil)

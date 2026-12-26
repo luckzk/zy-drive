@@ -28,10 +28,11 @@ export function thumbModeLabel(mode: GalleryThumbMode): string {
   return mode === 'native' ? '原生缩略图' : '本机生成缩略图'
 }
 
-/** Source card title: "OneDrive · 照片" / "OneDrive（整个网盘）". */
+/** Source card title: "OneDrive · 照片" / "OneDrive · 整个网盘"
+ * (no nested brackets when a Toast wraps it in 「…」). */
 export function sourceLabel(source: Pick<GallerySourceLike, 'mountName' | 'path'>): string {
   const path = source.path.replace(/^\/+|\/+$/g, '')
-  return path ? `${source.mountName} · ${path}` : `${source.mountName}（整个网盘）`
+  return path ? `${source.mountName} · ${path}` : `${source.mountName} · 整个网盘`
 }
 
 /** Month bucket label for an ISO time: "2026年12月". Invalid
@@ -123,4 +124,69 @@ export function parentRefOf(ref: string): string {
   const clean = ref.replace(/\/+$/, '')
   const i = clean.lastIndexOf('/')
   return i > 0 ? clean.slice(0, i) : ''
+}
+
+/** Thumbnail request queue: at most `limit` galleryThumbnail
+ * calls in flight, the rest wait. Fast scrolling used to fire
+ * hundreds of concurrent RPCs (one per card entering the
+ * 400px margin). A queued task can be cancelled when its card
+ * leaves the viewport or unmounts, so scrolling past a month
+ * does not leave its thumbnails queued ahead of the ones now
+ * on screen; a started task cannot be aborted (the RPC bridge
+ * has no signal), it just finishes into the backend cache. */
+export interface ThumbQueueHandle<T> {
+  promise: Promise<T>
+  /** True when the task was still queued and got dropped. */
+  cancel: () => boolean
+}
+
+export function createThumbQueue(limit: number) {
+  let active = 0
+  type Entry = {
+    task: () => Promise<unknown>
+    resolve: (v: never) => void
+    reject: (e: unknown) => void
+    started: boolean
+    cancelled: boolean
+  }
+  const waiting: Entry[] = []
+  const pump = () => {
+    while (active < limit && waiting.length > 0) {
+      const entry = waiting.shift()!
+      if (entry.cancelled) continue
+      entry.started = true
+      active++
+      entry.task().then(
+        (v) => { active--; entry.resolve(v as never); pump() },
+        (e) => { active--; entry.reject(e); pump() },
+      )
+    }
+  }
+  return {
+    enqueue<T>(task: () => Promise<T>): ThumbQueueHandle<T> {
+      let entry!: Entry
+      const promise = new Promise<T>((resolve, reject) => {
+        entry = {
+          task: task as () => Promise<unknown>,
+          resolve: resolve as (v: never) => void,
+          reject,
+          started: false,
+          cancelled: false,
+        }
+        waiting.push(entry)
+      })
+      pump()
+      return {
+        promise,
+        cancel: () => {
+          if (entry.started || entry.cancelled) return false
+          entry.cancelled = true
+          const i = waiting.indexOf(entry)
+          if (i >= 0) waiting.splice(i, 1)
+          entry.reject(new Error('thumb-queue-cancelled'))
+          return true
+        },
+      }
+    },
+  }
 }

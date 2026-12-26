@@ -4,6 +4,7 @@ package cache
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -229,11 +230,22 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 	// upsert the fresh items. Subfolders carry their own
 	// fingerprint and are pruned only when they change/vanish.
 	for _, p := range res.ChangedDirPaths {
-		if _, err := tx.Exec(`DELETE FROM gallery_items
-			WHERE source_id = ? AND path LIKE ? ESCAPE '\'
-			  AND instr(substr(path, ?), '/') = 0`,
-			sourceID, escapeLike(p)+"%", len([]rune(p))+1); err != nil {
-			return fmt.Errorf("cache: gallery scan prune changed: %w", err)
+		if p == "" {
+			continue
+		}
+		// Prune the canonical "/照片/" form and the legacy
+		// no-leading-slash form older scans stored for
+		// path-based drives without one （天翼 root files were
+		// indexed as "a.jpg"): without the second delete a
+		// deleted legacy row would linger forever, since the
+		// fresh upsert only rewrites rows that still exist.
+		for _, prefix := range []string{p, strings.TrimPrefix(p, "/")} {
+			if _, err := tx.Exec(`DELETE FROM gallery_items
+				WHERE source_id = ? AND path LIKE ? ESCAPE '\'
+				  AND instr(substr(path, ?), '/') = 0`,
+				sourceID, escapeLike(prefix)+"%", len([]rune(prefix))+1); err != nil {
+				return fmt.Errorf("cache: gallery scan prune changed: %w", err)
+			}
 		}
 	}
 	for _, items := range res.ChangedDirs {
@@ -246,6 +258,9 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 				 mount_id=excluded.mount_id, path=excluded.path,
 				 name=excluded.name, kind=excluded.kind,
 				 size=excluded.size, mod_time=excluded.mod_time,
+				 width=CASE WHEN excluded.width > 0 THEN excluded.width ELSE gallery_items.width END,
+				 height=CASE WHEN excluded.height > 0 THEN excluded.height ELSE gallery_items.height END,
+				 duration_sec=CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE gallery_items.duration_sec END,
 				 thumb_url=excluded.thumb_url`,
 				it.SourceID, it.MountID, it.Ref, it.Path, it.Name,
 				it.Kind, it.Size, it.ModTime.UTC().Format(time.RFC3339),
@@ -255,10 +270,22 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 		}
 	}
 	for _, prefix := range res.RemovedDirPaths {
-		if _, err := tx.Exec(`DELETE FROM gallery_items
-			WHERE source_id = ? AND path LIKE ? ESCAPE '\'`,
-			sourceID, escapeLike(prefix)+"%"); err != nil {
-			return fmt.Errorf("cache: gallery scan prune: %w", err)
+		// An empty prefix would LIKE-match every row of the
+		// source (the 天翼 root-file bug: parent of "a.jpg"
+		// computed as "" and the second scan wiped the whole
+		// index). Never let a malformed prefix delete.
+		if prefix == "" {
+			continue
+		}
+		for _, p := range []string{prefix, strings.TrimPrefix(prefix, "/")} {
+			if p == "" {
+				continue
+			}
+			if _, err := tx.Exec(`DELETE FROM gallery_items
+				WHERE source_id = ? AND path LIKE ? ESCAPE '\'`,
+				sourceID, escapeLike(p)+"%"); err != nil {
+				return fmt.Errorf("cache: gallery scan prune: %w", err)
+			}
 		}
 	}
 	// Fingerprints: replace the whole set for the source so
@@ -288,10 +315,33 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 	return tx.Commit()
 }
 
+// DeleteGallerySourcesByMount removes every source (and its
+// index) belonging to a mount being deleted, in the caller's
+// transaction when tx is non-nil. Deleting a drive must take
+// its gallery rows with it: left behind, the stream kept
+// showing the dead drive's photos and opening one resolved
+// the same path on a different drive.
+func deleteGallerySourcesByMountTx(tx *sql.Tx, mountID string) error {
+	for _, q := range []string{
+		`DELETE FROM gallery_items WHERE mount_id = ?`,
+		`DELETE FROM gallery_dirs WHERE source_id IN
+			(SELECT id FROM gallery_sources WHERE mount_id = ?)`,
+		`DELETE FROM gallery_sources WHERE mount_id = ?`,
+	} {
+		if _, err := tx.Exec(q, mountID); err != nil {
+			return fmt.Errorf("cache: delete gallery sources by mount: %w", err)
+		}
+	}
+	return nil
+}
+
 // ListGalleryItems returns one page of the gallery stream:
 // enabled sources only, newest first. sourceID "" = all
 // enabled sources. The second return is the total count for
 // the same filter (for the header count + pagination).
+// Items whose mount row is gone never enter the stream (a
+// drive deleted before the by-mount cleanup existed): the
+// JOIN on mounts is the guard, so totals stay exact.
 func (db *DB) ListGalleryItems(sourceID string, limit, offset int) ([]GalleryItem, int, error) {
 	where := `s.enabled = 1`
 	args := []any{}
@@ -301,7 +351,8 @@ func (db *DB) ListGalleryItems(sourceID string, limit, offset int) ([]GalleryIte
 	}
 	var total int
 	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM gallery_items i
-		JOIN gallery_sources s ON s.id = i.source_id WHERE `+where, args...).Scan(&total); err != nil {
+		JOIN gallery_sources s ON s.id = i.source_id
+		JOIN mounts m ON m.id = i.mount_id WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("cache: gallery items count: %w", err)
 	}
 	if limit <= 0 {
@@ -311,6 +362,7 @@ func (db *DB) ListGalleryItems(sourceID string, limit, offset int) ([]GalleryIte
 		i.name, i.kind, i.size, i.mod_time, i.width, i.height,
 		i.duration_sec, i.thumb_url
 		FROM gallery_items i JOIN gallery_sources s ON s.id = i.source_id
+		JOIN mounts m ON m.id = i.mount_id
 		WHERE `+where+` ORDER BY i.mod_time DESC, i.ref LIMIT ? OFFSET ?`,
 		append(args, limit, offset)...)
 	if err != nil {

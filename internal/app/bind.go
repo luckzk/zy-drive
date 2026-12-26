@@ -1451,6 +1451,13 @@ func (s *DesktopService) RescanGallerySource(id string) error {
 	return s.app.RescanGallerySource(id)
 }
 
+// MaybeRefreshGallerySources background-rescans enabled
+// sources whose index is over 30 minutes old (gallery page
+// entry); unchanged sources stay silent.
+func (s *DesktopService) MaybeRefreshGallerySources() error {
+	return s.app.MaybeRefreshGallerySources()
+}
+
 // ListGalleryItems returns one page of the gallery stream
 // (enabled sources, newest first).
 func (s *DesktopService) ListGalleryItems(sourceID string, limit, offset int) (*GalleryItemsPage, error) {

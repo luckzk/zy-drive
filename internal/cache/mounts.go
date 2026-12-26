@@ -250,6 +250,11 @@ func (db *DB) DeleteMount(id string) error {
 			return fmt.Errorf("cache: delete mount: %w", err)
 		}
 	}
+	// Gallery sources/index of the deleted drive go too, in
+	// the same transaction (gallery.go).
+	if err := deleteGallerySourcesByMountTx(tx, id); err != nil {
+		return err
+	}
 	if err == nil {
 		if _, err := tx.Exec(`UPDATE mounts SET sort_order = sort_order - 1
 			WHERE group_name = ? AND sort_order > ?`, group, sortOrder); err != nil {

@@ -51,6 +51,9 @@ type mockFS struct {
 	// make it fail, quotaBody records the raw request body of
 	// the last Quota call (to assert the `null` Void form).
 	quotaResp   map[string]any
+	thumbArg    string
+	thumbStatus int
+	thumbErr    string
 	quotaStatus int
 	quotaErr    string
 	quotaBody   string
@@ -740,6 +743,14 @@ func (m *mockFS) handler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{})
 	case "/2/files/get_temporary_link":
 		writeJSON(w, map[string]any{"link": "https://dl.dropboxusercontent.com/s/tmp"})
+	case "/2/files/get_thumbnail_v2":
+		m.thumbArg = r.Header.Get("Dropbox-API-Arg")
+		if m.thumbStatus != 0 {
+			writeErr(w, m.thumbStatus, m.thumbErr)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("\xff\xd8thumb-bytes"))
 	case "/2/users/get_space_usage":
 		m.quotaBody = rawBody
 		m.quotaAuth = append(m.quotaAuth, r.Header.Get("Authorization"))
@@ -988,8 +999,11 @@ func TestDropboxSearchShareThumbnail(t *testing.T) {
 	if err := p.RevokeShare(ctx, "a.txt"); err != nil {
 		t.Fatalf("RevokeShare: %v", err)
 	}
-	if _, err := p.Thumbnail(ctx, "a.txt"); err != nil {
-		t.Fatalf("Thumbnail: %v", err)
+	// Thumbnail is byte-form now (get_thumbnail_v2); a.txt is
+	// not a thumbnaillable type, so ErrNoThumbnail — never a
+	// temporary link to the original file.
+	if _, _, err := p.ThumbnailBytes(ctx, "a.txt", 320); !errors.Is(err, storage.ErrNoThumbnail) {
+		t.Fatalf("ThumbnailBytes a.txt: %v, want ErrNoThumbnail", err)
 	}
 	if _, _, err := p.Delta(ctx, ""); err != nil {
 		t.Fatalf("Delta: %v", err)

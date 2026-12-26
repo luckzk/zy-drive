@@ -92,10 +92,17 @@ export function CacheSection({
           title="画廊缩略图缓存占用"
           desc={
             galleryThumbInfo
-              ? `${formatSize(galleryThumbInfo.sizeBytes)}（${galleryThumbInfo.fileCount} 张），上限 ${galleryThumbInfo.limitMB >= 1024 ? `${galleryThumbInfo.limitMB / 1024} GB` : `${galleryThumbInfo.limitMB} MB`}。没有原生缩略图的网盘（S3/R2、MEGA、本地等）缩略图在本机生成后缓存在这里。`
+              ? `${formatSize(galleryThumbInfo.sizeBytes)}（${galleryThumbInfo.fileCount} 张），上限 ${galleryThumbInfo.limitMB >= 1024 ? `${galleryThumbInfo.limitMB / 1024} GB` : `${galleryThumbInfo.limitMB} MB`}。各网盘的缩略图（原生接口拿到的和本机生成的）都缓存在系统缓存目录里，系统可能清理它，删了打开画廊会自动重新生成，不丢云端数据。`
               : '画廊缩略图缓存信息暂不可用（后端没返回）。'
           }
         />
+        {galleryThumbInfo?.sources?.map((src) => (
+          <Row
+            key={src.sourceId}
+            title={`画廊来源 · ${src.sourceName}`}
+            desc={`${formatSize(src.sizeBytes)}（${src.fileCount} 张）`}
+          />
+        ))}
         <Row
           title="画廊缩略图缓存上限"
           desc="超上限时按最后访问时间淘汰最久没看的缩略图；改小上限保存后立即裁剪。清理只清缩略图，打开画廊时按需重新生成，网盘原图不动。"

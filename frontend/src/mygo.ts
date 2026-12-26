@@ -855,11 +855,24 @@ export interface GallerySourceInput {
   path: string;
 }
 
-/** GalleryThumbCacheInfo mirrors PreviewCacheInfo for Settings. */
+/**
+ * GalleryThumbCacheInfo mirrors PreviewCacheInfo for Settings,
+ * plus the per-source breakdown (cache is stored one directory
+ * per gallery source).
+ */
 export interface GalleryThumbCacheInfo {
   sizeBytes: number;
   fileCount: number;
   limitMB: number;
+  sources?: GalleryThumbCacheSource[];
+}
+
+/** GalleryThumbCacheSource is one source bucket's usage. */
+export interface GalleryThumbCacheSource {
+  sourceId: string;
+  sourceName: string;
+  sizeBytes: number;
+  fileCount: number;
 }
 
 /**
@@ -1431,6 +1444,16 @@ export interface Node {
    */
   version?: string;
   mime?: string;
+  /**
+   * Width/Height/DurationSec are media metadata when the
+   * provider's listing carries it (Google Drive
+   * imageMediaMetadata / videoMediaMetadata). 0 = unknown,
+   * never invented. The gallery index copies them so video
+   * cards can show a real duration badge.
+   */
+  width?: number;
+  height?: number;
+  durationSec?: number;
   /**
    * StorageClass is the provider's storage tier, display-only
    * (S3/R2: STANDARD, STANDARD_IA, GLACIER, ...). Empty when
@@ -3287,6 +3310,12 @@ export const DesktopService = {
   lockGPGKey: bind<[string], void>("DesktopService.LockGPGKey", (id: string) => [id]),
   /** LockVault drops the in-memory master key. */
   lockVault: bind<[string], void>("DesktopService.LockVault", (id: string) => [id]),
+  /**
+   * MaybeRefreshGallerySources background-rescans enabled
+   * sources whose index is over 30 minutes old (gallery page
+   * entry); unchanged sources stay silent.
+   */
+  maybeRefreshGallerySources: bind<[], void>("DesktopService.MaybeRefreshGallerySources", () => []),
   /** Mkdir creates one folder on a mount (upload target picker). */
   mkdir: bind<[string, string], void>("DesktopService.Mkdir", (mountID: string, ref: string) => [mountID, ref]),
   /**

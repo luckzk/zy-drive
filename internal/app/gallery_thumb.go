@@ -17,6 +17,7 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,17 +30,19 @@ import (
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
+	"github.com/luckzk/zy-drive/internal/netproxy"
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
 // gallery_thumb.go — the unified thumbnail service behind the
 // gallery page. Three tiers, decided per mount (gallery.go
 // galleryThumbModeOf):
-//   - native URL (OneDrive / Google Drive / Dropbox / Drime /
+//   - native URL (OneDrive / Google Drive / Drime /
 //     天翼 / pCloud): the provider's official thumbnail link,
 //     handed to the webview as-is, cached in memory briefly so
 //     a page of cards is not a page of API calls on re-render.
-//   - native bytes (Box): the official endpoint returns
+//   - native bytes (Box, Dropbox get_thumbnail_v2): the
+//     official endpoint returns
 //     authenticated bytes; they are cached on disk and served
 //     back as a data URL — a token never reaches the frontend.
 //   - generated (S3/R2, MEGA, local, and native misses): the
@@ -72,11 +75,22 @@ type GalleryThumbResult struct {
 	Height      int    `json:"height,omitempty"`
 }
 
-// GalleryThumbCacheInfo mirrors PreviewCacheInfo for Settings.
+// GalleryThumbCacheInfo mirrors PreviewCacheInfo for Settings,
+// plus the per-source breakdown (cache is stored one directory
+// per gallery source).
 type GalleryThumbCacheInfo struct {
-	SizeBytes int64 `json:"sizeBytes"`
-	FileCount int   `json:"fileCount"`
-	LimitMB   int   `json:"limitMB"`
+	SizeBytes int64                     `json:"sizeBytes"`
+	FileCount int                       `json:"fileCount"`
+	LimitMB   int                       `json:"limitMB"`
+	Sources   []GalleryThumbCacheSource `json:"sources,omitempty"`
+}
+
+// GalleryThumbCacheSource is one source bucket's usage.
+type GalleryThumbCacheSource struct {
+	SourceID   string `json:"sourceId"`
+	SourceName string `json:"sourceName"`
+	SizeBytes  int64  `json:"sizeBytes"`
+	FileCount  int    `json:"fileCount"`
 }
 
 const (
@@ -95,6 +109,11 @@ type galleryThumbService struct {
 	sem      chan struct{}
 	inflight map[string]*galleryThumbCall
 	native   map[string]galleryNativeThumb
+	// In-memory accounting, built by one walk at startup and
+	// maintained on every write/delete: trimming never scans
+	// the directory on the write path, only when over cap.
+	totalBytes int64
+	fileCount  int
 }
 
 type galleryThumbCall struct {
@@ -121,12 +140,14 @@ func (a *App) galleryThumbs() (*galleryThumbService, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	a.galleryThumb = &galleryThumbService{
+	svc := &galleryThumbService{
 		dir:      dir,
 		sem:      make(chan struct{}, galleryThumbConcurrency),
 		inflight: map[string]*galleryThumbCall{},
 		native:   map[string]galleryNativeThumb{},
 	}
+	svc.initCacheDir()
+	a.galleryThumb = svc
 	return a.galleryThumb, nil
 }
 
@@ -154,14 +175,33 @@ func galleryThumbWidth(width int) int {
 	return 320
 }
 
+// galleryThumbBucket is the on-disk directory for one source.
+// Requests without a source context (or with a malformed id)
+// land in the shared bucket — never a path traversal, never
+// another source's directory.
+func galleryThumbBucket(sourceID string) string {
+	if sourceID == "" {
+		return "_shared"
+	}
+	for _, r := range sourceID {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' || r == '_'
+		if !ok {
+			return "_shared"
+		}
+	}
+	return sourceID
+}
+
 func galleryThumbKey(mountID, ref string, size int64, modTime string, width int) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%d",
 		mountID, ref, size, modTime, width)))
 	return hex.EncodeToString(sum[:])
 }
 
-// GalleryThumbnail answers one card's thumbnail. sourceID is
-// only for recording learned dimensions back into the index.
+// GalleryThumbnail answers one card's thumbnail. sourceID
+// picks the cache bucket and records learned dimensions back
+// into the index.
 func (a *App) GalleryThumbnail(ctx context.Context, sourceID, mountID, ref, name, kind string, size int64, modTime string, width int) (*GalleryThumbResult, error) {
 	if _, isVault := parseVaultMountID(mountID); isVault {
 		return &GalleryThumbResult{Placeholder: true}, nil
@@ -176,11 +216,13 @@ func (a *App) GalleryThumbnail(ctx context.Context, sourceID, mountID, ref, name
 	}
 	width = galleryThumbWidth(width)
 	key := galleryThumbKey(mountID, ref, size, modTime, width)
+	bucket := galleryThumbBucket(sourceID)
+	dedupeKey := bucket + "/" + key
 
 	// Dedupe concurrent asks for the same card (scroll churn
 	// re-asks; generation must happen once).
 	svc.mu.Lock()
-	if call, flying := svc.inflight[key]; flying {
+	if call, flying := svc.inflight[dedupeKey]; flying {
 		svc.mu.Unlock()
 		select {
 		case <-call.done:
@@ -190,21 +232,56 @@ func (a *App) GalleryThumbnail(ctx context.Context, sourceID, mountID, ref, name
 		}
 	}
 	call := &galleryThumbCall{done: make(chan struct{})}
-	svc.inflight[key] = call
+	svc.inflight[dedupeKey] = call
 	svc.mu.Unlock()
 	defer func() {
 		svc.mu.Lock()
-		delete(svc.inflight, key)
+		delete(svc.inflight, dedupeKey)
 		svc.mu.Unlock()
 		close(call.done)
 	}()
-	call.res, call.err = a.galleryThumbnailOnce(ctx, svc, h, sourceID, mountID, ref, name, kind, size, modTime, width, key)
+	call.res, call.err = a.galleryThumbnailOnce(ctx, svc, h, sourceID, bucket, mountID, ref, name, kind, size, modTime, width, key)
 	return call.res, call.err
 }
 
-func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService, h MountHandle, sourceID, mountID, ref, name, kind string, size int64, modTime string, width int, key string) (*GalleryThumbResult, error) {
-	// Disk cache first (generated + Box bytes live here).
-	if data, ct, err := svc.readCache(key); err == nil && len(data) > 0 {
+// galleryThumbNegativeTTL bounds how long a definitive
+// "no thumbnail" answer is remembered. The cache key already
+// contains size+modTime, so a changed file retries at once;
+// the TTL only covers the provider later gaining a thumbnail
+// (or a future ZyDrive learning to decode the format).
+const galleryThumbNegativeTTL = 24 * time.Hour
+
+// galleryUndecodableExts are formats Go's image decoders here
+// cannot read (HEIC/HEIF + camera RAW). Downloading the
+// original to discover that — up to 96MB a card, every page
+// entry — was pure waste; native-tier drives still get first
+// crack above, this only skips local generation.
+var galleryUndecodableExts = map[string]bool{
+	"heic": true, "heif": true, "avif": true,
+	"raw": true, "cr2": true, "cr3": true, "nef": true,
+	"arw": true, "dng": true, "orf": true, "rw2": true,
+}
+
+func (svc *galleryThumbService) negativePath(bucket, key string) string {
+	return filepath.Join(svc.dir, bucket, key+".neg")
+}
+
+func (svc *galleryThumbService) readNegative(bucket, key string) bool {
+	fi, err := os.Stat(svc.negativePath(bucket, key))
+	return err == nil && time.Since(fi.ModTime()) < galleryThumbNegativeTTL
+}
+
+func (svc *galleryThumbService) writeNegative(bucket, key string) {
+	p := svc.negativePath(bucket, key)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(p, []byte("no thumbnail\n"), 0o644)
+}
+
+func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService, h MountHandle, sourceID, bucket, mountID, ref, name, kind string, size int64, modTime string, width int, key string) (*GalleryThumbResult, error) {
+	// Disk cache first (generated + native bytes live here).
+	if data, ct, err := svc.readCache(bucket, key); err == nil && len(data) > 0 {
 		w, hh := imageDims(data)
 		return &GalleryThumbResult{
 			URL:       "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data),
@@ -212,40 +289,68 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 			Width:     w, Height: hh,
 		}, nil
 	}
+	// Negative cache: a definitive placeholder answer from
+	// before (undecodable format, no native video poster,
+	// oversize original) is served without re-downloading
+	// the original or re-asking the provider.
+	if svc.readNegative(bucket, key) {
+		return &GalleryThumbResult{Placeholder: true}, nil
+	}
+	placeholder := func(definitive bool) (*GalleryThumbResult, error) {
+		if definitive {
+			svc.writeNegative(bucket, key)
+		}
+		return &GalleryThumbResult{Placeholder: true}, nil
+	}
 
 	mode := galleryThumbModeOf(h.Mount.Provider)
+	// definitiveNoNative stays true unless a native attempt
+	// failed transiently (network/429/auth): only then is a
+	// placeholder worth remembering.
+	definitiveNoNative := true
 	if mode == GalleryThumbNative {
+		// Byte form first (Dropbox/Box official endpoints);
+		// URL form second. A provider implementing both must
+		// not win with a URL that is secretly the original.
+		if tb, ok := h.Provider.(storage.ThumbnailByter); ok {
+			res, err := svc.nativeBytes(ctx, a, tb, bucket, mountID, ref, width, key)
+			if err == nil {
+				return res, nil
+			}
+			if !errors.Is(err, storage.ErrNoThumbnail) {
+				definitiveNoNative = false
+				log.Printf("gallery: native thumb bytes mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
+			}
+		}
 		if th, ok := h.Provider.(storage.Thumber); ok {
-			if res, err := svc.nativeURL(ctx, th, mountID, ref); err == nil {
+			if res, err := svc.nativeURLCached(ctx, a, th, bucket, mountID, ref, key); err == nil {
 				return res, nil
 			} else if !errors.Is(err, storage.ErrNoThumbnail) {
+				definitiveNoNative = false
 				log.Printf("gallery: native thumb mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			}
 			// No native thumbnail: fall through to local
 			// generation for images, placeholder for videos.
 		}
-		if tb, ok := h.Provider.(storage.ThumbnailByter); ok {
-			res, err := svc.nativeBytes(ctx, a, tb, mountID, ref, width, key)
-			if err == nil {
-				return res, nil
-			}
-			if !errors.Is(err, storage.ErrNoThumbnail) {
-				log.Printf("gallery: native thumb bytes mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
-			}
-		}
 	}
 
 	if kind == "video" {
 		// No local frame extraction without ffmpeg.
-		return &GalleryThumbResult{Placeholder: true}, nil
+		return placeholder(definitiveNoNative)
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), "."))
+	if galleryUndecodableExts[ext] {
+		// Definitive only when native definitively has none;
+		// a transient native failure must retry next entry.
+		return placeholder(definitiveNoNative)
 	}
 	if size > galleryThumbMaxOriginal {
-		return &GalleryThumbResult{Placeholder: true}, nil
+		return placeholder(true)
 	}
-	res, err := svc.generate(ctx, a, h, mountID, ref, name, width, key)
+	res, err := svc.generate(ctx, a, h, bucket, mountID, ref, name, width, key)
 	if err != nil {
 		if errors.Is(err, errGalleryUndecodable) {
-			return &GalleryThumbResult{Placeholder: true}, nil
+			return placeholder(true)
 		}
 		log.Printf("gallery: generate thumb mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("生成缩略图", h.Mount.Provider, err))
@@ -256,33 +361,91 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 	return res, nil
 }
 
-// nativeURL serves a provider thumbnail link, briefly cached
-// in memory (links are short-lived; 10 minutes is well inside
-// every provider's expiry and saves re-render stampedes).
-func (svc *galleryThumbService) nativeURL(ctx context.Context, th storage.Thumber, mountID, ref string) (*GalleryThumbResult, error) {
+// nativeURLCached serves a provider thumbnail link, but
+// downloads the small image bytes into the disk cache first:
+// the next entry (or a dead link / no network) serves the
+// cached bytes instead of re-asking the provider. The link
+// itself is briefly memory-cached. Any download/validation
+// failure falls back to handing the link to the webview
+// exactly as before — never worse than link-direct. Only
+// bytes that decode as an image are cached, so a provider
+// placeholder page can never poison the cache.
+func (svc *galleryThumbService) nativeURLCached(ctx context.Context, a *App, th storage.Thumber, bucket, mountID, ref, key string) (*GalleryThumbResult, error) {
 	ck := mountID + "\x00" + ref
 	svc.mu.Lock()
-	if hit, ok := svc.native[ck]; ok && time.Since(hit.at) < galleryThumbNativeTTL {
+	hit, ok := svc.native[ck]
+	svc.mu.Unlock()
+	var u string
+	if ok && time.Since(hit.at) < galleryThumbNativeTTL {
+		u = hit.url
+	} else {
+		var err error
+		u, err = th.Thumbnail(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		if u == "" {
+			return nil, storage.ErrNoThumbnail
+		}
+		svc.mu.Lock()
+		svc.native[ck] = galleryNativeThumb{url: u, at: time.Now()}
 		svc.mu.Unlock()
-		return &GalleryThumbResult{URL: hit.url}, nil
 	}
-	svc.mu.Unlock()
-	u, err := th.Thumbnail(ctx, ref)
-	if err != nil {
-		return nil, err
+	if data, ct, err := svc.downloadThumb(ctx, u); err == nil {
+		svc.writeCache(a, bucket, key, data)
+		w, hh := imageDims(data)
+		return &GalleryThumbResult{
+			URL:   "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data),
+			Width: w, Height: hh,
+		}, nil
+	} else {
+		log.Printf("gallery: native thumb download mount=%s: %v (link-direct fallback)", mountID, err)
 	}
-	if u == "" {
-		return nil, storage.ErrNoThumbnail
-	}
-	svc.mu.Lock()
-	svc.native[ck] = galleryNativeThumb{url: u, at: time.Now()}
-	svc.mu.Unlock()
 	return &GalleryThumbResult{URL: u}, nil
+}
+
+// downloadThumb fetches one native thumbnail link with a
+// timeout and size cap, validating it really is an image.
+func (svc *galleryThumbService) downloadThumb(ctx context.Context, u string) ([]byte, string, error) {
+	select {
+	case svc.sem <- struct{}{}:
+		defer func() { <-svc.sem }()
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := netproxy.NewClient(15).Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("thumbnail link http %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(data) == 0 || len(data) > 8<<20 {
+		return nil, "", fmt.Errorf("thumbnail link size %d out of range", len(data))
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, "", fmt.Errorf("thumbnail link is not an image")
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(ct, "image/") {
+		ct = "image/" + format
+	}
+	return data, ct, nil
 }
 
 // nativeBytes caches provider thumbnail bytes (Box) on disk
 // and serves them as a data URL.
-func (svc *galleryThumbService) nativeBytes(ctx context.Context, a *App, tb storage.ThumbnailByter, mountID, ref string, width int, key string) (*GalleryThumbResult, error) {
+func (svc *galleryThumbService) nativeBytes(ctx context.Context, a *App, tb storage.ThumbnailByter, bucket, mountID, ref string, width int, key string) (*GalleryThumbResult, error) {
 	select {
 	case svc.sem <- struct{}{}:
 		defer func() { <-svc.sem }()
@@ -304,7 +467,7 @@ func (svc *galleryThumbService) nativeBytes(ctx context.Context, a *App, tb stor
 	if ct == "" {
 		ct = "image/jpeg"
 	}
-	svc.writeCache(a, key, data, ct)
+	svc.writeCache(a, bucket, key, data)
 	w, hh := imageDims(data)
 	return &GalleryThumbResult{
 		URL:   "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data),
@@ -316,7 +479,7 @@ var errGalleryUndecodable = errors.New("gallery: undecodable image")
 
 // generate downloads the original (EXIF embedded thumbnail
 // first for JPEGs) and scales it down locally.
-func (svc *galleryThumbService) generate(ctx context.Context, a *App, h MountHandle, mountID, ref, name string, width int, key string) (*GalleryThumbResult, error) {
+func (svc *galleryThumbService) generate(ctx context.Context, a *App, h MountHandle, bucket, mountID, ref, name string, width int, key string) (*GalleryThumbResult, error) {
 	select {
 	case svc.sem <- struct{}{}:
 		defer func() { <-svc.sem }()
@@ -360,7 +523,7 @@ func (svc *galleryThumbService) generate(ctx context.Context, a *App, h MountHan
 	if err != nil {
 		return nil, errGalleryUndecodable
 	}
-	svc.writeCache(a, key, data, ct)
+	svc.writeCache(a, bucket, key, data)
 	return &GalleryThumbResult{
 		URL:       "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(data),
 		Generated: true,
@@ -406,13 +569,55 @@ func (svc *galleryThumbService) exifThumbnail(ctx context.Context, h MountHandle
 }
 
 // --- disk cache ---
+//
+// Layout: <dir>/<sourceID>/<key>.img (+ .neg negative
+// markers), one bucket per gallery source so removing a
+// source (or its drive) deletes exactly its cache. Requests
+// without a source land in _shared. The pre-bucket flat
+// layout is invalidated at startup (files deleted, thumbs
+// regenerate) — simpler and safer than migrating keys whose
+// source is unknown. The directory is the OS cache dir: the
+// system may purge it, everything regenerates, cloud data
+// is never in here.
 
-func (svc *galleryThumbService) cachePath(key string) string {
-	return filepath.Join(svc.dir, key+".img")
+func (svc *galleryThumbService) cachePath(bucket, key string) string {
+	return filepath.Join(svc.dir, bucket, key+".img")
 }
 
-func (svc *galleryThumbService) readCache(key string) ([]byte, string, error) {
-	p := svc.cachePath(key)
+// initCacheDir clears crash leftovers (.part), invalidates
+// the legacy flat layout, and builds the in-memory account
+// with one walk.
+func (svc *galleryThumbService) initCacheDir() {
+	entries, err := os.ReadDir(svc.dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		p := filepath.Join(svc.dir, e.Name())
+		if !e.IsDir() {
+			// Legacy flat file or stray .part: invalidate.
+			_ = os.Remove(p)
+			continue
+		}
+		inner, _ := os.ReadDir(p)
+		for _, f := range inner {
+			fp := filepath.Join(p, f.Name())
+			if strings.HasSuffix(f.Name(), ".part") {
+				_ = os.Remove(fp)
+				continue
+			}
+			if strings.HasSuffix(f.Name(), ".img") {
+				if fi, err := f.Info(); err == nil {
+					svc.totalBytes += fi.Size()
+					svc.fileCount++
+				}
+			}
+		}
+	}
+}
+
+func (svc *galleryThumbService) readCache(bucket, key string) ([]byte, string, error) {
+	p := svc.cachePath(bucket, key)
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return nil, "", err
@@ -427,27 +632,49 @@ func (svc *galleryThumbService) readCache(key string) ([]byte, string, error) {
 	return data, ct, nil
 }
 
-func (svc *galleryThumbService) writeCache(a *App, key string, data []byte, _ string) {
-	p := svc.cachePath(key)
+func (svc *galleryThumbService) writeCache(a *App, bucket, key string, data []byte) {
+	p := svc.cachePath(bucket, key)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
 	tmp := p + ".part"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return
+	}
+	var oldSize int64
+	replacing := false
+	if fi, err := os.Stat(p); err == nil {
+		oldSize, replacing = fi.Size(), true
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)
 		return
 	}
+	svc.mu.Lock()
+	svc.totalBytes += int64(len(data)) - oldSize
+	if !replacing {
+		svc.fileCount++
+	}
+	over := svc.totalBytes
+	svc.mu.Unlock()
 	limitMB := galleryThumbDefaultLimitMB
 	if s, err := a.GetSettings(); err == nil && s.GalleryThumbCacheLimitMB > 0 {
 		limitMB = s.GalleryThumbCacheLimitMB
 	}
-	svc.trim(int64(limitMB) << 20)
+	if over > int64(limitMB)<<20 {
+		svc.trim(int64(limitMB) << 20)
+	}
 }
 
-// trim evicts least-recently-accessed thumbs over the cap.
+// trim batch-evicts least-recently-accessed thumbs down to
+// 90% of the cap, but only when the in-memory account says
+// we are over it — the directory walk happens here, never
+// on every write. Settings shrinking the cap calls this too.
 func (svc *galleryThumbService) trim(limitBytes int64) {
-	entries, err := os.ReadDir(svc.dir)
-	if err != nil {
+	svc.mu.Lock()
+	over := svc.totalBytes > limitBytes
+	svc.mu.Unlock()
+	if !over {
 		return
 	}
 	type f struct {
@@ -457,33 +684,97 @@ func (svc *galleryThumbService) trim(limitBytes int64) {
 	}
 	var files []f
 	var total int64
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".img") {
+	buckets, _ := os.ReadDir(svc.dir)
+	for _, b := range buckets {
+		if !b.IsDir() {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil {
-			continue
+		inner, _ := os.ReadDir(filepath.Join(svc.dir, b.Name()))
+		for _, e := range inner {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".img") {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			files = append(files, f{filepath.Join(svc.dir, b.Name(), e.Name()), info.Size(), info.ModTime()})
+			total += info.Size()
 		}
-		files = append(files, f{filepath.Join(svc.dir, e.Name()), info.Size(), info.ModTime()})
-		total += info.Size()
 	}
-	if total <= limitBytes {
-		return
-	}
+	target := limitBytes * 9 / 10
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	removedBytes := int64(0)
+	removedCount := 0
 	for _, file := range files {
-		if total <= limitBytes {
+		if total-removedBytes <= target {
 			break
 		}
 		if err := os.Remove(file.path); err == nil {
-			total -= file.size
+			removedBytes += file.size
+			removedCount++
 		}
 	}
+	svc.mu.Lock()
+	svc.totalBytes = total - removedBytes
+	svc.fileCount -= removedCount
+	if svc.fileCount < 0 {
+		svc.fileCount = 0
+	}
+	svc.mu.Unlock()
+}
+
+// deleteBucket removes one source's whole cache bucket
+// (source removed / drive deleted) and settles the account.
+func (svc *galleryThumbService) deleteBucket(bucket string) {
+	dir := filepath.Join(svc.dir, bucket)
+	var bytes int64
+	count := 0
+	inner, _ := os.ReadDir(dir)
+	for _, e := range inner {
+		if strings.HasSuffix(e.Name(), ".img") {
+			if fi, err := e.Info(); err == nil {
+				bytes += fi.Size()
+				count++
+			}
+		}
+	}
+	_ = os.RemoveAll(dir)
+	svc.mu.Lock()
+	svc.totalBytes -= bytes
+	if svc.totalBytes < 0 {
+		svc.totalBytes = 0
+	}
+	svc.fileCount -= count
+	if svc.fileCount < 0 {
+		svc.fileCount = 0
+	}
+	svc.mu.Unlock()
+}
+
+// deleteKey removes one item's cached thumb + negative
+// marker (file changed/deleted in a scan) at both widths.
+func (svc *galleryThumbService) deleteKey(bucket, key string) {
+	p := svc.cachePath(bucket, key)
+	if fi, err := os.Stat(p); err == nil {
+		if os.Remove(p) == nil {
+			svc.mu.Lock()
+			svc.totalBytes -= fi.Size()
+			if svc.totalBytes < 0 {
+				svc.totalBytes = 0
+			}
+			if svc.fileCount > 0 {
+				svc.fileCount--
+			}
+			svc.mu.Unlock()
+		}
+	}
+	_ = os.Remove(svc.negativePath(bucket, key))
 }
 
 // GalleryThumbCacheInfo reports the on-disk thumbnail cache
-// for Settings → 缓存.
+// for Settings → 缓存： totals from the in-memory account,
+// per-source rows from one bucket walk (settings page only).
 func (a *App) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error) {
 	svc, err := a.galleryThumbs()
 	if err != nil {
@@ -493,21 +784,50 @@ func (a *App) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error) {
 	if s, err := a.GetSettings(); err == nil && s.GalleryThumbCacheLimitMB > 0 {
 		info.LimitMB = s.GalleryThumbCacheLimitMB
 	}
-	entries, _ := os.ReadDir(svc.dir)
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".img") {
-			continue
-		}
-		if fi, err := e.Info(); err == nil {
-			info.SizeBytes += fi.Size()
-			info.FileCount++
+	svc.mu.Lock()
+	info.SizeBytes = svc.totalBytes
+	info.FileCount = svc.fileCount
+	svc.mu.Unlock()
+	names := map[string]string{}
+	if rows, err := a.DB.ListGallerySources(); err == nil {
+		for _, r := range rows {
+			names[r.ID] = a.gallerySourceLabel(r)
 		}
 	}
+	buckets, _ := os.ReadDir(svc.dir)
+	for _, b := range buckets {
+		if !b.IsDir() {
+			continue
+		}
+		row := GalleryThumbCacheSource{SourceID: b.Name(), SourceName: names[b.Name()]}
+		if row.SourceName == "" {
+			if b.Name() == "_shared" {
+				row.SourceName = "其他"
+			} else {
+				row.SourceName = "已移除的来源"
+			}
+		}
+		inner, _ := os.ReadDir(filepath.Join(svc.dir, b.Name()))
+		for _, e := range inner {
+			if strings.HasSuffix(e.Name(), ".img") {
+				if fi, err := e.Info(); err == nil {
+					row.SizeBytes += fi.Size()
+					row.FileCount++
+				}
+			}
+		}
+		if row.FileCount > 0 {
+			info.Sources = append(info.Sources, row)
+		}
+	}
+	sort.Slice(info.Sources, func(i, j int) bool {
+		return info.Sources[i].SizeBytes > info.Sources[j].SizeBytes
+	})
 	return info, nil
 }
 
-// ClearGalleryThumbCache wipes generated/native-bytes thumbs.
-// They regenerate on demand; cloud files are never touched.
+// ClearGalleryThumbCache wipes every bucket. Thumbs
+// regenerate on demand; cloud files are never touched.
 func (a *App) ClearGalleryThumbCache() (*GalleryThumbCacheInfo, error) {
 	svc, err := a.galleryThumbs()
 	if err != nil {
@@ -515,12 +835,12 @@ func (a *App) ClearGalleryThumbCache() (*GalleryThumbCacheInfo, error) {
 	}
 	entries, _ := os.ReadDir(svc.dir)
 	for _, e := range entries {
-		if !e.IsDir() {
-			_ = os.Remove(filepath.Join(svc.dir, e.Name()))
-		}
+		_ = os.RemoveAll(filepath.Join(svc.dir, e.Name()))
 	}
 	svc.mu.Lock()
 	svc.native = map[string]galleryNativeThumb{}
+	svc.totalBytes = 0
+	svc.fileCount = 0
 	svc.mu.Unlock()
 	return a.GalleryThumbCacheInfo()
 }

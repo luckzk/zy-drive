@@ -14,12 +14,13 @@
 // multi-select and download match the file list. Vaults never
 // appear as sources.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ExternalPlayer, GalleryItem, GallerySource, Mount, Node } from '../mygo'
+import type { ExternalPlayer, GalleryItem, GallerySource, GalleryThumbResult, Mount, Node } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatDurationSecs, formatRelativeTime, formatSize, formatTime } from '../lib/format'
 import {
   cardAspect,
+  createThumbQueue,
   clampColumns,
   filterChips,
   galleryEmptyState,
@@ -29,6 +30,7 @@ import {
   sourceLabel,
   thumbModeLabel,
   type GalleryLayout,
+  type ThumbQueueHandle,
 } from '../lib/gallery'
 import { buildFileContextMenuItems, type OpenWithMenuApp } from '../lib/contextMenu'
 import { openInExternalPlayer, startOpenWithApp, startReveal } from '../lib/openActions'
@@ -145,6 +147,13 @@ export default function GalleryPage({
     void reload()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter])
+
+  // Freshness: entering the gallery background-rescans
+  // sources not scanned in 30 minutes. The old index shows
+  // first; a changed source refreshes via gallery.scan-done.
+  useEffect(() => {
+    void api.maybeRefreshGallerySources().catch(() => {})
+  }, [])
 
   // A finished scan refreshes sources + stream in place; the
   // Toast itself is App-level (visible after navigating away).
@@ -889,6 +898,10 @@ export default function GalleryPage({
   )
 }
 
+// One queue for the whole page: at most 6 thumbnail RPCs in
+// flight however fast the user scrolls (lib/gallery.ts).
+const thumbQueue = createThumbQueue(6)
+
 // GalleryCard: one photo/video. The thumbnail is requested
 // only when the card nears the viewport; until then (and on
 // placeholder answers) a labelled placeholder box holds the
@@ -920,20 +933,35 @@ function GalleryCard({
     const el = ref.current
     if (!el || thumb !== null) return
     let cancelled = false
+    let handle: ThumbQueueHandle<GalleryThumbResult> | null = null
     const observer = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((en) => en.isIntersecting)) return
-        observer.disconnect()
-        api
-          .galleryThumbnail(item.sourceId, item.mountId, item.ref, item.name, item.kind, item.size, item.modTime, 320)
+        const near = entries.some((en) => en.isIntersecting)
+        if (!near) {
+          // Scrolled past before the request started: drop it
+          // from the queue so on-screen cards go first. It
+          // re-queues if the card comes back.
+          if (handle?.cancel()) handle = null
+          return
+        }
+        if (handle) return
+        handle = thumbQueue.enqueue(() =>
+          api.galleryThumbnail(item.sourceId, item.mountId, item.ref, item.name, item.kind, item.size, item.modTime, 320),
+        )
+        handle.promise
           .then((res) => {
             if (cancelled) return
             if (res.placeholder || !res.url) setThumb('placeholder')
             else setThumb({ url: res.url, generated: res.generated })
             if (res.width && res.height) setDims({ w: res.width, h: res.height })
           })
-          .catch(() => {
-            if (!cancelled) setThumb('placeholder')
+          .catch((e) => {
+            if (cancelled) return
+            if (e instanceof Error && e.message === 'thumb-queue-cancelled') {
+              handle = null
+              return
+            }
+            setThumb('placeholder')
           })
       },
       { rootMargin: '400px' },
@@ -941,6 +969,7 @@ function GalleryCard({
     observer.observe(el)
     return () => {
       cancelled = true
+      handle?.cancel()
       observer.disconnect()
     }
   }, [item, thumb])

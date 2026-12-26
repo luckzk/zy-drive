@@ -349,6 +349,18 @@ type driveFile struct {
 	// Node.Version carries it for FP conflict comparison.
 	HeadRevisionID string `json:"headRevisionId"`
 	Version        string `json:"version"`
+	// Media metadata (gallery duration badge + aspect ratio):
+	// Drive reports these in the listing itself, no extra
+	// call. durationMillis is a string-encoded int64.
+	ImageMediaMetadata *struct {
+		Width  int `json:"width"`
+		Height int `json:"height"`
+	} `json:"imageMediaMetadata,omitempty"`
+	VideoMediaMetadata *struct {
+		Width          int   `json:"width"`
+		Height         int   `json:"height"`
+		DurationMillis int64 `json:"durationMillis,string,omitempty"`
+	} `json:"videoMediaMetadata,omitempty"`
 }
 
 func (f driveFile) node(displayPath string) domain.Node {
@@ -388,6 +400,17 @@ func (f driveFile) node(displayPath string) domain.Node {
 	if n.Version == "" {
 		n.Version = f.Version
 	}
+	if f.ImageMediaMetadata != nil {
+		n.Width = f.ImageMediaMetadata.Width
+		n.Height = f.ImageMediaMetadata.Height
+	}
+	if f.VideoMediaMetadata != nil {
+		n.Width = f.VideoMediaMetadata.Width
+		n.Height = f.VideoMediaMetadata.Height
+		if f.VideoMediaMetadata.DurationMillis > 0 {
+			n.DurationSec = float64(f.VideoMediaMetadata.DurationMillis) / 1000
+		}
+	}
 	// Native Google documents have no downloadable bytes
 	// (v0.73.0 FP read-only materialisation): mark them so
 	// the FP layer shows the export name and refuses saves.
@@ -414,7 +437,7 @@ var exportExts = map[string]string{
 	"application/vnd.google-apps.drawing":      ".png",
 }
 
-const fileFields = "id,name,mimeType,size,modifiedTime,createdTime,shared,md5Checksum,trashed,webViewLink,thumbnailLink,parents,headRevisionId,version"
+const fileFields = "id,name,mimeType,size,modifiedTime,createdTime,shared,md5Checksum,trashed,webViewLink,thumbnailLink,parents,headRevisionId,version,imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis)"
 
 // --- request helpers ---
 

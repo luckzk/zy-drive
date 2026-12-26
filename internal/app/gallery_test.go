@@ -7,6 +7,9 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -243,13 +246,22 @@ func TestGalleryThumbnailGenerated(t *testing.T) {
 	}
 }
 
-// TestGalleryThumbTrimLRU: over-cap cache evicts oldest first.
+// TestGalleryThumbTrimLRU: accounting is in memory (built
+// once at startup, maintained on write); over-cap batch
+// eviction goes to 90% of cap, oldest first. Legacy flat
+// files and .part leftovers are cleared at init.
 func TestGalleryThumbTrimLRU(t *testing.T) {
 	dir := t.TempDir()
-	svc := &galleryThumbService{dir: dir}
+	bucket := filepath.Join(dir, "gal-x")
+	if err := os.MkdirAll(bucket, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy flat file + crash leftover.
+	_ = os.WriteFile(filepath.Join(dir, "legacy.img"), make([]byte, 50), 0o644)
+	_ = os.WriteFile(filepath.Join(bucket, "half.img.part"), make([]byte, 50), 0o644)
 	old := time.Now().Add(-time.Hour)
 	for i, name := range []string{"a.img", "b.img", "c.img"} {
-		p := filepath.Join(dir, name)
+		p := filepath.Join(bucket, name)
 		if err := os.WriteFile(p, make([]byte, 100), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -258,12 +270,32 @@ func TestGalleryThumbTrimLRU(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	svc := &galleryThumbService{dir: dir}
+	svc.initCacheDir()
+	if _, err := os.Stat(filepath.Join(dir, "legacy.img")); !os.IsNotExist(err) {
+		t.Fatal("legacy flat cache not invalidated")
+	}
+	if _, err := os.Stat(filepath.Join(bucket, "half.img.part")); !os.IsNotExist(err) {
+		t.Fatal(".part leftover not cleared")
+	}
+	if svc.totalBytes != 300 || svc.fileCount != 3 {
+		t.Fatalf("account = %d bytes %d files, want 300/3", svc.totalBytes, svc.fileCount)
+	}
+	// Under cap: no walk, no eviction.
+	svc.trim(1000)
+	if svc.fileCount != 3 {
+		t.Fatal("trim under cap evicted")
+	}
+	// Over cap 150: batch down to 90% (135) -> only newest stays.
 	svc.trim(150)
-	if _, err := os.Stat(filepath.Join(dir, "a.img")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(bucket, "a.img")); !os.IsNotExist(err) {
 		t.Fatal("oldest thumb not evicted")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "c.img")); err != nil {
+	if _, err := os.Stat(filepath.Join(bucket, "c.img")); err != nil {
 		t.Fatal("newest thumb evicted")
+	}
+	if svc.totalBytes != 100 || svc.fileCount != 1 {
+		t.Fatalf("account after trim = %d/%d, want 100/1", svc.totalBytes, svc.fileCount)
 	}
 }
 
@@ -319,5 +351,413 @@ func TestEXIFOrientationAndThumb(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 4, 2))
 	if out := applyOrientation(img, 6); out.Bounds().Dx() != 2 || out.Bounds().Dy() != 4 {
 		t.Fatalf("oriented bounds = %v", out.Bounds())
+	}
+}
+
+// galleryStubProvider serves canned listings per dir ref and
+// can fail chosen dirs (permission simulation).
+type galleryStubProvider struct {
+	listings map[string][]domain.Node
+	failDirs map[string]bool
+	opens    int
+	lists    int
+}
+
+func (p *galleryStubProvider) List(_ context.Context, ref string) ([]domain.Node, error) {
+	p.lists++
+	if p.failDirs[ref] {
+		return nil, errGalleryStubDenied
+	}
+	return p.listings[ref], nil
+}
+func (p *galleryStubProvider) Stat(_ context.Context, ref string) (domain.Node, error) {
+	return domain.Node{Ref: ref}, nil
+}
+func (p *galleryStubProvider) OpenRead(_ context.Context, _ string) (io.ReadCloser, error) {
+	p.opens++
+	return io.NopCloser(strings.NewReader("not an image")), nil
+}
+func (p *galleryStubProvider) Upload(_ context.Context, ref string, _ io.Reader, _ int64) (domain.Node, error) {
+	return domain.Node{Ref: ref}, nil
+}
+func (p *galleryStubProvider) Mkdir(_ context.Context, _ string) error { return nil }
+func (p *galleryStubProvider) Rename(_ context.Context, _, _ string) error {
+	return nil
+}
+func (p *galleryStubProvider) Delete(_ context.Context, _ string) error { return nil }
+func (p *galleryStubProvider) Caps() domain.Caps                        { return domain.Caps{} }
+
+var errGalleryStubDenied = errorString("403 permission denied")
+
+type errorString string
+
+func (e errorString) Error() string { return string(e) }
+
+func galleryStubMount(t *testing.T, a *App, id string, kind domain.ProviderKind, p *galleryStubProvider) {
+	t.Helper()
+	now := time.Now().UTC()
+	m := &domain.Mount{
+		ID: id, DisplayName: "stub盘", Provider: kind,
+		AccountID: secretIDFor(id), Status: domain.MountOK,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := a.DB.SaveMount(m, map[string]string{}); err != nil {
+		t.Fatalf("SaveMount: %v", err)
+	}
+	a.setHandle(id, MountHandle{Mount: m, Provider: p})
+}
+
+func galleryAddAndScan(t *testing.T, a *App, mountID string) string {
+	t.Helper()
+	sources, err := a.AddGallerySources([]GallerySourceInput{{MountID: mountID, Path: "/"}})
+	if err != nil {
+		t.Fatalf("AddGallerySources: %v", err)
+	}
+	waitGalleryScanIdle(t, a, sources[0].ID)
+	return sources[0].ID
+}
+
+func waitGalleryScanIdle(t *testing.T, a *App, sourceID string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if !a.galleryScans().isRunning(sourceID) {
+			// One extra beat: the scan stamps the DB before
+			// the running flag clears, so idle == applied.
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("gallery scan never finished")
+}
+
+func galleryRescan(t *testing.T, a *App, sourceID string) {
+	t.Helper()
+	row, err := a.DB.GallerySourceByID(sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.runGalleryScan(row)
+}
+
+// TestGalleryRescan189RootFiles: 天翼-style paths have no
+// leading slash; a root photo's parent computed as "" once
+// made the second scan delete the whole index.
+func TestGalleryRescan189RootFiles(t *testing.T) {
+	mt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	p := &galleryStubProvider{listings: map[string][]domain.Node{
+		"": {
+			{Ref: "a.jpg", Path: "a.jpg", Name: "a.jpg", Size: 10, ModTime: mt},
+			{Ref: "dir", Path: "dir", Name: "dir", IsDir: true, Size: -1, ModTime: mt},
+		},
+		"dir": {
+			{Ref: "dir/b.jpg", Path: "dir/b.jpg", Name: "b.jpg", Size: 10, ModTime: mt},
+		},
+	}}
+	a := newTestApp(t)
+	galleryStubMount(t, a, "mnt-189", domain.ProviderCloud189, p)
+	srcID := galleryAddAndScan(t, a, "mnt-189")
+	waitGalleryCount(t, a, srcID, 2)
+
+	galleryRescan(t, a, srcID)
+	if n, _ := a.DB.GalleryItemCount(srcID); n != 2 {
+		t.Fatalf("after rescan count = %d, want 2 (index wiped?)", n)
+	}
+	page, err := a.ListGalleryItems("", 100, 0)
+	if err != nil || page.Total != 2 {
+		t.Fatalf("stream = %+v err=%v", page, err)
+	}
+	for _, it := range page.Items {
+		if !strings.HasPrefix(it.Path, "/") {
+			t.Fatalf("item path %q not canonicalised", it.Path)
+		}
+	}
+}
+
+// TestGalleryDriveRename: ID-based refs survive renames; the
+// fingerprint must notice name/path changes or cards keep the
+// old name and a renamed folder's photos get pruned.
+func TestGalleryDriveRename(t *testing.T) {
+	mt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	p := &galleryStubProvider{listings: map[string][]domain.Node{
+		"root": {
+			{Ref: "f1", Path: "/old.jpg", Name: "old.jpg", Size: 10, ModTime: mt},
+			{Ref: "d1", Path: "/照片", Name: "照片", IsDir: true, Size: -1, ModTime: mt},
+		},
+		"d1": {
+			{Ref: "f2", Path: "/照片/b.jpg", Name: "b.jpg", Size: 10, ModTime: mt,
+				Width: 100, Height: 50, DurationSec: 0},
+		},
+	}}
+	a := newTestApp(t)
+	galleryStubMount(t, a, "mnt-drive", domain.ProviderDrive, p)
+	// Root ref for the stub: AddGallerySources normalises a
+	// whole-drive pick to Mount.RootRef ("" here), so key the
+	// root listing under "".
+	p.listings[""] = p.listings["root"]
+	srcID := galleryAddAndScan(t, a, "mnt-drive")
+	waitGalleryCount(t, a, srcID, 2)
+
+	// Rename the file and the folder (same IDs/sizes/mtimes).
+	p.listings[""] = []domain.Node{
+		{Ref: "f1", Path: "/new.jpg", Name: "new.jpg", Size: 10, ModTime: mt},
+		{Ref: "d1", Path: "/旅行", Name: "旅行", IsDir: true, Size: -1, ModTime: mt},
+	}
+	p.listings["d1"] = []domain.Node{
+		{Ref: "f2", Path: "/旅行/b.jpg", Name: "b.jpg", Size: 10, ModTime: mt},
+	}
+	galleryRescan(t, a, srcID)
+	page, err := a.ListGalleryItems("", 100, 0)
+	if err != nil || page.Total != 2 {
+		t.Fatalf("after rename stream = %+v err=%v", page, err)
+	}
+	byRef := map[string]GalleryItem{}
+	for _, it := range page.Items {
+		byRef[it.Ref] = it
+	}
+	if byRef["f1"].Name != "new.jpg" {
+		t.Fatalf("renamed file card name = %q", byRef["f1"].Name)
+	}
+	if byRef["f2"].Path != "/旅行/b.jpg" {
+		t.Fatalf("folder-rename child path = %q (pruned or stale)", byRef["f2"].Path)
+	}
+}
+
+// TestGalleryScanSubfolderDenied: one unreadable subfolder
+// skips with the rest indexed, and its previously indexed
+// items survive a later permission loss.
+func TestGalleryScanSubfolderDenied(t *testing.T) {
+	mt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	p := &galleryStubProvider{
+		listings: map[string][]domain.Node{
+			"": {
+				{Ref: "ok", Path: "/ok", Name: "ok", IsDir: true, Size: -1, ModTime: mt},
+				{Ref: "locked", Path: "/locked", Name: "locked", IsDir: true, Size: -1, ModTime: mt},
+			},
+			"ok":     {{Ref: "ok/a.jpg", Path: "/ok/a.jpg", Name: "a.jpg", Size: 1, ModTime: mt}},
+			"locked": {{Ref: "locked/b.jpg", Path: "/locked/b.jpg", Name: "b.jpg", Size: 1, ModTime: mt}},
+		},
+		failDirs: map[string]bool{"locked": true},
+	}
+	a := newTestApp(t)
+	galleryStubMount(t, a, "mnt-x", domain.ProviderDrive, p)
+	srcID := galleryAddAndScan(t, a, "mnt-x")
+	waitGalleryCount(t, a, srcID, 1) // partial success, not whole-source failure
+
+	// Permission granted, then lost again: b.jpg indexed in
+	// between must not be pruned by the denied rescan.
+	p.failDirs = nil
+	galleryRescan(t, a, srcID)
+	waitGalleryCount(t, a, srcID, 2)
+	p.failDirs = map[string]bool{"locked": true}
+	galleryRescan(t, a, srcID)
+	if n, _ := a.DB.GalleryItemCount(srcID); n != 2 {
+		t.Fatalf("denied rescan count = %d, want 2 (kept)", n)
+	}
+}
+
+// TestGalleryMountDeleted: deleting a drive takes its
+// gallery sources/index with it; the stream never shows a
+// dead drive's photos.
+func TestGalleryMountDeleted(t *testing.T) {
+	mt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	p := &galleryStubProvider{listings: map[string][]domain.Node{
+		"": {{Ref: "a.jpg", Path: "/a.jpg", Name: "a.jpg", Size: 1, ModTime: mt}},
+	}}
+	a := newTestApp(t)
+	galleryStubMount(t, a, "mnt-del", domain.ProviderDrive, p)
+	srcID := galleryAddAndScan(t, a, "mnt-del")
+	waitGalleryCount(t, a, srcID, 1)
+
+	if err := a.RemoveMount("mnt-del"); err != nil {
+		t.Fatalf("RemoveMount: %v", err)
+	}
+	if list, _ := a.ListGallerySources(); len(list) != 0 {
+		t.Fatalf("sources after mount delete = %d", len(list))
+	}
+	if page, _ := a.ListGalleryItems("", 100, 0); page.Total != 0 {
+		t.Fatalf("stream after mount delete = %d", page.Total)
+	}
+}
+
+// TestGalleryThumbNegativeCache: HEIC on a generated-tier
+// drive placeholders without downloading the original, and
+// the answer is remembered; a changed file (new size) is a
+// new key and retries.
+func TestGalleryThumbNegativeCache(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	p := &galleryStubProvider{listings: map[string][]domain.Node{}}
+	a := newTestApp(t)
+	galleryStubMount(t, a, "mnt-s3", domain.ProviderS3, p)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		res, err := a.GalleryThumbnail(ctx, "", "mnt-s3", "x.heic", "x.heic", "image", 50<<20, "2026-12-26T00:00:00Z", 320)
+		if err != nil || !res.Placeholder {
+			t.Fatalf("heic thumb = %+v err=%v", res, err)
+		}
+	}
+	if p.opens != 0 {
+		t.Fatalf("HEIC original downloaded %d times, want 0", p.opens)
+	}
+	// Undecodable JPEG: first ask downloads once, repeats are
+	// served from the negative cache.
+	for i := 0; i < 3; i++ {
+		res, err := a.GalleryThumbnail(ctx, "", "mnt-s3", "y.jpg", "y.jpg", "image", 100, "2026-12-26T00:00:00Z", 320)
+		if err != nil || !res.Placeholder {
+			t.Fatalf("bad jpg thumb = %+v err=%v", res, err)
+		}
+	}
+	// First ask: EXIF head read + full download = 2 opens;
+	// repeats must add none (negative cache).
+	if p.opens != 2 {
+		t.Fatalf("undecodable original opens = %d, want 2 (first ask only)", p.opens)
+	}
+	// Changed file = new key = retry.
+	if _, err := a.GalleryThumbnail(ctx, "", "mnt-s3", "y.jpg", "y.jpg", "image", 200, "2026-12-27T00:00:00Z", 320); err != nil {
+		t.Fatal(err)
+	}
+	if p.opens != 4 {
+		t.Fatalf("changed file not retried, opens = %d, want 4", p.opens)
+	}
+}
+
+// galleryStubThumber adds a native thumbnail link to the stub.
+type galleryStubThumber struct {
+	*galleryStubProvider
+	url   string
+	calls int
+}
+
+func (p *galleryStubThumber) Thumbnail(_ context.Context, _ string) (string, error) {
+	p.calls++
+	return p.url, nil
+}
+
+// TestGalleryNativeThumbDownloadedToCache: a native link is
+// downloaded into the source bucket once; the next ask is a
+// disk hit (provider not re-asked, link not re-fetched), so
+// an expired link / offline still shows the cover. Removing
+// the source deletes its bucket and the usage drops.
+func TestGalleryNativeThumbDownloadedToCache(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	var imgBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 40, 30))
+	if err := jpeg.Encode(&imgBuf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(imgBuf.Bytes())
+	}))
+	defer srv.Close()
+
+	mt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	stub := &galleryStubProvider{listings: map[string][]domain.Node{
+		"": {{Ref: "a.jpg", Path: "/a.jpg", Name: "a.jpg", Size: 10, ModTime: mt}},
+	}}
+	th := &galleryStubThumber{galleryStubProvider: stub, url: srv.URL + "/thumb.jpg"}
+	a := newTestApp(t)
+	now := time.Now().UTC()
+	m := &domain.Mount{ID: "mnt-od", DisplayName: "od", Provider: domain.ProviderOneDrive,
+		AccountID: secretIDFor("mnt-od"), Status: domain.MountOK, CreatedAt: now, UpdatedAt: now}
+	if err := a.DB.SaveMount(m, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	a.setHandle(m.ID, MountHandle{Mount: m, Provider: th})
+	srcID := galleryAddAndScan(t, a, m.ID)
+	waitGalleryCount(t, a, srcID, 1)
+
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		res, err := a.GalleryThumbnail(ctx, srcID, m.ID, "a.jpg", "a.jpg", "image", 10, mt.Format(time.RFC3339), 320)
+		if err != nil || res.Placeholder || !strings.HasPrefix(res.URL, "data:image/jpeg;base64,") {
+			t.Fatalf("native thumb %d = %+v err=%v", i, res, err)
+		}
+	}
+	if th.calls != 1 || hits != 1 {
+		t.Fatalf("provider calls=%d link hits=%d, want 1/1 (disk hit second time)", th.calls, hits)
+	}
+	info, err := a.GalleryThumbCacheInfo()
+	if err != nil || info.FileCount != 1 || len(info.Sources) != 1 || info.Sources[0].FileCount != 1 {
+		t.Fatalf("cache info = %+v err=%v", info, err)
+	}
+	if err := a.RemoveGallerySource(srcID); err != nil {
+		t.Fatal(err)
+	}
+	info, _ = a.GalleryThumbCacheInfo()
+	if info.FileCount != 0 || info.SizeBytes != 0 || len(info.Sources) != 0 {
+		t.Fatalf("cache after source remove = %+v", info)
+	}
+}
+
+// TestGalleryFreshnessAndInvalidation: a stale source
+// rescans on gallery entry (fresh one does not, running one
+// is not duplicated), and a file whose size changed loses
+// its cached thumbnail in the scan.
+func TestGalleryFreshnessAndInvalidation(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	mt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	p := &galleryStubProvider{listings: map[string][]domain.Node{
+		"": {{Ref: "a.jpg", Path: "/a.jpg", Name: "a.jpg", Size: 10, ModTime: mt}},
+	}}
+	a := newTestApp(t)
+	galleryStubMount(t, a, "mnt-fresh", domain.ProviderDrive, p)
+	srcID := galleryAddAndScan(t, a, "mnt-fresh")
+	waitGalleryCount(t, a, srcID, 1)
+
+	// Fresh: no rescan.
+	lists := p.lists
+	if err := a.MaybeRefreshGallerySources(); err != nil {
+		t.Fatal(err)
+	}
+	if p.lists != lists {
+		t.Fatal("fresh source rescanned")
+	}
+	// Stale: rescans once; while marked running, a second
+	// freshness call does not start another.
+	if _, err := a.DB.SQL.Exec(`UPDATE gallery_sources SET last_scan_at = ? WHERE id = ?`,
+		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), srcID); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a cached thumb for the old version.
+	svc, err := a.galleryThumbs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := galleryThumbBucket(srcID)
+	oldKey := galleryThumbKey("mnt-fresh", "a.jpg", 10, mt.Format(time.RFC3339), 320)
+	svc.writeCache(a, bucket, oldKey, []byte("old-thumb"))
+	// File changes size on the drive.
+	p.listings[""] = []domain.Node{
+		{Ref: "a.jpg", Path: "/a.jpg", Name: "a.jpg", Size: 99, ModTime: mt},
+	}
+	if err := a.MaybeRefreshGallerySources(); err != nil {
+		t.Fatal(err)
+	}
+	waitGalleryScanIdle(t, a, srcID)
+	if p.lists <= lists {
+		t.Fatal("stale source did not rescan")
+	}
+	if _, err := os.Stat(svc.cachePath(bucket, oldKey)); !os.IsNotExist(err) {
+		t.Fatal("changed file's old thumbnail not invalidated")
+	}
+	// Mutual exclusion: hold the running flag, freshness
+	// must not start a duplicate scan.
+	if _, err := a.DB.SQL.Exec(`UPDATE gallery_sources SET last_scan_at = ? WHERE id = ?`,
+		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), srcID); err != nil {
+		t.Fatal(err)
+	}
+	if !a.galleryScans().tryStart(srcID) {
+		t.Fatal("tryStart failed")
+	}
+	lists = p.lists
+	if err := a.MaybeRefreshGallerySources(); err != nil {
+		t.Fatal(err)
+	}
+	a.galleryScans().done(srcID)
+	if p.lists != lists {
+		t.Fatal("duplicate scan started while one running")
 	}
 }

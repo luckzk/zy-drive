@@ -14,6 +14,7 @@ import {
   placeholderLabel,
   sourceLabel,
   thumbModeLabel,
+  createThumbQueue,
 } from '../src/lib/gallery.ts'
 
 const src = (over) => ({
@@ -22,7 +23,7 @@ const src = (over) => ({
 })
 
 test('source labels and thumbnail mode wording', () => {
-  assert.equal(sourceLabel(src({})), 'OneDrive（整个网盘）')
+  assert.equal(sourceLabel(src({})), 'OneDrive · 整个网盘')
   assert.equal(sourceLabel(src({ path: '/照片/2026/' })), 'OneDrive · 照片/2026')
   assert.equal(thumbModeLabel('native'), '原生缩略图')
   assert.equal(thumbModeLabel('generated'), '本机生成缩略图')
@@ -52,7 +53,7 @@ test('filter chips: 全部 sums enabled only, disabled sources hidden', () => {
   ])
   assert.deepEqual(chips, [
     { id: '', label: '全部', count: 15 },
-    { id: 'a', label: 'OneDrive（整个网盘）', count: 10 },
+    { id: 'a', label: 'OneDrive · 整个网盘', count: 10 },
     { id: 'b', label: 'R2 · photos', count: 5 },
   ])
 })
@@ -87,4 +88,30 @@ test('parent ref for subtitle lookup', () => {
   assert.equal(parentRefOf('照片/2026/a.jpg'), '照片/2026')
   assert.equal(parentRefOf('a.jpg'), '')
   assert.equal(parentRefOf('/a.jpg'), '')
+})
+
+test('thumb queue caps concurrency and cancels queued tasks', async () => {
+  const q = createThumbQueue(2)
+  let active = 0
+  let peak = 0
+  const gates = []
+  const mk = (name) => () => new Promise((resolve) => {
+    active++; peak = Math.max(peak, active)
+    gates.push(() => { active--; resolve(name) })
+  })
+  const a = q.enqueue(mk('a'))
+  const b = q.enqueue(mk('b'))
+  const c = q.enqueue(mk('c'))
+  const d = q.enqueue(mk('d'))
+  assert.equal(peak, 2)
+  assert.equal(c.cancel(), true)
+  await assert.rejects(c.promise, /thumb-queue-cancelled/)
+  assert.equal(a.cancel(), false) // already started
+  gates.shift()() // finish a -> d starts
+  gates.shift()() // finish b
+  assert.equal(await a.promise, 'a')
+  assert.equal(await b.promise, 'b')
+  gates.shift()() // finish d
+  assert.equal(await d.promise, 'd')
+  assert.equal(peak, 2)
 })

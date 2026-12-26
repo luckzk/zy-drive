@@ -1994,8 +1994,30 @@ func (s *Server) handleThumbnail(ctx context.Context, w http.ResponseWriter, r *
 	if err != nil {
 		return mapProviderError(err, rc.mount.DisplayName)
 	}
+	if !rc.mount.Caps.SupportsThumbnail {
+		return errNotFound
+	}
+	// Byte-form thumbnails first (Dropbox get_thumbnail_v2,
+	// Box): the official endpoint returns authenticated
+	// bytes, relayed as-is. Dropbox used to answer the URL
+	// form with a get_temporary_link to the ORIGINAL file —
+	// Finder downloaded whole photos for a thumbnail.
+	if tb, ok := p.(storage.ThumbnailByter); ok {
+		body, ct, err := tb.ThumbnailBytes(ctx, it.Ref, 320)
+		if err != nil {
+			return errNotFound
+		}
+		defer func() { _ = body.Close() }()
+		if ct == "" {
+			ct = "image/jpeg"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		_, _ = io.Copy(w, io.LimitReader(body, 8<<20))
+		return nil
+	}
 	thumb, ok := p.(storage.Thumber)
-	if !ok || !rc.mount.Caps.SupportsThumbnail {
+	if !ok {
 		return errNotFound
 	}
 	url, err := thumb.Thumbnail(ctx, it.Ref)

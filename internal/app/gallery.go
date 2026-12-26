@@ -237,12 +237,45 @@ func (a *App) AddGallerySources(inputs []GallerySourceInput) ([]GallerySource, e
 	return out, nil
 }
 
-// RemoveGallerySource deletes one source and its index. Cloud
-// files are never touched.
+// RemoveGallerySource deletes one source, its index and its
+// thumbnail cache bucket. Cloud files are never touched.
 func (a *App) RemoveGallerySource(id string) error {
 	if err := a.DB.RemoveGallerySource(id); err != nil {
 		log.Printf("gallery: remove source: %v", err)
 		return fmt.Errorf("app: 移除画廊来源失败，请重试")
+	}
+	if svc, err := a.galleryThumbs(); err == nil {
+		svc.deleteBucket(galleryThumbBucket(id))
+	}
+	return nil
+}
+
+// galleryFreshnessAge is how stale an enabled source's index
+// may be before entering the gallery triggers a background
+// incremental rescan.
+const galleryFreshnessAge = 30 * time.Minute
+
+// MaybeRefreshGallerySources is called when the gallery page
+// opens: enabled sources not scanned in 30 minutes rescan in
+// the background (the stream serves the old index meanwhile,
+// never blocks). Unchanged sources stay silent; a changed
+// one refreshes the stream and Toasts via the usual
+// gallery.scan-done event. Already-scanning sources are
+// skipped by the same dedupe manual rescans use.
+func (a *App) MaybeRefreshGallerySources() error {
+	rows, err := a.DB.ListGallerySources()
+	if err != nil {
+		return fmt.Errorf("app: 读取画廊来源失败，请重试")
+	}
+	now := time.Now()
+	for _, r := range rows {
+		if !r.Enabled {
+			continue
+		}
+		if !r.LastScanAt.IsZero() && now.Sub(r.LastScanAt) < galleryFreshnessAge {
+			continue
+		}
+		a.startGalleryScanQuiet(r)
 	}
 	return nil
 }
@@ -306,13 +339,23 @@ func (a *App) ListGalleryItems(sourceID string, limit, offset int) (*GalleryItem
 // startGalleryScan launches the background scan if the source
 // is not already scanning. Returns whether it started.
 func (a *App) startGalleryScan(src cache.GallerySource) bool {
+	return a.startGalleryScanMode(src, false)
+}
+
+// startGalleryScanQuiet is the freshness rescan: silent
+// unless something actually changed.
+func (a *App) startGalleryScanQuiet(src cache.GallerySource) bool {
+	return a.startGalleryScanMode(src, true)
+}
+
+func (a *App) startGalleryScanMode(src cache.GallerySource, quiet bool) bool {
 	scans := a.galleryScans()
 	if !scans.tryStart(src.ID) {
 		return false
 	}
 	go func() {
 		defer scans.done(src.ID)
-		a.runGalleryScan(src)
+		a.runGalleryScanMode(src, quiet)
 	}()
 	return true
 }
@@ -335,18 +378,41 @@ func galleryMediaKind(name string) string {
 	return ""
 }
 
-// galleryDirFingerprint hashes one folder listing (names,
-// kinds, sizes, mtimes) so a rescan can tell "nothing changed
-// here" without rewriting the folder's items.
+// galleryDirFingerprint hashes one folder listing (refs,
+// names, paths, kinds, sizes, mtimes) so a rescan can tell
+// "nothing changed here" without rewriting the folder's
+// items. Name and Path MUST be in the hash: on ID-based
+// drives (Google Drive) a rename keeps ref/size/mtime, so a
+// fingerprint without them called the folder unchanged and
+// the card kept the old name forever; a renamed folder also
+// changes every child's Path, which is what makes the
+// children's own folder fingerprint move so they are
+// rewritten under the new path instead of pruned as vanished.
 func galleryDirFingerprint(nodes []domain.Node) string {
 	parts := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		parts = append(parts, fmt.Sprintf("%s\x00%t\x00%d\x00%d",
-			n.Ref, n.IsDir, n.Size, n.ModTime.Unix()))
+		parts = append(parts, fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d",
+			n.Ref, n.Name, n.Path, n.IsDir, n.Size, n.ModTime.Unix()))
 	}
 	sort.Strings(parts)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:16])
+}
+
+// galleryDisplayPath canonicalises a provider display path to
+// the index form "/照片/a.jpg". Path-based drives disagree on
+// the leading slash （天翼 reports "a.jpg" / "照片/a.jpg"), and
+// the prune logic keys on "/"-terminated parent prefixes — a
+// root file stored as "a.jpg" computed parent "" and the
+// second scan deleted the whole source index.
+func galleryDisplayPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
 }
 
 // runGalleryScan walks one source recursively, one List per
@@ -358,18 +424,26 @@ func galleryDirFingerprint(nodes []domain.Node) string {
 // Progress and the outcome go out as gallery.scan events with
 // a human sentence for the Toast.
 func (a *App) runGalleryScan(src cache.GallerySource) {
+	a.runGalleryScanMode(src, false)
+}
+
+func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 	label := a.gallerySourceLabel(src)
-	a.Events().Publish(Event{
-		Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
-		MountID: src.MountID,
-		Message: fmt.Sprintf("正在扫描画廊来源「%s」…", label),
-	})
+	if !quiet {
+		a.Events().Publish(Event{
+			Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
+			MountID: src.MountID,
+			Message: fmt.Sprintf("正在扫描画廊来源「%s」…", label),
+		})
+	}
 	fail := func(err error) {
 		log.Printf("gallery: scan %s mount=%s: %v", src.ID, src.MountID, err)
+		// humanCloudError already leads with 「扫描失败：…」;
+		// prefixing another 扫描失败 doubled it.
 		a.Events().Publish(Event{
 			Type: EventGalleryScanFailed, JobID: "gallery:" + src.ID,
 			MountID: src.MountID,
-			Message: fmt.Sprintf("画廊来源「%s」扫描失败：%s",
+			Message: fmt.Sprintf("画廊来源「%s」%s",
 				label, humanCloudError("扫描", providerKindOf(a, src.MountID), err)),
 		})
 	}
@@ -384,6 +458,10 @@ func (a *App) runGalleryScan(src cache.GallerySource) {
 		fail(err)
 		return
 	}
+	// Pre-scan index snapshot: after applying, items whose
+	// size/modTime changed or that vanished lose their cached
+	// thumbnails immediately instead of waiting for LRU.
+	oldItems, _ := a.DB.ListGalleryItemsBySource(src.ID)
 	res := cache.GalleryScanResult{
 		ChangedDirs:  map[string][]cache.GalleryItem{},
 		Fingerprints: map[string]string{},
@@ -393,19 +471,42 @@ func (a *App) runGalleryScan(src cache.GallerySource) {
 		ref  string
 		path string // display path with trailing slash, "/" for root
 	}
-	rootPath := src.Path
+	rootPath := galleryDisplayPath(src.Path)
 	if !strings.HasSuffix(rootPath, "/") {
 		rootPath += "/"
 	}
 	queue := []dirTask{{ref: src.Ref, path: rootPath}}
 	visited := 0
+	// Subfolders that could not be listed (no permission, a
+	// transient provider error): skipped, counted, and named
+	// in the done Toast. One unreadable folder must not fail
+	// the whole source and freeze its index forever. Their
+	// previously indexed items are kept (seenDirs entry +
+	// old fingerprint carried over) so a permission hiccup
+	// never prunes photos that still exist.
+	failedDirs := 0
+	firstFailedDir := ""
 	for len(queue) > 0 {
 		dir := queue[0]
 		queue = queue[1:]
 		nodes, err := h.Provider.List(ctx, dir.ref)
 		if err != nil {
-			fail(err)
-			return
+			if dir.ref == src.Ref && visited == 0 {
+				// The source root itself is unreadable:
+				// that IS a scan failure.
+				fail(err)
+				return
+			}
+			failedDirs++
+			if firstFailedDir == "" {
+				firstFailedDir = strings.Trim(dir.path, "/")
+			}
+			log.Printf("gallery: scan %s skip dir %s: %v", src.ID, dir.path, err)
+			seenDirs[dir.ref] = dir.path
+			if old, ok := oldFP[dir.ref]; ok {
+				res.Fingerprints[dir.ref] = old
+			}
+			continue
 		}
 		visited++
 		seenDirs[dir.ref] = dir.path
@@ -417,7 +518,7 @@ func (a *App) runGalleryScan(src cache.GallerySource) {
 			if n.IsDir {
 				queue = append(queue, dirTask{
 					ref:  n.Ref,
-					path: strings.TrimSuffix(n.Path, "/") + "/",
+					path: strings.TrimSuffix(galleryDisplayPath(n.Path), "/") + "/",
 				})
 				continue
 			}
@@ -430,15 +531,18 @@ func (a *App) runGalleryScan(src cache.GallerySource) {
 			}
 			items = append(items, cache.GalleryItem{
 				SourceID: src.ID, MountID: src.MountID, Ref: n.Ref,
-				Path: n.Path, Name: n.Name, Kind: kind, Size: n.Size,
+				Path: galleryDisplayPath(n.Path), Name: n.Name,
+				Kind: kind, Size: n.Size,
 				ModTime: n.ModTime, ThumbURL: n.ThumbURL,
+				Width: n.Width, Height: n.Height,
+				DurationSec: n.DurationSec,
 			})
 		}
 		if changed {
 			res.ChangedDirs[dir.ref] = items
 			res.ChangedDirPaths = append(res.ChangedDirPaths, dir.path)
 		}
-		if visited%50 == 0 {
+		if visited%50 == 0 && !quiet {
 			a.Events().Publish(Event{
 				Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
 				MountID: src.MountID,
@@ -475,10 +579,23 @@ func (a *App) runGalleryScan(src cache.GallerySource) {
 		return
 	}
 	count, _ := a.DB.GalleryItemCount(src.ID)
+	a.invalidateGalleryThumbs(src, oldItems)
+	changed := len(res.ChangedDirs) > 0 || len(res.RemovedDirPaths) > 0
+	if quiet && !changed && failedDirs == 0 {
+		return // freshness rescan, nothing new: no Toast
+	}
+	msg := fmt.Sprintf("画廊来源「%s」扫描完成，共 %d 张照片和视频。", label, count)
+	if quiet {
+		msg = fmt.Sprintf("画廊来源「%s」已自动更新，共 %d 张照片和视频。", label, count)
+	}
+	if failedDirs > 0 {
+		msg = fmt.Sprintf("画廊来源「%s」扫描完成，共 %d 张照片和视频；有 %d 个文件夹没读到（比如「%s」，可能是没权限），已跳过，其余正常。",
+			label, count, failedDirs, firstFailedDir)
+	}
 	a.Events().Publish(Event{
 		Type: EventGalleryScanDone, JobID: "gallery:" + src.ID,
 		MountID: src.MountID,
-		Message: fmt.Sprintf("画廊来源「%s」扫描完成，共 %d 张照片和视频。", label, count),
+		Message: msg,
 	})
 }
 
@@ -499,7 +616,13 @@ func (a *App) galleryRemovedDirPaths(src cache.GallerySource, seenDirs map[strin
 	}
 	removed := map[string]bool{}
 	for _, it := range items {
-		parent := it.Path[:strings.LastIndex(it.Path, "/")+1]
+		// Parent of a legacy no-leading-slash root file
+		// ("a.jpg") is the root "/", never "" — an empty
+		// prefix once deleted the source's whole index.
+		parent := "/"
+		if i := strings.LastIndex(it.Path, "/"); i >= 0 {
+			parent = galleryDisplayPath(it.Path[:i+1])
+		}
 		if !seenPaths[parent] {
 			removed[parent] = true
 		}
@@ -513,14 +636,49 @@ func (a *App) galleryRemovedDirPaths(src cache.GallerySource, seenDirs map[strin
 }
 
 // gallerySourceLabel is the human name for scan Toasts:
-// "OneDrive · 照片" / "OneDrive（整个网盘）".
+// "OneDrive · 照片" / "OneDrive · 整个网盘" (no nested
+// brackets inside the Toast's 「…」).
 func (a *App) gallerySourceLabel(src cache.GallerySource) string {
 	name := "网盘"
 	if h, ok := a.Mount(src.MountID); ok && h.Mount != nil {
 		name = mountDisplayName(h.Mount)
 	}
 	if src.Path == "/" || src.Path == "" {
-		return name + "（整个网盘）"
+		return name + " · 整个网盘"
 	}
 	return name + " · " + strings.Trim(src.Path, "/")
+}
+
+// invalidateGalleryThumbs deletes cached thumbnails (both
+// width tiers + negative markers) for items that changed
+// size/modTime or vanished in the scan that just applied.
+// The new version re-generates under its new key on demand.
+func (a *App) invalidateGalleryThumbs(src cache.GallerySource, oldItems []cache.GalleryItem) {
+	if len(oldItems) == 0 {
+		return
+	}
+	newItems, err := a.DB.ListGalleryItemsBySource(src.ID)
+	if err != nil {
+		return
+	}
+	now := map[string]cache.GalleryItem{}
+	for _, it := range newItems {
+		now[it.Ref] = it
+	}
+	svc, err := a.galleryThumbs()
+	if err != nil {
+		return
+	}
+	bucket := galleryThumbBucket(src.ID)
+	for _, old := range oldItems {
+		cur, ok := now[old.Ref]
+		if ok && cur.Size == old.Size && cur.ModTime.Equal(old.ModTime) {
+			continue
+		}
+		for _, w := range []int{320, 640} {
+			key := galleryThumbKey(old.MountID, old.Ref, old.Size,
+				old.ModTime.UTC().Format(time.RFC3339), w)
+			svc.deleteKey(bucket, key)
+		}
+	}
 }
