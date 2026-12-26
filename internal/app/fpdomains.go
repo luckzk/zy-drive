@@ -1211,10 +1211,64 @@ func (a *App) saveFPEnabledFlag(mountID string, enabled bool) error {
 	return a.DB.SaveMount(&m, newCfg)
 }
 
+// fpSupportedKind reports whether a provider kind supports
+// Finder mounting, for mounts not loaded into memory yet
+// (their Caps are unknown until the provider is built).
+// Must stay in sync with the providers that set
+// Caps.SupportsFileProvider: OneDrive, Google Drive, Dropbox.
+func fpSupportedKind(kind domain.ProviderKind) bool {
+	switch kind {
+	case domain.ProviderOneDrive, domain.ProviderDrive, domain.ProviderDropbox:
+		return true
+	}
+	return false
+}
+
 // GetFPStatus returns every mount's FP status for the
 // Settings page, deriving auth_expired / on_readonly live.
+// The row set comes from the persisted mounts in SQLite
+// (like MountSummaries), merged with the in-memory loaded
+// mounts: at startup mounts load one by one (provider
+// construction / token refresh), and listing only the
+// loaded ones made the mount page show a partial drive
+// list that never filled in (2026-12-26 user report:
+// first open showed only 2 drives). A persisted mount not
+// loaded yet gets a "loading" row — switch disabled in
+// the UI — and the page re-pulls until none are loading.
 func (a *App) GetFPStatus() []FPDomainStatus {
-	mounts := a.ListMounts()
+	loaded := a.ListMounts()
+	loadedByID := make(map[string]*domain.Mount, len(loaded))
+	for _, m := range loaded {
+		loadedByID[m.ID] = m
+	}
+	type fpRow struct {
+		mount   *domain.Mount
+		loading bool
+	}
+	var rows []fpRow
+	seen := map[string]bool{}
+	if a.DB != nil {
+		if persisted, err := a.DB.ListMounts(); err == nil {
+			for _, pm := range persisted {
+				seen[pm.Mount.ID] = true
+				if m, ok := loadedByID[pm.Mount.ID]; ok {
+					rows = append(rows, fpRow{mount: m})
+				} else {
+					rows = append(rows, fpRow{mount: pm.Mount, loading: true})
+				}
+			}
+		} else {
+			log.Printf("fp: status persisted mounts: %v", err)
+		}
+	}
+	// In-memory mounts with no DB row (tests, just-added
+	// before persist) still list, after the persisted ones.
+	for _, m := range loaded {
+		if !seen[m.ID] {
+			rows = append(rows, fpRow{mount: m})
+		}
+	}
+	mounts := rows
 	out := make([]FPDomainStatus, 0, len(mounts))
 	pro := ProEntitled()
 	// Free-tier writable set (fpmountgate.go): without Pro
@@ -1235,11 +1289,16 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 		sysByID[d.ID] = d
 	}
 	cloudStorageNames, cloudStorageKnown := fpCloudStorageEntryNames()
-	for _, m := range mounts {
+	for _, row := range mounts {
+		m := row.mount
+		supported := m.Caps.SupportsFileProvider
+		if row.loading {
+			supported = fpSupportedKind(m.Provider)
+		}
 		st := FPDomainStatus{
 			MountID: m.ID, DisplayName: m.DisplayName,
 			Provider: string(m.Provider), EndpointHost: m.EndpointHost,
-			Supported: m.Caps.SupportsFileProvider,
+			Supported: supported,
 			Enabled:   m.FPEnabled, State: "off", ProEntitled: pro,
 		}
 		if a.DB != nil {
@@ -1271,6 +1330,15 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 					st.CacheWarning = dom.LastError
 				}
 			}
+		}
+		if row.loading {
+			// Not loaded yet: the domain row (if any) still
+			// decides the switch position above, but the
+			// state word is 加载中 and the UI disables the
+			// switch until the mount finishes loading.
+			st.State = "loading"
+			st.LastError = ""
+			st.CacheWarning = ""
 		}
 		if st.State == "on" && m.Status == domain.MountAuthExpired {
 			st.State = "auth_expired"
@@ -1321,6 +1389,8 @@ func fpHumanErrorText(s string) string {
 
 func fpStateText(state, lastError string) string {
 	switch state {
+	case "loading":
+		return "网盘加载中…"
 	case "enabling":
 		return "正在开启…"
 	case "on":

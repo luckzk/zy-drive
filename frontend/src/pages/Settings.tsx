@@ -476,6 +476,14 @@ export default function SettingsPage({
     }
   }
   useEffect(() => { void loadFPStatus() }, [loadFPStatus])
+  // 启动时网盘逐个加载：挂载页行集以 DB 为准列全，未加载完的
+  // 行是「加载中」，这里每 2 秒重拉直到没有加载中的行
+  // （2026-12-26 用户反馈首次打开只展示 2 个盘）。
+  useEffect(() => {
+    if (!fpStatus?.some((e) => e.state === 'loading')) return
+    const t = setInterval(() => { void loadFPStatus() }, 2000)
+    return () => clearInterval(t)
+  }, [fpStatus, loadFPStatus])
   const toggleFP = async (entry: FPDomainStatus, next: boolean) => {
     if (fpToggling[entry.mountId]) return
     setFpToggling((prev) => ({ ...prev, [entry.mountId]: true }))

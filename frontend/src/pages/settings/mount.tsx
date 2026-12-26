@@ -16,6 +16,8 @@ import { formatSize } from '../../lib/format'
 // 状态（失败/未启用/授权过期/后台离线）由 alertLine 给全文。
 function shortState(e: FPDomainStatus): string {
   switch (e.state) {
+    case 'loading':
+      return '加载中…'
     case 'on':
       return '已开启'
     case 'on_readonly':
@@ -192,7 +194,7 @@ export function MountSection({
                   )}
                   <Switch
                     checked={e.enabled}
-                    disabled={fpToggling[e.mountId]}
+                    disabled={fpToggling[e.mountId] || e.state === 'loading'}
                     busy={fpToggling[e.mountId]}
                     onChange={(next) => void toggleFP(e, next)}
                     label={`${e.displayName} Finder 挂载开关`}
