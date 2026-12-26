@@ -431,9 +431,31 @@ type Versioner interface {
 	Restore(ctx context.Context, ref, versionID string) error
 }
 
-// Thumber is the optional thumbnail interface.
+// Thumber is the optional thumbnail interface. The returned
+// URL must be fetchable WITHOUT credentials (the webview and
+// the File Provider bridge load it bare) and must never carry
+// a token — ThumbURL is cached in the nodes table.
 type Thumber interface {
 	Thumbnail(ctx context.Context, ref string) (url string, err error)
+}
+
+// ErrNoThumbnail marks "this file has no provider thumbnail"
+// (unsupported type, generation failed) as opposed to a
+// transient failure. The gallery service falls back to a
+// locally generated thumbnail or a placeholder on it, and
+// never caches a provider placeholder image as the real one.
+var ErrNoThumbnail = errors.New("storage: no thumbnail for this file")
+
+// ThumbnailByter is the optional byte-form thumbnail interface
+// for providers whose official thumbnail endpoint returns
+// authenticated image bytes instead of a fetchable URL (Box:
+// GET /files/{id}/thumbnail.jpg, verified against the official
+// reference 2026-12-26). The gallery's unified thumbnail
+// service caches the bytes on disk; nothing here may return a
+// URL with a token in it. width is the desired pixel width
+// (the driver clamps to its own tiers).
+type ThumbnailByter interface {
+	ThumbnailBytes(ctx context.Context, ref string, width int) (body io.ReadCloser, contentType string, err error)
 }
 
 // QuotaSource is the optional storage-quota interface. Quota

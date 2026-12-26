@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT
+// gallery — pure helpers for the gallery page (source labels,
+// month grouping, layout math, empty-state decisions), split
+// out so node:test covers them without rendering React.
+// No imports: this file must stay loadable by the Node tests.
+
+export type GalleryThumbMode = 'native' | 'generated'
+export type GalleryLayout = 'masonry' | 'grid'
+
+export interface GallerySourceLike {
+  id: string
+  mountName: string
+  path: string
+  enabled: boolean
+  itemCount: number
+  thumbMode: GalleryThumbMode
+}
+
+export interface GalleryItemLike {
+  sourceId: string
+  modTime: string
+  kind: string
+}
+
+/** How a source's thumbnails are made, in plain words. The
+ * backend decides the mode; the UI only words it. */
+export function thumbModeLabel(mode: GalleryThumbMode): string {
+  return mode === 'native' ? '原生缩略图' : '本机生成缩略图'
+}
+
+/** Source card title: "OneDrive · 照片" / "OneDrive（整个网盘）". */
+export function sourceLabel(source: Pick<GallerySourceLike, 'mountName' | 'path'>): string {
+  const path = source.path.replace(/^\/+|\/+$/g, '')
+  return path ? `${source.mountName} · ${path}` : `${source.mountName}（整个网盘）`
+}
+
+/** Month bucket label for an ISO time: "2026年12月". Invalid
+ * times land in 未知时间 rather than a made-up month. */
+export function monthLabel(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '未知时间'
+  return `${d.getFullYear()}年${d.getMonth() + 1}月`
+}
+
+export interface MonthGroup<T> {
+  label: string
+  items: T[]
+}
+
+/** Group an already newest-first stream by month, preserving
+ * order. Consecutive same-month items share one group. */
+export function groupByMonth<T extends GalleryItemLike>(items: T[]): MonthGroup<T>[] {
+  const groups: MonthGroup<T>[] = []
+  for (const item of items) {
+    const label = monthLabel(item.modTime)
+    const last = groups[groups.length - 1]
+    if (last && last.label === label) last.items.push(item)
+    else groups.push({ label, items: [item] })
+  }
+  return groups
+}
+
+/** Filter chips: 全部 + one per enabled source. A disabled
+ * source never appears (its items are not in the stream). */
+export function filterChips(
+  sources: GallerySourceLike[],
+): { id: string; label: string; count: number }[] {
+  const enabled = sources.filter((s) => s.enabled)
+  const total = enabled.reduce((n, s) => n + s.itemCount, 0)
+  return [
+    { id: '', label: '全部', count: total },
+    ...enabled.map((s) => ({ id: s.id, label: sourceLabel(s), count: s.itemCount })),
+  ]
+}
+
+/** Which empty state the page shows, or null when there is
+ * content. Sources exist but all switched off is its own
+ * state — telling the user to add a source would be wrong. */
+export function galleryEmptyState(
+  sources: GallerySourceLike[],
+  totalItems: number,
+  filterSourceId: string,
+): 'no-sources' | 'all-off' | 'no-items' | 'filter-empty' | null {
+  if (sources.length === 0) return 'no-sources'
+  if (sources.every((s) => !s.enabled)) return 'all-off'
+  if (totalItems > 0) return null
+  return filterSourceId ? 'filter-empty' : 'no-items'
+}
+
+/** Density slider is 3–6 columns; anything else clamps. */
+export function clampColumns(n: number): number {
+  if (!Number.isFinite(n)) return 4
+  return Math.min(6, Math.max(3, Math.round(n)))
+}
+
+/** Card aspect ratio for the masonry layout from known
+ * dimensions; unknown dimensions get a 4:3 photo-ish box so
+ * the layout does not jump when the thumbnail lands. Very
+ * tall/wide images clamp so one panorama cannot wreck a
+ * column. */
+export function cardAspect(width?: number, height?: number): number {
+  if (!width || !height || width <= 0 || height <= 0) return 4 / 3
+  return Math.min(2.2, Math.max(0.45, width / height))
+}
+
+/** Placeholder wording for a card with no thumbnail: HEIC and
+ * friends say why, videos on generated-tier drives say the
+ * cover is missing (local frame extraction is not bundled). */
+export function placeholderLabel(name: string, kind: string): string {
+  if (kind === 'video') return '暂无封面'
+  const ext = name.split('.').pop()?.toLowerCase() ?? ''
+  if (['heic', 'heif'].includes(ext)) return 'HEIC 暂不支持预览'
+  if (['raw', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'orf', 'rw2'].includes(ext)) {
+    return 'RAW 暂不支持预览'
+  }
+  return '暂无缩略图'
+}
+
+/** Parent ref of a gallery item, for the external player's
+ * subtitle lookup (dirRef). Display-path refs only; an
+ * ID-shaped ref yields '' (unknown), never a guess. */
+export function parentRefOf(ref: string): string {
+  const clean = ref.replace(/\/+$/, '')
+  const i = clean.lastIndexOf('/')
+  return i > 0 ? clean.slice(0, i) : ''
+}

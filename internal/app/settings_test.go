@@ -40,6 +40,9 @@ func TestSettingsRoundTripAcrossRestart(t *testing.T) {
 		// round-trip actually covers them. (A limit of 0 is not a
 		// valid value — SaveSettings turns it into the 2 GB default.)
 		PreviewCacheLimitMB: 1024, PreviewCacheClearOnExit: true,
+		// Gallery thumb cache (v0.73.27): non-default, so the
+		// round-trip covers the new key too.
+		GalleryThumbCacheLimitMB: 256,
 		// Delete safety (v0.20.0): non-default values, so the
 		// round-trip covers the new keys too.
 		SyncDeleteDefault:        true,

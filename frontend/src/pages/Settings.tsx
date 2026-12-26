@@ -389,6 +389,29 @@ export default function SettingsPage({
   const [cacheLoading, setCacheLoading] = useState(false)
   const [cacheError, setCacheError] = useState<string | null>(null)
   const [clearingCache, setClearingCache] = useState(false)
+  // 画廊缩略图缓存（本机生成/Box 原生字节的落盘缓存）。
+  const [galleryThumbInfo, setGalleryThumbInfo] = useState<import('../mygo').GalleryThumbCacheInfo | null>(null)
+  const [clearingGalleryThumb, setClearingGalleryThumb] = useState(false)
+  const loadGalleryThumbInfo = useCallback(async () => {
+    try {
+      setGalleryThumbInfo(await api.galleryThumbCacheInfo())
+    } catch {
+      setGalleryThumbInfo(null)
+    }
+  }, [])
+  const clearGalleryThumb = async () => {
+    setClearingGalleryThumb(true)
+    setCacheError(null)
+    try {
+      await api.clearGalleryThumbCache()
+      onToast?.('已清理画廊缩略图缓存，打开画廊时会按需重新生成。')
+      await loadGalleryThumbInfo()
+    } catch (e) {
+      setCacheError(friendlyError(e))
+    } finally {
+      setClearingGalleryThumb(false)
+    }
+  }
 
   const loadCacheInfo = useCallback(async () => {
     setCacheLoading(true)
@@ -565,6 +588,7 @@ export default function SettingsPage({
     void loadMounts()
     void loadSystemProxy()
     void loadCacheInfo()
+    void loadGalleryThumbInfo()
     void loadProxies()
     void api
       .getVersions()
@@ -582,7 +606,7 @@ export default function SettingsPage({
         setOpenAtLogin(null)
         setLoginNote(friendlyError(e))
       })
-  }, [loadSettings, loadMounts, loadSystemProxy, loadCacheInfo, loadProxies])
+  }, [loadSettings, loadMounts, loadSystemProxy, loadCacheInfo, loadGalleryThumbInfo, loadProxies])
 
   // v0.54.0: 字段校验（原 saveDraft 里的同一套规则，改成纯函数，
   // 供 saveFields 在保存前调用）。返回人话原因，null = 合法。
@@ -1536,6 +1560,10 @@ export default function SettingsPage({
           saveFields={saveFields}
           saved={saved}
           settingsLoading={settingsLoading}
+          galleryThumbInfo={galleryThumbInfo}
+          clearGalleryThumb={clearGalleryThumb}
+          clearingGalleryThumb={clearingGalleryThumb}
+          loadGalleryThumbInfo={loadGalleryThumbInfo}
         />
       </div>
 

@@ -86,6 +86,7 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2]
 
 export default function PreviewOverlay({
   mount,
+  fileMounts,
   files,
   index,
   dirRef,
@@ -96,6 +97,9 @@ export default function PreviewOverlay({
   onPlayerStarted,
 }: {
   mount: Mount
+  /** Gallery cross-drive stream: per-file mount, parallel to
+      files. Absent = every file is on `mount` (file list). */
+  fileMounts?: (Mount | undefined)[]
   files: Node[]
   index: number
   /** v0.60.0: the directory the file is browsed from (for the
@@ -112,6 +116,9 @@ export default function PreviewOverlay({
   onPlayerStarted?: () => void
 }) {
   const node = files[index]
+  // The current file's own mount (gallery streams mix drives;
+  // left/right switching must follow the file, not the page).
+  const curMount = fileMounts?.[index] ?? mount
   const tier = tierOf(node)
   const [retry, setRetry] = useState(0)
   // v0.62.0 (M1): the audio tier no longer fetches a preview
@@ -119,17 +126,17 @@ export default function PreviewOverlay({
   // session instead (handlePlayAudio below). 'system' here only
   // means "no fetch": the idle branch below is guarded so the
   // system viewer never renders for audio.
-  const source = usePreviewSource(mount.id, node.ref, tier === 'audio' ? 'system' : tier, retry)
-  const coverUrl = useAudioCover(tier === 'audio' ? mount.id : '', tier === 'audio' ? node.ref : '')
+  const source = usePreviewSource(curMount.id, node.ref, tier === 'audio' ? 'system' : tier, retry)
+  const coverUrl = useAudioCover(tier === 'audio' ? curMount.id : '', tier === 'audio' ? node.ref : '')
 
   // v0.32.0 最近文件：全屏预览里看到的每个文件记一条
   // preview（切到下一个文件也记，打开即记、不等看完）。
   // 失败静默，不打扰预览。
   useEffect(() => {
     if (node.isDir) return
-    void api.recordRecent(mount.id, node.ref, node.name, 'preview', node.size, node.isDir).catch(() => {})
+    void api.recordRecent(curMount.id, node.ref, node.name, 'preview', node.size, node.isDir).catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mount.id, node.ref])
+  }, [curMount.id, node.ref])
   const [closing, requestClose] = useClosing(onClose, 150)
   const rootRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -207,7 +214,7 @@ export default function PreviewOverlay({
   const handleReveal = async () => {
     // Loading Toast at once; the download finishes in the
     // background and the same Toast reports the result.
-    await startReveal(onToast, mount.id, node.ref, node.name)
+    await startReveal(onToast, curMount.id, node.ref, node.name)
   }
 
   const handleDownload = async () => {
@@ -220,7 +227,7 @@ export default function PreviewOverlay({
         onToast?.('还没有设置默认下载文件夹：先去设置 → 通用里填一个，批量下载会下到那里。')
         return
       }
-      const res = await api.batchDownload(mount.id, [node.ref], dir)
+      const res = await api.batchDownload(curMount.id, [node.ref], dir)
       if (!res) throw new Error('批量下载没有返回结果。')
       onToast?.(`已把 ${node.name} 加入下载队列，进度见右下角传输胶囊。`)
     } catch (e) {
@@ -239,7 +246,7 @@ export default function PreviewOverlay({
     if (busy || playerStarting) return
     await runPlayerStart(async () => {
     try {
-      await api.playerPlay(mount.id, node.ref, dirRef ?? '', false)
+      await api.playerPlay(curMount.id, node.ref, dirRef ?? '', false)
       onPlayerStarted?.()
       requestClose()
     } catch (e) {
@@ -260,7 +267,7 @@ export default function PreviewOverlay({
   // vault / no-external-player fallback.
   const handlePlayVideo = async () => {
     if (busy || playerStarting) return
-    if (isVaultMountId(mount.id)) {
+    if (isVaultMountId(curMount.id)) {
       await handlePlayInPlayer()
       return
     }
@@ -273,7 +280,7 @@ export default function PreviewOverlay({
       if (decision.note) onToast?.(decision.note)
       const player = players.find((pl) => pl.id === decision.player.id)
       if (player) {
-        const ok = await openInExternalPlayer(onToast, mount.id, node.ref, dirRef ?? '', node.name, player)
+        const ok = await openInExternalPlayer(onToast, curMount.id, node.ref, dirRef ?? '', node.name, player)
         if (ok) requestClose()
         return
       }
@@ -296,7 +303,7 @@ export default function PreviewOverlay({
     if (busy || playerStarting) return
     await runPlayerStart(async () => {
     try {
-      await api.playerPlayAudio(mount.id, node.ref, dirRef ?? '', false)
+      await api.playerPlayAudio(curMount.id, node.ref, dirRef ?? '', false)
       onPlayerStarted?.()
       requestClose()
     } catch (e) {
@@ -450,9 +457,9 @@ export default function PreviewOverlay({
             {playerStarting ? <span className="player-starting-spinner" aria-hidden="true" /> : <IconPlay size={18} />}
           </button>
         )}
-        {!isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' && (
+        {!isVaultMountId(curMount.id) && tier !== 'video' && tier !== 'video-unplayable' && (
           <OpenWithButton
-            mountID={mount.id}
+            mountID={curMount.id}
             nodeRef={node.ref}
             name={node.name}
             size={node.size}
@@ -496,8 +503,8 @@ export default function PreviewOverlay({
               reason={source.error}
               onDownload={() => void handleDownload()}
               openWith={
-                !isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
-                  <OpenWithButton mountID={mount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
+                !isVaultMountId(curMount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
+                  <OpenWithButton mountID={curMount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
                 ) : undefined
               }
               onRetry={() => setRetry((r) => r + 1)}
@@ -509,8 +516,8 @@ export default function PreviewOverlay({
               reason={failReason}
               onDownload={() => void handleDownload()}
               openWith={
-                !isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
-                  <OpenWithButton mountID={mount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
+                !isVaultMountId(curMount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
+                  <OpenWithButton mountID={curMount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
                 ) : undefined
               }
               busy={busy}
@@ -588,8 +595,8 @@ export default function PreviewOverlay({
               reason={failReason}
               onDownload={() => void handleDownload()}
               openWith={
-                !isVaultMountId(mount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
-                  <OpenWithButton mountID={mount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
+                !isVaultMountId(curMount.id) && tier !== 'video' && tier !== 'video-unplayable' ? (
+                  <OpenWithButton mountID={curMount.id} nodeRef={node.ref} name={node.name} size={node.size} onToast={onToast} disabled={busy} />
                 ) : undefined
               }
               onReveal={() => void handleReveal()}
@@ -759,8 +766,8 @@ export default function PreviewOverlay({
             The content area narrows while it is open. */}
         {infoOpen && (
           <aside className="preview-info" aria-label="文件信息">
-            <InspectorBasicInfo node={node} mount={mount} />
-            <InspectorDetails node={node} mount={mount} onChanged={() => setRetry((r) => r + 1)} onToast={onToast} />
+            <InspectorBasicInfo node={node} mount={curMount} />
+            <InspectorDetails node={node} mount={curMount} onChanged={() => setRetry((r) => r + 1)} onToast={onToast} />
           </aside>
         )}
 

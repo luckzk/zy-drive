@@ -77,6 +77,10 @@ type mockPcloud struct {
 	// lastUploadMtime is the mtime query param of the last
 	// /uploadfile call ("" = absent, v0.72.56).
 	lastUploadMtime string
+	// thumbResult scripts /getthumblink: 0 = link, else that
+	// pCloud result code (1014 cannot, 3001 failed).
+	thumbResult int
+	thumbSize   string
 }
 
 func newMockPcloud() *mockPcloud {
@@ -262,6 +266,8 @@ func (m *mockPcloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleUpload(w, r)
 	case p == "/getfilelink" && r.Method == http.MethodGet:
 		m.handleGetFileLink(w, r)
+	case p == "/getthumblink" && r.Method == http.MethodGet:
+		m.handleGetThumbLink(w, r)
 	case strings.HasPrefix(p, "/d/") && r.Method == http.MethodGet:
 		m.handleDirect(w, r)
 	case p == "/deletefile" && r.Method == http.MethodGet:
@@ -1440,4 +1446,27 @@ func TestPcloudUploadPreservesModTime(t *testing.T) {
 	if !node.ModTime.Equal(want) {
 		t.Fatalf("plain node.ModTime: got %v, want modified %v", node.ModTime, want)
 	}
+}
+
+// handleGetThumbLink scripts GET /getthumblink per thumbResult.
+func (m *mockPcloud) handleGetThumbLink(w http.ResponseWriter, r *http.Request) {
+	fileID, _ := strconv.ParseInt(r.URL.Query().Get("fileid"), 10, 64)
+	m.mu.Lock()
+	m.thumbSize = r.URL.Query().Get("size")
+	result := m.thumbResult
+	_, ok := m.entries[fileID]
+	m.mu.Unlock()
+	if !ok {
+		m.writeErr(w, 2005, "File not found.")
+		return
+	}
+	if result != 0 {
+		m.writeErr(w, result, "thumbnail error")
+		return
+	}
+	m.writeJSON(w, map[string]any{
+		"result": 0,
+		"hosts":  []string{m.directHost},
+		"path":   fmt.Sprintf("/thumb/%d.jpg", fileID),
+	})
 }

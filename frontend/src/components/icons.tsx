@@ -490,6 +490,19 @@ export function IconImageLine({ size = 18 }: { size?: number }) {
   )
 }
 
+// Gallery nav icon: a 2x2 photo grid (distinct from the image
+// host's single framed picture).
+export function IconGallery({ size = 18 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1.5" />
+      <rect x="13" y="3.5" width="7.5" height="7.5" rx="1.5" />
+      <rect x="3.5" y="13" width="7.5" height="7.5" rx="1.5" />
+      <rect x="13" y="13" width="7.5" height="7.5" rx="1.5" />
+    </LineSvg>
+  )
+}
+
 export function IconInfoLine({ size = 18 }: { size?: number }) {
   return (
     <LineSvg size={size}>
@@ -624,12 +637,13 @@ export function IconChevronDown({ size = 14, open = false }: { size?: number; op
   )
 }
 
-export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'agents' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash' | 'imagehost'; size?: number }) {
+export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'agents' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'gallery'; size?: number }) {
   if (page === 'shares') return <IconShare size={size} />
   if (page === 'favorites') return <IconStarLine size={size} />
   if (page === 'recents') return <IconClock size={size} />
   if (page === 'trash') return <IconTrash size={size} />
   if (page === 'imagehost') return <IconImageLine size={size} />
+  if (page === 'gallery') return <IconGallery size={size} />
   if (page === 'agents') return <IconAgentServer size={size} />
   const data = page === 'browse' ? folderIcon : page === 'sync' ? synchronizeIcon : settingsIcon
   return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />

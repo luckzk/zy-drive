@@ -203,7 +203,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsTrashList:       true, // v0.68.0, trash page: /folders/trash/items + POST restore + DELETE /trash
 		SupportsSearch:          true,
 		SupportsDelta:           false,
-		SupportsThumbnail:       false,
+		SupportsThumbnail:       true, // official thumbnail API (thumb.go)
 		SupportsResumableUpload: true, // chunked sessions persist in SQLite (id + part_size + expiry + committed parts) and resume across restarts (v0.23.0)
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,

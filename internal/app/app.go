@@ -197,6 +197,12 @@ type App struct {
 	// for "open with system app". Created lazily by
 	// previewCacheManager(); never nil after first use.
 	pcache *previewCache
+	// galleryScan tracks in-flight gallery source scans;
+	// galleryThumb is the unified thumbnail service
+	// (gallery_thumb.go). Both lazy, guarded by galleryMu.
+	galleryMu    sync.Mutex
+	galleryScan  *galleryScanState
+	galleryThumb *galleryThumbService
 	// playerSvc is the built-in player service (v0.60.0):
 	// one mpv subprocess per playback session. Built lazily
 	// by player(); guarded by playerMu. Desktop-only; the

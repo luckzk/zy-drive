@@ -176,7 +176,7 @@ func (p *Provider) Caps() domain.Caps {
 		SupportsTrashList:       true, // v0.68.0, trash page: /trash_list + /trash_restore
 		SupportsSearch:          true,
 		SupportsDelta:           false,
-		SupportsThumbnail:       false,
+		SupportsThumbnail:       true, // official thumbnail API (thumb.go)
 		SupportsResumableUpload: false,
 		SupportsEncryption:      false,
 		SupportsStorageClass:    false,

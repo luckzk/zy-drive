@@ -1,0 +1,90 @@
+// Gallery page pure helpers: source labels, month grouping,
+// filter chips, empty states, layout math.
+// Run: node --test frontend/tests/gallery.test.mjs
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  cardAspect,
+  clampColumns,
+  filterChips,
+  galleryEmptyState,
+  groupByMonth,
+  monthLabel,
+  parentRefOf,
+  placeholderLabel,
+  sourceLabel,
+  thumbModeLabel,
+} from '../src/lib/gallery.ts'
+
+const src = (over) => ({
+  id: 's1', mountName: 'OneDrive', path: '/', enabled: true,
+  itemCount: 10, thumbMode: 'native', ...over,
+})
+
+test('source labels and thumbnail mode wording', () => {
+  assert.equal(sourceLabel(src({})), 'OneDrive（整个网盘）')
+  assert.equal(sourceLabel(src({ path: '/照片/2026/' })), 'OneDrive · 照片/2026')
+  assert.equal(thumbModeLabel('native'), '原生缩略图')
+  assert.equal(thumbModeLabel('generated'), '本机生成缩略图')
+})
+
+test('month grouping preserves order and buckets invalid times', () => {
+  const items = [
+    { sourceId: 's1', kind: 'image', modTime: '2026-12-20T00:00:00Z' },
+    { sourceId: 's1', kind: 'video', modTime: '2026-12-01T00:00:00Z' },
+    { sourceId: 's1', kind: 'image', modTime: '2026-11-15T00:00:00Z' },
+    { sourceId: 's1', kind: 'image', modTime: 'garbage' },
+  ]
+  const groups = groupByMonth(items)
+  assert.deepEqual(groups.map((g) => [g.label, g.items.length]), [
+    ['2026年12月', 2],
+    ['2026年11月', 1],
+    ['未知时间', 1],
+  ])
+  assert.equal(monthLabel('2026-01-05T00:00:00'), '2026年1月')
+})
+
+test('filter chips: 全部 sums enabled only, disabled sources hidden', () => {
+  const chips = filterChips([
+    src({ id: 'a', itemCount: 10 }),
+    src({ id: 'b', mountName: 'R2', path: '/photos', itemCount: 5, thumbMode: 'generated' }),
+    src({ id: 'c', mountName: 'MEGA', itemCount: 99, enabled: false }),
+  ])
+  assert.deepEqual(chips, [
+    { id: '', label: '全部', count: 15 },
+    { id: 'a', label: 'OneDrive（整个网盘）', count: 10 },
+    { id: 'b', label: 'R2 · photos', count: 5 },
+  ])
+})
+
+test('empty states distinguish no sources / all off / empty filter', () => {
+  assert.equal(galleryEmptyState([], 0, ''), 'no-sources')
+  assert.equal(galleryEmptyState([src({ enabled: false })], 0, ''), 'all-off')
+  assert.equal(galleryEmptyState([src({})], 0, ''), 'no-items')
+  assert.equal(galleryEmptyState([src({})], 0, 's1'), 'filter-empty')
+  assert.equal(galleryEmptyState([src({})], 3, ''), null)
+})
+
+test('layout math clamps density and aspect', () => {
+  assert.equal(clampColumns(2), 3)
+  assert.equal(clampColumns(9), 6)
+  assert.equal(clampColumns(4.4), 4)
+  assert.equal(clampColumns(Number.NaN), 4)
+  assert.equal(cardAspect(0, 0), 4 / 3)
+  assert.equal(cardAspect(400, 300), 4 / 3)
+  assert.equal(cardAspect(4000, 500), 2.2)
+  assert.equal(cardAspect(500, 4000), 0.45)
+})
+
+test('placeholder wording names the reason', () => {
+  assert.equal(placeholderLabel('clip.mp4', 'video'), '暂无封面')
+  assert.equal(placeholderLabel('IMG.HEIC', 'image'), 'HEIC 暂不支持预览')
+  assert.equal(placeholderLabel('a.cr3', 'image'), 'RAW 暂不支持预览')
+  assert.equal(placeholderLabel('a.jpg', 'image'), '暂无缩略图')
+})
+
+test('parent ref for subtitle lookup', () => {
+  assert.equal(parentRefOf('照片/2026/a.jpg'), '照片/2026')
+  assert.equal(parentRefOf('a.jpg'), '')
+  assert.equal(parentRefOf('/a.jpg'), '')
+})

@@ -1418,3 +1418,60 @@ func (s *DesktopService) DeactivateLicense(ctx context.Context) (ProStatus, erro
 func (s *DesktopService) RefreshLicense(ctx context.Context) (ProStatus, error) {
 	return refreshLicense(ctx)
 }
+
+// --- Gallery page (画廊） ---
+
+// ListGallerySources returns the sources picked on the
+// gallery page, oldest first.
+func (s *DesktopService) ListGallerySources() ([]GallerySource, error) {
+	return s.app.ListGallerySources()
+}
+
+// AddGallerySources records picks (whole drive or folder) and
+// starts background scans; progress arrives as gallery.scan
+// events.
+func (s *DesktopService) AddGallerySources(inputs []GallerySourceInput) ([]GallerySource, error) {
+	return s.app.AddGallerySources(inputs)
+}
+
+// RemoveGallerySource deletes one source and its local index.
+// Cloud files are never touched.
+func (s *DesktopService) RemoveGallerySource(id string) error {
+	return s.app.RemoveGallerySource(id)
+}
+
+// SetGallerySourceEnabled flips a source's show/hide switch.
+func (s *DesktopService) SetGallerySourceEnabled(id string, enabled bool) error {
+	return s.app.SetGallerySourceEnabled(id, enabled)
+}
+
+// RescanGallerySource starts an incremental rescan of one
+// source, or of every source when id is "".
+func (s *DesktopService) RescanGallerySource(id string) error {
+	return s.app.RescanGallerySource(id)
+}
+
+// ListGalleryItems returns one page of the gallery stream
+// (enabled sources, newest first).
+func (s *DesktopService) ListGalleryItems(sourceID string, limit, offset int) (*GalleryItemsPage, error) {
+	return s.app.ListGalleryItems(sourceID, limit, offset)
+}
+
+// GalleryThumbnail answers one card's thumbnail through the
+// unified service (native link / native bytes / locally
+// generated / placeholder).
+func (s *DesktopService) GalleryThumbnail(ctx context.Context, sourceID, mountID, ref, name, kind string, size int64, modTime string, width int) (*GalleryThumbResult, error) {
+	return s.app.GalleryThumbnail(ctx, sourceID, mountID, ref, name, kind, size, modTime, width)
+}
+
+// GalleryThumbCacheInfo reports the thumbnail cache for
+// Settings → 缓存.
+func (s *DesktopService) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error) {
+	return s.app.GalleryThumbCacheInfo()
+}
+
+// ClearGalleryThumbCache wipes cached thumbnails; they
+// regenerate on demand.
+func (s *DesktopService) ClearGalleryThumbCache() (*GalleryThumbCacheInfo, error) {
+	return s.app.ClearGalleryThumbCache()
+}

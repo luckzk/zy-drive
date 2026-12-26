@@ -14,9 +14,9 @@ export { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExi
 import type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo } from '../lib/vault'
 
 export type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo }
-import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
+import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
 
-export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
+export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -199,6 +199,29 @@ export const api = {
   unfavorite: (mountID: string, ref: string) => DesktopService.unfavorite(mountID, ref),
   isFavorite: (mountID: string, ref: string) => DesktopService.isFavorite(mountID, ref),
   listFavorites: async () => (await DesktopService.listFavorites()) ?? [],
+  // 画廊页：来源（整盘/文件夹）+ 本地索引 + 统一缩略图服务。
+  // 扫描在后台跑，进度走 gallery.scan 事件（App 转 Toast）。
+  listGallerySources: async (): Promise<GallerySource[]> =>
+    nonNull(await DesktopService.listGallerySources()),
+  addGallerySources: async (inputs: GallerySourceInput[]): Promise<GallerySource[]> =>
+    nonNull(await DesktopService.addGallerySources(inputs)),
+  removeGallerySource: (id: string) => DesktopService.removeGallerySource(id),
+  setGallerySourceEnabled: (id: string, enabled: boolean) =>
+    DesktopService.setGallerySourceEnabled(id, enabled),
+  rescanGallerySource: (id: string) => DesktopService.rescanGallerySource(id),
+  listGalleryItems: async (sourceID: string, limit: number, offset: number): Promise<GalleryItemsPage> => {
+    const page = nonNullOne(await DesktopService.listGalleryItems(sourceID, limit, offset))
+    return { items: nonNull(page.items), total: page.total }
+  },
+  galleryThumbnail: async (
+    sourceID: string, mountID: string, ref: string, name: string,
+    kind: string, size: number, modTime: string, width: number,
+  ): Promise<GalleryThumbResult> =>
+    nonNullOne(await DesktopService.galleryThumbnail(sourceID, mountID, ref, name, kind, size, modTime, width)),
+  galleryThumbCacheInfo: async (): Promise<GalleryThumbCacheInfo> =>
+    nonNullOne(await DesktopService.galleryThumbCacheInfo()),
+  clearGalleryThumbCache: async (): Promise<GalleryThumbCacheInfo> =>
+    nonNullOne(await DesktopService.clearGalleryThumbCache()),
   cleanupInvalidFavorites: () => DesktopService.cleanupInvalidFavorites(),
   // v0.32.0: local recents — only touches the user made by hand
   // (open / preview from the UI; upload / download / rename are

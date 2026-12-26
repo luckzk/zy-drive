@@ -21,6 +21,12 @@ const (
 	EventSystemOpenProgress EventType = "system-open.progress"
 	EventSystemOpenDone     EventType = "system-open.done"
 	EventSystemOpenFailed   EventType = "system-open.failed"
+	// Gallery source scans (gallery.go): background index
+	// builds report progress/done/failed the same way, JobID
+	// "gallery:<sourceID>" so one Toast tracks one source.
+	EventGalleryScanProgress EventType = "gallery.scan-progress"
+	EventGalleryScanDone     EventType = "gallery.scan-done"
+	EventGalleryScanFailed   EventType = "gallery.scan-failed"
 )
 
 // Event is one UI-facing progress notification. It carries no secrets.

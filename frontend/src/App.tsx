@@ -42,6 +42,7 @@ import SharesPage from './pages/Shares'
 import TrashPage from './pages/Trash'
 import ImageHostPage from './pages/ImageHost'
 import FavoritesPage from './pages/Favorites'
+import GalleryPage from './pages/Gallery'
 import RecentsPage from './pages/Recents'
 import SettingsPage, { type SettingsSection } from './pages/Settings'
 import type { LocateTarget } from './lib/locate'
@@ -149,7 +150,17 @@ export default function App() {
     let off: (() => void) | undefined
     try {
       off = events.zydriveAppEvent.on((ev) => {
-        if (!ev.type.startsWith('system-open.') || !ev.message) return
+        if (!ev.message) return
+        // Gallery source scans report the same way: one keyed
+        // loading Toast per source that becomes the result,
+        // visible even after navigating away from the page.
+        if (ev.type.startsWith('gallery.scan')) {
+          const tone: ToastTone =
+            ev.type === 'gallery.scan-failed' ? 'error' : ev.type === 'gallery.scan-done' ? 'ok' : 'loading'
+          pushToast(ev.message, tone, undefined, ev.jobId ? `gallery:${ev.jobId}` : undefined)
+          return
+        }
+        if (!ev.type.startsWith('system-open.')) return
         const tone: ToastTone =
           ev.type === 'system-open.failed' ? 'error' : ev.type === 'system-open.done' ? 'ok' : 'loading'
         pushToast(ev.message, tone, undefined, ev.jobId ? `sysopen:${ev.jobId}` : undefined)
@@ -1037,6 +1048,11 @@ export default function App() {
                   onToast={pushToast}
                   onAddMount={() => setShowAddMount(true)}
                 />
+              </div>
+            )}
+            {page === 'gallery' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+                <GalleryPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'imagehost' && (

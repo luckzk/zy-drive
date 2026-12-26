@@ -750,6 +750,48 @@ var migrations = []string{
 	// the only mount form. The on-disk cache directory is left
 	// untouched (user data, not ours to delete).
 	`DROP TABLE IF EXISTS mount_cache`,
+	// v83 (画廊页): gallery sources the user picked (a whole
+	// mount or one folder, recursive), the local media index
+	// built by scanning them, and per-folder listing
+	// fingerprints so a rescan only rewrites folders whose
+	// listing actually changed. Vaults never appear here:
+	// gallery sources are plain mounts only (plaintext must
+	// not leave the vault). Removing a source deletes its
+	// index rows only — cloud files are never touched.
+	`CREATE TABLE IF NOT EXISTS gallery_sources (
+		id TEXT PRIMARY KEY,
+		mount_id TEXT NOT NULL,
+		ref TEXT NOT NULL DEFAULT '',
+		path TEXT NOT NULL DEFAULT '/',
+		enabled INTEGER NOT NULL DEFAULT 1,
+		item_count INTEGER NOT NULL DEFAULT 0,
+		last_scan_at TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		UNIQUE (mount_id, ref)
+	);
+	CREATE TABLE IF NOT EXISTS gallery_items (
+		source_id TEXT NOT NULL,
+		mount_id TEXT NOT NULL,
+		ref TEXT NOT NULL,
+		path TEXT NOT NULL DEFAULT '',
+		name TEXT NOT NULL DEFAULT '',
+		kind TEXT NOT NULL,
+		size INTEGER NOT NULL DEFAULT -1,
+		mod_time TEXT NOT NULL DEFAULT '',
+		width INTEGER NOT NULL DEFAULT 0,
+		height INTEGER NOT NULL DEFAULT 0,
+		duration_sec REAL NOT NULL DEFAULT 0,
+		thumb_url TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (source_id, ref)
+	);
+	CREATE INDEX IF NOT EXISTS idx_gallery_items_mod
+		ON gallery_items (mod_time DESC);
+	CREATE TABLE IF NOT EXISTS gallery_dirs (
+		source_id TEXT NOT NULL,
+		dir_ref TEXT NOT NULL DEFAULT '',
+		fingerprint TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (source_id, dir_ref)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

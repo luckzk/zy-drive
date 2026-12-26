@@ -70,6 +70,11 @@ type Settings struct {
 	// main runs it after App.Run returns); default off.
 	PreviewCacheLimitMB     int  `json:"previewCacheLimitMB"`
 	PreviewCacheClearOnExit bool `json:"previewCacheClearOnExit"`
+	// Gallery thumbnail cache (Settings → 缓存）: cap for
+	// locally generated / Box-bytes thumbnails, MB — one of
+	// 256 / 512 / 1024 / 2048, default 512. Stored as
+	// "gallery.thumb_cache_limit_mb".
+	GalleryThumbCacheLimitMB int `json:"galleryThumbCacheLimitMB"`
 	// Cross-mount live search (Settings → 搜索， v0.21.0,
 	// roadmap §21): the master switch for live (server-side)
 	// search across mounts. Off means every mount searches
@@ -122,6 +127,7 @@ func DefaultSettings() Settings {
 		ProxySOCKS5:              "",
 		PreviewCacheLimitMB:      previewCacheLimitDefaultMB,
 		PreviewCacheClearOnExit:  false,
+		GalleryThumbCacheLimitMB: galleryThumbDefaultLimitMB,
 		SearchCrossMountLive:     true,
 		MpvPath:                  "",
 		PlayerBuiltinOSC:         false,
@@ -218,6 +224,14 @@ func (a *App) GetSettings() (Settings, error) {
 	if v, ok := a.getSetting("preview.cache_clear_on_exit"); ok {
 		s.PreviewCacheClearOnExit = v == "1"
 	}
+	if v, ok := a.getSetting("gallery.thumb_cache_limit_mb"); ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			switch n {
+			case 256, 512, 1024, 2048:
+				s.GalleryThumbCacheLimitMB = n
+			}
+		}
+	}
 	if v, ok := a.getSetting("search.cross_mount_live"); ok {
 		s.SearchCrossMountLive = v == "1"
 	}
@@ -300,6 +314,13 @@ func (a *App) SaveSettings(s Settings) error {
 	if s.SyncScanConcurrency < 1 || s.SyncScanConcurrency > 8 {
 		return fmt.Errorf("app: 扫描并行数要在 1–8 之间")
 	}
+	switch s.GalleryThumbCacheLimitMB {
+	case 0:
+		s.GalleryThumbCacheLimitMB = galleryThumbDefaultLimitMB
+	case 256, 512, 1024, 2048:
+	default:
+		return fmt.Errorf("app: 画廊缩略图缓存上限只能是 256 MB、512 MB、1 GB 或 2 GB")
+	}
 	switch s.PreviewCacheLimitMB {
 	case 0:
 		// An empty value (old clients, hand-built structs) is the
@@ -362,6 +383,7 @@ func (a *App) SaveSettings(s Settings) error {
 		"proxy.http":                   s.ProxyHTTP,
 		"proxy.socks5":                 s.ProxySOCKS5,
 		"preview.cache_limit_mb":       strconv.Itoa(s.PreviewCacheLimitMB),
+		"gallery.thumb_cache_limit_mb": strconv.Itoa(s.GalleryThumbCacheLimitMB),
 		"preview.cache_clear_on_exit": func() string {
 			if s.PreviewCacheClearOnExit {
 				return "1"
@@ -407,6 +429,9 @@ func (a *App) SaveSettings(s Settings) error {
 		pc.mu.Lock()
 		_ = pc.trimLocked(s.PreviewCacheLimitMB)
 		pc.mu.Unlock()
+	}
+	if svc, err := a.galleryThumbs(); err == nil {
+		svc.trim(int64(s.GalleryThumbCacheLimitMB) << 20)
 	}
 	return nil
 }

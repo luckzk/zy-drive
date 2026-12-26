@@ -1,0 +1,1288 @@
+// SPDX-License-Identifier: MIT
+// Gallery page （画廊， user decision 2026-12-26 after the
+// ZFile comparison): an independent page where whole drives or
+// folders are picked as sources and managed in one place —
+// not a file-list view mode, never switched by image ratio.
+// Photos and videos from every enabled source stream together
+// newest-first, grouped by month, masonry or equal-height
+// grid. Thumbnails come from the unified backend service
+// (native provider API / locally generated / placeholder) and
+// are only requested for cards near the viewport. Videos open
+// in the external player (default-player logic shared with
+// the file list); images open in the fullscreen preview with
+// left/right limited to the current filter. Right-click menu,
+// multi-select and download match the file list. Vaults never
+// appear as sources.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ExternalPlayer, GalleryItem, GallerySource, Mount, Node } from '../mygo'
+import { events } from '../mygo'
+import { api, friendlyError } from '../api/client'
+import { formatDurationSecs, formatRelativeTime, formatSize, formatTime } from '../lib/format'
+import {
+  cardAspect,
+  clampColumns,
+  filterChips,
+  galleryEmptyState,
+  groupByMonth,
+  parentRefOf,
+  placeholderLabel,
+  sourceLabel,
+  thumbModeLabel,
+  type GalleryLayout,
+} from '../lib/gallery'
+import { buildFileContextMenuItems, type OpenWithMenuApp } from '../lib/contextMenu'
+import { openInExternalPlayer, startOpenWithApp, startReveal } from '../lib/openActions'
+import { decideVideoOpen } from '../lib/playerDefaults'
+import { isVideoFileName } from '../lib/videoExt'
+import type { LocateTarget } from '../lib/locate'
+import ContextMenu, { type ContextMenuEntry } from '../components/ContextMenu'
+import PreviewOverlay from '../components/PreviewOverlay'
+import Segmented from '../components/Segmented'
+import UploadTargetDialog from '../components/UploadTargetDialog'
+import { InspectorBasicInfo, InspectorDetails } from '../components/InspectorInfo'
+import { Skeleton } from '../components/motion'
+import { BrandLogo, FileTypeIcon, IconChevronDown, IconPlay, IconTrash } from '../components/icons'
+import type { ToastFn } from '../components/Toasts'
+
+const PAGE_SIZE = 300
+
+// Providers with an official thumbnail API (mirrors the
+// backend's galleryThumbModeOf; the source card itself reads
+// the backend's answer — this copy only labels the add-source
+// dialog before a source exists).
+const NATIVE_THUMB_PROVIDERS = new Set([
+  'onedrive', 'drive', 'dropbox', 'drime', 'cloud189', 'box', 'pcloud',
+])
+
+function itemKey(it: GalleryItem): string {
+  return `${it.sourceId}\n${it.ref}`
+}
+
+function toNode(it: GalleryItem): Node {
+  return {
+    ref: it.ref,
+    path: it.path,
+    name: it.name,
+    isDir: false,
+    size: it.size,
+    modTime: it.modTime,
+  } as Node
+}
+
+export default function GalleryPage({
+  mounts,
+  onToast,
+  onLocate,
+}: {
+  mounts: Mount[]
+  onToast: ToastFn
+  onLocate: (item: LocateTarget, openFile: boolean) => void
+}) {
+  const [sources, setSources] = useState<GallerySource[] | null>(null)
+  const [items, setItems] = useState<GalleryItem[]>([])
+  const [total, setTotal] = useState(0)
+  const [filter, setFilter] = useState('')
+  const [layout, setLayout] = useState<GalleryLayout>('masonry')
+  const [columns, setColumns] = useState(4)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [checked, setChecked] = useState<Set<string>>(new Set())
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; targets: GalleryItem[] } | null>(null)
+  const [overlayIdx, setOverlayIdx] = useState<number | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const [removeSource, setRemoveSource] = useState<GallerySource | null>(null)
+  const [deleteTargets, setDeleteTargets] = useState<GalleryItem[] | null>(null)
+  const [renameTarget, setRenameTarget] = useState<GalleryItem | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [detailsTarget, setDetailsTarget] = useState<GalleryItem | null>(null)
+  const [copyState, setCopyState] = useState<{ targets: GalleryItem[]; mount: Mount } | null>(null)
+  const [moveState, setMoveState] = useState<{ targets: GalleryItem[]; mount: Mount } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayer[] | null>(null)
+  const [openWithApps, setOpenWithApps] = useState<OpenWithMenuApp[] | null>(null)
+  const [favorite, setFavorite] = useState(false)
+  const playerReadyRef = useRef<Promise<{ players: ExternalPlayer[]; defaultPlayer: string }> | null>(null)
+  const extInFlight = useRef<Set<string>>(new Set())
+  const openWithCache = useRef<Map<string, OpenWithMenuApp[]>>(new Map())
+
+  const mountOf = useCallback(
+    (mountId: string) => mounts.find((m) => m.id === mountId),
+    [mounts],
+  )
+  const sourceOf = useCallback(
+    (sourceId: string) => (sources ?? []).find((s) => s.id === sourceId),
+    [sources],
+  )
+
+  const loadSources = useCallback(async () => {
+    const rows = await api.listGallerySources()
+    setSources(rows)
+    return rows
+  }, [])
+
+  const loadItems = useCallback(async (sourceId: string, offset: number) => {
+    const page = await api.listGalleryItems(sourceId, PAGE_SIZE, offset)
+    setTotal(page.total)
+    setItems((prev) => (offset === 0 ? page.items : [...prev, ...page.items]))
+    return page
+  }, [])
+
+  const reload = useCallback(async () => {
+    setError(null)
+    try {
+      await loadSources()
+      await loadItems(filter, 0)
+    } catch (e) {
+      console.error('[gallery] load failed', e)
+      setError(friendlyError(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [filter, loadItems, loadSources])
+
+  useEffect(() => {
+    setLoading(true)
+    void reload()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter])
+
+  // A finished scan refreshes sources + stream in place; the
+  // Toast itself is App-level (visible after navigating away).
+  useEffect(() => {
+    let off: (() => void) | undefined
+    try {
+      off = events.zydriveAppEvent.on((ev) => {
+        if (ev.type === 'gallery.scan-done' || ev.type === 'gallery.scan-failed') {
+          void loadSources().catch(() => {})
+          void loadItems(filter, 0).catch(() => {})
+        }
+      })
+    } catch {
+      // No event source outside the desktop window.
+    }
+    return () => off?.()
+  }, [filter, loadItems, loadSources])
+
+  // External players + default setting, awaited before any
+  // video-open decision (same discipline as the file list).
+  useEffect(() => {
+    let cancelled = false
+    const ready = Promise.all([
+      api.listExternalPlayers().catch(() => [] as ExternalPlayer[]),
+      api.getSettings().then((st) => st.defaultPlayer ?? '').catch(() => ''),
+    ]).then(([players, def]) => {
+      if (!cancelled) setExternalPlayers(players)
+      return { players, defaultPlayer: def }
+    })
+    playerReadyRef.current = ready
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const openVideo = useCallback(
+    async (it: GalleryItem) => {
+      const ready = playerReadyRef.current ?? { players: [] as ExternalPlayer[], defaultPlayer: '' }
+      const { players, defaultPlayer } = await ready
+      const decision = decideVideoOpen({
+        defaultPlayer, players, isVault: false, fileName: it.name,
+      })
+      if (decision.kind === 'external') {
+        if (decision.note) onToast(decision.note)
+        const player = players.find((pl) => pl.id === decision.player.id)
+        if (player) void openExternal(it, player)
+        return
+      }
+      onToast(
+        decision.reason === 'quicktime-format'
+          ? 'QuickTime Player 打不开这个格式，已用内置播放器播放。'
+          : '没有检测到外部播放器，已用内置播放器播放。装好 Movist Pro / Infuse / IINA / VLC 后会自动改用它。',
+      )
+      try {
+        await api.playerPlay(it.mountId, it.ref, parentRefOf(it.ref), false)
+      } catch (e) {
+        onToast(friendlyError(e), 'error')
+      }
+    },
+    // openExternal is stable enough via refs; see below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onToast],
+  )
+
+  const openExternal = useCallback(
+    async (it: GalleryItem, player: ExternalPlayer) => {
+      const key = itemKey(it)
+      if (extInFlight.current.has(key)) return
+      extInFlight.current.add(key)
+      try {
+        const ok = await openInExternalPlayer(
+          onToast, it.mountId, it.ref, parentRefOf(it.ref), it.name, player,
+        )
+        if (ok) {
+          void api.recordRecent(it.mountId, it.ref, it.name, 'open', it.size, false).catch(() => {})
+        }
+      } finally {
+        extInFlight.current.delete(key)
+      }
+    },
+    [onToast],
+  )
+
+  const openItem = useCallback(
+    (it: GalleryItem) => {
+      if (it.kind === 'video') {
+        void openVideo(it)
+        return
+      }
+      const i = items.findIndex((x) => itemKey(x) === itemKey(it))
+      if (i >= 0) setOverlayIdx(i)
+    },
+    [items, openVideo],
+  )
+
+  // ---- source management ----
+
+  const toggleSource = async (source: GallerySource) => {
+    try {
+      await api.setGallerySourceEnabled(source.id, !source.enabled)
+      await loadSources()
+      await loadItems(filter, 0)
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    }
+  }
+
+  const rescanSource = async (source: GallerySource) => {
+    try {
+      await api.rescanGallerySource(source.id)
+      onToast(`正在重新扫描「${sourceLabel(source)}」…`, 'loading', undefined, `gallery:gallery:${source.id}`)
+      await loadSources()
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    }
+  }
+
+  const confirmRemoveSource = async () => {
+    if (!removeSource || busy) return
+    setBusy(true)
+    try {
+      await api.removeGallerySource(removeSource.id)
+      onToast(`已移除画廊来源「${sourceLabel(removeSource)}」，网盘里的文件没动。`)
+      setRemoveSource(null)
+      if (filter === removeSource.id) setFilter('')
+      await loadSources()
+      await loadItems(filter === removeSource.id ? '' : filter, 0)
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // ---- file actions (shared with the file list) ----
+
+  const groupByMount = (targets: GalleryItem[]) => {
+    const groups = new Map<string, GalleryItem[]>()
+    for (const it of targets) {
+      const arr = groups.get(it.mountId) ?? []
+      arr.push(it)
+      groups.set(it.mountId, arr)
+    }
+    return [...groups.entries()]
+  }
+
+  const rescanAffected = (targets: GalleryItem[]) => {
+    const ids = [...new Set(targets.map((t) => t.sourceId))]
+    for (const id of ids) void api.rescanGallerySource(id).catch(() => {})
+  }
+
+  const downloadTargets = async (targets: GalleryItem[]) => {
+    if (busy || targets.length === 0) return
+    setBusy(true)
+    try {
+      const settings = await api.getSettings()
+      const dir = settings.downloadDir?.trim()
+      if (!dir) {
+        onToast('还没有设置默认下载文件夹：先去设置 → 通用里填一个，下载会下到那里。')
+        return
+      }
+      let queued = 0
+      const skipped: string[] = []
+      for (const [mountId, group] of groupByMount(targets)) {
+        const res = await api.batchDownload(mountId, group.map((t) => t.ref), dir)
+        queued += res?.transfers?.length ?? 0
+        for (const s of res?.skipped ?? []) skipped.push(`${s.path}（${s.reason}）`)
+      }
+      onToast(
+        `已把 ${queued} 个文件加入下载队列，进度见右下角传输胶囊${skipped.length ? `；${skipped.length} 个没下：${skipped.join('、')}` : ''}。`,
+      )
+      setChecked(new Set())
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const confirmDelete = async () => {
+    if (!deleteTargets || busy) return
+    const targets = deleteTargets
+    setBusy(true)
+    try {
+      for (const [mountId, group] of groupByMount(targets)) {
+        await api.deleteNodes(mountId, group.map((t) => t.ref))
+      }
+      onToast(`已删除 ${targets.length} 个文件。`)
+      setDeleteTargets(null)
+      setChecked(new Set())
+      setItems((prev) => prev.filter((x) => !targets.some((t) => itemKey(t) === itemKey(x))))
+      setTotal((n) => Math.max(0, n - targets.length))
+      rescanAffected(targets)
+      void loadSources().catch(() => {})
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const confirmRename = async () => {
+    if (!renameTarget || busy) return
+    const name = renameValue.trim()
+    if (!name || name === renameTarget.name) {
+      setRenameTarget(null)
+      return
+    }
+    setBusy(true)
+    try {
+      await api.renameNode(renameTarget.mountId, renameTarget.ref, name)
+      onToast(`已重命名为 ${name}。`)
+      setRenameTarget(null)
+      rescanAffected([renameTarget])
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copyConfirm = async (targetRef: string) => {
+    if (!copyState || busy) return
+    const { targets, mount: dst } = copyState
+    setCopyState(null)
+    setBusy(true)
+    try {
+      let queued = 0
+      for (const [mountId, group] of groupByMount(targets)) {
+        const res = await api.batchCopy(mountId, group.map((t) => t.ref), dst.id, targetRef)
+        queued += res?.transfers?.length ?? 0
+      }
+      onToast(`已把 ${queued} 个文件加入复制队列（→ ${dst.displayName}），进度见右下角传输胶囊。`)
+      setChecked(new Set())
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const moveConfirm = async (targetRef: string) => {
+    if (!moveState || busy) return
+    const { targets, mount: dst } = moveState
+    setMoveState(null)
+    setBusy(true)
+    try {
+      let done = 0
+      let queued = 0
+      for (const [mountId, group] of groupByMount(targets)) {
+        const res = await api.moveNodes(mountId, group.map((t) => t.ref), dst.id, targetRef)
+        done += res?.done?.length ?? 0
+        queued += res?.transfers?.length ?? 0
+      }
+      onToast(
+        queued > 0
+          ? `已把 ${queued} 个文件加入移动队列（→ ${dst.displayName}），复制完成后自动删除源文件，进度见右下角传输胶囊。`
+          : `已移动 ${done} 个文件到 ${dst.displayName}。`,
+      )
+      setChecked(new Set())
+      rescanAffected(targets)
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleFavorite = async (it: GalleryItem) => {
+    try {
+      if (favorite) {
+        await api.unfavorite(it.mountId, it.ref)
+        setFavorite(false)
+        onToast('已取消收藏')
+      } else {
+        await api.favorite(it.mountId, it.ref)
+        setFavorite(true)
+        onToast('已收藏')
+      }
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    }
+  }
+
+  // ---- context menu ----
+
+  const handleContextMenu = (it: GalleryItem, e: React.MouseEvent) => {
+    e.preventDefault()
+    const targets = checked.has(itemKey(it))
+      ? items.filter((x) => checked.has(itemKey(x)))
+      : [it]
+    setCtxMenu({ x: e.clientX, y: e.clientY, targets })
+    const single = targets.length === 1 ? targets[0] : null
+    if (single) {
+      void api.isFavorite(single.mountId, single.ref).then(setFavorite).catch(() => setFavorite(false))
+      if (!isVideoFileName(single.name)) {
+        const ext = single.name.split('.').pop()?.toLowerCase() ?? ''
+        const cached = openWithCache.current.get(ext)
+        if (cached) {
+          setOpenWithApps(cached)
+        } else {
+          setOpenWithApps(null)
+          void api
+            .listOpenWithApps(single.name)
+            .then((apps) => {
+              openWithCache.current.set(ext, apps)
+              setOpenWithApps(apps)
+            })
+            .catch(() => setOpenWithApps([]))
+        }
+      }
+    }
+  }
+
+  const menuItems = (targets: GalleryItem[]): ContextMenuEntry[] => {
+    const single = targets.length === 1 ? targets[0] : null
+    const mount = single ? mountOf(single.mountId) : mountOf(targets[0]?.mountId ?? '')
+    const isVideo = single?.kind === 'video'
+    return buildFileContextMenuItems({
+      targets: targets.map((t) => ({ ref: t.ref, name: t.name, isDir: false })),
+      favorite,
+      canRename: !!mount?.caps.canRename,
+      canDelete: !!mount?.caps.canDelete,
+      supportsVersions: !!mount?.caps.supportsVersions,
+      canPlayInPlayer: false,
+      canPlayExternal: !!isVideo,
+      canOpenWithApp: true,
+      isVideo: !!isVideo,
+      openWithApps,
+      revealLabel: '在 Finder 中显示',
+      externalPlayers: externalPlayers ?? [],
+      externalPlayersReady: externalPlayers !== null,
+      actions: {
+        open: () => single && openItem(single),
+        preview: () => {
+          if (!single) return
+          const i = items.findIndex((x) => itemKey(x) === itemKey(single))
+          if (i >= 0) setOverlayIdx(i)
+        },
+        playInPlayer: () => {},
+        openExternal: (playerID) => {
+          const player = (externalPlayers ?? []).find((pl) => pl.id === playerID)
+          if (single && player) void openExternal(single, player)
+        },
+        download: () => void downloadTargets(targets),
+        copyTo: () => {
+          const others = mounts.filter((m) => !m.id.startsWith('vault:'))
+          if (others.length > 0) setCopyState({ targets, mount: others[0] })
+        },
+        moveTo: () => {
+          const own = single ? mountOf(single.mountId) : mounts[0]
+          if (own) setMoveState({ targets, mount: own })
+        },
+        rename: () => {
+          if (!single) return
+          setRenameTarget(single)
+          setRenameValue(single.name)
+        },
+        toggleFavorite: () => single && void toggleFavorite(single),
+        remove: () => setDeleteTargets(targets),
+        reveal: () => single && void startReveal(onToast, single.mountId, single.ref, single.name),
+        openWithApp: (app) =>
+          single && void startOpenWithApp(onToast, single.mountId, single.ref, single.name, app),
+        details: () => single && setDetailsTarget(single),
+        versions: () => single && setDetailsTarget(single),
+      },
+    })
+  }
+
+  const toggleChecked = (it: GalleryItem) => {
+    setChecked((prev) => {
+      const next = new Set(prev)
+      const key = itemKey(it)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const chips = useMemo(() => filterChips(sources ?? []), [sources])
+  const groups = useMemo(() => groupByMonth(items), [items])
+  const emptyState = galleryEmptyState(sources ?? [], total, filter)
+  const enabledCount = (sources ?? []).filter((s) => s.enabled).length
+  const streamTotal = chips[0]?.count ?? 0
+
+  return (
+    <div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4, flexWrap: 'wrap' }}>
+        <h1 style={{ margin: 0 }}>画廊</h1>
+        {sources && (
+          <span className="muted" style={{ fontSize: 13 }}>
+            共 {streamTotal} 张照片和视频 · {enabledCount} 个来源
+          </span>
+        )}
+        <span style={{ flex: 1 }} />
+        <label className="muted" style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
+          密度
+          <input
+            type="range"
+            min={3}
+            max={6}
+            step={1}
+            value={columns}
+            aria-label="每行列数"
+            onChange={(e) => setColumns(clampColumns(Number(e.target.value)))}
+          />
+          {columns} 列
+        </label>
+        <Segmented
+          ariaLabel="画廊布局"
+          value={layout}
+          onChange={setLayout}
+          options={[
+            { value: 'masonry', label: '瀑布流' },
+            { value: 'grid', label: '等高网格' },
+          ]}
+        />
+        <button className="btn-primary" onClick={() => setAddOpen(true)}>
+          添加来源
+        </button>
+      </div>
+      <p className="muted" style={{ fontSize: 13, margin: '0 0 12px' }}>
+        选网盘或文件夹作来源，照片和视频汇到一处看；来源在这里统一管理，移除来源只删本地索引，不动网盘里的文件。
+      </p>
+
+      {sources && sources.length > 0 && (
+        <div className="gallery-sources">
+          {sources.map((source) => (
+            <div key={source.id} className={`gallery-source${source.enabled ? '' : ' off'}`}>
+              <BrandLogo provider={(source.provider || 'local') as Mount['provider']} size={22} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="gallery-source-name" title={sourceLabel(source)}>
+                  {sourceLabel(source)}
+                </div>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {source.itemCount} 张 · {thumbModeLabel(source.thumbMode)}
+                  {source.scanning
+                    ? ' · 正在扫描…'
+                    : source.lastScanAt
+                      ? ` · 上次扫描 ${formatRelativeTime(source.lastScanAt)}`
+                      : ' · 还没扫描'}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={source.enabled}
+                aria-label={`在画廊显示「${sourceLabel(source)}」`}
+                title={source.enabled ? '在画廊显示' : '已隐藏'}
+                className={`switch switch-sm${source.enabled ? ' switch-on' : ''}`}
+                onClick={() => void toggleSource(source)}
+              >
+                <span className="switch-knob" />
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={source.scanning}
+                onClick={() => void rescanSource(source)}
+              >
+                重新扫描
+              </button>
+              <button
+                className="icon-btn"
+                title="移除来源（只删本地索引，不动网盘文件）"
+                aria-label={`移除来源 ${sourceLabel(source)}`}
+                onClick={() => setRemoveSource(source)}
+              >
+                <IconTrash size={16} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {sources && sources.length > 0 && (
+        <div className="gallery-chips" role="group" aria-label="按来源筛选">
+          {chips.map((chip) => (
+            <button
+              key={chip.id || '__all__'}
+              className={`gallery-chip${filter === chip.id ? ' active' : ''}`}
+              aria-pressed={filter === chip.id}
+              onClick={() => setFilter(chip.id)}
+            >
+              {chip.label} · {chip.count}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {checked.size > 0 && (
+        <div className="gallery-selection-bar">
+          <span>已选 {checked.size} 个</span>
+          <button
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => void downloadTargets(items.filter((x) => checked.has(itemKey(x))))}
+          >
+            下载
+          </button>
+          <button
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => setDeleteTargets(items.filter((x) => checked.has(itemKey(x))))}
+          >
+            删除
+          </button>
+          <button className="btn btn-sm" onClick={() => setChecked(new Set())}>
+            取消选择
+          </button>
+        </div>
+      )}
+
+      {loading && !sources ? (
+        <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载画廊">
+          {[0, 1, 2].map((i) => (
+            <Skeleton key={i} height={120} />
+          ))}
+        </div>
+      ) : error ? (
+        <div>
+          <div className="error-box">{error}</div>
+          <button className="btn" onClick={() => void reload()}>
+            重试
+          </button>
+        </div>
+      ) : emptyState === 'no-sources' ? (
+        <div className="empty">
+          <h2>还没有画廊来源</h2>
+          <p>把存照片和视频的网盘或文件夹加进来，它们会汇到这里一起看。保险库不进画廊，保险库里的文件请在保险库里看。</p>
+          <button className="btn-primary" onClick={() => setAddOpen(true)}>
+            添加来源
+          </button>
+        </div>
+      ) : emptyState === 'all-off' ? (
+        <div className="empty">
+          <h2>来源都关着</h2>
+          <p>打开上面来源卡的开关，照片和视频就会显示出来。</p>
+        </div>
+      ) : emptyState ? (
+        <div className="empty">
+          <h2>{emptyState === 'filter-empty' ? '这个来源里还没有照片和视频' : '还没有照片和视频'}</h2>
+          <p>来源扫描完成后，照片和视频会出现在这里；刚添加的来源可能还在扫描，看右上角进度。</p>
+        </div>
+      ) : (
+        <>
+          {groups.map((group) => (
+            <section key={group.label}>
+              <h2 className="gallery-month">{group.label}</h2>
+              <div
+                className={layout === 'masonry' ? 'gallery-masonry' : 'gallery-grid'}
+                style={{ columnCount: layout === 'masonry' ? columns : undefined, gridTemplateColumns: layout === 'grid' ? `repeat(${columns}, 1fr)` : undefined }}
+              >
+                {group.items.map((it) => (
+                  <GalleryCard
+                    key={`${itemKey(it)}\n${it.modTime}`}
+                    item={it}
+                    layout={layout}
+                    sourceName={sourceOf(it.sourceId)?.mountName ?? ''}
+                    selected={checked.has(itemKey(it))}
+                    onOpen={() => openItem(it)}
+                    onToggleSelect={() => toggleChecked(it)}
+                    onContextMenu={(e) => handleContextMenu(it, e)}
+                  />
+                ))}
+              </div>
+            </section>
+          ))}
+          {items.length < total && (
+            <div style={{ textAlign: 'center', margin: '16px 0' }}>
+              <button className="btn" disabled={busy} onClick={() => void loadItems(filter, items.length)}>
+                加载更多（已显示 {items.length} / {total}）
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={menuItems(ctxMenu.targets)}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
+
+      {overlayIdx !== null && items[overlayIdx] && (
+        <PreviewOverlay
+          mount={mountOf(items[overlayIdx].mountId) ?? mounts[0]}
+          fileMounts={items.map((it) => mountOf(it.mountId))}
+          files={items.map(toNode)}
+          index={overlayIdx}
+          dirRef={parentRefOf(items[overlayIdx].ref)}
+          onNavigate={setOverlayIdx}
+          onClose={() => setOverlayIdx(null)}
+          onToast={onToast}
+        />
+      )}
+
+      {addOpen && (
+        <AddSourceDialog
+          mounts={mounts.filter((m) => !m.id.startsWith('vault:'))}
+          existing={sources ?? []}
+          onCancel={() => setAddOpen(false)}
+          onConfirm={async (inputs) => {
+            setAddOpen(false)
+            try {
+              await api.addGallerySources(inputs)
+              onToast('来源已添加，正在后台扫描，进度看右上角。')
+              await loadSources()
+            } catch (e) {
+              onToast(friendlyError(e), 'error')
+            }
+          }}
+        />
+      )}
+
+      {removeSource && (
+        <ConfirmDialog
+          title="移除这个来源？"
+          body={`「${sourceLabel(removeSource)}」会从画廊移除，本地索引一起删掉；网盘里的照片和视频不会动。`}
+          confirmLabel="移除来源"
+          busy={busy}
+          onCancel={() => setRemoveSource(null)}
+          onConfirm={() => void confirmRemoveSource()}
+        />
+      )}
+
+      {deleteTargets && (
+        <ConfirmDialog
+          title={`删除这 ${deleteTargets.length} 个文件？`}
+          body={
+            deleteTargets.some((t) => mountOf(t.mountId)?.caps.deleteToTrash === false)
+              ? '其中有网盘不支持回收站，删除后无法恢复。'
+              : '文件会移到各自网盘的回收站，可以在回收站里恢复。'
+          }
+          confirmLabel="删除"
+          danger
+          busy={busy}
+          onCancel={() => setDeleteTargets(null)}
+          onConfirm={() => void confirmDelete()}
+        />
+      )}
+
+      {renameTarget && (
+        <div className="dialog-backdrop" onClick={() => setRenameTarget(null)}>
+          <div className="dialog" onClick={(e) => e.stopPropagation()}>
+            <h1>重命名</h1>
+            <div className="field">
+              <label>新名字</label>
+              <input
+                className="input"
+                value={renameValue}
+                autoFocus
+                onChange={(e) => setRenameValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void confirmRename()
+                }}
+              />
+            </div>
+            <div className="dialog-actions">
+              <button className="btn" onClick={() => setRenameTarget(null)}>
+                取消
+              </button>
+              <button className="btn-primary" disabled={busy} onClick={() => void confirmRename()}>
+                重命名
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {detailsTarget && (
+        <div className="dialog-backdrop" onClick={() => setDetailsTarget(null)}>
+          <div className="dialog dialog-flex" onClick={(e) => e.stopPropagation()}>
+            <h1 style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {detailsTarget.name}
+            </h1>
+            <div className="dialog-body">
+              <InspectorBasicInfo
+                node={toNode(detailsTarget)}
+                mount={mountOf(detailsTarget.mountId) ?? null}
+              />
+              <InspectorDetails
+                node={toNode(detailsTarget)}
+                mount={mountOf(detailsTarget.mountId) ?? null}
+                onToast={onToast}
+              />
+              <p className="muted" style={{ fontSize: 13 }}>
+                来源：{sourceOf(detailsTarget.sourceId) ? sourceLabel(sourceOf(detailsTarget.sourceId)!) : '—'}
+                {' · '}修改时间 {formatTime(detailsTarget.modTime)}
+              </p>
+            </div>
+            <div className="dialog-actions">
+              <button
+                className="btn"
+                onClick={() => {
+                  const it = detailsTarget
+                  setDetailsTarget(null)
+                  onLocate({ mountId: it.mountId, ref: it.ref, path: it.path, isDir: false }, false)
+                }}
+              >
+                所在位置
+              </button>
+              <button className="btn-primary" onClick={() => setDetailsTarget(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {copyState && (
+        <UploadTargetDialog
+          mount={copyState.mount}
+          mounts={mounts.filter((m) => !m.id.startsWith('vault:'))}
+          onMountChange={(m) => setCopyState({ ...copyState, mount: m })}
+          initialRef={copyState.mount.rootRef}
+          fileCount={copyState.targets.length}
+          title="复制到哪里？"
+          confirmLabel="复制到这里"
+          verb="复制"
+          onConfirm={(ref) => void copyConfirm(ref)}
+          onCancel={() => setCopyState(null)}
+        />
+      )}
+      {moveState && (
+        <UploadTargetDialog
+          mount={moveState.mount}
+          mounts={mounts.filter((m) => !m.id.startsWith('vault:'))}
+          onMountChange={(m) => setMoveState({ ...moveState, mount: m })}
+          initialRef={moveState.mount.rootRef}
+          fileCount={moveState.targets.length}
+          title="移动到哪里？"
+          confirmLabel="移动到这里"
+          verb="移动"
+          onConfirm={(ref) => void moveConfirm(ref)}
+          onCancel={() => setMoveState(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+// GalleryCard: one photo/video. The thumbnail is requested
+// only when the card nears the viewport; until then (and on
+// placeholder answers) a labelled placeholder box holds the
+// aspect ratio so the layout never jumps.
+function GalleryCard({
+  item,
+  layout,
+  sourceName,
+  selected,
+  onOpen,
+  onToggleSelect,
+  onContextMenu,
+}: {
+  item: GalleryItem
+  layout: GalleryLayout
+  sourceName: string
+  selected: boolean
+  onOpen: () => void
+  onToggleSelect: () => void
+  onContextMenu: (e: React.MouseEvent) => void
+}) {
+  const ref = useRef<HTMLDivElement | null>(null)
+  const [thumb, setThumb] = useState<{ url: string; generated: boolean } | 'placeholder' | null>(null)
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(
+    item.width && item.height ? { w: item.width, h: item.height } : null,
+  )
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el || thumb !== null) return
+    let cancelled = false
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((en) => en.isIntersecting)) return
+        observer.disconnect()
+        api
+          .galleryThumbnail(item.sourceId, item.mountId, item.ref, item.name, item.kind, item.size, item.modTime, 320)
+          .then((res) => {
+            if (cancelled) return
+            if (res.placeholder || !res.url) setThumb('placeholder')
+            else setThumb({ url: res.url, generated: res.generated })
+            if (res.width && res.height) setDims({ w: res.width, h: res.height })
+          })
+          .catch(() => {
+            if (!cancelled) setThumb('placeholder')
+          })
+      },
+      { rootMargin: '400px' },
+    )
+    observer.observe(el)
+    return () => {
+      cancelled = true
+      observer.disconnect()
+    }
+  }, [item, thumb])
+
+  const aspect = layout === 'grid' ? 1 : cardAspect(dims?.w, dims?.h)
+  return (
+    <div
+      ref={ref}
+      className={`gallery-card${selected ? ' selected' : ''}`}
+      style={{ aspectRatio: String(aspect) }}
+      onClick={(e) => {
+        if (e.metaKey || e.ctrlKey) onToggleSelect()
+        else onOpen()
+      }}
+      onContextMenu={onContextMenu}
+      title={item.name}
+      role="button"
+      tabIndex={0}
+      aria-label={`${item.name}，${item.kind === 'video' ? '视频' : '照片'}`}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') onOpen()
+        if (e.key === ' ') {
+          e.preventDefault()
+          onToggleSelect()
+        }
+      }}
+    >
+      {thumb && thumb !== 'placeholder' ? (
+        <img
+          src={thumb.url}
+          alt={item.name}
+          loading="lazy"
+          draggable={false}
+          onLoad={(e) => {
+            const img = e.currentTarget
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              setDims({ w: img.naturalWidth, h: img.naturalHeight })
+            }
+          }}
+        />
+      ) : (
+        <div className="gallery-placeholder">
+          <FileTypeIcon name={item.name} isDir={false} size={36} />
+          <span>{thumb === 'placeholder' ? placeholderLabel(item.name, item.kind) : '加载中…'}</span>
+        </div>
+      )}
+      {item.kind === 'video' && (
+        <span className="gallery-play-badge" aria-hidden>
+          <IconPlay size={14} />
+          {item.durationSec ? formatDurationSecs(item.durationSec) : ''}
+        </span>
+      )}
+      {thumb && thumb !== 'placeholder' && thumb.generated && (
+        <span className="gallery-generated-badge" title="这个网盘没有原生缩略图，缩略图在本机生成">
+          本机生成
+        </span>
+      )}
+      <button
+        type="button"
+        className={`gallery-check${selected ? ' on' : ''}`}
+        aria-label={selected ? `取消选择 ${item.name}` : `选择 ${item.name}`}
+        aria-pressed={selected}
+        onClick={(e) => {
+          e.stopPropagation()
+          onToggleSelect()
+        }}
+      >
+        {selected ? '✓' : ''}
+      </button>
+      <div className="gallery-card-hover">
+        <span className="gallery-card-name">{item.name}</span>
+        <span>
+          {formatSize(item.size)}
+          {sourceName ? ` · ${sourceName}` : ''}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+function ConfirmDialog({
+  title,
+  body,
+  confirmLabel,
+  danger,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  title: string
+  body: string
+  confirmLabel: string
+  danger?: boolean
+  busy?: boolean
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  return (
+    <div className="dialog-backdrop" onClick={onCancel}>
+      <div className="dialog" onClick={(e) => e.stopPropagation()}>
+        <h1>{title}</h1>
+        <p className="muted" style={{ margin: '0 0 16px' }}>
+          {body}
+        </p>
+        <div className="dialog-actions">
+          <button className="btn" onClick={onCancel}>
+            取消
+          </button>
+          <button
+            className={danger ? 'btn-danger' : 'btn-primary'}
+            disabled={busy}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// AddSourceDialog: every mounted drive, labelled with how its
+// thumbnails are made; expand to pick folders (recursive) or
+// tick the whole drive. Vaults are not listed at all.
+function AddSourceDialog({
+  mounts,
+  existing,
+  onCancel,
+  onConfirm,
+}: {
+  mounts: Mount[]
+  existing: GallerySource[]
+  onCancel: () => void
+  onConfirm: (inputs: { mountId: string; ref: string; path: string }[]) => void
+}) {
+  const [picked, setPicked] = useState<Map<string, { mountId: string; ref: string; path: string }>>(
+    new Map(),
+  )
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const existingKeys = useMemo(
+    () => new Set(existing.map((s) => `${s.mountId}\n${s.path}`)),
+    [existing],
+  )
+
+  const togglePick = (input: { mountId: string; ref: string; path: string }) => {
+    const key = `${input.mountId}\n${input.path}`
+    setPicked((prev) => {
+      const next = new Map(prev)
+      if (next.has(key)) next.delete(key)
+      else next.set(key, input)
+      return next
+    })
+  }
+
+  return (
+    <div className="dialog-backdrop" onClick={onCancel}>
+      <div className="dialog dialog-flex" onClick={(e) => e.stopPropagation()}>
+        <h1>添加画廊来源</h1>
+        <div className="dialog-body">
+          <p className="muted" style={{ margin: '0 0 12px' }}>
+            勾整个网盘，或展开勾文件夹（含子文件夹）。确认后后台扫描建索引，不挡浏览，进度在右上角。
+            保险库不进画廊。
+          </p>
+          {mounts.length === 0 ? (
+            <p className="muted">还没有挂载网盘，先在左侧添加网盘。</p>
+          ) : (
+            <div style={{ display: 'grid', gap: 8 }}>
+              {mounts.map((mount) => {
+                const wholeKey = `${mount.id}\n/`
+                const already = existingKeys.has(wholeKey)
+                const native = NATIVE_THUMB_PROVIDERS.has(mount.provider)
+                return (
+                  <div key={mount.id} className="gallery-add-mount">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <BrandLogo provider={mount.provider} size={22} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontWeight: 600 }}>{mount.displayName}</div>
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {native ? '原生缩略图' : '本机生成缩略图'}
+                          {already ? ' · 整个网盘已在画廊里' : ''}
+                        </div>
+                      </div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+                        <input
+                          type="checkbox"
+                          disabled={already}
+                          checked={picked.has(wholeKey)}
+                          onChange={() =>
+                            togglePick({ mountId: mount.id, ref: mount.rootRef, path: '/' })
+                          }
+                        />
+                        整个网盘
+                      </label>
+                      <button
+                        className="icon-btn"
+                        aria-label={`展开 ${mount.displayName} 的文件夹`}
+                        aria-expanded={expanded.has(mount.id)}
+                        onClick={() =>
+                          setExpanded((prev) => {
+                            const next = new Set(prev)
+                            if (next.has(mount.id)) next.delete(mount.id)
+                            else next.add(mount.id)
+                            return next
+                          })
+                        }
+                      >
+                        <IconChevronDown size={16} open={expanded.has(mount.id)} />
+                      </button>
+                    </div>
+                    {expanded.has(mount.id) && (
+                      <FolderPicker
+                        mount={mount}
+                        refPath={mount.rootRef}
+                        depth={0}
+                        picked={picked}
+                        existingKeys={existingKeys}
+                        onToggle={togglePick}
+                      />
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+        <div className="dialog-actions">
+          <button className="btn" onClick={onCancel}>
+            取消
+          </button>
+          <button
+            className="btn-primary"
+            disabled={picked.size === 0}
+            onClick={() => onConfirm([...picked.values()])}
+          >
+            添加{picked.size > 0 ? `（${picked.size} 个来源）` : ''}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// FolderPicker lazily lists subfolders of one ref; ticking a
+// folder picks it recursively.
+function FolderPicker({
+  mount,
+  refPath,
+  depth,
+  picked,
+  existingKeys,
+  onToggle,
+}: {
+  mount: Mount
+  refPath: string
+  depth: number
+  picked: Map<string, { mountId: string; ref: string; path: string }>
+  existingKeys: Set<string>
+  onToggle: (input: { mountId: string; ref: string; path: string }) => void
+}) {
+  const [dirs, setDirs] = useState<Node[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .browse(mount.id, refPath)
+      .then((rows) => {
+        if (!cancelled) setDirs(rows.filter((n) => n.isDir))
+      })
+      .catch((e) => {
+        if (!cancelled) setError(friendlyError(e))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [mount.id, refPath])
+
+  if (error) return <div className="error-box" style={{ marginLeft: depth * 18 }}>{error}</div>
+  if (dirs === null) {
+    return (
+      <p className="muted" style={{ marginLeft: depth * 18, fontSize: 13 }}>
+        正在读取文件夹…
+      </p>
+    )
+  }
+  if (dirs.length === 0) {
+    return (
+      <p className="muted" style={{ marginLeft: depth * 18, fontSize: 13 }}>
+        没有子文件夹。
+      </p>
+    )
+  }
+  return (
+    <div style={{ marginLeft: depth * 18, display: 'grid', gap: 2, marginTop: 6 }}>
+      {dirs.map((dir) => {
+        const path = dir.path.startsWith('/') ? dir.path : `/${dir.path}`
+        const key = `${mount.id}\n${path}`
+        const already = existingKeys.has(key)
+        return (
+          <div key={dir.ref || path}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                className="icon-btn"
+                aria-label={`展开 ${dir.name}`}
+                aria-expanded={expanded.has(path)}
+                onClick={() =>
+                  setExpanded((prev) => {
+                    const next = new Set(prev)
+                    if (next.has(path)) next.delete(path)
+                    else next.add(path)
+                    return next
+                  })
+                }
+              >
+                <IconChevronDown size={14} open={expanded.has(path)} />
+              </button>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  disabled={already}
+                  checked={picked.has(key)}
+                  onChange={() => onToggle({ mountId: mount.id, ref: dir.ref, path })}
+                />
+                <FileTypeIcon name={dir.name} isDir size={16} />
+                {dir.name}
+                {already && <span className="muted">（已在画廊里）</span>}
+              </label>
+            </div>
+            {expanded.has(path) && (
+              <FolderPicker
+                mount={mount}
+                refPath={dir.ref}
+                depth={depth + 1}
+                picked={picked}
+                existingKeys={existingKeys}
+                onToggle={onToggle}
+              />
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}

@@ -15,6 +15,7 @@ const DICT = {
   recents: { zh: '最近文件', en: 'Recents' },
   trash: { zh: '回收站', en: 'Trash' },
   imagehost: { zh: '图床', en: 'Image Host' },
+  gallery: { zh: '画廊', en: 'Gallery' },
   agents: { zh: 'Agent 管理', en: 'Agents' },
   settings: { zh: '设置', en: 'Settings' },
   searchPlaceholder: { zh: '搜索全部网盘的文件名… (⌘K)', en: 'Search filenames across all drives… (⌘K)' },

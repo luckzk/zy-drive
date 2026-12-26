@@ -98,6 +98,13 @@ type mockBox struct {
 	// reject the response instead of streaming byte 0.
 	seenRange   string
 	ignoreRange bool
+	// thumbMode scripts the thumbnail endpoint: "" = 200 JPEG
+	// bytes, "202" = generating forever, "302" = placeholder
+	// redirect, "404" = preview_cannot_be_generated. thumb202Left
+	// counts 202 answers before a 200 when thumbMode is "202then200".
+	thumbMode    string
+	thumb202Left int
+	thumbCalls   int
 }
 
 func newMockBox() *mockBox {
@@ -294,6 +301,8 @@ func (m *mockBox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleList(w, r)
 	case p == "/2.0/folders" && r.Method == http.MethodPost:
 		m.handleMkdir(w, r)
+	case strings.HasPrefix(p, "/2.0/files/") && strings.Contains(p, "/thumbnail.") && r.Method == http.MethodGet:
+		m.handleThumbnail(w, r)
 	case strings.HasPrefix(p, "/2.0/files/") && strings.HasSuffix(p, "/content") && r.Method == http.MethodGet:
 		m.handleDownload(w, r)
 	case strings.HasPrefix(p, "/2.0/files/") && r.Method == http.MethodGet:
@@ -1552,5 +1561,34 @@ func TestBoxUploadPreservesModTime(t *testing.T) {
 	want := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
 	if !node.ModTime.Equal(want) {
 		t.Fatalf("plain node.ModTime: got %v, want modified_at %v", node.ModTime, want)
+	}
+}
+
+// handleThumbnail scripts GET /files/{id}/thumbnail.jpg per
+// thumbMode (see the mock fields).
+func (m *mockBox) handleThumbnail(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	m.thumbCalls++
+	mode := m.thumbMode
+	if mode == "202then200" && m.thumb202Left > 0 {
+		m.thumb202Left--
+		mode = "202"
+	} else if mode == "202then200" {
+		mode = ""
+	}
+	m.mu.Unlock()
+	switch mode {
+	case "202":
+		w.Header().Set("Location", "https://placeholder.example/thumb.jpg")
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusAccepted)
+	case "302":
+		w.Header().Set("Location", "https://placeholder.example/thumb.jpg")
+		w.WriteHeader(http.StatusFound)
+	case "404":
+		m.writeErr(w, http.StatusNotFound, "preview_cannot_be_generated", "no preview")
+	default:
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0xd9})
 	}
 }

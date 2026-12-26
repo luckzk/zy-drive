@@ -585,7 +585,7 @@ export interface Event {
 }
 
 /** EventType classifies progress events pushed to the UI. */
-export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress" | "job.done" | "job.failed" | "system-open.progress" | "system-open.done" | "system-open.failed";
+export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress" | "job.done" | "job.failed" | "system-open.progress" | "system-open.done" | "system-open.failed" | "gallery.scan-progress" | "gallery.scan-done" | "gallery.scan-failed";
 
 /**
  * ExitSummary aggregates everything an exit confirmation must
@@ -800,6 +800,89 @@ export interface GPGKeyInfo {
   expired: boolean;
   revoked: boolean;
   lastUsedAt: number;
+}
+
+/**
+ * GalleryItem is one indexed photo/video as the frontend reads
+ * it. Width/Height/DurationSec are 0 when unknown — the UI
+ * shows nothing rather than inventing a number.
+ */
+export interface GalleryItem {
+  sourceId: string;
+  mountId: string;
+  ref: string;
+  path: string;
+  name: string;
+  /** image | video */
+  kind: string;
+  size: number;
+  /** RFC3339 */
+  modTime: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+}
+
+/** GalleryItemsPage is one page of the gallery stream. */
+export interface GalleryItemsPage {
+  items: GalleryItem[];
+  total: number;
+}
+
+/** GallerySource is one picked source as the frontend reads it. */
+export interface GallerySource {
+  id: string;
+  mountId: string;
+  mountName: string;
+  provider: string;
+  ref: string;
+  path: string;
+  enabled: boolean;
+  itemCount: number;
+  thumbMode: GalleryThumbMode;
+  scanning: boolean;
+  /** RFC3339, "" = never */
+  lastScanAt?: string;
+}
+
+/**
+ * GallerySourceInput is one pick from the add-source dialog:
+ * a whole drive (Ref = mount root) or one folder.
+ */
+export interface GallerySourceInput {
+  mountId: string;
+  ref: string;
+  path: string;
+}
+
+/** GalleryThumbCacheInfo mirrors PreviewCacheInfo for Settings. */
+export interface GalleryThumbCacheInfo {
+  sizeBytes: number;
+  fileCount: number;
+  limitMB: number;
+}
+
+/**
+ * GalleryThumbMode names how a mount's thumbnails are served,
+ * for the source cards and the add-source dialog. The frontend
+ * words it; the backend decides it from the provider kind so
+ * the two can never disagree.
+ */
+export type GalleryThumbMode = "native" | "generated";
+
+/**
+ * GalleryThumbResult is one thumbnail answer. URL is a
+ * provider link or a data: URL; Placeholder means "no
+ * thumbnail exists" and the UI draws its labelled placeholder
+ * instead of an <img>. Generated marks locally-made thumbs
+ * (the small 本机生成 tag on the card).
+ */
+export interface GalleryThumbResult {
+  url: string;
+  generated: boolean;
+  placeholder: boolean;
+  width?: number;
+  height?: number;
 }
 
 /**
@@ -2157,6 +2240,13 @@ export interface Settings {
   previewCacheLimitMB: number;
   previewCacheClearOnExit: boolean;
   /**
+   * Gallery thumbnail cache (Settings → 缓存）: cap for
+   * locally generated / Box-bytes thumbnails, MB — one of
+   * 256 / 512 / 1024 / 2048, default 512. Stored as
+   * "gallery.thumb_cache_limit_mb".
+   */
+  galleryThumbCacheLimitMB: number;
+  /**
    * Cross-mount live search (Settings → 搜索， v0.21.0,
    * roadmap §21): the master switch for live (server-side)
    * search across mounts. Off means every mount searches
@@ -2687,6 +2777,12 @@ export const DesktopService = {
   /** AddExistingVault registers a vault folder created elsewhere. */
   addExistingVault: bind<[AddExistingVaultInput], VaultInfo | null>("DesktopService.AddExistingVault", (in_: AddExistingVaultInput) => [in_]),
   /**
+   * AddGallerySources records picks (whole drive or folder) and
+   * starts background scans; progress arrives as gallery.scan
+   * events.
+   */
+  addGallerySources: bind<[GallerySourceInput[]], GallerySource[]>("DesktopService.AddGallerySources", (inputs: GallerySourceInput[]) => [inputs]),
+  /**
    * AddMount registers a mount with credentials: it probes the root
    * listing first and only persists when the probe succeeds — unless
    * the input sets SkipProbe (C, one-page form), in which case the
@@ -2848,6 +2944,11 @@ export const DesktopService = {
    */
   clearFPCache: bind<[string], void>("DesktopService.ClearFPCache", (mountID: string) => [mountID]),
   /**
+   * ClearGalleryThumbCache wipes cached thumbnails; they
+   * regenerate on demand.
+   */
+  clearGalleryThumbCache: bind<[], GalleryThumbCacheInfo | null>("DesktopService.ClearGalleryThumbCache", () => []),
+  /**
    * ClearPreviewCache deletes every cached preview copy. The cloud
    * originals are untouched, so nothing is lost.
    */
@@ -2964,6 +3065,17 @@ export const DesktopService = {
    * Drive / OneDrive, "f123"/"d456" on pCloud, the path elsewhere).
    */
   favorite: bind<[string, string], void>("DesktopService.Favorite", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * GalleryThumbCacheInfo reports the thumbnail cache for
+   * Settings → 缓存.
+   */
+  galleryThumbCacheInfo: bind<[], GalleryThumbCacheInfo | null>("DesktopService.GalleryThumbCacheInfo", () => []),
+  /**
+   * GalleryThumbnail answers one card's thumbnail through the
+   * unified service (native link / native bytes / locally
+   * generated / placeholder).
+   */
+  galleryThumbnail: bind<[string, string, string, string, string, number, string, number], GalleryThumbResult | null>("DesktopService.GalleryThumbnail", (sourceID: string, mountID: string, ref: string, name: string, kind: string, size: number, modTime: string, width: number) => [sourceID, mountID, ref, name, kind, size, modTime, width]),
   /**
    * GetBrowseState returns the directory a mount should open at:
    * the remembered one, validated against the live provider, or
@@ -3095,6 +3207,16 @@ export const DesktopService = {
    * (v0.69.0) for Settings → GPG 私钥.
    */
   listGPGKeys: bind<[], GPGKeyInfo[]>("DesktopService.ListGPGKeys", () => []),
+  /**
+   * ListGalleryItems returns one page of the gallery stream
+   * (enabled sources, newest first).
+   */
+  listGalleryItems: bind<[string, number, number], GalleryItemsPage | null>("DesktopService.ListGalleryItems", (sourceID: string, limit: number, offset: number) => [sourceID, limit, offset]),
+  /**
+   * ListGallerySources returns the sources picked on the
+   * gallery page, oldest first.
+   */
+  listGallerySources: bind<[], GallerySource[]>("DesktopService.ListGallerySources", () => []),
   /**
    * ListImageHostRecords returns the whole 图床 link history,
    * newest first (v0.72.24).
@@ -3422,6 +3544,11 @@ export const DesktopService = {
   regenerateVaultRecoveryCode: bind<[string, string], string>("DesktopService.RegenerateVaultRecoveryCode", (id: string, passphrase: string) => [id, passphrase]),
   /** RemoveAgent unregisters an Agent. */
   removeAgent: bind<[string], void>("DesktopService.RemoveAgent", (id: string) => [id]),
+  /**
+   * RemoveGallerySource deletes one source and its local index.
+   * Cloud files are never touched.
+   */
+  removeGallerySource: bind<[string], void>("DesktopService.RemoveGallerySource", (id: string) => [id]),
   /** RemoveMount unregisters a mount. */
   removeMount: bind<[string], void>("DesktopService.RemoveMount", (id: string) => [id]),
   /**
@@ -3442,6 +3569,11 @@ export const DesktopService = {
    * right-click menu) and returns the new ref.
    */
   renameNode: bind<[string, string, string], string>("DesktopService.RenameNode", (mountID: string, srcRef: string, newName: string) => [mountID, srcRef, newName]),
+  /**
+   * RescanGallerySource starts an incremental rescan of one
+   * source, or of every source when id is "".
+   */
+  rescanGallerySource: bind<[string], void>("DesktopService.RescanGallerySource", (id: string) => [id]),
   /**
    * ResetFPData unregisters all Finder domains and clears FP
    * state (local copies stay, detached).
@@ -3543,6 +3675,8 @@ export const DesktopService = {
    * mount backend returns to the desktop process.
    */
   setFPHelperEnabled: bind<[boolean], void>("DesktopService.SetFPHelperEnabled", (enabled: boolean) => [enabled]),
+  /** SetGallerySourceEnabled flips a source's show/hide switch. */
+  setGallerySourceEnabled: bind<[string, boolean], void>("DesktopService.SetGallerySourceEnabled", (id: string, enabled: boolean) => [id, enabled]),
   /** SetLastActiveMount records the regular mount being browsed. */
   setLastActiveMount: bind<[string], void>("DesktopService.SetLastActiveMount", (mountID: string) => [mountID]),
   /**

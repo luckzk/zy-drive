@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MPL-2.0
+package cache
+
+import (
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+// gallery.go — the gallery page's local store (migration v83):
+// sources the user picked on the gallery page (a whole mount or
+// one folder, recursive), the media index a scan builds from
+// them, and per-folder listing fingerprints for incremental
+// rescans. Everything here is local-only bookkeeping: removing
+// a source deletes index rows, never cloud files. Vaults are
+// never gallery sources, so no sealed-payload handling exists
+// in this file on purpose.
+
+// GallerySource is one picked gallery source as stored.
+type GallerySource struct {
+	ID         string
+	MountID    string
+	Ref        string // driver ref of the folder; "" = mount root (whole drive)
+	Path       string // display path, "/" for the whole drive
+	Enabled    bool
+	ItemCount  int
+	LastScanAt time.Time // zero = never scanned
+	CreatedAt  time.Time
+}
+
+// GalleryItem is one indexed photo/video.
+type GalleryItem struct {
+	SourceID    string
+	MountID     string
+	Ref         string
+	Path        string
+	Name        string
+	Kind        string // "image" | "video"
+	Size        int64
+	ModTime     time.Time
+	Width       int
+	Height      int
+	DurationSec float64
+	// ThumbURL is the provider-issued thumbnail URL captured at
+	// scan time when the listing carried one (Drive/Drime/189).
+	// Short-lived by nature: the app layer re-asks the provider
+	// when it stops working, never trusts it long-term.
+	ThumbURL string
+}
+
+func scanGallerySource(row interface{ Scan(...any) error }) (GallerySource, error) {
+	var s GallerySource
+	var enabled int
+	var lastScan, created string
+	err := row.Scan(&s.ID, &s.MountID, &s.Ref, &s.Path, &enabled,
+		&s.ItemCount, &lastScan, &created)
+	if err != nil {
+		return s, err
+	}
+	s.Enabled = enabled != 0
+	if lastScan != "" {
+		s.LastScanAt, _ = time.Parse(time.RFC3339, lastScan)
+	}
+	s.CreatedAt, _ = time.Parse(time.RFC3339, created)
+	return s, nil
+}
+
+const gallerySourceCols = `id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at`
+
+// AddGallerySource inserts one source. Adding the same
+// (mount, ref) twice returns the existing row with added=false
+// instead of duplicating it.
+func (db *DB) AddGallerySource(s GallerySource) (GallerySource, bool, error) {
+	if s.ID == "" || s.MountID == "" {
+		return s, false, fmt.Errorf("cache: gallery source needs an id and a mount")
+	}
+	if s.Path == "" {
+		s.Path = "/"
+	}
+	now := time.Now().UTC()
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = now
+	}
+	res, err := db.SQL.Exec(`INSERT INTO gallery_sources
+		(id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at)
+		VALUES (?, ?, ?, ?, ?, 0, '', ?)
+		ON CONFLICT(mount_id, ref) DO NOTHING`,
+		s.ID, s.MountID, s.Ref, s.Path, boolToInt(s.Enabled),
+		s.CreatedAt.UTC().Format(time.RFC3339))
+	if err != nil {
+		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		existing, err := db.GallerySourceByMountRef(s.MountID, s.Ref)
+		return existing, false, err
+	}
+	return s, true, nil
+}
+
+// GallerySourceByMountRef returns the source for one mount+ref.
+func (db *DB) GallerySourceByMountRef(mountID, ref string) (GallerySource, error) {
+	row := db.SQL.QueryRow(`SELECT `+gallerySourceCols+`
+		FROM gallery_sources WHERE mount_id = ? AND ref = ?`, mountID, ref)
+	s, err := scanGallerySource(row)
+	if err != nil {
+		return s, fmt.Errorf("cache: gallery source lookup: %w", err)
+	}
+	return s, nil
+}
+
+// GallerySourceByID returns one source by id.
+func (db *DB) GallerySourceByID(id string) (GallerySource, error) {
+	row := db.SQL.QueryRow(`SELECT `+gallerySourceCols+`
+		FROM gallery_sources WHERE id = ?`, id)
+	s, err := scanGallerySource(row)
+	if err != nil {
+		return s, fmt.Errorf("cache: gallery source lookup: %w", err)
+	}
+	return s, nil
+}
+
+// ListGallerySources returns every source, oldest first (the
+// order the user added them — the source cards keep it).
+func (db *DB) ListGallerySources() ([]GallerySource, error) {
+	rows, err := db.SQL.Query(`SELECT ` + gallerySourceCols + `
+		FROM gallery_sources ORDER BY created_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("cache: list gallery sources: %w", err)
+	}
+	defer rows.Close()
+	var out []GallerySource
+	for rows.Next() {
+		s, err := scanGallerySource(rows)
+		if err != nil {
+			return nil, fmt.Errorf("cache: list gallery sources: %w", err)
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// SetGallerySourceEnabled flips the show/hide switch. Hiding a
+// source keeps its index; it only leaves the gallery stream.
+func (db *DB) SetGallerySourceEnabled(id string, enabled bool) error {
+	_, err := db.SQL.Exec(`UPDATE gallery_sources SET enabled = ? WHERE id = ?`,
+		boolToInt(enabled), id)
+	if err != nil {
+		return fmt.Errorf("cache: gallery source enabled: %w", err)
+	}
+	return nil
+}
+
+// RemoveGallerySource deletes the source and its index rows.
+// Cloud files are never touched.
+func (db *DB) RemoveGallerySource(id string) error {
+	tx, err := db.SQL.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM gallery_items WHERE source_id = ?`,
+		`DELETE FROM gallery_dirs WHERE source_id = ?`,
+		`DELETE FROM gallery_sources WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return fmt.Errorf("cache: remove gallery source: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// GalleryDirFingerprints returns the stored listing fingerprint
+// per folder ref for one source (incremental rescan input).
+func (db *DB) GalleryDirFingerprints(sourceID string) (map[string]string, error) {
+	rows, err := db.SQL.Query(`SELECT dir_ref, fingerprint
+		FROM gallery_dirs WHERE source_id = ?`, sourceID)
+	if err != nil {
+		return nil, fmt.Errorf("cache: gallery dir fingerprints: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var ref, fp string
+		if err := rows.Scan(&ref, &fp); err != nil {
+			return nil, fmt.Errorf("cache: gallery dir fingerprints: %w", err)
+		}
+		out[ref] = fp
+	}
+	return out, rows.Err()
+}
+
+// GalleryScanResult is what one scan writes back: the full item
+// set for folders whose listing changed, the refs of folders
+// that vanished (their items are dropped), and the new
+// fingerprint of every folder the scan visited.
+type GalleryScanResult struct {
+	// ChangedDirs maps folder ref -> its media items (direct
+	// children only). Unchanged folders are absent: their
+	// indexed items stay as they are.
+	ChangedDirs map[string][]GalleryItem
+	// ChangedDirPaths are the display paths ("/照片/" form) of
+	// the changed folders: their direct-child items are pruned
+	// before the fresh ones land, so a file deleted from a
+	// changed folder leaves the index.
+	ChangedDirPaths []string
+	// RemovedDirs are folder refs indexed before but not seen
+	// in this scan; items under them are deleted. Item rows
+	// carry no dir column, so removal matches by path prefix
+	// via RemovedDirPaths (display paths, "/"-terminated).
+	RemovedDirPaths []string
+	// Fingerprints is every visited folder's new fingerprint.
+	Fingerprints map[string]string
+	// TotalItems is the source's item count after the scan.
+	TotalItems int
+}
+
+// ApplyGalleryScan writes one scan result in a single
+// transaction and stamps the source's last-scan time + count.
+func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
+	tx, err := db.SQL.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Prune direct children of changed folders first (a deleted
+	// file's ref is simply absent from the new listing), then
+	// upsert the fresh items. Subfolders carry their own
+	// fingerprint and are pruned only when they change/vanish.
+	for _, p := range res.ChangedDirPaths {
+		if _, err := tx.Exec(`DELETE FROM gallery_items
+			WHERE source_id = ? AND path LIKE ? ESCAPE '\'
+			  AND instr(substr(path, ?), '/') = 0`,
+			sourceID, escapeLike(p)+"%", len([]rune(p))+1); err != nil {
+			return fmt.Errorf("cache: gallery scan prune changed: %w", err)
+		}
+	}
+	for _, items := range res.ChangedDirs {
+		for _, it := range items {
+			if _, err := tx.Exec(`INSERT INTO gallery_items
+				(source_id, mount_id, ref, path, name, kind, size,
+				 mod_time, width, height, duration_sec, thumb_url)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(source_id, ref) DO UPDATE SET
+				 mount_id=excluded.mount_id, path=excluded.path,
+				 name=excluded.name, kind=excluded.kind,
+				 size=excluded.size, mod_time=excluded.mod_time,
+				 thumb_url=excluded.thumb_url`,
+				it.SourceID, it.MountID, it.Ref, it.Path, it.Name,
+				it.Kind, it.Size, it.ModTime.UTC().Format(time.RFC3339),
+				it.Width, it.Height, it.DurationSec, it.ThumbURL); err != nil {
+				return fmt.Errorf("cache: gallery scan upsert: %w", err)
+			}
+		}
+	}
+	for _, prefix := range res.RemovedDirPaths {
+		if _, err := tx.Exec(`DELETE FROM gallery_items
+			WHERE source_id = ? AND path LIKE ? ESCAPE '\'`,
+			sourceID, escapeLike(prefix)+"%"); err != nil {
+			return fmt.Errorf("cache: gallery scan prune: %w", err)
+		}
+	}
+	// Fingerprints: replace the whole set for the source so
+	// vanished folders do not linger.
+	if _, err := tx.Exec(`DELETE FROM gallery_dirs WHERE source_id = ?`, sourceID); err != nil {
+		return fmt.Errorf("cache: gallery scan dirs: %w", err)
+	}
+	for dirRef, fp := range res.Fingerprints {
+		if _, err := tx.Exec(`INSERT INTO gallery_dirs
+			(source_id, dir_ref, fingerprint) VALUES (?, ?, ?)`,
+			sourceID, dirRef, fp); err != nil {
+			return fmt.Errorf("cache: gallery scan dirs: %w", err)
+		}
+	}
+	total := res.TotalItems
+	if total < 0 {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM gallery_items
+			WHERE source_id = ?`, sourceID).Scan(&total); err != nil {
+			return fmt.Errorf("cache: gallery scan count: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`UPDATE gallery_sources
+		SET item_count = ?, last_scan_at = ? WHERE id = ?`,
+		total, time.Now().UTC().Format(time.RFC3339), sourceID); err != nil {
+		return fmt.Errorf("cache: gallery scan stamp: %w", err)
+	}
+	return tx.Commit()
+}
+
+// ListGalleryItems returns one page of the gallery stream:
+// enabled sources only, newest first. sourceID "" = all
+// enabled sources. The second return is the total count for
+// the same filter (for the header count + pagination).
+func (db *DB) ListGalleryItems(sourceID string, limit, offset int) ([]GalleryItem, int, error) {
+	where := `s.enabled = 1`
+	args := []any{}
+	if sourceID != "" {
+		where += ` AND i.source_id = ?`
+		args = append(args, sourceID)
+	}
+	var total int
+	if err := db.SQL.QueryRow(`SELECT COUNT(*) FROM gallery_items i
+		JOIN gallery_sources s ON s.id = i.source_id WHERE `+where, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("cache: gallery items count: %w", err)
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := db.SQL.Query(`SELECT i.source_id, i.mount_id, i.ref, i.path,
+		i.name, i.kind, i.size, i.mod_time, i.width, i.height,
+		i.duration_sec, i.thumb_url
+		FROM gallery_items i JOIN gallery_sources s ON s.id = i.source_id
+		WHERE `+where+` ORDER BY i.mod_time DESC, i.ref LIMIT ? OFFSET ?`,
+		append(args, limit, offset)...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("cache: gallery items: %w", err)
+	}
+	defer rows.Close()
+	var out []GalleryItem
+	for rows.Next() {
+		var it GalleryItem
+		var mod string
+		if err := rows.Scan(&it.SourceID, &it.MountID, &it.Ref, &it.Path,
+			&it.Name, &it.Kind, &it.Size, &mod, &it.Width, &it.Height,
+			&it.DurationSec, &it.ThumbURL); err != nil {
+			return nil, 0, fmt.Errorf("cache: gallery items: %w", err)
+		}
+		it.ModTime, _ = time.Parse(time.RFC3339, mod)
+		out = append(out, it)
+	}
+	return out, total, rows.Err()
+}
+
+// GalleryItemCount returns the indexed count for one source
+// (scan bookkeeping; the source row also carries it).
+func (db *DB) GalleryItemCount(sourceID string) (int, error) {
+	var n int
+	err := db.SQL.QueryRow(`SELECT COUNT(*) FROM gallery_items WHERE source_id = ?`,
+		sourceID).Scan(&n)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, fmt.Errorf("cache: gallery item count: %w", err)
+	}
+	return n, nil
+}
+
+// UpdateGalleryItemDims records pixel dimensions learned while
+// generating a thumbnail, so the masonry layout stops guessing
+// the aspect ratio. Missing rows are a no-op.
+func (db *DB) UpdateGalleryItemDims(sourceID, ref string, width, height int) error {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	_, err := db.SQL.Exec(`UPDATE gallery_items SET width = ?, height = ?
+		WHERE source_id = ? AND ref = ?`, width, height, sourceID, ref)
+	if err != nil {
+		return fmt.Errorf("cache: gallery item dims: %w", err)
+	}
+	return nil
+}
+
+// ListGalleryItemsBySource returns every indexed item of one
+// source regardless of its enabled switch (scan pruning reads
+// it; the gallery stream uses ListGalleryItems instead).
+func (db *DB) ListGalleryItemsBySource(sourceID string) ([]GalleryItem, error) {
+	rows, err := db.SQL.Query(`SELECT source_id, mount_id, ref, path,
+		name, kind, size, mod_time, width, height, duration_sec, thumb_url
+		FROM gallery_items WHERE source_id = ?`, sourceID)
+	if err != nil {
+		return nil, fmt.Errorf("cache: gallery items by source: %w", err)
+	}
+	defer rows.Close()
+	var out []GalleryItem
+	for rows.Next() {
+		var it GalleryItem
+		var mod string
+		if err := rows.Scan(&it.SourceID, &it.MountID, &it.Ref, &it.Path,
+			&it.Name, &it.Kind, &it.Size, &mod, &it.Width, &it.Height,
+			&it.DurationSec, &it.ThumbURL); err != nil {
+			return nil, fmt.Errorf("cache: gallery items by source: %w", err)
+		}
+		it.ModTime, _ = time.Parse(time.RFC3339, mod)
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}

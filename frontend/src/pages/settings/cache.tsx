@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Settings cache 节（2026-12-17 从 Settings.tsx 拆出，纯机械搬移：
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
-import type { PreviewCacheInfo, Settings } from '../../mygo'
+import type { GalleryThumbCacheInfo, PreviewCacheInfo, Settings } from '../../mygo'
 import { formatSize } from '../../lib/format'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import Segmented from '../../components/Segmented'
@@ -17,6 +17,10 @@ export function CacheSection({
   saveFields,
   saved,
   settingsLoading,
+  galleryThumbInfo,
+  clearGalleryThumb,
+  clearingGalleryThumb,
+  loadGalleryThumbInfo,
 }: {
   cacheError: string | null
   cacheInfo: PreviewCacheInfo | null
@@ -27,6 +31,10 @@ export function CacheSection({
   saveFields: (patch: Partial<Settings>) => Promise<boolean>
   saved: Settings | null
   settingsLoading: boolean
+  galleryThumbInfo: GalleryThumbCacheInfo | null
+  clearGalleryThumb: () => Promise<void>
+  clearingGalleryThumb: boolean
+  loadGalleryThumbInfo: () => Promise<void>
 }) {
   return (
     <section className="settings-card">
@@ -78,6 +86,36 @@ export function CacheSection({
         <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
           <button className="btn" disabled={clearingCache} onClick={() => void clearCache()}>
             {clearingCache ? '清理中…' : '清理预览缓存'}
+          </button>
+        </div>
+        <Row
+          title="画廊缩略图缓存占用"
+          desc={
+            galleryThumbInfo
+              ? `${formatSize(galleryThumbInfo.sizeBytes)}（${galleryThumbInfo.fileCount} 张），上限 ${galleryThumbInfo.limitMB >= 1024 ? `${galleryThumbInfo.limitMB / 1024} GB` : `${galleryThumbInfo.limitMB} MB`}。没有原生缩略图的网盘（S3/R2、MEGA、本地等）缩略图在本机生成后缓存在这里。`
+              : '画廊缩略图缓存信息暂不可用（后端没返回）。'
+          }
+        />
+        <Row
+          title="画廊缩略图缓存上限"
+          desc="超上限时按最后访问时间淘汰最久没看的缩略图；改小上限保存后立即裁剪。清理只清缩略图，打开画廊时按需重新生成，网盘原图不动。"
+          control={
+            <Segmented
+              ariaLabel="画廊缩略图缓存上限"
+              value={String(saved.galleryThumbCacheLimitMB || 512)}
+              onChange={(v) => void saveFields({ galleryThumbCacheLimitMB: Number(v) }).then((ok) => { if (ok) void loadGalleryThumbInfo() })}
+              options={[
+                { value: '256', label: '256 MB' },
+                { value: '512', label: '512 MB' },
+                { value: '1024', label: '1 GB' },
+                { value: '2048', label: '2 GB' },
+              ]}
+            />
+          }
+        />
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+          <button className="btn" disabled={clearingGalleryThumb} onClick={() => void clearGalleryThumb()}>
+            {clearingGalleryThumb ? '清理中…' : '清理画廊缩略图缓存'}
           </button>
         </div>
         {cacheError && <div className="error-box">{cacheError}</div>}
