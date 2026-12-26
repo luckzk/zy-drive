@@ -97,7 +97,7 @@ export function SyncSection({
         />
         <Row
           title="限速（KB/s，0 = 不限速）"
-          desc="全局上限：所有传输加起来不超过这个速度（不是每个文件一路）。0 = 不限速。"
+          desc="同步与传输的全局上限：所有同步/下载加起来不超过这个速度（不是每个文件一路）。预览与播放不受此限速影响。0 = 不限速。"
           control={
             <input
               className="input"

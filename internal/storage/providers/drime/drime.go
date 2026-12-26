@@ -128,6 +128,7 @@ var errUploadSessionGone = errors.New("drime: multipart upload session no longer
 // token, its own TokenSource and its own http client, so two Drime
 // accounts can never share state.
 type Provider struct {
+	proxyCfg    netproxy.Config // mount proxy, for [ext-play] route diagnostics
 	apiBase     string
 	workspaceID int
 	tokens      *oauth.TokenSource
@@ -151,6 +152,10 @@ type Provider struct {
 
 	mu    sync.Mutex
 	idMap map[string]int64 // display path ("/a/b") -> entry id
+	// modelCache short-caches entry metadata for ranged reads:
+	// a player probes with many Range requests and each one used
+	// to pay a getModel API round trip before the download hop.
+	modelCache map[int64]cachedModel
 
 	// resumeMu serialises UploadResumable per ref: two attempts
 	// for the same file must never interleave their part uploads,
@@ -208,6 +213,7 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 	}, refresher)
 	ts.SetOnRefreshed(cfg.OnTokenRefreshed) // WP-13 write-back
 	p := &Provider{
+		proxyCfg:    cfg.Proxy,
 		apiBase:     strings.TrimSuffix(apiBase, "/"),
 		workspaceID: ws,
 		tokens:      ts,
@@ -624,6 +630,35 @@ func (p *Provider) listChildren(ctx context.Context, parentID int64) ([]entry, e
 }
 
 // getModel fetches one entry's metadata by id.
+type cachedModel struct {
+	e       entry
+	expires time.Time
+}
+
+const modelCacheTTL = 2 * time.Minute
+
+// getModelCached is getModel with the short modelCache; only
+// the ranged-read path uses it (Stat stays authoritative).
+func (p *Provider) getModelCached(ctx context.Context, op string, id int64) (entry, bool, error) {
+	p.mu.Lock()
+	if c, ok := p.modelCache[id]; ok && time.Now().Before(c.expires) {
+		p.mu.Unlock()
+		return c.e, true, nil
+	}
+	p.mu.Unlock()
+	e, err := p.getModel(ctx, op, id)
+	if err != nil {
+		return entry{}, false, err
+	}
+	p.mu.Lock()
+	if p.modelCache == nil {
+		p.modelCache = map[int64]cachedModel{}
+	}
+	p.modelCache[id] = cachedModel{e: e, expires: time.Now().Add(modelCacheTTL)}
+	p.mu.Unlock()
+	return e, false, nil
+}
+
 func (p *Provider) getModel(ctx context.Context, op string, id int64) (entry, error) {
 	var resp struct {
 		FileEntry entry `json:"fileEntry"`
@@ -758,12 +793,18 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 // downloadClient shares the host-gated auth transport, like
 // OpenRead.
 func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length int64) (io.ReadCloser, error) {
+	extPlay := storage.IsExternalPlayback(ctx)
+	metaStarted := time.Now()
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
 		return nil, p.wrap("OpenReadRange", err)
 	}
-	e, err := p.getModel(ctx, "OpenReadRange", id)
+	e, modelCached, err := p.getModelCached(ctx, "OpenReadRange", id)
+	metaDur := time.Since(metaStarted)
 	if err != nil {
+		if extPlay {
+			log.Printf("[ext-play] provider=drime stage=meta dur=%s err=%v", metaDur.Round(time.Millisecond), err)
+		}
 		return nil, p.wrap("OpenReadRange", err)
 	}
 	if e.Type == "folder" {
@@ -786,7 +827,16 @@ func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length
 		return nil, p.wrap("OpenReadRange", err)
 	}
 	req.Header.Set("Range", rangeHeader)
+	apiStarted := time.Now()
 	resp, err := p.openReadAPI.Do(ctx, req)
+	if extPlay {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		log.Printf("[ext-play] provider=drime stage=api offset=%d len=%d meta=%s modelCached=%v api=%s status=%d err=%v",
+			offset, length, metaDur.Round(time.Millisecond), modelCached, time.Since(apiStarted).Round(time.Millisecond), status, err)
+	}
 	if err != nil {
 		return nil, p.wrap("OpenReadRange", err)
 	}
@@ -800,12 +850,27 @@ func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length
 		if err != nil {
 			return nil, p.wrap("OpenReadRange", err)
 		}
-		req2, err := http.NewRequestWithContext(ctx, http.MethodGet, locURL.String(), nil)
+		reqCtx := ctx
+		var traceSummary func() string
+		if extPlay {
+			reqCtx, traceSummary = netproxy.TraceContext(ctx)
+		}
+		req2, err := http.NewRequestWithContext(reqCtx, http.MethodGet, locURL.String(), nil)
 		if err != nil {
 			return nil, p.wrap("OpenReadRange", err)
 		}
 		req2.Header.Set("Range", rangeHeader)
+		getStarted := time.Now()
 		resp2, err := p.downloadClient.Do(req2)
+		if extPlay {
+			status := 0
+			if resp2 != nil {
+				status = resp2.StatusCode
+			}
+			log.Printf("[ext-play] provider=drime stage=download get=%s status=%d %s %s err=%v",
+				time.Since(getStarted).Round(time.Millisecond), status,
+				netproxy.RouteDescription(p.proxyCfg, locURL.String()), traceSummary(), err)
+		}
 		if err != nil {
 			return nil, p.wrap("OpenReadRange", err)
 		}

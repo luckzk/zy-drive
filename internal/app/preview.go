@@ -99,7 +99,9 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 		}
 		// Fall through to the proxy: same bytes, slower seeks.
 	}
-	tok, err := a.previewProxy().mint(h.Provider, a.transferLimiter, ref, st.Size, mime)
+	// Interactive preview streaming is not sync traffic: the sync
+	// speed limit must not throttle it (nil limiter = unlimited).
+	tok, err := a.previewProxy().mint(h.Provider, nil, ref, st.Size, mime)
 	if err != nil {
 		log.Printf("preview: mount=%s ref=%s: mint failed: %v", mountID, logRef(mountID, ref), err)
 		return nil, fmt.Errorf("app: %s", humanCloudError("预览", providerKindOf(a, mountID), err))
@@ -159,7 +161,8 @@ func (a *App) PlaybackURLWithSize(mountID, ref, name string, size int64) (url, t
 }
 
 func (a *App) mintPlaybackURL(mountID string, prov storage.Provider, ref string, size int64, mime string) (string, string, error) {
-	tok, err := a.previewProxy().mintPlayback(prov, a.transferLimiter, ref, size, mime)
+	// Playback is not sync traffic: nil limiter, see PreviewURL.
+	tok, err := a.previewProxy().mintPlayback(prov, nil, ref, size, mime)
 	if err != nil {
 		log.Printf("playback: mount=%s ref=%s: mint failed: %v", mountID, logRef(mountID, ref), err)
 		return "", "", fmt.Errorf("app: %s", humanCloudError("播放", providerKindOf(a, mountID), err))

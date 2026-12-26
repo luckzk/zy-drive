@@ -631,3 +631,20 @@ func IsNotFound(err error) bool {
 type SessionExporter interface {
 	ExportSession(ctx context.Context) (sessionID, secret string, err error)
 }
+
+// externalPlaybackKey marks a context as serving an external
+// player (Movist/Infuse/...) through the loopback proxy, so
+// providers can emit [ext-play] stage diagnostics only for
+// playback opens, not for sync traffic.
+type externalPlaybackKey struct{}
+
+// WithExternalPlayback tags ctx for provider diagnostics.
+func WithExternalPlayback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, externalPlaybackKey{}, true)
+}
+
+// IsExternalPlayback reports the WithExternalPlayback tag.
+func IsExternalPlayback(ctx context.Context) bool {
+	v, _ := ctx.Value(externalPlaybackKey{}).(bool)
+	return v
+}

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -58,7 +59,9 @@ import (
 // discard is provider-side re-read overhead, not user-visible
 // transfer, and throttling it would make every seek wait for the
 // whole prefix to trickle through the cap. Bytes actually served
-// to the webview do count (the same shared limiter transfers use).
+// to the player do count against the entry limiter; interactive
+// preview/playback/external entries mint with a nil limiter, so
+// the sync speed limit never throttles watching (v0.73.25).
 
 // previewToken is one minted preview URL. kind is "preview" (the
 // 10-minute in-app preview), "playback" (the 24-hour built-in
@@ -76,6 +79,13 @@ type previewToken struct {
 	mime     string
 	expires  time.Time
 	kind     string
+	// External-playback diagnostics ([ext-play] summary fields):
+	// request count, cumulative bytes served, current/peak
+	// concurrent requests on this token.
+	reqs     atomic.Int64
+	cumBytes atomic.Int64
+	curConc  atomic.Int64
+	peakConc atomic.Int64
 }
 
 // previewProxy is the token table + HTTP handler. One instance per
@@ -219,6 +229,23 @@ type countingWriter struct {
 	status    int
 	bytes     int64
 	firstByte time.Time
+	writeDur  time.Duration // cumulative time blocked writing to the player (loopback segment)
+}
+
+// timedReader measures cumulative time blocked reading from the
+// provider (cloud segment), so [ext-play] can split cloud rate
+// from loopback rate instead of reporting only the slower of
+// the two.
+type timedReader struct {
+	r       io.Reader
+	readDur time.Duration
+}
+
+func (t *timedReader) Read(b []byte) (int, error) {
+	started := time.Now()
+	n, err := t.r.Read(b)
+	t.readDur += time.Since(started)
+	return n, err
 }
 
 func (c *countingWriter) WriteHeader(status int) {
@@ -230,7 +257,9 @@ func (c *countingWriter) Write(b []byte) (int, error) {
 	if c.status == 0 {
 		c.status = http.StatusOK
 	}
+	started := time.Now()
 	n, err := c.ResponseWriter.Write(b)
+	c.writeDur += time.Since(started)
 	if n > 0 && c.firstByte.IsZero() {
 		c.firstByte = time.Now()
 	}
@@ -285,31 +314,71 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	openDur := time.Duration(-1)
 	stage := "range"
+	mode := "-"
+	var start, end, length int64
+	tr := &timedReader{}
 	if external {
-		log.Printf("extplay: request method=%s range=%q ua=%s size=%d name=%q",
-			r.Method, r.Header.Get("Range"), uaClass(r.UserAgent()), t.size, fileName)
+		seq := t.reqs.Add(1)
+		cur := t.curConc.Add(1)
+		for {
+			peak := t.peakConc.Load()
+			if cur <= peak || t.peakConc.CompareAndSwap(peak, cur) {
+				break
+			}
+		}
+		log.Printf("[ext-play] req #%d method=%s range=%q ua=%s size=%d name=%q conc=%d",
+			seq, r.Method, r.Header.Get("Range"), uaClass(r.UserAgent()), t.size, fileName, cur)
 		defer func() {
+			t.curConc.Add(-1)
+			cum := t.cumBytes.Add(cw.bytes)
 			firstByte := time.Duration(-1)
 			if !cw.firstByte.IsZero() {
 				firstByte = cw.firstByte.Sub(started).Round(time.Millisecond)
+			}
+			dur := time.Since(started)
+			rate := int64(0)
+			if dur > 0 {
+				rate = int64(float64(cw.bytes) / dur.Seconds())
+			}
+			// Segment split: cloudRate = bytes / time blocked
+			// reading the provider stream; loopRate = bytes /
+			// time blocked writing to the player on loopback.
+			// Whichever is far lower is the slow segment.
+			cloudRate, loopRate := int64(0), int64(0)
+			if tr.readDur > 0 {
+				cloudRate = int64(float64(cw.bytes) / tr.readDur.Seconds())
+			}
+			if cw.writeDur > 0 {
+				loopRate = int64(float64(cw.bytes) / cw.writeDur.Seconds())
+			}
+			slow := "none"
+			switch {
+			case openDur > 5*time.Second:
+				slow = "provider-open"
+			case cw.bytes > 0 && cloudRate > 0 && cloudRate < 2<<20 && loopRate > cloudRate*4:
+				slow = "cloud"
+			case cw.bytes > 0 && loopRate > 0 && loopRate < 2<<20 && cloudRate > loopRate*4:
+				slow = "loopback-proxy"
 			}
 			limit := int64(0)
 			if t.limiter != nil {
 				limit = t.limiter.Rate()
 			}
-			log.Printf("extplay: done method=%s range=%q ua=%s status=%d bytes=%d open=%s firstbyte=%s dur=%s limit=%dB/s stage=%s",
-				r.Method, r.Header.Get("Range"), uaClass(r.UserAgent()), cw.status, cw.bytes,
-				openDur.Round(time.Millisecond), firstByte, time.Since(started).Round(time.Millisecond), limit, stage)
+			log.Printf("[ext-play] done #%d method=%s range=%d-%d len=%d ua=%s status=%d bytes=%d open=%s firstbyte=%s dur=%s rate=%dB/s cloudRate=%dB/s loopRate=%dB/s slow=%s mode=%s limit=%dB/s stage=%s | summary reqs=%d cumBytes=%d peakConc=%d",
+				seq, r.Method, start, end, length, uaClass(r.UserAgent()), cw.status, cw.bytes,
+				openDur.Round(time.Millisecond), firstByte, dur.Round(time.Millisecond), rate, cloudRate, loopRate, slow, mode, limit, stage,
+				t.reqs.Load(), cum, t.peakConc.Load())
 		}()
 	}
-	start, end, ranged, unsatisfiable := parseRange(r.Header.Get("Range"), t.size)
+	var ranged, unsatisfiable bool
+	start, end, ranged, unsatisfiable = parseRange(r.Header.Get("Range"), t.size)
 	if unsatisfiable || (ranged && (start < 0 || start >= t.size)) {
 		stage = "range-unsatisfiable"
 		cw.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", t.size))
 		http.Error(cw, "preview: range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	length := t.size - start
+	length = t.size - start
 	if ranged {
 		length = end - start + 1
 	}
@@ -350,13 +419,17 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	stage = "provider-open"
 	openStarted := time.Now()
 	ctx := r.Context()
+	if external {
+		ctx = storage.WithExternalPlayback(ctx)
+	}
 	cancel := context.CancelFunc(func() {})
 	var timer *time.Timer
 	if external {
 		ctx, cancel = context.WithCancel(ctx)
 		timer = time.AfterFunc(externalOpenTimeout, cancel)
 	}
-	rc, openErr := p.openStream(ctx, t, start, end, ranged)
+	rc, openMode, openErr := p.openStream(ctx, t, start, end, ranged)
+	mode = openMode
 	if timer != nil {
 		timer.Stop()
 	}
@@ -365,7 +438,7 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		stage = "provider-open-failed"
 		if external {
-			log.Printf("extplay: provider open failed after %s: %v", openDur.Round(time.Millisecond), openErr)
+			log.Printf("[ext-play] provider open failed after %s: %v", openDur.Round(time.Millisecond), openErr)
 			return
 		}
 		http.Error(cw, fmt.Sprintf("preview: cannot open file: %v", openErr), http.StatusBadGateway)
@@ -377,6 +450,10 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if t.limiter != nil {
 		body = transfer.NewLimitedReader(rc, t.limiter)
 	}
+	if external {
+		tr.r = body
+		body = tr
+	}
 	if !external {
 		setHeaders()
 		cw.WriteHeader(status)
@@ -384,11 +461,13 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Always cap the copy at the announced length: for a closed
 	// range (bytes=2-5) the stream must stop at byte 5, not run
 	// to the end of the file.
-	written, copyErr := io.Copy(cw, io.LimitReader(body, length))
+	// 256 KiB copy buffer: the 32 KiB default makes loopback
+	// delivery syscall-bound on fast cloud links.
+	written, copyErr := io.CopyBuffer(cw, io.LimitReader(body, length), make([]byte, 256<<10))
 	if copyErr != nil {
 		stage = "stream-error"
 		if external {
-			log.Printf("extplay: stream error after %d bytes: %v", written, copyErr)
+			log.Printf("[ext-play] stream error after %d bytes: %v", written, copyErr)
 		}
 		return
 	}
@@ -402,36 +481,46 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // openStream opens the provider stream for [start, end],
 // preferring a true ranged read and falling back to
 // OpenRead + discard-to-offset.
-func (p *previewProxy) openStream(ctx context.Context, t *previewToken, start, end int64, ranged bool) (io.ReadCloser, error) {
+// openStream also reports how the stream was opened for
+// [ext-play] diagnostics: "ranged", "fallback-discard" (ranged
+// read failed or unsupported, whole-file stream + discard to
+// offset) or "whole".
+func (p *previewProxy) openStream(ctx context.Context, t *previewToken, start, end int64, ranged bool) (io.ReadCloser, string, error) {
+	mode := "whole"
 	if ranged {
+		mode = "fallback-discard"
 		if rr, ok := t.provider.(storage.RangedReader); ok {
 			rc, err := rr.OpenReadRange(ctx, t.ref, start, end-start+1)
 			if err == nil {
-				return rc, nil
+				return rc, "ranged", nil
 			}
 			if ctx.Err() != nil {
 				// Open timeout / client gone: a fallback open
 				// would just hang or fail the same way.
-				return nil, err
+				return nil, "ranged-failed", err
 			}
-			log.Printf("preview: ranged read failed (%v), falling back to discard", err)
+			log.Printf("[ext-play] ranged read failed (%v), falling back to discard", err)
 		} else {
-			log.Printf("preview: provider has no ranged reads, discarding %d bytes", start)
+			log.Printf("[ext-play] provider has no ranged reads, discarding %d bytes", start)
 		}
 	}
 	rc, err := t.provider.OpenRead(ctx, t.ref)
 	if err != nil {
-		return nil, err
+		return nil, mode, err
 	}
 	// Discard to the offset (slow seek — see the file header).
 	// Not limiter-counted: see the header note.
 	if start > 0 {
+		discardStarted := time.Now()
 		if _, err := io.CopyN(io.Discard, rc, start); err != nil {
 			_ = rc.Close()
-			return nil, fmt.Errorf("seek failed: %w", err)
+			return nil, mode, fmt.Errorf("seek failed: %w", err)
+		}
+		if storage.IsExternalPlayback(ctx) {
+			log.Printf("[ext-play] fallback discard %d bytes took %s", start, time.Since(discardStarted).Round(time.Millisecond))
 		}
 	}
-	return rc, nil
+	return rc, mode, nil
 }
 
 // parseRange parses "bytes=<start>-" / "bytes=<start>-<end>" /

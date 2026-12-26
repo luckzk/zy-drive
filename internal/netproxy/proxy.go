@@ -535,3 +535,22 @@ func noProxyMatch(host string) bool {
 	}
 	return false
 }
+
+// RouteDescription summarises how a request to target would be
+// routed under cfg (zero cfg = the current global config), for
+// [ext-play] diagnostics: download host only, never the signed
+// URL, proxy host only, never credentials.
+func RouteDescription(cfg Config, target string) string {
+	if cfg == (Config{}) {
+		cfg = Current()
+	}
+	host := ""
+	if u, err := url.Parse(target); err == nil {
+		host = u.Host
+	}
+	addr, via := ProxyForURLWith(cfg, target)
+	if addr == "" {
+		return fmt.Sprintf("host=%s proxy=none via=%s", host, via)
+	}
+	return fmt.Sprintf("host=%s proxy=%s via=%s", host, addr, via)
+}

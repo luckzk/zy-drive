@@ -134,7 +134,7 @@ func TestExternalOpenTimeoutLogged(t *testing.T) {
 		t.Fatalf("body = %q, want truncated empty", body)
 	}
 	logs := logBuf.String()
-	for _, want := range []string{"extplay: request", "ua=infuse", "provider open failed", "stage=provider-open-failed"} {
+	for _, want := range []string{"[ext-play] req", "ua=infuse", "provider open failed", "stage=provider-open-failed"} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("log missing %q:\n%s", want, logs)
 		}

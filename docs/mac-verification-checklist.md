@@ -811,7 +811,9 @@
 - [ ] v0.73.23：设好外部默认播放器后，切到另一个网盘立刻双击视频、以及从搜索打开视频：都进默认播放器，不开全屏预览、不误报「默认播放器没有检测到」
 - [ ] v0.73.23：刚进浏览页立刻右键视频：菜单里有「用其他播放器打开」（检测中时禁用并写「正在检测播放器…」），检测完变子菜单，不整项缺失
 - [ ] v0.73.23：.m2ts/.mpg/.mpeg/.3gp/.vob 文件右键有「用内置播放器播放」和「用其他播放器打开」（子菜单里没有 QuickTime），双击按默认播放器走，不整文件下载
-- [ ] v0.73.23：Movist 与 Infuse 打开 OneDrive 上的 mov（27MB 级）：出画面能播；若仍卡住，看 ZyDrive 日志 extplay 行（request 有没有到、stage 卡在哪、bytes 多少）再报
+- [ ] v0.73.23：Movist 与 Infuse 打开 OneDrive 上的 mov（27MB 级）：出画面能播；若仍卡住，看 ZyDrive 日志 [ext-play] 行（request 有没有到、stage 卡在哪、bytes 多少）再报
 - [ ] v0.73.24：普通网盘视频右键没有「用内置播放器播放」，预览区播放按钮进外部播放器；设置→播放器没有内置选项和 mpv 设置项；保险库视频右键仍有内置播放入口
 - [ ] v0.73.24：没设默认播放器时双击视频进检测到的第一个外部播放器；把外部播放器都移走/改名后双击回退内置并有 Toast 说明
-- [ ] v0.73.24：OneDrive mov 用 Infuse/QuickTime 起播明显快于 v0.73.22（不再等几分钟）；Movist 若仍卡，看日志 extplay 行 stage/bytes/open/firstbyte
+- [ ] v0.73.24：OneDrive mov 用 Infuse/QuickTime 起播明显快于 v0.73.22（不再等几分钟）；Movist 若仍卡，看日志 [ext-play] 行 stage/bytes/open/firstbyte
+- [ ] v0.73.25：设置里同步限速设一个小值（如 100 KB/s）后外部播放器打开视频，起播/播放速度不受限速拖住（同步限速只管同步与传输，预览/播放不限速）；日志 [ext-play] open 行 syncLimitKBps 显示该值、done 行 limit=0
+- [ ] v0.73.25：外部播放卡慢时截日志发回：~/.config/zy-drive/logs/desktop.log 里搜 [ext-play]，从 open 行到最后一条 done 行整段（不含 token/链接）

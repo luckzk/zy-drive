@@ -228,10 +228,23 @@ func (a *App) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, pl
 	if playerID == "quicktime" && !quickTimeCanPlay(st.Name) {
 		return "", fmt.Errorf("app: QuickTime Player 打不开这种格式，请换一个播放器")
 	}
+	mintStarted := time.Now()
 	streamURL, err := a.mintExternalURL(h, ref, st.Name, st.Size)
 	if err != nil {
 		return "", err
 	}
+	// [ext-play] open line: everything needed to read the
+	// request lines that follow. Never the URL/token. The sync
+	// speed limit is logged for diagnosis even though playback
+	// no longer shares it (v0.73.25).
+	syncLimitKBps := -1
+	if s, serr := a.GetSettings(); serr == nil {
+		syncLimitKBps = s.SyncSpeedLimitKBps
+	}
+	log.Printf("[ext-play] open player=%s drive=%q name=%q size=%d ext=%s syncLimitKBps=%d mint=%s",
+		playerID, driveName, st.Name, st.Size,
+		strings.TrimPrefix(strings.ToLower(path.Ext(st.Name)), "."),
+		syncLimitKBps, time.Since(mintStarted).Round(time.Millisecond))
 	// Warm the provider's download path (OneDrive Graph item +
 	// CDN) while the player is still launching, so its first
 	// Range probe does not pay the whole cold-open cost.
@@ -255,7 +268,8 @@ func (a *App) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, pl
 // mintExternalURL mints one external token and returns the
 // loopback URL /preview/<token>/<filename>.
 func (a *App) mintExternalURL(h MountHandle, ref, name string, size int64) (string, error) {
-	tok, err := a.previewProxy().mintExternal(h.Provider, a.transferLimiter, ref, size, previewMime(name))
+	// External playback is not sync traffic: nil limiter, see PreviewURL.
+	tok, err := a.previewProxy().mintExternal(h.Provider, nil, ref, size, previewMime(name))
 	if err != nil {
 		log.Printf("external-player: mint failed: %v", err)
 		return "", fmt.Errorf("app: 播放链接生成失败，请重试")
@@ -347,15 +361,15 @@ func prewarmExternal(h MountHandle, ref string, size int64) {
 		return
 	}
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(storage.WithExternalPlayback(context.Background()), 60*time.Second)
 	defer cancel()
 	for _, offset := range []int64{0, size - 1} {
 		rc, err := rr.OpenReadRange(ctx, ref, offset, 1)
 		if err != nil {
-			log.Printf("extplay: prewarm offset=%d failed after %s: %v", offset, time.Since(started).Round(time.Millisecond), err)
+			log.Printf("[ext-play] prewarm offset=%d failed after %s: %v", offset, time.Since(started).Round(time.Millisecond), err)
 			return
 		}
 		_ = rc.Close()
 	}
-	log.Printf("extplay: prewarm done in %s", time.Since(started).Round(time.Millisecond))
+	log.Printf("[ext-play] prewarm done in %s", time.Since(started).Round(time.Millisecond))
 }

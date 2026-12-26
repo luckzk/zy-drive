@@ -104,6 +104,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -171,10 +172,11 @@ var graphPolicy = &shttp.RetryPolicy{
 // token, its own TokenSource and its own http client, so two
 // OneDrive accounts can never share state.
 type Provider struct {
-	apiBase string
-	tokens  *oauth.TokenSource
-	client  *shttp.Client
-	plain   *http.Client // downloadUrl / uploadUrl: no credential, no retry wrapper
+	proxyCfg netproxy.Config // mount proxy, for [ext-play] route diagnostics
+	apiBase  string
+	tokens   *oauth.TokenSource
+	client   *shttp.Client
+	plain    *http.Client // downloadUrl / uploadUrl: no credential, no retry wrapper
 	// download is the raw client for the pre-authenticated
 	// downloadUrl GET in OpenRead (v0.47.0); downloadAPI is the
 	// retrying client for the /content fallback. Both have no
@@ -291,10 +293,11 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 	// pair or a restart falls back to the stale stored one.
 	ts.SetOnRefreshed(cfg.OnTokenRefreshed)
 	p := &Provider{
-		apiBase: strings.TrimSuffix(apiBase, "/"),
-		tokens:  ts,
-		idMap:   map[string]string{},
-		plain:   &http.Client{Timeout: 180 * time.Second, Transport: netproxy.TransportOrShared(cfg.Proxy)},
+		proxyCfg: cfg.Proxy,
+		apiBase:  strings.TrimSuffix(apiBase, "/"),
+		tokens:   ts,
+		idMap:    map[string]string{},
+		plain:    &http.Client{Timeout: 180 * time.Second, Transport: netproxy.TransportOrShared(cfg.Proxy)},
 		// v0.23.0: the resume store persists upload sessions
 		// across restarts (UploadResumable); nil disables it.
 		mountID:     cfg.MountID,
@@ -1004,9 +1007,15 @@ func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length
 	if offset < 0 || length <= 0 {
 		return nil, p.wrap("OpenReadRange", fmt.Errorf("onedrive: invalid range offset=%d length=%d", offset, length))
 	}
+	extPlay := storage.IsExternalPlayback(ctx)
 	for attempt := 0; ; attempt++ {
+		metaStarted := time.Now()
 		it, err := p.downloadItem(ctx, "OpenReadRange", ref)
+		metaDur := time.Since(metaStarted)
 		if err != nil {
+			if extPlay {
+				log.Printf("[ext-play] provider=onedrive stage=meta attempt=%d dur=%s err=%v", attempt, metaDur.Round(time.Millisecond), err)
+			}
 			return nil, err
 		}
 		if offset >= it.Size {
@@ -1022,12 +1031,27 @@ func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length
 			// fall through to the /content endpoint below
 			return p.openReadRangeContent(ctx, it, rangeHeader, offset, length)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, it.DownloadURL, nil)
+		reqCtx := ctx
+		var traceSummary func() string
+		if extPlay {
+			reqCtx, traceSummary = netproxy.TraceContext(ctx)
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, it.DownloadURL, nil)
 		if err != nil {
 			return nil, p.wrap("OpenReadRange", err)
 		}
 		req.Header.Set("Range", rangeHeader)
+		getStarted := time.Now()
 		resp, err := p.download.Do(req)
+		if extPlay {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			log.Printf("[ext-play] provider=onedrive stage=download attempt=%d offset=%d len=%d meta=%s get=%s status=%d %s %s err=%v",
+				attempt, offset, clamped, metaDur.Round(time.Millisecond), time.Since(getStarted).Round(time.Millisecond), status,
+				netproxy.RouteDescription(p.proxyCfg, it.DownloadURL), traceSummary(), err)
+		}
 		if err == nil {
 			var body io.ReadCloser
 			body, err = p.rangedBody(resp, offset, clamped)
