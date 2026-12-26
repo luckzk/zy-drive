@@ -80,7 +80,13 @@ type GallerySource struct {
 	VideoCount int              `json:"videoCount"`
 	ThumbMode  GalleryThumbMode `json:"thumbMode"`
 	Scanning   bool             `json:"scanning"`
-	LastScanAt string           `json:"lastScanAt,omitempty"` // RFC3339, "" = never
+	// ScanningMode is "delta" | "full" while Scanning, ""
+	// otherwise (or before the scan picks its path).
+	ScanningMode string `json:"scanningMode,omitempty"`
+	// LastScanMode is "delta" | "full" | "" (never scanned):
+	// how the last completed scan ran, for the card label.
+	LastScanMode string `json:"lastScanMode,omitempty"`
+	LastScanAt   string `json:"lastScanAt,omitempty"` // RFC3339, "" = never
 }
 
 // GallerySourceInput is one pick from the add-source dialog:
@@ -118,14 +124,14 @@ type GalleryItemsPage struct {
 // the Scanning flag on source cards). Lazily created.
 type galleryScanState struct {
 	mu      sync.Mutex
-	running map[string]bool
+	running map[string]string // source id -> "delta" | "full" | "" (undecided)
 }
 
 func (a *App) galleryScans() *galleryScanState {
 	a.galleryMu.Lock()
 	defer a.galleryMu.Unlock()
 	if a.galleryScan == nil {
-		a.galleryScan = &galleryScanState{running: map[string]bool{}}
+		a.galleryScan = &galleryScanState{running: map[string]string{}}
 	}
 	return a.galleryScan
 }
@@ -133,10 +139,10 @@ func (a *App) galleryScans() *galleryScanState {
 func (g *galleryScanState) tryStart(id string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.running[id] {
+	if _, ok := g.running[id]; ok {
 		return false
 	}
-	g.running[id] = true
+	g.running[id] = ""
 	return true
 }
 
@@ -147,6 +153,23 @@ func (g *galleryScanState) done(id string) {
 }
 
 func (g *galleryScanState) isRunning(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, ok := g.running[id]
+	return ok
+}
+
+// setMode records which path the running scan took, for the
+// source card's 增量更新中/全量扫描中 label.
+func (g *galleryScanState) setMode(id, mode string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, ok := g.running[id]; ok {
+		g.running[id] = mode
+	}
+}
+
+func (g *galleryScanState) mode(id string) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.running[id]
@@ -180,7 +203,9 @@ func (a *App) gallerySourceView(r cache.GallerySource) GallerySource {
 		ID: r.ID, MountID: r.MountID, Ref: r.Ref, Path: r.Path,
 		Enabled: r.Enabled, ItemCount: r.ItemCount,
 		ImageCount: r.ImageCount, VideoCount: r.VideoCount,
-		Scanning: a.galleryScans().isRunning(r.ID),
+		Scanning:     a.galleryScans().isRunning(r.ID),
+		ScanningMode: a.galleryScans().mode(r.ID),
+		LastScanMode: r.LastScanMode,
 	}
 	if !r.LastScanAt.IsZero() {
 		v.LastScanAt = r.LastScanAt.UTC().Format(time.RFC3339)
@@ -424,7 +449,38 @@ func galleryDisplayPath(p string) string {
 	return p
 }
 
-// runGalleryScan walks one source recursively, one List per
+// galleryFullScanMaxAge bounds how long delta scans may run
+// before a calibration full scan: a change feed that silently
+// drops an entry would otherwise drift the index forever.
+const galleryFullScanMaxAge = 7 * 24 * time.Hour
+
+// runGalleryScanMode picks the scan path: the provider change
+// feed when the drive has one, the source carries a cursor
+// bound to its index, and the last full scan is fresh enough;
+// the fingerprint full scan otherwise (first scan, no feed,
+// weekly calibration, or a delta scan that declined — dead
+// cursor, feed error, unplaceable change). A declined delta
+// always lands in a full scan that rebuilds index + cursor,
+// never in silent staleness.
+func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
+	h, ok := a.Mount(src.MountID)
+	if ok {
+		if ds, hasDelta := deltaSourceOf(h.Provider); hasDelta &&
+			src.DeltaCursor != "" && !src.LastFullScanAt.IsZero() &&
+			time.Since(src.LastFullScanAt) < galleryFullScanMaxAge {
+			a.galleryScans().setMode(src.ID, "delta")
+			if a.runGalleryDeltaScan(src, quiet, h, ds) {
+				return
+			}
+			// Declined (reason logged): full scan below.
+			a.runGalleryFullScan(src, quiet, "变更流不可用，已全量扫描")
+			return
+		}
+	}
+	a.runGalleryFullScan(src, quiet, "")
+}
+
+// runGalleryFullScan walks one source recursively, one List per
 // folder, sequential within the source (provider 429 policy
 // stays the driver's own retry/backoff — the scan never
 // parallel-hammers a drive). Folders whose listing fingerprint
@@ -436,13 +492,14 @@ func (a *App) runGalleryScan(src cache.GallerySource) {
 	a.runGalleryScanMode(src, false)
 }
 
-func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
+func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNote string) {
+	a.galleryScans().setMode(src.ID, "full")
 	label := a.gallerySourceLabel(src)
 	if !quiet {
 		a.Events().Publish(Event{
 			Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
 			MountID: src.MountID,
-			Message: fmt.Sprintf("正在扫描画廊来源「%s」…", label),
+			Message: fmt.Sprintf("正在全量扫描画廊来源「%s」…", label),
 		})
 	}
 	fail := func(err error) {
@@ -462,7 +519,13 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 		return
 	}
 	ctx := context.Background()
-	oldFP, err := a.DB.GalleryDirFingerprints(src.ID)
+	// Capture the change cursor BEFORE walking (same
+	// discipline as sync delta): changes landing mid-scan
+	// replay on the next delta scan and diff out against
+	// what this scan already saw. Best-effort — no cursor
+	// only costs another full scan next time.
+	capturedCursor := captureDeltaCursor(ctx, h.Provider)
+	oldDirs, err := a.DB.GalleryDirs(src.ID)
 	if err != nil {
 		fail(err)
 		return
@@ -471,9 +534,15 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 	// size/modTime changed or that vanished lose their cached
 	// thumbnails immediately instead of waiting for LRU.
 	oldItems, _ := a.DB.ListGalleryItemsBySource(src.ID)
+	oldFP := map[string]string{}
+	for ref, d := range oldDirs {
+		oldFP[ref] = d.Fingerprint
+	}
 	res := cache.GalleryScanResult{
 		ChangedDirs:  map[string][]cache.GalleryItem{},
 		Fingerprints: map[string]string{},
+		DirPaths:     map[string]string{},
+		DeltaCursor:  capturedCursor,
 	}
 	seenDirs := map[string]string{} // dir ref -> display path ("/照片/")
 	type dirTask struct {
@@ -514,6 +583,7 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 			seenDirs[dir.ref] = dir.path
 			if old, ok := oldFP[dir.ref]; ok {
 				res.Fingerprints[dir.ref] = old
+				res.DirPaths[dir.ref] = dir.path
 			}
 			continue
 		}
@@ -521,6 +591,7 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 		seenDirs[dir.ref] = dir.path
 		fp := galleryDirFingerprint(nodes)
 		res.Fingerprints[dir.ref] = fp
+		res.DirPaths[dir.ref] = dir.path
 		changed := oldFP[dir.ref] != fp
 		var items []cache.GalleryItem
 		for _, n := range nodes {
@@ -541,7 +612,7 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 			items = append(items, cache.GalleryItem{
 				SourceID: src.ID, MountID: src.MountID, Ref: n.Ref,
 				Path: galleryDisplayPath(n.Path), Name: n.Name,
-				Kind: kind, Size: n.Size,
+				Kind: kind, Size: n.Size, StableID: n.StableID,
 				ModTime: n.ModTime, ThumbURL: n.ThumbURL,
 				Width: n.Width, Height: n.Height,
 				DurationSec: n.DurationSec,
@@ -555,7 +626,7 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 			a.Events().Publish(Event{
 				Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
 				MountID: src.MountID,
-				Message: fmt.Sprintf("正在扫描画廊来源「%s」，已看 %d 个文件夹…", label, visited),
+				Message: fmt.Sprintf("正在全量扫描画廊来源「%s」，已看 %d 个文件夹…", label, visited),
 			})
 		}
 	}
@@ -600,6 +671,9 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 	if failedDirs > 0 {
 		msg = fmt.Sprintf("画廊来源「%s」扫描完成，共 %d 张照片和视频；有 %d 个文件夹没读到（比如「%s」，可能是没权限），已跳过，其余正常。",
 			label, count, failedDirs, firstFailedDir)
+	}
+	if fallbackNote != "" && !quiet {
+		msg += "（" + fallbackNote + "）"
 	}
 	a.Events().Publish(Event{
 		Type: EventGalleryScanDone, JobID: "gallery:" + src.ID,

@@ -843,6 +843,10 @@ export interface GallerySource {
   videoCount: number;
   thumbMode: GalleryThumbMode;
   scanning: boolean;
+  /** "delta" | "full" while scanning, "" otherwise */
+  scanningMode?: string;
+  /** "delta" | "full" | "" (never scanned) */
+  lastScanMode?: string;
   /** RFC3339, "" = never */
   lastScanAt?: string;
 }

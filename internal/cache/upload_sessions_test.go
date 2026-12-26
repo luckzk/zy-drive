@@ -121,8 +121,8 @@ func TestUploadSessionsMigrationKeepsOldDrimeRows(t *testing.T) {
 		t.Fatalf("cache.Open: %v", err)
 	}
 	defer db.Close()
-	if v, err := db.SchemaVersion(); err != nil || v != 83 {
-		t.Fatalf("schema version = %d, err = %v, want 83", v, err)
+	if v, err := db.SchemaVersion(); err != nil || v != 84 {
+		t.Fatalf("schema version = %d, err = %v, want 84", v, err)
 	}
 	// Defaults on the upgraded old row.
 	if err := db.SQL.QueryRow(`SELECT provider, session_blob, chunk_size, fingerprint, expires_at, status

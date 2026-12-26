@@ -33,6 +33,19 @@ type GallerySource struct {
 	VideoCount int
 	LastScanAt time.Time // zero = never scanned
 	CreatedAt  time.Time
+	// DeltaCursor is the provider change-feed cursor bound to
+	// the index (v84): captured before the full scan that
+	// built/refreshed the index, advanced only by a delta
+	// scan that applied cleanly. "" = no cursor (drive has
+	// no change feed, or no full scan since v84 yet).
+	DeltaCursor string
+	// LastFullScanAt stamps the last fingerprint full scan;
+	// the app layer forces a calibration full scan when it
+	// is older than a week so feed misses cannot accumulate.
+	LastFullScanAt time.Time
+	// LastScanMode is "full" | "delta" | "" (never scanned),
+	// for the source card's scan label.
+	LastScanMode string
 }
 
 // GalleryItem is one indexed photo/video.
@@ -48,6 +61,11 @@ type GalleryItem struct {
 	Width       int
 	Height      int
 	DurationSec float64
+	// StableID is the rename-proof provider identity (v84),
+	// for matching change-feed entries to indexed items.
+	// Empty on drives without item IDs and on pre-v84 rows
+	// until their next full scan.
+	StableID string
 	// ThumbURL is the provider-issued thumbnail URL captured at
 	// scan time when the listing carried one (Drive/Drime/189).
 	// Short-lived by nature: the app layer re-asks the provider
@@ -58,9 +76,10 @@ type GalleryItem struct {
 func scanGallerySource(row interface{ Scan(...any) error }) (GallerySource, error) {
 	var s GallerySource
 	var enabled int
-	var lastScan, created string
+	var lastScan, created, lastFull string
 	err := row.Scan(&s.ID, &s.MountID, &s.Ref, &s.Path, &enabled,
-		&s.ItemCount, &lastScan, &created)
+		&s.ItemCount, &lastScan, &created,
+		&s.DeltaCursor, &lastFull, &s.LastScanMode)
 	if err != nil {
 		return s, err
 	}
@@ -68,11 +87,14 @@ func scanGallerySource(row interface{ Scan(...any) error }) (GallerySource, erro
 	if lastScan != "" {
 		s.LastScanAt, _ = time.Parse(time.RFC3339, lastScan)
 	}
+	if lastFull != "" {
+		s.LastFullScanAt, _ = time.Parse(time.RFC3339, lastFull)
+	}
 	s.CreatedAt, _ = time.Parse(time.RFC3339, created)
 	return s, nil
 }
 
-const gallerySourceCols = `id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at`
+const gallerySourceCols = `id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at, delta_cursor, last_full_scan_at, last_scan_mode`
 
 // AddGallerySource inserts one source. Adding the same
 // (mount, ref) twice returns the existing row with added=false
@@ -206,22 +228,34 @@ func (db *DB) RemoveGallerySource(id string) error {
 	return tx.Commit()
 }
 
-// GalleryDirFingerprints returns the stored listing fingerprint
-// per folder ref for one source (incremental rescan input).
-func (db *DB) GalleryDirFingerprints(sourceID string) (map[string]string, error) {
-	rows, err := db.SQL.Query(`SELECT dir_ref, fingerprint
+// GalleryDir is one indexed folder of a source: its driver
+// ref, display path ("/照片/" form, v84 — a folder rename
+// from the change feed rewrites item paths by this prefix),
+// and the listing fingerprint from the last full scan that
+// visited it ("" = touched by a delta scan since, so the
+// next full scan rewrites the folder instead of trusting it).
+type GalleryDir struct {
+	Ref         string
+	Path        string
+	Fingerprint string
+}
+
+// GalleryDirs returns the indexed folders of one source,
+// keyed by folder ref.
+func (db *DB) GalleryDirs(sourceID string) (map[string]GalleryDir, error) {
+	rows, err := db.SQL.Query(`SELECT dir_ref, path, fingerprint
 		FROM gallery_dirs WHERE source_id = ?`, sourceID)
 	if err != nil {
-		return nil, fmt.Errorf("cache: gallery dir fingerprints: %w", err)
+		return nil, fmt.Errorf("cache: gallery dirs: %w", err)
 	}
 	defer rows.Close()
-	out := map[string]string{}
+	out := map[string]GalleryDir{}
 	for rows.Next() {
-		var ref, fp string
-		if err := rows.Scan(&ref, &fp); err != nil {
-			return nil, fmt.Errorf("cache: gallery dir fingerprints: %w", err)
+		var d GalleryDir
+		if err := rows.Scan(&d.Ref, &d.Path, &d.Fingerprint); err != nil {
+			return nil, fmt.Errorf("cache: gallery dirs: %w", err)
 		}
-		out[ref] = fp
+		out[d.Ref] = d
 	}
 	return out, rows.Err()
 }
@@ -247,6 +281,14 @@ type GalleryScanResult struct {
 	RemovedDirPaths []string
 	// Fingerprints is every visited folder's new fingerprint.
 	Fingerprints map[string]string
+	// DirPaths is every visited folder's display path
+	// ("/照片/" form), stored beside its fingerprint.
+	DirPaths map[string]string
+	// DeltaCursor, when non-empty, is the change-feed cursor
+	// captured before this full scan; it is bound to the
+	// index in the same transaction. Empty keeps any stored
+	// cursor (replaying from it later is idempotent).
+	DeltaCursor string
 	// TotalItems is the source's item count after the scan.
 	TotalItems int
 }
@@ -286,19 +328,20 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 		for _, it := range items {
 			if _, err := tx.Exec(`INSERT INTO gallery_items
 				(source_id, mount_id, ref, path, name, kind, size,
-				 mod_time, width, height, duration_sec, thumb_url)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 mod_time, width, height, duration_sec, thumb_url, stable_id)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(source_id, ref) DO UPDATE SET
 				 mount_id=excluded.mount_id, path=excluded.path,
 				 name=excluded.name, kind=excluded.kind,
 				 size=excluded.size, mod_time=excluded.mod_time,
+				 stable_id=CASE WHEN excluded.stable_id <> '' THEN excluded.stable_id ELSE gallery_items.stable_id END,
 				 width=CASE WHEN excluded.width > 0 THEN excluded.width ELSE gallery_items.width END,
 				 height=CASE WHEN excluded.height > 0 THEN excluded.height ELSE gallery_items.height END,
 				 duration_sec=CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE gallery_items.duration_sec END,
 				 thumb_url=excluded.thumb_url`,
 				it.SourceID, it.MountID, it.Ref, it.Path, it.Name,
 				it.Kind, it.Size, it.ModTime.UTC().Format(time.RFC3339),
-				it.Width, it.Height, it.DurationSec, it.ThumbURL); err != nil {
+				it.Width, it.Height, it.DurationSec, it.ThumbURL, it.StableID); err != nil {
 				return fmt.Errorf("cache: gallery scan upsert: %w", err)
 			}
 		}
@@ -329,8 +372,8 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 	}
 	for dirRef, fp := range res.Fingerprints {
 		if _, err := tx.Exec(`INSERT INTO gallery_dirs
-			(source_id, dir_ref, fingerprint) VALUES (?, ?, ?)`,
-			sourceID, dirRef, fp); err != nil {
+			(source_id, dir_ref, fingerprint, path) VALUES (?, ?, ?, ?)`,
+			sourceID, dirRef, fp, res.DirPaths[dirRef]); err != nil {
 			return fmt.Errorf("cache: gallery scan dirs: %w", err)
 		}
 	}
@@ -341,9 +384,13 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 			return fmt.Errorf("cache: gallery scan count: %w", err)
 		}
 	}
+	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := tx.Exec(`UPDATE gallery_sources
-		SET item_count = ?, last_scan_at = ? WHERE id = ?`,
-		total, time.Now().UTC().Format(time.RFC3339), sourceID); err != nil {
+		SET item_count = ?, last_scan_at = ?, last_full_scan_at = ?,
+			last_scan_mode = 'full',
+			delta_cursor = CASE WHEN ? <> '' THEN ? ELSE delta_cursor END
+		WHERE id = ?`,
+		total, now, now, res.DeltaCursor, res.DeltaCursor, sourceID); err != nil {
 		return fmt.Errorf("cache: gallery scan stamp: %w", err)
 	}
 	return tx.Commit()
@@ -397,7 +444,7 @@ func (db *DB) ListGalleryItems(sourceID string, limit, offset int, includeVideos
 	}
 	rows, err := db.SQL.Query(`SELECT i.source_id, i.mount_id, i.ref, i.path,
 		i.name, i.kind, i.size, i.mod_time, i.width, i.height,
-		i.duration_sec, i.thumb_url
+		i.duration_sec, i.thumb_url, i.stable_id
 		FROM gallery_items i JOIN gallery_sources s ON s.id = i.source_id
 		JOIN mounts m ON m.id = i.mount_id
 		WHERE `+where+` ORDER BY i.mod_time DESC, i.ref LIMIT ? OFFSET ?`,
@@ -412,7 +459,7 @@ func (db *DB) ListGalleryItems(sourceID string, limit, offset int, includeVideos
 		var mod string
 		if err := rows.Scan(&it.SourceID, &it.MountID, &it.Ref, &it.Path,
 			&it.Name, &it.Kind, &it.Size, &mod, &it.Width, &it.Height,
-			&it.DurationSec, &it.ThumbURL); err != nil {
+			&it.DurationSec, &it.ThumbURL, &it.StableID); err != nil {
 			return nil, 0, fmt.Errorf("cache: gallery items: %w", err)
 		}
 		it.ModTime, _ = time.Parse(time.RFC3339, mod)
@@ -453,7 +500,7 @@ func (db *DB) UpdateGalleryItemDims(sourceID, ref string, width, height int) err
 // it; the gallery stream uses ListGalleryItems instead).
 func (db *DB) ListGalleryItemsBySource(sourceID string) ([]GalleryItem, error) {
 	rows, err := db.SQL.Query(`SELECT source_id, mount_id, ref, path,
-		name, kind, size, mod_time, width, height, duration_sec, thumb_url
+		name, kind, size, mod_time, width, height, duration_sec, thumb_url, stable_id
 		FROM gallery_items WHERE source_id = ?`, sourceID)
 	if err != nil {
 		return nil, fmt.Errorf("cache: gallery items by source: %w", err)
@@ -465,11 +512,98 @@ func (db *DB) ListGalleryItemsBySource(sourceID string) ([]GalleryItem, error) {
 		var mod string
 		if err := rows.Scan(&it.SourceID, &it.MountID, &it.Ref, &it.Path,
 			&it.Name, &it.Kind, &it.Size, &mod, &it.Width, &it.Height,
-			&it.DurationSec, &it.ThumbURL); err != nil {
+			&it.DurationSec, &it.ThumbURL, &it.StableID); err != nil {
 			return nil, fmt.Errorf("cache: gallery items by source: %w", err)
 		}
 		it.ModTime, _ = time.Parse(time.RFC3339, mod)
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// GalleryDeltaResult is the final-state diff one change-feed
+// scan writes back: items to upsert/delete and folders to
+// upsert/delete, computed by the app layer replaying the feed
+// onto the indexed model. NewCursor advances only inside
+// this transaction, so a failed apply replays the same
+// changes next time instead of consuming them.
+type GalleryDeltaResult struct {
+	UpsertItems   []GalleryItem
+	DeleteRefs    []string
+	UpsertDirs    []GalleryDir
+	DeleteDirRefs []string
+	NewCursor     string
+	// NewSourcePath, when non-empty, is the source root's new
+	// display path (the root folder itself was renamed).
+	NewSourcePath string
+}
+
+// ApplyGalleryDelta writes one delta scan result in a single
+// transaction and stamps the source's last-scan time, mode
+// and advanced cursor. last_full_scan_at is untouched: the
+// weekly calibration clock keeps running from the last full
+// scan.
+func (db *DB) ApplyGalleryDelta(sourceID string, res GalleryDeltaResult) error {
+	tx, err := db.SQL.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, ref := range res.DeleteRefs {
+		if _, err := tx.Exec(`DELETE FROM gallery_items
+			WHERE source_id = ? AND ref = ?`, sourceID, ref); err != nil {
+			return fmt.Errorf("cache: gallery delta delete: %w", err)
+		}
+	}
+	for _, it := range res.UpsertItems {
+		if _, err := tx.Exec(`INSERT INTO gallery_items
+			(source_id, mount_id, ref, path, name, kind, size,
+			 mod_time, width, height, duration_sec, thumb_url, stable_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(source_id, ref) DO UPDATE SET
+			 mount_id=excluded.mount_id, path=excluded.path,
+			 name=excluded.name, kind=excluded.kind,
+			 size=excluded.size, mod_time=excluded.mod_time,
+			 width=CASE WHEN excluded.width > 0 THEN excluded.width ELSE gallery_items.width END,
+			 height=CASE WHEN excluded.height > 0 THEN excluded.height ELSE gallery_items.height END,
+			 duration_sec=CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE gallery_items.duration_sec END,
+			 thumb_url=excluded.thumb_url,
+			 stable_id=CASE WHEN excluded.stable_id <> '' THEN excluded.stable_id ELSE gallery_items.stable_id END`,
+			it.SourceID, it.MountID, it.Ref, it.Path, it.Name,
+			it.Kind, it.Size, it.ModTime.UTC().Format(time.RFC3339),
+			it.Width, it.Height, it.DurationSec, it.ThumbURL, it.StableID); err != nil {
+			return fmt.Errorf("cache: gallery delta upsert: %w", err)
+		}
+	}
+	for _, ref := range res.DeleteDirRefs {
+		if _, err := tx.Exec(`DELETE FROM gallery_dirs
+			WHERE source_id = ? AND dir_ref = ?`, sourceID, ref); err != nil {
+			return fmt.Errorf("cache: gallery delta dir delete: %w", err)
+		}
+	}
+	for _, d := range res.UpsertDirs {
+		if _, err := tx.Exec(`INSERT INTO gallery_dirs
+			(source_id, dir_ref, fingerprint, path) VALUES (?, ?, ?, ?)
+			ON CONFLICT(source_id, dir_ref) DO UPDATE SET
+			 fingerprint=excluded.fingerprint, path=excluded.path`,
+			sourceID, d.Ref, d.Fingerprint, d.Path); err != nil {
+			return fmt.Errorf("cache: gallery delta dir upsert: %w", err)
+		}
+	}
+	var total int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM gallery_items
+		WHERE source_id = ?`, sourceID).Scan(&total); err != nil {
+		return fmt.Errorf("cache: gallery delta count: %w", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE gallery_sources
+		SET item_count = ?, last_scan_at = ?, last_scan_mode = 'delta',
+			delta_cursor = CASE WHEN ? <> '' THEN ? ELSE delta_cursor END,
+			path = CASE WHEN ? <> '' THEN ? ELSE path END
+		WHERE id = ?`,
+		total, now, res.NewCursor, res.NewCursor,
+		res.NewSourcePath, res.NewSourcePath, sourceID); err != nil {
+		return fmt.Errorf("cache: gallery delta stamp: %w", err)
+	}
+	return tx.Commit()
 }

@@ -585,9 +585,13 @@ export default function GalleryPage({
   const streamTotal = chips[0]?.count ?? 0
   const scanLabel = (source: GallerySource) =>
     source.scanning
-      ? '扫描中…'
+      ? source.scanningMode === 'delta'
+        ? '增量更新中…'
+        : source.scanningMode === 'full'
+          ? '全量扫描中…'
+          : '扫描中…'
       : source.lastScanAt
-        ? `上次扫描 ${formatTime(source.lastScanAt)}`
+        ? `上次扫描 ${formatTime(source.lastScanAt)}${source.lastScanMode === 'delta' ? ' · 增量' : source.lastScanMode === 'full' ? ' · 全量' : ''}`
         : '还没扫描'
 
   return (

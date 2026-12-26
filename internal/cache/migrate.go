@@ -792,6 +792,19 @@ var migrations = []string{
 		fingerprint TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (source_id, dir_ref)
 	)`,
+	// v84 (画廊真增量): per-source change-feed cursor +
+	// last-full-scan stamp + last scan mode, item stable IDs
+	// (rename-proof identity for delta matching), and folder
+	// display paths (a folder rename reported by the feed
+	// rewrites item paths by prefix). Sources without a
+	// cursor (pre-v84 rows, non-delta drives) keep the
+	// fingerprint full scan; the first full scan after this
+	// migration captures a cursor where the drive has one.
+	`ALTER TABLE gallery_sources ADD COLUMN delta_cursor TEXT NOT NULL DEFAULT '';
+	ALTER TABLE gallery_sources ADD COLUMN last_full_scan_at TEXT NOT NULL DEFAULT '';
+	ALTER TABLE gallery_sources ADD COLUMN last_scan_mode TEXT NOT NULL DEFAULT '';
+	ALTER TABLE gallery_items ADD COLUMN stable_id TEXT NOT NULL DEFAULT '';
+	ALTER TABLE gallery_dirs ADD COLUMN path TEXT NOT NULL DEFAULT ''`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.
