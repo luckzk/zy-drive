@@ -10,9 +10,18 @@
 // drives. The image becomes publicly reachable by anyone holding
 // the link — the page says so up front, and revoking goes
 // through the file's share controls like any share link.
+//
+// The remembered target (mount + folder per mount) lives in core
+// Settings since the menu-bar batch — the menu-bar clipboard
+// upload needs it with this page closed. localStorage is now a
+// mirror/fallback: first load migrates the old remembered
+// values into Settings, picks write both, and a failed core
+// save still leaves the local pick working (lib/imageHostTarget
+// owns the merge rules).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ImageHostRecord, Mount } from '../mygo'
 import { api, friendlyError } from '../api/client'
+import { imageHostTargetEquals, mergeImageHostTarget, type ImageHostTarget } from '../lib/imageHostTarget'
 import { formatSize, formatTime, providerLabel } from '../lib/format'
 import { useClosing } from '../components/motion'
 import { BrandLogo } from '../components/icons'
@@ -72,13 +81,51 @@ const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico|tiff?)$/i
 // mount) the choice is remembered and becomes the default.
 const DEFAULT_FOLDER = 'ZyDrive图床'
 const MOUNT_KEY = 'zydrive.imagehost.mount'
-const folderKey = (mountId: string) => `zydrive.imagehost.folder.${mountId}`
+const FOLDER_PREFIX = 'zydrive.imagehost.folder.'
+const folderKey = (mountId: string) => `${FOLDER_PREFIX}${mountId}`
 
 function rememberedFolder(mountId: string): string {
   try {
     return window.localStorage.getItem(folderKey(mountId)) ?? DEFAULT_FOLDER
   } catch {
     return DEFAULT_FOLDER
+  }
+}
+
+// The whole locally remembered target: the mount plus every
+// per-mount folder ever picked (scanned by key prefix — the
+// mount list may not have loaded yet, and folders for mounts
+// not currently listed still deserve migration).
+function localTarget(): ImageHostTarget {
+  const folders: Record<string, string> = {}
+  let mountId = ''
+  try {
+    mountId = window.localStorage.getItem(MOUNT_KEY) ?? ''
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i)
+      if (k?.startsWith(FOLDER_PREFIX)) {
+        folders[k.slice(FOLDER_PREFIX.length)] = window.localStorage.getItem(k) ?? ''
+      }
+    }
+  } catch {
+    // Storage blocked: no remembered target, defaults apply.
+  }
+  return { mountId, folders }
+}
+
+function mirrorMount(mountId: string) {
+  try {
+    window.localStorage.setItem(MOUNT_KEY, mountId)
+  } catch {
+    // Mirror is best-effort; the pick still applies now.
+  }
+}
+
+function mirrorFolder(mountId: string, folder: string) {
+  try {
+    window.localStorage.setItem(folderKey(mountId), folder)
+  } catch {
+    // Best-effort, as above.
   }
 }
 
@@ -140,9 +187,16 @@ function formats(name: string, url: string): { label: string; value: string }[] 
 export default function ImageHostPage({
   mounts,
   onToast,
+  focusRecordsNonce,
+  onFocusRecordsConsumed,
 }: {
   mounts: Mount[]
   onToast: (message: string, tone?: 'ok' | 'error') => void
+  // Menu-bar "imagehost-records": scroll the history into view
+  // once, then report consumed so a later plain visit to the
+  // page does not scroll again.
+  focusRecordsNonce?: number
+  onFocusRecordsConsumed?: () => void
 }) {
   const supported = useMemo(() => mounts.filter((m) => m.caps.supportsImageHost), [mounts])
   const [mountId, setMountId] = useState<string | null>(() => {
@@ -175,24 +229,114 @@ export default function ImageHostPage({
   const effectiveExpireDays = targetCanExpire ? expireDays : 0
   const folder = target ? (folders[target.id] ?? rememberedFolder(target.id)) : DEFAULT_FOLDER
 
-  const pickMount = (id: string) => {
-    setMountId(id)
-    try {
-      window.localStorage.setItem(MOUNT_KEY, id)
-    } catch {
-      // Remembering is best-effort; the pick still applies now.
+  // Core-target sync (menu-bar batch). Every write goes through
+  // one serial chain and re-reads Settings inside its turn, so
+  // a pick made while the initial load (or an earlier pick's
+  // save) is still in flight merges against fresh core values
+  // instead of clobbering them with a stale snapshot. The merge
+  // itself (patch > core > local) is lib/imageHostTarget; a
+  // merged target equal to the core's skips the save entirely.
+  const coreSyncChainRef = useRef<Promise<void>>(Promise.resolve())
+  const enqueueCoreSync = useCallback(
+    (patch?: Partial<ImageHostTarget>, toastOnError = false) => {
+      const task = async () => {
+        try {
+          const s = await api.getSettings()
+          const core: ImageHostTarget = {
+            mountId: s.imageHostMountId ?? '',
+            folders: s.imageHostFolders ?? {},
+          }
+          const merged = mergeImageHostTarget(core, localTarget(), patch)
+          if (imageHostTargetEquals(merged, core)) return
+          await api.saveSettings({ ...s, imageHostMountId: merged.mountId, imageHostFolders: merged.folders })
+        } catch (e) {
+          console.error('[imagehost] save target to settings failed', e)
+          if (toastOnError) {
+            onToast(
+              `图床目标没能同步保存：${friendlyError(e)}。这次选择已记在这台电脑上，下次打开图床页会再尝试。`,
+              'error',
+            )
+          }
+        }
+      }
+      coreSyncChainRef.current = coreSyncChainRef.current.then(task)
+    },
+    [onToast],
+  )
+
+  // Picks made before the initial core read lands must not be
+  // overwritten by it (state or local mirror) — these remember
+  // what the user already touched this visit.
+  const userPickedMountRef = useRef(false)
+  const userPickedFoldersRef = useRef<Set<string>>(new Set())
+
+  // Entry: core Settings are authoritative. Apply them over the
+  // local first paint (unless the user already picked), mirror
+  // them back to localStorage, then reconcile: a core that is
+  // still empty (or missing locally remembered folders) gets
+  // the local values migrated in by the queued sync, which
+  // re-reads and merges — so nothing remembered is lost and an
+  // already-aligned core costs no write. A failed read keeps
+  // the local target working, silently (dev shell / no backend
+  // must not toast on page entry).
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const s = await api.getSettings()
+        const core: ImageHostTarget = {
+          mountId: s.imageHostMountId ?? '',
+          folders: s.imageHostFolders ?? {},
+        }
+        if (!cancelled) {
+          if (core.mountId && !userPickedMountRef.current) {
+            setMountId(core.mountId)
+            mirrorMount(core.mountId)
+          }
+          if (Object.keys(core.folders).length > 0) {
+            setFolders((prev) => ({ ...core.folders, ...prev }))
+            for (const [id, folder] of Object.entries(core.folders)) {
+              if (!userPickedFoldersRef.current.has(id)) mirrorFolder(id, folder)
+            }
+          }
+        }
+        enqueueCoreSync()
+      } catch (e) {
+        console.error('[imagehost] load settings failed, keep local target', e)
+      }
+    })()
+    return () => {
+      cancelled = true
     }
+  }, [enqueueCoreSync])
+
+  const pickMount = (id: string) => {
+    userPickedMountRef.current = true
+    setMountId(id)
+    mirrorMount(id)
+    enqueueCoreSync({ mountId: id }, true)
   }
   const pickFolder = (ref: string) => {
     if (!target) return
+    userPickedFoldersRef.current.add(target.id)
     setFolders((prev) => ({ ...prev, [target.id]: ref }))
-    try {
-      window.localStorage.setItem(folderKey(target.id), ref)
-    } catch {
-      // Best-effort, as above.
-    }
+    mirrorFolder(target.id, ref)
+    enqueueCoreSync({ folders: { [target.id]: ref } }, true)
     setPickingFolder(false)
   }
+
+  // Menu-bar history request: scroll once the page has painted,
+  // then consume. Leaving within the delay keeps the request
+  // for the next entry instead of scrolling a gone page.
+  const recordsTitleRef = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (!focusRecordsNonce) return
+    const timer = window.setTimeout(() => {
+      recordsTitleRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      onFocusRecordsConsumed?.()
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [focusRecordsNonce, onFocusRecordsConsumed])
 
   const loadRecords = useCallback(async () => {
     try {
@@ -466,7 +610,7 @@ export default function ImageHostPage({
         </div>
       ))}
 
-      <h2 className="imagehost-history-title">历史记录</h2>
+      <h2 className="imagehost-history-title" ref={recordsTitleRef}>历史记录</h2>
       {recordsError ? (
         <div className="error-box">{recordsError}</div>
       ) : records === null ? (

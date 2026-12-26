@@ -4,6 +4,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/netproxy"
@@ -23,7 +24,7 @@ func TestSettingsRoundTripAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSettings (fresh): %v", err)
 	}
-	if got != DefaultSettings() {
+	if !reflect.DeepEqual(got, DefaultSettings()) {
 		t.Fatalf("fresh settings should be defaults, got %+v", got)
 	}
 
@@ -51,6 +52,10 @@ func TestSettingsRoundTripAcrossRestart(t *testing.T) {
 		// ReplayGain (v0.62.0 M2): non-default, so the
 		// round-trip covers the new key too.
 		PlayerReplayGain: "album",
+		// 图床 target (menu-bar): mount + per-mount folders
+		// ride the same whole-struct save.
+		ImageHostMountID: "mnt-od",
+		ImageHostFolders: map[string]string{"mnt-od": "图片/图床", "mnt-s3": "imgs"},
 	}
 	if err := a.SaveSettings(want); err != nil {
 		t.Fatalf("SaveSettings: %v", err)
@@ -66,7 +71,7 @@ func TestSettingsRoundTripAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSettings (after restart): %v", err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("settings after restart: got %+v, want %+v", got, want)
 	}
 }
@@ -219,5 +224,68 @@ func TestGetVersions(t *testing.T) {
 	v := a.GetVersions()
 	if v.Backend == "" || v.Protocol == "" || v.Engine == "" {
 		t.Fatalf("versions must not be empty: %+v", v)
+	}
+}
+
+// 图床 target zero-value rule: an old client (mount "" +
+// folders nil) must not wipe the stored target, a nil map
+// alone keeps the stored folders, and a new client that
+// sends a non-nil map really can clear.
+func TestSettingsImageHostTargetPreservation(t *testing.T) {
+	a := newTestApp(t)
+
+	// Fresh: empty mount, non-nil empty folders ({} in JSON).
+	got, err := a.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if got.ImageHostMountID != "" || got.ImageHostFolders == nil || len(got.ImageHostFolders) != 0 {
+		t.Fatalf("fresh image-host target = %q/%v, want \"\"/empty non-nil", got.ImageHostMountID, got.ImageHostFolders)
+	}
+
+	// 图床 page flow: getSettings, change fields, saveSettings.
+	s := got
+	s.ImageHostMountID = "mnt-od"
+	s.ImageHostFolders = map[string]string{"mnt-od": "图片"}
+	if err := a.SaveSettings(s); err != nil {
+		t.Fatalf("SaveSettings (set target): %v", err)
+	}
+
+	// Old client: whole-struct save with the fields absent
+	// (zero mount, nil map) — stored target survives.
+	old := DefaultSettings()
+	old.ImageHostMountID = ""
+	old.ImageHostFolders = nil
+	if err := a.SaveSettings(old); err != nil {
+		t.Fatalf("SaveSettings (old client): %v", err)
+	}
+	got, _ = a.GetSettings()
+	if got.ImageHostMountID != "mnt-od" || got.ImageHostFolders["mnt-od"] != "图片" {
+		t.Fatalf("old-client save wiped target: %q/%v", got.ImageHostMountID, got.ImageHostFolders)
+	}
+
+	// Nil map with a new mount: mount updates, folders keep.
+	s = got
+	s.ImageHostMountID = "mnt-s3"
+	s.ImageHostFolders = nil
+	if err := a.SaveSettings(s); err != nil {
+		t.Fatalf("SaveSettings (nil map, new mount): %v", err)
+	}
+	got, _ = a.GetSettings()
+	if got.ImageHostMountID != "mnt-s3" || got.ImageHostFolders["mnt-od"] != "图片" {
+		t.Fatalf("nil-map save: mount=%q folders=%v, want mnt-s3 + kept folders", got.ImageHostMountID, got.ImageHostFolders)
+	}
+
+	// New client really clearing: non-nil empty map +
+	// empty mount clears both.
+	s = got
+	s.ImageHostMountID = ""
+	s.ImageHostFolders = map[string]string{}
+	if err := a.SaveSettings(s); err != nil {
+		t.Fatalf("SaveSettings (clear): %v", err)
+	}
+	got, _ = a.GetSettings()
+	if got.ImageHostMountID != "" || len(got.ImageHostFolders) != 0 {
+		t.Fatalf("clear did not stick: %q/%v", got.ImageHostMountID, got.ImageHostFolders)
 	}
 }

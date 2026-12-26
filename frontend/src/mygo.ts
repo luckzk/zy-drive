@@ -2320,6 +2320,19 @@ export interface Settings {
    * built-in player with a Toast — never a silent failure.
    */
   defaultPlayer: string;
+  /**
+   * Image-host target (menu-bar batch): the mount the 图床 page
+   * and the menu-bar clipboard upload store into ("" = never
+   * picked), and the remembered folder per mount ID. Persisted
+   * by the core so the shell menu can upload without the page
+   * open; the page migrates its old localStorage values here on
+   * first load. NOTE: this file is generated — these two fields
+   * were synced by hand to match the Go Settings struct ahead
+   * of the next `mygo generate`; regeneration should produce
+   * the same shape.
+   */
+  imageHostMountId: string;
+  imageHostFolders: Record<string, string>;
 }
 
 /**

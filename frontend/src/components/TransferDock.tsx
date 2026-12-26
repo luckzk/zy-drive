@@ -10,7 +10,7 @@ import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib
 import { staggerStyle, useClosing } from './motion'
 import { IconClose, IconRefresh } from './icons'
 
-export default function TransferDock({ transfers, mounts, onRetry, onToast, onGoToSyncJobs }: { transfers: Transfer[]; mounts?: Mount[]; onRetry?: () => void; onToast?: (message: string) => void; onGoToSyncJobs?: () => void }) {
+export default function TransferDock({ transfers, mounts, onRetry, onToast, onGoToSyncJobs, openNonce }: { transfers: Transfer[]; mounts?: Mount[]; onRetry?: () => void; onToast?: (message: string) => void; onGoToSyncJobs?: () => void; openNonce?: number }) {
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<'queue' | 'recent'>('queue')
   const [unread, setUnread] = useState(false)
@@ -108,6 +108,23 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
       setOpen(true)
     }
   }
+
+  // Menu-bar "传输队列" (menu-bar full batch): App bumps
+  // openNonce per request; each new value expands the panel on
+  // the queue tab. The initial value is not a request (the dock
+  // mounts closed), so only changes after mount count.
+  const seenOpenNonceRef = useRef(openNonce ?? 0)
+  useEffect(() => {
+    if (openNonce === undefined || openNonce === seenOpenNonceRef.current) return
+    seenOpenNonceRef.current = openNonce
+    setTab('queue')
+    resetPanelClosing()
+    setOpen(true)
+    // resetPanelClosing is a fresh closure per render; the nonce
+    // is the trigger, re-running on its identity would reopen a
+    // panel the user just closed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openNonce])
 
   // 本日 / 本周传输总量（P2-7）：只在面板打开时拉取，与传输列表
   // 同频（5 秒）刷新；关着不拉。口径见 docs/transfer-stats.md：

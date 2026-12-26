@@ -3,7 +3,9 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -110,6 +112,21 @@ type Settings struct {
 	// play the format (QuickTime + mkv), falls back to the
 	// built-in player with a Toast — never a silent failure.
 	DefaultPlayer string `json:"defaultPlayer"`
+	// Image-host target (menu-bar full version): the mount
+	// the 图床 page / menu-bar clipboard upload sends to,
+	// and the remembered folder per mount (mountID ->
+	// folder ref). These used to live only in the
+	// frontend's localStorage, which the native menu bar
+	// cannot read, so they moved into Settings: the 图床
+	// page writes them via getSettings + saveSettings and
+	// the menu bar reads them back through MenuBarStatus.
+	// Stored as "imagehost.mount_id" / "imagehost.folders"
+	// (the map as one JSON object). "" mount = never
+	// picked; a missing folder entry means the default
+	// folder (see menubar.go). GetSettings always returns
+	// a non-nil map so JSON consumers see {} not null.
+	ImageHostMountID string            `json:"imageHostMountId"`
+	ImageHostFolders map[string]string `json:"imageHostFolders"`
 }
 
 // DefaultSettings is what a fresh install (or a missing key) gets.
@@ -138,6 +155,8 @@ func DefaultSettings() Settings {
 		PlayerBuiltinOSC:         false,
 		PlayerReplayGain:         "track",
 		DefaultPlayer:            "",
+		ImageHostMountID:         "",
+		ImageHostFolders:         map[string]string{},
 	}
 }
 
@@ -258,6 +277,21 @@ func (a *App) GetSettings() (Settings, error) {
 	if v, ok := a.getSetting("player.default"); ok && validDefaultPlayer(v) {
 		s.DefaultPlayer = v
 	}
+	if v, ok := a.getSetting("imagehost.mount_id"); ok {
+		s.ImageHostMountID = v
+	}
+	if v, ok := a.getSetting("imagehost.folders"); ok && v != "" {
+		folders := map[string]string{}
+		if err := json.Unmarshal([]byte(v), &folders); err != nil {
+			// A corrupt row must not break every settings
+			// load: fall back to no remembered folders
+			// (the default folder applies) and say so in
+			// the log, never in the UI.
+			log.Printf("app: imagehost.folders unreadable, ignoring: %v", err)
+		} else if folders != nil {
+			s.ImageHostFolders = folders
+		}
+	}
 	return s, nil
 }
 
@@ -370,6 +404,33 @@ func (a *App) SaveSettings(s Settings) error {
 	if a.DB == nil {
 		return fmt.Errorf("app: 数据库还没初始化，设置保存不了")
 	}
+	// Image-host target zero-value rule: SaveSettings is a
+	// whole-struct save, so an old client that predates
+	// these fields sends mount "" + folders nil and must
+	// not wipe the stored target. A nil map therefore
+	// keeps the stored map (a stale settings-page cache
+	// cannot clear the remembered folders either), and
+	// nil map + empty mount keeps the stored mount too.
+	// A new client that really clears the target sends a
+	// non-nil map (it loaded one from GetSettings) with
+	// mount "", which clears the mount and keeps whatever
+	// folders it sent — {} clears them for real.
+	imageHostMountID := s.ImageHostMountID
+	imageHostFolders := s.ImageHostFolders
+	if imageHostFolders == nil {
+		if stored, err := a.GetSettings(); err == nil {
+			imageHostFolders = stored.ImageHostFolders
+			if imageHostMountID == "" {
+				imageHostMountID = stored.ImageHostMountID
+			}
+		} else {
+			imageHostFolders = map[string]string{}
+		}
+	}
+	imageHostFoldersJSON, err := json.Marshal(imageHostFolders)
+	if err != nil {
+		return fmt.Errorf("app: 图床文件夹保存不了，请重试")
+	}
 	kv := map[string]string{
 		"theme":                 s.Theme,
 		"language":              s.Language,
@@ -410,9 +471,11 @@ func (a *App) SaveSettings(s Settings) error {
 			}
 			return "0"
 		}(),
-		"player.mpv_path":   s.MpvPath,
-		"player.replaygain": s.PlayerReplayGain,
-		"player.default":    s.DefaultPlayer,
+		"imagehost.mount_id": imageHostMountID,
+		"imagehost.folders":  string(imageHostFoldersJSON),
+		"player.mpv_path":    s.MpvPath,
+		"player.replaygain":  s.PlayerReplayGain,
+		"player.default":     s.DefaultPlayer,
 		"player.builtin_osc": func() string {
 			if s.PlayerBuiltinOSC {
 				return "1"

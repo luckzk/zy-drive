@@ -9,7 +9,10 @@
 // core, shell callbacks (NSOpenPanel pickers, open-at-login
 // LaunchAgent) relayed from core shell:* events.
 import AppKit
+import Carbon
 import FileProvider
+import UniformTypeIdentifiers
+import UserNotifications
 import WebKit
 
 func shellLog(_ msg: String) {
@@ -185,13 +188,20 @@ final class CoreProcess {
     }
 
     // Authenticated core API call from the shell itself.
+    // Completion always lands on the main queue, including the
+    // core-not-up case (callers rebuild menus inside it; doing
+    // that synchronously inside NSMenuDelegate.menuNeedsUpdate
+    // would re-enter the menu while AppKit is still in it).
     func api(_ method: String, _ path: String, body: [String: Any]? = nil,
+             timeout: TimeInterval? = nil,
              completion: @escaping ([String: Any]?) -> Void) {
         guard let addr = addr, let url = URL(string: "http://\(addr)\(path)") else {
-            completion(nil); return
+            DispatchQueue.main.async { completion(nil) }
+            return
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if let timeout = timeout { req.timeoutInterval = timeout }
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         if let body = body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -204,6 +214,32 @@ final class CoreProcess {
             }
             DispatchQueue.main.async { completion(out) }
         }.resume()
+    }
+
+    // DesktopService RPC from the shell (menu-bar actions):
+    // POST /api/rpc {method, args} -> {result} | {error}. The
+    // core's error text is already human wording; only the
+    // internal "app: " prefix is stripped before it reaches a
+    // notification. The raw error goes to the shell log.
+    func rpc(_ method: String, args: [Any], timeout: TimeInterval = 120,
+             completion: @escaping (Any?, String?) -> Void) {
+        api("POST", "/api/rpc", body: ["method": method, "args": args],
+            timeout: timeout) { out in
+            guard let out = out else {
+                shellLog("rpc \(method) failed: core unreachable")
+                completion(nil, "没连上 ZyDrive 核心，请打开主窗口看看")
+                return
+            }
+            if let raw = out["error"] as? String, !raw.isEmpty {
+                shellLog("rpc \(method) failed: \(raw)")
+                var msg = raw
+                if msg.hasPrefix("app: ") { msg = String(msg.dropFirst("app: ".count)) }
+                completion(nil, msg)
+                return
+            }
+            let result = out["result"]
+            completion(result is NSNull ? nil : result, nil)
+        }
     }
 }
 
@@ -436,10 +472,236 @@ func jsonString(_ s: String) -> String {
 }
 
 
+// MARK: - Menu-bar helpers (full menu, preview fragment.html)
+//
+// The status menu is a native NSMenu so light/dark follows the
+// system; nothing here hard-codes menu colours. The only
+// self-drawn parts are the two-line status header and the sync
+// progress bar, both NSMenuItem custom views (a disabled
+// NSMenuItem would grey the status text out, but the preview
+// keeps it at normal strength; a custom view also gives the
+// second line and the clickable expired-auth state).
+
+// Loose JSON field readers for /api/menu-status: the shell
+// must not break if the core adds/renames optional fields, so
+// every read has a neutral default instead of a Decodable
+// contract that fails the whole menu on one surprise field.
+func menuStr(_ v: Any?) -> String {
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return ""
+}
+func menuBool(_ v: Any?) -> Bool {
+    if let b = v as? Bool { return b }
+    if let n = v as? NSNumber { return n.boolValue }
+    return false
+}
+func menuInt(_ v: Any?) -> Int {
+    if let n = v as? NSNumber { return n.intValue }
+    if let s = v as? String { return Int(s) ?? 0 }
+    return 0
+}
+func menuDouble(_ v: Any?) -> Double {
+    if let n = v as? NSNumber { return n.doubleValue }
+    if let s = v as? String { return Double(s) ?? 0 }
+    return 0
+}
+func menuDicts(_ v: Any?) -> [[String: Any]] {
+    (v as? [[String: Any]]) ?? []
+}
+
+// Menu titles size the whole menu; a very long drive/job name
+// must not stretch it across the screen.
+func menuShort(_ s: String, limit: Int = 30) -> String {
+    s.count <= limit ? s : String(s.prefix(limit - 1)) + "…"
+}
+
+func menuBps(_ bps: Double) -> String {
+    let units = ["B/s", "KB/s", "MB/s", "GB/s"]
+    var v = max(bps, 0)
+    var u = 0
+    while v >= 1024, u < units.count - 1 { v /= 1024; u += 1 }
+    if u == 0 { return "\(Int(v.rounded())) \(units[u])" }
+    let text = String(format: "%.1f", v)
+    return "\(text.hasSuffix(".0") ? String(text.dropLast(2)) : text) \(units[u])"
+}
+
+// lastSyncAt / lastSuccessAt / createdAt may arrive as an
+// ISO-8601 string or epoch seconds/millis; accept all three.
+// Same-day times show HH:mm (preview), older ones get the date
+// so "上次同步 23:02" never silently means yesterday.
+func menuTimeText(_ v: Any?) -> String? {
+    var date: Date?
+    if let n = v as? NSNumber {
+        let t = n.doubleValue
+        if t > 0 { date = Date(timeIntervalSince1970: t > 1e12 ? t / 1000 : t) }
+    } else if let s = v as? String, !s.isEmpty {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        date = iso.date(from: s)
+        if date == nil {
+            iso.formatOptions = [.withInternetDateTime]
+            date = iso.date(from: s)
+        }
+        if date == nil {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            date = f.date(from: s)
+        }
+    }
+    guard let date = date else { return nil }
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "zh_CN")
+    f.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "M月d日 HH:mm"
+    return f.string(from: date)
+}
+
+// Sync phase wording mirrors the run panel
+// (frontend/src/pages/sync-jobs/run-panel.tsx). A phase the
+// shell does not know yet (or one already in Chinese from the
+// core) passes through instead of vanishing.
+func menuPhaseText(_ phase: String, paused: Bool) -> String {
+    if paused { return "已暂停" }
+    switch phase {
+    case "scanning": return "扫描中"
+    case "comparing": return "比对差异中"
+    case "transferring": return "传输中"
+    case "waiting-confirm": return "已暂停，等待删除确认"
+    case "done": return "同步完成"
+    case "failed": return "同步失败"
+    case "cancelled": return "已取消"
+    case "interrupted": return "已中断"
+    case "unavailable": return "连不上 Agent，状态未知"
+    case "", "running": return "运行中"
+    default: return phase
+    }
+}
+
+// Markdown image snippet, same escaping as the image-host
+// page's formats() (frontend/src/pages/ImageHost.tsx): escape
+// \ [ ] in the alt text, percent-encode ( ) in the URL.
+func menuMarkdown(name: String, url: String) -> String {
+    var alt = ""
+    for ch in name {
+        if ch == "\\" || ch == "[" || ch == "]" { alt.append("\\") }
+        alt.append(ch)
+    }
+    let link = url.replacingOccurrences(of: "(", with: "%28")
+        .replacingOccurrences(of: ")", with: "%29")
+    return "![\(alt)](\(link))"
+}
+
+// Two-line status header as a custom view: coloured dot +
+// semibold main line + muted sub line, at normal text
+// strength (labelColor/secondaryLabelColor follow the menu's
+// appearance). When clickable (expired auth) it highlights on
+// hover and acts like a button: click closes the menu first,
+// then runs the action.
+final class MenuStatusView: NSView {
+    private let onClick: (() -> Void)?
+    private var hovering = false
+
+    init(main: String, sub: String, dotColor: NSColor, onClick: (() -> Void)?) {
+        self.onClick = onClick
+        super.init(frame: NSRect(x: 0, y: 0, width: 300, height: sub.isEmpty ? 34 : 50))
+        let dot = NSView(frame: NSRect(x: 14, y: 11, width: 9, height: 9))
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4.5
+        dot.layer?.backgroundColor = dotColor.cgColor
+        addSubview(dot)
+        let mainLabel = NSTextField(labelWithString: main)
+        mainLabel.frame = NSRect(x: 30, y: 7, width: 258, height: 18)
+        mainLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        mainLabel.textColor = .labelColor
+        mainLabel.lineBreakMode = .byTruncatingTail
+        mainLabel.autoresizingMask = [.width]
+        addSubview(mainLabel)
+        if !sub.isEmpty {
+            let subLabel = NSTextField(labelWithString: sub)
+            subLabel.frame = NSRect(x: 30, y: 27, width: 258, height: 16)
+            subLabel.font = NSFont.systemFont(ofSize: 12)
+            subLabel.textColor = .secondaryLabelColor
+            subLabel.lineBreakMode = .byTruncatingTail
+            subLabel.autoresizingMask = [.width]
+            addSubview(subLabel)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override var isFlipped: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        if onClick != nil {
+            addTrackingArea(NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self, userInfo: nil))
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+
+    override func resetCursorRects() {
+        if onClick != nil { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard hovering, onClick != nil else { return }
+        NSColor.labelColor.withAlphaComponent(0.08).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 2),
+                     xRadius: 6, yRadius: 6).fill()
+    }
+
+    // Labels must not swallow the click: the whole header is
+    // the button when clickable (and inert otherwise).
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let p = convert(point, from: superview)
+        return bounds.contains(p) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let onClick = onClick else { return }
+        enclosingMenuItem?.menu?.cancelTracking()
+        onClick()
+    }
+}
+
+// Thin sync progress bar under a running job (preview
+// .zm-prog): track in label colour at low alpha so it reads
+// in both appearances, fill system green.
+final class MenuProgressView: NSView {
+    private let fraction: Double
+
+    init(percent: Double) {
+        fraction = min(max(percent, 0), 100) / 100
+        super.init(frame: NSRect(x: 0, y: 0, width: 272, height: 14))
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = NSRect(x: 32, y: 4, width: max(bounds.width - 46, 0), height: 4)
+        NSColor.labelColor.withAlphaComponent(0.18).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
+        if fraction > 0 {
+            var fill = track
+            fill.size.width = max(track.width * CGFloat(fraction), 4)
+            NSColor.systemGreen.setFill()
+            NSBezierPath(roundedRect: fill, xRadius: 2, yRadius: 2).fill()
+        }
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
-                         WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+                         WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate,
+                         NSMenuDelegate, UNUserNotificationCenterDelegate {
     let core = CoreProcess()
     var window: NSWindow!
     var webView: ShellWebView!
@@ -449,6 +711,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     var quitWaitingDecision = false
     var coreRestarts = 0
     var coreReadyOnce = false
+    // Menu bar (full menu): tray menu rebuilt on every open
+    // from a fresh /api/menu-status; the 30s poll only moves
+    // the orange expired-auth dot on the cloud icon.
+    var trayMenu: NSMenu!
+    var trayBaseIcon: NSImage?
+    var trayDotShown = false
+    var lastMenuStatus: [String: Any]?
+    var menuFetchSeq = 0
+    var menuPollTimer: Timer?
+    var pageLoaded = false
+    var pendingMenuRoute: [String: Any]?
+    var hotKeyRegistered = false
+    var hotKeyRef: EventHotKeyRef?
+    var hotKeyHandlerRef: EventHandlerRef?
+    var notificationDeniedLogged = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -468,8 +745,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             self.previewHandler.coreAddr = addr
             let url = URL(string: "http://\(addr)/" + (coldStartEnabled ? "?coldstart=1" : ""))!
             shellLog("loading \(url)")
+            self.pageLoaded = false
             self.webView.load(URLRequest(url: url))
             self.coreReadyOnce = true
+            self.pollMenuStatusForDot()
         }
         core.onExit = { [weak self] status in
             guard let self = self else { return }
@@ -663,6 +942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                let img = NSImage(contentsOf: url) {
                 img.size = NSSize(width: 25.5, height: 18)
                 img.isTemplate = false // colour cloud, never template (macOS 26 white-block lesson)
+                trayBaseIcon = img
                 button.image = img
                 shellLog("tray icon loaded: \(url.path)")
             } else {
@@ -671,17 +951,864 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
             button.toolTip = "ZyDrive"
         }
-        let menu = NSMenu()
-        menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow), keyEquivalent: "")
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "退出", action: #selector(quit), keyEquivalent: "")
-        statusItem.menu = menu
+        registerClipboardHotKey()
+        trayMenu = NSMenu()
+        trayMenu.delegate = self
+        // Enabled state is managed per item below (disabled
+        // transfer queue, expired drives stay clickable to
+        // explain themselves, ...); AppKit auto-enabling would
+        // override isEnabled for anything whose target responds.
+        trayMenu.autoenablesItems = false
+        rebuildTrayMenu(status: nil, placeholder: "正在获取状态…")
+        statusItem.menu = trayMenu
+        // Orange-dot poll: status only, never rebuilds the
+        // menu. Silent while the core is down (no dot, no log
+        // spam); the menu itself reports the failure on open.
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            self?.pollMenuStatusForDot()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        menuPollTimer = timer
         shellLog("tray installed")
+    }
+
+    // MARK: Menu bar — status fetch, orange dot, hot key
+
+    func fetchMenuStatus(timeout: TimeInterval = 4,
+                         completion: @escaping ([String: Any]?) -> Void) {
+        core.api("GET", "/api/menu-status", timeout: timeout) { out in
+            // A JSON error body (endpoint missing, core error)
+            // is a failure, not an empty status.
+            guard let out = out, out["error"] == nil,
+                  out["mounts"] != nil || out["expiredMounts"] != nil
+                    || out["version"] != nil else {
+                completion(nil)
+                return
+            }
+            completion(out)
+        }
+    }
+
+    func pollMenuStatusForDot() {
+        guard core.addr != nil else { setTrayDot(false); return }
+        // Timeouts here and on menu open stay above the core's
+        // own Agent-pull bound (3s) so a slow Agent reads as
+        // "unavailable job", not as a dead core.
+        fetchMenuStatus(timeout: 6) { [weak self] status in
+            guard let self = self else { return }
+            if let status = status { self.lastMenuStatus = status }
+            self.setTrayDot(status.map { !menuDicts($0["expiredMounts"]).isEmpty } ?? false)
+        }
+    }
+
+    // Orange dot composited onto the cloud at its display size
+    // (25.5x18) when any drive's auth has expired; the plain
+    // icon comes back when none has (or the core is down).
+    func setTrayDot(_ on: Bool) {
+        guard on != trayDotShown, let button = statusItem?.button else { return }
+        trayDotShown = on
+        guard let base = trayBaseIcon else {
+            button.title = on ? "Zy ●" : "Zy" // icon-missing fallback only
+            return
+        }
+        if !on {
+            button.image = base
+            return
+        }
+        let size = base.size
+        let img = NSImage(size: size, flipped: false) { rect in
+            base.draw(in: rect)
+            let d: CGFloat = 7
+            let dot = NSRect(x: rect.width - d - 0.5, y: rect.height - d - 0.5,
+                             width: d, height: d)
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            NSColor.windowBackgroundColor.setStroke()
+            let ring = NSBezierPath(ovalIn: dot.insetBy(dx: 0.5, dy: 0.5))
+            ring.lineWidth = 1
+            ring.stroke()
+            return true
+        }
+        img.isTemplate = false
+        button.image = img
+    }
+
+    // Global ⌃⌥U (clipboard image -> image host) via Carbon:
+    // the only public API for a system-wide hot key without
+    // Accessibility permission. If registration fails (combo
+    // taken by another app) the menu item simply shows no
+    // shortcut; the menu entry itself keeps working.
+    func registerClipboardHotKey() {
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, _, userData -> OSStatus in
+                guard let userData = userData else { return noErr }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userData)
+                    .takeUnretainedValue()
+                DispatchQueue.main.async { delegate.uploadClipboardImage() }
+                return noErr
+            },
+            1, &eventType, selfPtr, &hotKeyHandlerRef)
+        guard installStatus == noErr else {
+            shellLog("hot key handler install failed status=\(installStatus); ⌃⌥U disabled")
+            return
+        }
+        var hotKeyID = EventHotKeyID(signature: OSType(0x5A59_444B), id: 1) // 'ZYDK'
+        let status = RegisterEventHotKey(
+            UInt32(kVK_ANSI_U), UInt32(controlKey | optionKey), hotKeyID,
+            GetApplicationEventTarget(), 0, &hotKeyRef)
+        hotKeyRegistered = status == noErr && hotKeyRef != nil
+        if hotKeyRegistered {
+            shellLog("global hot key ⌃⌥U registered (clipboard image to image host)")
+        } else {
+            shellLog("global hot key ⌃⌥U registration failed status=\(status); menu shows no shortcut")
+        }
+    }
+
+    // MARK: Menu bar — notifications and page routes
+
+    // System notifications for menu actions that finish
+    // without opening the window. Permission is requested on
+    // first use; if the user said no, stay silent (log once)
+    // rather than nagging with alerts.
+    func notify(_ title: String, _ body: String, sound: Bool = false) {
+        guard Bundle.main.bundleIdentifier != nil else {
+            shellLog("notification skipped (no bundle id): \(title) — \(body)")
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let post = {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            if sound { content.sound = .default }
+            center.add(UNNotificationRequest(
+                identifier: UUID().uuidString, content: content, trigger: nil)) { error in
+                if let error = error {
+                    shellLog("notification post failed: \(error.localizedDescription)")
+                }
+            }
+        }
+        center.getNotificationSettings { [weak self] settings in
+            DispatchQueue.main.async {
+                switch settings.authorizationStatus {
+                case .authorized, .provisional:
+                    post()
+                case .notDetermined:
+                    center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+                        DispatchQueue.main.async {
+                            if granted {
+                                post()
+                            } else {
+                                shellLog("notification permission not granted"
+                                    + (error.map { ": \($0.localizedDescription)" } ?? "")
+                                    + "; menu results will be silent")
+                            }
+                        }
+                    }
+                default: // .denied
+                    if self?.notificationDeniedLogged != true {
+                        self?.notificationDeniedLogged = true
+                        shellLog("notifications denied for ZyDrive; menu results will be silent")
+                    }
+                }
+            }
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler:
+                                    @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        completionHandler() // click routing intentionally none
+    }
+
+    // Menu action -> page: show the window and tell the
+    // frontend where to go (zydrive:menu-action). If the page
+    // has not loaded yet (core still starting), hold the route
+    // and deliver it from didFinish instead of dropping it.
+    func sendMenuRoute(_ action: String, mountId: String? = nil, jobId: String? = nil) {
+        var payload: [String: Any] = ["action": action]
+        if let mountId = mountId { payload["mountId"] = mountId }
+        if let jobId = jobId { payload["jobId"] = jobId }
+        showWindow()
+        if pageLoaded {
+            postMenuRoute(payload)
+        } else {
+            pendingMenuRoute = payload
+            shellLog("menu route \(action) queued until page loads")
+        }
+    }
+
+    func postMenuRoute(_ payload: [String: Any]) {
+        core.api("POST", "/api/shell-event",
+                 body: ["name": "zydrive:menu-action", "payload": payload]) { _ in }
+    }
+
+    @objc func menuRouteItem(_ sender: NSMenuItem) {
+        let info = sender.representedObject as? [String: Any] ?? [:]
+        let action = menuStr(info["action"])
+        guard !action.isEmpty else { return }
+        sendMenuRoute(action,
+                      mountId: info["mountId"] as? String,
+                      jobId: info["jobId"] as? String)
+    }
+
+    // MARK: Menu bar — menu construction
+    //
+    // Every open re-fetches /api/menu-status: first a
+    // placeholder menu ("正在获取状态…", static entries still
+    // usable), then a rebuild in place when the answer lands
+    // (AppKit supports adding/removing items while tracking).
+    // A failed/timed-out fetch rebuilds as the failure menu:
+    // status explains, data-driven submenus say so, and the
+    // entries that do not need status (show window, logs,
+    // quit, clipboard upload which re-fetches itself, page
+    // routes) stay usable.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === trayMenu else { return }
+        menuFetchSeq += 1
+        let seq = menuFetchSeq
+        rebuildTrayMenu(status: nil, placeholder: "正在获取状态…")
+        fetchMenuStatus(timeout: 5) { [weak self] status in
+            guard let self = self, seq == self.menuFetchSeq else { return }
+            if let status = status {
+                self.lastMenuStatus = status
+                self.setTrayDot(!menuDicts(status["expiredMounts"]).isEmpty)
+                self.rebuildTrayMenu(status: status, placeholder: nil)
+            } else {
+                self.setTrayDot(false)
+                self.rebuildTrayMenu(status: nil, placeholder: nil)
+            }
+        }
+    }
+
+    private func trayItem(_ menu: NSMenu, _ title: String,
+                          action: Selector? = nil,
+                          key: String = "",
+                          modifiers: NSEvent.ModifierFlags = [.command],
+                          enabled: Bool = true,
+                          represented: [String: Any]? = nil,
+                          state: NSControl.StateValue = .off) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        if !key.isEmpty { item.keyEquivalentModifierMask = modifiers }
+        item.target = self
+        item.isEnabled = enabled
+        item.state = state
+        item.representedObject = represented
+        menu.addItem(item)
+        return item
+    }
+
+    private func traySubmenu(_ menu: NSMenu, _ title: String) -> NSMenu {
+        let sub = NSMenu(title: title)
+        sub.autoenablesItems = false
+        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        parent.submenu = sub
+        menu.addItem(parent)
+        return sub
+    }
+
+    private func trayRoute(_ menu: NSMenu, _ title: String, _ action: String,
+                           mountId: String? = nil, jobId: String? = nil,
+                           key: String = "") {
+        var info: [String: Any] = ["action": action]
+        if let mountId = mountId { info["mountId"] = mountId }
+        if let jobId = jobId { info["jobId"] = jobId }
+        _ = trayItem(menu, title, action: #selector(menuRouteItem),
+                     key: key, represented: info)
+    }
+
+    private func trayStatusItem(_ menu: NSMenu, main: String, sub: String,
+                                dot: NSColor, onClick: (() -> Void)? = nil) {
+        let item = NSMenuItem(title: main, action: nil, keyEquivalent: "")
+        item.view = MenuStatusView(main: main, sub: sub, dotColor: dot, onClick: onClick)
+        menu.addItem(item)
+    }
+
+    func rebuildTrayMenu(status: [String: Any]?, placeholder: String?) {
+        let menu = trayMenu!
+        menu.removeAllItems()
+        let mounts = menuDicts(status?["mounts"])
+        let expired = menuDicts(status?["expiredMounts"])
+        let runningJobs = menuDicts(status?["runningJobs"])
+        let jobs = menuDicts(status?["jobs"])
+        let mountedCount = menuInt(status?["mountedCount"])
+        let mountPart = mountedCount > 0
+            ? "\(mountedCount) 个网盘已挂载到 Finder" : "还没有网盘挂载到 Finder"
+
+        // Status header. Expired auth outranks syncing/idle.
+        // One expired drive: the whole header clicks through
+        // to re-auth that drive. Several: header names the
+        // first + count and clicks to 设置-网盘 to redo them
+        // one by one (a single reauth target would hide the
+        // rest).
+        if let placeholder = placeholder {
+            trayStatusItem(menu, main: placeholder, sub: "", dot: .secondaryLabelColor)
+        } else if status == nil {
+            trayStatusItem(menu, main: "状态获取失败",
+                           sub: "核心没响应，点「显示主窗口」看看",
+                           dot: .systemOrange)
+        } else if !expired.isEmpty {
+            let firstName = menuShort(menuStr(expired[0]["name"]), limit: 24)
+            if expired.count == 1 {
+                // mountedCount counts only drives actually
+                // usable in Finder (on / on_readonly), so the
+                // expired drive is already excluded from it.
+                let others = mountedCount
+                let sub = others > 0
+                    ? "点这里重新授权 · 其余 \(others) 个网盘挂载正常"
+                    : "点这里重新授权"
+                let mountId = menuStr(expired[0]["id"])
+                trayStatusItem(menu, main: "「\(firstName)」的授权已过期", sub: sub,
+                               dot: .systemOrange) { [weak self] in
+                    self?.sendMenuRoute("reauth", mountId: mountId)
+                }
+            } else {
+                trayStatusItem(menu,
+                               main: "「\(firstName)」等 \(expired.count) 个网盘授权已过期",
+                               sub: "点这里去设置里逐个重新授权",
+                               dot: .systemOrange) { [weak self] in
+                    self?.sendMenuRoute("settings-mount")
+                }
+            }
+        } else if !runningJobs.isEmpty {
+            trayStatusItem(
+                menu, main: "正在同步 \(runningJobs.count) 个任务",
+                sub: "↑ \(menuBps(menuDouble(status?["uploadBps"])))"
+                    + " · ↓ \(menuBps(menuDouble(status?["downloadBps"])))"
+                    + " · \(mountPart)",
+                dot: .systemGreen)
+        } else {
+            let last = menuTimeText(status?["lastSyncAt"])
+            trayStatusItem(
+                menu, main: "空闲 · 全部同步完成",
+                sub: "\(mountPart) · \(last.map { "上次同步 \($0)" } ?? "还没同步过")",
+                dot: .secondaryLabelColor)
+        }
+        menu.addItem(.separator())
+
+        // Image host: clipboard / pick / recent links. The
+        // first two re-fetch status when clicked, so they stay
+        // enabled even in the placeholder/failure menu.
+        _ = trayItem(menu, "从剪贴板上传图片到图床",
+                     action: #selector(uploadClipboardImage),
+                     key: hotKeyRegistered ? "u" : "",
+                     modifiers: [.control, .option])
+        _ = trayItem(menu, "选择图片上传到图床…",
+                     action: #selector(chooseImagesToImageHost))
+        let recentMenu = traySubmenu(menu, "复制最近一张图的链接")
+        let recents = menuDicts(status?["recentImages"])
+        if status == nil {
+            _ = trayItem(recentMenu, placeholder ?? "状态获取失败，稍后再试", enabled: false)
+        } else if recents.isEmpty {
+            _ = trayItem(recentMenu, "还没有图床记录", enabled: false)
+        } else {
+            for rec in recents.prefix(8) {
+                let name = menuStr(rec["name"])
+                var markdown = menuStr(rec["markdown"])
+                if markdown.isEmpty {
+                    markdown = menuMarkdown(name: name, url: menuStr(rec["url"]))
+                }
+                let item = trayItem(recentMenu, "\(menuShort(name))  Markdown",
+                                    action: #selector(copyRecentImage),
+                                    represented: ["name": name, "markdown": markdown])
+                item.toolTip = name
+            }
+        }
+        recentMenu.addItem(.separator())
+        trayRoute(recentMenu, "打开图床记录", "imagehost-records")
+
+        // Upload files to a drive root.
+        let uploadMenu = traySubmenu(menu, "上传文件到网盘")
+        if status == nil {
+            _ = trayItem(uploadMenu, placeholder ?? "状态获取失败，稍后再试", enabled: false)
+        } else if mounts.isEmpty {
+            _ = trayItem(uploadMenu, "还没有添加网盘", enabled: false)
+            uploadMenu.addItem(.separator())
+            trayRoute(uploadMenu, "去添加网盘…", "settings-mount")
+        } else {
+            for m in mounts {
+                let name = menuStr(m["name"])
+                let isExpired = menuBool(m["authExpired"])
+                // Expired drives stay clickable: the click
+                // explains itself in a notification instead of
+                // a dead grey row (preview behaviour).
+                let item = trayItem(
+                    uploadMenu,
+                    menuShort(name) + (isExpired ? "（授权已过期）" : ""),
+                    action: #selector(uploadFilesToMount),
+                    represented: ["mountId": menuStr(m["id"]), "name": name,
+                                  "authExpired": isExpired])
+                item.toolTip = name
+            }
+        }
+        menu.addItem(.separator())
+
+        // Finder mounts (fpEnabled only, ✓ = mounted).
+        let finderMenu = traySubmenu(menu, "在 Finder 中打开")
+        let fpMounts = mounts.filter { menuBool($0["fpEnabled"]) }
+        if status == nil {
+            _ = trayItem(finderMenu, placeholder ?? "状态获取失败，稍后再试", enabled: false)
+        } else if fpMounts.isEmpty {
+            _ = trayItem(finderMenu, "还没有开启挂载", enabled: false)
+        } else {
+            for m in fpMounts {
+                let name = menuStr(m["name"])
+                let isExpired = menuBool(m["authExpired"])
+                var suffix = isExpired ? "（授权已过期）" : ""
+                // fpState values from the core: off / loading /
+                // enabling / on / on_readonly / system_disabled
+                // / auth_expired / daemon_offline / error. Only
+                // fpEnabled drives reach this list; the note
+                // says why one is not plainly usable yet.
+                if suffix.isEmpty {
+                    switch menuStr(m["fpState"]) {
+                    case "system_disabled": suffix = "（待在 Finder 中启用）"
+                    case "loading", "enabling": suffix = "（正在开启挂载）"
+                    case "daemon_offline": suffix = "（挂载后台没运行）"
+                    case "on_readonly": suffix = "（只读）"
+                    case "error": suffix = "（挂载异常）"
+                    default: break
+                    }
+                }
+                let item = trayItem(
+                    finderMenu, menuShort(name) + suffix,
+                    action: #selector(revealMountInFinder),
+                    represented: ["mountId": menuStr(m["id"]), "name": name,
+                                  "authExpired": isExpired],
+                    state: .on)
+                item.toolTip = name
+            }
+        }
+        finderMenu.addItem(.separator())
+        trayRoute(finderMenu, "管理挂载…", "settings-mount")
+
+        // Sync jobs. Running: name + percent/phase + progress
+        // bar, click opens that job; pause-all below. Idle:
+        // name + last finish, click runs it now. Lists cap at
+        // 8 with the overflow going to the sync page.
+        let syncTitle = runningJobs.isEmpty
+            ? "同步任务" : "同步任务（\(runningJobs.count) 个运行中）"
+        let syncMenu = traySubmenu(menu, syncTitle)
+        if status == nil {
+            _ = trayItem(syncMenu, placeholder ?? "状态获取失败，稍后再试", enabled: false)
+        } else if !runningJobs.isEmpty {
+            for job in runningJobs.prefix(8) {
+                let name = menuStr(job["name"])
+                let paused = menuBool(job["paused"])
+                // Percent is 0-100, or -1 when unknown yet
+                // (scanning / no totals): unknown shows the
+                // phase alone, no invented bar.
+                let percent = menuDouble(job["percent"])
+                var note = menuPhaseText(menuStr(job["phase"]), paused: paused)
+                if percent >= 0 {
+                    note = "\(Int(percent.rounded()))% · \(note)"
+                }
+                let item = trayItem(syncMenu, "\(menuShort(name))  \(note)",
+                                    action: #selector(menuRouteItem),
+                                    represented: ["action": "sync-job",
+                                                  "jobId": menuStr(job["id"])])
+                item.toolTip = name
+                if percent >= 0 {
+                    let bar = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+                    bar.view = MenuProgressView(percent: percent)
+                    syncMenu.addItem(bar)
+                }
+            }
+            syncMenu.addItem(.separator())
+            let anyUnpaused = runningJobs.contains { !menuBool($0["paused"]) }
+            _ = trayItem(syncMenu, "暂停全部任务",
+                         action: #selector(pauseAllJobs), enabled: anyUnpaused)
+        } else if jobs.isEmpty {
+            _ = trayItem(syncMenu, "还没有同步任务", enabled: false)
+        } else {
+            for job in jobs.prefix(8) {
+                let name = menuStr(job["name"])
+                let note: String
+                if menuStr(job["phase"]) == "unavailable" {
+                    // Agent unreachable: last stamps would dress
+                    // stale state up as live, so say so instead.
+                    note = "连不上 Agent，状态未知"
+                } else if let done = menuTimeText(job["lastSuccessAt"]) {
+                    note = "上次完成 \(done)"
+                } else if let ran = menuTimeText(job["lastRunAt"]) {
+                    note = "上次运行 \(ran)"
+                } else {
+                    note = "还没运行过"
+                }
+                let item = trayItem(syncMenu, "\(menuShort(name))  \(note)",
+                                    action: #selector(runJobFromMenu),
+                                    represented: ["jobId": menuStr(job["id"]),
+                                                  "name": name])
+                item.toolTip = "\(name)（点击立即运行）"
+            }
+        }
+        syncMenu.addItem(.separator())
+        let jobOverflow = (runningJobs.isEmpty ? jobs.count : runningJobs.count) > 8
+        trayRoute(syncMenu, jobOverflow ? "打开同步任务页看全部" : "打开同步任务页", "sync")
+
+        // Transfer queue.
+        let transfers = menuInt(status?["activeTransfers"])
+        if status != nil, transfers > 0 {
+            trayRoute(menu, "查看传输队列（\(transfers) 个进行中）", "transfers")
+        } else {
+            _ = trayItem(menu, "传输队列（空）", enabled: false)
+        }
+        menu.addItem(.separator())
+
+        // Quick open (main window, straight to the page).
+        trayRoute(menu, "搜索所有网盘…", "search", key: "k")
+        trayRoute(menu, "打开画廊", "gallery")
+        trayRoute(menu, "最近文件", "recents")
+        trayRoute(menu, "分享管理", "shares")
+        menu.addItem(.separator())
+
+        _ = trayItem(menu, "显示主窗口", action: #selector(showWindow))
+        trayRoute(menu, "设置…", "settings")
+        _ = trayItem(menu, "检查更新…", action: #selector(checkUpdateFromMenu))
+        _ = trayItem(menu, "打开日志文件夹", action: #selector(openLogs))
+        menu.addItem(.separator())
+        _ = trayItem(menu, "退出 ZyDrive", action: #selector(quit))
     }
 
     @objc func showWindow() {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: Menu bar — actions
+
+    // Image-host target from a fresh status fetch (the menu's
+    // copy may be minutes old by the time a hot key fires).
+    // Returns nil after notifying + opening the image-host
+    // page when unconfigured, or notifying when unreachable.
+    private func imageHostTarget(
+        _ completion: @escaping ((mountId: String, mountName: String,
+                                  folder: String)?) -> Void) {
+        fetchMenuStatus(timeout: 6) { [weak self] status in
+            guard let self = self else { completion(nil); return }
+            guard let status = status else {
+                self.notify("连不上 ZyDrive 核心",
+                            "图片没上传，打开主窗口看看核心是否正常", sound: true)
+                completion(nil)
+                return
+            }
+            self.lastMenuStatus = status
+            let host = status["imageHost"] as? [String: Any] ?? [:]
+            guard menuBool(host["configured"]), !menuStr(host["mountId"]).isEmpty else {
+                self.notify("图床还没设置好",
+                            "在图床页选一个网盘和文件夹，之后就能一键上传")
+                self.sendMenuRoute("imagehost")
+                completion(nil)
+                return
+            }
+            completion((menuStr(host["mountId"]), menuStr(host["mountName"]),
+                        menuStr(host["folder"])))
+        }
+    }
+
+    private func imageHostTargetText(_ mountName: String, _ folder: String) -> String {
+        folder.isEmpty ? mountName : "\(mountName) / \(folder)"
+    }
+
+    // One image -> ImageHostUpload; completion gets the
+    // Markdown snippet or a human error.
+    private func uploadOneImage(mountId: String, folder: String, name: String,
+                                data: Data,
+                                completion: @escaping (String?, String?) -> Void) {
+        core.rpc("DesktopService.ImageHostUpload",
+                 args: [mountId, folder, name, data.base64EncodedString(), 0],
+                 timeout: 300) { result, error in
+            if let error = error { completion(nil, error); return }
+            let dict = result as? [String: Any] ?? [:]
+            let markdown = menuStr(dict["markdown"])
+            if !markdown.isEmpty { completion(markdown, nil); return }
+            let url = menuStr(dict["url"])
+            guard !url.isEmpty else {
+                completion(nil, "上传没有返回链接，请打开图床页确认")
+                return
+            }
+            let hostedName = menuStr(dict["name"]).isEmpty ? name : menuStr(dict["name"])
+            completion(menuMarkdown(name: hostedName, url: url), nil)
+        }
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    // Clipboard image (PNG first, TIFF converted, NSImage as
+    // the catch-all) -> PNG data.
+    private func clipboardPNGData() -> Data? {
+        let pb = NSPasteboard.general
+        if let png = pb.data(forType: .png), !png.isEmpty { return png }
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        if let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        return nil
+    }
+
+    @objc func uploadClipboardImage() {
+        guard let data = clipboardPNGData() else {
+            notify("剪贴板里没有图片", "先截图或复制一张图片，再点这里上传")
+            return
+        }
+        imageHostTarget { [weak self] target in
+            guard let self = self, let target = target else { return }
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+            let name = "截图 \(f.string(from: Date())).png"
+            self.notify("正在上传剪贴板图片到图床…",
+                        "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
+            self.uploadOneImage(mountId: target.mountId, folder: target.folder,
+                                name: name, data: data) { [weak self] markdown, error in
+                guard let self = self else { return }
+                if let markdown = markdown {
+                    self.copyToPasteboard(markdown)
+                    self.notify("图片已上传，Markdown 链接已复制", markdown, sound: true)
+                } else {
+                    self.notify("图片上传失败", error ?? "请稍后再试", sound: true)
+                }
+            }
+        }
+    }
+
+    @objc func chooseImagesToImageHost() {
+        imageHostTarget { [weak self] target in
+            guard let self = self, let target = target else { return }
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = true
+            panel.allowedContentTypes = [.image]
+            panel.prompt = "上传"
+            panel.message = "选择要上传到图床的图片（可多选），目标："
+                + self.imageHostTargetText(target.mountName, target.folder)
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin { [weak self] response in
+                guard let self = self, response == .OK, !panel.urls.isEmpty else { return }
+                self.uploadChosenImages(panel.urls, target: target)
+            }
+        }
+    }
+
+    // Sequential uploads (order kept, cloud not hammered);
+    // file reads happen off the main queue so a huge TIFF
+    // does not freeze the shell. All-success copies the last
+    // Markdown; partial success copies the last good one and
+    // names what failed.
+    private func uploadChosenImages(
+        _ urls: [URL],
+        target: (mountId: String, mountName: String, folder: String)) {
+        notify("正在上传 \(urls.count) 张图片到图床…",
+               "目标：\(imageHostTargetText(target.mountName, target.folder))")
+        var successes: [String] = []
+        var failures: [String] = []
+        func step(_ index: Int) {
+            if index >= urls.count {
+                if failures.isEmpty, let last = successes.last {
+                    self.copyToPasteboard(last)
+                    self.notify("图片已上传，Markdown 链接已复制",
+                                urls.count == 1 ? last
+                                    : "共 \(urls.count) 张，最后一张的链接已复制：\(last)",
+                                sound: true)
+                } else {
+                    if let last = successes.last { self.copyToPasteboard(last) }
+                    var body = failures.prefix(3).joined(separator: "\n")
+                    if failures.count > 3 { body += "\n等 \(failures.count) 张没传上去" }
+                    if !successes.isEmpty {
+                        body += "\n已传好的 \(successes.count) 张里，最后一张的链接已复制"
+                    }
+                    self.notify("有 \(failures.count) 张图片没传上去", body, sound: true)
+                }
+                return
+            }
+            let url = urls[index]
+            let name = url.lastPathComponent
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let data = try? Data(contentsOf: url)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    guard let data = data, !data.isEmpty else {
+                        shellLog("image-host pick unreadable: \(url.path)")
+                        failures.append("\(name)：文件读不出来")
+                        step(index + 1)
+                        return
+                    }
+                    self.uploadOneImage(mountId: target.mountId, folder: target.folder,
+                                        name: name, data: data) { markdown, error in
+                        if let markdown = markdown {
+                            successes.append(markdown)
+                        } else {
+                            failures.append("\(name)：\(error ?? "上传失败")")
+                        }
+                        step(index + 1)
+                    }
+                }
+            }
+        }
+        step(0)
+    }
+
+    @objc func copyRecentImage(_ sender: NSMenuItem) {
+        let info = sender.representedObject as? [String: Any] ?? [:]
+        let markdown = menuStr(info["markdown"])
+        guard !markdown.isEmpty else { return }
+        copyToPasteboard(markdown)
+        notify("Markdown 链接已复制", markdown)
+    }
+
+    @objc func uploadFilesToMount(_ sender: NSMenuItem) {
+        let info = sender.representedObject as? [String: Any] ?? [:]
+        let mountId = menuStr(info["mountId"])
+        let name = menuStr(info["name"])
+        if menuBool(info["authExpired"]) {
+            notify("「\(name)」的授权已过期",
+                   "重新授权后再上传，点菜单顶部状态区可直达", sound: true)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true // UploadFiles walks folders recursively
+        panel.allowsMultipleSelection = true
+        panel.prompt = "上传"
+        panel.message = "选择要上传到「\(name)」根目录的文件（可多选）"
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            guard let self = self, response == .OK, !panel.urls.isEmpty else { return }
+            let paths = panel.urls.map { $0.path }
+            self.core.rpc("DesktopService.UploadFiles",
+                          args: [mountId, "", paths], timeout: 180) { [weak self] result, error in
+                guard let self = self else { return }
+                if let error = error {
+                    self.notify("没能加入上传队列", error, sound: true)
+                    return
+                }
+                let dict = result as? [String: Any] ?? [:]
+                let queued = (dict["transfers"] as? [Any])?.count ?? 0
+                let skipped = menuDicts(dict["skipped"])
+                let excluded = menuInt(dict["excluded"])
+                if queued == 0 {
+                    var body = skipped.first.map {
+                        "\(menuStr($0["path"]))：\(menuStr($0["reason"]))"
+                    } ?? "选中的文件没有加入队列"
+                    if skipped.count > 1 { body += "\n等 \(skipped.count) 个文件被跳过" }
+                    self.notify("没有文件加入上传队列", body, sound: true)
+                    return
+                }
+                var body = "\(queued) 个文件将上传到「\(name)」根目录，进度在主窗口右下角看"
+                if !skipped.isEmpty { body += "\n有 \(skipped.count) 个文件被跳过" }
+                if excluded > 0 { body += "\n另有 \(excluded) 个系统文件（如 .DS_Store）没传" }
+                self.notify("已加入上传队列", body, sound: true)
+            }
+        }
+    }
+
+    @objc func revealMountInFinder(_ sender: NSMenuItem) {
+        let info = sender.representedObject as? [String: Any] ?? [:]
+        let name = menuStr(info["name"])
+        if menuBool(info["authExpired"]) {
+            notify("「\(name)」的授权已过期",
+                   "点菜单顶部状态区重新授权后，再在 Finder 中打开", sound: true)
+            return
+        }
+        core.rpc("DesktopService.RevealFPDomainInFinder",
+                 args: [menuStr(info["mountId"])], timeout: 30) { [weak self] _, error in
+            if let error = error {
+                self?.notify("没能在 Finder 中打开「\(name)」", error, sound: true)
+            }
+        }
+    }
+
+    @objc func runJobFromMenu(_ sender: NSMenuItem) {
+        let info = sender.representedObject as? [String: Any] ?? [:]
+        let name = menuStr(info["name"])
+        core.api("POST", "/api/menu-action",
+                 body: ["action": "run-job", "jobId": menuStr(info["jobId"])],
+                 timeout: 30) { [weak self] out in
+            guard let self = self else { return }
+            if let out = out, menuBool(out["ok"]) {
+                self.notify("已开始运行「\(name)」", "进度在菜单「同步任务」里看")
+            } else {
+                let raw = menuStr(out?["error"])
+                shellLog("menu-action run-job failed: \(raw.isEmpty ? "core unreachable" : raw)")
+                self.notify("没能开始运行「\(name)」",
+                            raw.isEmpty ? "核心没响应，打开主窗口看看"
+                                : (raw.hasPrefix("app: ")
+                                    ? String(raw.dropFirst("app: ".count)) : raw),
+                            sound: true)
+            }
+        }
+    }
+
+    @objc func pauseAllJobs() {
+        core.api("POST", "/api/menu-action",
+                 body: ["action": "pause-all"], timeout: 30) { [weak self] out in
+            guard let self = self else { return }
+            if let out = out, menuBool(out["ok"]) {
+                let paused = menuInt(out["paused"])
+                self.notify(paused > 0 ? "已暂停 \(paused) 个同步任务" : "已暂停全部同步任务",
+                            "在主窗口同步任务页恢复")
+            } else {
+                let raw = menuStr(out?["error"])
+                shellLog("menu-action pause-all failed: \(raw.isEmpty ? "core unreachable" : raw)")
+                self.notify("没能暂停同步任务",
+                            raw.isEmpty ? "核心没响应，打开主窗口看看"
+                                : (raw.hasPrefix("app: ")
+                                    ? String(raw.dropFirst("app: ".count)) : raw),
+                            sound: true)
+            }
+        }
+    }
+
+    @objc func checkUpdateFromMenu() {
+        core.rpc("DesktopService.CheckDesktopUpdate", args: [],
+                 timeout: 30) { [weak self] result, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.notify("检查更新没成功", error, sound: true)
+                return
+            }
+            let dict = result as? [String: Any] ?? [:]
+            func versioned(_ v: String) -> String {
+                v.isEmpty || v.hasPrefix("v") ? v : "v\(v)"
+            }
+            let current = versioned(menuStr(dict["currentVersion"]))
+            let latest = versioned(menuStr(dict["latestVersion"]))
+            if menuBool(dict["hasUpdate"]) {
+                self.notify("有新版本 \(latest)",
+                            "当前 \(current)，已打开设置页看更新", sound: true)
+                self.sendMenuRoute("settings-about")
+            } else if menuBool(dict["available"]) || !latest.isEmpty {
+                self.notify("已是最新版本", current.isEmpty ? "" : "当前 \(current)")
+            } else {
+                let message = menuStr(dict["message"])
+                self.notify("检查更新没成功",
+                            message.isEmpty ? "暂无更新信息，稍后再试" : message,
+                            sound: true)
+            }
+        }
     }
 
     // MARK: Quit flow
@@ -780,6 +1907,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        menuPollTimer?.invalidate()
+        if let ref = hotKeyRef { UnregisterEventHotKey(ref); hotKeyRef = nil }
+        if let ref = hotKeyHandlerRef { RemoveEventHandler(ref); hotKeyHandlerRef = nil }
         if !quitting { core.stop() }
     }
 
@@ -947,6 +2077,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pageLoaded = true
+        if let pending = pendingMenuRoute {
+            pendingMenuRoute = nil
+            // Give the page a beat to register its menu-action
+            // listener after load before delivering the route
+            // the user picked while the core was still starting.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.postMenuRoute(pending)
+            }
+        }
         coldStartMark("page-loaded")
         shellLog("page loaded: \(webView.url?.absoluteString ?? "?") title=\(webView.title ?? "")")
         let probe = """

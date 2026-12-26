@@ -18,7 +18,9 @@ if [ -z "$RESOURCE_DIR" ]; then
   done
 fi
 ARGS=(-swift-version 5 -O -target arm64-apple-macos14.0
-      -framework AppKit -framework WebKit -framework FileProvider)
+      -framework AppKit -framework WebKit -framework FileProvider
+      -framework Carbon -framework UserNotifications
+      -framework UniformTypeIdentifiers)
 if [ -n "$RESOURCE_DIR" ]; then
   ARGS+=(-resource-dir "$RESOURCE_DIR")
   echo "resource-dir: $RESOURCE_DIR"

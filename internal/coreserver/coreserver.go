@@ -105,6 +105,13 @@ func (s *Server) BroadcastShellEvent(name string) {
 	s.broadcast(sseEvent{name: name, data: struct{}{}})
 }
 
+// BroadcastShellEventPayload is BroadcastShellEvent with a
+// payload (e.g. zydrive:menu-action carrying {"action":
+// "gallery"}): the payload becomes the SSE data verbatim.
+func (s *Server) BroadcastShellEventPayload(name string, payload json.RawMessage) {
+	s.broadcast(sseEvent{name: name, data: payload})
+}
+
 func (s *Server) broadcast(ev sseEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,6 +129,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.Handle("/api/rpc", s.auth(http.HandlerFunc(s.handleRPC)))
 	mux.Handle("/api/events", s.auth(http.HandlerFunc(s.handleEvents)))
+	mux.Handle("/api/menu-status", s.auth(http.HandlerFunc(s.handleMenuStatus)))
+	mux.Handle("/api/menu-action", s.auth(http.HandlerFunc(s.handleMenuAction)))
 	mux.Handle("/api/shell-event", s.auth(http.HandlerFunc(s.handleShellEvent)))
 	mux.Handle("/api/shell-result", s.auth(http.HandlerFunc(s.handleShellResult)))
 	mux.Handle("/api/exit-state", s.auth(http.HandlerFunc(s.handleExitState)))
@@ -328,20 +337,95 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleShellEvent accepts {"name":"zydrive:exit-request"} from
-// the shell and rebroadcasts it to SSE subscribers (the page).
+// handleMenuStatus serves GET /api/menu-status: the
+// native menu bar's one-pull aggregate (app.MenuBarStatus),
+// fetched fresh each time the menu opens. The app layer
+// bounds its Agent round-trips, so this never hangs the
+// menu on an unreachable Agent.
+func (s *Server) handleMenuStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.app.MenuBarStatus(r.Context()))
+}
+
+// handleMenuAction serves POST /api/menu-action, the menu
+// bar's two direct actions (everything else routes
+// through the page via shell-event payloads):
+//
+//	{"action":"run-job","jobId":"..."}  start one job now
+//	{"action":"pause-all"}              pause every running job
+//
+// The reply is always 200 {"ok":bool, "paused":n?,
+// "error":"人话"} — the shell shows error verbatim, so it
+// carries the app layer's human copy with the internal
+// "app: " prefix stripped. Only a malformed body is 400.
+func (s *Server) handleMenuAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Action string `json:"action"`
+		JobID  string `json:"jobId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	reply := func(ok bool, paused *int, err error) {
+		out := map[string]any{"ok": ok}
+		if paused != nil {
+			out["paused"] = *paused
+		}
+		if err != nil {
+			out["error"] = strings.TrimPrefix(err.Error(), "app: ")
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}
+	switch body.Action {
+	case "run-job":
+		if body.JobID == "" {
+			reply(false, nil, fmt.Errorf("没有指定要运行的任务"))
+			return
+		}
+		err := s.app.RunSyncJobByID(r.Context(), body.JobID)
+		reply(err == nil, nil, err)
+	case "pause-all":
+		paused, err := s.app.PauseAllSyncJobs(r.Context())
+		reply(err == nil, &paused, err)
+	default:
+		reply(false, nil, fmt.Errorf("这个菜单操作不对，请更新 ZyDrive 后重试"))
+	}
+}
+
+// handleShellEvent accepts {"name":"zydrive:exit-request"}
+// from the shell and rebroadcasts it to SSE subscribers
+// (the page). An optional "payload" (any JSON value) is
+// forwarded as the event data verbatim — the menu bar's
+// zydrive:menu-action routing rides this; without a
+// payload the data stays {} exactly as before, so
+// exit-request does not regress.
 func (s *Server) handleShellEvent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var body struct {
-		Name string `json:"name"`
+		Name    string          `json:"name"`
+		Payload json.RawMessage `json:"payload"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	s.BroadcastShellEvent(body.Name)
+	if len(body.Payload) > 0 {
+		s.BroadcastShellEventPayload(body.Name, body.Payload)
+	} else {
+		s.BroadcastShellEvent(body.Name)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

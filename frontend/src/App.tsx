@@ -25,6 +25,7 @@ import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
 import { decideMountSelection } from './lib/mountRestore'
+import { parseMenuAction } from './lib/menuAction'
 import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
 import FileBrowser, { type SearchTarget } from './components/FileBrowser'
@@ -417,9 +418,14 @@ export default function App() {
     }
   }, [])
 
+  // Mirror for the menu-action handler (transfers action reads
+  // the queue without re-subscribing the listener per poll).
+  const transfersRef = useRef<Transfer[]>([])
   const loadTransfers = useCallback(async () => {
     try {
-      setTransfers(await api.transfers())
+      const list = await api.transfers()
+      transfersRef.current = list
+      setTransfers(list)
     } catch {
       // Dock polling is best-effort; a failed poll keeps old data.
     }
@@ -688,8 +694,24 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsSection | null>(null)
   const openSettingsTab = useCallback((tab: SettingsSection) => {
     setSettingsTab(tab)
+    // Same as navigate(): the expanded player page is a
+    // browse-page view — without this, opening Settings from
+    // the menu bar while it is up would change the page under
+    // it and show nothing.
+    setPlayerPageOpen(false)
     setPage('settings')
   }, [])
+
+  // Menu-bar requests that land inside a page (menu-bar full
+  // batch): a sync job to select on the sync page, the transfer
+  // dock to expand, the 图床 history to scroll to. Nonces, not
+  // booleans, so asking twice in a row re-fires; the sync focus
+  // is consumed (cleared) by the page once resolved.
+  const [syncFocusJob, setSyncFocusJob] = useState<{ jobId: string; nonce: number } | null>(null)
+  const consumeSyncFocusJob = useCallback(() => setSyncFocusJob(null), [])
+  const [transferOpenNonce, setTransferOpenNonce] = useState(0)
+  const [imageHostRecordsNonce, setImageHostRecordsNonce] = useState(0)
+  const consumeImageHostRecords = useCallback(() => setImageHostRecordsNonce(0), [])
 
   // v0.53.0：导航快捷键——⌘/Ctrl+K 开命令面板，⌘/Ctrl+1/2/3
   // 切文件浏览 / 同步任务 / 分享（Sidebar 导航的 title 里
@@ -853,10 +875,96 @@ export default function App() {
     setSettings((prev) => (prev ? { ...prev, language: next } : prev))
   }
 
-  const openReauth = (m: Mount) => {
+  const openReauth = useCallback((m: Mount) => {
     setReauthMount(m)
     setShowAddMount(true)
-  }
+  }, [])
+
+  // Menu-bar actions (menu-bar full batch): the shell routes
+  // menu clicks through the core, which broadcasts
+  // "zydrive:menu-action" with { action, mountId?, jobId? }
+  // (lib/menuAction.ts is the contract). Same dual channel as
+  // exit-request above: the mygo event, plus a same-named DOM
+  // event as fallback. If both channels deliver one click, the
+  // second copy inside 500ms is dropped — navigation is
+  // idempotent anyway, but the Toasts (empty queue, unknown
+  // mount) must not double. Unknown actions are ignored so a
+  // newer shell menu never breaks an older frontend.
+  const lastMenuActionRef = useRef<{ key: string; at: number }>({ key: '', at: 0 })
+  useEffect(() => {
+    const handle = (raw: unknown) => {
+      const payload = parseMenuAction(raw)
+      if (!payload) return
+      const key = `${payload.action}|${payload.mountId ?? ''}|${payload.jobId ?? ''}`
+      const now = Date.now()
+      if (lastMenuActionRef.current.key === key && now - lastMenuActionRef.current.at < 500) return
+      lastMenuActionRef.current = { key, at: now }
+      switch (payload.action) {
+        case 'search':
+          setShowPalette(true)
+          break
+        case 'gallery':
+          navigate('gallery')
+          break
+        case 'recents':
+          navigate('recents')
+          break
+        case 'shares':
+          navigate('shares')
+          break
+        case 'settings':
+          navigate('settings')
+          break
+        case 'settings-mount':
+          openSettingsTab('mount')
+          break
+        case 'settings-about':
+          // 检查更新 lives in the about section.
+          openSettingsTab('about')
+          break
+        case 'sync':
+          navigate('sync')
+          break
+        case 'sync-job':
+          if (payload.jobId) setSyncFocusJob({ jobId: payload.jobId, nonce: now })
+          navigate('sync')
+          break
+        case 'imagehost':
+          navigate('imagehost')
+          break
+        case 'imagehost-records':
+          setImageHostRecordsNonce((n) => n + 1)
+          navigate('imagehost')
+          break
+        case 'transfers':
+          setTransferOpenNonce((n) => n + 1)
+          if (transfersRef.current.length === 0) {
+            pushToast('现在还没有传输记录，上传、下载或同步开始后会出现在这里。')
+          }
+          break
+        case 'reauth': {
+          const m = payload.mountId ? mountsRef.current.find((x) => x.id === payload.mountId) : undefined
+          if (m) openReauth(m)
+          else pushToast('没找到要重新授权的网盘，可能已经被移除了。', 'error')
+          break
+        }
+        default:
+          console.warn('[menu-action] unknown action ignored:', payload.action)
+      }
+    }
+    let off: (() => void) | undefined
+    try {
+      off = mygoEvent<unknown>('zydrive:menu-action').on(handle)
+    } catch {
+      // 不在桌面窗口里（开发壳 / 纯浏览器）：没有这个事件源。
+    }
+    const onDom = (e: Event) => handle((e as CustomEvent).detail)
+    window.addEventListener('zydrive:menu-action', onDom)
+    return () => {
+      off?.()
+      window.removeEventListener('zydrive:menu-action', onDom)
+    }
+  }, [navigate, openSettingsTab, openReauth, pushToast])
 
   return (
     <div className="app-shell">
@@ -1006,7 +1114,14 @@ export default function App() {
             )}
             {page === 'sync' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <SyncJobsPage mounts={mounts} agents={agents} onRan={() => void loadTransfers()} onToast={pushToast} />
+                <SyncJobsPage
+                  mounts={mounts}
+                  agents={agents}
+                  onRan={() => void loadTransfers()}
+                  onToast={pushToast}
+                  focusJob={syncFocusJob}
+                  onFocusJobConsumed={consumeSyncFocusJob}
+                />
               </div>
             )}
             {page === 'agents' && (
@@ -1057,7 +1172,7 @@ export default function App() {
             )}
             {page === 'imagehost' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <ImageHostPage mounts={mounts} onToast={pushToast} />
+                <ImageHostPage mounts={mounts} onToast={pushToast} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
               </div>
             )}
             {page === 'settings' && (
@@ -1097,7 +1212,7 @@ export default function App() {
         </main>
       </div>
 
-      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} onGoToSyncJobs={() => navigate('sync')} />
+      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} onGoToSyncJobs={() => navigate('sync')} openNonce={transferOpenNonce} />
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
 

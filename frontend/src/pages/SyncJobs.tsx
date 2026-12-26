@@ -36,6 +36,8 @@ export default function SyncJobsPage({
   agents,
   onRan,
   onToast,
+  focusJob,
+  onFocusJobConsumed,
 }: {
   mounts: Mount[]
   agents: Agent[]
@@ -43,6 +45,12 @@ export default function SyncJobsPage({
   // v0.31.0：通知类消息走右上角 Toast（本页的 info 与编辑器
   // 的 doneMsg 都改走这里；App 传 pushToast）。
   onToast?: (message: string, tone?: 'ok' | 'error') => void
+  // Menu-bar "sync-job" (menu-bar full batch): select + scroll
+  // to this job once the list is in. The nonce distinguishes
+  // repeat requests for the same job; the page reports back
+  // through onFocusJobConsumed once resolved either way.
+  focusJob?: { jobId: string; nonce: number } | null
+  onFocusJobConsumed?: () => void
 }) {
   const [jobs, setJobs] = useState<SyncJob[]>([])
   const [loading, setLoading] = useState(true)
@@ -375,6 +383,31 @@ export default function SyncJobsPage({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobs, selectedJobId])
+
+  // Menu-bar focus request: wait for the first list load (a job
+  // missing from an empty, still-loading list is not "deleted"),
+  // then select + highlight + scroll like afterSaved does. A job
+  // that truly is gone gets one human Toast, no internal ID. A
+  // failed list load already shows its error box — consume
+  // silently instead of blaming the job.
+  const consumedFocusNonceRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (!focusJob || loading) return
+    if (consumedFocusNonceRef.current === focusJob.nonce) return
+    consumedFocusNonceRef.current = focusJob.nonce
+    const job = jobs.find((j) => j.id === focusJob.jobId)
+    if (job) {
+      setSelectedJobId(job.id)
+      setHighlightId(job.id)
+      void loadRuns(job.id)
+      setTimeout(() => {
+        highlightRef.current[job.id]?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }, 100)
+    } else if (!error) {
+      onToast?.('这个同步任务找不到了，可能已经被删除。', 'error')
+    }
+    onFocusJobConsumed?.()
+  }, [focusJob, jobs, loading, error, loadRuns, onToast, onFocusJobConsumed])
 
   // Quiet reload for job.done / job.failed events (v0.22.0):
   // same listing, no page skeleton — a background completion

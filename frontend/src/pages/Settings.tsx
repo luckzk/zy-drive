@@ -564,6 +564,13 @@ export default function SettingsPage({
         // v0.62.0 (M2): ReplayGain — an old backend that omits
         // it reads as "track", the shipped default.
         playerReplayGain: s.playerReplayGain ?? 'track',
+        // Menu-bar batch: the 图床 target lives in Settings now.
+        // saveFields spreads this loaded snapshot, so carrying
+        // the fields here (with empty defaults for a backend
+        // that omits them) is what keeps a Settings save from
+        // clearing the remembered target.
+        imageHostMountId: s.imageHostMountId ?? '',
+        imageHostFolders: s.imageHostFolders ?? {},
       }
       savedRef.current = loaded
       setSaved(loaded)

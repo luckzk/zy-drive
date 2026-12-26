@@ -51,6 +51,21 @@ import (
 // the running sync/transfer counts itself via GetExitSummary.
 var exitRequestEvent = mygo.NewEvent[struct{}]("zydrive:exit-request")
 
+// menuActionEvent routes a tray-menu shortcut to a page:
+// the frontend subscribes with
+// mygoEvent('zydrive:menu-action') and switches on
+// payload.action ("search" / "gallery" / "recents" /
+// "shares" / "imagehost-records" / "settings") — the same event
+// name and payload shape the Swift shell sends through
+// coreserver's shell-event payload forwarding, so the
+// page has one routing table for both shells. Declared
+// once here — NewEvent panics on a duplicate name.
+type menuActionPayload struct {
+	Action string `json:"action"`
+}
+
+var menuActionEvent = mygo.NewEvent[menuActionPayload]("zydrive:menu-action")
+
 // appEvent forwards the in-process EventBus to the frontend
 // (v0.22.0): one multiplexed mygo event carrying app.Event —
 // the bus itself is single-channel and Type-discriminated, so one
@@ -273,6 +288,38 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 				log.Printf("desktop: dock icon: %v", err)
 			}
 		}
+		// Tray menu (menu-bar full version, mygo rollback
+		// route): static shortcuts only. mygo v0.10.0 has
+		// no menu-will-open callback — Tray.OnClick fires
+		// only when NO menu is attached, and while
+		// Tray.SetMenu can replace the menu, nothing tells
+		// us the menu is about to open, so the live status
+		// zone (running jobs, speeds, expired drives,
+		// recent 图床 links) cannot be pulled fresh at
+		// open time here; rebuilding on a timer would poll
+		// every Agent forever and could swap the menu
+		// under the user's cursor. Clipboard image upload
+		// is likewise not wired on this route (no result
+		// feedback channel from a tray click). Both live
+		// in the Swift shell's menu, fed by
+		// /api/menu-status. What syncs here: the same
+		// page shortcuts, routed through the same
+		// zydrive:menu-action payload the Swift shell
+		// sends, plus 显示主窗口 / 退出 as before.
+		emitMenuAction := func(action string) {
+			mygo.App.Show()
+			if mainWin == nil || mainWin.IsDestroyed() {
+				return
+			}
+			if err := menuActionEvent.Emit(mainWin, menuActionPayload{Action: action}); err != nil {
+				log.Printf("desktop: menu-action %s: %v", action, err)
+			}
+		}
+		shortcut := func(label, action string) *mygo.MenuItem {
+			return &mygo.MenuItem{Label: label, Click: func(*mygo.MenuItem, *mygo.Window) {
+				emitMenuAction(action)
+			}}
+		}
 		if _, err := mygo.NewTray(mygo.TrayOptions{
 			ID:   "zy-drive",
 			Icon: trayPNG,
@@ -283,6 +330,14 @@ func runMygo(application *app.App, frontendDir string, generate bool) error {
 			ToolTip: "ZyDrive",
 			Menu: mygo.NewMenu([]*mygo.MenuItem{
 				{Label: "显示主窗口", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Show() }},
+				mygo.Separator(),
+				shortcut("搜索", "search"),
+				shortcut("画廊", "gallery"),
+				shortcut("最近文件", "recents"),
+				shortcut("分享", "shares"),
+				shortcut("图床记录", "imagehost-records"),
+				mygo.Separator(),
+				shortcut("设置", "settings"),
 				mygo.Separator(),
 				{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 			}),
