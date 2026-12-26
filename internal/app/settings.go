@@ -75,6 +75,10 @@ type Settings struct {
 	// 256 / 512 / 1024 / 2048, default 512. Stored as
 	// "gallery.thumb_cache_limit_mb".
 	GalleryThumbCacheLimitMB int `json:"galleryThumbCacheLimitMB"`
+	// GalleryShowVideos is the gallery toolbar's 展示视频
+	// switch: off leaves only photos in the stream (counts
+	// follow). Default on. Stored as "gallery.show_videos".
+	GalleryShowVideos bool `json:"galleryShowVideos"`
 	// Cross-mount live search (Settings → 搜索， v0.21.0,
 	// roadmap §21): the master switch for live (server-side)
 	// search across mounts. Off means every mount searches
@@ -128,6 +132,7 @@ func DefaultSettings() Settings {
 		PreviewCacheLimitMB:      previewCacheLimitDefaultMB,
 		PreviewCacheClearOnExit:  false,
 		GalleryThumbCacheLimitMB: galleryThumbDefaultLimitMB,
+		GalleryShowVideos:        true,
 		SearchCrossMountLive:     true,
 		MpvPath:                  "",
 		PlayerBuiltinOSC:         false,
@@ -231,6 +236,9 @@ func (a *App) GetSettings() (Settings, error) {
 				s.GalleryThumbCacheLimitMB = n
 			}
 		}
+	}
+	if v, ok := a.getSetting("gallery.show_videos"); ok {
+		s.GalleryShowVideos = v == "1"
 	}
 	if v, ok := a.getSetting("search.cross_mount_live"); ok {
 		s.SearchCrossMountLive = v == "1"
@@ -384,6 +392,12 @@ func (a *App) SaveSettings(s Settings) error {
 		"proxy.socks5":                 s.ProxySOCKS5,
 		"preview.cache_limit_mb":       strconv.Itoa(s.PreviewCacheLimitMB),
 		"gallery.thumb_cache_limit_mb": strconv.Itoa(s.GalleryThumbCacheLimitMB),
+		"gallery.show_videos": func() string {
+			if s.GalleryShowVideos {
+				return "1"
+			}
+			return "0"
+		}(),
 		"preview.cache_clear_on_exit": func() string {
 			if s.PreviewCacheClearOnExit {
 				return "1"

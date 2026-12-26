@@ -19,12 +19,18 @@ import (
 
 // GallerySource is one picked gallery source as stored.
 type GallerySource struct {
-	ID         string
-	MountID    string
-	Ref        string // driver ref of the folder; "" = mount root (whole drive)
-	Path       string // display path, "/" for the whole drive
-	Enabled    bool
-	ItemCount  int
+	ID        string
+	MountID   string
+	Ref       string // driver ref of the folder; "" = mount root (whole drive)
+	Path      string // display path, "/" for the whole drive
+	Enabled   bool
+	ItemCount int
+	// ImageCount/VideoCount split ItemCount by kind (filled by
+	// ListGallerySources; the gallery's 展示视频 switch counts
+	// the stream with the same split so header/chips/source
+	// cards never disagree).
+	ImageCount int
+	VideoCount int
 	LastScanAt time.Time // zero = never scanned
 	CreatedAt  time.Time
 }
@@ -138,7 +144,35 @@ func (db *DB) ListGallerySources() ([]GallerySource, error) {
 		}
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Split counts by kind in one grouped query.
+	krows, err := db.SQL.Query(`SELECT source_id, kind, COUNT(*)
+		FROM gallery_items GROUP BY source_id, kind`)
+	if err != nil {
+		return nil, fmt.Errorf("cache: gallery kind counts: %w", err)
+	}
+	defer krows.Close()
+	byID := map[string]*GallerySource{}
+	for i := range out {
+		byID[out[i].ID] = &out[i]
+	}
+	for krows.Next() {
+		var id, kind string
+		var n int
+		if err := krows.Scan(&id, &kind, &n); err != nil {
+			return nil, fmt.Errorf("cache: gallery kind counts: %w", err)
+		}
+		if s, ok := byID[id]; ok {
+			if kind == "video" {
+				s.VideoCount = n
+			} else {
+				s.ImageCount = n
+			}
+		}
+	}
+	return out, krows.Err()
 }
 
 // SetGallerySourceEnabled flips the show/hide switch. Hiding a
@@ -342,9 +376,12 @@ func deleteGallerySourcesByMountTx(tx *sql.Tx, mountID string) error {
 // Items whose mount row is gone never enter the stream (a
 // drive deleted before the by-mount cleanup existed): the
 // JOIN on mounts is the guard, so totals stay exact.
-func (db *DB) ListGalleryItems(sourceID string, limit, offset int) ([]GalleryItem, int, error) {
+func (db *DB) ListGalleryItems(sourceID string, limit, offset int, includeVideos bool) ([]GalleryItem, int, error) {
 	where := `s.enabled = 1`
 	args := []any{}
+	if !includeVideos {
+		where += ` AND i.kind != 'video'`
+	}
 	if sourceID != "" {
 		where += ` AND i.source_id = ?`
 		args = append(args, sourceID)

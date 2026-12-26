@@ -13,6 +13,8 @@ export interface GallerySourceLike {
   path: string
   enabled: boolean
   itemCount: number
+  imageCount?: number
+  videoCount?: number
   thumbMode: GalleryThumbMode
 }
 
@@ -40,7 +42,7 @@ export function sourceLabel(source: Pick<GallerySourceLike, 'mountName' | 'path'
 export function monthLabel(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return '未知时间'
-  return `${d.getFullYear()}年${d.getMonth() + 1}月`
+  return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月`
 }
 
 export interface MonthGroup<T> {
@@ -61,17 +63,40 @@ export function groupByMonth<T extends GalleryItemLike>(items: T[]): MonthGroup<
   return groups
 }
 
+/** Count a source contributes to the stream under the
+ * 展示视频 switch: videos hidden = photos only. Falls back to
+ * itemCount when the split is unknown (old payloads). */
+export function streamCount(source: GallerySourceLike, showVideos: boolean): number {
+  if (showVideos) return source.itemCount
+  return source.imageCount ?? Math.max(0, source.itemCount - (source.videoCount ?? 0))
+}
+
 /** Filter chips: 全部 + one per enabled source. A disabled
- * source never appears (its items are not in the stream). */
+ * source never appears (its items are not in the stream).
+ * Counts follow the 展示视频 switch, same as the stream. */
 export function filterChips(
   sources: GallerySourceLike[],
+  showVideos = true,
 ): { id: string; label: string; count: number }[] {
   const enabled = sources.filter((s) => s.enabled)
-  const total = enabled.reduce((n, s) => n + s.itemCount, 0)
+  const total = enabled.reduce((n, s) => n + streamCount(s, showVideos), 0)
   return [
     { id: '', label: '全部', count: total },
-    ...enabled.map((s) => ({ id: s.id, label: sourceLabel(s), count: s.itemCount })),
+    ...enabled.map((s) => ({ id: s.id, label: sourceLabel(s), count: streamCount(s, showVideos) })),
   ]
+}
+
+/** Stable per-source colour (design mockup chips/cards carry a
+ * source dot): hashed from the source id into a fixed palette,
+ * so a source keeps its colour across sessions and surfaces. */
+const SOURCE_COLORS = [
+  '#22a35a', '#2f7fd0', '#e08a1e', '#c2507a',
+  '#7a5fd0', '#1f9e9a', '#d05a3a', '#5a7d2a',
+]
+export function sourceColor(sourceId: string): string {
+  let h = 0
+  for (let i = 0; i < sourceId.length; i++) h = (h * 31 + sourceId.charCodeAt(i)) >>> 0
+  return SOURCE_COLORS[h % SOURCE_COLORS.length]
 }
 
 /** Which empty state the page shows, or null when there is

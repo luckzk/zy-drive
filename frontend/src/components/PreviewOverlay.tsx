@@ -95,6 +95,7 @@ export default function PreviewOverlay({
   onToast,
   onOpenMpvGuide,
   onPlayerStarted,
+  topbarExtra,
 }: {
   mount: Mount
   /** Gallery cross-drive stream: per-file mount, parallel to
@@ -114,6 +115,9 @@ export default function PreviewOverlay({
   /** v0.60.0: called after a successful player start so App
       pulls PlayerState at once (Now Playing strip). */
   onPlayerStarted?: () => void
+  /** Gallery: source pill + thumbnail-mode pill beside the
+      title (design mockup top bar). Absent elsewhere. */
+  topbarExtra?: React.ReactNode
 }) {
   const node = files[index]
   // The current file's own mount (gallery streams mix drives;
@@ -438,6 +442,7 @@ export default function PreviewOverlay({
         <span className="preview-title" title={node.name}>
           {node.name}
         </span>
+        {topbarExtra}
         <button type="button" className="preview-icon-btn" aria-label="下载" title="下载 (d)" disabled={busy} onClick={() => void handleDownload()}>
           <IconDownloadLine size={18} />
         </button>

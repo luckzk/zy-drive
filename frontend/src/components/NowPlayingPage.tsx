@@ -654,7 +654,7 @@ export default function NowPlayingPage({
           )}
           {(state.audioDevices?.length ?? 0) > 0 && (
             <div className="music-dev-row">
-              <div style={{ position: 'relative' }}>
+              <div style={{ position: 'relative', width: 'fit-content', maxWidth: '100%' }}>
                 <button
                   type="button"
                   className="music-dev-btn"

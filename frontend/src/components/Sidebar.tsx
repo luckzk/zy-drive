@@ -21,7 +21,7 @@ import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
 import { HelpTip } from './AddMountDialog'
-import { mountStatusLabel, providerLabel } from '../lib/format'
+import { formatSize, mountStatusLabel, providerLabel } from '../lib/format'
 import type { VaultInfo } from '../lib/vault'
 import QuotaBar from './QuotaBar'
 import VaultSection from './VaultSection'
@@ -1190,6 +1190,8 @@ export default function Sidebar({
       {/* v0.55.0：整卡点开跳到设置 → Agent 节（与“管理 Agent”
           按钮同一目的地）；之前只去设置页顶，用户要点两次才到
           Agent 节。“管理 Agent”按钮保留，同一动作。 */}
+      {page === 'gallery' && <GalleryCacheCard onToast={onToast} />}
+
       <div className="card agent-card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}>
         <div style={{ fontSize: 13, fontWeight: 400 }}>Agent</div>
         {agentStatus ? (
@@ -1629,6 +1631,76 @@ function NewGroupDialog({
             确定
           </button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+// GalleryCacheCard — 设计稿侧栏底部缩略图缓存卡（仅画廊页）：
+// 真实占用/上限 + 进度条 + 清理（带确认）；设置 → 缓存的
+// 上限与按来源明细保留，这里只是速览入口。
+function GalleryCacheCard({
+  onToast,
+}: {
+  onToast?: (message: string, tone?: 'ok' | 'error') => void
+}) {
+  const [info, setInfo] = useState<{ sizeBytes: number; limitMB: number } | null>(null)
+  const [confirming, setConfirming] = useState(false)
+  const [clearing, setClearing] = useState(false)
+  const load = () => {
+    api.galleryThumbCacheInfo().then(setInfo).catch(() => setInfo(null))
+  }
+  useEffect(() => {
+    load()
+    const timer = setInterval(load, 20000)
+    return () => clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  if (!info) return null
+  const limitBytes = info.limitMB * 1024 * 1024
+  const pct = limitBytes > 0 ? Math.min(100, (info.sizeBytes / limitBytes) * 100) : 0
+  const clear = async () => {
+    setClearing(true)
+    try {
+      setInfo(await api.clearGalleryThumbCache())
+      onToast?.('画廊缩略图缓存已清理，打开画廊时会重新生成。')
+      setConfirming(false)
+    } catch (e) {
+      onToast?.(friendlyError(e), 'error')
+    } finally {
+      setClearing(false)
+    }
+  }
+  return (
+    <div className="gallery-cache-card">
+      <div className="gallery-cache-head">
+        <span>缩略图缓存</span>
+        {confirming ? (
+          <span style={{ display: 'inline-flex', gap: 6 }}>
+            <button className="gallery-cache-clear" disabled={clearing} onClick={() => void clear()}>
+              {clearing ? '清理中…' : '确认清理'}
+            </button>
+            <button className="gallery-cache-clear" disabled={clearing} onClick={() => setConfirming(false)}>
+              取消
+            </button>
+          </span>
+        ) : (
+          <button
+            className="gallery-cache-clear"
+            disabled={info.sizeBytes === 0}
+            onClick={() => setConfirming(true)}
+          >
+            清理
+          </button>
+        )}
+      </div>
+      <div className="gallery-cache-bar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
+        <div className="gallery-cache-bar-fill" style={{ width: `${pct}%` }} />
+      </div>
+      <div className="gallery-cache-meta">
+        已用 {formatSize(info.sizeBytes)} / 上限 {formatSize(limitBytes)}
+        <br />
+        超限自动淘汰最久未看的
       </div>
     </div>
   )

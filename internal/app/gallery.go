@@ -76,6 +76,8 @@ type GallerySource struct {
 	Path       string           `json:"path"`
 	Enabled    bool             `json:"enabled"`
 	ItemCount  int              `json:"itemCount"`
+	ImageCount int              `json:"imageCount"`
+	VideoCount int              `json:"videoCount"`
 	ThumbMode  GalleryThumbMode `json:"thumbMode"`
 	Scanning   bool             `json:"scanning"`
 	LastScanAt string           `json:"lastScanAt,omitempty"` // RFC3339, "" = never
@@ -177,6 +179,7 @@ func (a *App) gallerySourceView(r cache.GallerySource) GallerySource {
 	v := GallerySource{
 		ID: r.ID, MountID: r.MountID, Ref: r.Ref, Path: r.Path,
 		Enabled: r.Enabled, ItemCount: r.ItemCount,
+		ImageCount: r.ImageCount, VideoCount: r.VideoCount,
 		Scanning: a.galleryScans().isRunning(r.ID),
 	}
 	if !r.LastScanAt.IsZero() {
@@ -290,8 +293,9 @@ func (a *App) SetGallerySourceEnabled(id string, enabled bool) error {
 }
 
 // RescanGallerySource starts a background incremental rescan
-// of one source (id) or every source (id == ""). Sources
-// already scanning are skipped.
+// of one source (id) or every enabled source (id == "", the
+// gallery header's global 重新扫描）. Sources already scanning
+// are skipped.
 func (a *App) RescanGallerySource(id string) error {
 	rows, err := a.DB.ListGallerySources()
 	if err != nil {
@@ -300,6 +304,9 @@ func (a *App) RescanGallerySource(id string) error {
 	started := 0
 	for _, r := range rows {
 		if id != "" && r.ID != id {
+			continue
+		}
+		if id == "" && !r.Enabled {
 			continue
 		}
 		if a.startGalleryScan(r) {
@@ -316,8 +323,10 @@ func (a *App) RescanGallerySource(id string) error {
 
 // ListGalleryItems returns one page of the stream (enabled
 // sources, newest first). sourceID "" = all enabled sources.
-func (a *App) ListGalleryItems(sourceID string, limit, offset int) (*GalleryItemsPage, error) {
-	rows, total, err := a.DB.ListGalleryItems(sourceID, limit, offset)
+// includeVideos=false is the gallery's 展示视频 switch off:
+// videos leave the stream and the total together.
+func (a *App) ListGalleryItems(sourceID string, limit, offset int, includeVideos bool) (*GalleryItemsPage, error) {
+	rows, total, err := a.DB.ListGalleryItems(sourceID, limit, offset, includeVideos)
 	if err != nil {
 		log.Printf("gallery: list items: %v", err)
 		return nil, fmt.Errorf("app: 读取画廊失败，请重试")

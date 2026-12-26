@@ -1,6 +1,6 @@
 # Contributing（贡献指南）
 
-欢迎提 Issue 与 PR。提 PR 之前请先读 `docs/architecture.md` 与 README 里的
+欢迎提 Issue 与 PR。提 PR 之前请先读 `docs/architecture.md`、`docs/ui-conventions.md`（按钮宽度按场景定、照设计稿逐项对）与 README 里的
 “已定决策”和“依赖规则”，保持与现有架构一致。
 
 ## 协议条款（提交 PR 即表示同意）

@@ -95,7 +95,7 @@ func TestGallerySourceLifecycle(t *testing.T) {
 	srcID := sources[0].ID
 	waitGalleryCount(t, a, srcID, 3)
 
-	page, err := a.ListGalleryItems("", 100, 0)
+	page, err := a.ListGalleryItems("", 100, 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestGallerySourceLifecycle(t *testing.T) {
 	if err := a.SetGallerySourceEnabled(srcID, false); err != nil {
 		t.Fatal(err)
 	}
-	if page, _ := a.ListGalleryItems("", 100, 0); page.Total != 0 {
+	if page, _ := a.ListGalleryItems("", 100, 0, true); page.Total != 0 {
 		t.Fatalf("disabled stream total = %d", page.Total)
 	}
 	if err := a.SetGallerySourceEnabled(srcID, true); err != nil {
@@ -144,7 +144,7 @@ func TestGallerySourceLifecycle(t *testing.T) {
 	}
 	a.runGalleryScan(row)
 	waitGalleryCount(t, a, srcID, 3) // a.jpg, c.jpg, clip.mp4
-	page, _ = a.ListGalleryItems("", 100, 0)
+	page, _ = a.ListGalleryItems("", 100, 0, true)
 	for _, it := range page.Items {
 		if it.Name == "b.jpg" {
 			t.Fatal("deleted folder item still indexed")
@@ -463,7 +463,7 @@ func TestGalleryRescan189RootFiles(t *testing.T) {
 	if n, _ := a.DB.GalleryItemCount(srcID); n != 2 {
 		t.Fatalf("after rescan count = %d, want 2 (index wiped?)", n)
 	}
-	page, err := a.ListGalleryItems("", 100, 0)
+	page, err := a.ListGalleryItems("", 100, 0, true)
 	if err != nil || page.Total != 2 {
 		t.Fatalf("stream = %+v err=%v", page, err)
 	}
@@ -507,7 +507,7 @@ func TestGalleryDriveRename(t *testing.T) {
 		{Ref: "f2", Path: "/旅行/b.jpg", Name: "b.jpg", Size: 10, ModTime: mt},
 	}
 	galleryRescan(t, a, srcID)
-	page, err := a.ListGalleryItems("", 100, 0)
+	page, err := a.ListGalleryItems("", 100, 0, true)
 	if err != nil || page.Total != 2 {
 		t.Fatalf("after rename stream = %+v err=%v", page, err)
 	}
@@ -575,7 +575,7 @@ func TestGalleryMountDeleted(t *testing.T) {
 	if list, _ := a.ListGallerySources(); len(list) != 0 {
 		t.Fatalf("sources after mount delete = %d", len(list))
 	}
-	if page, _ := a.ListGalleryItems("", 100, 0); page.Total != 0 {
+	if page, _ := a.ListGalleryItems("", 100, 0, true); page.Total != 0 {
 		t.Fatalf("stream after mount delete = %d", page.Total)
 	}
 }
@@ -759,5 +759,47 @@ func TestGalleryFreshnessAndInvalidation(t *testing.T) {
 	a.galleryScans().done(srcID)
 	if p.lists != lists {
 		t.Fatal("duplicate scan started while one running")
+	}
+}
+
+// TestGalleryShowVideosFilter: the 展示视频 switch off drops
+// videos from stream + total together, and source counts split
+// image/video so header/chips/cards agree.
+func TestGalleryShowVideosFilter(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	dir := t.TempDir()
+	writeTestJPEG(t, filepath.Join(dir, "a.jpg"), 64, 48)
+	if err := os.WriteFile(filepath.Join(dir, "clip.mp4"), []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := newTestApp(t)
+	m := galleryTestMount(t, a, dir)
+	sources, err := a.AddGallerySources([]GallerySourceInput{{MountID: m.ID, Path: "/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitGalleryCount(t, a, sources[0].ID, 2)
+
+	list, err := a.ListGallerySources()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("sources = %+v err=%v", list, err)
+	}
+	if list[0].ItemCount != 2 || list[0].ImageCount != 1 || list[0].VideoCount != 1 {
+		t.Fatalf("counts = total %d image %d video %d", list[0].ItemCount, list[0].ImageCount, list[0].VideoCount)
+	}
+	if page, _ := a.ListGalleryItems("", 100, 0, false); page.Total != 1 || len(page.Items) != 1 || page.Items[0].Kind != "image" {
+		t.Fatalf("videos-off page = %+v", page)
+	}
+	// Setting round-trips, default on.
+	st, err := a.GetSettings()
+	if err != nil || !st.GalleryShowVideos {
+		t.Fatalf("default showVideos = %v err=%v", st.GalleryShowVideos, err)
+	}
+	st.GalleryShowVideos = false
+	if err := a.SaveSettings(st); err != nil {
+		t.Fatal(err)
+	}
+	if st2, _ := a.GetSettings(); st2.GalleryShowVideos {
+		t.Fatal("showVideos did not persist off")
 	}
 }

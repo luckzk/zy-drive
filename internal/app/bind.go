@@ -1460,8 +1460,8 @@ func (s *DesktopService) MaybeRefreshGallerySources() error {
 
 // ListGalleryItems returns one page of the gallery stream
 // (enabled sources, newest first).
-func (s *DesktopService) ListGalleryItems(sourceID string, limit, offset int) (*GalleryItemsPage, error) {
-	return s.app.ListGalleryItems(sourceID, limit, offset)
+func (s *DesktopService) ListGalleryItems(sourceID string, limit, offset int, includeVideos bool) (*GalleryItemsPage, error) {
+	return s.app.ListGalleryItems(sourceID, limit, offset, includeVideos)
 }
 
 // GalleryThumbnail answers one card's thumbnail through the

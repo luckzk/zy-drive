@@ -12,7 +12,9 @@ import {
   monthLabel,
   parentRefOf,
   placeholderLabel,
+  sourceColor,
   sourceLabel,
+  streamCount,
   thumbModeLabel,
   createThumbQueue,
 } from '../src/lib/gallery.ts'
@@ -38,11 +40,11 @@ test('month grouping preserves order and buckets invalid times', () => {
   ]
   const groups = groupByMonth(items)
   assert.deepEqual(groups.map((g) => [g.label, g.items.length]), [
-    ['2026年12月', 2],
-    ['2026年11月', 1],
+    ['2026 年 12 月', 2],
+    ['2026 年 11 月', 1],
     ['未知时间', 1],
   ])
-  assert.equal(monthLabel('2026-01-05T00:00:00'), '2026年1月')
+  assert.equal(monthLabel('2026-01-05T00:00:00'), '2026 年 1 月')
 })
 
 test('filter chips: 全部 sums enabled only, disabled sources hidden', () => {
@@ -114,4 +116,14 @@ test('thumb queue caps concurrency and cancels queued tasks', async () => {
   gates.shift()() // finish d
   assert.equal(await d.promise, 'd')
   assert.equal(peak, 2)
+})
+
+test('video switch counts: stream/chips drop videos, source colour stable', () => {
+  const a = src({ id: 'a', itemCount: 10, imageCount: 7, videoCount: 3 })
+  const b = src({ id: 'b', mountName: 'R2', itemCount: 5, imageCount: 5, videoCount: 0 })
+  assert.equal(streamCount(a, true), 10)
+  assert.equal(streamCount(a, false), 7)
+  assert.deepEqual(filterChips([a, b], false).map((c) => c.count), [12, 7, 5])
+  assert.equal(sourceColor('gal-abc'), sourceColor('gal-abc'))
+  assert.match(sourceColor('gal-abc'), /^#[0-9a-f]{6}$/)
 })

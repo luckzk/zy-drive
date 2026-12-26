@@ -17,7 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ExternalPlayer, GalleryItem, GallerySource, GalleryThumbResult, Mount, Node } from '../mygo'
 import { events } from '../mygo'
 import { api, friendlyError } from '../api/client'
-import { formatDurationSecs, formatRelativeTime, formatSize, formatTime } from '../lib/format'
+import { formatDurationSecs, formatSize, formatTime, providerLabel } from '../lib/format'
 import {
   cardAspect,
   createThumbQueue,
@@ -27,6 +27,7 @@ import {
   groupByMonth,
   parentRefOf,
   placeholderLabel,
+  sourceColor,
   sourceLabel,
   thumbModeLabel,
   type GalleryLayout,
@@ -39,11 +40,10 @@ import { isVideoFileName } from '../lib/videoExt'
 import type { LocateTarget } from '../lib/locate'
 import ContextMenu, { type ContextMenuEntry } from '../components/ContextMenu'
 import PreviewOverlay from '../components/PreviewOverlay'
-import Segmented from '../components/Segmented'
 import UploadTargetDialog from '../components/UploadTargetDialog'
 import { InspectorBasicInfo, InspectorDetails } from '../components/InspectorInfo'
 import { Skeleton } from '../components/motion'
-import { BrandLogo, FileTypeIcon, IconChevronDown, IconPlay, IconTrash } from '../components/icons'
+import { BrandLogo, FileTypeIcon, IconChevronDown, IconClose, IconGrid, IconImageLine, IconPlay, IconRefresh } from '../components/icons'
 import type { ToastFn } from '../components/Toasts'
 
 const PAGE_SIZE = 300
@@ -85,6 +85,9 @@ export default function GalleryPage({
   const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('')
   const [layout, setLayout] = useState<GalleryLayout>('masonry')
+  // 展示视频 switch (persisted in settings, default on): off
+  // leaves only photos in the stream; counts follow.
+  const [showVideos, setShowVideos] = useState<boolean | null>(null)
   const [columns, setColumns] = useState(4)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -122,8 +125,8 @@ export default function GalleryPage({
     return rows
   }, [])
 
-  const loadItems = useCallback(async (sourceId: string, offset: number) => {
-    const page = await api.listGalleryItems(sourceId, PAGE_SIZE, offset)
+  const loadItems = useCallback(async (sourceId: string, offset: number, videos = true) => {
+    const page = await api.listGalleryItems(sourceId, PAGE_SIZE, offset, videos)
     setTotal(page.total)
     setItems((prev) => (offset === 0 ? page.items : [...prev, ...page.items]))
     return page
@@ -132,15 +135,17 @@ export default function GalleryPage({
   const reload = useCallback(async () => {
     setError(null)
     try {
+      const videos = showVideos ?? (await api.getSettings().then((st) => st.galleryShowVideos ?? true).catch(() => true))
+      if (showVideos === null) setShowVideos(videos)
       await loadSources()
-      await loadItems(filter, 0)
+      await loadItems(filter, 0, videos)
     } catch (e) {
       console.error('[gallery] load failed', e)
       setError(friendlyError(e))
     } finally {
       setLoading(false)
     }
-  }, [filter, loadItems, loadSources])
+  }, [filter, loadItems, loadSources, showVideos])
 
   useEffect(() => {
     setLoading(true)
@@ -163,14 +168,14 @@ export default function GalleryPage({
       off = events.zydriveAppEvent.on((ev) => {
         if (ev.type === 'gallery.scan-done' || ev.type === 'gallery.scan-failed') {
           void loadSources().catch(() => {})
-          void loadItems(filter, 0).catch(() => {})
+          void loadItems(filter, 0, showVideos ?? true).catch(() => {})
         }
       })
     } catch {
       // No event source outside the desktop window.
     }
     return () => off?.()
-  }, [filter, loadItems, loadSources])
+  }, [filter, loadItems, loadSources, showVideos])
 
   // External players + default setting, awaited before any
   // video-open decision (same discipline as the file list).
@@ -255,7 +260,7 @@ export default function GalleryPage({
     try {
       await api.setGallerySourceEnabled(source.id, !source.enabled)
       await loadSources()
-      await loadItems(filter, 0)
+      await loadItems(filter, 0, showVideos ?? true)
     } catch (e) {
       onToast(friendlyError(e), 'error')
     }
@@ -271,6 +276,45 @@ export default function GalleryPage({
     }
   }
 
+  const toggleShowVideos = async (next: boolean) => {
+    setShowVideos(next)
+    setChecked(new Set())
+    try {
+      const st = await api.getSettings()
+      await api.saveSettings({ ...st, galleryShowVideos: next })
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    }
+    await loadItems(filter, 0, next).catch(() => {})
+  }
+
+  const rescanAll = async () => {
+    const enabled = (sources ?? []).filter((s) => s.enabled)
+    if (enabled.length === 0) {
+      onToast('还没有显示中的来源，先添加来源或打开来源开关。')
+      return
+    }
+    try {
+      await api.rescanGallerySource('')
+      onToast('正在重新扫描全部来源…', 'loading')
+      await loadSources()
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    }
+  }
+
+  const enableAllSources = async () => {
+    try {
+      for (const s of sources ?? []) {
+        if (!s.enabled) await api.setGallerySourceEnabled(s.id, true)
+      }
+      await loadSources()
+      await loadItems(filter, 0, showVideos ?? true)
+    } catch (e) {
+      onToast(friendlyError(e), 'error')
+    }
+  }
+
   const confirmRemoveSource = async () => {
     if (!removeSource || busy) return
     setBusy(true)
@@ -280,7 +324,7 @@ export default function GalleryPage({
       setRemoveSource(null)
       if (filter === removeSource.id) setFilter('')
       await loadSources()
-      await loadItems(filter === removeSource.id ? '' : filter, 0)
+      await loadItems(filter === removeSource.id ? '' : filter, 0, showVideos ?? true)
     } catch (e) {
       onToast(friendlyError(e), 'error')
     } finally {
@@ -533,24 +577,55 @@ export default function GalleryPage({
     })
   }
 
-  const chips = useMemo(() => filterChips(sources ?? []), [sources])
+  const videosOn = showVideos ?? true
+  const chips = useMemo(() => filterChips(sources ?? [], videosOn), [sources, videosOn])
   const groups = useMemo(() => groupByMonth(items), [items])
   const emptyState = galleryEmptyState(sources ?? [], total, filter)
   const enabledCount = (sources ?? []).filter((s) => s.enabled).length
   const streamTotal = chips[0]?.count ?? 0
+  const scanLabel = (source: GallerySource) =>
+    source.scanning
+      ? '扫描中…'
+      : source.lastScanAt
+        ? `上次扫描 ${formatTime(source.lastScanAt)}`
+        : '还没扫描'
 
   return (
-    <div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4, flexWrap: 'wrap' }}>
-        <h1 style={{ margin: 0 }}>画廊</h1>
-        {sources && (
-          <span className="muted" style={{ fontSize: 13 }}>
-            共 {streamTotal} 张照片和视频 · {enabledCount} 个来源
-          </span>
-        )}
+    <div className="gallery-page">
+      <div className="gallery-head">
+        <div>
+          <h1 className="gallery-title">画廊</h1>
+          {sources && (
+            <div className="gallery-subtitle">
+              {sources.length === 0 ? (
+                '还没有来源'
+              ) : (
+                <>
+                  <strong>{streamTotal.toLocaleString()} 张</strong>
+                  {` · ${sources.length} 个来源`}
+                  {enabledCount < sources.length ? `（${enabledCount} 个显示中）` : ''}
+                  {!videosOn ? ' · 只看图片' : ''}
+                </>
+              )}
+            </div>
+          )}
+        </div>
         <span style={{ flex: 1 }} />
-        <label className="muted" style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
-          密度
+        <label className="gallery-video-toggle" title="关掉后画廊里只显示图片，视频不进流">
+          展示视频
+          <button
+            type="button"
+            role="switch"
+            aria-checked={videosOn}
+            aria-label="展示视频"
+            className={`gallery-switch${videosOn ? ' on' : ''}`}
+            onClick={() => void toggleShowVideos(!videosOn)}
+          >
+            <span className="gallery-switch-knob" />
+          </button>
+        </label>
+        <label className="gallery-columns">
+          列数
           <input
             type="range"
             min={3}
@@ -560,75 +635,112 @@ export default function GalleryPage({
             aria-label="每行列数"
             onChange={(e) => setColumns(clampColumns(Number(e.target.value)))}
           />
-          {columns} 列
+          <span className="gallery-columns-value">{columns} 列</span>
         </label>
-        <Segmented
-          ariaLabel="画廊布局"
-          value={layout}
-          onChange={setLayout}
-          options={[
-            { value: 'masonry', label: '瀑布流' },
-            { value: 'grid', label: '等高网格' },
-          ]}
-        />
-        <button className="btn-primary" onClick={() => setAddOpen(true)}>
-          添加来源
+        <div className="gallery-segmented" role="group" aria-label="画廊布局">
+          <button
+            type="button"
+            className={layout === 'masonry' ? 'active' : ''}
+            aria-pressed={layout === 'masonry'}
+            onClick={() => setLayout('masonry')}
+          >
+            <IconImageLine size={15} /> 瀑布流
+          </button>
+          <button
+            type="button"
+            className={layout === 'grid' ? 'active' : ''}
+            aria-pressed={layout === 'grid'}
+            onClick={() => setLayout('grid')}
+          >
+            <IconGrid size={15} /> 等高网格
+          </button>
+        </div>
+        <button className="gallery-add-btn" onClick={() => setAddOpen(true)}>
+          <span aria-hidden>+</span> 添加来源
         </button>
       </div>
-      <p className="muted" style={{ fontSize: 13, margin: '0 0 12px' }}>
-        选网盘或文件夹作来源，照片和视频汇到一处看；来源在这里统一管理，移除来源只删本地索引，不动网盘里的文件。
-      </p>
 
       {sources && sources.length > 0 && (
-        <div className="gallery-sources">
-          {sources.map((source) => (
-            <div key={source.id} className={`gallery-source${source.enabled ? '' : ' off'}`}>
-              <BrandLogo provider={(source.provider || 'local') as Mount['provider']} size={22} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="gallery-source-name" title={sourceLabel(source)}>
-                  {sourceLabel(source)}
+        <>
+          <div className="gallery-sources-head">
+            <h2>画廊来源</h2>
+            <span className="gallery-sources-desc">
+              选网盘或网盘里的文件夹进来，在这里统一开关、移除、重新扫描
+            </span>
+            <span style={{ flex: 1 }} />
+            <button className="gallery-ghost-btn" onClick={() => void rescanAll()}>
+              <IconRefresh size={15} /> 重新扫描
+            </button>
+          </div>
+          <div className="gallery-sources">
+            {sources.map((source) => (
+              <div key={source.id} className={`gallery-source${source.enabled ? '' : ' off'}`}>
+                <div className="gallery-source-top">
+                  <span className="gallery-source-icon">
+                    <BrandLogo provider={(source.provider || 'local') as Mount['provider']} size={24} />
+                  </span>
+                  <div className="gallery-source-names">
+                    <div className="gallery-source-name" title={sourceLabel(source)}>
+                      {sourceLabel(source)}
+                    </div>
+                    <div className="gallery-source-path" title={`${source.mountName} ${source.path}`}>
+                      {source.mountName} {source.path === '/' ? '/ 整个网盘' : source.path}
+                    </div>
+                  </div>
+                  <button
+                    className="gallery-source-remove"
+                    title="移除来源（只删本地索引，不动网盘文件）"
+                    aria-label={`移除来源 ${sourceLabel(source)}`}
+                    onClick={() => setRemoveSource(source)}
+                  >
+                    <IconClose size={15} />
+                  </button>
                 </div>
-                <div className="muted" style={{ fontSize: 12 }}>
-                  {source.itemCount} 张 · {thumbModeLabel(source.thumbMode)}
-                  {source.scanning
-                    ? ' · 正在扫描…'
-                    : source.lastScanAt
-                      ? ` · 上次扫描 ${formatRelativeTime(source.lastScanAt)}`
-                      : ' · 还没扫描'}
+                <div className="gallery-source-mid">
+                  <span className="gallery-source-count">
+                    {source.itemCount.toLocaleString()} 张
+                    {source.videoCount > 0 && (
+                      <span className="gallery-source-split">
+                        （图片 {source.imageCount.toLocaleString()} · 视频 {source.videoCount.toLocaleString()}）
+                      </span>
+                    )}
+                  </span>
+                  <span className={`gallery-mode-pill ${source.thumbMode}`}>
+                    {thumbModeLabel(source.thumbMode)}
+                  </span>
+                </div>
+                <div className="gallery-source-foot">
+                  <span>
+                    {scanLabel(source)} · {source.enabled ? '显示中' : '已隐藏'}
+                  </span>
+                  <span style={{ flex: 1 }} />
+                  <button
+                    className="gallery-source-rescan"
+                    disabled={source.scanning}
+                    title="重新扫描这个来源"
+                    onClick={() => void rescanSource(source)}
+                  >
+                    重扫
+                  </button>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={source.enabled}
+                    aria-label={`在画廊显示「${sourceLabel(source)}」`}
+                    title={source.enabled ? '在画廊显示' : '已隐藏'}
+                    className={`gallery-switch${source.enabled ? ' on' : ''}`}
+                    onClick={() => void toggleSource(source)}
+                  >
+                    <span className="gallery-switch-knob" />
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={source.enabled}
-                aria-label={`在画廊显示「${sourceLabel(source)}」`}
-                title={source.enabled ? '在画廊显示' : '已隐藏'}
-                className={`switch switch-sm${source.enabled ? ' switch-on' : ''}`}
-                onClick={() => void toggleSource(source)}
-              >
-                <span className="switch-knob" />
-              </button>
-              <button
-                className="btn btn-sm"
-                disabled={source.scanning}
-                onClick={() => void rescanSource(source)}
-              >
-                重新扫描
-              </button>
-              <button
-                className="icon-btn"
-                title="移除来源（只删本地索引，不动网盘文件）"
-                aria-label={`移除来源 ${sourceLabel(source)}`}
-                onClick={() => setRemoveSource(source)}
-              >
-                <IconTrash size={16} />
-              </button>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        </>
       )}
 
-      {sources && sources.length > 0 && (
+      {sources && enabledCount > 0 && (
         <div className="gallery-chips" role="group" aria-label="按来源筛选">
           {chips.map((chip) => (
             <button
@@ -637,7 +749,11 @@ export default function GalleryPage({
               aria-pressed={filter === chip.id}
               onClick={() => setFilter(chip.id)}
             >
-              {chip.label} · {chip.count}
+              {chip.id && (
+                <span className="gallery-chip-dot" style={{ background: sourceColor(chip.id) }} />
+              )}
+              {chip.label}
+              <span className="gallery-chip-count">{chip.count.toLocaleString()}</span>
             </button>
           ))}
         </div>
@@ -680,28 +796,46 @@ export default function GalleryPage({
           </button>
         </div>
       ) : emptyState === 'no-sources' ? (
-        <div className="empty">
-          <h2>还没有画廊来源</h2>
-          <p>把存照片和视频的网盘或文件夹加进来，它们会汇到这里一起看。保险库不进画廊，保险库里的文件请在保险库里看。</p>
-          <button className="btn-primary" onClick={() => setAddOpen(true)}>
-            添加来源
-          </button>
+        <div className="gallery-empty">
+          <IconImageLine size={56} />
+          <h2>画廊还是空的</h2>
+          <p>
+            把网盘或网盘里的文件夹添加为来源，所有图片就会汇到这里统一浏览。有原生缩略图的盘直接拉小图，没有的在本机生成并缓存。保险库不进画廊。
+          </p>
+          <div className="gallery-empty-actions">
+            <button className="gallery-add-btn" onClick={() => setAddOpen(true)}>
+              <span aria-hidden>+</span> 添加来源
+            </button>
+          </div>
         </div>
       ) : emptyState === 'all-off' ? (
-        <div className="empty">
-          <h2>来源都关着</h2>
-          <p>打开上面来源卡的开关，照片和视频就会显示出来。</p>
+        <div className="gallery-empty">
+          <IconImageLine size={56} />
+          <h2>来源都关掉了</h2>
+          <p>已添加的来源都在上面，把开关打开就能看；也可以再添加新的网盘或文件夹进来。</p>
+          <div className="gallery-empty-actions">
+            <button className="gallery-ghost-btn" onClick={() => void enableAllSources()}>
+              开启全部来源
+            </button>
+            <button className="gallery-add-btn" onClick={() => setAddOpen(true)}>
+              <span aria-hidden>+</span> 添加来源
+            </button>
+          </div>
         </div>
       ) : emptyState ? (
-        <div className="empty">
+        <div className="gallery-empty">
+          <IconImageLine size={56} />
           <h2>{emptyState === 'filter-empty' ? '这个来源里还没有照片和视频' : '还没有照片和视频'}</h2>
           <p>来源扫描完成后，照片和视频会出现在这里；刚添加的来源可能还在扫描，看右上角进度。</p>
         </div>
       ) : (
         <>
           {groups.map((group) => (
-            <section key={group.label}>
-              <h2 className="gallery-month">{group.label}</h2>
+            <section key={group.label} className="gallery-month-group">
+              <h2 className="gallery-month">
+                {group.label}
+                <span className="gallery-month-count">{group.items.length} 张</span>
+              </h2>
               <div
                 className={layout === 'masonry' ? 'gallery-masonry' : 'gallery-grid'}
                 style={{ columnCount: layout === 'masonry' ? columns : undefined, gridTemplateColumns: layout === 'grid' ? `repeat(${columns}, 1fr)` : undefined }}
@@ -711,7 +845,7 @@ export default function GalleryPage({
                     key={`${itemKey(it)}\n${it.modTime}`}
                     item={it}
                     layout={layout}
-                    sourceName={sourceOf(it.sourceId)?.mountName ?? ''}
+                    sourceName={sourceOf(it.sourceId) ? sourceLabel(sourceOf(it.sourceId)!) : ''}
                     selected={checked.has(itemKey(it))}
                     onOpen={() => openItem(it)}
                     onToggleSelect={() => toggleChecked(it)}
@@ -723,13 +857,18 @@ export default function GalleryPage({
           ))}
           {items.length < total && (
             <div style={{ textAlign: 'center', margin: '16px 0' }}>
-              <button className="btn" disabled={busy} onClick={() => void loadItems(filter, items.length)}>
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => void loadItems(filter, items.length, videosOn)}
+              >
                 加载更多（已显示 {items.length} / {total}）
               </button>
             </div>
           )}
         </>
       )}
+
 
       {ctxMenu && (
         <ContextMenu
@@ -750,6 +889,22 @@ export default function GalleryPage({
           onNavigate={setOverlayIdx}
           onClose={() => setOverlayIdx(null)}
           onToast={onToast}
+          topbarExtra={
+            sourceOf(items[overlayIdx].sourceId) ? (
+              <>
+                <span className="preview-gallery-pill">
+                  <span
+                    className="gallery-chip-dot"
+                    style={{ background: sourceColor(items[overlayIdx].sourceId) }}
+                  />
+                  {sourceLabel(sourceOf(items[overlayIdx].sourceId)!)}
+                </span>
+                <span className="preview-gallery-pill">
+                  {thumbModeLabel(sourceOf(items[overlayIdx].sourceId)!.thumbMode)}
+                </span>
+              </>
+            ) : undefined
+          }
         />
       )}
 
@@ -974,7 +1129,7 @@ function GalleryCard({
     }
   }, [item, thumb])
 
-  const aspect = layout === 'grid' ? 1 : cardAspect(dims?.w, dims?.h)
+  const aspect = layout === 'grid' ? 4 / 3 : cardAspect(dims?.w, dims?.h)
   return (
     <div
       ref={ref}
@@ -1041,7 +1196,7 @@ function GalleryCard({
       </button>
       <div className="gallery-card-hover">
         <span className="gallery-card-name">{item.name}</span>
-        <span>
+        <span className="gallery-card-sub">
           {formatSize(item.size)}
           {sourceName ? ` · ${sourceName}` : ''}
         </span>
@@ -1091,9 +1246,13 @@ function ConfirmDialog({
   )
 }
 
-// AddSourceDialog: every mounted drive, labelled with how its
-// thumbnails are made; expand to pick folders (recursive) or
-// tick the whole drive. Vaults are not listed at all.
+// AddSourceDialog (design mockup): every mounted drive as a
+// whole-row-expandable entry labelled with how its thumbnails
+// are made; expand to pick the whole drive or folders
+// (recursive). Whole-drive and same-drive folders are mutually
+// exclusive. Counts （约 N 张） only show when an existing index
+// already knows them — never invented. Vaults are not listed;
+// a local mount, when the user has one, lists like any drive.
 function AddSourceDialog({
   mounts,
   existing,
@@ -1113,81 +1272,131 @@ function AddSourceDialog({
     () => new Set(existing.map((s) => `${s.mountId}\n${s.path}`)),
     [existing],
   )
+  const knownCount = useCallback(
+    (mountId: string, path: string) =>
+      existing.find((s) => s.mountId === mountId && s.path === path)?.itemCount,
+    [existing],
+  )
 
   const togglePick = (input: { mountId: string; ref: string; path: string }) => {
     const key = `${input.mountId}\n${input.path}`
     setPicked((prev) => {
       const next = new Map(prev)
-      if (next.has(key)) next.delete(key)
-      else next.set(key, input)
+      if (next.has(key)) {
+        next.delete(key)
+        return next
+      }
+      // Mutual exclusion: whole drive vs its folders.
+      for (const [k, v] of next) {
+        if (v.mountId !== input.mountId) continue
+        if (input.path === '/' || v.path === '/') next.delete(k)
+      }
+      next.set(key, input)
       return next
     })
   }
 
+  const pickedKnown = [...picked.values()].map((v) => knownCount(v.mountId, v.path))
+  const pickedTotal = pickedKnown.every((n) => n !== undefined)
+    ? pickedKnown.reduce((a, b) => a + (b ?? 0), 0)
+    : null
+
   return (
     <div className="dialog-backdrop" onClick={onCancel}>
-      <div className="dialog dialog-flex" onClick={(e) => e.stopPropagation()}>
-        <h1>添加画廊来源</h1>
+      <div
+        className="dialog dialog-flex gallery-add-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="添加画廊来源"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') onCancel()
+        }}
+      >
+        <div className="gallery-add-head">
+          <div>
+            <h1>添加画廊来源</h1>
+            <p>
+              勾选整个网盘，或展开选具体文件夹。每个盘标注了缩略图方式：没有原生接口的盘，缩略图在本机生成并缓存。保险库不进画廊。
+            </p>
+          </div>
+          <button className="gallery-add-close" aria-label="关闭" onClick={onCancel}>
+            <IconClose size={16} />
+          </button>
+        </div>
         <div className="dialog-body">
-          <p className="muted" style={{ margin: '0 0 12px' }}>
-            勾整个网盘，或展开勾文件夹（含子文件夹）。确认后后台扫描建索引，不挡浏览，进度在右上角。
-            保险库不进画廊。
-          </p>
           {mounts.length === 0 ? (
             <p className="muted">还没有挂载网盘，先在左侧添加网盘。</p>
           ) : (
-            <div style={{ display: 'grid', gap: 8 }}>
+            <div className="gallery-add-list">
               {mounts.map((mount) => {
                 const wholeKey = `${mount.id}\n/`
                 const already = existingKeys.has(wholeKey)
                 const native = NATIVE_THUMB_PROVIDERS.has(mount.provider)
+                const open = expanded.has(mount.id)
+                const hint =
+                  mount.provider === 'local'
+                    ? mount.rootLabel || '这台电脑上的文件夹'
+                    : providerLabel(mount.provider)
                 return (
                   <div key={mount.id} className="gallery-add-mount">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <BrandLogo provider={mount.provider} size={22} />
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontWeight: 600 }}>{mount.displayName}</div>
-                        <div className="muted" style={{ fontSize: 12 }}>
-                          {native ? '原生缩略图' : '本机生成缩略图'}
-                          {already ? ' · 整个网盘已在画廊里' : ''}
-                        </div>
-                      </div>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                        <input
-                          type="checkbox"
-                          disabled={already}
-                          checked={picked.has(wholeKey)}
-                          onChange={() =>
-                            togglePick({ mountId: mount.id, ref: mount.rootRef, path: '/' })
-                          }
+                    <button
+                      type="button"
+                      className="gallery-add-mount-head"
+                      aria-expanded={open}
+                      onClick={() =>
+                        setExpanded((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(mount.id)) next.delete(mount.id)
+                          else next.add(mount.id)
+                          return next
+                        })
+                      }
+                    >
+                      <span className="gallery-source-icon">
+                        <BrandLogo provider={mount.provider} size={24} />
+                      </span>
+                      <span className="gallery-add-mount-names">
+                        <span className="gallery-add-mount-name">{mount.displayName}</span>
+                        <span className="gallery-add-mount-hint">{hint}</span>
+                      </span>
+                      <span className={`gallery-mode-pill ${native ? 'native' : 'generated'}`}>
+                        {native ? '原生缩略图' : '本机生成缩略图'}
+                      </span>
+                      <IconChevronDown size={17} open={open} />
+                    </button>
+                    {open && (
+                      <div className="gallery-add-mount-body">
+                        <label className={`gallery-add-option whole${already ? ' already' : ''}`}>
+                          <input
+                            type="checkbox"
+                            disabled={already}
+                            checked={picked.has(wholeKey)}
+                            onChange={() =>
+                              togglePick({ mountId: mount.id, ref: mount.rootRef, path: '/' })
+                            }
+                          />
+                          <span className="gallery-add-option-label">
+                            整个网盘（全部图片和视频）
+                          </span>
+                          {already ? (
+                            <span className="gallery-added-pill">已添加</span>
+                          ) : knownCount(mount.id, '/') !== undefined ? (
+                            <span className="gallery-add-count">
+                              约 {knownCount(mount.id, '/')!.toLocaleString()} 张
+                            </span>
+                          ) : null}
+                        </label>
+                        <FolderPicker
+                          mount={mount}
+                          refPath={mount.rootRef}
+                          depth={0}
+                          picked={picked}
+                          existingKeys={existingKeys}
+                          knownCount={knownCount}
+                          onToggle={togglePick}
                         />
-                        整个网盘
-                      </label>
-                      <button
-                        className="icon-btn"
-                        aria-label={`展开 ${mount.displayName} 的文件夹`}
-                        aria-expanded={expanded.has(mount.id)}
-                        onClick={() =>
-                          setExpanded((prev) => {
-                            const next = new Set(prev)
-                            if (next.has(mount.id)) next.delete(mount.id)
-                            else next.add(mount.id)
-                            return next
-                          })
-                        }
-                      >
-                        <IconChevronDown size={16} open={expanded.has(mount.id)} />
-                      </button>
-                    </div>
-                    {expanded.has(mount.id) && (
-                      <FolderPicker
-                        mount={mount}
-                        refPath={mount.rootRef}
-                        depth={0}
-                        picked={picked}
-                        existingKeys={existingKeys}
-                        onToggle={togglePick}
-                      />
+                      </div>
                     )}
                   </div>
                 )
@@ -1195,16 +1404,22 @@ function AddSourceDialog({
             </div>
           )}
         </div>
-        <div className="dialog-actions">
-          <button className="btn" onClick={onCancel}>
+        <div className="gallery-add-foot">
+          <span className="gallery-add-summary">
+            {picked.size === 0
+              ? '还没选'
+              : `已选 ${picked.size} 个来源${pickedTotal !== null ? ` · 约 ${pickedTotal.toLocaleString()} 张` : ''}`}
+          </span>
+          <span style={{ flex: 1 }} />
+          <button className="gallery-ghost-btn" onClick={onCancel}>
             取消
           </button>
           <button
-            className="btn-primary"
+            className="gallery-add-btn"
             disabled={picked.size === 0}
             onClick={() => onConfirm([...picked.values()])}
           >
-            添加{picked.size > 0 ? `（${picked.size} 个来源）` : ''}
+            添加并扫描
           </button>
         </div>
       </div>
@@ -1220,6 +1435,7 @@ function FolderPicker({
   depth,
   picked,
   existingKeys,
+  knownCount,
   onToggle,
 }: {
   mount: Mount
@@ -1227,6 +1443,7 @@ function FolderPicker({
   depth: number
   picked: Map<string, { mountId: string; ref: string; path: string }>
   existingKeys: Set<string>
+  knownCount: (mountId: string, path: string) => number | undefined
   onToggle: (input: { mountId: string; ref: string; path: string }) => void
 }) {
   const [dirs, setDirs] = useState<Node[] | null>(null)
@@ -1257,21 +1474,22 @@ function FolderPicker({
     )
   }
   if (dirs.length === 0) {
-    return (
-      <p className="muted" style={{ marginLeft: depth * 18, fontSize: 13 }}>
+    return depth === 0 ? (
+      <p className="muted" style={{ fontSize: 13, margin: '4px 8px' }}>
         没有子文件夹。
       </p>
-    )
+    ) : null
   }
   return (
-    <div style={{ marginLeft: depth * 18, display: 'grid', gap: 2, marginTop: 6 }}>
+    <div style={{ marginLeft: depth * 18, display: 'grid', gap: 2 }}>
       {dirs.map((dir) => {
         const path = dir.path.startsWith('/') ? dir.path : `/${dir.path}`
         const key = `${mount.id}\n${path}`
         const already = existingKeys.has(key)
+        const count = knownCount(mount.id, path)
         return (
           <div key={dir.ref || path}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="gallery-add-folder-row">
               <button
                 className="icon-btn"
                 aria-label={`展开 ${dir.name}`}
@@ -1287,7 +1505,7 @@ function FolderPicker({
               >
                 <IconChevronDown size={14} open={expanded.has(path)} />
               </button>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+              <label className={`gallery-add-option${already ? ' already' : ''}`}>
                 <input
                   type="checkbox"
                   disabled={already}
@@ -1295,8 +1513,12 @@ function FolderPicker({
                   onChange={() => onToggle({ mountId: mount.id, ref: dir.ref, path })}
                 />
                 <FileTypeIcon name={dir.name} isDir size={16} />
-                {dir.name}
-                {already && <span className="muted">（已在画廊里）</span>}
+                <span className="gallery-add-option-label">{dir.name}</span>
+                {already ? (
+                  <span className="gallery-added-pill">已添加</span>
+                ) : count !== undefined ? (
+                  <span className="gallery-add-count">约 {count.toLocaleString()} 张</span>
+                ) : null}
               </label>
             </div>
             {expanded.has(path) && (
@@ -1306,6 +1528,7 @@ function FolderPicker({
                 depth={depth + 1}
                 picked={picked}
                 existingKeys={existingKeys}
+                knownCount={knownCount}
                 onToggle={onToggle}
               />
             )}

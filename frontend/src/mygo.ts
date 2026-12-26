@@ -839,6 +839,8 @@ export interface GallerySource {
   path: string;
   enabled: boolean;
   itemCount: number;
+  imageCount: number;
+  videoCount: number;
   thumbMode: GalleryThumbMode;
   scanning: boolean;
   /** RFC3339, "" = never */
@@ -2270,6 +2272,12 @@ export interface Settings {
    */
   galleryThumbCacheLimitMB: number;
   /**
+   * GalleryShowVideos is the gallery toolbar's 展示视频
+   * switch: off leaves only photos in the stream (counts
+   * follow). Default on. Stored as "gallery.show_videos".
+   */
+  galleryShowVideos: boolean;
+  /**
    * Cross-mount live search (Settings → 搜索， v0.21.0,
    * roadmap §21): the master switch for live (server-side)
    * search across mounts. Off means every mount searches
@@ -3234,7 +3242,7 @@ export const DesktopService = {
    * ListGalleryItems returns one page of the gallery stream
    * (enabled sources, newest first).
    */
-  listGalleryItems: bind<[string, number, number], GalleryItemsPage | null>("DesktopService.ListGalleryItems", (sourceID: string, limit: number, offset: number) => [sourceID, limit, offset]),
+  listGalleryItems: bind<[string, number, number, boolean], GalleryItemsPage | null>("DesktopService.ListGalleryItems", (sourceID: string, limit: number, offset: number, includeVideos: boolean) => [sourceID, limit, offset, includeVideos]),
   /**
    * ListGallerySources returns the sources picked on the
    * gallery page, oldest first.
