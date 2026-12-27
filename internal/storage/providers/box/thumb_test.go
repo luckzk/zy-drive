@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -52,6 +53,18 @@ func TestBoxThumbnailBytes(t *testing.T) {
 		if _, _, err := p.ThumbnailBytes(ctx, "photo.jpg", 320); !errors.Is(err, storage.ErrNoThumbnail) {
 			t.Fatalf("ThumbnailBytes %s err = %v, want ErrNoThumbnail", mode, err)
 		}
+	}
+	// Box's official cap is 320px: a 960-tier ask clamps to
+	// max 320 rather than erroring or inventing a size.
+	mock.thumbMode = ""
+	body, _, err = p.ThumbnailBytes(ctx, "photo.jpg", 960)
+	if err != nil {
+		t.Fatalf("ThumbnailBytes 960: %v", err)
+	}
+	body.Close()
+	if !strings.Contains(mock.thumbQuery, "max_width=320") ||
+		!strings.Contains(mock.thumbQuery, "max_height=320") {
+		t.Fatalf("960 ask query = %q, want max 320 clamp", mock.thumbQuery)
 	}
 	if !p.Caps().SupportsThumbnail {
 		t.Fatal("Caps.SupportsThumbnail = false, want true")

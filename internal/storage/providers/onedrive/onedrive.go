@@ -2318,6 +2318,21 @@ func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 // Thumbnail implements storage.Thumber via the thumbnails
 // collection: large first, then medium, then small.
 func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
+	return p.thumbnail(ctx, ref, 0)
+}
+
+// ThumbnailSized implements storage.ThumbnailSized. Graph's
+// tiers are fixed — small 96px, medium 176px, large 800px
+// (longest side) — with no arbitrary-size link, so the
+// gallery tiers (320/640/960) all land on large: already the
+// biggest link Graph mints, sharp through the 640 tier and
+// slightly soft only on a 960-tier card. Smaller asks take
+// the smallest tier that covers them.
+func (p *Provider) ThumbnailSized(ctx context.Context, ref string, width int) (string, error) {
+	return p.thumbnail(ctx, ref, width)
+}
+
+func (p *Provider) thumbnail(ctx context.Context, ref string, width int) (string, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
 		return "", err
@@ -2343,16 +2358,23 @@ func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
 		return "", p.wrap("Thumbnail", fmt.Errorf("onedrive: %s has no thumbnail", ref))
 	}
 	th := resp.Value[0]
+	// Smallest tier covering the ask first, then the rest in
+	// descending order — a missing tier never fails the card
+	// while another tier exists. width<=0 (plain Thumber)
+	// keeps the historical large-first behaviour.
+	tiers := []string{th.Large.URL, th.Medium.URL, th.Small.URL}
 	switch {
-	case th.Large.URL != "":
-		return th.Large.URL, nil
-	case th.Medium.URL != "":
-		return th.Medium.URL, nil
-	case th.Small.URL != "":
-		return th.Small.URL, nil
-	default:
-		return "", p.wrap("Thumbnail", fmt.Errorf("onedrive: %s has no thumbnail", ref))
+	case width > 0 && width <= 96:
+		tiers = []string{th.Small.URL, th.Medium.URL, th.Large.URL}
+	case width > 0 && width <= 176:
+		tiers = []string{th.Medium.URL, th.Large.URL, th.Small.URL}
 	}
+	for _, u := range tiers {
+		if u != "" {
+			return u, nil
+		}
+	}
+	return "", p.wrap("Thumbnail", fmt.Errorf("onedrive: %s has no thumbnail", ref))
 }
 
 // Quota implements storage.QuotaSource via GET /me/drive
@@ -2417,6 +2439,7 @@ var (
 	_ storage.Sharer            = (*Provider)(nil)
 	_ storage.Versioner         = (*Provider)(nil)
 	_ storage.Thumber           = (*Provider)(nil)
+	_ storage.ThumbnailSized    = (*Provider)(nil)
 	_ storage.QuotaSource       = (*Provider)(nil)
 	_ storage.ResumableUploader = (*Provider)(nil)
 )

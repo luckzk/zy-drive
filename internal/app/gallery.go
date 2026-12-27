@@ -758,7 +758,7 @@ func (a *App) invalidateGalleryThumbs(src cache.GallerySource, oldItems []cache.
 		if ok && cur.Size == old.Size && cur.ModTime.Equal(old.ModTime) {
 			continue
 		}
-		for _, w := range []int{320, 640} {
+		for _, w := range galleryThumbWidths {
 			key := galleryThumbKey(old.MountID, old.Ref, old.Size,
 				old.ModTime.UTC().Format(time.RFC3339), w)
 			svc.deleteKey(bucket, key)

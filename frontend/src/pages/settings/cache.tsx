@@ -109,7 +109,7 @@ export function CacheSection({
           control={
             <Segmented
               ariaLabel="画廊缩略图缓存上限"
-              value={String(saved.galleryThumbCacheLimitMB || 512)}
+              value={String(saved.galleryThumbCacheLimitMB || 1024)}
               onChange={(v) => void saveFields({ galleryThumbCacheLimitMB: Number(v) }).then((ok) => { if (ok) void loadGalleryThumbInfo() })}
               options={[
                 { value: '256', label: '256 MB' },

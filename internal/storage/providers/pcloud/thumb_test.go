@@ -33,6 +33,20 @@ func TestPcloudThumbnail(t *testing.T) {
 	if mock.thumbSize != "320x320" {
 		t.Fatalf("size param = %q", mock.thumbSize)
 	}
+	// The gallery's Retina tiers ride the same official
+	// size parameter.
+	for _, width := range []int{640, 960} {
+		if _, err := p.ThumbnailSized(ctx, "photo.jpg", width); err != nil {
+			t.Fatalf("ThumbnailSized(%d): %v", width, err)
+		}
+		want := "640x640"
+		if width == 960 {
+			want = "960x960"
+		}
+		if mock.thumbSize != want {
+			t.Fatalf("ThumbnailSized(%d) size param = %q, want %q", width, mock.thumbSize, want)
+		}
+	}
 
 	for _, result := range []int{1014, 3001} {
 		mock.thumbResult = result

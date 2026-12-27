@@ -4,6 +4,8 @@ package dropbox
 import (
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -28,6 +30,33 @@ func TestDropboxThumbnailBytes(t *testing.T) {
 	body.Close()
 	if ct != "image/jpeg" || !strings.Contains(string(data), "thumb-bytes") {
 		t.Fatalf("thumb = %q %q", ct, data)
+	}
+
+	// Size tiers by gallery width (bestfit boxes, one step
+	// up so portraits land near the requested width).
+	fs := newMockFS()
+	srv2 := httptest.NewServer(http.HandlerFunc(fs.handler))
+	defer srv2.Close()
+	p2, err := newWithBases(storage.Config{Token: "test-token"}, srv2.URL, srv2.URL)
+	if err != nil {
+		t.Fatalf("newWithBases: %v", err)
+	}
+	for _, tc := range []struct {
+		width int
+		want  string
+	}{
+		{320, `"size":"w640h480"`},
+		{640, `"size":"w1024h768"`},
+		{960, `"size":"w2048h1536"`},
+	} {
+		body, _, err := p2.ThumbnailBytes(ctx, "photos/a.jpg", tc.width)
+		if err != nil {
+			t.Fatalf("ThumbnailBytes(%d): %v", tc.width, err)
+		}
+		body.Close()
+		if !strings.Contains(fs.thumbArg, tc.want) {
+			t.Fatalf("ThumbnailBytes(%d) arg = %s, want %s", tc.width, fs.thumbArg, tc.want)
+		}
 	}
 
 	// Videos have no official Dropbox poster.

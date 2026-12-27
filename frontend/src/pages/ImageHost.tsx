@@ -21,7 +21,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ImageHostRecord, Mount } from '../mygo'
 import { api, friendlyError } from '../api/client'
-import { imageHostTargetEquals, mergeImageHostTarget, type ImageHostTarget } from '../lib/imageHostTarget'
+import {
+  imageHostTargetEquals,
+  mergeImageHostTarget,
+  resolveImageHostFolder,
+  resolveImageHostMount,
+  type ImageHostTarget,
+} from '../lib/imageHostTarget'
 import { formatSize, formatTime, providerLabel } from '../lib/format'
 import { useClosing } from '../components/motion'
 import { BrandLogo } from '../components/icons'
@@ -84,11 +90,14 @@ const MOUNT_KEY = 'zydrive.imagehost.mount'
 const FOLDER_PREFIX = 'zydrive.imagehost.folder.'
 const folderKey = (mountId: string) => `${FOLDER_PREFIX}${mountId}`
 
-function rememberedFolder(mountId: string): string {
+// Raw local mirror value: null = never picked for this mount,
+// "" = the mount root was picked. The distinction must survive
+// (resolveImageHostFolder), so no defaulting happens here.
+function localFolderValue(mountId: string): string | null {
   try {
-    return window.localStorage.getItem(folderKey(mountId)) ?? DEFAULT_FOLDER
+    return window.localStorage.getItem(folderKey(mountId))
   } catch {
-    return DEFAULT_FOLDER
+    return null
   }
 }
 
@@ -186,11 +195,16 @@ function formats(name: string, url: string): { label: string; value: string }[] 
 
 export default function ImageHostPage({
   mounts,
+  mountsLoading = false,
   onToast,
   focusRecordsNonce,
   onFocusRecordsConsumed,
 }: {
   mounts: Mount[]
+  // True while the mount list is still filling in at startup:
+  // a remembered target absent from a partial list is not yet
+  // proven deleted.
+  mountsLoading?: boolean
   onToast: (message: string, tone?: 'ok' | 'error') => void
   // Menu-bar "imagehost-records": scroll the history into view
   // once, then report consumed so a later plain visit to the
@@ -221,13 +235,27 @@ export default function ImageHostPage({
   const fileInput = useRef<HTMLInputElement>(null)
   const nextId = useRef(0)
 
-  const target = supported.find((m) => m.id === mountId) ?? supported[0] ?? null
+  // Core Settings read settled (either way): only then is the
+  // remembered mount authoritative enough to call it missing
+  // or to fall back to the first-run default.
+  const [coreTargetKnown, setCoreTargetKnown] = useState(false)
+  const resolution = resolveImageHostMount({
+    rememberedMountId: mountId,
+    supportedMountIds: supported.map((m) => m.id),
+    rememberedKnown: coreTargetKnown,
+    mountsLoading,
+  })
+  const target = resolution.mountId
+    ? (supported.find((m) => m.id === resolution.mountId) ?? null)
+    : null
   // S3/R2 图床需要公开访问域名 (v0.72.26); 没填先提示,
   // 不上传。有效期只有 S3/R2 能做 (桶生命周期规则)。
   const targetNeedsPublicDomain = !!target && target.provider === 's3' && !target.publicDomain
   const targetCanExpire = !!target && target.provider === 's3'
   const effectiveExpireDays = targetCanExpire ? expireDays : 0
-  const folder = target ? (folders[target.id] ?? rememberedFolder(target.id)) : DEFAULT_FOLDER
+  const folder = target
+    ? resolveImageHostFolder(folders, target.id, localFolderValue(target.id), DEFAULT_FOLDER)
+    : DEFAULT_FOLDER
 
   // Core-target sync (menu-bar batch). Every write goes through
   // one serial chain and re-reads Settings inside its turn, so
@@ -303,6 +331,8 @@ export default function ImageHostPage({
         enqueueCoreSync()
       } catch (e) {
         console.error('[imagehost] load settings failed, keep local target', e)
+      } finally {
+        if (!cancelled) setCoreTargetKnown(true)
       }
     })()
     return () => {
@@ -360,7 +390,16 @@ export default function ImageHostPage({
         return
       }
       if (!target) {
-        onToast('还没有支持图床的网盘，先添加一个 OneDrive 或 S3/R2。', 'error')
+        if (resolution.status === 'missing') {
+          onToast(
+            '之前选的图床目标盘已不在（可能已删除或不再支持图床），图片没上传，也没有自动换到其他盘。请先在图床页重新选择网盘。',
+            'error',
+          )
+        } else if (resolution.status === 'pending') {
+          onToast('正在确认图床目标盘，稍等一下再上传。', 'error')
+        } else {
+          onToast('还没有支持图床的网盘，先添加一个 OneDrive 或 S3/R2。', 'error')
+        }
         return
       }
       if (targetNeedsPublicDomain) {
@@ -392,7 +431,7 @@ export default function ImageHostPage({
         }
       }
     },
-    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, effectiveExpireDays],
+    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, effectiveExpireDays, resolution.status],
   )
 
   // Ctrl+V anywhere on the page: clipboard images upload
@@ -499,7 +538,7 @@ export default function ImageHostPage({
                 value={target?.id ?? ''}
                 showLabel
                 ariaLabel="存到哪个网盘"
-                placeholder="选择网盘"
+                placeholder={resolution.status === 'missing' ? '重新选择网盘' : '选择网盘'}
                 options={[...mounts]
                   .sort((a, b) => Number(!!b.caps.supportsImageHost) - Number(!!a.caps.supportsImageHost))
                   .map((m) => {
@@ -521,6 +560,12 @@ export default function ImageHostPage({
           </>
         )}
       </div>
+
+      {resolution.status === 'missing' && (
+        <div className="error-box">
+          之前选的图床目标盘已不在（可能已删除或不再支持图床）。已暂停上传，不会自动换到其他盘——请在上面重新选择一个网盘，选好后恢复上传。
+        </div>
+      )}
 
       {target && (
         <div className="imagehost-folder">

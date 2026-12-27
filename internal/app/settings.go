@@ -74,7 +74,7 @@ type Settings struct {
 	PreviewCacheClearOnExit bool `json:"previewCacheClearOnExit"`
 	// Gallery thumbnail cache (Settings → 缓存）: cap for
 	// locally generated / Box-bytes thumbnails, MB — one of
-	// 256 / 512 / 1024 / 2048, default 512. Stored as
+	// 256 / 512 / 1024 / 2048, default 1024. Stored as
 	// "gallery.thumb_cache_limit_mb".
 	GalleryThumbCacheLimitMB int `json:"galleryThumbCacheLimitMB"`
 	// GalleryShowVideos is the gallery toolbar's 展示视频
@@ -510,6 +510,10 @@ func (a *App) SaveSettings(s Settings) error {
 	if svc, err := a.galleryThumbs(); err == nil {
 		svc.trim(int64(s.GalleryThumbCacheLimitMB) << 20)
 	}
+	// The menu aggregate embeds settings (图床 target): a
+	// save must show on the next menu pull, not after the
+	// cache TTL.
+	a.invalidateMenuStatusCache()
 	return nil
 }
 

@@ -68,14 +68,11 @@ func (db *DB) RecordImageHostLink(l ImageHostLink) error {
 	return nil
 }
 
-// ListImageHostLinks returns every recorded link, newest first.
-func (db *DB) ListImageHostLinks() ([]ImageHostLink, error) {
-	rows, err := db.SQL.Query(`SELECT id, mount_id, mount_name, ref, name, size,
-		direct_url, share_url, revoked, created_at, expire_days, expires_at
-		FROM image_host_links ORDER BY created_at DESC, id DESC`)
-	if err != nil {
-		return nil, fmt.Errorf("cache: list image host links: %w", err)
-	}
+const imageHostLinkColumns = `id, mount_id, mount_name, ref, name, size,
+	direct_url, share_url, revoked, created_at, expire_days, expires_at`
+
+// scanImageHostLinks drains a query over imageHostLinkColumns.
+func scanImageHostLinks(rows *sql.Rows) ([]ImageHostLink, error) {
 	defer rows.Close()
 	var out []ImageHostLink
 	for rows.Next() {
@@ -99,6 +96,39 @@ func (db *DB) ListImageHostLinks() ([]ImageHostLink, error) {
 		return nil, fmt.Errorf("cache: list image host links: %w", err)
 	}
 	return out, nil
+}
+
+// ListImageHostLinks returns every recorded link, newest first.
+func (db *DB) ListImageHostLinks() ([]ImageHostLink, error) {
+	rows, err := db.SQL.Query(`SELECT ` + imageHostLinkColumns + `
+		FROM image_host_links ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("cache: list image host links: %w", err)
+	}
+	return scanImageHostLinks(rows)
+}
+
+// ListRecentLiveImageHostLinks returns at most limit newest
+// links that are still live at now — not revoked, with a URL,
+// and not past their expiry — newest first. The filtering and
+// the cap happen in SQL so callers that only show a handful
+// (the menu bar's recent links) never load the whole history.
+// expires_at is stored as UTC RFC3339 (” = never), so the
+// string comparison against now in the same format is exact.
+func (db *DB) ListRecentLiveImageHostLinks(limit int, now time.Time) ([]ImageHostLink, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := db.SQL.Query(`SELECT `+imageHostLinkColumns+`
+		FROM image_host_links
+		WHERE revoked = 0 AND direct_url <> ''
+			AND (expires_at = '' OR expires_at > ?)
+		ORDER BY created_at DESC, id DESC LIMIT ?`,
+		now.UTC().Format(time.RFC3339), limit)
+	if err != nil {
+		return nil, fmt.Errorf("cache: list recent live image host links: %w", err)
+	}
+	return scanImageHostLinks(rows)
 }
 
 // GetImageHostLink returns one recorded link by id; ok is false

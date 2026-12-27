@@ -3,10 +3,16 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/luckzk/zy-drive/internal/agentapi"
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
 )
@@ -187,6 +193,10 @@ func TestMenuBarStatusAggregates(t *testing.T) {
 	if len(st.RunningJobs) != 1 || st.RunningJobs[0].ID != "job-run" {
 		t.Fatalf("runningJobs = %+v, want only job-run", st.RunningJobs)
 	}
+	if st.UnavailableJobs != 1 || st.FailedJobs != 0 {
+		t.Fatalf("unavailableJobs=%d failedJobs=%d, want 1/0 (agent job unreachable, nothing failed)",
+			st.UnavailableJobs, st.FailedJobs)
+	}
 	// LastSyncAt is the newest success across jobs (the
 	// Agent job's, even though its Agent is unreachable —
 	// the stamp is a recorded fact, not live state).
@@ -335,29 +345,367 @@ func TestRunSyncJobByIDUnknownAndPauseAll(t *testing.T) {
 
 	// job-run is running locally but has no registered
 	// control in this fixture, so pausing it fails
-	// honestly; the unavailable Agent job was never
-	// observed running, so it is not attempted. Result:
-	// 0 paused + a human summary naming the job.
-	paused, err := a.PauseAllSyncJobs(context.Background())
-	if paused != 0 || err == nil || !strings.Contains(err.Error(), "照片同步") {
-		t.Fatalf("PauseAllSyncJobs = %d, %v; want 0 + summary naming 照片同步", paused, err)
+	// honestly; the unavailable Agent job is not
+	// attempted and counts as unknown, never as paused.
+	// Result: 0 paused, 1 unknown + a human summary
+	// naming the job and the unknown remainder.
+	paused, unknown, err := a.PauseAllSyncJobs(context.Background())
+	if paused != 0 || unknown != 1 || err == nil ||
+		!strings.Contains(err.Error(), "照片同步") ||
+		!strings.Contains(err.Error(), "状态未知") {
+		t.Fatalf("PauseAllSyncJobs = %d, %d, %v; want 0, 1 + summary naming 照片同步/状态未知",
+			paused, unknown, err)
 	}
 
-	// With a control registered the pause lands, and a
-	// second pause-all counts nothing new (already held).
+	// With a control registered the pause lands. The
+	// unknown Agent job still makes the result not-ok —
+	// "已暂停全部" must not be claimed over it.
 	_, gate, cleanup := a.ensureJobControl(context.Background(), "job-run")
 	defer cleanup()
-	paused, err = a.PauseAllSyncJobs(context.Background())
-	if paused != 1 || err != nil || !gate.Paused() {
-		t.Fatalf("PauseAllSyncJobs = %d, %v, gate paused=%v; want 1, nil, true", paused, err, gate.Paused())
+	paused, unknown, err = a.PauseAllSyncJobs(context.Background())
+	if paused != 1 || unknown != 1 || err == nil || !gate.Paused() ||
+		!strings.Contains(err.Error(), "状态未知") {
+		t.Fatalf("PauseAllSyncJobs = %d, %d, %v, gate paused=%v; want 1, 1, 状态未知 error, true",
+			paused, unknown, err, gate.Paused())
 	}
-	paused, err = a.PauseAllSyncJobs(context.Background())
-	if paused != 0 || err != nil {
-		t.Fatalf("second PauseAllSyncJobs = %d, %v; want 0, nil (already paused)", paused, err)
+	// A second pause-all counts nothing new (already
+	// held is not newly paused); unknown stays unknown.
+	paused, unknown, err = a.PauseAllSyncJobs(context.Background())
+	if paused != 0 || unknown != 1 || err == nil {
+		t.Fatalf("second PauseAllSyncJobs = %d, %d, %v; want 0, 1, 状态未知 error", paused, unknown, err)
 	}
 	// The menu now shows the job paused but still running.
 	st := a.MenuBarStatus(context.Background())
 	if len(st.RunningJobs) != 1 || !st.RunningJobs[0].Paused {
 		t.Fatalf("runningJobs after pause = %+v, want job-run paused", st.RunningJobs)
+	}
+}
+
+// TestMenuBarStatusCounts: failedJobs counts a phase-failed
+// Agent job and a stamp-failed local job; a cancelled run
+// (stamp not-OK, phase cancelled), a running job whose
+// previous run failed, and a never-ran job do not count;
+// an unreachable job is unavailable, never failed.
+func TestMenuBarStatusCounts(t *testing.T) {
+	a := newTestApp(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	last := now.Add(-time.Hour)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/health":
+			_ = json.NewEncoder(w).Encode(agentapi.HealthResponse{
+				Online: true, ProtocolVersion: agentapi.ProtocolVersion,
+				EngineVersion: agentapi.EngineVersion, Time: now,
+			})
+		case strings.Contains(r.URL.Path, "/job-failed/"):
+			_ = json.NewEncoder(w).Encode(agentapi.JobProgress{
+				JobID: "job-failed", Phase: "failed",
+				LastRunAt: &last, LastRunOK: false,
+			})
+		case strings.Contains(r.URL.Path, "/job-cancelled/"):
+			_ = json.NewEncoder(w).Encode(agentapi.JobProgress{
+				JobID: "job-cancelled", Phase: "cancelled",
+				LastRunAt: &last, LastRunOK: false,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if err := a.AddAgent(&domain.Agent{ID: "ag-1", Name: "服务器甲", Address: srv.URL}); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	jobs := []*domain.SyncJob{
+		{ID: "job-failed", Name: "失败任务", RunOn: domain.RunOnAgent, AgentID: "ag-1", Enabled: true},
+		{ID: "job-cancelled", Name: "取消任务", RunOn: domain.RunOnAgent, AgentID: "ag-1", Enabled: true},
+		{ID: "job-stamp-failed", Name: "本地失败", RunOn: domain.RunOnLocal, Enabled: true,
+			LastRunAt: &last, LastRunOK: false},
+		{ID: "job-running", Name: "运行中", RunOn: domain.RunOnLocal, Enabled: true,
+			LastRunAt: &last, LastRunOK: false},
+		{ID: "job-never", Name: "没跑过", RunOn: domain.RunOnLocal, Enabled: true},
+		{ID: "job-unavailable", Name: "连不上", RunOn: domain.RunOnAgent, AgentID: "ag-gone", Enabled: true,
+			LastRunAt: &last, LastRunOK: false},
+	}
+	for _, j := range jobs {
+		j.CreatedAt, j.UpdatedAt = last, last
+		if err := a.DB.SaveSyncJob(j); err != nil {
+			t.Fatalf("SaveSyncJob %s: %v", j.ID, err)
+		}
+	}
+	a.initLocalProgress("job-running", 10, 1000)
+	a.markJobRunning("job-running", true)
+
+	st := a.MenuBarStatus(context.Background())
+	if st.UnavailableJobs != 1 {
+		t.Fatalf("unavailableJobs = %d, want 1 (%+v)", st.UnavailableJobs, st.Jobs)
+	}
+	if st.FailedJobs != 2 {
+		t.Fatalf("failedJobs = %d, want 2 (phase-failed + stamp-failed; cancelled/running/never/unavailable excluded) jobs=%+v",
+			st.FailedJobs, st.Jobs)
+	}
+}
+
+// TestMenuBarImageHostRootFolder: a remembered empty folder
+// is the mount root the user picked and must survive; only
+// a missing key falls back to the default folder.
+func TestMenuBarImageHostRootFolder(t *testing.T) {
+	a := newTestApp(t)
+	a.setHandle("mnt-od", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-od", DisplayName: "我的 OneDrive", Provider: domain.ProviderOneDrive,
+		Status: domain.MountOK, Caps: domain.Caps{SupportsImageHost: true},
+	}})
+	save := func(folders map[string]string) {
+		t.Helper()
+		s, err := a.GetSettings()
+		if err != nil {
+			t.Fatalf("GetSettings: %v", err)
+		}
+		s.ImageHostMountID = "mnt-od"
+		s.ImageHostFolders = folders
+		if err := a.SaveSettings(s); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+	}
+	save(map[string]string{"mnt-od": ""})
+	if ih := a.MenuBarImageHostTarget(); !ih.Configured || ih.Folder != "" || ih.MountName != "我的 OneDrive" {
+		t.Fatalf("root-folder target = %+v, want configured, folder \"\" (root)", ih)
+	}
+	if ih := a.MenuBarStatus(context.Background()).ImageHost; ih.Folder != "" {
+		t.Fatalf("status imageHost folder = %q, want \"\" (root)", ih.Folder)
+	}
+	save(map[string]string{})
+	if ih := a.MenuBarImageHostTarget(); ih.Folder != menuBarDefaultImageHostFolder {
+		t.Fatalf("unset-folder target = %+v, want default folder %q", ih, menuBarDefaultImageHostFolder)
+	}
+	save(map[string]string{"mnt-od": "图片"})
+	if ih := a.MenuBarImageHostTarget(); ih.Folder != "图片" {
+		t.Fatalf("named-folder target = %+v, want 图片", ih)
+	}
+}
+
+// TestMenuBarLightAndImageHostSkipBroker: the light poll
+// and the 图床-target pull never touch the FP broker hook.
+func TestMenuBarLightAndImageHostSkipBroker(t *testing.T) {
+	a := newTestApp(t)
+	var hookCalls atomic.Int32
+	a.SetFPDomainHook(func(ctx context.Context, cmd, domainID, displayName string) ([]FPSystemDomain, error) {
+		hookCalls.Add(1)
+		return nil, nil
+	})
+	a.setHandle("mnt-exp", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-exp", DisplayName: "过期盘", Provider: domain.ProviderDropbox,
+		Status: domain.MountAuthExpired, Caps: domain.Caps{SupportsFileProvider: true},
+	}})
+	a.setHandle("mnt-ok", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-ok", DisplayName: "好盘", Provider: domain.ProviderS3,
+		Status: domain.MountOK, Caps: domain.Caps{SupportsImageHost: true},
+	}})
+	light := a.MenuBarStatusLight()
+	if light.Version == "" || len(light.ExpiredMounts) != 1 || light.ExpiredMounts[0].ID != "mnt-exp" {
+		t.Fatalf("light = %+v, want version + only mnt-exp", light)
+	}
+	if light.ExpiredMounts[0].FPState != "" || light.ExpiredMounts[0].FPEnabled {
+		t.Fatalf("light expired mount = %+v, want FP not queried (fpState \"\")", light.ExpiredMounts[0])
+	}
+	_ = a.MenuBarImageHostTarget()
+	if n := hookCalls.Load(); n != 0 {
+		t.Fatalf("FP hook called %d times by light/image-host pulls, want 0", n)
+	}
+}
+
+// TestMenuBarStatusSingleflightAndCache: concurrent pulls
+// merge into one aggregation (one broker call), a completed
+// pull is reused inside the TTL, and after the TTL the
+// next pull recomputes.
+func TestMenuBarStatusSingleflightAndCache(t *testing.T) {
+	a := newTestApp(t)
+	var hookCalls atomic.Int32
+	a.SetFPDomainHook(func(ctx context.Context, cmd, domainID, displayName string) ([]FPSystemDomain, error) {
+		hookCalls.Add(1)
+		time.Sleep(250 * time.Millisecond)
+		return []FPSystemDomain{}, nil
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = a.MenuBarStatus(context.Background())
+		}()
+	}
+	wg.Wait()
+	if n := hookCalls.Load(); n != 1 {
+		t.Fatalf("broker calls for 5 concurrent pulls = %d, want 1 (singleflight)", n)
+	}
+	_ = a.MenuBarStatus(context.Background())
+	if n := hookCalls.Load(); n != 1 {
+		t.Fatalf("broker calls inside cache TTL = %d, want still 1 (cached)", n)
+	}
+	a.menuStatusMu.Lock()
+	a.menuStatusCachedAt = time.Now().Add(-menuBarCacheTTL - time.Second)
+	a.menuStatusMu.Unlock()
+	_ = a.MenuBarStatus(context.Background())
+	if n := hookCalls.Load(); n != 2 {
+		t.Fatalf("broker calls after cache TTL = %d, want 2 (recomputed)", n)
+	}
+}
+
+// TestMenuBarStatusSlowBrokerUnknownAndCancel: a broker
+// that does not answer inside the short FP timeout reads
+// as state "unknown" (not mounted) without hanging the
+// pull; caller cancellation abandons the wait promptly
+// and does not poison the cache.
+func TestMenuBarStatusSlowBrokerUnknownAndCancel(t *testing.T) {
+	a := newTestApp(t)
+	now := time.Now().UTC()
+	a.setHandle("mnt-od", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-od", DisplayName: "我的 OneDrive", Provider: domain.ProviderOneDrive,
+		Status: domain.MountOK, Caps: domain.Caps{SupportsFileProvider: true},
+		FPEnabled: true, CreatedAt: now, UpdatedAt: now,
+	}})
+	if err := a.DB.UpsertFPDomain(&cache.FPDomain{
+		DomainID: "dom-od", MountID: "mnt-od", DisplayName: "我的 OneDrive",
+		State: "on", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertFPDomain: %v", err)
+	}
+	release := make(chan struct{})
+	var hookCalls atomic.Int32
+	a.SetFPDomainHook(func(ctx context.Context, cmd, domainID, displayName string) ([]FPSystemDomain, error) {
+		hookCalls.Add(1)
+		<-release // ignore ctx entirely, like a stuck broker
+		return []FPSystemDomain{{ID: "dom-od", DisplayName: "我的 OneDrive", UserEnabled: true}}, nil
+	})
+
+	start := time.Now()
+	st := a.MenuBarStatus(context.Background())
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("slow-broker pull took %v, want bounded by the %v FP timeout", elapsed, menuBarFPTimeout)
+	}
+	if len(st.Mounts) != 1 || st.Mounts[0].FPState != "unknown" || st.MountedCount != 0 {
+		t.Fatalf("slow-broker status mounts=%+v mounted=%d, want fpState unknown, mountedCount 0",
+			st.Mounts, st.MountedCount)
+	}
+
+	// Caller cancellation cuts the wait well before the FP
+	// timeout, and the cut-short result is not cached: the
+	// next pull asks the broker again.
+	a.invalidateMenuStatusCache()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan MenuBarStatus, 1)
+	start = time.Now()
+	go func() { done <- a.MenuBarStatus(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("cancelled pull took %v, want prompt abandonment of the broker wait", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled pull did not return")
+	}
+	before := hookCalls.Load()
+	close(release)
+	st = a.MenuBarStatus(context.Background())
+	if hookCalls.Load() == before {
+		t.Fatal("pull after cancellation served the cut-short result from cache")
+	}
+	if len(st.Mounts) != 1 || st.Mounts[0].FPState != "on" || st.MountedCount != 1 {
+		t.Fatalf("recovered status mounts=%+v mounted=%d, want on/1", st.Mounts, st.MountedCount)
+	}
+}
+
+// TestMenuActionErrorsSanitized: run-job / pause failures
+// name the job and Agent in human copy and never leak the
+// job ID, Agent address, or raw network error; the raw
+// error still reaches the log.
+func TestMenuActionErrorsSanitized(t *testing.T) {
+	a := newTestApp(t)
+	logs := captureLog(t)
+	if err := a.AddAgent(&domain.Agent{
+		ID: "ag-secret", Name: "服务器甲", Address: "http://127.0.0.1:1",
+	}); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	job := &domain.SyncJob{
+		ID: "job-secret-id-123", Name: "照片同步", RunOn: domain.RunOnAgent,
+		AgentID: "ag-secret", Enabled: true,
+		SrcMount: "mnt-1", DstMount: "mnt-2", Direction: domain.DirectionCopy,
+	}
+	if err := a.DB.SaveSyncJob(job); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	err := a.RunSyncJobByID(context.Background(), job.ID)
+	if err == nil {
+		t.Fatal("RunSyncJobByID against a dead Agent succeeded")
+	}
+	for _, leak := range []string{"job-secret-id-123", "127.0.0.1", "dial", "connection refused", "ag-secret"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Fatalf("run-job error leaks %q: %v", leak, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "照片同步") || !strings.Contains(err.Error(), "服务器甲") {
+		t.Fatalf("run-job error = %v, want job + Agent names", err)
+	}
+	if !strings.Contains(logs.String(), "127.0.0.1") {
+		t.Fatalf("raw run-job error missing from log: %q", logs.String())
+	}
+}
+
+// TestPauseAllFailureSanitized: a known-running Agent job
+// whose pause round-trip fails reports paused=0/unknown=0
+// with human copy naming job + Agent; the raw control
+// error (path with job ID, body with an IP) stays in the
+// log only.
+func TestPauseAllFailureSanitized(t *testing.T) {
+	a := newTestApp(t)
+	logs := captureLog(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/health":
+			_ = json.NewEncoder(w).Encode(agentapi.HealthResponse{
+				Online: true, ProtocolVersion: agentapi.ProtocolVersion,
+				EngineVersion: agentapi.EngineVersion, Time: time.Now().UTC(),
+			})
+		case strings.HasSuffix(r.URL.Path, "/progress"):
+			_ = json.NewEncoder(w).Encode(agentapi.JobProgress{
+				JobID: "job-secret-id-456", Running: true, Phase: "transferring",
+			})
+		case strings.HasSuffix(r.URL.Path, "/control"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("dial tcp 203.0.113.7:9999: connection refused"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if err := a.AddAgent(&domain.Agent{ID: "ag-1", Name: "服务器乙", Address: srv.URL}); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	if err := a.DB.SaveSyncJob(&domain.SyncJob{
+		ID: "job-secret-id-456", Name: "文档备份", RunOn: domain.RunOnAgent,
+		AgentID: "ag-1", Enabled: true, SrcMount: "mnt-1", DstMount: "mnt-2",
+		Direction: domain.DirectionCopy,
+	}); err != nil {
+		t.Fatalf("SaveSyncJob: %v", err)
+	}
+	paused, unknown, err := a.PauseAllSyncJobs(context.Background())
+	if paused != 0 || unknown != 0 || err == nil {
+		t.Fatalf("PauseAllSyncJobs = %d, %d, %v; want 0, 0, failure", paused, unknown, err)
+	}
+	for _, leak := range []string{"job-secret-id-456", "203.0.113.7", "dial", "connection refused", "/api/jobs/"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Fatalf("pause error leaks %q: %v", leak, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "文档备份") || !strings.Contains(err.Error(), "服务器乙") {
+		t.Fatalf("pause error = %v, want job + Agent names", err)
+	}
+	if !strings.Contains(logs.String(), "203.0.113.7") {
+		t.Fatalf("raw pause error missing from log: %q", logs.String())
 	}
 }

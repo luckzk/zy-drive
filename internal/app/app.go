@@ -147,6 +147,16 @@ type App struct {
 	// and dies with the process. Guarded by agentProgressMu.
 	agentProgressSeen map[string]agentapi.JobProgress
 	agentProgressMu   sync.Mutex
+	// menuStatusMu guards the menu-bar aggregate cache +
+	// singleflight slot (menubar.go): menuStatusCache is the
+	// last completed MenuBarStatus with its completion time
+	// (zero = none), menuStatusInflight the in-flight
+	// aggregation concurrent callers join instead of each
+	// re-pulling Agents / the FP broker. Zero value usable.
+	menuStatusMu       sync.Mutex
+	menuStatusCache    MenuBarStatus
+	menuStatusCachedAt time.Time
+	menuStatusInflight *menuStatusCall
 	// continuous is the desktop's 持续同步 watcher set for
 	// local jobs (v0.72.57), created lazily by
 	// StartContinuousWatchers. Guarded by continuousMu.

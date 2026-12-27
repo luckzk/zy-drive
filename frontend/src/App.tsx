@@ -1172,7 +1172,7 @@ export default function App() {
             )}
             {page === 'imagehost' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <ImageHostPage mounts={mounts} onToast={pushToast} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
+                <ImageHostPage mounts={mounts} mountsLoading={mountsLoading} onToast={pushToast} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
               </div>
             )}
             {page === 'settings' && (

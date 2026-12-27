@@ -130,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/rpc", s.auth(http.HandlerFunc(s.handleRPC)))
 	mux.Handle("/api/events", s.auth(http.HandlerFunc(s.handleEvents)))
 	mux.Handle("/api/menu-status", s.auth(http.HandlerFunc(s.handleMenuStatus)))
+	mux.Handle("/api/menu-image-host", s.auth(http.HandlerFunc(s.handleMenuImageHost)))
 	mux.Handle("/api/menu-action", s.auth(http.HandlerFunc(s.handleMenuAction)))
 	mux.Handle("/api/shell-event", s.auth(http.HandlerFunc(s.handleShellEvent)))
 	mux.Handle("/api/shell-result", s.auth(http.HandlerFunc(s.handleShellResult)))
@@ -339,16 +340,40 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 // handleMenuStatus serves GET /api/menu-status: the
 // native menu bar's one-pull aggregate (app.MenuBarStatus),
-// fetched fresh each time the menu opens. The app layer
-// bounds its Agent round-trips, so this never hangs the
-// menu on an unreachable Agent.
+// fetched each time the menu opens. The app layer bounds
+// the whole aggregation (Agent round-trips and the FP
+// broker wait alike), merges concurrent pulls, and
+// reuses a completed pull for a couple of seconds, so
+// this never hangs the menu on an unreachable Agent.
+//
+// ?light=1 serves the badge-poll shape instead —
+// {version, expiredMounts} from loaded mounts only, no
+// Agent/FP/图床 work at all.
 func (s *Server) handleMenuStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if light := r.URL.Query().Get("light"); light == "1" || light == "true" {
+		_ = json.NewEncoder(w).Encode(s.app.MenuBarStatusLight())
+		return
+	}
 	_ = json.NewEncoder(w).Encode(s.app.MenuBarStatus(r.Context()))
+}
+
+// handleMenuImageHost serves GET /api/menu-image-host:
+// just the configured 图床 target
+// {configured, mountId, mountName, folder}, so the
+// clipboard-upload path never waits behind a full menu
+// aggregation to learn where the image goes.
+func (s *Server) handleMenuImageHost(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.app.MenuBarImageHostTarget())
 }
 
 // handleMenuAction serves POST /api/menu-action, the menu
@@ -359,9 +384,15 @@ func (s *Server) handleMenuStatus(w http.ResponseWriter, r *http.Request) {
 //	{"action":"pause-all"}              pause every running job
 //
 // The reply is always 200 {"ok":bool, "paused":n?,
-// "error":"人话"} — the shell shows error verbatim, so it
-// carries the app layer's human copy with the internal
-// "app: " prefix stripped. Only a malformed body is 400.
+// "unknown":n?, "error":"人话"} — the shell shows error
+// verbatim, so it carries the app layer's human copy
+// with the internal "app: " prefix stripped (never a job
+// ID, Agent address, or raw network error). pause-all
+// reports paused (newly paused) and unknown (state could
+// not be fetched, not attempted) separately, and ok is
+// false whenever anything failed or is unknown, so the
+// shell cannot claim everything paused over an unknown
+// remainder. Only a malformed body is 400.
 func (s *Server) handleMenuAction(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -376,10 +407,13 @@ func (s *Server) handleMenuAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	reply := func(ok bool, paused *int, err error) {
+	reply := func(ok bool, paused, unknown *int, err error) {
 		out := map[string]any{"ok": ok}
 		if paused != nil {
 			out["paused"] = *paused
+		}
+		if unknown != nil {
+			out["unknown"] = *unknown
 		}
 		if err != nil {
 			out["error"] = strings.TrimPrefix(err.Error(), "app: ")
@@ -389,16 +423,16 @@ func (s *Server) handleMenuAction(w http.ResponseWriter, r *http.Request) {
 	switch body.Action {
 	case "run-job":
 		if body.JobID == "" {
-			reply(false, nil, fmt.Errorf("没有指定要运行的任务"))
+			reply(false, nil, nil, fmt.Errorf("没有指定要运行的任务"))
 			return
 		}
 		err := s.app.RunSyncJobByID(r.Context(), body.JobID)
-		reply(err == nil, nil, err)
+		reply(err == nil, nil, nil, err)
 	case "pause-all":
-		paused, err := s.app.PauseAllSyncJobs(r.Context())
-		reply(err == nil, &paused, err)
+		paused, unknown, err := s.app.PauseAllSyncJobs(r.Context())
+		reply(err == nil, &paused, &unknown, err)
 	default:
-		reply(false, nil, fmt.Errorf("这个菜单操作不对，请更新 ZyDrive 后重试"))
+		reply(false, nil, nil, fmt.Errorf("这个菜单操作不对，请更新 ZyDrive 后重试"))
 	}
 }
 

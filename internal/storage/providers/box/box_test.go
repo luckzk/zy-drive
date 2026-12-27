@@ -105,6 +105,7 @@ type mockBox struct {
 	thumbMode    string
 	thumb202Left int
 	thumbCalls   int
+	thumbQuery   string
 }
 
 func newMockBox() *mockBox {
@@ -1569,6 +1570,7 @@ func TestBoxUploadPreservesModTime(t *testing.T) {
 func (m *mockBox) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	m.thumbCalls++
+	m.thumbQuery = r.URL.RawQuery
 	mode := m.thumbMode
 	if mode == "202then200" && m.thumb202Left > 0 {
 		m.thumb202Left--

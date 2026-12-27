@@ -16,6 +16,7 @@ import {
   sourceLabel,
   streamCount,
   thumbModeLabel,
+  thumbRequestWidth,
   createThumbQueue,
 } from '../src/lib/gallery.ts'
 
@@ -126,4 +127,21 @@ test('video switch counts: stream/chips drop videos, source colour stable', () =
   assert.deepEqual(filterChips([a, b], false).map((c) => c.count), [12, 7, 5])
   assert.equal(sourceColor('gal-abc'), sourceColor('gal-abc'))
   assert.match(sourceColor('gal-abc'), /^#[0-9a-f]{6}$/)
+})
+
+test('thumbnail request width: display width x DPR capped at 2', () => {
+  // Retina card 300px wide -> 600 (backend 640 tier, not 320).
+  assert.equal(thumbRequestWidth(300, 2), 600)
+  // Large card / 3 columns on Retina -> past 800 (960 tier).
+  assert.equal(thumbRequestWidth(480, 2), 960)
+  // Non-Retina asks for exactly what it shows.
+  assert.equal(thumbRequestWidth(300, 1), 300)
+  // DPR above 2 is capped; fractional widths ceil.
+  assert.equal(thumbRequestWidth(300, 3), 600)
+  assert.equal(thumbRequestWidth(201.2, 2), 403)
+  // Unmeasured / bogus inputs fall back sanely.
+  assert.equal(thumbRequestWidth(0, 2), 320)
+  assert.equal(thumbRequestWidth(Number.NaN, 2), 320)
+  assert.equal(thumbRequestWidth(300, 0), 300)
+  assert.equal(thumbRequestWidth(300, Number.NaN), 300)
 })

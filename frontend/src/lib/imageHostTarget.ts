@@ -44,3 +44,62 @@ export function imageHostTargetEquals(a: ImageHostTarget, b: ImageHostTarget): b
   if (aKeys.length !== bKeys.length) return false
   return aKeys.every((k) => a.folders[k] === b.folders[k])
 }
+
+// Which mount the page may upload to. The distinction that
+// matters: "never set" (no remembered mount anywhere) keeps
+// the old first-run experience — default to the first
+// supported drive — while "remembered mount is gone" (deleted,
+// or no longer supports image hosting) must NOT silently
+// switch the upload target to some other drive: status
+// 'missing', no mount, until the user re-picks. 'pending'
+// covers the windows where absence is not yet proven (core
+// Settings not read yet, mounts still loading): no target and
+// no missing warning yet, uploads wait instead of guessing.
+export type ImageHostMountResolution =
+  | { status: 'ready' | 'default'; mountId: string }
+  | { status: 'missing'; mountId: null; rememberedMountId: string }
+  | { status: 'pending' | 'none'; mountId: null }
+
+export function resolveImageHostMount(input: {
+  rememberedMountId: string | null | undefined
+  supportedMountIds: string[]
+  // Core Settings read settled (success or failure — on
+  // failure the local mirror is the authority). Before that,
+  // a remembered mount may still be overridden by the core.
+  rememberedKnown: boolean
+  mountsLoading: boolean
+}): ImageHostMountResolution {
+  const remembered = input.rememberedMountId || ''
+  if (remembered) {
+    if (input.supportedMountIds.includes(remembered)) {
+      return { status: 'ready', mountId: remembered }
+    }
+    if (!input.rememberedKnown || input.mountsLoading) {
+      return { status: 'pending', mountId: null }
+    }
+    return { status: 'missing', mountId: null, rememberedMountId: remembered }
+  }
+  if (!input.rememberedKnown) return { status: 'pending', mountId: null }
+  const first = input.supportedMountIds[0]
+  if (first) return { status: 'default', mountId: first }
+  return input.mountsLoading
+    ? { status: 'pending', mountId: null }
+    : { status: 'none', mountId: null }
+}
+
+// Folder for a mount: a remembered "" is the mount root, a
+// real pick, and beats both the local mirror and the
+// first-run default. Only a mount with no entry anywhere
+// (local mirror null/undefined = key absent, not "") falls
+// back to the default folder.
+export function resolveImageHostFolder(
+  folders: Record<string, string>,
+  mountId: string,
+  localFolder: string | null | undefined,
+  defaultFolder: string,
+): string {
+  if (Object.prototype.hasOwnProperty.call(folders, mountId)) {
+    return folders[mountId]
+  }
+  return localFolder ?? defaultFolder
+}

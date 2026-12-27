@@ -47,7 +47,8 @@ import (
 //     back as a data URL — a token never reaches the frontend.
 //   - generated (S3/R2, MEGA, local, and native misses): the
 //     original is downloaded once, decoded, EXIF-orientation
-//     corrected and scaled to 320/640px locally, then cached
+//     corrected and scaled to the 320/640/960px tier locally,
+//     then cached
 //     on disk (LRU by last access, cap in Settings → 缓存).
 //     JPEGs first try the EXIF embedded thumbnail from a head
 //     read, so most photos never download whole.
@@ -94,7 +95,11 @@ type GalleryThumbCacheSource struct {
 }
 
 const (
-	galleryThumbDefaultLimitMB = 512
+	// 1 GB default (raised from 512 MB with the 640/960
+	// Retina tiers: a 960px thumb is ~4-9x the bytes of the
+	// old 320 one, and sharpness wins over cache size — the
+	// cap stays user-adjustable in Settings → 缓存）.
+	galleryThumbDefaultLimitMB = 1024
 	// galleryThumbMaxOriginal caps a generated thumbnail's
 	// source download; beyond it the card gets a placeholder
 	// rather than pulling a huge original for a 320px image.
@@ -167,13 +172,27 @@ func galleryThumbDir() (string, error) {
 	return filepath.Join(base, "zy-drive", "gallery-thumbs"), nil
 }
 
-// galleryThumbWidth snaps a request to the two served tiers.
+// galleryThumbWidth snaps a request (card display width ×
+// devicePixelRatio, computed by the frontend) to the three
+// served tiers. Thresholds sit a little above each tier so a
+// card needing 410px gets the sharp 640, not an upscaled 320;
+// 960 is for large cards on Retina (3 columns, wide window).
+// The width is part of every cache key, so a tier change
+// re-fetches instead of serving the smaller cached image.
 func galleryThumbWidth(width int) int {
-	if width > 400 {
+	switch {
+	case width > 800:
+		return 960
+	case width > 400:
 		return 640
+	default:
+		return 320
 	}
-	return 320
 }
+
+// galleryThumbWidths lists every tier, for cache invalidation
+// of a changed/deleted item (gallery.go).
+var galleryThumbWidths = []int{320, 640, 960}
 
 // galleryThumbBucket is the on-disk directory for one source.
 // Requests without a source context (or with a malformed id)
@@ -323,7 +342,7 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 			}
 		}
 		if th, ok := h.Provider.(storage.Thumber); ok {
-			if res, err := svc.nativeURLCached(ctx, a, th, bucket, mountID, ref, key); err == nil {
+			if res, err := svc.nativeURLCached(ctx, a, th, bucket, mountID, ref, width, key); err == nil {
 				return res, nil
 			} else if !errors.Is(err, storage.ErrNoThumbnail) {
 				definitiveNoNative = false
@@ -370,17 +389,32 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 // exactly as before — never worse than link-direct. Only
 // bytes that decode as an image are cached, so a provider
 // placeholder page can never poison the cache.
-func (svc *galleryThumbService) nativeURLCached(ctx context.Context, a *App, th storage.Thumber, bucket, mountID, ref, key string) (*GalleryThumbResult, error) {
-	ck := mountID + "\x00" + ref
+func (svc *galleryThumbService) nativeURLCached(ctx context.Context, a *App, th storage.Thumber, bucket, mountID, ref string, width int, key string) (*GalleryThumbResult, error) {
+	// The memory cache key carries the width: a link minted
+	// for the 320 tier must never answer a 960 request (the
+	// disk key already separates tiers, this one now does too).
+	ck := fmt.Sprintf("%s\x00%s\x00%d", mountID, ref, width)
 	svc.mu.Lock()
 	hit, ok := svc.native[ck]
 	svc.mu.Unlock()
 	var u string
+	// A provider with a sized form always mints sized links
+	// here (also on a memory-cache hit), which is what the
+	// plain-link fallback below keys off.
+	_, sized := th.(storage.ThumbnailSized)
 	if ok && time.Since(hit.at) < galleryThumbNativeTTL {
 		u = hit.url
 	} else {
 		var err error
-		u, err = th.Thumbnail(ctx, ref)
+		// Width-aware link when the provider offers one
+		// (Drive =sNNN / pCloud size= / OneDrive tiers);
+		// plain Thumber otherwise (Drime / 天翼 fixed-size
+		// links — the image is whatever the provider made).
+		if ts, ok := th.(storage.ThumbnailSized); ok {
+			u, err = ts.ThumbnailSized(ctx, ref, width)
+		} else {
+			u, err = th.Thumbnail(ctx, ref)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -400,6 +434,25 @@ func (svc *galleryThumbService) nativeURLCached(ctx context.Context, a *App, th 
 		}, nil
 	} else {
 		log.Printf("gallery: native thumb download mount=%s: %v (link-direct fallback)", mountID, err)
+		// Evict the memory-cached link: it just proved
+		// undownloadable (expired, or a sized rewrite the
+		// provider rejects), so the next entry re-mints
+		// instead of handing the webview the same bad link
+		// for the rest of the TTL.
+		svc.mu.Lock()
+		delete(svc.native, ck)
+		svc.mu.Unlock()
+	}
+	if sized {
+		// The sized link would not download (e.g. a provider
+		// rejecting the rewritten size): hand the webview the
+		// plain unsized link instead of a broken sized one.
+		// Deliberately NOT written to the disk cache — caching
+		// the small image under this tier's key would pin the
+		// blur forever; the next entry retries the sized link.
+		if plain, err := th.Thumbnail(ctx, ref); err == nil && plain != "" && plain != u {
+			return &GalleryThumbResult{URL: plain}, nil
+		}
 	}
 	return &GalleryThumbResult{URL: u}, nil
 }
@@ -490,7 +543,7 @@ func (svc *galleryThumbService) generate(ctx context.Context, a *App, h MountHan
 	var img image.Image
 	orientation := 1
 	if ext == "jpg" || ext == "jpeg" {
-		if thumb, orient, err := svc.exifThumbnail(ctx, h, ref); err == nil && thumb != nil {
+		if thumb, orient, err := svc.exifThumbnail(ctx, h, ref, width); err == nil && thumb != nil {
 			img, orientation = thumb, orient
 		}
 	}
@@ -534,7 +587,7 @@ func (svc *galleryThumbService) generate(ctx context.Context, a *App, h MountHan
 // exifThumbnail reads the head of a JPEG and extracts the EXIF
 // embedded thumbnail when it is big enough to serve. Returns
 // (nil, orientation, nil) when there is none worth using.
-func (svc *galleryThumbService) exifThumbnail(ctx context.Context, h MountHandle, ref string) (image.Image, int, error) {
+func (svc *galleryThumbService) exifThumbnail(ctx context.Context, h MountHandle, ref string, width int) (image.Image, int, error) {
 	const headLimit = 512 << 10
 	var data []byte
 	if rr, ok := h.Provider.(storage.RangedReader); ok {
@@ -560,12 +613,25 @@ func (svc *galleryThumbService) exifThumbnail(ctx context.Context, h MountHandle
 	if err != nil {
 		return nil, orient, nil
 	}
-	// A tiny embedded thumb (160px) upscaled to a 320 card
-	// looks worse than generating from the original.
-	if img.Bounds().Dx() < 240 {
+	if !exifThumbUsable(img.Bounds().Dx(), img.Bounds().Dy(), orient, width) {
 		return nil, orient, nil
 	}
 	return img, orient, nil
+}
+
+// exifThumbUsable decides whether the EXIF embedded thumbnail
+// is big enough for the requested tier. Embedded thumbs are
+// usually 160–320px: fine for a 320 card, but serving one at
+// the 640/960 Retina tiers is exactly the blur this service
+// exists to avoid — those tiers generate from the original
+// instead. Orientation 5–8 swaps the axes, so the effective
+// display width is the stored height.
+func exifThumbUsable(w, h, orientation, width int) bool {
+	eff := w
+	if orientation >= 5 && orientation <= 8 {
+		eff = h
+	}
+	return eff >= width
 }
 
 // --- disk cache ---
@@ -753,7 +819,8 @@ func (svc *galleryThumbService) deleteBucket(bucket string) {
 }
 
 // deleteKey removes one item's cached thumb + negative
-// marker (file changed/deleted in a scan) at both widths.
+// marker (file changed/deleted in a scan) at one width;
+// callers loop galleryThumbWidths.
 func (svc *galleryThumbService) deleteKey(bucket, key string) {
 	p := svc.cachePath(bucket, key)
 	if fi, err := os.Stat(p); err == nil {

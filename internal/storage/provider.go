@@ -439,6 +439,20 @@ type Thumber interface {
 	Thumbnail(ctx context.Context, ref string) (url string, err error)
 }
 
+// ThumbnailSized is the optional width-aware form of Thumber,
+// for providers whose official thumbnail link takes a size
+// (Drive thumbnailLink =sNNN, pCloud getthumblink size=WxH,
+// OneDrive small/medium/large tiers). Only the gallery asks
+// sized — it knows the card's display width × devicePixelRatio;
+// every other caller (File Provider, search) keeps the plain
+// Thumber so their behaviour is unchanged. width is the
+// desired pixel width; the driver clamps to its own tiers and
+// may return a smaller image when the provider caps out
+// (OneDrive large is 800px). Same no-token rule as Thumber.
+type ThumbnailSized interface {
+	ThumbnailSized(ctx context.Context, ref string, width int) (url string, err error)
+}
+
 // ErrNoThumbnail marks "this file has no provider thumbnail"
 // (unsupported type, generation failed) as opposed to a
 // transient failure. The gallery service falls back to a

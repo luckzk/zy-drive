@@ -510,6 +510,29 @@ func menuDicts(_ v: Any?) -> [[String: Any]] {
     (v as? [[String: Any]]) ?? []
 }
 
+// expiredMounts is a list of drives in both the full and the
+// light status; tolerate a bare count so a shape tweak on the
+// core side cannot silently turn the orange dot off.
+func menuExpiredCount(_ v: Any?) -> Int {
+    if let list = v as? [Any] { return list.count }
+    return max(menuInt(v), 0)
+}
+
+// Backend menu-action errors are already human wording
+// (desensitised core-side) and are shown as-is. The fallback
+// only guards the shell against an empty or clearly raw
+// string (no Chinese, or a dump-length blob) reaching a
+// notification; the raw text always goes to the shell log.
+func menuHumanError(_ raw: String, fallback: String) -> String {
+    var msg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if msg.hasPrefix("app: ") { msg = String(msg.dropFirst("app: ".count)) }
+    let hasChinese = msg.unicodeScalars.contains {
+        (0x3400...0x9FFF).contains(Int($0.value))
+    }
+    guard hasChinese, msg.count <= 200 else { return fallback }
+    return msg
+}
+
 // Menu titles size the whole menu; a very long drive/job name
 // must not stretch it across the screen.
 func menuShort(_ s: String, limit: Int = 30) -> String {
@@ -719,6 +742,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     var trayDotShown = false
     var lastMenuStatus: [String: Any]?
     var menuFetchSeq = 0
+    // In-flight guards: a slow fetch must not stack up polls
+    // or menu-open fetches behind it.
+    var menuPollInFlight = false
+    var menuFetchInFlight = false
     var menuPollTimer: Timer?
     var pageLoaded = false
     var pendingMenuRoute: [String: Any]?
@@ -961,9 +988,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         trayMenu.autoenablesItems = false
         rebuildTrayMenu(status: nil, placeholder: "正在获取状态…")
         statusItem.menu = trayMenu
-        // Orange-dot poll: status only, never rebuilds the
-        // menu. Silent while the core is down (no dot, no log
-        // spam); the menu itself reports the failure on open.
+        // Orange-dot poll: light status only, never rebuilds
+        // the menu. A failed poll keeps the dot as it was
+        // (unknown is not "all clear"); the menu itself
+        // reports the failure on open.
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             self?.pollMenuStatusForDot()
         }
@@ -989,15 +1017,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
 
+    // Light status for the orange-dot poll: {version,
+    // expiredMounts} only, so the 30s poll never triggers the
+    // full aggregation (Agent pulls included).
+    func fetchMenuStatusLight(timeout: TimeInterval = 4,
+                              completion: @escaping ([String: Any]?) -> Void) {
+        core.api("GET", "/api/menu-status?light=1", timeout: timeout) { out in
+            guard let out = out, out["error"] == nil,
+                  out["expiredMounts"] != nil else {
+                completion(nil)
+                return
+            }
+            completion(out)
+        }
+    }
+
     func pollMenuStatusForDot() {
-        guard core.addr != nil else { setTrayDot(false); return }
-        // Timeouts here and on menu open stay above the core's
-        // own Agent-pull bound (3s) so a slow Agent reads as
-        // "unavailable job", not as a dead core.
-        fetchMenuStatus(timeout: 6) { [weak self] status in
+        // Core not up yet / fetch failed: the expired state is
+        // unknown, so keep the dot exactly as it was. Only a
+        // successful answer with no expired drive turns it off.
+        guard core.addr != nil, !menuPollInFlight else { return }
+        menuPollInFlight = true
+        fetchMenuStatusLight { [weak self] status in
             guard let self = self else { return }
-            if let status = status { self.lastMenuStatus = status }
-            self.setTrayDot(status.map { !menuDicts($0["expiredMounts"]).isEmpty } ?? false)
+            self.menuPollInFlight = false
+            guard let status = status else { return }
+            self.setTrayDot(menuExpiredCount(status["expiredMounts"]) > 0)
         }
     }
 
@@ -1124,7 +1169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler:
                                     @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list])
+        // .sound included so a notification that carries a
+        // sound (upload done/failed, pause problems) also
+        // sounds while ZyDrive is frontmost, matching how it
+        // behaves in the background.
+        completionHandler([.banner, .list, .sound])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -1177,17 +1226,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     // routes) stay usable.
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === trayMenu else { return }
+        rebuildTrayMenu(status: nil, placeholder: "正在获取状态…")
+        // One menu fetch at a time: reopening while the last
+        // fetch is still out reuses it (its completion rebuilds
+        // the menu in place) instead of stacking another pull.
+        guard !menuFetchInFlight else { return }
+        menuFetchInFlight = true
         menuFetchSeq += 1
         let seq = menuFetchSeq
-        rebuildTrayMenu(status: nil, placeholder: "正在获取状态…")
+        // Timeout stays above the core's own Agent-pull bound
+        // (3s) so a slow Agent reads as "unavailable job", not
+        // as a dead core.
         fetchMenuStatus(timeout: 5) { [weak self] status in
-            guard let self = self, seq == self.menuFetchSeq else { return }
+            guard let self = self else { return }
+            self.menuFetchInFlight = false
+            guard seq == self.menuFetchSeq else { return }
             if let status = status {
                 self.lastMenuStatus = status
-                self.setTrayDot(!menuDicts(status["expiredMounts"]).isEmpty)
+                self.setTrayDot(menuExpiredCount(status["expiredMounts"]) > 0)
                 self.rebuildTrayMenu(status: status, placeholder: nil)
             } else {
-                self.setTrayDot(false)
+                // Fetch failed: expired state unknown, keep the
+                // orange dot as it was instead of clearing it.
                 self.rebuildTrayMenu(status: nil, placeholder: nil)
             }
         }
@@ -1243,6 +1303,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let expired = menuDicts(status?["expiredMounts"])
         let runningJobs = menuDicts(status?["runningJobs"])
         let jobs = menuDicts(status?["jobs"])
+        // unavailable/failed counts come from the core; derive
+        // from the job phases only if an older core omits them.
+        let unavailableJobs = status?["unavailableJobs"] != nil
+            ? max(menuInt(status?["unavailableJobs"]), 0)
+            : jobs.filter { menuStr($0["phase"]) == "unavailable" }.count
+        let failedJobs = status?["failedJobs"] != nil
+            ? max(menuInt(status?["failedJobs"]), 0)
+            : jobs.filter { menuStr($0["phase"]) == "failed" }.count
+        let activeTransfers = max(menuInt(status?["activeTransfers"]), 0)
         let mountedCount = menuInt(status?["mountedCount"])
         let mountPart = mountedCount > 0
             ? "\(mountedCount) 个网盘已挂载到 Finder" : "还没有网盘挂载到 Finder"
@@ -1283,13 +1352,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 }
             }
         } else if !runningJobs.isEmpty {
+            // Running outranks the rest, but unavailable /
+            // failed / manual transfers still get named in the
+            // sub line so "syncing" never implies "all well".
+            var sub = "↑ \(menuBps(menuDouble(status?["uploadBps"])))"
+                + " · ↓ \(menuBps(menuDouble(status?["downloadBps"])))"
+            if activeTransfers > 0 {
+                sub += " · 另有 \(activeTransfers) 个传输进行中"
+            }
+            if unavailableJobs > 0 {
+                sub += " · \(unavailableJobs) 个任务状态未知（连不上 Agent）"
+            }
+            if failedJobs > 0 {
+                sub += " · \(failedJobs) 个任务上次失败"
+            }
+            sub += " · \(mountPart)"
             trayStatusItem(
                 menu, main: "正在同步 \(runningJobs.count) 个任务",
+                sub: sub,
+                dot: (unavailableJobs > 0 || failedJobs > 0)
+                    ? .systemOrange : .systemGreen)
+        } else if unavailableJobs > 0 {
+            var sub = "\(unavailableJobs) 个任务状态未知"
+            if failedJobs > 0 {
+                sub += " · \(failedJobs) 个任务上次失败"
+            }
+            if activeTransfers > 0 {
+                sub += " · \(activeTransfers) 个传输进行中"
+            }
+            sub += " · \(mountPart)"
+            trayStatusItem(menu, main: "连不上 Agent，状态未知",
+                           sub: sub, dot: .systemOrange)
+        } else if failedJobs > 0 {
+            var sub = "打开同步任务页看失败原因"
+            if activeTransfers > 0 {
+                sub += " · \(activeTransfers) 个传输进行中"
+                    + "（↑ \(menuBps(menuDouble(status?["uploadBps"])))"
+                    + " · ↓ \(menuBps(menuDouble(status?["downloadBps"])))）"
+            }
+            sub += " · \(mountPart)"
+            trayStatusItem(menu, main: "有 \(failedJobs) 个任务上次失败",
+                           sub: sub, dot: .systemOrange)
+        } else if activeTransfers > 0 {
+            trayStatusItem(
+                menu, main: "正在传输（\(activeTransfers) 个进行中）",
                 sub: "↑ \(menuBps(menuDouble(status?["uploadBps"])))"
                     + " · ↓ \(menuBps(menuDouble(status?["downloadBps"])))"
                     + " · \(mountPart)",
                 dot: .systemGreen)
+        } else if jobs.isEmpty {
+            trayStatusItem(menu, main: "空闲",
+                           sub: mountPart, dot: .secondaryLabelColor)
         } else {
+            // Only here — nothing running, unknown, failed or
+            // transferring — is "全部同步完成" true.
             let last = menuTimeText(status?["lastSyncAt"])
             trayStatusItem(
                 menu, main: "空闲 · 全部同步完成",
@@ -1365,46 +1481,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         } else {
             for m in fpMounts {
                 let name = menuStr(m["name"])
-                let isExpired = menuBool(m["authExpired"])
-                var suffix = isExpired ? "（授权已过期）" : ""
+                let fpState = menuStr(m["fpState"])
+                let isExpired = menuBool(m["authExpired"]) || fpState == "auth_expired"
                 // fpState values from the core: off / loading /
                 // enabling / on / on_readonly / system_disabled
-                // / auth_expired / daemon_offline / error. Only
-                // fpEnabled drives reach this list; the note
-                // says why one is not plainly usable yet.
-                if suffix.isEmpty {
-                    switch menuStr(m["fpState"]) {
-                    case "system_disabled": suffix = "（待在 Finder 中启用）"
-                    case "loading", "enabling": suffix = "（正在开启挂载）"
-                    case "daemon_offline": suffix = "（挂载后台没运行）"
-                    case "on_readonly": suffix = "（只读）"
-                    case "error": suffix = "（挂载异常）"
-                    default: break
-                    }
+                // / auth_expired / daemon_offline / error. The
+                // ✓ means actually mounted in Finder right now,
+                // so only on / on_readonly earn it; every other
+                // state says plainly why it is not usable yet.
+                var notes: [String] = []
+                if isExpired { notes.append("授权已过期") }
+                switch fpState {
+                case "on": break
+                case "on_readonly": notes.append("只读")
+                case "system_disabled": notes.append("待在 Finder 中启用")
+                case "loading": notes.append("正在加载挂载")
+                case "enabling": notes.append("正在开启挂载")
+                case "daemon_offline": notes.append("挂载后台没运行")
+                case "auth_expired": break // already noted above
+                case "error": notes.append("挂载异常")
+                case "off": notes.append("挂载未开启")
+                default: notes.append("挂载状态未知")
                 }
+                let suffix = notes.isEmpty
+                    ? "" : "（" + notes.joined(separator: " · ") + "）"
                 let item = trayItem(
                     finderMenu, menuShort(name) + suffix,
                     action: #selector(revealMountInFinder),
                     represented: ["mountId": menuStr(m["id"]), "name": name,
                                   "authExpired": isExpired],
-                    state: .on)
+                    state: (fpState == "on" || fpState == "on_readonly")
+                        ? .on : .off)
                 item.toolTip = name
             }
         }
         finderMenu.addItem(.separator())
         trayRoute(finderMenu, "管理挂载…", "settings-mount")
 
-        // Sync jobs. Running: name + percent/phase + progress
-        // bar, click opens that job; pause-all below. Idle:
-        // name + last finish, click runs it now. Lists cap at
-        // 8 with the overflow going to the sync page.
-        let syncTitle = runningJobs.isEmpty
-            ? "同步任务" : "同步任务（\(runningJobs.count) 个运行中）"
+        // Sync jobs. Running first (name + percent/phase +
+        // progress bar, click opens that job; pause-all right
+        // under them), then the rest: unavailable jobs are
+        // greyed and cannot be run from here (the Agent that
+        // would run them is unreachable), failed jobs can be
+        // re-run and say so, idle jobs show their last finish
+        // and run on click. The list caps at 8 in total, the
+        // overflow goes to the sync page.
+        let syncTitle: String
+        if !runningJobs.isEmpty {
+            syncTitle = "同步任务（\(runningJobs.count) 个运行中）"
+        } else if unavailableJobs > 0 {
+            syncTitle = "同步任务（\(unavailableJobs) 个状态未知）"
+        } else if failedJobs > 0 {
+            syncTitle = "同步任务（\(failedJobs) 个上次失败）"
+        } else {
+            syncTitle = "同步任务"
+        }
         let syncMenu = traySubmenu(menu, syncTitle)
         if status == nil {
             _ = trayItem(syncMenu, placeholder ?? "状态获取失败，稍后再试", enabled: false)
-        } else if !runningJobs.isEmpty {
+        } else if jobs.isEmpty && runningJobs.isEmpty {
+            _ = trayItem(syncMenu, "还没有同步任务", enabled: false)
+        } else {
+            var shown = 0
             for job in runningJobs.prefix(8) {
+                shown += 1
                 let name = menuStr(job["name"])
                 let paused = menuBool(job["paused"])
                 // Percent is 0-100, or -1 when unknown yet
@@ -1426,20 +1566,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     syncMenu.addItem(bar)
                 }
             }
-            syncMenu.addItem(.separator())
-            let anyUnpaused = runningJobs.contains { !menuBool($0["paused"]) }
-            _ = trayItem(syncMenu, "暂停全部任务",
-                         action: #selector(pauseAllJobs), enabled: anyUnpaused)
-        } else if jobs.isEmpty {
-            _ = trayItem(syncMenu, "还没有同步任务", enabled: false)
-        } else {
-            for job in jobs.prefix(8) {
+            if !runningJobs.isEmpty {
+                syncMenu.addItem(.separator())
+                let anyUnpaused = runningJobs.contains { !menuBool($0["paused"]) }
+                _ = trayItem(syncMenu, "暂停全部任务",
+                             action: #selector(pauseAllJobs), enabled: anyUnpaused)
+            }
+            let runningIds = Set(runningJobs.map { menuStr($0["id"]) })
+            let restJobs = jobs.filter {
+                !menuBool($0["running"]) && !runningIds.contains(menuStr($0["id"]))
+            }
+            if !runningJobs.isEmpty && !restJobs.isEmpty && shown < 8 {
+                syncMenu.addItem(.separator())
+            }
+            for job in restJobs.prefix(max(8 - shown, 0)) {
                 let name = menuStr(job["name"])
-                let note: String
-                if menuStr(job["phase"]) == "unavailable" {
+                let phase = menuStr(job["phase"])
+                if phase == "unavailable" {
                     // Agent unreachable: last stamps would dress
-                    // stale state up as live, so say so instead.
-                    note = "连不上 Agent，状态未知"
+                    // stale state up as live, and there is
+                    // nobody to run the job — grey it out.
+                    let item = trayItem(
+                        syncMenu, "\(menuShort(name))  连不上 Agent，状态未知",
+                        enabled: false)
+                    item.toolTip = "\(name)（连不上 Agent，状态未知，暂时不能从这里运行）"
+                    continue
+                }
+                let note: String
+                if phase == "failed" {
+                    note = menuTimeText(job["lastRunAt"])
+                        .map { "上次失败（\($0)）" } ?? "上次失败"
                 } else if let done = menuTimeText(job["lastSuccessAt"]) {
                     note = "上次完成 \(done)"
                 } else if let ran = menuTimeText(job["lastRunAt"]) {
@@ -1451,17 +1607,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                                     action: #selector(runJobFromMenu),
                                     represented: ["jobId": menuStr(job["id"]),
                                                   "name": name])
-                item.toolTip = "\(name)（点击立即运行）"
+                item.toolTip = phase == "failed"
+                    ? "\(name)（上次失败，点击立即重试）"
+                    : "\(name)（点击立即运行）"
             }
         }
         syncMenu.addItem(.separator())
-        let jobOverflow = (runningJobs.isEmpty ? jobs.count : runningJobs.count) > 8
+        let jobOverflow = max(jobs.count, runningJobs.count) > 8
         trayRoute(syncMenu, jobOverflow ? "打开同步任务页看全部" : "打开同步任务页", "sync")
 
-        // Transfer queue.
-        let transfers = menuInt(status?["activeTransfers"])
-        if status != nil, transfers > 0 {
-            trayRoute(menu, "查看传输队列（\(transfers) 个进行中）", "transfers")
+        // Transfer queue. No status (placeholder / fetch
+        // failed) is "状态未知", never dressed up as empty;
+        // only a successful answer of 0 earns "（空）".
+        if status == nil {
+            _ = trayItem(menu, "传输队列（状态未知）", enabled: false)
+        } else if activeTransfers > 0 {
+            trayRoute(menu, "查看传输队列（\(activeTransfers) 个进行中）", "transfers")
         } else {
             _ = trayItem(menu, "传输队列（空）", enabled: false)
         }
@@ -1489,37 +1650,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     // MARK: Menu bar — actions
 
-    // Image-host target from a fresh status fetch (the menu's
-    // copy may be minutes old by the time a hot key fires).
-    // Returns nil after notifying + opening the image-host
-    // page when unconfigured, or notifying when unreachable.
+    // Image-host target from its own light endpoint (never
+    // the full menu status: a slow Agent pull must not make a
+    // clipboard upload look like a dead core). Short timeout.
+    // Returns nil after notifying: unreachable, never
+    // configured, or the remembered drive is gone — the last
+    // two also open the image-host page to re-pick, and
+    // neither silently falls back to another drive.
     private func imageHostTarget(
         _ completion: @escaping ((mountId: String, mountName: String,
                                   folder: String)?) -> Void) {
-        fetchMenuStatus(timeout: 6) { [weak self] status in
+        core.api("GET", "/api/menu-image-host", timeout: 4) { [weak self] out in
             guard let self = self else { completion(nil); return }
-            guard let status = status else {
+            guard let out = out, out["error"] == nil,
+                  out["configured"] != nil else {
+                shellLog("menu-image-host fetch failed: "
+                    + (out.map { menuStr($0["error"]) } ?? "core unreachable"))
                 self.notify("连不上 ZyDrive 核心",
                             "图片没上传，打开主窗口看看核心是否正常", sound: true)
                 completion(nil)
                 return
             }
-            self.lastMenuStatus = status
-            let host = status["imageHost"] as? [String: Any] ?? [:]
-            guard menuBool(host["configured"]), !menuStr(host["mountId"]).isEmpty else {
-                self.notify("图床还没设置好",
-                            "在图床页选一个网盘和文件夹，之后就能一键上传")
+            let mountId = menuStr(out["mountId"])
+            guard menuBool(out["configured"]), !mountId.isEmpty else {
+                if mountId.isEmpty {
+                    self.notify("图床还没设置好",
+                                "在图床页选一个网盘和文件夹，之后就能一键上传")
+                } else {
+                    // Remembered target drive deleted (or no
+                    // longer supports image hosting): say so,
+                    // never quietly upload somewhere else.
+                    self.notify("图床目标盘已不在",
+                                "之前选的网盘可能已删除或不再支持图床，图片没上传，"
+                                    + "也没有自动换到其他盘。请在图床页重新选择。",
+                                sound: true)
+                }
                 self.sendMenuRoute("imagehost")
                 completion(nil)
                 return
             }
-            completion((menuStr(host["mountId"]), menuStr(host["mountName"]),
-                        menuStr(host["folder"])))
+            let mountName = menuStr(out["mountName"])
+            // folder "" is the drive root, a real pick: pass
+            // it through to the upload untouched.
+            completion((mountId,
+                        mountName.isEmpty ? "已选网盘" : mountName,
+                        menuStr(out["folder"])))
         }
     }
 
     private func imageHostTargetText(_ mountName: String, _ folder: String) -> String {
-        folder.isEmpty ? mountName : "\(mountName) / \(folder)"
+        folder.isEmpty ? "\(mountName) / 根目录" : "\(mountName) / \(folder)"
     }
 
     // One image -> ImageHostUpload; completion gets the
@@ -1754,9 +1934,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 let raw = menuStr(out?["error"])
                 shellLog("menu-action run-job failed: \(raw.isEmpty ? "core unreachable" : raw)")
                 self.notify("没能开始运行「\(name)」",
-                            raw.isEmpty ? "核心没响应，打开主窗口看看"
-                                : (raw.hasPrefix("app: ")
-                                    ? String(raw.dropFirst("app: ".count)) : raw),
+                            menuHumanError(raw, fallback: out == nil
+                                ? "核心没响应，打开主窗口看看"
+                                : "打开主窗口同步任务页看看原因"),
                             sound: true)
             }
         }
@@ -1766,17 +1946,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         core.api("POST", "/api/menu-action",
                  body: ["action": "pause-all"], timeout: 30) { [weak self] out in
             guard let self = self else { return }
-            if let out = out, menuBool(out["ok"]) {
-                let paused = menuInt(out["paused"])
-                self.notify(paused > 0 ? "已暂停 \(paused) 个同步任务" : "已暂停全部同步任务",
-                            "在主窗口同步任务页恢复")
-            } else {
-                let raw = menuStr(out?["error"])
-                shellLog("menu-action pause-all failed: \(raw.isEmpty ? "core unreachable" : raw)")
+            guard let out = out else {
+                shellLog("menu-action pause-all failed: core unreachable")
                 self.notify("没能暂停同步任务",
-                            raw.isEmpty ? "核心没响应，打开主窗口看看"
-                                : (raw.hasPrefix("app: ")
-                                    ? String(raw.dropFirst("app: ".count)) : raw),
+                            "核心没响应，打开主窗口看看", sound: true)
+                return
+            }
+            let paused = max(menuInt(out["paused"]), 0)
+            let unknown = max(menuInt(out["unknown"]), 0)
+            let raw = menuStr(out["error"])
+            if !raw.isEmpty {
+                shellLog("menu-action pause-all error: \(raw)")
+            }
+            // "已暂停全部" is only claimed when the core says
+            // ok with nothing unknown and no error; unknown
+            // (Agent-unreachable) jobs are named as unconfirmed
+            // instead of being swept under the success wording.
+            if menuBool(out["ok"]), unknown == 0, raw.isEmpty {
+                if paused > 0 {
+                    self.notify("已暂停 \(paused) 个同步任务",
+                                "在主窗口同步任务页恢复")
+                } else {
+                    self.notify("没有新暂停的同步任务",
+                                "可能已经暂停或没有任务在运行，在主窗口同步任务页确认")
+                }
+            } else if unknown > 0 {
+                let title = paused > 0
+                    ? "已暂停 \(paused) 个，另有 \(unknown) 个状态未知"
+                    : "有 \(unknown) 个任务状态未知，没能确认暂停"
+                self.notify(title,
+                            menuHumanError(raw, fallback:
+                                "连不上 Agent 的任务没能确认是否暂停，打开同步任务页看看"),
+                            sound: true)
+            } else if paused > 0 {
+                self.notify("已暂停 \(paused) 个，但有任务没暂停成功",
+                            menuHumanError(raw, fallback:
+                                "打开主窗口同步任务页看看哪些还在运行"),
+                            sound: true)
+            } else {
+                self.notify("没能暂停同步任务",
+                            menuHumanError(raw, fallback:
+                                "打开主窗口同步任务页看看原因"),
                             sound: true)
             }
         }

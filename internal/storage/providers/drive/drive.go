@@ -2145,6 +2145,21 @@ func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 
 // Thumbnail implements storage.Thumber via the file's thumbnailLink.
 func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
+	return p.thumbnail(ctx, ref, 0)
+}
+
+// ThumbnailSized implements storage.ThumbnailSized: the
+// thumbnailLink's trailing =sNNN is the longest side in
+// pixels (the API hands out =s220, far too small for a
+// Retina card), so the gallery's tier rewrites it. The
+// gallery service falls back to the plain link if a sized
+// link ever fails to download, and never caches that
+// fallback under the tier's key.
+func (p *Provider) ThumbnailSized(ctx context.Context, ref string, width int) (string, error) {
+	return p.thumbnail(ctx, ref, width)
+}
+
+func (p *Provider) thumbnail(ctx context.Context, ref string, width int) (string, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
 		return "", err
@@ -2156,7 +2171,84 @@ func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
 	if f.ThumbnailLink == "" {
 		return "", p.wrap("Thumbnail", fmt.Errorf("drive: no thumbnail for %s", ref))
 	}
-	return f.ThumbnailLink, nil
+	if width <= 0 {
+		return f.ThumbnailLink, nil
+	}
+	imgW, imgH := 0, 0
+	if f.ImageMediaMetadata != nil {
+		imgW, imgH = f.ImageMediaMetadata.Width, f.ImageMediaMetadata.Height
+	} else if f.VideoMediaMetadata != nil {
+		imgW, imgH = f.VideoMediaMetadata.Width, f.VideoMediaMetadata.Height
+	}
+	return driveThumbSizedURL(f.ThumbnailLink, width, imgW, imgH), nil
+}
+
+// driveThumbSizedURL rewrites a thumbnailLink's size to serve
+// a card `width` px wide. =sNNN caps the LONGEST side, so a
+// portrait photo needs side = width × h/w or its width lands
+// short of the tier (capped at 2048 — beyond that the
+// "thumbnail" is a second original). Links without a
+// recognisable size suffix come back unchanged: guessing a
+// suffix onto an unknown URL shape risks a broken image,
+// and the plain link is still a valid thumbnail.
+func driveThumbSizedURL(link string, width, imgW, imgH int) string {
+	if width <= 0 || link == "" {
+		return link
+	}
+	side := width
+	if imgW > 0 && imgH > imgW {
+		side = (width*imgH + imgW - 1) / imgW
+	}
+	if side > 2048 {
+		side = 2048
+	}
+	// lh3 form: ...=s220 (optionally =s220-c style flags,
+	// preserved). The suffix after the digits must be empty
+	// or -flag groups only, so a query value that merely
+	// contains "=s" is never mangled.
+	if i := strings.LastIndex(link, "=s"); i >= 0 {
+		rest := link[i+2:]
+		j := 0
+		for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+			j++
+		}
+		if j > 0 && driveThumbFlagSuffix(rest[j:]) {
+			return link[:i+2] + strconv.Itoa(side) + rest[j:]
+		}
+	}
+	// drive.google.com/thumbnail form: ?id=…&sz=w220
+	if i := strings.Index(link, "sz=w"); i >= 0 {
+		rest := link[i+4:]
+		j := 0
+		for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+			j++
+		}
+		if j > 0 {
+			return link[:i+4] + strconv.Itoa(side) + rest[j:]
+		}
+	}
+	return link
+}
+
+// driveThumbFlagSuffix reports whether s is empty or a run of
+// -flag groups (letters/digits), e.g. "-c" or "-no-k".
+func driveThumbFlagSuffix(s string) bool {
+	for s != "" {
+		if s[0] != '-' || len(s) < 2 {
+			return false
+		}
+		s = s[1:]
+		j := 0
+		for j < len(s) && (s[j] >= 'a' && s[j] <= 'z' ||
+			s[j] >= 'A' && s[j] <= 'Z' || s[j] >= '0' && s[j] <= '9') {
+			j++
+		}
+		if j == 0 {
+			return false
+		}
+		s = s[j:]
+	}
+	return true
 }
 
 // Quota implements storage.QuotaSource via QuotaDetail.
@@ -2262,6 +2354,7 @@ var (
 	_ storage.Searcher            = (*Provider)(nil)
 	_ storage.Sharer              = (*Provider)(nil)
 	_ storage.Thumber             = (*Provider)(nil)
+	_ storage.ThumbnailSized      = (*Provider)(nil)
 	_ storage.QuotaSource         = (*Provider)(nil)
 	_ storage.DetailedQuotaSource = (*Provider)(nil)
 	_ storage.Versioner           = (*Provider)(nil)

@@ -24,10 +24,20 @@ import (
 // account or contract-test confirmation — the mock test pins
 // the shape we parse.
 
-var _ storage.Thumber = (*Provider)(nil)
+var (
+	_ storage.Thumber        = (*Provider)(nil)
+	_ storage.ThumbnailSized = (*Provider)(nil)
+)
 
-// Thumbnail implements storage.Thumber.
+// Thumbnail implements storage.Thumber at the 320 tier.
 func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
+	return p.ThumbnailSized(ctx, ref, 320)
+}
+
+// ThumbnailSized implements storage.ThumbnailSized: the
+// official size=WxH parameter carries the gallery's tier
+// (320/640/960, all divisible by 4 as required).
+func (p *Provider) ThumbnailSized(ctx context.Context, ref string, width int) (string, error) {
 	id, isDir, err := p.resolve(ctx, ref)
 	if err != nil {
 		return "", err
@@ -41,9 +51,13 @@ func (p *Provider) Thumbnail(ctx context.Context, ref string) (string, error) {
 		Path  string   `json:"path"`
 	}
 	// size must be WIDTHxHEIGHT with both sides divisible by 4
-	// or 5 (official constraint); 320x320 keeps the aspect
-	// ratio (no crop) for the masonry layout.
-	u := fmt.Sprintf("/getthumblink?fileid=%d&size=320x320", id)
+	// or 5 (official constraint); a square box keeps the
+	// aspect ratio (no crop) for the masonry layout, and the
+	// gallery tiers 320/640/960 are all divisible by 4.
+	if width <= 0 {
+		width = 320
+	}
+	u := fmt.Sprintf("/getthumblink?fileid=%d&size=%dx%d", id, width, width)
 	if err := p.doJSON(ctx, "Thumbnail", u, nil, &out); err != nil {
 		return "", err
 	}

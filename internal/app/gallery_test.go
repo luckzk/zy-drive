@@ -4,6 +4,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -801,5 +802,158 @@ func TestGalleryShowVideosFilter(t *testing.T) {
 	}
 	if st2, _ := a.GetSettings(); st2.GalleryShowVideos {
 		t.Fatal("showVideos did not persist off")
+	}
+}
+
+// TestGalleryThumbWidthTiers pins the 320/640/960 snap: a
+// Retina card asking 600 gets 640, a large card asking >800
+// gets 960, small asks stay 320.
+func TestGalleryThumbWidthTiers(t *testing.T) {
+	for _, tc := range []struct{ in, want int }{
+		{0, 320}, {200, 320}, {320, 320}, {400, 320},
+		{401, 640}, {600, 640}, {640, 640}, {800, 640},
+		{801, 960}, {960, 960}, {1600, 960},
+	} {
+		if got := galleryThumbWidth(tc.in); got != tc.want {
+			t.Fatalf("galleryThumbWidth(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestEXIFThumbUsableByTier: a 320px embedded thumb serves
+// the 320 tier but must not be stretched over 640/960.
+func TestEXIFThumbUsableByTier(t *testing.T) {
+	for _, tc := range []struct {
+		w, h, orient, width int
+		want                bool
+	}{
+		{320, 240, 1, 320, true},
+		{320, 240, 1, 640, false},
+		{160, 120, 1, 320, false},
+		{960, 720, 1, 960, true},
+		// Orientation 6 swaps axes: stored 240x320 displays
+		// 320 wide.
+		{240, 320, 6, 320, true},
+		{240, 320, 6, 640, false},
+		{240, 320, 1, 320, false},
+	} {
+		if got := exifThumbUsable(tc.w, tc.h, tc.orient, tc.width); got != tc.want {
+			t.Fatalf("exifThumbUsable(%d,%d,%d,%d) = %v, want %v",
+				tc.w, tc.h, tc.orient, tc.width, got, tc.want)
+		}
+	}
+}
+
+// galleryStubSizedThumber records the widths the gallery
+// asks for; sized links point at /t<width>, the plain link
+// at /plain.jpg.
+type galleryStubSizedThumber struct {
+	*galleryStubProvider
+	base       string
+	widths     []int
+	plainCalls int
+	badSized   bool
+}
+
+func (p *galleryStubSizedThumber) Thumbnail(_ context.Context, _ string) (string, error) {
+	p.plainCalls++
+	return p.base + "/plain.jpg", nil
+}
+
+func (p *galleryStubSizedThumber) ThumbnailSized(_ context.Context, _ string, width int) (string, error) {
+	p.widths = append(p.widths, width)
+	if p.badSized {
+		return p.base + "/bad", nil
+	}
+	return fmt.Sprintf("%s/t%d.jpg", p.base, width), nil
+}
+
+func gallerySizedMount(t *testing.T, a *App, p *galleryStubSizedThumber) string {
+	t.Helper()
+	now := time.Now().UTC()
+	m := &domain.Mount{ID: "mnt-sized", DisplayName: "od", Provider: domain.ProviderOneDrive,
+		AccountID: secretIDFor("mnt-sized"), Status: domain.MountOK, CreatedAt: now, UpdatedAt: now}
+	if err := a.DB.SaveMount(m, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	a.setHandle(m.ID, MountHandle{Mount: m, Provider: p})
+	return m.ID
+}
+
+// TestGalleryNativeThumbSizedByTier: the gallery passes the
+// snapped tier to ThumbnailSized, and tiers never share a
+// memory/disk cache entry (a 320 link must not answer 960).
+func TestGalleryNativeThumbSizedByTier(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	var imgBuf bytes.Buffer
+	if err := jpeg.Encode(&imgBuf, image.NewRGBA(image.Rect(0, 0, 40, 30)), nil); err != nil {
+		t.Fatal(err)
+	}
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits[r.URL.Path]++
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(imgBuf.Bytes())
+	}))
+	defer srv.Close()
+
+	stub := &galleryStubSizedThumber{
+		galleryStubProvider: &galleryStubProvider{listings: map[string][]domain.Node{}},
+		base:                srv.URL,
+	}
+	a := newTestApp(t)
+	mountID := gallerySizedMount(t, a, stub)
+	ctx := context.Background()
+	mt := "2026-12-26T00:00:00Z"
+	// 600 (Retina 300px card) snaps to 640; 1000 to 960;
+	// repeating 600 is a disk hit with no new provider ask.
+	for _, width := range []int{600, 1000, 600} {
+		res, err := a.GalleryThumbnail(ctx, "", mountID, "a.jpg", "a.jpg", "image", 10, mt, width)
+		if err != nil || res.Placeholder || !strings.HasPrefix(res.URL, "data:image/jpeg;base64,") {
+			t.Fatalf("width %d: %+v err=%v", width, res, err)
+		}
+	}
+	if fmt.Sprint(stub.widths) != "[640 960]" || stub.plainCalls != 0 {
+		t.Fatalf("sized widths=%v plain=%d, want [640 960]/0", stub.widths, stub.plainCalls)
+	}
+	if hits["/t640.jpg"] != 1 || hits["/t960.jpg"] != 1 || hits["/plain.jpg"] != 0 {
+		t.Fatalf("link hits = %v", hits)
+	}
+	if info, err := a.GalleryThumbCacheInfo(); err != nil || info.FileCount != 2 {
+		t.Fatalf("cache info = %+v err=%v, want 2 tier files", info, err)
+	}
+}
+
+// TestGalleryNativeThumbSizedFallbackNotCached: a sized link
+// that will not download falls back to the plain link for
+// display, but the small image is NOT cached under the
+// tier's key — the next ask retries the sized link.
+func TestGalleryNativeThumbSizedFallbackNotCached(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	stub := &galleryStubSizedThumber{
+		galleryStubProvider: &galleryStubProvider{listings: map[string][]domain.Node{}},
+		base:                srv.URL,
+		badSized:            true,
+	}
+	a := newTestApp(t)
+	mountID := gallerySizedMount(t, a, stub)
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		res, err := a.GalleryThumbnail(ctx, "", mountID, "a.jpg", "a.jpg", "image", 10,
+			"2026-12-26T00:00:00Z", 960)
+		if err != nil || res.URL != srv.URL+"/plain.jpg" {
+			t.Fatalf("ask %d: %+v err=%v, want plain link", i, res, err)
+		}
+	}
+	if len(stub.widths) != 2 {
+		t.Fatalf("sized asks = %v, want retry on second entry", stub.widths)
+	}
+	if info, err := a.GalleryThumbCacheInfo(); err != nil || info.FileCount != 0 {
+		t.Fatalf("cache info = %+v err=%v, want nothing cached", info, err)
 	}
 }

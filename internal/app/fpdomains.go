@@ -870,14 +870,50 @@ func (a *App) SetFPDomainHook(hook func(ctx context.Context, cmd, domainID, disp
 // fpSystemDomains returns the system's view of our domains,
 // via the shell hook when installed, else the bridge.
 func (a *App) fpSystemDomains() []FPSystemDomain {
-	if a.fpDomainHook != nil {
-		domains, err := a.fpDomainHook(context.Background(), "list", "", "")
-		if err != nil {
-			return nil
-		}
-		return domains
+	domains, _ := a.fpSystemDomainsCtx(context.Background())
+	return domains
+}
+
+// fpSystemDomainsCtx is fpSystemDomains bounded by ctx. The
+// shell hook rides the broker to the shell's main process
+// and can wait there (window closed, shell busy), so the
+// hook runs on its own goroutine and a ctx expiry abandons
+// the wait instead of hanging the caller — the abandoned
+// hook call still finishes into its buffered channel and
+// exits. known=false means the system's view could not be
+// obtained (hook error or ctx expiry): callers that render
+// live state must treat registration as unknown rather than
+// dressing the DB row up as confirmed. The in-process
+// bridge path keeps its historical contract (nil = no
+// system view available, known=true) so GetFPStatus on the
+// mygo route is unchanged.
+func (a *App) fpSystemDomainsCtx(ctx context.Context) (domains []FPSystemDomain, known bool) {
+	if a.fpDomainHook == nil {
+		return fpBridgeSystemDomains(), true
 	}
-	return fpBridgeSystemDomains()
+	type result struct {
+		domains []FPSystemDomain
+		err     error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				ch <- result{nil, fmt.Errorf("fp domain hook panic: %v", r)}
+			}
+		}()
+		d, err := a.fpDomainHook(ctx, "list", "", "")
+		ch <- result{d, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case r := <-ch:
+		if r.err != nil {
+			return nil, false
+		}
+		return r.domains, true
+	}
 }
 
 func (a *App) runFPHelper(ctx context.Context, args ...string) error {
@@ -1155,7 +1191,7 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 		// really gone (e.g. it was never registered).
 		log.Printf("fp: remove domain %s: %v", dom.DomainID, err)
 		gone := false
-		if system := a.fpSystemDomains(); system != nil {
+		if system, known := a.fpSystemDomainsCtx(ctx); known && system != nil {
 			gone = true
 			for _, sd := range system {
 				if sd.ID == dom.DomainID {
@@ -1236,6 +1272,18 @@ func fpSupportedKind(kind domain.ProviderKind) bool {
 // loaded yet gets a "loading" row — switch disabled in
 // the UI — and the page re-pulls until none are loading.
 func (a *App) GetFPStatus() []FPDomainStatus {
+	return a.getFPStatus(context.Background(), false)
+}
+
+// getFPStatus is GetFPStatus with a caller ctx and a light
+// mode for the menu bar: light skips the per-domain
+// directory-cache stats / pending scan and the
+// ~/Library/CloudStorage listing (the menu renders neither,
+// and both scan on every pull), and bounds the system-domain
+// query by ctx — when that query cannot answer in time the
+// registration state is reported "unknown" instead of
+// dressing the DB row's "on" up as confirmed live.
+func (a *App) getFPStatus(ctx context.Context, light bool) []FPDomainStatus {
 	loaded := a.ListMounts()
 	loadedByID := make(map[string]*domain.Mount, len(loaded))
 	for _, m := range loaded {
@@ -1285,10 +1333,15 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 	// 启用（userEnabled=false）时不能假报「已开启」
 	// （2026-12-17 编译机实测假阳性）。
 	sysByID := map[string]FPSystemDomain{}
-	for _, d := range a.fpSystemDomains() {
+	systemDomains, systemKnown := a.fpSystemDomainsCtx(ctx)
+	for _, d := range systemDomains {
 		sysByID[d.ID] = d
 	}
-	cloudStorageNames, cloudStorageKnown := fpCloudStorageEntryNames()
+	var cloudStorageNames []string
+	cloudStorageKnown := false
+	if !light {
+		cloudStorageNames, cloudStorageKnown = fpCloudStorageEntryNames()
+	}
 	for _, row := range mounts {
 		m := row.mount
 		supported := m.Caps.SupportsFileProvider
@@ -1311,20 +1364,22 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 				if copyName == "" {
 					copyName = fpDomainName(m)
 				}
-				// Unknown (CloudStorage unreadable) keeps
-				// the button: it is the only way in, and
-				// the click reports the real error.
-				st.LocalCopiesExist = !cloudStorageKnown ||
-					fpLocalCopiesExistIn(cloudStorageNames, copyName)
-				if stats, err := a.DB.FPDirCacheStats(dom.DomainID); err == nil {
-					st.CacheDirs = stats.Dirs
-					st.CacheItems = stats.Items
-					st.CacheBytes = stats.Bytes
-				}
-				if pending, err := a.DB.FPDirCachePendingDirs(dom.DomainID,
-					time.Now().Add(-fpapi.DirCacheTTL)); err == nil {
-					st.CachePendingDirs = pending
-					st.CacheComplete = st.CacheDirs > 0 && pending == 0
+				if !light {
+					// Unknown (CloudStorage unreadable) keeps
+					// the button: it is the only way in, and
+					// the click reports the real error.
+					st.LocalCopiesExist = !cloudStorageKnown ||
+						fpLocalCopiesExistIn(cloudStorageNames, copyName)
+					if stats, err := a.DB.FPDirCacheStats(dom.DomainID); err == nil {
+						st.CacheDirs = stats.Dirs
+						st.CacheItems = stats.Items
+						st.CacheBytes = stats.Bytes
+					}
+					if pending, err := a.DB.FPDirCachePendingDirs(dom.DomainID,
+						time.Now().Add(-fpapi.DirCacheTTL)); err == nil {
+						st.CachePendingDirs = pending
+						st.CacheComplete = st.CacheDirs > 0 && pending == 0
+					}
 				}
 				if strings.HasPrefix(dom.LastError, "目录预取异常") {
 					st.CacheWarning = dom.LastError
@@ -1350,6 +1405,12 @@ func (a *App) GetFPStatus() []FPDomainStatus {
 			if sys, ok := sysByID[st.DomainID]; ok && !sys.UserEnabled {
 				st.State = "system_disabled"
 			}
+		}
+		if light && !systemKnown &&
+			(st.State == "on" || st.State == "on_readonly") {
+			// The system-domain query timed out / failed:
+			// registration is unknown, not confirmed on.
+			st.State = "unknown"
 		}
 		st.StateText = fpStateText(st.State, st.LastError)
 		out = append(out, st)
@@ -1403,6 +1464,8 @@ func fpStateText(state, lastError string) string {
 		return "授权已过期，文件暂时打不开"
 	case "daemon_offline":
 		return "ZyDrive 未运行，打开应用后恢复"
+	case "unknown":
+		return "挂载状态未知（系统没响应）"
 	case "error":
 		if lastError != "" {
 			return "开启失败：" + fpHumanErrorText(lastError)

@@ -30,6 +30,7 @@ import {
   sourceColor,
   sourceLabel,
   thumbModeLabel,
+  thumbRequestWidth,
   type GalleryLayout,
   type ThumbQueueHandle,
 } from '../lib/gallery'
@@ -1104,8 +1105,16 @@ function GalleryCard({
           return
         }
         if (handle) return
+        // Measure the card when the request actually starts
+        // (not when it queued): display width × DPR, so
+        // Retina cards get 640/960-tier thumbnails instead of
+        // an upscaled 320. Cards already loaded keep theirs —
+        // a column/window change only affects new requests.
         handle = thumbQueue.enqueue(() =>
-          api.galleryThumbnail(item.sourceId, item.mountId, item.ref, item.name, item.kind, item.size, item.modTime, 320),
+          api.galleryThumbnail(
+            item.sourceId, item.mountId, item.ref, item.name, item.kind, item.size, item.modTime,
+            thumbRequestWidth(ref.current?.clientWidth ?? 0, window.devicePixelRatio),
+          ),
         )
         handle.promise
           .then((res) => {

@@ -42,7 +42,8 @@ func TestMenuStatusShapeAndAuth(t *testing.T) {
 	for _, key := range []string{
 		"version", "runningJobs", "uploadBps", "downloadBps",
 		"mountedCount", "mounts", "expiredMounts", "lastSyncAt",
-		"activeTransfers", "jobs", "imageHost", "recentImages",
+		"activeTransfers", "unavailableJobs", "failedJobs",
+		"jobs", "imageHost", "recentImages",
 	} {
 		if _, ok := out[key]; !ok {
 			t.Errorf("menu-status missing key %q (out = %v)", key, out)
@@ -79,8 +80,9 @@ func TestMenuAction(t *testing.T) {
 
 	code, out := menuReq(t, s, http.MethodPost, "/api/menu-action",
 		`{"action":"pause-all"}`, "test-token")
-	if code != http.StatusOK || out["ok"] != true || out["paused"] != float64(0) {
-		t.Fatalf("pause-all = %d %v, want 200 ok paused=0", code, out)
+	if code != http.StatusOK || out["ok"] != true || out["paused"] != float64(0) ||
+		out["unknown"] != float64(0) {
+		t.Fatalf("pause-all = %d %v, want 200 ok paused=0 unknown=0", code, out)
 	}
 
 	code, out = menuReq(t, s, http.MethodPost, "/api/menu-action",
@@ -189,5 +191,52 @@ func TestShellEventPayloadForwarding(t *testing.T) {
 	post(`{"name":"zydrive:exit-request"}`)
 	if name, data := nextEvent(); name != "zydrive:exit-request" || data != `{}` {
 		t.Fatalf("bare event = %q %q, want zydrive:exit-request {}", name, data)
+	}
+}
+
+// GET /api/menu-status?light=1 is the badge-poll shape:
+// exactly {version, expiredMounts}, expiredMounts [] not
+// null. GET /api/menu-image-host is exactly the 图床
+// target object. Both sit behind the same bearer auth.
+func TestMenuStatusLightAndImageHost(t *testing.T) {
+	s := newTestServer(t)
+
+	code, out := menuReq(t, s, http.MethodGet, "/api/menu-status?light=1", "", "test-token")
+	if code != http.StatusOK {
+		t.Fatalf("menu-status?light=1 code = %d, out = %v", code, out)
+	}
+	if len(out) != 2 {
+		t.Fatalf("light shape = %v, want exactly {version, expiredMounts}", out)
+	}
+	if _, ok := out["version"].(string); !ok {
+		t.Fatalf("light version = %v, want string", out["version"])
+	}
+	if arr, ok := out["expiredMounts"].([]any); !ok || arr == nil || len(arr) != 0 {
+		t.Fatalf("light expiredMounts = %v, want []", out["expiredMounts"])
+	}
+	if code, _ := menuReq(t, s, http.MethodGet, "/api/menu-status?light=1", "", "wrong"); code != http.StatusUnauthorized {
+		t.Fatalf("light wrong token code = %d, want 401", code)
+	}
+
+	code, out = menuReq(t, s, http.MethodGet, "/api/menu-image-host", "", "test-token")
+	if code != http.StatusOK {
+		t.Fatalf("menu-image-host code = %d, out = %v", code, out)
+	}
+	if len(out) != 4 {
+		t.Fatalf("menu-image-host shape = %v, want exactly {configured, mountId, mountName, folder}", out)
+	}
+	for _, key := range []string{"configured", "mountId", "mountName", "folder"} {
+		if _, ok := out[key]; !ok {
+			t.Errorf("menu-image-host missing key %q (%v)", key, out)
+		}
+	}
+	if out["configured"] != false {
+		t.Fatalf("menu-image-host configured = %v, want false on an empty app", out["configured"])
+	}
+	if code, _ := menuReq(t, s, http.MethodGet, "/api/menu-image-host", "", "wrong"); code != http.StatusUnauthorized {
+		t.Fatalf("menu-image-host wrong token code = %d, want 401", code)
+	}
+	if code, _ := menuReq(t, s, http.MethodPost, "/api/menu-image-host", "", "test-token"); code != http.StatusMethodNotAllowed {
+		t.Fatalf("menu-image-host POST code = %d, want 405", code)
 	}
 }

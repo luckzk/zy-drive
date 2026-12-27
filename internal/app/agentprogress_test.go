@@ -4,9 +4,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,5 +157,82 @@ func TestListJobProgressAgentUnreachable(t *testing.T) {
 	}
 	if !p.ObservedAt.Equal(seenAt) || p.RunID != "run-1" || p.Done != 3 {
 		t.Fatalf("unreachable progress = %+v, want last observed run-1 3/39 at %v", p, seenAt)
+	}
+}
+
+// TestListJobProgressParallelOrder: Agent fetches run in
+// parallel (bounded) and results stay in job order even
+// when later jobs answer first. Concurrency is asserted
+// with a counter, not wall-clock timing.
+func TestListJobProgressParallelOrder(t *testing.T) {
+	a := newTestApp(t)
+	var inflight, maxInflight atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/health":
+			_ = json.NewEncoder(w).Encode(agentapi.HealthResponse{
+				Online: true, ProtocolVersion: agentapi.ProtocolVersion,
+				EngineVersion: agentapi.EngineVersion, Time: time.Now().UTC(),
+			})
+		case strings.HasSuffix(r.URL.Path, "/progress"):
+			cur := inflight.Add(1)
+			for {
+				old := maxInflight.Load()
+				if cur <= old || maxInflight.CompareAndSwap(old, cur) {
+					break
+				}
+			}
+			// Earlier jobs answer last: completion order is
+			// the reverse of job order.
+			parts := strings.Split(r.URL.Path, "/")
+			id := parts[len(parts)-2]
+			var n int
+			_, _ = fmt.Sscanf(id, "job-%02d", &n)
+			time.Sleep(time.Duration(12-n) * 15 * time.Millisecond)
+			inflight.Add(-1)
+			_ = json.NewEncoder(w).Encode(agentapi.JobProgress{
+				JobID: id, Running: true, Phase: "transferring", Done: n,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	if err := a.AddAgent(&domain.Agent{ID: "ag-1", Name: "fake", Address: srv.URL}); err != nil {
+		t.Fatalf("AddAgent: %v", err)
+	}
+	const n = 12
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("job-%02d", i)
+		if err := a.DB.SaveSyncJob(&domain.SyncJob{
+			ID: id, Name: id, SrcMount: "mnt-1", DstMount: "mnt-2",
+			Direction: domain.DirectionCopy, RunOn: domain.RunOnAgent,
+			AgentID: "ag-1", Enabled: true,
+			CreatedAt: time.Now().UTC().Add(time.Duration(i) * time.Second),
+			UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("SaveSyncJob %s: %v", id, err)
+		}
+	}
+	wantOrder := make([]string, 0, n)
+	for _, j := range a.ListSyncJobs() {
+		wantOrder = append(wantOrder, j.ID)
+	}
+	out, err := a.ListJobProgress(context.Background())
+	if err != nil {
+		t.Fatalf("ListJobProgress: %v", err)
+	}
+	if len(out) != n {
+		t.Fatalf("progress entries = %d, want %d", len(out), n)
+	}
+	for i, p := range out {
+		if p.JobID != wantOrder[i] || p.Unavailable || !p.Running {
+			t.Fatalf("out[%d] = %+v, want job %s live (order preserved)", i, p, wantOrder[i])
+		}
+	}
+	if max := maxInflight.Load(); max < 2 || max > listJobProgressConcurrency {
+		t.Fatalf("max concurrent progress fetches = %d, want 2..%d (parallel but bounded)",
+			max, listJobProgressConcurrency)
 	}
 }

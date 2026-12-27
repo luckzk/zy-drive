@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/agentapi"
@@ -633,6 +634,14 @@ func (a *App) ListJobRuns(ctx context.Context, jobID string) ([]agentapi.RunResp
 	return c.ListRuns(ctx, jobID)
 }
 
+// listJobProgressConcurrency bounds parallel Agent fetches in
+// one ListJobProgress poll: enough that a menu open / page
+// poll with many Agent jobs is not serialized behind each
+// Agent's health+progress round-trips, small enough not to
+// stampede one Agent (or the proxy in front of it) when many
+// jobs share it.
+const listJobProgressConcurrency = 8
+
 // ListJobProgress returns the live progress of every sync job
 // (v0.44.0), one entry per job, for the sync page's poll —
 // the source of truth for the "立即同步" button's running state
@@ -651,8 +660,16 @@ func (a *App) ListJobRuns(ctx context.Context, jobID string) ([]agentapi.RunResp
 // persisted last-run detail after an app restart.
 func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, error) {
 	jobs := a.ListSyncJobs()
-	out := make([]agentapi.JobProgress, 0, len(jobs))
-	for _, j := range jobs {
+	out := make([]agentapi.JobProgress, len(jobs))
+	// fetched[i] marks an Agent entry that was really pulled
+	// live; its run stamps + remembered copy are applied
+	// after the parallel fetch, in job order, so DB writes
+	// and the remembered-progress map stay single-threaded
+	// even though the fetches race.
+	fetched := make([]bool, len(jobs))
+	sem := make(chan struct{}, listJobProgressConcurrency)
+	var wg sync.WaitGroup
+	for i, j := range jobs {
 		job := j
 		if job.RunOn == domain.RunOnLocal {
 			fillLocalStamps := func(p *agentapi.JobProgress) {
@@ -671,7 +688,7 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 			if p, ok := a.localProgressSnapshot(job.ID); ok {
 				a.ContinuousStatus(&p, job, watching)
 				fillLocalStamps(&p)
-				out = append(out, p)
+				out[i] = p
 			} else if p, ok := a.latestPersistedDetail(job.ID); ok {
 				// Resident panel (v0.72.39): after an app
 				// restart the last run's detail still shows.
@@ -679,49 +696,83 @@ func (a *App) ListJobProgress(ctx context.Context) ([]agentapi.JobProgress, erro
 				// desktop-side copy (v0.72.43).
 				a.ContinuousStatus(&p, job, watching)
 				fillLocalStamps(&p)
-				out = append(out, p)
+				out[i] = p
 			} else {
 				p := agentapi.JobProgress{JobID: job.ID, Running: a.isJobRunning(job.ID)}
 				a.ContinuousStatus(&p, job, watching)
 				fillLocalStamps(&p)
-				out = append(out, p)
+				out[i] = p
 			}
 			continue
 		}
-		ag, err := a.AgentForJob(job)
-		if err != nil || ag == nil {
-			out = append(out, a.unavailableAgentProgress(job.ID,
-				"这个任务没有指定可用的 Agent，拿不到它的运行状态。"))
+		// Agent jobs fetch in parallel (bounded, order kept by
+		// writing out[i]); ctx cancellation stops queued
+		// fetches from starting and aborts in-flight HTTP.
+		wg.Add(1)
+		go func(i int, job *domain.SyncJob) {
+			defer wg.Done()
+			defer func() {
+				// A panic fetching one job must not kill the
+				// process from a worker goroutine; the job
+				// reads unavailable for this poll.
+				if r := recover(); r != nil {
+					log.Printf("app: list job progress: job %q panic: %v", job.Name, r)
+					out[i] = a.unavailableAgentProgress(job.ID,
+						"拿不到这个任务的实时状态。")
+					fetched[i] = false
+				}
+			}()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				out[i] = a.unavailableAgentProgress(job.ID,
+					"状态获取已取消，拿不到这个任务的实时状态。")
+				return
+			}
+			ag, err := a.AgentForJob(job)
+			if err != nil || ag == nil {
+				out[i] = a.unavailableAgentProgress(job.ID,
+					"这个任务没有指定可用的 Agent，拿不到它的运行状态。")
+				return
+			}
+			c, err := a.agentClient(ctx, ag)
+			if err != nil {
+				log.Printf("app: list job progress: agent %q unreachable: %v", ag.Name, err)
+				out[i] = a.unavailableAgentProgress(job.ID,
+					fmt.Sprintf("连不上 Agent「%s」，拿不到实时状态。", ag.Name))
+				return
+			}
+			p, err := c.Progress(ctx, job.ID)
+			if err != nil {
+				// An Agent that predates /progress answers 404:
+				// say so plainly instead of dropping the job.
+				log.Printf("app: list job progress: job %q: %v", job.Name, err)
+				out[i] = a.unavailableAgentProgress(job.ID,
+					fmt.Sprintf("Agent「%s」版本较旧，没有进度接口，请更新服务器上的 Agent。", ag.Name))
+				return
+			}
+			p.JobID = job.ID
+			p.Unavailable = false
+			p.UnavailableReason = ""
+			p.ObservedAt = time.Now().UTC()
+			out[i] = p
+			fetched[i] = true
+		}(i, job)
+	}
+	wg.Wait()
+	for i, job := range jobs {
+		if !fetched[i] {
 			continue
 		}
-		c, err := a.agentClient(ctx, ag)
-		if err != nil {
-			log.Printf("app: list job progress: agent %q unreachable: %v", ag.Name, err)
-			out = append(out, a.unavailableAgentProgress(job.ID,
-				fmt.Sprintf("连不上 Agent「%s」，拿不到实时状态。", ag.Name)))
-			continue
-		}
-		p, err := c.Progress(ctx, job.ID)
-		if err != nil {
-			// An Agent that predates /progress answers 404:
-			// say so plainly instead of dropping the job.
-			log.Printf("app: list job progress: job %q: %v", job.Name, err)
-			out = append(out, a.unavailableAgentProgress(job.ID,
-				fmt.Sprintf("Agent「%s」版本较旧，没有进度接口，请更新服务器上的 Agent。", ag.Name)))
-			continue
-		}
-		p.JobID = job.ID
+		p := out[i]
 		// v0.72.61: correct the desktop job row's run stamps
 		// from the Agent's records — the run finished over
 		// there, so this row otherwise says 还没跑过 forever.
 		if a.DB != nil && (p.LastRunAt != nil || p.LastSuccessAt != nil) {
 			_ = a.DB.SyncJobRunStamps(job.ID, p.LastRunAt, p.LastRunOK, p.LastSuccessAt)
 		}
-		p.Unavailable = false
-		p.UnavailableReason = ""
-		p.ObservedAt = time.Now().UTC()
 		a.rememberAgentProgress(p)
-		out = append(out, p)
 	}
 	return out, nil
 }

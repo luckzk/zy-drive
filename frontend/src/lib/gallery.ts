@@ -113,6 +113,22 @@ export function galleryEmptyState(
   return filterSourceId ? 'filter-empty' : 'no-items'
 }
 
+/** Pixel width to request for a card's thumbnail: the card's
+ * actual display width × devicePixelRatio (capped at 2 —
+ * Retina is 2, beyond that is bytes nobody can see), so a
+ * 300px card on a Retina screen asks for 600 and the backend
+ * serves its 640 tier instead of upscaling 320. Measured per
+ * card at request time, so column-count/window changes apply
+ * to cards not yet loaded without re-fetching loaded ones.
+ * Unknown width (not laid out yet) falls back to 320. */
+export function thumbRequestWidth(displayWidth: number, devicePixelRatio: number): number {
+  if (!Number.isFinite(displayWidth) || displayWidth <= 0) return 320
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
+    ? Math.min(devicePixelRatio, 2)
+    : 1
+  return Math.ceil(displayWidth * dpr)
+}
+
 /** Density slider is 3–6 columns; anything else clamps. */
 export function clampColumns(n: number): number {
   if (!Number.isFinite(n)) return 4

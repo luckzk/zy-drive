@@ -4,7 +4,12 @@
 // Run: node --test frontend/tests/imageHostTarget.test.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { imageHostTargetEquals, mergeImageHostTarget } from '../src/lib/imageHostTarget.ts'
+import {
+  imageHostTargetEquals,
+  mergeImageHostTarget,
+  resolveImageHostFolder,
+  resolveImageHostMount,
+} from '../src/lib/imageHostTarget.ts'
 
 const empty = { mountId: '', folders: {} }
 
@@ -74,4 +79,91 @@ test('equals: same target, folder order aside', () => {
     imageHostTargetEquals(a, { mountId: 'mnt-a', folders: { x: '1', y: '3' } }),
     false,
   )
+})
+
+// --- resolveImageHostMount: never-set vs remembered-but-gone ---
+
+const resolve = (over) =>
+  resolveImageHostMount({
+    rememberedMountId: '',
+    supportedMountIds: ['mnt-a', 'mnt-b'],
+    rememberedKnown: true,
+    mountsLoading: false,
+    ...over,
+  })
+
+test('remembered supported mount is the target', () => {
+  assert.deepEqual(resolve({ rememberedMountId: 'mnt-b' }), {
+    status: 'ready',
+    mountId: 'mnt-b',
+  })
+})
+
+test('never set defaults to the first supported mount', () => {
+  assert.deepEqual(resolve({ rememberedMountId: '' }), { status: 'default', mountId: 'mnt-a' })
+  assert.deepEqual(resolve({ rememberedMountId: null }), { status: 'default', mountId: 'mnt-a' })
+})
+
+test('remembered mount deleted: missing, never silently switched', () => {
+  assert.deepEqual(resolve({ rememberedMountId: 'mnt-gone' }), {
+    status: 'missing',
+    mountId: null,
+    rememberedMountId: 'mnt-gone',
+  })
+})
+
+test('remembered mount no longer supported: also missing', () => {
+  assert.equal(
+    resolve({ rememberedMountId: 'mnt-a', supportedMountIds: ['mnt-b'] }).status,
+    'missing',
+  )
+})
+
+test('absence is not proven while core unread or mounts loading', () => {
+  assert.deepEqual(resolve({ rememberedMountId: 'mnt-gone', rememberedKnown: false }), {
+    status: 'pending',
+    mountId: null,
+  })
+  assert.deepEqual(resolve({ rememberedMountId: 'mnt-gone', mountsLoading: true }), {
+    status: 'pending',
+    mountId: null,
+  })
+  assert.equal(resolve({ rememberedKnown: false }).status, 'pending')
+})
+
+test('no supported mounts at all', () => {
+  assert.deepEqual(resolve({ supportedMountIds: [] }), { status: 'none', mountId: null })
+  assert.deepEqual(resolve({ supportedMountIds: [], mountsLoading: true }), {
+    status: 'pending',
+    mountId: null,
+  })
+})
+
+// --- root folder ("") through merge / mirror resolution ---
+
+test('local root pick migrates when core has no folder entry', () => {
+  const local = { mountId: 'mnt-a', folders: { 'mnt-a': '' } }
+  assert.deepEqual(mergeImageHostTarget(empty, local).folders, { 'mnt-a': '' })
+})
+
+test('equals: root pick differs from no entry (migration save not skipped)', () => {
+  assert.equal(
+    imageHostTargetEquals(
+      { mountId: 'mnt-a', folders: { 'mnt-a': '' } },
+      { mountId: 'mnt-a', folders: {} },
+    ),
+    false,
+  )
+})
+
+test('resolve folder: remembered root beats mirror and default', () => {
+  assert.equal(resolveImageHostFolder({ 'mnt-a': '' }, 'mnt-a', 'pics', 'ZyDrive图床'), '')
+  assert.equal(resolveImageHostFolder({}, 'mnt-a', '', 'ZyDrive图床'), '')
+})
+
+test('resolve folder: core folder beats mirror, absent everywhere defaults', () => {
+  assert.equal(resolveImageHostFolder({ 'mnt-a': 'core' }, 'mnt-a', 'local', 'def'), 'core')
+  assert.equal(resolveImageHostFolder({}, 'mnt-a', 'local', 'def'), 'local')
+  assert.equal(resolveImageHostFolder({}, 'mnt-a', null, 'def'), 'def')
+  assert.equal(resolveImageHostFolder({ 'mnt-b': 'x' }, 'mnt-a', undefined, 'def'), 'def')
 })

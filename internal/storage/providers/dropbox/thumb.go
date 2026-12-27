@@ -48,11 +48,17 @@ func (p *Provider) ThumbnailBytes(ctx context.Context, ref string, width int) (i
 		return nil, "", p.wrap("Thumbnail", storage.ErrNoThumbnail)
 	}
 	// Official size tiers; bestfit keeps the aspect ratio
-	// inside the box. 480x320 covers the gallery's 320 tier,
-	// 960x640 its 640 tier.
-	size := "w480h320"
-	if width > 400 {
-		size = "w960h640"
+	// inside the box. The boxes are landscape, so the height
+	// cap binds portrait photos first — each gallery tier
+	// takes the box one step up so a 3:4 portrait still lands
+	// near the requested width (640 tier -> w1024h768 ->
+	// 576px-wide portrait; 960 -> w2048h1536 -> 1152px).
+	size := "w640h480"
+	switch {
+	case width > 800:
+		size = "w2048h1536"
+	case width > 400:
+		size = "w1024h768"
 	}
 	req, err := p.contentReq(ctx, http.MethodPost, "/2/files/get_thumbnail_v2",
 		map[string]any{
