@@ -141,8 +141,8 @@ export default function App() {
   const [showAddMount, setShowAddMount] = useState(false)
   const [reauthMount, setReauthMount] = useState<Mount | null>(null)
   // Toasts (v0.13.0, top-right): transient confirmations such as
-  // "已在文件管理器中打开 … 所在位置。" — at most three at once,
-  // oldest dropped first.
+  // "已在文件管理器中打开 … 所在位置。" — at most three at once;
+  // only ok toasts are dropped to make room, never errors.
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const toastId = useRef(0)
   // v0.54.0: second arg picks the tone — ok (default, 5s) or error
@@ -167,11 +167,15 @@ export default function App() {
       }
       const id = ++toastId.current
       const item: ToastItem = { id, message, tone: tone ?? 'ok', action, key }
-      // At most three at once; a loading toast is never the one
-      // dropped to make room (its done/failed update needs it).
+      // At most three at once — but only ok toasts make room.
+      // An error toast never auto-dismisses because the failure
+      // reason must stay readable; silently dropping it for a
+      // newer toast broke exactly that. Loading toasts stay too
+      // (their done/failed update needs the slot). If errors
+      // alone exceed three, they stack and the host scrolls.
       let next = [...prev, item]
       while (next.length > 3) {
-        const drop = next.findIndex((t) => t.tone !== 'loading' && t.id !== id)
+        const drop = next.findIndex((t) => t.tone === 'ok' && t.id !== id)
         if (drop < 0) break
         next = next.filter((_, j) => j !== drop)
       }
@@ -309,6 +313,23 @@ export default function App() {
   // DOM 事件回传，落点是 api.confirmExit（ConfirmExit Bind）。
   const [exitDialog, setExitDialog] = useState<ExitSummary | null>(null)
   const exitDialogOpenRef = useRef(false)
+  // Tell the Swift shell the page is alive and handling the
+  // quit / menu route: without this the shell's 5s native
+  // fallback fires while this dialog is still open (user
+  // thinking >5s) and stacks a second native confirm on
+  // top, and menu routes clicked during a reload have no
+  // "page ready" signal to queue against. No-op outside
+  // the shell (mygo / browser have no message handler).
+  const postShellMessage = useCallback((action: string) => {
+    try {
+      const w = window as unknown as {
+        webkit?: { messageHandlers?: { shell?: { postMessage: (m: unknown) => void } } }
+      }
+      w.webkit?.messageHandlers?.shell?.postMessage({ action })
+    } catch {
+      // 不在 Swift 壳里：没有这个通道。
+    }
+  }, [])
   const notifyExitDecision = useCallback((quit: boolean) => {
     try {
       const w = window as unknown as { __zydriveExitDecision?: (quit: boolean) => void }
@@ -327,7 +348,15 @@ export default function App() {
     [notifyExitDecision],
   )
   const requestExit = useCallback(async () => {
-    if (exitDialogOpenRef.current) return
+    // Ack first, even if the dialog is already open: the
+    // shell cancels its native fallback on this, so a slow
+    // summary read or a long think never stacks two
+    // confirm dialogs.
+    postShellMessage('exit-request-ack')
+    if (exitDialogOpenRef.current) {
+      postShellMessage('exit-dialog-open')
+      return
+    }
     let st: ExitSummary
     try {
       st = await api.getExitSummary()
@@ -336,13 +365,20 @@ export default function App() {
       closeExitDialog(true)
       return
     }
-    if (st.runningSyncJobs === 0 && st.activeTransfers === 0) {
+    if (
+      st.runningSyncJobs === 0 &&
+      st.activeTransfers === 0 &&
+      (st.externalPlaybacks ?? 0) === 0 &&
+      (st.systemOpenDownloads ?? 0) === 0 &&
+      (st.imageHostUploads ?? 0) === 0
+    ) {
       closeExitDialog(true)
       return
     }
     exitDialogOpenRef.current = true
     setExitDialog(st)
-  }, [closeExitDialog])
+    postShellMessage('exit-dialog-open')
+  }, [closeExitDialog, postShellMessage])
   useEffect(() => {
     let off: (() => void) | undefined
     try {
@@ -758,9 +794,13 @@ export default function App() {
     }
   }, [loadMounts, loadQuotas])
 
-  // 回到文件浏览页时重数一次（任务在同步页里增删）。
+  // 同步徽标（已保存任务总数）：切页重数 + 20 秒轮询——任务在
+  // 同步页里增删时侧栏徽标就在眼前，只靠回浏览页刷新会一直
+  // 显示旧数。listSyncJobs 是本地读，轮询成本可忽略。
   useEffect(() => {
-    if (page === 'browse') void loadSyncJobCount()
+    void loadSyncJobCount()
+    const t = setInterval(() => void loadSyncJobCount(), 20000)
+    return () => clearInterval(t)
   }, [page, loadSyncJobCount])
 
   // Poll the transfer queue while the app is open.
@@ -1084,11 +1124,15 @@ export default function App() {
     }
     const onDom = (e: Event) => handle((e as CustomEvent).detail)
     window.addEventListener('zydrive:menu-action', onDom)
+    // Listener is live: menu routes the shell queued while
+    // the page was loading/reloading can be delivered now
+    // instead of on a guessed delay after didFinish.
+    postShellMessage('page-ready')
     return () => {
       off?.()
       window.removeEventListener('zydrive:menu-action', onDom)
     }
-  }, [navigate, openSettingsTab, openReauth, pushToast])
+  }, [navigate, openSettingsTab, openReauth, pushToast, postShellMessage])
 
   return (
     <div className="app-shell">
@@ -1245,6 +1289,7 @@ export default function App() {
                     playerState={playerState}
                     onSwitchMount={selectMount}
                     onMountsChanged={() => void loadMounts()}
+                    onReauth={openReauth}
                   />
                 ) : null}
               </>

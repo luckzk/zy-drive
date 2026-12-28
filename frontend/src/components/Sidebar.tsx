@@ -798,7 +798,11 @@ export default function Sidebar({
               aria-current={page === p ? 'page' : undefined}
             >
               <NavIcon page={p} /> <span className="nav-label">{label}</span>
-              {p === 'sync' && syncJobCount !== undefined && syncJobCount > 0 && <span className="cnt">{syncJobCount}</span>}
+              {p === 'sync' && syncJobCount !== undefined && syncJobCount > 0 && (
+                <span className="cnt" title={`已保存 ${syncJobCount} 个同步任务`} aria-label={`已保存 ${syncJobCount} 个同步任务`}>
+                  {syncJobCount} 个任务
+                </span>
+              )}
             </button>
           )
         })}
@@ -1030,7 +1034,7 @@ export default function Sidebar({
               if (!('mount' in row)) {
                 const s = row.summary
                 return (
-                  <div key={`sk-${s.id}`} className="mount-card" style={{ cursor: 'default' }} aria-label={`${s.displayName} 加载中`}>
+                  <div key={`sk-${s.id}`} className="mount-card" style={{ cursor: 'default' }} title={s.displayName} aria-label={`${s.displayName} 加载中`}>
                     <BrandLogo provider={s.provider} endpointHost={s.endpointHost} />
                     <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
                       <div className="mount-name" title={s.displayName}>
@@ -1064,7 +1068,11 @@ export default function Sidebar({
                     data-mount-id={m.id}
                     className={`mount-card stagger-item${m.id === activeMountId ? ' active' : ''}${pressMountId === m.id ? ' pressing' : ''}`}
                     style={staggerStyle(mi)}
-                    title={isPending ? '正在更新这个网盘的状态…' : '长按拖动可排序 / 换组'}
+                    title={
+                      isPending
+                        ? `${m.displayName}（正在更新状态…）`
+                        : `${m.displayName}（长按拖动可排序 / 换组）`
+                    }
                     onClick={() => {
                       if (suppressClickRef.current) {
                         suppressClickRef.current = false

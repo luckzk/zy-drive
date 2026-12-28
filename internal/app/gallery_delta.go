@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -48,9 +49,9 @@ import (
 // must run the full scan instead (reason already logged);
 // true when the scan finished here, successfully or with a
 // failure event published.
-func (a *App) runGalleryDeltaScan(src cache.GallerySource, quiet bool, h MountHandle, ds storage.DeltaSource) bool {
+func (a *App) runGalleryDeltaScan(ctx context.Context, src cache.GallerySource, quiet bool, h MountHandle, ds storage.DeltaSource) bool {
 	label := a.gallerySourceLabel(src)
-	if !quiet {
+	if !quiet && a.galleryScanAlive(src) {
 		a.Events().Publish(Event{
 			Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
 			MountID: src.MountID,
@@ -58,6 +59,10 @@ func (a *App) runGalleryDeltaScan(src cache.GallerySource, quiet bool, h MountHa
 		})
 	}
 	fail := func(err error) bool {
+		if errors.Is(err, cache.ErrGallerySourceGone) || ctx.Err() != nil ||
+			!a.galleryScanAlive(src) {
+			return true // removed mid-scan: silent, no fallback
+		}
 		log.Printf("gallery: delta scan %s mount=%s: %v", src.ID, src.MountID, err)
 		a.Events().Publish(Event{
 			Type: EventGalleryScanFailed, JobID: "gallery:" + src.ID,
@@ -67,9 +72,11 @@ func (a *App) runGalleryDeltaScan(src cache.GallerySource, quiet bool, h MountHa
 		})
 		return true
 	}
-	ctx := context.Background()
 	changes, newCursor, err := ds.Delta(ctx, src.DeltaCursor)
 	if err != nil {
+		if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
+			return true // removed mid-scan: no full-scan fallback
+		}
 		// Dead cursor, auth expiry, network, 429 — the full
 		// scan is the arbiter: it rebuilds the cursor when
 		// the drive answers, and fails with the real reason
@@ -97,6 +104,9 @@ func (a *App) runGalleryDeltaScan(src cache.GallerySource, quiet bool, h MountHa
 	model := newGalleryDeltaModel(src, oldItems, oldDirs, caseInsensitive)
 	decline, err := model.apply(ctx, h.Provider, changes)
 	if err != nil {
+		if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
+			return true
+		}
 		log.Printf("gallery: delta scan %s: %v, falling back to full scan", src.ID, err)
 		return false
 	}
@@ -105,11 +115,18 @@ func (a *App) runGalleryDeltaScan(src cache.GallerySource, quiet bool, h MountHa
 		return false
 	}
 	res := model.diff(newCursor)
+	if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
+		return true
+	}
 	if err := a.DB.ApplyGalleryDelta(src.ID, res); err != nil {
 		return fail(err)
 	}
+	if !a.galleryScanAlive(src) {
+		return true
+	}
 	count, _ := a.DB.GalleryItemCount(src.ID)
 	a.invalidateGalleryThumbs(src, oldItems)
+	a.clearGalleryNegatives(src)
 	changed := len(res.UpsertItems) + len(res.DeleteRefs)
 	if quiet && changed == 0 {
 		return true // freshness delta, nothing new: no Toast
@@ -122,6 +139,9 @@ func (a *App) runGalleryDeltaScan(src cache.GallerySource, quiet bool, h MountHa
 		msg = fmt.Sprintf("画廊来源「%s」已是最新，共 %d 张照片和视频。", label, count)
 	default:
 		msg = fmt.Sprintf("画廊来源「%s」增量更新完成，共 %d 张照片和视频（更新 %d 项）。", label, count, changed)
+	}
+	if !a.galleryScanAlive(src) {
+		return true
 	}
 	a.Events().Publish(Event{
 		Type: EventGalleryScanDone, JobID: "gallery:" + src.ID,

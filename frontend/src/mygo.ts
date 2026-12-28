@@ -596,6 +596,9 @@ export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress
 export interface ExitSummary {
   runningSyncJobs: number;
   activeTransfers: number;
+  externalPlaybacks: number;
+  systemOpenDownloads: number;
+  imageHostUploads: number;
 }
 
 /**

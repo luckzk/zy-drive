@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/storage"
@@ -31,9 +32,11 @@ import (
 //     ~/Library/Caches/com.luckzk.zy-drive/preview, Windows
 //     %LOCALAPPDATA%/zy-drive/preview, Linux ~/.cache/zy-drive/
 //     preview). Key: sha256(mount_id + "\x00" + ref), so two
-//     mounts with the same file name never collide. The file keeps
-//     its original name (sanitized) after the key, so the OS picks
-//     the right app by extension.
+//     mounts with the same file name never collide. Each copy
+//     lives in its own <key>/ subdirectory under the file's REAL
+//     name (from Stat, never the ref — Drive/Box refs are opaque
+//     IDs with no name or extension), so Finder and the opening
+//     app show the true name and pick by the true extension.
 //   - Manifest: the preview_cache table in app.db (size, remote
 //     mtime, last access). Reconciled with disk at startup: a row
 //     without a file is dropped, a file without a row (including
@@ -85,29 +88,65 @@ func previewCacheKey(mountID, ref string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// previewCacheFilename keeps the original name (so the OS picks
-// the right app) after the key. Unsafe characters become '_';
-// the whole name is capped so key + name never exceeds the
-// filesystem's filename limit.
+// previewCacheFilename is the on-disk relative path of one
+// cached copy: "<key>/<real name>". The name is the file's real
+// display name (Stat.Name) with only filesystem-hostile
+// characters replaced — Unicode (Chinese names included),
+// spaces and parentheses survive, so what Finder shows is the
+// name the user knows. Overlong names are trimmed from the stem
+// (rune-safe) so the extension always survives: an extensionless
+// copy is one the OS cannot pick an app for.
 func previewCacheFilename(key, name string) string {
-	base := filepath.Base(name)
+	return filepath.Join(key, sanitizeCacheName(name))
+}
+
+func sanitizeCacheName(name string) string {
+	// A name is one path segment; take the last segment of
+	// either separator flavour (a cloud name must never become
+	// a path out of the cache dir).
+	name = strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
 	var b strings.Builder
-	for _, r := range base {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
+	for _, r := range name {
+		switch {
+		case r < 0x20 || r == 0x7f:
 			b.WriteByte('_')
+		case strings.ContainsRune(`<>:"/\\|?*`, r):
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
 		}
 	}
-	safe := b.String()
-	if safe == "" || safe == "." || safe == ".." {
-		safe = "file"
+	safe := strings.Trim(b.String(), " .")
+	if safe == "" {
+		return "file"
 	}
-	fn := key + "_" + safe
-	if len(fn) > 200 {
-		fn = fn[:200]
+	ext := filepath.Ext(safe)
+	stem := strings.TrimSuffix(safe, ext)
+	if strings.Trim(stem, " .") == "" {
+		stem = "file"
 	}
-	return fn
+	// Windows reserved device names cannot be file names there.
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		stem = "_" + stem
+	}
+	// Cap the component at 200 bytes, trimming the stem
+	// rune-by-rune so a multi-byte character is never split
+	// and the extension is never the part that goes.
+	for len(stem)+len(ext) > 200 && stem != "" {
+		_, size := utf8.DecodeLastRuneInString(stem)
+		stem = stem[:len(stem)-size]
+	}
+	stem = strings.TrimRight(stem, " .")
+	if stem == "" {
+		stem = "file"
+	}
+	return stem + ext
 }
 
 // previewCache is one App's cache manager. All methods are safe
@@ -231,19 +270,37 @@ func (pc *previewCache) reconcileLocked() error {
 			}
 		}
 	}
-	files, err := os.ReadDir(pc.dir)
-	if err != nil {
-		if firstErr == nil {
-			firstErr = err
+	// Copies live one per <key>/ subdirectory (older builds
+	// wrote flat "<key>_<name>" files): anything on disk the
+	// manifest does not name — flat leftovers, orphan .part
+	// temps, copies under a stale name — is deleted, and
+	// directories left empty go too.
+	err = filepath.WalkDir(pc.dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || path == pc.dir {
+			return nil
 		}
-		return firstErr
+		rel, rerr := filepath.Rel(pc.dir, path)
+		if rerr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !known[rel] {
+			if rerr := os.Remove(path); rerr != nil && firstErr == nil {
+				firstErr = rerr
+			}
+		}
+		return nil
+	})
+	if err != nil && firstErr == nil {
+		firstErr = err
 	}
-	for _, f := range files {
-		if f.IsDir() || known[f.Name()] {
-			continue
-		}
-		if err := os.Remove(filepath.Join(pc.dir, f.Name())); err != nil && firstErr == nil {
-			firstErr = err
+	if dirs, rerr := os.ReadDir(pc.dir); rerr == nil {
+		for _, d := range dirs {
+			if d.IsDir() {
+				_ = os.Remove(filepath.Join(pc.dir, d.Name())) // only succeeds when empty
+			}
 		}
 	}
 	return firstErr
@@ -276,7 +333,11 @@ func (pc *previewCache) trimLocked(limitMB int) error {
 		if e.LastAccess.After(cutoff) {
 			continue
 		}
-		_ = os.Remove(filepath.Join(pc.dir, e.Filename))
+		full := filepath.Join(pc.dir, e.Filename)
+		_ = os.Remove(full)
+		if dir := filepath.Dir(full); dir != pc.dir {
+			_ = os.Remove(dir) // key dir, when now empty
+		}
 		if err := pc.db.DeletePreviewEntry(e.Key); err != nil {
 			return err
 		}
@@ -288,8 +349,8 @@ func (pc *previewCache) trimLocked(limitMB int) error {
 // ensure returns the cached local path for one remote file,
 // downloading it (through the shared limiter, atomically) when
 // the cache has no fresh copy. reused reports a cache hit.
-func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, limiter *transfer.Limiter, mountID, ref string, size int64, mtime time.Time) (path string, reused bool, err error) {
-	return pc.ensureWithProgress(ctx, provider, limiter, mountID, ref, size, mtime, nil)
+func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, limiter *transfer.Limiter, mountID, ref, displayName string, size int64, mtime time.Time) (path string, reused bool, err error) {
+	return pc.ensureWithProgress(ctx, provider, limiter, mountID, ref, displayName, size, mtime, nil)
 }
 
 // ensureWithProgress is ensure plus a progress callback
@@ -299,7 +360,7 @@ func (pc *previewCache) ensure(ctx context.Context, provider storage.Provider, l
 // "complete" copy the system app then chokes on. size <= 0
 // (unknown) skips the check — there is nothing to check
 // against.
-func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage.Provider, limiter *transfer.Limiter, mountID, ref string, size int64, mtime time.Time, onProgress func(done, total int64)) (path string, reused bool, err error) {
+func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage.Provider, limiter *transfer.Limiter, mountID, ref, displayName string, size int64, mtime time.Time, onProgress func(done, total int64)) (path string, reused bool, err error) {
 	key := previewCacheKey(mountID, ref)
 	// Per-file lock first (same file: one download, the second
 	// caller reuses the result), then the shared read lock so
@@ -309,12 +370,27 @@ func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage
 	defer fl.Unlock()
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
-	name := filepath.Base(ref)
+	// The copy carries the file's real name. displayName comes
+	// from Stat — for Drive/Box the ref is an opaque ID, and
+	// naming the copy after it gave Finder a gibberish,
+	// extensionless file. Only a provider that reports no name
+	// at all falls back to the ref's last segment.
+	name := strings.TrimSpace(displayName)
+	if name == "" {
+		name = filepath.Base(ref)
+	}
 	filename := previewCacheFilename(key, name)
 	full := filepath.Join(pc.dir, filename)
 
+	var staleFilename string
 	if e, err := pc.db.LoadPreviewEntry(key); err == nil && e != nil {
-		if e.Size == size && e.RemoteMtime.Equal(mtime) {
+		if e.Filename != filename {
+			// Renamed remotely, or a flat "<key>_<name>" copy
+			// from an older build: the old copy goes once the
+			// new one lands (below), never before.
+			staleFilename = e.Filename
+		}
+		if e.Size == size && e.RemoteMtime.Equal(mtime) && staleFilename == "" {
 			if fi, serr := os.Stat(full); serr == nil && fi.Size() == size {
 				now := time.Now().UTC()
 				e.LastAccess = now
@@ -322,6 +398,10 @@ func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage
 				return full, true, nil
 			}
 		}
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
+		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
 
 	rc, err := provider.OpenRead(ctx, ref)
@@ -383,6 +463,13 @@ func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage
 		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
+	if staleFilename != "" {
+		stale := filepath.Join(pc.dir, staleFilename)
+		_ = os.Remove(stale)
+		if dir := filepath.Dir(stale); dir != pc.dir {
+			_ = os.Remove(dir)
+		}
+	}
 	return full, false, nil
 }
 
@@ -420,17 +507,23 @@ func (pc *previewCache) clearLocked() (freedBytes int64, count int, err error) {
 		_ = os.Remove(full)
 	}
 	// Orphans the manifest never knew about (a crash between
-	// rename and SavePreviewEntry leaves one) go too.
-	if files, rerr := os.ReadDir(pc.dir); rerr == nil {
-		for _, f := range files {
-			if f.IsDir() {
-				continue
+	// rename and SavePreviewEntry leaves one) go too — walk
+	// the per-key subdirectories, then drop the empty dirs.
+	_ = filepath.WalkDir(pc.dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if fi, serr := os.Stat(path); serr == nil {
+			freedBytes += fi.Size()
+		}
+		_ = os.Remove(path)
+		return nil
+	})
+	if dirs, rerr := os.ReadDir(pc.dir); rerr == nil {
+		for _, d := range dirs {
+			if d.IsDir() {
+				_ = os.Remove(filepath.Join(pc.dir, d.Name()))
 			}
-			full := filepath.Join(pc.dir, f.Name())
-			if fi, serr := os.Stat(full); serr == nil {
-				freedBytes += fi.Size()
-			}
-			_ = os.Remove(full)
 		}
 	}
 	if err := pc.db.DeleteAllPreviewEntries(); err != nil {
@@ -552,7 +645,7 @@ func (a *App) previewCacheEnsureProgress(ctx context.Context, mountID, ref strin
 	if err != nil {
 		return "", err
 	}
-	path, _, err := pc.ensureWithProgress(ctx, h.Provider, a.transferLimiter, mountID, ref, st.Size, st.ModTime, onProgress)
+	path, _, err := pc.ensureWithProgress(ctx, h.Provider, a.transferLimiter, mountID, ref, st.Name, st.Size, st.ModTime, onProgress)
 	if err != nil {
 		return "", err
 	}

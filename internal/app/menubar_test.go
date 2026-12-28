@@ -738,3 +738,115 @@ func TestPauseAllFailureSanitized(t *testing.T) {
 		t.Fatalf("raw pause error missing from log: %q", logs.String())
 	}
 }
+
+// TestMenuBarImageHostExpiredAndDefaultHealthy: a
+// remembered target whose auth expired resolves
+// "expired" (named, unconfigured — never silently
+// switched), and the never-picked default skips an
+// expired first drive for the first healthy one; with
+// only expired drives the default is "expired", not a
+// configured upload into a dead token.
+func TestMenuBarImageHostExpiredAndDefaultHealthy(t *testing.T) {
+	a := newTestApp(t)
+	a.setHandle("mnt-exp", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-exp", DisplayName: "过期图床盘", Provider: domain.ProviderOneDrive,
+		Status: domain.MountAuthExpired, Caps: domain.Caps{SupportsImageHost: true},
+	}})
+	a.setHandle("mnt-ok", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-ok", DisplayName: "健康图床盘", Provider: domain.ProviderS3,
+		Status: domain.MountOK, Caps: domain.Caps{SupportsImageHost: true},
+	}})
+
+	// Never picked: default is the healthy drive, not the
+	// expired first one.
+	if ih := a.MenuBarImageHostTarget(); ih.Status != "default" || !ih.Configured ||
+		ih.MountID != "mnt-ok" || ih.MountName != "健康图床盘" {
+		t.Fatalf("default target = %+v, want default/configured 健康图床盘", ih)
+	}
+
+	// Remembered expired target: named, unconfigured, and
+	// NOT silently switched to the healthy drive.
+	s, err := a.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	s.ImageHostMountID = "mnt-exp"
+	if err := a.SaveSettings(s); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	if ih := a.MenuBarImageHostTarget(); ih.Status != "expired" || ih.Configured ||
+		ih.MountID != "mnt-exp" || ih.MountName != "过期图床盘" {
+		t.Fatalf("remembered expired target = %+v, want expired/unconfigured 过期图床盘", ih)
+	}
+
+	// Only expired drives, never picked: expired, named.
+	b := newTestApp(t)
+	b.setHandle("mnt-exp", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-exp", DisplayName: "过期图床盘", Provider: domain.ProviderOneDrive,
+		Status: domain.MountAuthExpired, Caps: domain.Caps{SupportsImageHost: true},
+	}})
+	if ih := b.MenuBarImageHostTarget(); ih.Status != "expired" || ih.Configured ||
+		ih.MountName != "过期图床盘" {
+		t.Fatalf("only-expired default = %+v, want expired/unconfigured named", ih)
+	}
+}
+
+// TestMenuBarFinderListingErrorAndLoading: error /
+// daemon_offline domains stay FPListed (the Finder
+// submenu must not drop exactly the drives the header
+// reports as mount errors), and a persisted drive still
+// loading is listed as Loading instead of absent.
+func TestMenuBarFinderListingErrorAndLoading(t *testing.T) {
+	a := newTestApp(t)
+	now := time.Now().UTC()
+	a.setHandle("mnt-err", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-err", DisplayName: "挂载失败盘", Provider: domain.ProviderOneDrive,
+		Status: domain.MountOK, Caps: domain.Caps{SupportsFileProvider: true},
+		CreatedAt: now, UpdatedAt: now,
+	}})
+	a.setHandle("mnt-off", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-off", DisplayName: "后台没跑盘", Provider: domain.ProviderDropbox,
+		Status: domain.MountOK, Caps: domain.Caps{SupportsFileProvider: true},
+		CreatedAt: now, UpdatedAt: now,
+	}})
+	for _, d := range []*cache.FPDomain{
+		{DomainID: "dom-err", MountID: "mnt-err", DisplayName: "挂载失败盘", State: "error", CreatedAt: now, UpdatedAt: now},
+		{DomainID: "dom-off", MountID: "mnt-off", DisplayName: "后台没跑盘", State: "daemon_offline", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := a.DB.UpsertFPDomain(d); err != nil {
+			t.Fatalf("UpsertFPDomain %s: %v", d.DomainID, err)
+		}
+	}
+	// Persisted but not loaded (still loading at startup),
+	// with a mount domain: listed as a loading placeholder.
+	if err := a.DB.SaveMount(&domain.Mount{
+		ID: "mnt-loading", DisplayName: "加载中盘", Provider: domain.ProviderOneDrive,
+		Status: domain.MountOK, CreatedAt: now, UpdatedAt: now,
+	}, nil); err != nil {
+		t.Fatalf("SaveMount loading: %v", err)
+	}
+	if err := a.DB.UpsertFPDomain(&cache.FPDomain{
+		DomainID: "dom-loading", MountID: "mnt-loading", DisplayName: "加载中盘",
+		State: "on", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertFPDomain loading: %v", err)
+	}
+
+	st := a.MenuBarStatus(context.Background())
+	byID := map[string]MenuBarMount{}
+	for _, m := range st.Mounts {
+		byID[m.ID] = m
+	}
+	if m := byID["mnt-err"]; !m.FPListed || m.FPState != "error" || m.FPEnabled {
+		t.Fatalf("error mount = %+v, want fpListed, state error, switch off", m)
+	}
+	if m := byID["mnt-off"]; !m.FPListed || m.FPState != "daemon_offline" {
+		t.Fatalf("daemon_offline mount = %+v, want fpListed daemon_offline", m)
+	}
+	if m, ok := byID["mnt-loading"]; !ok || !m.Loading || !m.FPListed {
+		t.Fatalf("loading mount = %+v (present %v), want listed Loading placeholder", m, ok)
+	}
+	if st.MountErrorCount != 2 {
+		t.Fatalf("mountErrorCount = %d, want 2 (error + daemon_offline)", st.MountErrorCount)
+	}
+}

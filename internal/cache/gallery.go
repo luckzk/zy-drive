@@ -3,6 +3,7 @@ package cache
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -46,6 +47,55 @@ type GallerySource struct {
 	// LastScanMode is "full" | "delta" | "" (never scanned),
 	// for the source card's scan label.
 	LastScanMode string
+	// CaseInsensitivePaths is a transient add-time hint (never
+	// stored): Dropbox/OneDrive paths compare case-insensitively
+	// for the overlap guard, so "/Photos" and "/photos" on those
+	// drives are the same folder and must not both be sources.
+	CaseInsensitivePaths bool
+}
+
+// ErrGallerySourceOverlap: the candidate source overlaps an
+// existing source on the same drive (whole drive vs a folder,
+// or parent vs child folder). Overlapping sources index the
+// same photos twice — stream duplicates and doubled counts —
+// so the store refuses them; the app layer words it with the
+// drive name and both paths.
+var ErrGallerySourceOverlap = errors.New("cache: gallery source overlaps an existing source")
+
+// ErrGallerySourceGone: a scan tried to write back for a
+// source that was removed (or whose drive was deleted) while
+// it ran. The write is refused whole: no orphan index rows,
+// no resurrected source.
+var ErrGallerySourceGone = errors.New("cache: gallery source no longer exists")
+
+// normalizeGalleryPath canonicalises a source display path:
+// leading slash, no trailing slash, root stays "/".
+func normalizeGalleryPath(p string) string {
+	parts := []string{}
+	for _, seg := range strings.Split(p, "/") {
+		if seg != "" && seg != "." {
+			parts = append(parts, seg)
+		}
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+// galleryPathsOverlap reports whether two source paths on one
+// drive overlap: equal, whole-drive vs anything, or one
+// containing the other ("/照片" vs "/照片/2026", but not
+// "/照片备份").
+func galleryPathsOverlap(a, b string, caseInsensitive bool) bool {
+	x, y := normalizeGalleryPath(a), normalizeGalleryPath(b)
+	if caseInsensitive {
+		x, y = strings.ToLower(x), strings.ToLower(y)
+	}
+	if x == y || x == "/" || y == "/" {
+		return true
+	}
+	return strings.HasPrefix(x, y+"/") || strings.HasPrefix(y, x+"/")
 }
 
 // GalleryItem is one indexed photo/video.
@@ -98,31 +148,66 @@ const gallerySourceCols = `id, mount_id, ref, path, enabled, item_count, last_sc
 
 // AddGallerySource inserts one source. Adding the same
 // (mount, ref) twice returns the existing row with added=false
-// instead of duplicating it.
+// instead of duplicating it. A source that overlaps an
+// existing one on the same drive (whole drive vs folder,
+// parent vs child) is refused with ErrGallerySourceOverlap
+// naming the conflicting stored path — checked inside the
+// insert transaction so two concurrent adds cannot both win.
 func (db *DB) AddGallerySource(s GallerySource) (GallerySource, bool, error) {
 	if s.ID == "" || s.MountID == "" {
 		return s, false, fmt.Errorf("cache: gallery source needs an id and a mount")
 	}
-	if s.Path == "" {
-		s.Path = "/"
-	}
+	s.Path = normalizeGalleryPath(s.Path)
 	now := time.Now().UTC()
 	if s.CreatedAt.IsZero() {
 		s.CreatedAt = now
 	}
-	res, err := db.SQL.Exec(`INSERT INTO gallery_sources
-		(id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at)
-		VALUES (?, ?, ?, ?, ?, 0, '', ?)
-		ON CONFLICT(mount_id, ref) DO NOTHING`,
-		s.ID, s.MountID, s.Ref, s.Path, boolToInt(s.Enabled),
-		s.CreatedAt.UTC().Format(time.RFC3339))
+	tx, err := db.SQL.Begin()
+	if err != nil {
+		return s, false, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT `+gallerySourceCols+`
+		FROM gallery_sources WHERE mount_id = ?`, s.MountID)
 	if err != nil {
 		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		existing, err := db.GallerySourceByMountRef(s.MountID, s.Ref)
-		return existing, false, err
+	var existing []GallerySource
+	for rows.Next() {
+		row, err := scanGallerySource(rows)
+		if err != nil {
+			rows.Close()
+			return s, false, fmt.Errorf("cache: add gallery source: %w", err)
+		}
+		existing = append(existing, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
+	}
+	rows.Close()
+	for _, row := range existing {
+		// Same folder identity (ID-based drives keep the ref
+		// across a rename, so the stored path may differ), or
+		// the whole drive re-added: idempotent, not overlap.
+		if row.Ref == s.Ref && (s.Ref != "" || s.Path == "/") {
+			return row, false, nil
+		}
+	}
+	for _, row := range existing {
+		if galleryPathsOverlap(s.Path, row.Path, s.CaseInsensitivePaths) {
+			return row, false, fmt.Errorf("%w: %s", ErrGallerySourceOverlap, row.Path)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO gallery_sources
+		(id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at)
+		VALUES (?, ?, ?, ?, ?, 0, '', ?)`,
+		s.ID, s.MountID, s.Ref, s.Path, boolToInt(s.Enabled),
+		s.CreatedAt.UTC().Format(time.RFC3339)); err != nil {
+		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
 	}
 	return s, true, nil
 }
@@ -260,6 +345,20 @@ func (db *DB) GalleryDirs(sourceID string) (map[string]GalleryDir, error) {
 	return out, rows.Err()
 }
 
+// gallerySourceExistsTx is the removed-while-scanning guard
+// shared by both scan write-backs.
+func gallerySourceExistsTx(tx *sql.Tx, sourceID string) error {
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM gallery_sources WHERE id = ?`,
+		sourceID).Scan(&n); err != nil {
+		return fmt.Errorf("cache: gallery source exists: %w", err)
+	}
+	if n == 0 {
+		return ErrGallerySourceGone
+	}
+	return nil
+}
+
 // GalleryScanResult is what one scan writes back: the full item
 // set for folders whose listing changed, the refs of folders
 // that vanished (their items are dropped), and the new
@@ -301,6 +400,13 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Removed while scanning: refuse the whole write so no
+	// orphan index rows outlive the source. The stamp update
+	// at the end re-checks (rows affected) for a removal that
+	// lands mid-transaction.
+	if err := gallerySourceExistsTx(tx, sourceID); err != nil {
+		return err
+	}
 	// Prune direct children of changed folders first (a deleted
 	// file's ref is simply absent from the new listing), then
 	// upsert the fresh items. Subfolders carry their own
@@ -385,13 +491,17 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := tx.Exec(`UPDATE gallery_sources
+	stamp, err := tx.Exec(`UPDATE gallery_sources
 		SET item_count = ?, last_scan_at = ?, last_full_scan_at = ?,
 			last_scan_mode = 'full',
 			delta_cursor = CASE WHEN ? <> '' THEN ? ELSE delta_cursor END
 		WHERE id = ?`,
-		total, now, now, res.DeltaCursor, res.DeltaCursor, sourceID); err != nil {
+		total, now, now, res.DeltaCursor, res.DeltaCursor, sourceID)
+	if err != nil {
 		return fmt.Errorf("cache: gallery scan stamp: %w", err)
+	}
+	if n, _ := stamp.RowsAffected(); n == 0 {
+		return ErrGallerySourceGone // removed mid-scan: roll back
 	}
 	return tx.Commit()
 }
@@ -549,6 +659,9 @@ func (db *DB) ApplyGalleryDelta(sourceID string, res GalleryDeltaResult) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := gallerySourceExistsTx(tx, sourceID); err != nil {
+		return err
+	}
 	for _, ref := range res.DeleteRefs {
 		if _, err := tx.Exec(`DELETE FROM gallery_items
 			WHERE source_id = ? AND ref = ?`, sourceID, ref); err != nil {
@@ -596,14 +709,18 @@ func (db *DB) ApplyGalleryDelta(sourceID string, res GalleryDeltaResult) error {
 		return fmt.Errorf("cache: gallery delta count: %w", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := tx.Exec(`UPDATE gallery_sources
+	stamp, err := tx.Exec(`UPDATE gallery_sources
 		SET item_count = ?, last_scan_at = ?, last_scan_mode = 'delta',
 			delta_cursor = CASE WHEN ? <> '' THEN ? ELSE delta_cursor END,
 			path = CASE WHEN ? <> '' THEN ? ELSE path END
 		WHERE id = ?`,
 		total, now, res.NewCursor, res.NewCursor,
-		res.NewSourcePath, res.NewSourcePath, sourceID); err != nil {
+		res.NewSourcePath, res.NewSourcePath, sourceID)
+	if err != nil {
 		return fmt.Errorf("cache: gallery delta stamp: %w", err)
+	}
+	if n, _ := stamp.RowsAffected(); n == 0 {
+		return ErrGallerySourceGone // removed mid-scan: roll back
 	}
 	return tx.Commit()
 }

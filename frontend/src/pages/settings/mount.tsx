@@ -5,7 +5,7 @@
 // （复用站内 HelpTip），行内只留短状态；失败原因、未启用引导、
 // 门控提示这类必须看见的仍留行内。常驻后台收成一行开关。
 import { useState } from 'react'
-import type { FPDomainStatus, FPHelperStatus, ProviderKind, Settings } from '../../mygo'
+import type { FPDomainStatus, FPHelperStatus, Mount, ProviderKind, Settings } from '../../mygo'
 import { BrandLogo } from '../../components/icons'
 import { HelpTip } from '../../components/AddMountDialog'
 import { Skeleton } from '../../components/motion'
@@ -71,6 +71,8 @@ export function MountSection({
   fpHelper,
   fpHelperToggling,
   toggleFPHelper,
+  mounts,
+  onReauth,
 }: {
   saved: Settings | null
   settingsLoading: boolean
@@ -82,6 +84,9 @@ export function MountSection({
   fpHelper: FPHelperStatus | null
   fpHelperToggling: boolean
   toggleFPHelper: (next: boolean) => Promise<void>
+  // 授权过期就地重新授权：红字旁的按钮直达重授权弹窗。
+  mounts: Mount[]
+  onReauth: (m: Mount) => void
 }) {
   const helperShort = !fpHelper
     ? '状态读取中…'
@@ -102,6 +107,10 @@ export function MountSection({
   // delete it under a "云端原件不受影响" title
   // (2026-12-25 audit).
   const [confirmDeleteCopies, setConfirmDeleteCopies] = useState<string | null>(null)
+  // 重置挂载数据是全盘破坏性操作（注册信息+全部本地副本）：
+  // 两步确认 + 执行中防连点，文案说清后果再让点确认。
+  const [confirmReset, setConfirmReset] = useState(false)
+  const [resetBusy, setResetBusy] = useState(false)
   return (
     <section className="settings-card">
     <SectionHead section="mount" title="挂载" desc="把网盘挂到 Finder 边栏「位置」里，每个网盘一个位置，文件按需下载。" />
@@ -138,7 +147,18 @@ export function MountSection({
                       {e.enabled && <HelpTip portal text={cacheTip(e)} />}
                     </div>
                     {alert && (
-                      <div style={{ fontSize: 12, marginTop: 2, color: e.state === 'on_readonly' ? 'var(--ink-secondary)' : 'var(--danger)' }}>{alert}</div>
+                      <div style={{ fontSize: 12, marginTop: 2, color: e.state === 'on_readonly' ? 'var(--ink-secondary)' : 'var(--danger)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span>{alert}</span>
+                        {e.state === 'auth_expired' &&
+                          (() => {
+                            const m = mounts.find((x) => x.id === e.mountId)
+                            return m ? (
+                              <button className="btn-primary btn-sm" style={{ width: 'fit-content' }} onClick={() => onReauth(m)}>
+                                重新授权
+                              </button>
+                            ) : null
+                          })()}
+                      </div>
                     )}
                     {e.cacheWarning && (
                       <div style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)' }}>{e.cacheWarning}</div>
@@ -202,14 +222,46 @@ export function MountSection({
                 </div>
                 )
               })}
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <button
-                  className="btn btn-sm"
-                  title="重置全部 Finder 挂载数据（注册信息与本地副本），网盘配置和云端文件不受影响"
-                  onClick={() => void fpAction('', 'reset')}
-                >
-                  重置挂载数据
-                </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {confirmReset ? (
+                  <>
+                    <span style={{ fontSize: 12, color: 'var(--danger)' }}>
+                      确认重置？所有网盘的 Finder 挂载注册和已下载到本机的副本都会删掉，没传到云端的本地修改会丢；网盘配置和云端文件不受影响，重新开启后文件按需重新下载。
+                    </span>
+                    <button
+                      className="btn btn-sm btn-danger"
+                      style={{ width: 'fit-content' }}
+                      disabled={resetBusy}
+                      onClick={() => {
+                        if (resetBusy) return
+                        setResetBusy(true)
+                        void fpAction('', 'reset').finally(() => {
+                          setResetBusy(false)
+                          setConfirmReset(false)
+                        })
+                      }}
+                    >
+                      {resetBusy ? '重置中…' : '确认重置'}
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      style={{ width: 'fit-content' }}
+                      disabled={resetBusy}
+                      onClick={() => setConfirmReset(false)}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="btn btn-sm"
+                    style={{ width: 'fit-content' }}
+                    title="重置全部 Finder 挂载数据（注册信息与本地副本），网盘配置和云端文件不受影响"
+                    onClick={() => setConfirmReset(true)}
+                  >
+                    重置挂载数据
+                  </button>
+                )}
                 <HelpTip
                   portal
                   text="macOS 首次打开 ZyDrive 时可能提示「无法验证开发者」：右键点应用选「打开」，或在「系统设置 → 隐私与安全性」里点「仍要打开」。"

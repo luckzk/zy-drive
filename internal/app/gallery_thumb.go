@@ -74,6 +74,44 @@ type GalleryThumbResult struct {
 	Placeholder bool   `json:"placeholder"`
 	Width       int    `json:"width,omitempty"`
 	Height      int    `json:"height,omitempty"`
+	// Reason says why a placeholder is showing, so the card
+	// can word it honestly and know whether to retry:
+	// "network" | "auth" | "rate-limit" | "transient"
+	// (retryable — reconnect / re-authorize / rescan retries)
+	// vs "broken" | "missing" | "unsupported" | "no-cover" |
+	// "too-large" (definitive until a rescan). "" on success.
+	Reason string `json:"reason,omitempty"`
+}
+
+// galleryThumbReason classifies a provider failure into a
+// placeholder reason. Matching is on the raw error (codes and
+// phrases); only the reason word reaches the UI.
+func galleryThumbReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "429"), strings.Contains(msg, "rate limit"),
+		strings.Contains(msg, "rate limited"), strings.Contains(msg, "too many requests"):
+		return "rate-limit"
+	case strings.Contains(msg, "401"), strings.Contains(msg, "403"),
+		strings.Contains(msg, "unauthorized"), strings.Contains(msg, "invalid_grant"),
+		strings.Contains(msg, "invalid_token"), strings.Contains(msg, "授权已过期"),
+		strings.Contains(msg, "permission denied"), strings.Contains(msg, "access denied"):
+		return "auth"
+	case strings.Contains(msg, "404"), strings.Contains(msg, "not_found"),
+		strings.Contains(msg, "not found"), strings.Contains(msg, "no such file"),
+		strings.Contains(msg, "itemnotfound"):
+		return "missing"
+	case strings.Contains(msg, "no such host"), strings.Contains(msg, "connection"),
+		strings.Contains(msg, "timed out"), strings.Contains(msg, "timeout"),
+		strings.Contains(msg, "network"), strings.Contains(msg, "deadline exceeded"),
+		strings.Contains(msg, "未能加载"):
+		return "network"
+	default:
+		return "transient"
+	}
 }
 
 // GalleryThumbCacheInfo mirrors PreviewCacheInfo for Settings,
@@ -114,6 +152,12 @@ type galleryThumbService struct {
 	sem      chan struct{}
 	inflight map[string]*galleryThumbCall
 	native   map[string]galleryNativeThumb
+	// removedBuckets are source buckets deleted with their
+	// source: an in-flight thumbnail finishing afterwards
+	// must not recreate the bucket (it would reappear in
+	// Settings as an orphan "已移除的来源" cache). Source ids
+	// are never reused, so tombstones live for the process.
+	removedBuckets map[string]bool
 	// In-memory accounting, built by one walk at startup and
 	// maintained on every write/delete: trimming never scans
 	// the directory on the write path, only when over cap.
@@ -146,10 +190,11 @@ func (a *App) galleryThumbs() (*galleryThumbService, error) {
 		return nil, err
 	}
 	svc := &galleryThumbService{
-		dir:      dir,
-		sem:      make(chan struct{}, galleryThumbConcurrency),
-		inflight: map[string]*galleryThumbCall{},
-		native:   map[string]galleryNativeThumb{},
+		dir:            dir,
+		sem:            make(chan struct{}, galleryThumbConcurrency),
+		inflight:       map[string]*galleryThumbCall{},
+		native:         map[string]galleryNativeThumb{},
+		removedBuckets: map[string]bool{},
 	}
 	svc.initCacheDir()
 	a.galleryThumb = svc
@@ -239,6 +284,13 @@ func (a *App) GalleryThumbnail(ctx context.Context, sourceID, mountID, ref, name
 	if !ok {
 		return nil, errUnknownMount
 	}
+	if sourceID != "" {
+		// Removed source: never serve (and never recreate its
+		// cache bucket) for a card that is already gone.
+		if _, err := a.DB.GallerySourceByID(sourceID); err != nil {
+			return &GalleryThumbResult{Placeholder: true, Reason: "missing"}, nil
+		}
+	}
 	svc, err := a.galleryThumbs()
 	if err != nil {
 		return nil, fmt.Errorf("app: 缩略图缓存目录不可用，请重试")
@@ -295,17 +347,55 @@ func (svc *galleryThumbService) negativePath(bucket, key string) string {
 	return filepath.Join(svc.dir, bucket, key+".neg")
 }
 
-func (svc *galleryThumbService) readNegative(bucket, key string) bool {
-	fi, err := os.Stat(svc.negativePath(bucket, key))
-	return err == nil && time.Since(fi.ModTime()) < galleryThumbNegativeTTL
+// readNegative returns the stored placeholder reason when a
+// fresh negative marker exists ("" = none / expired). The
+// reason rides in the marker file so a broken file still
+// says 文件可能已损坏 on the next entry, not a generic label.
+func (svc *galleryThumbService) readNegative(bucket, key string) string {
+	p := svc.negativePath(bucket, key)
+	fi, err := os.Stat(p)
+	if err != nil || time.Since(fi.ModTime()) >= galleryThumbNegativeTTL {
+		return ""
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return "unsupported"
+	}
+	switch reason := strings.TrimSpace(string(data)); reason {
+	case "broken", "missing", "unsupported", "no-cover", "too-large":
+		return reason
+	default:
+		return "unsupported" // legacy marker without a reason
+	}
 }
 
-func (svc *galleryThumbService) writeNegative(bucket, key string) {
+func (svc *galleryThumbService) writeNegative(bucket, key, reason string) {
+	if svc.bucketRemoved(bucket) {
+		return
+	}
 	p := svc.negativePath(bucket, key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return
 	}
-	_ = os.WriteFile(p, []byte("no thumbnail\n"), 0o644)
+	_ = os.WriteFile(p, []byte(reason+"\n"), 0o644)
+}
+
+// clearNegatives drops every negative marker in one bucket
+// (a completed rescan: placeholders get to retry).
+func (svc *galleryThumbService) clearNegatives(bucket string) {
+	dir := filepath.Join(svc.dir, bucket)
+	inner, _ := os.ReadDir(dir)
+	for _, e := range inner {
+		if strings.HasSuffix(e.Name(), ".neg") {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func (svc *galleryThumbService) bucketRemoved(bucket string) bool {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	return svc.removedBuckets[bucket]
 }
 
 func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService, h MountHandle, sourceID, bucket, mountID, ref, name, kind string, size int64, modTime string, width int, key string) (*GalleryThumbResult, error) {
@@ -322,14 +412,14 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 	// before (undecodable format, no native video poster,
 	// oversize original) is served without re-downloading
 	// the original or re-asking the provider.
-	if svc.readNegative(bucket, key) {
-		return &GalleryThumbResult{Placeholder: true}, nil
+	if reason := svc.readNegative(bucket, key); reason != "" {
+		return &GalleryThumbResult{Placeholder: true, Reason: reason}, nil
 	}
-	placeholder := func(definitive bool) (*GalleryThumbResult, error) {
+	placeholder := func(definitive bool, reason string) (*GalleryThumbResult, error) {
 		if definitive {
-			svc.writeNegative(bucket, key)
+			svc.writeNegative(bucket, key, reason)
 		}
-		return &GalleryThumbResult{Placeholder: true}, nil
+		return &GalleryThumbResult{Placeholder: true, Reason: reason}, nil
 	}
 
 	mode := galleryThumbModeOf(h.Mount.Provider)
@@ -337,6 +427,7 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 	// failed transiently (network/429/auth): only then is a
 	// placeholder worth remembering.
 	definitiveNoNative := true
+	nativeReason := "" // why the native attempt failed transiently
 	if mode == GalleryThumbNative {
 		// Byte form first (Dropbox/Box official endpoints);
 		// URL form second. A provider implementing both must
@@ -348,6 +439,7 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 			}
 			if !errors.Is(err, storage.ErrNoThumbnail) {
 				definitiveNoNative = false
+				nativeReason = galleryThumbReason(err)
 				log.Printf("gallery: native thumb bytes mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			}
 		}
@@ -356,6 +448,7 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 				return res, nil
 			} else if !errors.Is(err, storage.ErrNoThumbnail) {
 				definitiveNoNative = false
+				nativeReason = galleryThumbReason(err)
 				log.Printf("gallery: native thumb mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 			}
 			// No native thumbnail: fall through to local
@@ -364,25 +457,38 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 	}
 
 	if kind == "video" {
-		// No local frame extraction without ffmpeg.
-		return placeholder(definitiveNoNative)
+		// No local frame extraction without ffmpeg. A
+		// transient native failure (offline / auth expired)
+		// keeps its reason and stays retryable — it must not
+		// harden into a permanent 暂无封面.
+		if !definitiveNoNative {
+			return placeholder(false, nativeReason)
+		}
+		return placeholder(true, "no-cover")
 	}
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), "."))
 	if galleryUndecodableExts[ext] {
 		// Definitive only when native definitively has none;
 		// a transient native failure must retry next entry.
-		return placeholder(definitiveNoNative)
+		if !definitiveNoNative {
+			return placeholder(false, nativeReason)
+		}
+		return placeholder(true, "unsupported")
 	}
 	if size > galleryThumbMaxOriginal {
-		return placeholder(true)
+		return placeholder(true, "too-large")
 	}
 	res, err := svc.generate(ctx, a, h, bucket, mountID, ref, name, width, key)
 	if err != nil {
 		if errors.Is(err, errGalleryUndecodable) {
-			return placeholder(true)
+			return placeholder(true, "broken")
 		}
+		// Network/auth/rate-limit while downloading the
+		// original: a retryable placeholder with the reason,
+		// never a negative marker and never a raw error the
+		// card would have to guess at.
 		log.Printf("gallery: generate thumb mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
-		return nil, fmt.Errorf("app: %s", humanCloudError("生成缩略图", h.Mount.Provider, err))
+		return placeholder(false, galleryThumbReason(err))
 	}
 	if sourceID != "" && res.Width > 0 {
 		_ = a.DB.UpdateGalleryItemDims(sourceID, ref, res.Width, res.Height)
@@ -744,6 +850,9 @@ func (svc *galleryThumbService) readCache(bucket, key string) ([]byte, string, e
 }
 
 func (svc *galleryThumbService) writeCache(a *App, bucket, key string, data []byte) {
+	if svc.bucketRemoved(bucket) {
+		return // source removed mid-generation: do not resurrect
+	}
 	p := svc.cachePath(bucket, key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return
@@ -838,6 +947,12 @@ func (svc *galleryThumbService) trim(limitBytes int64) {
 // deleteBucket removes one source's whole cache bucket
 // (source removed / drive deleted) and settles the account.
 func (svc *galleryThumbService) deleteBucket(bucket string) {
+	svc.mu.Lock()
+	if svc.removedBuckets == nil {
+		svc.removedBuckets = map[string]bool{}
+	}
+	svc.removedBuckets[bucket] = true
+	svc.mu.Unlock()
 	dir := filepath.Join(svc.dir, bucket)
 	var bytes int64
 	count := 0
@@ -896,12 +1011,10 @@ func (a *App) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error) {
 	if s, err := a.GetSettings(); err == nil && s.GalleryThumbCacheLimitMB > 0 {
 		info.LimitMB = s.GalleryThumbCacheLimitMB
 	}
-	svc.mu.Lock()
-	info.SizeBytes = svc.totalBytes
-	info.FileCount = svc.fileCount
-	svc.mu.Unlock()
 	names := map[string]string{}
+	sourcesKnown := false
 	if rows, err := a.DB.ListGallerySources(); err == nil {
+		sourcesKnown = true
 		for _, r := range rows {
 			names[r.ID] = a.gallerySourceLabel(r)
 		}
@@ -911,13 +1024,19 @@ func (a *App) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error) {
 		if !b.IsDir() {
 			continue
 		}
+		if sourcesKnown && b.Name() != "_shared" {
+			if _, ok := names[b.Name()]; !ok {
+				// Orphan bucket (source removed while a
+				// thumbnail was in flight, or by an older
+				// build): delete it instead of listing a
+				// dead "已移除的来源" row in Settings forever.
+				svc.deleteBucket(b.Name())
+				continue
+			}
+		}
 		row := GalleryThumbCacheSource{SourceID: b.Name(), SourceName: names[b.Name()]}
 		if row.SourceName == "" {
-			if b.Name() == "_shared" {
-				row.SourceName = "其他"
-			} else {
-				row.SourceName = "已移除的来源"
-			}
+			row.SourceName = "其他"
 		}
 		inner, _ := os.ReadDir(filepath.Join(svc.dir, b.Name()))
 		for _, e := range inner {
@@ -935,6 +1054,11 @@ func (a *App) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error) {
 	sort.Slice(info.Sources, func(i, j int) bool {
 		return info.Sources[i].SizeBytes > info.Sources[j].SizeBytes
 	})
+	// Totals after any orphan prune above.
+	svc.mu.Lock()
+	info.SizeBytes = svc.totalBytes
+	info.FileCount = svc.fileCount
+	svc.mu.Unlock()
 	return info, nil
 }
 

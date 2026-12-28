@@ -753,7 +753,7 @@ func TestGalleryFreshnessAndInvalidation(t *testing.T) {
 		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), srcID); err != nil {
 		t.Fatal(err)
 	}
-	if !a.galleryScans().tryStart(srcID) {
+	if _, ok := a.galleryScans().tryStart(srcID); !ok {
 		t.Fatal("tryStart failed")
 	}
 	lists = p.lists
@@ -1058,5 +1058,246 @@ func TestGalleryNativeMemoryKeyIncludesFileVersion(t *testing.T) {
 	call(99, "2026-12-02T00:00:00Z", 640) // higher tier
 	if th.calls != 4 {
 		t.Fatalf("provider calls = %d, want 4 (size/modTime/tier each re-mint)", th.calls)
+	}
+}
+
+// TestGallerySourceOverlapRefused: whole drive over an
+// existing folder, child under an existing parent, and
+// parent+child in one batch are all refused with both names
+// in the error; siblings and exact re-adds still work, and a
+// refused batch stores nothing.
+func TestGallerySourceOverlapRefused(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	dir := t.TempDir()
+	for _, sub := range []string{"照片/2026", "照片备份", "其他/子"} {
+		writeTestJPEG(t, filepath.Join(dir, sub, "a.jpg"), 16, 16)
+	}
+	a := newTestApp(t)
+	m := galleryTestMount(t, a, dir)
+	if _, err := a.AddGallerySources([]GallerySourceInput{
+		{MountID: m.ID, Ref: "照片", Path: "/照片"},
+	}); err != nil {
+		t.Fatalf("add folder source: %v", err)
+	}
+	// Whole drive over the existing folder.
+	_, err := a.AddGallerySources([]GallerySourceInput{{MountID: m.ID, Path: "/"}})
+	if err == nil || !strings.Contains(err.Error(), "整个网盘") ||
+		!strings.Contains(err.Error(), "照片") || !strings.Contains(err.Error(), "重叠") {
+		t.Fatalf("whole-over-folder err = %v", err)
+	}
+	// Child under the existing parent.
+	_, err = a.AddGallerySources([]GallerySourceInput{
+		{MountID: m.ID, Ref: "照片/2026", Path: "/照片/2026"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "照片/2026") {
+		t.Fatalf("child-under-parent err = %v", err)
+	}
+	// Sibling with a shared name prefix is not overlap.
+	if _, err := a.AddGallerySources([]GallerySourceInput{
+		{MountID: m.ID, Ref: "照片备份", Path: "/照片备份"},
+	}); err != nil {
+		t.Fatalf("sibling source refused: %v", err)
+	}
+	// Exact re-add dedupes instead of erroring.
+	again, err := a.AddGallerySources([]GallerySourceInput{
+		{MountID: m.ID, Ref: "照片", Path: "/照片"},
+	})
+	if err != nil || len(again) != 1 {
+		t.Fatalf("exact re-add = %+v err=%v", again, err)
+	}
+	if list, _ := a.ListGallerySources(); len(list) != 2 {
+		t.Fatalf("sources = %d, want 2", len(list))
+	}
+	// Parent+child in one batch: refused whole, nothing stored.
+	_, err = a.AddGallerySources([]GallerySourceInput{
+		{MountID: m.ID, Ref: "其他", Path: "/其他"},
+		{MountID: m.ID, Ref: "其他/子", Path: "/其他/子"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "其他/子") {
+		t.Fatalf("batch parent+child err = %v", err)
+	}
+	if list, _ := a.ListGallerySources(); len(list) != 2 {
+		t.Fatalf("refused batch stored sources: %d", len(list))
+	}
+}
+
+// galleryBlockingProvider blocks List until the scan context
+// is cancelled (remove-during-scan simulation).
+type galleryBlockingProvider struct {
+	galleryStubProvider
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (p *galleryBlockingProvider) List(ctx context.Context, _ string) ([]domain.Node, error) {
+	p.once.Do(func() { close(p.entered) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestGalleryRemoveDuringScan: removing a source mid-scan
+// stops the scan, publishes no scan-done/failed Toast, leaves
+// no orphan index, and the thumbnail bucket cannot be
+// recreated afterwards (Settings shows no dead source).
+func TestGalleryRemoveDuringScan(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	a := newTestApp(t)
+	p := &galleryBlockingProvider{
+		galleryStubProvider: galleryStubProvider{listings: map[string][]domain.Node{}},
+		entered:             make(chan struct{}),
+	}
+	now := time.Now().UTC()
+	m := &domain.Mount{ID: "mnt-block", DisplayName: "慢盘", Provider: domain.ProviderDrive,
+		AccountID: secretIDFor("mnt-block"), Status: domain.MountOK, CreatedAt: now, UpdatedAt: now}
+	if err := a.DB.SaveMount(m, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	a.setHandle(m.ID, MountHandle{Mount: m, Provider: p})
+	events := a.Events().Subscribe()
+	defer a.Events().Unsubscribe(events)
+	sources, err := a.AddGallerySources([]GallerySourceInput{{MountID: m.ID, Path: "/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcID := sources[0].ID
+	select {
+	case <-p.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan never entered List")
+	}
+	if err := a.RemoveGallerySource(srcID); err != nil {
+		t.Fatalf("RemoveGallerySource: %v", err)
+	}
+	waitGalleryScanIdle(t, a, srcID)
+	// No scan outcome Toast for the removed source.
+	deadline := time.After(300 * time.Millisecond)
+drain:
+	for {
+		select {
+		case ev := <-events:
+			if ev.JobID == "gallery:"+srcID &&
+				(ev.Type == EventGalleryScanDone || ev.Type == EventGalleryScanFailed) {
+				t.Fatalf("removed source published %s: %s", ev.Type, ev.Message)
+			}
+		case <-deadline:
+			break drain
+		}
+	}
+	if list, _ := a.ListGallerySources(); len(list) != 0 {
+		t.Fatalf("sources after remove = %d", len(list))
+	}
+	if items, _ := a.DB.ListGalleryItemsBySource(srcID); len(items) != 0 {
+		t.Fatalf("orphan index rows = %d", len(items))
+	}
+	if dirs, _ := a.DB.GalleryDirs(srcID); len(dirs) != 0 {
+		t.Fatalf("orphan dir rows = %d", len(dirs))
+	}
+	// A late thumbnail ask / write cannot resurrect the bucket.
+	res, err := a.GalleryThumbnail(context.Background(), srcID, m.ID, "a.jpg", "a.jpg",
+		"image", 10, "2026-12-26T00:00:00Z", 320)
+	if err != nil || !res.Placeholder {
+		t.Fatalf("thumb for removed source = %+v err=%v", res, err)
+	}
+	svc, err := a.galleryThumbs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.writeCache(a, galleryThumbBucket(srcID), "latekey", []byte("x"))
+	info, err := a.GalleryThumbCacheInfo()
+	if err != nil || info.FileCount != 0 || len(info.Sources) != 0 {
+		t.Fatalf("cache info after remove = %+v err=%v", info, err)
+	}
+	// An orphan bucket left by an older build is pruned by the
+	// settings read instead of listed as a dead source.
+	orphan := filepath.Join(svc.dir, "gal-orphan")
+	if err := os.MkdirAll(orphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphan, "x.img"), []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err = a.GalleryThumbCacheInfo()
+	if err != nil || len(info.Sources) != 0 {
+		t.Fatalf("orphan bucket listed: %+v err=%v", info, err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("orphan bucket not pruned")
+	}
+}
+
+// galleryFailThumber: native thumbnail always fails with err.
+type galleryFailThumber struct {
+	*galleryStubProvider
+	err   error
+	calls int
+}
+
+func (p *galleryFailThumber) Thumbnail(_ context.Context, _ string) (string, error) {
+	p.calls++
+	return "", p.err
+}
+
+// TestGalleryThumbPlaceholderReasons: auth/network failures
+// are retryable placeholders with the reason named and no
+// negative marker; a broken file is definitive, keeps its
+// reason, and a rescan clears the marker so it retries.
+func TestGalleryThumbPlaceholderReasons(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	ctx := context.Background()
+	mt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	// Auth-expired native video: reason auth, retried next ask.
+	a := newTestApp(t)
+	th := &galleryFailThumber{
+		galleryStubProvider: &galleryStubProvider{listings: map[string][]domain.Node{}},
+		err:                 errorString("401 unauthorized: token expired"),
+	}
+	now := time.Now().UTC()
+	m := &domain.Mount{ID: "mnt-auth", DisplayName: "od", Provider: domain.ProviderOneDrive,
+		AccountID: secretIDFor("mnt-auth"), Status: domain.MountOK, CreatedAt: now, UpdatedAt: now}
+	if err := a.DB.SaveMount(m, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	a.setHandle(m.ID, MountHandle{Mount: m, Provider: th})
+	for i := 0; i < 2; i++ {
+		res, err := a.GalleryThumbnail(ctx, "", m.ID, "clip.mp4", "clip.mp4", "video",
+			10, mt.Format(time.RFC3339), 320)
+		if err != nil || !res.Placeholder || res.Reason != "auth" {
+			t.Fatalf("auth video thumb = %+v err=%v", res, err)
+		}
+	}
+	if th.calls != 2 {
+		t.Fatalf("auth placeholder was negative-cached: calls=%d", th.calls)
+	}
+
+	// Broken image on a generated-tier drive: reason broken,
+	// marker remembers it, rescan clears the marker.
+	p := &galleryStubProvider{listings: map[string][]domain.Node{
+		"": {{Ref: "bad.jpg", Path: "/bad.jpg", Name: "bad.jpg", Size: 100, ModTime: mt}},
+	}}
+	galleryStubMount(t, a, "mnt-broken", domain.ProviderS3, p)
+	srcID := galleryAddAndScan(t, a, "mnt-broken")
+	res, err := a.GalleryThumbnail(ctx, srcID, "mnt-broken", "bad.jpg", "bad.jpg", "image",
+		100, mt.Format(time.RFC3339), 320)
+	if err != nil || !res.Placeholder || res.Reason != "broken" {
+		t.Fatalf("broken thumb = %+v err=%v", res, err)
+	}
+	opens := p.opens
+	res, _ = a.GalleryThumbnail(ctx, srcID, "mnt-broken", "bad.jpg", "bad.jpg", "image",
+		100, mt.Format(time.RFC3339), 320)
+	if res.Reason != "broken" || p.opens != opens {
+		t.Fatalf("negative marker lost reason or re-downloaded: %+v opens=%d", res, p.opens)
+	}
+	row, err := a.DB.GallerySourceByID(srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.runGalleryScan(row) // rescan: markers cleared
+	if _, err := a.GalleryThumbnail(ctx, srcID, "mnt-broken", "bad.jpg", "bad.jpg", "image",
+		100, mt.Format(time.RFC3339), 320); err != nil {
+		t.Fatal(err)
+	}
+	if p.opens <= opens {
+		t.Fatal("rescan did not clear the negative marker (no retry)")
 	}
 }

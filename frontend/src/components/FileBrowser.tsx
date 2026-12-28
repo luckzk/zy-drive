@@ -65,6 +65,7 @@ export default function FileBrowser({
   playerState,
   onSwitchMount,
   onMountsChanged,
+  onReauth,
 }: {
   mount: Mount
   // 首屏缓存：这个盘还没被本次刷新确认（后台还在建）。确认
@@ -94,6 +95,9 @@ export default function FileBrowser({
   // 首次切家庭自动建挂载后刷新挂载列表。
   onSwitchMount?: (m: Mount) => void
   onMountsChanged?: () => void
+  // 授权过期就地重新授权：报错框里的按钮直达 App 的重授权
+  // 弹窗，不用先去设置页找这个盘。
+  onReauth?: (m: Mount) => void
 }) {
   const nodeKey = (n: Node) => n.ref || n.path
   // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
@@ -513,7 +517,6 @@ export default function FileBrowser({
       else next.add(key)
       return next
     })
-    setBatchError(null)
     try {
       if (faved) await api.unfavorite(mount.id, key)
       else await api.favorite(mount.id, key)
@@ -598,7 +601,6 @@ export default function FileBrowser({
   // selection. Upload of local files stays drag-drop (no system
   // file picker exists); the batch bar says so.
   const [batchBusy, setBatchBusy] = useState(false)
-  const [batchError, setBatchError] = useState<string | null>(null)
   const [copyMount, setCopyMount] = useState<Mount | null>(null)
   const [copyRefs, setCopyRefs] = useState<string[]>([])
   // v0.67.0 (Phase 7): 家庭云→个人云转存的目标框（UploadTargetDialog
@@ -698,7 +700,6 @@ export default function FileBrowser({
       if (refs.length === 0) return
     }
     setBatchBusy(true)
-    setBatchError(null)
     try {
       const settings = await api.getSettings()
       const dir = settings.downloadDir?.trim()
@@ -719,7 +720,7 @@ export default function FileBrowser({
       })
       void load(true)
     } catch (e) {
-      setBatchError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -732,7 +733,6 @@ export default function FileBrowser({
     setCopyMount(null)
     setCopyRefs([])
     setBatchBusy(true)
-    setBatchError(null)
     try {
       const res = await api.batchCopy(mount.id, refs, dst.id, targetRef)
       if (!res) throw new Error('批量复制没有返回结果。')
@@ -744,7 +744,7 @@ export default function FileBrowser({
         return next
       })
     } catch (e) {
-      setBatchError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -752,8 +752,8 @@ export default function FileBrowser({
 
   // v0.67.0 (Phase 7): 家庭云→个人云服务端转存——一次一个文件/
   // 文件夹，不走本地下载；同名文件保留双方、永不覆盖（后端
-  // dealWay 2）。成功走右上角 Toast，失败进 batchError
-  // （行内 error-box）。目标文件夹在个人云里选。
+  // dealWay 2）。成功失败都走右上角 Toast（失败不再进列表
+  // 底部红框，用户当下看不见）。目标文件夹在个人云里选。
   const handleTransferConfirm = async (targetRef: string) => {
     if (!transferMount || transferRefs.length === 0 || batchBusy) return
     const dst = transferMount
@@ -762,12 +762,11 @@ export default function FileBrowser({
     setTransferMount(null)
     setTransferRefs([])
     setBatchBusy(true)
-    setBatchError(null)
     try {
       await api.transferCloud189FamilyToPersonal(mount.id, srcRef, targetRef)
       onToast?.(`已把「${srcName}」转存到个人云「${dst.displayName}」。`)
     } catch (e) {
-      setBatchError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -967,7 +966,6 @@ export default function FileBrowser({
     }
     const target = renameTarget
     setBatchBusy(true)
-    setBatchError(null)
     try {
       await api.renameNode(mount.id, nodeKey(target), name)
       onToast?.(`已重命名为 ${name}。`)
@@ -1019,7 +1017,6 @@ export default function FileBrowser({
     const targets = deleteTargets
     const refs = targets.map(nodeKey)
     setBatchBusy(true)
-    setBatchError(null)
     try {
       const res = await api.deleteNodes(mount.id, refs)
       if (!res) throw new Error('删除没有返回结果。')
@@ -1034,7 +1031,7 @@ export default function FileBrowser({
       if (selected && refs.includes(nodeKey(selected))) setSelected(null)
       void load(true)
     } catch (e) {
-      setBatchError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -1047,7 +1044,6 @@ export default function FileBrowser({
     setMoveMount(null)
     setMoveRefs([])
     setBatchBusy(true)
-    setBatchError(null)
     try {
       const res = await api.moveNodes(mount.id, refs, dst.id, targetRef)
       if (!res) throw new Error('移动没有返回结果。')
@@ -1072,7 +1068,7 @@ export default function FileBrowser({
         startMoveCleanupPoll((res.transfers ?? []).filter((t): t is Transfer => !!t), refs)
       }
     } catch (e) {
-      setBatchError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -1910,9 +1906,16 @@ export default function FileBrowser({
         {error ? (
           <div className="error-box">
             {error}
-            {mount.status === 'auth_expired' && <div style={{ marginTop: 8 }}>授权过期了，重新授权后就能继续浏览。</div>}
-            <div style={{ marginTop: 8 }}>
-              <button className="btn btn-sm" disabled={retrying} onClick={() => void retryMount()}>
+            {(mount.status === 'auth_expired' || error.includes('授权')) && (
+              <div style={{ marginTop: 8 }}>「{mount.displayName}」的授权过期了，重新授权后就能继续浏览。</div>
+            )}
+            <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {(mount.status === 'auth_expired' || error.includes('授权')) && onReauth && (
+                <button className="btn-primary btn-sm" style={{ width: 'fit-content' }} onClick={() => onReauth(mount)}>
+                  重新授权「{mount.displayName}」
+                </button>
+              )}
+              <button className="btn btn-sm" style={{ width: 'fit-content' }} disabled={retrying} onClick={() => void retryMount()}>
                 {retrying ? '重试中…' : '重试'}
               </button>
             </div>
@@ -1963,7 +1966,6 @@ export default function FileBrowser({
             onUploadFiles={() => void handlePickFiles()}
           />
         )}
-        {batchError && <div className="error-box" style={{ marginTop: 8, fontSize: 13 }}>{batchError}</div>}
         {/* v0.60.0: 断点续播提示 — bottom of the file list, above
             the App-level Now Playing strip (which lives outside
             FileBrowser). */}

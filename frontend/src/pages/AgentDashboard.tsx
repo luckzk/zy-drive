@@ -41,10 +41,21 @@ export default function AgentDashboardPage({
   const [cards, setCards] = useState<AgentCard[]>([])
   const [loading, setLoading] = useState(true)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [system, setSystem] = useState<SystemInfo | null>(null)
-  const [systemError, setSystemError] = useState('')
-  const [jobs, setJobs] = useState<JobResponse[]>([])
-  const [jobsError, setJobsError] = useState('')
+  // Detail state is tagged with the Agent it belongs to.
+  // Switching Agents used to keep showing the previous
+  // machine's metrics/jobs until the new fetch landed (and a
+  // slow fetch for the old Agent could overwrite the new one's
+  // data); first entry flashed 还没有任务 before jobs arrived.
+  // Now: data only renders for its own Agent, everything else
+  // reads as loading.
+  const [detail, setDetail] = useState<{
+    forId: string
+    system: SystemInfo | null
+    systemError: string
+    jobs: JobResponse[]
+    jobsError: string
+    loaded: boolean
+  } | null>(null)
   const [speed, setSpeed] = useState<AgentSpeedTestResult | null>(null)
   const [speedBusy, setSpeedBusy] = useState(false)
   const [updatePath, setUpdatePath] = useState('')
@@ -74,20 +85,28 @@ export default function AgentDashboardPage({
   }, [onToast])
 
   const loadDetail = useCallback(async (id: string) => {
+    // Merge into the tagged slot; a result for an Agent the
+    // user has since switched away from is dropped, never
+    // dressed up as the selected machine's data.
+    const merge = (patch: Partial<NonNullable<typeof detail>>) =>
+      setDetail((prev) =>
+        prev && prev.forId === id
+          ? { ...prev, ...patch }
+          : prev && prev.forId !== id
+            ? prev
+            : { forId: id, system: null, systemError: '', jobs: [], jobsError: '', loaded: false, ...patch },
+      )
     try {
-      setSystem(await api.agentSystem(id))
-      setSystemError('')
+      merge({ system: await api.agentSystem(id), systemError: '' })
     } catch (e) {
-      setSystem(null)
-      setSystemError(friendlyError(e))
+      merge({ system: null, systemError: friendlyError(e) })
     }
     try {
-      setJobs(await api.agentJobs(id))
-      setJobsError('')
+      merge({ jobs: await api.agentJobs(id), jobsError: '', loaded: true })
     } catch (e) {
-      setJobs([])
-      setJobsError(friendlyError(e))
+      merge({ jobs: [], jobsError: friendlyError(e), loaded: true })
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -99,13 +118,23 @@ export default function AgentDashboardPage({
   useEffect(() => {
     if (!selectedId) return
     setSpeed(null)
+    setGhCheck(null)
     setConfirmDeleteJob(null)
+    // Clear the previous Agent's detail up front: the panel
+    // shows loading for THIS machine, not the last one's data.
+    setDetail({ forId: selectedId, system: null, systemError: '', jobs: [], jobsError: '', loaded: false })
     void loadDetail(selectedId)
     const t = setInterval(() => void loadDetail(selectedId), 10000)
     return () => clearInterval(t)
   }, [selectedId, loadDetail])
 
   const selected = cards.find((c) => c.agent!.id === selectedId) ?? null
+  const mine = detail && detail.forId === selectedId ? detail : null
+  const system = mine?.system ?? null
+  const systemError = mine?.systemError ?? ''
+  const jobs = mine?.jobs ?? []
+  const jobsError = mine?.jobsError ?? ''
+  const jobsLoaded = mine?.loaded ?? false
 
   const jobAction = async (jobID: string, action: 'run' | 'stop' | 'delete', name: string) => {
     if (!selectedId) return
@@ -127,8 +156,10 @@ export default function AgentDashboardPage({
   const runSpeedTest = async () => {
     if (!selectedId || speedBusy) return
     setSpeedBusy(true)
+    const forId = selectedId
     try {
-      setSpeed(await api.agentSpeedTest(selectedId))
+      const r = await api.agentSpeedTest(forId)
+      if (selectedRef.current === forId) setSpeed(r)
     } catch (e) {
       onToast(friendlyError(e), 'error')
     } finally {
@@ -171,9 +202,10 @@ export default function AgentDashboardPage({
   const checkGitHub = async () => {
     if (!selectedId || ghBusy) return
     setGhBusy(true)
+    const forId = selectedId
     try {
-      const r = await api.agentCheckGitHubUpdate(selectedId)
-      setGhCheck(r)
+      const r = await api.agentCheckGitHubUpdate(forId)
+      if (selectedRef.current === forId) setGhCheck(r)
       onToast(r.hasUpdate ? `GitHub 最新版 ${r.latestVersion}，可更新` : `已是 GitHub 最新版 ${r.latestVersion}`)
     } catch (e) {
       setGhCheck(null)
@@ -419,7 +451,8 @@ export default function AgentDashboardPage({
             {tab === 'jobs' && (
               <>
                 {jobsError && <div className="agent-dash-banner bad">{jobsError}</div>}
-                {!jobsError && jobs.length === 0 && (
+                {!jobsError && !jobsLoaded && <p className="muted">正在读取这台 Agent 的任务…</p>}
+                {!jobsError && jobsLoaded && jobs.length === 0 && (
                   <p className="muted">这台 Agent 上还没有任务，去同步任务页推送一个。</p>
                 )}
             {sortedJobs.map((jr) => (

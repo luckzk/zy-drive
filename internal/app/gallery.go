@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"path"
@@ -122,34 +123,79 @@ type GalleryItemsPage struct {
 
 // galleryScanState tracks in-flight scans (dedupe per source +
 // the Scanning flag on source cards). Lazily created.
+//
+// Removing a source mid-scan cancels it: cancel() tombstones
+// the id (source ids are random and never reused, so the
+// tombstone can live for the process) and cancels the scan
+// context, so provider calls stop, the write-back is refused
+// (cache.ErrGallerySourceGone is the second line), and no
+// scan-done Toast is published for a source the user just
+// removed. tryStart refuses tombstoned ids, so a queued
+// freshness rescan cannot resurrect a removed source either.
 type galleryScanState struct {
-	mu      sync.Mutex
-	running map[string]string // source id -> "delta" | "full" | "" (undecided)
+	mu        sync.Mutex
+	running   map[string]*galleryScanRun
+	cancelled map[string]bool
+}
+
+type galleryScanRun struct {
+	mode   string // "delta" | "full" | "" (undecided)
+	cancel context.CancelFunc
 }
 
 func (a *App) galleryScans() *galleryScanState {
 	a.galleryMu.Lock()
 	defer a.galleryMu.Unlock()
 	if a.galleryScan == nil {
-		a.galleryScan = &galleryScanState{running: map[string]string{}}
+		a.galleryScan = &galleryScanState{
+			running:   map[string]*galleryScanRun{},
+			cancelled: map[string]bool{},
+		}
 	}
 	return a.galleryScan
 }
 
-func (g *galleryScanState) tryStart(id string) bool {
+// tryStart registers a scan and returns its context. ok=false
+// when the source is already scanning or was removed.
+func (g *galleryScanState) tryStart(id string) (context.Context, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, ok := g.running[id]; ok {
-		return false
+	if g.cancelled[id] {
+		return nil, false
 	}
-	g.running[id] = ""
-	return true
+	if _, ok := g.running[id]; ok {
+		return nil, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	g.running[id] = &galleryScanRun{cancel: cancel}
+	return ctx, true
 }
 
 func (g *galleryScanState) done(id string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.running, id)
+	if run, ok := g.running[id]; ok {
+		run.cancel()
+		delete(g.running, id)
+	}
+}
+
+// cancel stops a running scan and tombstones the source id.
+// Called before the source row is deleted, so the scan sees
+// the cancellation before it can publish anything.
+func (g *galleryScanState) cancel(id string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cancelled[id] = true
+	if run, ok := g.running[id]; ok {
+		run.cancel()
+	}
+}
+
+func (g *galleryScanState) isCancelled(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cancelled[id]
 }
 
 func (g *galleryScanState) isRunning(id string) bool {
@@ -164,15 +210,18 @@ func (g *galleryScanState) isRunning(id string) bool {
 func (g *galleryScanState) setMode(id, mode string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, ok := g.running[id]; ok {
-		g.running[id] = mode
+	if run, ok := g.running[id]; ok {
+		run.mode = mode
 	}
 }
 
 func (g *galleryScanState) mode(id string) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.running[id]
+	if run, ok := g.running[id]; ok {
+		return run.mode
+	}
+	return ""
 }
 
 func newGallerySourceID() string {
@@ -221,15 +270,57 @@ func (a *App) gallerySourceView(r cache.GallerySource) GallerySource {
 	return v
 }
 
+// galleryCaseInsensitivePaths: drives whose display paths
+// compare case-insensitively (same set the delta model uses).
+func galleryCaseInsensitivePaths(kind domain.ProviderKind) bool {
+	return kind == domain.ProviderDropbox || kind == domain.ProviderOneDrive
+}
+
+// galleryOverlapLabel words one side of an overlap error:
+// "「OneDrive · 照片」" / "「OneDrive · 整个网盘」" — drive name
+// and folder, never an internal id.
+func galleryOverlapLabel(mountName, path string) string {
+	if path == "/" || path == "" {
+		return "「" + mountName + " · 整个网盘」"
+	}
+	return "「" + mountName + " · " + strings.Trim(path, "/") + "」"
+}
+
+func galleryOverlapError(mountName, candidatePath, otherPath string, otherIsExisting bool) error {
+	other := galleryOverlapLabel(mountName, otherPath)
+	if otherIsExisting {
+		other = "已添加的" + other
+	}
+	return fmt.Errorf("app: %s和%s重叠，同一批照片会重复出现、计数翻倍。请先移除其中一个，或只选不重叠的文件夹",
+		galleryOverlapLabel(mountName, candidatePath), other)
+}
+
 // AddGallerySources records the picks and starts a background
 // scan per new source. Already-picked folders are skipped, not
 // duplicated. The scan reports through gallery.scan events;
 // the call itself returns at once so browsing never blocks.
+//
+// Overlapping picks are refused whole-batch, before anything
+// is stored: a whole drive over an existing folder source (or
+// the reverse), and parent+child folders ticked in one go,
+// would index the same photos twice. The error names the
+// drive and both folders. The store re-checks inside its
+// insert transaction (concurrent adds), and that refusal is
+// worded the same way here.
 func (a *App) AddGallerySources(inputs []GallerySourceInput) ([]GallerySource, error) {
 	if len(inputs) == 0 {
 		return nil, fmt.Errorf("app: 还没勾选网盘或文件夹")
 	}
-	var out []GallerySource
+	existing, err := a.DB.ListGallerySources()
+	if err != nil {
+		return nil, fmt.Errorf("app: 读取画廊来源失败，请重试")
+	}
+	type pick struct {
+		row       cache.GallerySource
+		mountName string
+		ci        bool
+	}
+	var picks []pick
 	for _, in := range inputs {
 		if _, isVault := parseVaultMountID(in.MountID); isVault {
 			return nil, fmt.Errorf("app: 保险库不能加入画廊，保险库里的文件请在保险库里看")
@@ -238,23 +329,73 @@ func (a *App) AddGallerySources(inputs []GallerySourceInput) ([]GallerySource, e
 		if !ok {
 			return nil, errUnknownMount
 		}
-		ref := in.Ref
-		p := in.Path
-		if p == "" {
-			p = "/"
+		for _, seg := range strings.Split(in.Path, "/") {
+			if seg == ".." {
+				return nil, fmt.Errorf("app: 这个文件夹路径不对，请重新选择")
+			}
 		}
+		p := galleryNormalizeSourcePath(in.Path)
+		ref := in.Ref
 		// Whole-drive pick: the dialog sends the mount root ref;
 		// normalise it to the stored form so re-adding the same
 		// drive dedupes instead of stacking rows.
 		if p == "/" {
 			ref = h.Mount.RootRef
 		}
-		row, added, err := a.DB.AddGallerySource(cache.GallerySource{
-			ID: newGallerySourceID(), MountID: in.MountID,
-			Ref: ref, Path: p, Enabled: true,
+		mountName := mountDisplayName(h.Mount)
+		ci := galleryCaseInsensitivePaths(h.Mount.Provider)
+		// Exact duplicate inside the batch: one pick, not an error.
+		dup := false
+		for _, prev := range picks {
+			if prev.row.MountID == in.MountID && prev.row.Ref == ref &&
+				prev.row.Path == p {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		for _, prev := range picks {
+			if prev.row.MountID != in.MountID {
+				continue
+			}
+			if galleryPathsOverlapApp(p, prev.row.Path, ci) {
+				return nil, galleryOverlapError(mountName, p, prev.row.Path, false)
+			}
+		}
+		for _, row := range existing {
+			if row.MountID != in.MountID {
+				continue
+			}
+			// Exact re-add (same folder identity) dedupes in
+			// the store; it is not an overlap.
+			if row.Ref == ref && (ref != "" || p == "/") {
+				continue
+			}
+			if galleryPathsOverlapApp(p, row.Path, ci) {
+				return nil, galleryOverlapError(mountName, p, row.Path, true)
+			}
+		}
+		picks = append(picks, pick{
+			row: cache.GallerySource{
+				ID: newGallerySourceID(), MountID: in.MountID,
+				Ref: ref, Path: p, Enabled: true,
+				CaseInsensitivePaths: ci,
+			},
+			mountName: mountName, ci: ci,
 		})
+	}
+	var out []GallerySource
+	for _, pk := range picks {
+		row, added, err := a.DB.AddGallerySource(pk.row)
 		if err != nil {
-			log.Printf("gallery: add source mount=%s: %v", in.MountID, err)
+			if isGalleryOverlapErr(err) {
+				// Lost a race with a concurrent add: word it
+				// with the conflicting stored path.
+				return nil, galleryOverlapError(pk.mountName, pk.row.Path, row.Path, true)
+			}
+			log.Printf("gallery: add source mount=%s: %v", pk.row.MountID, err)
 			return nil, fmt.Errorf("app: 添加画廊来源失败，请重试")
 		}
 		out = append(out, a.gallerySourceView(row))
@@ -265,9 +406,54 @@ func (a *App) AddGallerySources(inputs []GallerySourceInput) ([]GallerySource, e
 	return out, nil
 }
 
+// galleryPathsOverlapApp mirrors cache.galleryPathsOverlap
+// (the store checks again transactionally; this copy lets the
+// app refuse the whole batch up front with a human sentence).
+// galleryNormalizeSourcePath canonicalises a candidate
+// source path (duplicate slashes collapsed, no trailing
+// slash, root "/") so overlap checks cannot be slipped by
+// spelling the same folder two ways.
+func galleryNormalizeSourcePath(p string) string {
+	parts := []string{}
+	for _, seg := range strings.Split(p, "/") {
+		if seg != "" && seg != "." {
+			parts = append(parts, seg)
+		}
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func galleryPathsOverlapApp(a, b string, caseInsensitive bool) bool {
+	norm := func(p string) string {
+		p = galleryNormalizeSourcePath(p)
+		if caseInsensitive {
+			p = strings.ToLower(p)
+		}
+		return p
+	}
+	x, y := norm(a), norm(b)
+	if x == y || x == "/" || y == "/" {
+		return true
+	}
+	return strings.HasPrefix(x, y+"/") || strings.HasPrefix(y, x+"/")
+}
+
+func isGalleryOverlapErr(err error) bool {
+	return errors.Is(err, cache.ErrGallerySourceOverlap)
+}
+
 // RemoveGallerySource deletes one source, its index and its
-// thumbnail cache bucket. Cloud files are never touched.
+// thumbnail cache bucket. Cloud files are never touched. A
+// scan still running for it is cancelled first: it stops
+// listing, its write-back is refused, and it publishes no
+// scan-done Toast for a source that no longer exists. The
+// bucket delete tombstones the bucket so an in-flight
+// thumbnail cannot recreate it afterwards.
 func (a *App) RemoveGallerySource(id string) error {
+	a.galleryScans().cancel(id)
 	if err := a.DB.RemoveGallerySource(id); err != nil {
 		log.Printf("gallery: remove source: %v", err)
 		return fmt.Errorf("app: 移除画廊来源失败，请重试")
@@ -384,14 +570,40 @@ func (a *App) startGalleryScanQuiet(src cache.GallerySource) bool {
 
 func (a *App) startGalleryScanMode(src cache.GallerySource, quiet bool) bool {
 	scans := a.galleryScans()
-	if !scans.tryStart(src.ID) {
+	ctx, ok := scans.tryStart(src.ID)
+	if !ok {
 		return false
 	}
 	go func() {
 		defer scans.done(src.ID)
-		a.runGalleryScanMode(src, quiet)
+		a.runGalleryScanMode(ctx, src, quiet)
 	}()
 	return true
+}
+
+// galleryScanAlive reports whether a scan may still publish
+// and write: not cancelled by a removal, and the source row
+// still exists (its drive may have been deleted mid-scan,
+// which removes the row without going through
+// RemoveGallerySource). Checked right before every publish
+// so a removed source never Toasts "扫描完成".
+func (a *App) galleryScanAlive(src cache.GallerySource) bool {
+	if a.galleryScans().isCancelled(src.ID) {
+		return false
+	}
+	_, err := a.DB.GallerySourceByID(src.ID)
+	return err == nil
+}
+
+// clearGalleryNegatives drops a source's negative thumbnail
+// markers after a completed scan: 重新扫描 is the user's
+// "try again" for placeholders (re-authorized, network back,
+// file fixed), and a 24h negative marker must not veto it.
+// Only visible cards re-ask, through the usual queue.
+func (a *App) clearGalleryNegatives(src cache.GallerySource) {
+	if svc, err := a.galleryThumbs(); err == nil {
+		svc.clearNegatives(galleryThumbBucket(src.ID))
+	}
 }
 
 // galleryMediaKind classifies a file name as gallery media:
@@ -462,22 +674,25 @@ const galleryFullScanMaxAge = 7 * 24 * time.Hour
 // cursor, feed error, unplaceable change). A declined delta
 // always lands in a full scan that rebuilds index + cursor,
 // never in silent staleness.
-func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
+func (a *App) runGalleryScanMode(ctx context.Context, src cache.GallerySource, quiet bool) {
+	if a.galleryScans().isCancelled(src.ID) {
+		return
+	}
 	h, ok := a.Mount(src.MountID)
 	if ok {
 		if ds, hasDelta := deltaSourceOf(h.Provider); hasDelta &&
 			src.DeltaCursor != "" && !src.LastFullScanAt.IsZero() &&
 			time.Since(src.LastFullScanAt) < galleryFullScanMaxAge {
 			a.galleryScans().setMode(src.ID, "delta")
-			if a.runGalleryDeltaScan(src, quiet, h, ds) {
+			if a.runGalleryDeltaScan(ctx, src, quiet, h, ds) {
 				return
 			}
 			// Declined (reason logged): full scan below.
-			a.runGalleryFullScan(src, quiet, "变更流不可用，已全量扫描")
+			a.runGalleryFullScan(ctx, src, quiet, "变更流不可用，已全量扫描")
 			return
 		}
 	}
-	a.runGalleryFullScan(src, quiet, "")
+	a.runGalleryFullScan(ctx, src, quiet, "")
 }
 
 // runGalleryFullScan walks one source recursively, one List per
@@ -489,13 +704,13 @@ func (a *App) runGalleryScanMode(src cache.GallerySource, quiet bool) {
 // Progress and the outcome go out as gallery.scan events with
 // a human sentence for the Toast.
 func (a *App) runGalleryScan(src cache.GallerySource) {
-	a.runGalleryScanMode(src, false)
+	a.runGalleryScanMode(context.Background(), src, false)
 }
 
-func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNote string) {
+func (a *App) runGalleryFullScan(ctx context.Context, src cache.GallerySource, quiet bool, fallbackNote string) {
 	a.galleryScans().setMode(src.ID, "full")
 	label := a.gallerySourceLabel(src)
-	if !quiet {
+	if !quiet && a.galleryScanAlive(src) {
 		a.Events().Publish(Event{
 			Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
 			MountID: src.MountID,
@@ -503,6 +718,10 @@ func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNo
 		})
 	}
 	fail := func(err error) {
+		if errors.Is(err, cache.ErrGallerySourceGone) || ctx.Err() != nil ||
+			!a.galleryScanAlive(src) {
+			return // removed mid-scan: silent, no Toast, no orphan
+		}
 		log.Printf("gallery: scan %s mount=%s: %v", src.ID, src.MountID, err)
 		// humanCloudError already leads with 「扫描失败：…」;
 		// prefixing another 扫描失败 doubled it.
@@ -518,7 +737,6 @@ func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNo
 		fail(errUnknownMount)
 		return
 	}
-	ctx := context.Background()
 	// Capture the change cursor BEFORE walking (same
 	// discipline as sync delta): changes landing mid-scan
 	// replay on the next delta scan and diff out against
@@ -565,10 +783,16 @@ func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNo
 	failedDirs := 0
 	firstFailedDir := ""
 	for len(queue) > 0 {
+		if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
+			return // removed mid-scan: stop listing at once
+		}
 		dir := queue[0]
 		queue = queue[1:]
 		nodes, err := h.Provider.List(ctx, dir.ref)
 		if err != nil {
+			if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
+				return
+			}
 			if dir.ref == src.Ref && visited == 0 {
 				// The source root itself is unreadable:
 				// that IS a scan failure.
@@ -622,7 +846,7 @@ func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNo
 			res.ChangedDirs[dir.ref] = items
 			res.ChangedDirPaths = append(res.ChangedDirPaths, dir.path)
 		}
-		if visited%50 == 0 && !quiet {
+		if visited%50 == 0 && !quiet && a.galleryScanAlive(src) {
 			a.Events().Publish(Event{
 				Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
 				MountID: src.MountID,
@@ -654,12 +878,19 @@ func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNo
 	// count via a second lightweight update in ApplyGalleryScan
 	// (TotalItems is recomputed there from the table when < 0).
 	res.TotalItems = -1
+	if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
+		return
+	}
 	if err := a.DB.ApplyGalleryScan(src.ID, res); err != nil {
 		fail(err)
 		return
 	}
+	if !a.galleryScanAlive(src) {
+		return // removed just after applying: its rows are gone
+	}
 	count, _ := a.DB.GalleryItemCount(src.ID)
 	a.invalidateGalleryThumbs(src, oldItems)
+	a.clearGalleryNegatives(src)
 	changed := len(res.ChangedDirs) > 0 || len(res.RemovedDirPaths) > 0
 	if quiet && !changed && failedDirs == 0 {
 		return // freshness rescan, nothing new: no Toast
@@ -674,6 +905,9 @@ func (a *App) runGalleryFullScan(src cache.GallerySource, quiet bool, fallbackNo
 	}
 	if fallbackNote != "" && !quiet {
 		msg += "（" + fallbackNote + "）"
+	}
+	if !a.galleryScanAlive(src) {
+		return
 	}
 	a.Events().Publish(Event{
 		Type: EventGalleryScanDone, JobID: "gallery:" + src.ID,

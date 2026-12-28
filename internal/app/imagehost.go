@@ -12,9 +12,11 @@ import (
 	"log"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
+	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/storage"
 )
 
@@ -30,8 +32,20 @@ import (
 
 // imageHostMaxBytes caps one image: base64 through the bind
 // layer is held in memory, so this is a sanity bound, not a
-// provider limit.
+// provider limit. Every entry point pre-checks against the
+// same 50 MB before reading/encoding (图床 page file size,
+// shell clipboard/picked-file size), and the core RPC body
+// limit (coreserver) is sized to carry a 50 MB image's
+// base64 (~66.7 MB) — the three numbers must move together,
+// or a 48–50 MB image dies at the transport and reads as
+// 没连上核心 instead of 太大了.
 const imageHostMaxBytes = 50 << 20
+
+// imageHostMaxBase64Len is the longest base64 string a
+// max-size image can produce; longer input is rejected
+// before decoding so an oversize payload is never
+// materialised a second time just to be refused.
+const imageHostMaxBase64Len = (imageHostMaxBytes + 2) / 3 * 4
 
 var imageHostExts = map[string]bool{
 	".png": true, ".jpg": true, ".jpeg": true, ".gif": true,
@@ -58,6 +72,21 @@ type ImageHostUploadResult struct {
 // the mount ("" = mount root; the folder is created if missing)
 // and mints its direct link.
 func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dataBase64 string, expireDays int) (ImageHostUploadResult, error) {
+	// Preflight the target drive before any bytes move:
+	// an expired token must read as 「盘名」的授权已过期,
+	// not as whatever provider error the upload happens
+	// to surface. The menu path resolves this earlier
+	// (resolveMenuBarImageHost "expired"); the page path
+	// lands here.
+	if m, err := a.MountByID(mountID); err == nil && m != nil &&
+		m.Status == domain.MountAuthExpired {
+		return ImageHostUploadResult{}, fmt.Errorf(
+			"app: 「%s」的授权已过期，图片没上传。重新授权后再试，或在图床页换一个网盘", m.DisplayName)
+	}
+	if len(dataBase64) > imageHostMaxBase64Len {
+		return ImageHostUploadResult{}, fmt.Errorf(
+			"app: 图片超过 50 MB，图床暂不支持这么大的图，请压缩或换一张小一点的")
+	}
 	p, err := a.ProviderFor(mountID)
 	if err != nil {
 		log.Printf("imagehost: upload mount=%s: %v", mountID, err)
@@ -113,7 +142,9 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 		return ImageHostUploadResult{}, fmt.Errorf("app: 图片是空的，请重新选择或粘贴")
 	}
 	if len(data) > imageHostMaxBytes {
-		return ImageHostUploadResult{}, fmt.Errorf("app: 图片超过 50 MB，图床暂不支持这么大的图")
+		return ImageHostUploadResult{}, fmt.Errorf(
+			"app: 图片超过 50 MB（这张约 %.1f MB），图床暂不支持这么大的图，请压缩或换一张小一点的",
+			float64(len(data))/(1<<20))
 	}
 	folder, err := cleanImageHostFolder(folderRef)
 	if err != nil {
@@ -149,21 +180,20 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 		}
 	}
 	// Never overwrite an earlier hosted image: a same-name file
-	// (pasted images are all "pasted-image.png") gets a
-	// timestamp suffix, then a counter if that also exists.
-	ref := joinRef(folder, name)
-	if _, err := p.Stat(ctx, ref); err == nil {
-		stem := strings.TrimSuffix(name, path.Ext(name))
-		stamped := fmt.Sprintf("%s-%s%s", stem, now.Format("20060102-150405"), path.Ext(name))
-		ref = joinRef(folder, stamped)
-		for i := 2; ; i++ {
-			if _, err := p.Stat(ctx, ref); err != nil {
-				break
-			}
-			ref = joinRef(folder, fmt.Sprintf("%s-%s-%d%s", stem, now.Format("20060102-150405"), i, path.Ext(name)))
-		}
-		name = path.Base(ref)
-	}
+	// (pasted images are all "pasted-image.png", clipboard
+	// uploads are named to the second) gets a timestamp
+	// suffix, then a counter if that also exists. The chosen
+	// ref is reserved in-process until the upload lands:
+	// Stat-then-Upload alone races when two same-name
+	// uploads run concurrently (⌃⌥U pressed twice in the
+	// same second, page + menu together) — both Stat-miss,
+	// both upload to one ref, and the second silently
+	// overwrites the first (or fails on providers that
+	// refuse same-name creates). A reserved ref counts as
+	// taken, so the second upload stamps instead.
+	ref, release := claimImageHostRef(ctx, p, folder, name, now)
+	defer release()
+	name = path.Base(ref)
 	node, err := p.Upload(ctx, ref, bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return ImageHostUploadResult{}, err
@@ -191,6 +221,62 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 		res.CanRevoke = true
 	}
 	return res, nil
+}
+
+// imageHostRefClaims holds the refs uploadImageHost has
+// claimed but not yet landed (see the claim site). Keyed
+// by provider identity + ref: two mounts may share a
+// folder path without blocking each other.
+var imageHostRefClaims = struct {
+	sync.Mutex
+	held map[string]bool
+}{held: map[string]bool{}}
+
+// claimImageHostRef picks the first free ref for name in
+// folder — the name itself, then name-<timestamp>, then
+// name-<timestamp>-<n> — where "free" means neither on
+// the cloud (Stat) nor claimed by a concurrent upload,
+// and reserves it until the returned release runs.
+func claimImageHostRef(ctx context.Context, p storage.Provider, folder, name string, now time.Time) (string, func()) {
+	stem := strings.TrimSuffix(name, path.Ext(name))
+	ext := path.Ext(name)
+	candidate := func(i int) string {
+		switch i {
+		case 0:
+			return joinRef(folder, name)
+		case 1:
+			return joinRef(folder, fmt.Sprintf("%s-%s%s", stem, now.Format("20060102-150405"), ext))
+		default:
+			return joinRef(folder, fmt.Sprintf("%s-%s-%d%s", stem, now.Format("20060102-150405"), i, ext))
+		}
+	}
+	for i := 0; ; i++ {
+		ref := candidate(i)
+		key := fmt.Sprintf("%p|%s", p, ref)
+		imageHostRefClaims.Lock()
+		held := imageHostRefClaims.held[key]
+		if !held {
+			// Reserve before Stat: checking the cloud
+			// outside the lock is fine (a landed file
+			// stays landed), but two claimants must not
+			// both pass the held check for one ref.
+			imageHostRefClaims.held[key] = true
+		}
+		imageHostRefClaims.Unlock()
+		if held {
+			continue
+		}
+		release := func() {
+			imageHostRefClaims.Lock()
+			delete(imageHostRefClaims.held, key)
+			imageHostRefClaims.Unlock()
+		}
+		if _, err := p.Stat(ctx, ref); err == nil {
+			release() // already on the cloud; try the next name
+			continue
+		}
+		return ref, release
+	}
 }
 
 // cleanImageHostFolder normalizes the user-picked target folder:

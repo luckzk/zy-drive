@@ -46,11 +46,30 @@ export interface ToastItem {
 
 const TOAST_DURATION_MS = 5000
 
-function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number) => void }) {
+function Toast({
+  toast,
+  onDismiss,
+  leaving,
+}: {
+  toast: ToastItem
+  onDismiss: (id: number) => void
+  leaving?: boolean
+}) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const remainingRef = useRef(TOAST_DURATION_MS)
   const startedAtRef = useRef(0)
   const [paused, setPaused] = useState(false)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const [collapse, setCollapse] = useState(false)
+  // Height collapse for the exit: pin the measured height,
+  // then transition to 0 so the stack below glides up instead
+  // of jumping when this toast unmounts.
+  useEffect(() => {
+    if (!leaving || !rootRef.current) return
+    rootRef.current.style.height = `${rootRef.current.offsetHeight}px`
+    const raf = requestAnimationFrame(() => setCollapse(true))
+    return () => cancelAnimationFrame(raf)
+  }, [leaving])
   const isError = toast.tone === 'error'
   const isLoading = toast.tone === 'loading'
 
@@ -99,7 +118,9 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
 
   return (
     <div
-      className={`toast${isError ? ' toast-error' : ''}`}
+      ref={rootRef}
+      className={`toast${isError ? ' toast-error' : ''}${leaving ? ' toast-leaving' : ''}`}
+      style={collapse ? { height: 0, paddingTop: 0, paddingBottom: 0, marginBottom: -8 } : undefined}
       role={isError ? 'alert' : 'status'}
       data-paused={paused ? 'true' : undefined}
       onMouseEnter={onMouseEnter}
@@ -131,12 +152,40 @@ function Toast({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number)
   )
 }
 
+const TOAST_LEAVE_MS = 260
+
 export default function ToastHost({ toasts, onDismiss }: { toasts: ToastItem[]; onDismiss: (id: number) => void }) {
-  if (toasts.length === 0) return null
+  // Leaving toasts stay mounted for one exit animation
+  // (fade/slide + height collapse, tokens.css .toast-leaving)
+  // instead of vanishing and letting the stack jump up.
+  const [rendered, setRendered] = useState<(ToastItem & { leaving?: boolean })[]>(toasts)
+  useEffect(() => {
+    setRendered((prev) => {
+      const liveIds = new Set(toasts.map((t) => t.id))
+      const next: (ToastItem & { leaving?: boolean })[] = []
+      for (const t of prev) {
+        if (liveIds.has(t.id)) {
+          next.push(toasts.find((x) => x.id === t.id)!)
+        } else if (!t.leaving) {
+          next.push({ ...t, leaving: true })
+          window.setTimeout(() => {
+            setRendered((cur) => cur.filter((x) => x.id !== t.id))
+          }, TOAST_LEAVE_MS)
+        } else {
+          next.push(t)
+        }
+      }
+      for (const t of toasts) {
+        if (!prev.some((x) => x.id === t.id)) next.push(t)
+      }
+      return next
+    })
+  }, [toasts])
+  if (rendered.length === 0) return null
   return (
-    <div className="toast-host" aria-live="polite">
-      {toasts.map((t) => (
-        <Toast key={t.id} toast={t} onDismiss={onDismiss} />
+    <div className={`toast-host${rendered.length > 3 ? ' toast-host-scroll' : ''}`} aria-live="polite">
+      {rendered.map((t) => (
+        <Toast key={t.id} toast={t} onDismiss={onDismiss} leaving={t.leaving} />
       ))}
     </div>
   )

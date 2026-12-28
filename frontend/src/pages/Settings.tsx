@@ -1601,6 +1601,8 @@ export default function SettingsPage({
           fpHelper={fpHelper}
           fpHelperToggling={fpHelperToggling}
           toggleFPHelper={toggleFPHelper}
+          mounts={mounts}
+          onReauth={onReauth}
         />
       </div>
 

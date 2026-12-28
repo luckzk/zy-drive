@@ -234,6 +234,15 @@ export default function CommandPalette({
 
   const pickActive = () => pickFlat(activeIdx)
 
+  // The results area is height-capped and scrolls (tokens.css
+  // .palette-results); keep the ↑/↓ highlight inside it.
+  const resultsRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    resultsRef.current
+      ?.querySelector(`[data-palette-idx="${activeIdx}"]`)
+      ?.scrollIntoView({ block: 'nearest' })
+  }, [activeIdx, groups])
+
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={closePalette}>
       <div className={`palette${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
@@ -284,7 +293,7 @@ export default function CommandPalette({
                 : '搜索全部网盘的文件名…'
           }
         />
-        <div style={{ marginTop: 12 }}>
+        <div className="palette-results" ref={resultsRef}>
           {mounts.length === 0 && <p className="muted">还没有网盘。先添加网盘，再回来搜索。</p>}
           {mounts.length > 0 && !query.trim() && (
             <p className="muted">
@@ -346,6 +355,7 @@ export default function CommandPalette({
                   return (
                     <div
                       key={r.ref}
+                      data-palette-idx={idx}
                       className={`palette-row${idx === activeIdx ? ' active' : ''}`}
                       onClick={() => pickFlat(idx)}
                       onMouseEnter={() => setActiveIdx(idx)}

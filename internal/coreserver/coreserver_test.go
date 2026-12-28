@@ -164,3 +164,76 @@ func TestCloseEndsEventStream(t *testing.T) {
 		t.Fatal("event stream still open 2s after Close")
 	}
 }
+
+// TestMenuActionQueuedWithoutSubscriber: a menu click
+// broadcast while no page is subscribed (reload gap /
+// SSE reconnect) is delivered to the next subscriber
+// instead of vanishing; exit-request never queues.
+func TestMenuActionQueuedWithoutSubscriber(t *testing.T) {
+	s := newTestServer(t)
+	s.BroadcastShellEventPayload("zydrive:menu-action",
+		json.RawMessage(`{"action":"gallery"}`))
+	s.BroadcastShellEvent("zydrive:exit-request")
+
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	req.Host = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer test-token")
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		s.Handler().ServeHTTP(rec, req.WithContext(ctx))
+		close(done)
+	}()
+	// Give the handler a beat to flush the queue, then end
+	// the stream and read what it wrote.
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("events handler did not end after cancel")
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: zydrive:menu-action") ||
+		!strings.Contains(body, `"action":"gallery"`) {
+		t.Fatalf("queued menu-action not delivered: %q", body)
+	}
+	if strings.Contains(body, "exit-request") {
+		t.Fatalf("exit-request must never queue/replay: %q", body)
+	}
+}
+
+// TestRPCBodyLimitAndHumanErrors: the body bound carries
+// a 50 MB image's base64, and protocol failures answer
+// {"error": 人话} JSON (413 named as too-large) instead
+// of plain text the shell misreads as 没连上核心.
+func TestRPCBodyLimitAndHumanErrors(t *testing.T) {
+	// 50 MiB -> base64 length, plus JSON wrapper margin.
+	if want := (50<<20+2)/3*4 + 1024; rpcMaxBodyBytes < want {
+		t.Fatalf("rpcMaxBodyBytes = %d, want >= %d (50 MB image base64)", rpcMaxBodyBytes, want)
+	}
+	s := newTestServer(t)
+
+	code, out := rpc(t, s, `{"method":"DesktopService.Nope","args":[]}`, "test-token")
+	if code != http.StatusNotFound || out["error"] == nil ||
+		!strings.Contains(out["error"].(string), "更新") {
+		t.Fatalf("unknown method = %d %v, want 404 human JSON error", code, out)
+	}
+
+	code, out = rpc(t, s, `not json`, "test-token")
+	if code != http.StatusBadRequest || out["error"] == nil {
+		t.Fatalf("bad json = %d %v, want 400 JSON error", code, out)
+	}
+
+	// One byte over the bound: 413 with the size limit
+	// named, in the same JSON shape.
+	big := `{"method":"DesktopService.ListMounts","args":["` +
+		strings.Repeat("A", rpcMaxBodyBytes) + `"]}`
+	code, out = rpc(t, s, big, "test-token")
+	if code != http.StatusRequestEntityTooLarge || out["error"] == nil ||
+		!strings.Contains(out["error"].(string), "50 MB") {
+		t.Fatalf("oversize body = %d %v, want 413 naming 50 MB", code, out)
+	}
+}

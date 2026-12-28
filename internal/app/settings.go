@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/coldstart"
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -737,12 +738,24 @@ func (a *App) ConfirmExit(quit bool) {
 }
 
 // ExitSummary aggregates everything an exit confirmation must
-// warn about: sync runs and transfers in flight on this
-// process. Agent runs are not counted: they keep running on
-// the Agent.
+// warn about: everything on this process that quitting would
+// kill mid-flight — sync runs, transfers, external-player
+// streams (the player loses its loopback link), 用其他应用打开
+// downloads, and 图床 uploads. Agent runs are not counted:
+// they keep running on the Agent.
 type ExitSummary struct {
-	RunningSyncJobs int `json:"runningSyncJobs"`
-	ActiveTransfers int `json:"activeTransfers"`
+	RunningSyncJobs     int `json:"runningSyncJobs"`
+	ActiveTransfers     int `json:"activeTransfers"`
+	ExternalPlaybacks   int `json:"externalPlaybacks"`
+	SystemOpenDownloads int `json:"systemOpenDownloads"`
+	ImageHostUploads    int `json:"imageHostUploads"`
+}
+
+// Total is every in-flight thing the exit dialog warns about;
+// zero means quitting interrupts nothing.
+func (s ExitSummary) Total() int {
+	return s.RunningSyncJobs + s.ActiveTransfers + s.ExternalPlaybacks +
+		s.SystemOpenDownloads + s.ImageHostUploads
 }
 
 // ExitSummary reports the aggregate exit state.
@@ -758,9 +771,19 @@ func (a *App) ExitSummary() ExitSummary {
 			}
 		}
 	}
+	a.sysOpenMu.Lock()
+	sysOpen := len(a.sysOpenJobs)
+	a.sysOpenMu.Unlock()
+	external := 0
+	if a.pproxy != nil {
+		external = a.pproxy.activeExternalStreams(time.Now())
+	}
 	return ExitSummary{
-		RunningSyncJobs: jobs,
-		ActiveTransfers: transfers,
+		RunningSyncJobs:     jobs,
+		ActiveTransfers:     transfers,
+		ExternalPlaybacks:   external,
+		SystemOpenDownloads: sysOpen,
+		ImageHostUploads:    int(a.imageHostUploads.Load()),
 	}
 }
 

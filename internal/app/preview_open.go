@@ -2,6 +2,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -154,11 +155,16 @@ func (a *App) runSystemOpen(action, key, mountID, ref, name, appPath, appName st
 		openErr = fn(path, appPath)
 	}
 	if openErr != nil {
-		err := openErr
-		log.Printf("preview: %s mount=%s ref=%s path=%s: %v", action, mountID, logRef(mountID, ref), path, err)
+		// The launcher's own error (exit status, its stderr)
+		// goes to the log only; the user gets the plain reason
+		// and the next step, naming the app they picked.
+		log.Printf("preview: %s mount=%s ref=%s path=%s: %v", action, mountID, logRef(mountID, ref), path, openErr)
+		msg := fmt.Sprintf("没能在文件管理器中显示「%s」，请重试。", name)
+		if action != "reveal" {
+			msg = fmt.Sprintf("用 %s 打开「%s」失败：这个应用没能打开它，可能不支持这种文件，或者应用已损坏，请换一个应用再试。", appName, name)
+		}
 		a.Events().Publish(Event{
-			Type: EventSystemOpenFailed, MountID: mountID, JobID: key,
-			Message: fmt.Sprintf("「%s」%s失败：%s", name, verb, humanCloudError(verb+"这个文件", "", err)),
+			Type: EventSystemOpenFailed, MountID: mountID, JobID: key, Message: msg,
 		})
 		return
 	}
@@ -171,18 +177,47 @@ func (a *App) runSystemOpen(action, key, mountID, ref, name, appPath, appName st
 	})
 }
 
+// openLaunchTimeout bounds the launcher wait. `open` /
+// `xdg-open` / `cmd /c start` hand off and return in well
+// under a second when they work; one that hangs is wedged, and
+// waiting forever would leave the loading Toast up forever too.
+const openLaunchTimeout = 30 * time.Second
+
+// runLauncher runs a hand-off command and WAITS for its exit
+// code: Start() alone reported "已用 X 打开" for apps that then
+// refused the file (the failure lived and died in the launcher
+// process nobody waited on). stderr rides along in the error
+// for the log; it never reaches the user verbatim.
+func runLauncher(name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), openLaunchTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
 func openWithAppFile(path, appPath string) error {
 	name, args := openWithCommand(runtime.GOOS, path, appPath)
-	return exec.Command(name, args...).Start()
+	return runLauncher(name, args...)
 }
 
 func revealInFinder(path string) error {
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", "-R", path).Start()
+		return runLauncher("open", "-R", path)
 	case "windows":
+		// explorer.exe exits 1 even when the select worked —
+		// its exit code says nothing, so this one is Start-only
+		// by necessity, not by oversight.
 		return exec.Command("explorer", "/select,"+path).Start()
 	default:
-		return exec.Command("xdg-open", filepath.Dir(path)).Start()
+		return runLauncher("xdg-open", filepath.Dir(path))
 	}
 }

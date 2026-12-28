@@ -63,6 +63,17 @@ export type ImageHostMountResolution =
 export function resolveImageHostMount(input: {
   rememberedMountId: string | null | undefined
   supportedMountIds: string[]
+  // Supported mounts whose auth is currently healthy, in
+  // the same order. The never-picked default prefers the
+  // first healthy drive: pinning it to an auth-expired
+  // first drive made every upload fail while a working
+  // drive sat right there (the core resolves the menu
+  // default the same way). Omitted = health unknown,
+  // fall back to plain first-supported. A remembered
+  // mount is never swapped for a healthy one — expired
+  // remembered targets stay 'ready' here and the page
+  // blocks with a named re-auth prompt instead.
+  healthySupportedMountIds?: string[]
   // Core Settings read settled (success or failure — on
   // failure the local mirror is the authority). Before that,
   // a remembered mount may still be overridden by the core.
@@ -80,7 +91,10 @@ export function resolveImageHostMount(input: {
     return { status: 'missing', mountId: null, rememberedMountId: remembered }
   }
   if (!input.rememberedKnown) return { status: 'pending', mountId: null }
-  const first = input.supportedMountIds[0]
+  const firstHealthy = input.healthySupportedMountIds?.find((id) =>
+    input.supportedMountIds.includes(id),
+  )
+  const first = firstHealthy ?? input.supportedMountIds[0]
   if (first) return { status: 'default', mountId: first }
   return input.mountsLoading
     ? { status: 'pending', mountId: null }

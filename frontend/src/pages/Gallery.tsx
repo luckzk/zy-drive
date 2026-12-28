@@ -19,21 +19,29 @@ import { events } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatDurationSecs, formatSize, formatTime, providerLabel } from '../lib/format'
 import {
+  appendGalleryPage,
   cardAspect,
   createThumbQueue,
   clampColumns,
   filterChips,
+  findGalleryOverlap,
   galleryEmptyState,
+  galleryPathsOverlap,
   groupByMonth,
+  isRetryableThumbReason,
+  normalizeGalleryPath,
   parentRefOf,
   placeholderLabel,
+  pruneChecked,
   sourceColor,
   sourceLabel,
   thumbModeLabel,
   thumbNeedsUpgrade,
+  thumbReasonFromError,
   thumbRequestWidth,
   thumbTier,
   type GalleryLayout,
+  type ThumbPlaceholderReason,
   type ThumbQueueHandle,
 } from '../lib/gallery'
 import { buildFileContextMenuItems, type OpenWithMenuApp } from '../lib/contextMenu'
@@ -62,6 +70,15 @@ const NATIVE_THUMB_PROVIDERS = new Set([
 function itemKey(it: GalleryItem): string {
   return `${it.sourceId}\n${it.ref}`
 }
+
+// The backend's placeholder reason (gallery_thumb.go) rides
+// on the result; the generated mygo type does not carry it
+// yet, so read it through this local widening.
+type ThumbResult = GalleryThumbResult & { reason?: string }
+
+// Drives whose paths compare case-insensitively for source
+// overlap (mirrors the backend's galleryCaseInsensitivePaths).
+const CASE_INSENSITIVE_PATH_PROVIDERS = new Set(['dropbox', 'onedrive'])
 
 function toNode(it: GalleryItem): Node {
   return {
@@ -96,7 +113,17 @@ export default function GalleryPage({
   const [error, setError] = useState<string | null>(null)
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; targets: GalleryItem[] } | null>(null)
-  const [overlayIdx, setOverlayIdx] = useState<number | null>(null)
+  // The fullscreen preview tracks the item by key, never by
+  // index: a scan refresh reordering/shrinking the stream
+  // must not silently swap the photo on screen.
+  const [overlayKey, setOverlayKey] = useState<string | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  // Bumped when placeholders should retry: scan finished,
+  // network back (online), window refocused (re-authorized
+  // elsewhere). Only retryable placeholders react.
+  const [thumbRetryEpoch, setThumbRetryEpoch] = useState({ n: 0, force: false })
+  const [pendingSources, setPendingSources] = useState<Set<string>>(new Set())
+  const [showVideosPending, setShowVideosPending] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [removeSource, setRemoveSource] = useState<GallerySource | null>(null)
   const [deleteTargets, setDeleteTargets] = useState<GalleryItem[] | null>(null)
@@ -112,6 +139,26 @@ export default function GalleryPage({
   const playerReadyRef = useRef<Promise<{ players: ExternalPlayer[]; defaultPlayer: string }> | null>(null)
   const extInFlight = useRef<Set<string>>(new Set())
   const openWithCache = useRef<Map<string, OpenWithMenuApp[]>>(new Map())
+  const pageRef = useRef<HTMLDivElement | null>(null)
+  // Sequence guards: on a slow network, rapid filter/switch
+  // clicks must land in click order — a stale response
+  // arriving last used to overwrite the stream/sources with
+  // the previous selection's data.
+  const itemsSeqRef = useRef(0)
+  const sourcesSeqRef = useRef(0)
+  const loadMoreRef = useRef<Promise<GalleryItem[] | null> | null>(null)
+  const itemsRef = useRef<GalleryItem[]>([])
+  const totalRef = useRef(0)
+  const filterRef = useRef('')
+  const showVideosRef = useRef<boolean | null>(null)
+  // Optimistic source-switch flips still being saved; fetched
+  // source rows are merged with these so a slow save cannot
+  // flip a switch back under the user's finger.
+  const pendingSourceEnabled = useRef<Map<string, boolean>>(new Map())
+  useEffect(() => { itemsRef.current = items }, [items])
+  useEffect(() => { totalRef.current = total }, [total])
+  useEffect(() => { filterRef.current = filter }, [filter])
+  useEffect(() => { showVideosRef.current = showVideos }, [showVideos])
 
   const mountOf = useCallback(
     (mountId: string) => mounts.find((m) => m.id === mountId),
@@ -123,32 +170,137 @@ export default function GalleryPage({
   )
 
   const loadSources = useCallback(async () => {
+    const seq = ++sourcesSeqRef.current
     const rows = await api.listGallerySources()
-    setSources(rows)
-    return rows
+    if (seq !== sourcesSeqRef.current) return rows // stale: a newer load wins
+    const merged = rows.map((r) => {
+      const pending = pendingSourceEnabled.current.get(r.id)
+      return pending === undefined ? r : { ...r, enabled: pending }
+    })
+    setSources(merged)
+    return merged
   }, [])
 
-  const loadItems = useCallback(async (sourceId: string, offset: number, videos = true) => {
-    const page = await api.listGalleryItems(sourceId, PAGE_SIZE, offset, videos)
-    setTotal(page.total)
-    setItems((prev) => (offset === 0 ? page.items : [...prev, ...page.items]))
-    return page
+  // One stream page. offset 0 replaces (limit may exceed
+  // PAGE_SIZE to preserve the loaded count across a scan
+  // refresh); offset > 0 appends de-duplicated. Returns the
+  // applied items, or null when a newer load superseded this
+  // one (stale response discarded, never applied).
+  const loadItems = useCallback(
+    async (sourceId: string, offset: number, videos = true, limit = PAGE_SIZE) => {
+      const seq = ++itemsSeqRef.current
+      const page = await api.listGalleryItems(sourceId, limit, offset, videos)
+      if (seq !== itemsSeqRef.current) return null
+      setTotal(page.total)
+      totalRef.current = page.total
+      let applied: GalleryItem[]
+      if (offset === 0) {
+        applied = appendGalleryPage([], page.items, itemKey)
+      } else {
+        applied = appendGalleryPage(itemsRef.current, page.items, itemKey)
+      }
+      itemsRef.current = applied
+      setItems(applied)
+      // Selection only ever counts what is on screen now.
+      setChecked((prev) => pruneChecked(prev, applied.map(itemKey)))
+      return applied
+    },
+    [],
+  )
+
+  // Scroll anchor: remember the first card at/after the top
+  // of the scroll container so a scan refresh can put the
+  // user back on the same photo instead of jumping.
+  const captureScrollAnchor = useCallback(() => {
+    const page = pageRef.current
+    const scroller = page?.closest('.main') as HTMLElement | null
+    if (!page || !scroller) return null
+    const top = scroller.getBoundingClientRect().top
+    const cards = page.querySelectorAll<HTMLElement>('[data-gallery-key]')
+    for (const card of cards) {
+      const rect = card.getBoundingClientRect()
+      if (rect.bottom > top) {
+        return { scroller, key: card.dataset.galleryKey ?? '', offset: rect.top - top, scrollTop: scroller.scrollTop }
+      }
+    }
+    return { scroller, key: '', offset: 0, scrollTop: scroller.scrollTop }
   }, [])
+
+  const restoreScrollAnchor = useCallback(
+    (anchor: ReturnType<typeof captureScrollAnchor>) => {
+      if (!anchor) return
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const page = pageRef.current
+          const card = anchor.key && page
+            ? page.querySelector<HTMLElement>(`[data-gallery-key="${CSS.escape(anchor.key)}"]`)
+            : null
+          if (card) {
+            const top = anchor.scroller.getBoundingClientRect().top
+            anchor.scroller.scrollTop += card.getBoundingClientRect().top - top - anchor.offset
+          } else {
+            anchor.scroller.scrollTop = anchor.scrollTop
+          }
+        })
+      })
+    },
+    [],
+  )
+
+  // Refresh the stream in place (scan finished, source
+  // toggled): keep the loaded count and the scroll position.
+  const refreshItemsInPlace = useCallback(
+    async (sourceId: string, videos: boolean) => {
+      const anchor = captureScrollAnchor()
+      const limit = Math.max(PAGE_SIZE, itemsRef.current.length)
+      const applied = await loadItems(sourceId, 0, videos, limit)
+      if (applied) restoreScrollAnchor(anchor)
+      return applied
+    },
+    [captureScrollAnchor, loadItems, restoreScrollAnchor],
+  )
+
+  // 加载更多 with an in-flight guard: double-taps join the
+  // same request instead of appending the page twice, and a
+  // failure Toasts instead of dying silently.
+  const loadMore = useCallback((): Promise<GalleryItem[] | null> => {
+    if (loadMoreRef.current) return loadMoreRef.current
+    if (itemsRef.current.length >= totalRef.current) return Promise.resolve(null)
+    setLoadingMore(true)
+    const run = (async () => {
+      try {
+        return await loadItems(
+          filterRef.current, itemsRef.current.length, showVideosRef.current ?? true,
+        )
+      } catch (e) {
+        onToast(`加载更多失败：${friendlyError(e)}`, 'error')
+        return null
+      } finally {
+        loadMoreRef.current = null
+        setLoadingMore(false)
+      }
+    })()
+    loadMoreRef.current = run
+    return run
+  }, [loadItems, onToast])
 
   const reload = useCallback(async () => {
     setError(null)
     try {
-      const videos = showVideos ?? (await api.getSettings().then((st) => st.galleryShowVideos ?? true).catch(() => true))
-      if (showVideos === null) setShowVideos(videos)
+      const videos = showVideosRef.current ?? (await api.getSettings().then((st) => st.galleryShowVideos ?? true).catch(() => true))
+      if (showVideosRef.current === null) setShowVideos(videos)
       await loadSources()
-      await loadItems(filter, 0, videos)
+      await loadItems(filterRef.current, 0, videos)
     } catch (e) {
       console.error('[gallery] load failed', e)
-      setError(friendlyError(e))
+      // A failed refresh must not blank a stream the user is
+      // looking at; only a first load shows the error state.
+      if (itemsRef.current.length === 0) setError(friendlyError(e))
+      else onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
     } finally {
       setLoading(false)
     }
-  }, [filter, loadItems, loadSources, showVideos])
+  }, [loadItems, loadSources, onToast])
 
   useEffect(() => {
     setLoading(true)
@@ -163,22 +315,72 @@ export default function GalleryPage({
     void api.maybeRefreshGallerySources().catch(() => {})
   }, [])
 
-  // A finished scan refreshes sources + stream in place; the
-  // Toast itself is App-level (visible after navigating away).
+  // A finished scan refreshes sources + stream in place —
+  // loaded count and scroll position preserved, placeholders
+  // retry (the rescan may be the re-authorize / network-back
+  // recovery); the Toast itself is App-level (visible after
+  // navigating away).
   useEffect(() => {
     let off: (() => void) | undefined
     try {
       off = events.zydriveAppEvent.on((ev) => {
         if (ev.type === 'gallery.scan-done' || ev.type === 'gallery.scan-failed') {
+          // A completed scan cleared the backend's negative
+          // markers: even definitive placeholders retry now.
+          setThumbRetryEpoch((e) => ({ n: e.n + 1, force: ev.type === 'gallery.scan-done' }))
           void loadSources().catch(() => {})
-          void loadItems(filter, 0, showVideos ?? true).catch(() => {})
+          void refreshItemsInPlace(filterRef.current, showVideosRef.current ?? true).catch(() => {})
         }
       })
     } catch {
       // No event source outside the desktop window.
     }
     return () => off?.()
-  }, [filter, loadItems, loadSources, showVideos])
+  }, [loadSources, refreshItemsInPlace])
+
+  // Placeholders that failed for network/auth reasons retry
+  // when the network returns or the window regains focus
+  // (the user may have just re-authorized the drive).
+  useEffect(() => {
+    let last = 0
+    const retry = () => {
+      const now = Date.now()
+      if (now - last < 15000) return // alt-tabbing must not hammer drives
+      last = now
+      setThumbRetryEpoch((e) => ({ n: e.n + 1, force: false }))
+    }
+    window.addEventListener('online', retry)
+    window.addEventListener('focus', retry)
+    return () => {
+      window.removeEventListener('online', retry)
+      window.removeEventListener('focus', retry)
+    }
+  }, [])
+
+  // The previewed item vanished from the stream (deleted,
+  // source hidden/removed, scan prune): close with a word,
+  // never silently swap to whatever took its index.
+  const overlayIdx = overlayKey === null
+    ? -1
+    : items.findIndex((x) => itemKey(x) === overlayKey)
+  useEffect(() => {
+    if (overlayKey !== null && !loading && items.length > 0 && overlayIdx < 0) {
+      setOverlayKey(null)
+      onToast('这张已经不在画廊里了（可能被删除，或来源被关掉/移除），大图已关闭。')
+    }
+    if (overlayKey !== null && !loading && items.length === 0 && total === 0 && sources !== null) {
+      setOverlayKey(null)
+      onToast('这张已经不在画廊里了（可能被删除，或来源被关掉/移除），大图已关闭。')
+    }
+  }, [overlayKey, overlayIdx, items.length, loading, total, sources, onToast])
+
+  // Arrow-keying near the end of the loaded page prefetches
+  // the next one, so the boundary rarely stops the user.
+  useEffect(() => {
+    if (overlayIdx >= 0 && items.length - overlayIdx <= 5 && items.length < total) {
+      void loadMore()
+    }
+  }, [overlayIdx, items.length, total, loadMore])
 
   // External players + default setting, awaited before any
   // video-open decision (same discipline as the file list).
@@ -251,21 +453,49 @@ export default function GalleryPage({
         void openVideo(it)
         return
       }
-      const i = items.findIndex((x) => itemKey(x) === itemKey(it))
-      if (i >= 0) setOverlayIdx(i)
+      setOverlayKey(itemKey(it))
     },
-    [items, openVideo],
+    [openVideo],
   )
 
   // ---- source management ----
 
   const toggleSource = async (source: GallerySource) => {
+    if (pendingSourceEnabled.current.has(source.id)) return
+    const next = !source.enabled
+    pendingSourceEnabled.current.set(source.id, next)
+    setPendingSources(new Set(pendingSourceEnabled.current.keys()))
+    // Optimistic: the switch flips now, not after a slow save.
+    setSources((prev) => (prev ?? []).map((r) => (r.id === source.id ? { ...r, enabled: next } : r)))
+    if (!next) {
+      // Hiding a source drops its items from the selection at
+      // once; the count must never promise hidden files.
+      setChecked((prev) => new Set([...prev].filter((k) => !k.startsWith(`${source.id}\n`))))
+      if (filterRef.current === source.id) {
+        setFilter('')
+        filterRef.current = ''
+      }
+    }
     try {
-      await api.setGallerySourceEnabled(source.id, !source.enabled)
-      await loadSources()
-      await loadItems(filter, 0, showVideos ?? true)
+      await api.setGallerySourceEnabled(source.id, next)
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      // Roll back to the truth and say which drive failed.
+      setSources((prev) => (prev ?? []).map((r) => (r.id === source.id ? { ...r, enabled: source.enabled } : r)))
+      onToast(`「${sourceLabel(source)}」的开关没保存上：${friendlyError(e)}`, 'error')
+      pendingSourceEnabled.current.delete(source.id)
+      setPendingSources(new Set(pendingSourceEnabled.current.keys()))
+      void loadSources().catch(() => {})
+      return
+    }
+    pendingSourceEnabled.current.delete(source.id)
+    setPendingSources(new Set(pendingSourceEnabled.current.keys()))
+    // Only the last pending toggle reloads the stream, so two
+    // slow toggles cannot interleave stale streams.
+    if (pendingSourceEnabled.current.size === 0) {
+      void loadSources().catch(() => {})
+      await refreshItemsInPlace(filterRef.current, showVideosRef.current ?? true).catch((e) => {
+        onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
+      })
     }
   }
 
@@ -275,20 +505,38 @@ export default function GalleryPage({
       onToast(`正在重新扫描「${sourceLabel(source)}」…`, 'loading', undefined, `gallery:gallery:${source.id}`)
       await loadSources()
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${sourceLabel(source)}」没能开始扫描：${friendlyError(e)}`, 'error')
     }
   }
 
   const toggleShowVideos = async (next: boolean) => {
+    if (showVideosPending) return
+    const prev = showVideosRef.current ?? true
+    setShowVideosPending(true)
     setShowVideos(next)
-    setChecked(new Set())
+    showVideosRef.current = next
+    if (!next) {
+      // Keep photo selections, drop video selections.
+      const videoKeys = new Set(itemsRef.current.filter((x) => x.kind === 'video').map(itemKey))
+      setChecked((cur) => new Set([...cur].filter((k) => !videoKeys.has(k))))
+    }
     try {
       const st = await api.getSettings()
       await api.saveSettings({ ...st, galleryShowVideos: next })
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      // Save failed: the switch goes back and the stream
+      // follows it — screen and setting must agree.
+      setShowVideos(prev)
+      showVideosRef.current = prev
+      onToast(`「展示视频」开关没保存上，已恢复：${friendlyError(e)}`, 'error')
+      setShowVideosPending(false)
+      await refreshItemsInPlace(filterRef.current, prev).catch(() => {})
+      return
     }
-    await loadItems(filter, 0, next).catch(() => {})
+    setShowVideosPending(false)
+    await refreshItemsInPlace(filterRef.current, next).catch((e) => {
+      onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
+    })
   }
 
   const rescanAll = async () => {
@@ -307,32 +555,56 @@ export default function GalleryPage({
   }
 
   const enableAllSources = async () => {
+    const off = (sources ?? []).filter((s) => !s.enabled)
+    for (const s of off) pendingSourceEnabled.current.set(s.id, true)
+    setPendingSources(new Set(pendingSourceEnabled.current.keys()))
+    setSources((prev) => (prev ?? []).map((r) => ({ ...r, enabled: true })))
     try {
-      for (const s of sources ?? []) {
-        if (!s.enabled) await api.setGallerySourceEnabled(s.id, true)
+      for (const s of off) {
+        await api.setGallerySourceEnabled(s.id, true)
       }
-      await loadSources()
-      await loadItems(filter, 0, showVideos ?? true)
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`开启全部来源时失败：${friendlyError(e)}`, 'error')
+    } finally {
+      for (const s of off) pendingSourceEnabled.current.delete(s.id)
+      setPendingSources(new Set(pendingSourceEnabled.current.keys()))
     }
+    await loadSources().catch(() => {})
+    await refreshItemsInPlace(filterRef.current, showVideosRef.current ?? true).catch(() => {})
   }
 
   const confirmRemoveSource = async () => {
     if (!removeSource || busy) return
+    const target = removeSource
     setBusy(true)
     try {
-      await api.removeGallerySource(removeSource.id)
-      onToast(`已移除画廊来源「${sourceLabel(removeSource)}」，网盘里的文件没动。`)
-      setRemoveSource(null)
-      if (filter === removeSource.id) setFilter('')
-      await loadSources()
-      await loadItems(filter === removeSource.id ? '' : filter, 0, showVideos ?? true)
+      await api.removeGallerySource(target.id)
     } catch (e) {
-      onToast(friendlyError(e), 'error')
-    } finally {
+      onToast(`移除「${sourceLabel(target)}」失败：${friendlyError(e)}`, 'error')
       setBusy(false)
+      return
     }
+    onToast(
+      target.scanning
+        ? `已移除画廊来源「${sourceLabel(target)}」，正在跑的扫描已停下；网盘里的文件没动。`
+        : `已移除画廊来源「${sourceLabel(target)}」，网盘里的文件没动。`,
+    )
+    setRemoveSource(null)
+    // Local truth first: card, stream items and selection drop
+    // the source immediately, even if the reload is slow.
+    setSources((prev) => (prev ?? []).filter((r) => r.id !== target.id))
+    const kept = itemsRef.current.filter((x) => x.sourceId !== target.id)
+    itemsRef.current = kept
+    setItems(kept)
+    setChecked((prev) => pruneChecked(prev, kept.map(itemKey)))
+    if (overlayKey && overlayKey.startsWith(`${target.id}\n`)) setOverlayKey(null)
+    if (filterRef.current === target.id) {
+      setFilter('')
+      filterRef.current = ''
+    }
+    setBusy(false)
+    await loadSources().catch(() => {})
+    await refreshItemsInPlace(filterRef.current, showVideosRef.current ?? true).catch(() => {})
   }
 
   // ---- file actions (shared with the file list) ----
@@ -352,8 +624,35 @@ export default function GalleryPage({
     for (const id of ids) void api.rescanGallerySource(id).catch(() => {})
   }
 
-  const downloadTargets = async (targets: GalleryItem[]) => {
-    if (busy || targets.length === 0) return
+  // The same file can sit in the stream twice only via
+  // legacy overlapping sources (new overlaps are refused);
+  // file operations must still touch it once.
+  const dedupeTargets = (targets: GalleryItem[]) => {
+    const seen = new Set<string>()
+    return targets.filter((t) => {
+      const key = `${t.mountId}\n${t.ref}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }
+
+  const dropChecked = (targets: GalleryItem[]) => {
+    const keys = new Set(targets.map(itemKey))
+    setChecked((prev) => new Set([...prev].filter((k) => !keys.has(k))))
+  }
+
+  const downloadTargets = async (rawTargets: GalleryItem[]) => {
+    const targets = dedupeTargets(rawTargets)
+    if (targets.length === 0) {
+      onToast('没有可下载的已选文件：选择可能已随筛选变化清掉了，重新勾选后再下载。')
+      setChecked(new Set())
+      return
+    }
+    if (busy) {
+      onToast('上一个操作还在进行，等它完成后再下载。')
+      return
+    }
     setBusy(true)
     try {
       const settings = await api.getSettings()
@@ -364,17 +663,34 @@ export default function GalleryPage({
       }
       let queued = 0
       const skipped: string[] = []
+      const failures: string[] = []
+      const doneTargets: GalleryItem[] = []
       for (const [mountId, group] of groupByMount(targets)) {
-        const res = await api.batchDownload(mountId, group.map((t) => t.ref), dir)
-        queued += res?.transfers?.length ?? 0
-        for (const s of res?.skipped ?? []) skipped.push(`${s.path}（${s.reason}）`)
+        try {
+          const res = await api.batchDownload(mountId, group.map((t) => t.ref), dir)
+          queued += res?.transfers?.length ?? 0
+          for (const sk of res?.skipped ?? []) skipped.push(`${sk.path}（${sk.reason}）`)
+          if ((res?.transfers?.length ?? 0) > 0) doneTargets.push(...group)
+        } catch (e) {
+          failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
+        }
       }
-      onToast(
-        `已把 ${queued} 个文件加入下载队列，进度见右下角传输胶囊${skipped.length ? `；${skipped.length} 个没下：${skipped.join('、')}` : ''}。`,
-      )
-      setChecked(new Set())
+      if (queued > 0) {
+        onToast(
+          `已把 ${queued} 个文件加入下载队列，进度见右下角传输胶囊${skipped.length ? `；${skipped.length} 个没下：${skipped.join('、')}` : ''}${failures.length ? `；失败：${failures.join('；')}` : ''}。`,
+          failures.length ? 'error' : undefined,
+        )
+        dropChecked(doneTargets)
+      } else {
+        onToast(
+          failures.length
+            ? `下载没能开始：${failures.join('；')}`
+            : `没有文件加入下载队列${skipped.length ? `：${skipped.join('、')}` : '，请重试。'}`,
+          'error',
+        )
+      }
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`下载没能开始：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -382,23 +698,46 @@ export default function GalleryPage({
 
   const confirmDelete = async () => {
     if (!deleteTargets || busy) return
-    const targets = deleteTargets
-    setBusy(true)
-    try {
-      for (const [mountId, group] of groupByMount(targets)) {
-        await api.deleteNodes(mountId, group.map((t) => t.ref))
-      }
-      onToast(`已删除 ${targets.length} 个文件。`)
+    const targets = dedupeTargets(deleteTargets)
+    if (targets.length === 0) {
       setDeleteTargets(null)
-      setChecked(new Set())
-      setItems((prev) => prev.filter((x) => !targets.some((t) => itemKey(t) === itemKey(x))))
-      setTotal((n) => Math.max(0, n - targets.length))
-      rescanAffected(targets)
+      onToast('没有可删除的已选文件：选择可能已随筛选变化清掉了。')
+      return
+    }
+    setBusy(true)
+    const deleted: GalleryItem[] = []
+    const failures: string[] = []
+    for (const [mountId, group] of groupByMount(targets)) {
+      try {
+        await api.deleteNodes(mountId, group.map((t) => t.ref))
+        deleted.push(...group)
+      } catch (e) {
+        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
+      }
+    }
+    setBusy(false)
+    setDeleteTargets(null)
+    if (deleted.length > 0) {
+      const gone = new Set(deleted.map((t) => `${t.mountId}\n${t.ref}`))
+      const kept = itemsRef.current.filter((x) => !gone.has(`${x.mountId}\n${x.ref}`))
+      itemsRef.current = kept
+      setItems(kept)
+      setTotal((n) => Math.max(0, n - deleted.length))
+      totalRef.current = Math.max(0, totalRef.current - deleted.length)
+      setChecked((prev) => pruneChecked(prev, kept.map(itemKey)))
+      if (overlayKey && kept.every((x) => itemKey(x) !== overlayKey)) setOverlayKey(null)
+      rescanAffected(deleted)
       void loadSources().catch(() => {})
-    } catch (e) {
-      onToast(friendlyError(e), 'error')
-    } finally {
-      setBusy(false)
+    }
+    if (failures.length > 0) {
+      onToast(
+        deleted.length > 0
+          ? `已删除 ${deleted.length} 个文件；${targets.length - deleted.length} 个没删掉：${failures.join('；')}`
+          : `删除失败：${failures.join('；')}`,
+        'error',
+      )
+    } else {
+      onToast(`已删除 ${deleted.length} 个文件。`)
     }
   }
 
@@ -424,48 +763,73 @@ export default function GalleryPage({
 
   const copyConfirm = async (targetRef: string) => {
     if (!copyState || busy) return
-    const { targets, mount: dst } = copyState
+    const targets = dedupeTargets(copyState.targets)
+    const dst = copyState.mount
     setCopyState(null)
+    if (targets.length === 0) {
+      onToast('没有可复制的已选文件：选择可能已随筛选变化清掉了。')
+      return
+    }
     setBusy(true)
-    try {
-      let queued = 0
-      for (const [mountId, group] of groupByMount(targets)) {
+    let queued = 0
+    const failures: string[] = []
+    for (const [mountId, group] of groupByMount(targets)) {
+      try {
         const res = await api.batchCopy(mountId, group.map((t) => t.ref), dst.id, targetRef)
         queued += res?.transfers?.length ?? 0
+      } catch (e) {
+        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
       }
-      onToast(`已把 ${queued} 个文件加入复制队列（→ ${dst.displayName}），进度见右下角传输胶囊。`)
-      setChecked(new Set())
-    } catch (e) {
-      onToast(friendlyError(e), 'error')
-    } finally {
-      setBusy(false)
+    }
+    setBusy(false)
+    if (queued > 0) {
+      onToast(
+        `已把 ${queued} 个文件加入复制队列（→ ${dst.displayName}），进度见右下角传输胶囊${failures.length ? `；失败：${failures.join('；')}` : ''}。`,
+        failures.length ? 'error' : undefined,
+      )
+      dropChecked(targets)
+    } else {
+      onToast(`复制没能开始：${failures.join('；') || '请重试。'}`, 'error')
     }
   }
 
   const moveConfirm = async (targetRef: string) => {
     if (!moveState || busy) return
-    const { targets, mount: dst } = moveState
+    const targets = dedupeTargets(moveState.targets)
+    const dst = moveState.mount
     setMoveState(null)
+    if (targets.length === 0) {
+      onToast('没有可移动的已选文件：选择可能已随筛选变化清掉了。')
+      return
+    }
     setBusy(true)
-    try {
-      let done = 0
-      let queued = 0
-      for (const [mountId, group] of groupByMount(targets)) {
+    let done = 0
+    let queued = 0
+    const failures: string[] = []
+    const moved: GalleryItem[] = []
+    for (const [mountId, group] of groupByMount(targets)) {
+      try {
         const res = await api.moveNodes(mountId, group.map((t) => t.ref), dst.id, targetRef)
         done += res?.done?.length ?? 0
         queued += res?.transfers?.length ?? 0
+        moved.push(...group)
+      } catch (e) {
+        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
       }
+    }
+    setBusy(false)
+    if (moved.length > 0) {
       onToast(
-        queued > 0
-          ? `已把 ${queued} 个文件加入移动队列（→ ${dst.displayName}），复制完成后自动删除源文件，进度见右下角传输胶囊。`
-          : `已移动 ${done} 个文件到 ${dst.displayName}。`,
+        (queued > 0
+          ? `已把 ${queued} 个文件加入移动队列（→ ${dst.displayName}），复制完成后自动删除源文件，进度见右下角传输胶囊`
+          : `已移动 ${done} 个文件到 ${dst.displayName}`) +
+          (failures.length ? `；失败：${failures.join('；')}。` : '。'),
+        failures.length ? 'error' : undefined,
       )
-      setChecked(new Set())
-      rescanAffected(targets)
-    } catch (e) {
-      onToast(friendlyError(e), 'error')
-    } finally {
-      setBusy(false)
+      dropChecked(moved)
+      rescanAffected(moved)
+    } else {
+      onToast(`移动没能开始：${failures.join('；') || '请重试。'}`, 'error')
     }
   }
 
@@ -533,12 +897,13 @@ export default function GalleryPage({
       revealLabel: '在 Finder 中显示',
       externalPlayers: externalPlayers ?? [],
       externalPlayersReady: externalPlayers !== null,
+      openCoversPreview: true,
       actions: {
         open: () => single && openItem(single),
         preview: () => {
-          if (!single) return
-          const i = items.findIndex((x) => itemKey(x) === itemKey(single))
-          if (i >= 0) setOverlayIdx(i)
+          // Same overlay as clicking; a video there plays in
+          // the external player too (galleryExternalVideo).
+          if (single) setOverlayKey(itemKey(single))
         },
         playInPlayer: () => {},
         openExternal: (playerID) => {
@@ -548,11 +913,11 @@ export default function GalleryPage({
         download: () => void downloadTargets(targets),
         copyTo: () => {
           const others = mounts.filter((m) => !m.id.startsWith('vault:'))
-          if (others.length > 0) setCopyState({ targets, mount: others[0] })
+          if (others.length > 0) setCopyState({ targets: dedupeTargets(targets), mount: others[0] })
         },
         moveTo: () => {
           const own = single ? mountOf(single.mountId) : mounts[0]
-          if (own) setMoveState({ targets, mount: own })
+          if (own) setMoveState({ targets: dedupeTargets(targets), mount: own })
         },
         rename: () => {
           if (!single) return
@@ -560,7 +925,7 @@ export default function GalleryPage({
           setRenameValue(single.name)
         },
         toggleFavorite: () => single && void toggleFavorite(single),
-        remove: () => setDeleteTargets(targets),
+        remove: () => setDeleteTargets(dedupeTargets(targets)),
         reveal: () => single && void startReveal(onToast, single.mountId, single.ref, single.name),
         openWithApp: (app) =>
           single && void startOpenWithApp(onToast, single.mountId, single.ref, single.name, app),
@@ -581,6 +946,11 @@ export default function GalleryPage({
   }
 
   const videosOn = showVideos ?? true
+  // Actionable selection: checked items still in the loaded
+  // stream, de-duplicated by file. The bar counts this, and
+  // download/delete act on exactly this.
+  const selectedItems = dedupeTargets(items.filter((x) => checked.has(itemKey(x))))
+  const overlayItem = overlayIdx >= 0 ? items[overlayIdx] : null
   const chips = useMemo(() => filterChips(sources ?? [], videosOn), [sources, videosOn])
   const groups = useMemo(() => groupByMonth(items), [items])
   const emptyState = galleryEmptyState(sources ?? [], total, filter)
@@ -598,7 +968,7 @@ export default function GalleryPage({
         : '还没扫描'
 
   return (
-    <div className="gallery-page">
+    <div className="gallery-page" ref={pageRef}>
       <div className="gallery-head">
         <div>
           <h1 className="gallery-title">画廊</h1>
@@ -626,6 +996,8 @@ export default function GalleryPage({
             aria-checked={videosOn}
             aria-label="展示视频"
             className={`gallery-switch${videosOn ? ' on' : ''}`}
+            disabled={showVideosPending}
+            style={showVideosPending ? { opacity: 0.55 } : undefined}
             onClick={() => void toggleShowVideos(!videosOn)}
           >
             <span className="gallery-switch-knob" />
@@ -736,6 +1108,8 @@ export default function GalleryPage({
                     aria-label={`在画廊显示「${sourceLabel(source)}」`}
                     title={source.enabled ? '在画廊显示' : '已隐藏'}
                     className={`gallery-switch${source.enabled ? ' on' : ''}`}
+                    disabled={pendingSources.has(source.id)}
+                    style={pendingSources.has(source.id) ? { opacity: 0.55 } : undefined}
                     onClick={() => void toggleSource(source)}
                   >
                     <span className="gallery-switch-knob" />
@@ -754,7 +1128,14 @@ export default function GalleryPage({
               key={chip.id || '__all__'}
               className={`gallery-chip${filter === chip.id ? ' active' : ''}`}
               aria-pressed={filter === chip.id}
-              onClick={() => setFilter(chip.id)}
+              onClick={() => {
+                if (filter === chip.id) return
+                // Selection belongs to the old filter's stream;
+                // carrying it over made the count lie.
+                setChecked(new Set())
+                setFilter(chip.id)
+                filterRef.current = chip.id
+              }}
             >
               {chip.id && (
                 <span className="gallery-chip-dot" style={{ background: sourceColor(chip.id) }} />
@@ -766,20 +1147,20 @@ export default function GalleryPage({
         </div>
       )}
 
-      {checked.size > 0 && (
+      {selectedItems.length > 0 && (
         <div className="gallery-selection-bar">
-          <span>已选 {checked.size} 个</span>
+          <span>已选 {selectedItems.length} 个</span>
           <button
             className="btn btn-sm"
             disabled={busy}
-            onClick={() => void downloadTargets(items.filter((x) => checked.has(itemKey(x))))}
+            onClick={() => void downloadTargets(selectedItems)}
           >
             下载
           </button>
           <button
             className="btn btn-sm"
             disabled={busy}
-            onClick={() => setDeleteTargets(items.filter((x) => checked.has(itemKey(x))))}
+            onClick={() => setDeleteTargets(selectedItems)}
           >
             删除
           </button>
@@ -855,6 +1236,7 @@ export default function GalleryPage({
                     columns={columns}
                     sourceName={sourceOf(it.sourceId) ? sourceLabel(sourceOf(it.sourceId)!) : ''}
                     selected={checked.has(itemKey(it))}
+                    retryEpoch={thumbRetryEpoch}
                     onOpen={() => openItem(it)}
                     onToggleSelect={() => toggleChecked(it)}
                     onContextMenu={(e) => handleContextMenu(it, e)}
@@ -867,10 +1249,12 @@ export default function GalleryPage({
             <div style={{ textAlign: 'center', margin: '16px 0' }}>
               <button
                 className="btn"
-                disabled={busy}
-                onClick={() => void loadItems(filter, items.length, videosOn)}
+                disabled={loadingMore}
+                onClick={() => void loadMore()}
               >
-                加载更多（已显示 {items.length} / {total}）
+                {loadingMore
+                  ? '正在加载…'
+                  : `加载更多（已显示 ${items.length} / ${total}）`}
               </button>
             </div>
           )}
@@ -887,28 +1271,49 @@ export default function GalleryPage({
         />
       )}
 
-      {overlayIdx !== null && items[overlayIdx] && (
+      {overlayItem && (
         <PreviewOverlay
-          mount={mountOf(items[overlayIdx].mountId) ?? mounts[0]}
+          mount={mountOf(overlayItem.mountId) ?? mounts[0]}
           fileMounts={items.map((it) => mountOf(it.mountId))}
           files={items.map(toNode)}
           index={overlayIdx}
-          dirRef={parentRefOf(items[overlayIdx].ref)}
-          onNavigate={setOverlayIdx}
-          onClose={() => setOverlayIdx(null)}
+          dirRef={parentRefOf(overlayItem.ref)}
+          onNavigate={(i) => {
+            const next = items[i]
+            if (next) setOverlayKey(itemKey(next))
+          }}
+          onClose={() => setOverlayKey(null)}
           onToast={onToast}
+          galleryExternalVideo
+          canLoadMore={items.length < total}
+          onLoadMore={() => {
+            const before = itemsRef.current.length
+            void loadMore().then((applied) => {
+              if (applied && applied.length > before) {
+                setOverlayKey(itemKey(applied[before]))
+              } else if (applied) {
+                onToast('已经是最后一张了。')
+              }
+              // Failure already Toasted by loadMore.
+            })
+          }}
+          navHint={
+            total > items.length
+              ? `第 ${overlayIdx + 1} 张 · 已加载 ${items.length} / 共 ${total}，翻到最后会自动加载更多`
+              : `第 ${overlayIdx + 1} / ${total} 张`
+          }
           topbarExtra={
-            sourceOf(items[overlayIdx].sourceId) ? (
+            sourceOf(overlayItem.sourceId) ? (
               <>
                 <span className="preview-gallery-pill">
                   <span
                     className="gallery-chip-dot"
-                    style={{ background: sourceColor(items[overlayIdx].sourceId) }}
+                    style={{ background: sourceColor(overlayItem.sourceId) }}
                   />
-                  {sourceLabel(sourceOf(items[overlayIdx].sourceId)!)}
+                  {sourceLabel(sourceOf(overlayItem.sourceId)!)}
                 </span>
                 <span className="preview-gallery-pill">
-                  {thumbModeLabel(sourceOf(items[overlayIdx].sourceId)!.thumbMode)}
+                  {thumbModeLabel(sourceOf(overlayItem.sourceId)!.thumbMode)}
                 </span>
               </>
             ) : undefined
@@ -922,14 +1327,19 @@ export default function GalleryPage({
           existing={sources ?? []}
           onCancel={() => setAddOpen(false)}
           onConfirm={async (inputs) => {
-            setAddOpen(false)
             try {
               await api.addGallerySources(inputs)
-              onToast('来源已添加，正在后台扫描，进度看右上角。')
-              await loadSources()
             } catch (e) {
+              // Stay open with the picks intact (e.g. an
+              // overlap the backend caught): fixing the pick
+              // beats re-picking from scratch.
               onToast(friendlyError(e), 'error')
+              return false
             }
+            setAddOpen(false)
+            onToast('来源已添加，正在后台扫描，进度看右上角。')
+            await loadSources().catch(() => {})
+            return true
           }}
         />
       )}
@@ -937,7 +1347,11 @@ export default function GalleryPage({
       {removeSource && (
         <ConfirmDialog
           title="移除这个来源？"
-          body={`「${sourceLabel(removeSource)}」会从画廊移除，本地索引一起删掉；网盘里的照片和视频不会动。`}
+          body={
+            removeSource.scanning
+              ? `「${sourceLabel(removeSource)}」正在扫描。移除后扫描会停下，本地索引一起删掉；网盘里的照片和视频不会动。`
+              : `「${sourceLabel(removeSource)}」会从画廊移除，本地索引一起删掉；网盘里的照片和视频不会动。`
+          }
           confirmLabel="移除来源"
           busy={busy}
           onCancel={() => setRemoveSource(null)}
@@ -1069,12 +1483,18 @@ const thumbQueue = createThumbQueue(6)
 // only when the card nears the viewport; until then (and on
 // placeholder answers) a labelled placeholder box holds the
 // aspect ratio so the layout never jumps.
+type CardThumb =
+  | { url: string; generated: boolean }
+  | { placeholder: true; reason: ThumbPlaceholderReason }
+  | null
+
 function GalleryCard({
   item,
   layout,
   columns,
   sourceName,
   selected,
+  retryEpoch,
   onOpen,
   onToggleSelect,
   onContextMenu,
@@ -1084,18 +1504,37 @@ function GalleryCard({
   columns: number
   sourceName: string
   selected: boolean
+  retryEpoch: { n: number; force: boolean }
   onOpen: () => void
   onToggleSelect: () => void
   onContextMenu: (e: React.MouseEvent) => void
 }) {
   const ref = useRef<HTMLDivElement | null>(null)
-  const [thumb, setThumb] = useState<{ url: string; generated: boolean } | 'placeholder' | null>(null)
+  const [thumb, setThumb] = useState<CardThumb>(null)
+  const seenRetryEpoch = useRef(retryEpoch)
   const [dims, setDims] = useState<{ w: number; h: number } | null>(
     item.width && item.height ? { w: item.width, h: item.height } : null,
   )
   // Tier the loaded thumbnail was fetched at (320/640/960);
   // growing the card into a higher tier re-fetches sharper.
   const loadedTierRef = useRef(0)
+
+  // Recovery retry: scan finished / network back / window
+  // refocused. Only retryable placeholders re-ask; a loaded
+  // thumbnail and a definitive placeholder (HEIC, broken
+  // file) stay put. A rescan also clears the backend's
+  // negative markers, so definitive ones retry then via the
+  // manual button below or the next page entry.
+  useEffect(() => {
+    if (retryEpoch.n === seenRetryEpoch.current.n) return
+    seenRetryEpoch.current = retryEpoch
+    setThumb((prev) =>
+      prev && 'placeholder' in prev &&
+        (retryEpoch.force || isRetryableThumbReason(prev.reason))
+        ? null
+        : prev,
+    )
+  }, [retryEpoch])
 
   useEffect(() => {
     const el = ref.current
@@ -1127,10 +1566,16 @@ function GalleryCard({
           )
         })
         handle.promise
-          .then((res) => {
+          .then((raw) => {
             if (cancelled) return
-            if (res.placeholder || !res.url) setThumb('placeholder')
-            else {
+            const res = raw as ThumbResult
+            if (res.placeholder || !res.url) {
+              setThumb({
+                placeholder: true,
+                reason: (res.reason as ThumbPlaceholderReason) ||
+                  (item.kind === 'video' ? 'no-cover' : 'unsupported'),
+              })
+            } else {
               loadedTierRef.current = thumbTier(requestWidth)
               setThumb({ url: res.url, generated: res.generated })
             }
@@ -1142,7 +1587,10 @@ function GalleryCard({
               handle = null
               return
             }
-            setThumb('placeholder')
+            setThumb({
+              placeholder: true,
+              reason: thumbReasonFromError(e instanceof Error ? e.message : String(e)),
+            })
           })
       },
       { rootMargin: '400px' },
@@ -1162,7 +1610,7 @@ function GalleryCard({
   // image stays on screen until the sharper one lands —
   // no placeholder flash, and a failed upgrade keeps it.
   useEffect(() => {
-    if (!thumb || thumb === 'placeholder') return
+    if (!thumb || 'placeholder' in thumb) return
     let cancelled = false
     let handle: ThumbQueueHandle<GalleryThumbResult> | null = null
     let timer = 0
@@ -1202,9 +1650,11 @@ function GalleryCard({
   }, [columns, layout, item, thumb])
 
   const aspect = layout === 'grid' ? 4 / 3 : cardAspect(dims?.w, dims?.h)
+  const placeholderReason = thumb && 'placeholder' in thumb ? thumb.reason : undefined
   return (
     <div
       ref={ref}
+      data-gallery-key={itemKey(item)}
       className={`gallery-card${selected ? ' selected' : ''}`}
       style={{ aspectRatio: String(aspect) }}
       onClick={(e) => {
@@ -1224,7 +1674,7 @@ function GalleryCard({
         }
       }}
     >
-      {thumb && thumb !== 'placeholder' ? (
+      {thumb && !('placeholder' in thumb) ? (
         <img
           src={thumb.url}
           alt={item.name}
@@ -1236,11 +1686,42 @@ function GalleryCard({
               setDims({ w: img.naturalWidth, h: img.naturalHeight })
             }
           }}
+          onError={() => {
+            // A native provider link that will not load
+            // (expired, offline) must not leave a broken-image
+            // icon: fall back to the labelled placeholder,
+            // retryable on reconnect/rescan/manual retry.
+            setThumb({ placeholder: true, reason: 'network' })
+          }}
         />
       ) : (
-        <div className="gallery-placeholder">
+        <div
+          className="gallery-placeholder"
+          title={
+            placeholderReason
+              ? `${sourceName ? `${sourceName}：` : ''}${placeholderLabel(item.name, item.kind, placeholderReason)}`
+              : undefined
+          }
+        >
           <FileTypeIcon name={item.name} isDir={false} size={36} />
-          <span>{thumb === 'placeholder' ? placeholderLabel(item.name, item.kind) : '加载中…'}</span>
+          <span>
+            {placeholderReason
+              ? placeholderLabel(item.name, item.kind, placeholderReason)
+              : '加载中…'}
+          </span>
+          {placeholderReason && (
+            <button
+              type="button"
+              className="gallery-source-rescan"
+              aria-label={`重试加载 ${item.name} 的缩略图`}
+              onClick={(e) => {
+                e.stopPropagation()
+                setThumb(null)
+              }}
+            >
+              重试
+            </button>
+          )}
         </div>
       )}
       {item.kind === 'video' && (
@@ -1249,7 +1730,7 @@ function GalleryCard({
           {item.durationSec ? formatDurationSecs(item.durationSec) : ''}
         </span>
       )}
-      {thumb && thumb !== 'placeholder' && thumb.generated && (
+      {thumb && !('placeholder' in thumb) && thumb.generated && (
         <span className="gallery-generated-badge" title="这个网盘没有原生缩略图，缩略图在本机生成">
           本机生成
         </span>
@@ -1334,38 +1815,88 @@ function AddSourceDialog({
   mounts: Mount[]
   existing: GallerySource[]
   onCancel: () => void
-  onConfirm: (inputs: { mountId: string; ref: string; path: string }[]) => void
+  onConfirm: (inputs: { mountId: string; ref: string; path: string }[]) => Promise<boolean>
 }) {
   const [picked, setPicked] = useState<Map<string, { mountId: string; ref: string; path: string }>>(
     new Map(),
   )
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  const existingKeys = useMemo(
-    () => new Set(existing.map((s) => `${s.mountId}\n${s.path}`)),
-    [existing],
-  )
+  const [overlapNotice, setOverlapNotice] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
   const knownCount = useCallback(
     (mountId: string, path: string) =>
-      existing.find((s) => s.mountId === mountId && s.path === path)?.itemCount,
+      existing.find(
+        (src) => src.mountId === mountId &&
+          normalizeGalleryPath(src.path) === normalizeGalleryPath(path),
+      )?.itemCount,
     [existing],
   )
 
-  const togglePick = (input: { mountId: string; ref: string; path: string }) => {
-    const key = `${input.mountId}\n${input.path}`
-    setPicked((prev) => {
-      const next = new Map(prev)
-      if (next.has(key)) {
+  const labelFor = (mount: Mount, path: string) =>
+    normalizeGalleryPath(path) === '/'
+      ? `${mount.displayName} · 整个网盘`
+      : `${mount.displayName} · ${normalizeGalleryPath(path).replace(/^\//, '')}`
+
+  // Why a candidate cannot be picked: it is already a source,
+  // overlaps an existing source, or overlaps a folder ticked
+  // in this dialog (whole drive vs folder, parent vs child).
+  // Overlapping sources would show every photo twice.
+  const overlapInfo = useCallback(
+    (mount: Mount, path: string): { pill: string; notice: string } | null => {
+      const ci = CASE_INSENSITIVE_PATH_PROVIDERS.has(mount.provider)
+      const candidate = { mountId: mount.id, path: normalizeGalleryPath(path) }
+      const exactExisting = existing.find((src) => {
+        if (src.mountId !== mount.id) return false
+        const a = normalizeGalleryPath(src.path)
+        return ci ? a.toLowerCase() === candidate.path.toLowerCase() : a === candidate.path
+      })
+      if (exactExisting) return { pill: '已添加', notice: '' }
+      const hitExisting = findGalleryOverlap(candidate, existing, ci)
+      if (hitExisting) {
+        const other = labelFor(mount, hitExisting.path)
+        return {
+          pill: `与已添加的「${other}」重叠`,
+          notice: `「${labelFor(mount, path)}」和已添加的「${other}」重叠，同一批照片会重复出现。先移除已添加的来源，或只选不重叠的文件夹。`,
+        }
+      }
+      const pickedList = [...picked.values()].filter(
+        (v) => !(v.mountId === mount.id &&
+          normalizeGalleryPath(v.path) === candidate.path),
+      )
+      const hitPicked = findGalleryOverlap(candidate, pickedList, ci)
+      if (hitPicked) {
+        const other = labelFor(mount, hitPicked.path)
+        return {
+          pill: `与已选的「${other}」重叠`,
+          notice: `「${labelFor(mount, path)}」和已选的「${other}」重叠，同一批照片会重复出现。先取消勾选其中一个。`,
+        }
+      }
+      return null
+    },
+    // labelFor is a pure formatter over its arguments.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [existing, picked],
+  )
+
+  const togglePick = (mount: Mount, input: { mountId: string; ref: string; path: string }) => {
+    const normalized = { ...input, path: normalizeGalleryPath(input.path) }
+    const key = `${normalized.mountId}\n${normalized.path}`
+    if (picked.has(key)) {
+      setOverlapNotice(null)
+      setPicked((prev) => {
+        const next = new Map(prev)
         next.delete(key)
         return next
-      }
-      // Mutual exclusion: whole drive vs its folders.
-      for (const [k, v] of next) {
-        if (v.mountId !== input.mountId) continue
-        if (input.path === '/' || v.path === '/') next.delete(k)
-      }
-      next.set(key, input)
-      return next
-    })
+      })
+      return
+    }
+    const overlap = overlapInfo(mount, normalized.path)
+    if (overlap) {
+      if (overlap.notice) setOverlapNotice(overlap.notice)
+      return
+    }
+    setOverlapNotice(null)
+    setPicked((prev) => new Map(prev).set(key, normalized))
   }
 
   const pickedKnown = [...picked.values()].map((v) => knownCount(v.mountId, v.path))
@@ -1403,7 +1934,7 @@ function AddSourceDialog({
             <div className="gallery-add-list">
               {mounts.map((mount) => {
                 const wholeKey = `${mount.id}\n/`
-                const already = existingKeys.has(wholeKey)
+                const wholeOverlap = overlapInfo(mount, '/')
                 const native = NATIVE_THUMB_PROVIDERS.has(mount.provider)
                 const open = expanded.has(mount.id)
                 const hint =
@@ -1439,20 +1970,20 @@ function AddSourceDialog({
                     </button>
                     {open && (
                       <div className="gallery-add-mount-body">
-                        <label className={`gallery-add-option whole${already ? ' already' : ''}`}>
+                        <label className={`gallery-add-option whole${wholeOverlap ? ' already' : ''}`}>
                           <input
                             type="checkbox"
-                            disabled={already}
+                            disabled={!!wholeOverlap}
                             checked={picked.has(wholeKey)}
                             onChange={() =>
-                              togglePick({ mountId: mount.id, ref: mount.rootRef, path: '/' })
+                              togglePick(mount, { mountId: mount.id, ref: mount.rootRef, path: '/' })
                             }
                           />
                           <span className="gallery-add-option-label">
                             整个网盘（全部图片和视频）
                           </span>
-                          {already ? (
-                            <span className="gallery-added-pill">已添加</span>
+                          {wholeOverlap ? (
+                            <span className="gallery-added-pill">{wholeOverlap.pill}</span>
                           ) : knownCount(mount.id, '/') !== undefined ? (
                             <span className="gallery-add-count">
                               约 {knownCount(mount.id, '/')!.toLocaleString()} 张
@@ -1464,9 +1995,9 @@ function AddSourceDialog({
                           refPath={mount.rootRef}
                           depth={0}
                           picked={picked}
-                          existingKeys={existingKeys}
+                          overlapInfo={overlapInfo}
                           knownCount={knownCount}
-                          onToggle={togglePick}
+                          onToggle={(input) => togglePick(mount, input)}
                         />
                       </div>
                     )}
@@ -1476,6 +2007,17 @@ function AddSourceDialog({
             </div>
           )}
         </div>
+        {overlapNotice && (
+          <div
+            role="alert"
+            style={{
+              margin: '0 4px 8px', padding: '8px 12px', fontSize: 13,
+              color: '#8a5a00', background: '#fdf3e0', borderRadius: 8,
+            }}
+          >
+            {overlapNotice}
+          </div>
+        )}
         <div className="gallery-add-foot">
           <span className="gallery-add-summary">
             {picked.size === 0
@@ -1488,10 +2030,13 @@ function AddSourceDialog({
           </button>
           <button
             className="gallery-add-btn"
-            disabled={picked.size === 0}
-            onClick={() => onConfirm([...picked.values()])}
+            disabled={picked.size === 0 || submitting}
+            onClick={() => {
+              setSubmitting(true)
+              void onConfirm([...picked.values()]).finally(() => setSubmitting(false))
+            }}
           >
-            添加并扫描
+            {submitting ? '添加中…' : '添加并扫描'}
           </button>
         </div>
       </div>
@@ -1506,7 +2051,7 @@ function FolderPicker({
   refPath,
   depth,
   picked,
-  existingKeys,
+  overlapInfo,
   knownCount,
   onToggle,
 }: {
@@ -1514,7 +2059,7 @@ function FolderPicker({
   refPath: string
   depth: number
   picked: Map<string, { mountId: string; ref: string; path: string }>
-  existingKeys: Set<string>
+  overlapInfo: (mount: Mount, path: string) => { pill: string; notice: string } | null
   knownCount: (mountId: string, path: string) => number | undefined
   onToggle: (input: { mountId: string; ref: string; path: string }) => void
 }) {
@@ -1555,9 +2100,9 @@ function FolderPicker({
   return (
     <div style={{ marginLeft: depth * 18, display: 'grid', gap: 2 }}>
       {dirs.map((dir) => {
-        const path = dir.path.startsWith('/') ? dir.path : `/${dir.path}`
+        const path = normalizeGalleryPath(dir.path)
         const key = `${mount.id}\n${path}`
-        const already = existingKeys.has(key)
+        const overlap = overlapInfo(mount, path)
         const count = knownCount(mount.id, path)
         return (
           <div key={dir.ref || path}>
@@ -1577,17 +2122,17 @@ function FolderPicker({
               >
                 <IconChevronDown size={14} open={expanded.has(path)} />
               </button>
-              <label className={`gallery-add-option${already ? ' already' : ''}`}>
+              <label className={`gallery-add-option${overlap ? ' already' : ''}`}>
                 <input
                   type="checkbox"
-                  disabled={already}
+                  disabled={!!overlap}
                   checked={picked.has(key)}
                   onChange={() => onToggle({ mountId: mount.id, ref: dir.ref, path })}
                 />
                 <FileTypeIcon name={dir.name} isDir size={16} />
                 <span className="gallery-add-option-label">{dir.name}</span>
-                {already ? (
-                  <span className="gallery-added-pill">已添加</span>
+                {overlap ? (
+                  <span className="gallery-added-pill">{overlap.pill}</span>
                 ) : count !== undefined ? (
                   <span className="gallery-add-count">约 {count.toLocaleString()} 张</span>
                 ) : null}
@@ -1599,7 +2144,7 @@ function FolderPicker({
                 refPath={dir.ref}
                 depth={depth + 1}
                 picked={picked}
-                existingKeys={existingKeys}
+                overlapInfo={overlapInfo}
                 knownCount={knownCount}
                 onToggle={onToggle}
               />

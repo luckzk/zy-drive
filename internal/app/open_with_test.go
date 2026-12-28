@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -71,5 +73,21 @@ func TestOpenWithCommand(t *testing.T) {
 		if name != c.wantName || !reflect.DeepEqual(args, c.wantArgs) {
 			t.Fatalf("openWithCommand(%s) = %s %v, want %s %v", c.goos, name, args, c.wantName, c.wantArgs)
 		}
+	}
+}
+
+// TestRunLauncherWaitsForExitCode: a launcher that fails must
+// surface as an error — Start()-only reported "已用 X 打开" for
+// apps that then refused the file.
+func TestRunLauncherWaitsForExitCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh not available")
+	}
+	if err := runLauncher("sh", "-c", "exit 0"); err != nil {
+		t.Fatalf("exit 0 launcher: %v", err)
+	}
+	err := runLauncher("sh", "-c", "echo nope >&2; exit 3")
+	if err == nil || !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("failing launcher err = %v, want exit error carrying stderr for the log", err)
 	}
 }

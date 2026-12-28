@@ -177,11 +177,12 @@ func launchCommand(goos, playerID, target string) (name string, args []string, w
 // launchExternalPlayer is the real launcher.
 func launchExternalPlayer(playerID, target string) error {
 	name, args, wait := launchCommand(runtime.GOOS, playerID, target)
-	cmd := exec.Command(name, args...)
 	if wait {
-		return cmd.Run()
+		ctx, cancel := context.WithTimeout(context.Background(), openLaunchTimeout)
+		defer cancel()
+		return exec.CommandContext(ctx, name, args...).Run()
 	}
-	return cmd.Start()
+	return exec.Command(name, args...).Start()
 }
 
 // OpenInExternalPlayer streams one cloud video in the named
@@ -229,7 +230,7 @@ func (a *App) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, pl
 		return "", fmt.Errorf("app: QuickTime Player 打不开这种格式，请换一个播放器")
 	}
 	mintStarted := time.Now()
-	streamURL, err := a.mintExternalURL(h, ref, st.Name, st.Size)
+	streamURL, streamTok, err := a.mintExternalURL(h, ref, st.Name, st.Size)
 	if err != nil {
 		return "", err
 	}
@@ -258,6 +259,10 @@ func (a *App) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, pl
 		launch = launchExternalPlayer
 	}
 	if err := launch(playerID, target); err != nil {
+		// The player never got the link: revoke it instead of
+		// leaving a live stream token (and a phantom "external
+		// playback" in the exit summary) behind.
+		a.previewProxy().revoke(streamTok)
 		// Never log target: it carries the stream token.
 		log.Printf("external-player: launch %s for mount=%s ref=%s: %v", playerID, mountID, logRef(mountID, ref), err)
 		return "", fmt.Errorf("app: 用 %s 打开失败，请确认它能正常打开后再试", playerName)
@@ -266,20 +271,21 @@ func (a *App) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, pl
 }
 
 // mintExternalURL mints one external token and returns the
-// loopback URL /preview/<token>/<filename>.
-func (a *App) mintExternalURL(h MountHandle, ref, name string, size int64) (string, error) {
+// loopback URL /preview/<token>/<filename> plus the token
+// itself, so a failed launch can revoke it.
+func (a *App) mintExternalURL(h MountHandle, ref, name string, size int64) (string, string, error) {
 	// External playback is not sync traffic: nil limiter, see PreviewURL.
 	tok, err := a.previewProxy().mintExternal(h.Provider, nil, ref, size, previewMime(name))
 	if err != nil {
 		log.Printf("external-player: mint failed: %v", err)
-		return "", fmt.Errorf("app: 播放链接生成失败，请重试")
+		return "", "", fmt.Errorf("app: 播放链接生成失败，请重试")
 	}
 	base, err := a.playbackLoopbackBase()
 	if err != nil {
 		a.previewProxy().revoke(tok)
-		return "", fmt.Errorf("app: 播放服务本机端口启动失败，请重试")
+		return "", "", fmt.Errorf("app: 播放服务本机端口启动失败，请重试")
 	}
-	return base + "/preview/" + tok + "/" + url.PathEscape(name), nil
+	return base + "/preview/" + tok + "/" + url.PathEscape(name), tok, nil
 }
 
 // infusePlayURL builds the infuse:// handoff: stream URL,
@@ -344,7 +350,7 @@ func (a *App) infuseSubtitleURL(ctx context.Context, mountID, dirRef, videoName 
 	if !ok || sub.Size <= 0 {
 		return ""
 	}
-	u, err := a.mintExternalURL(h, sub.Ref, sub.Name, sub.Size)
+	u, _, err := a.mintExternalURL(h, sub.Ref, sub.Name, sub.Size)
 	if err != nil {
 		return ""
 	}

@@ -475,3 +475,14 @@ test('builtin entry hidden for normal video, kept for vault video', () => {
   assert.ok(labels(vault).includes('用内置播放器播放'))
   assert.ok(!labels(vault).includes('用其他播放器打开'))
 })
+
+test('openCoversPreview: 打开/预览去重，只剩打开（画廊口径）', () => {
+  const items = buildFileContextMenuItems({
+    ...base,
+    targets: [{ ref: '/a.jpg', name: 'a.jpg', isDir: false }],
+    openCoversPreview: true,
+  })
+  const got = labels(items)
+  assert.ok(got.includes('打开'), `menu lacks 打开: ${got.join(' / ')}`)
+  assert.ok(!got.includes('预览'), `menu still has duplicate 预览: ${got.join(' / ')}`)
+})

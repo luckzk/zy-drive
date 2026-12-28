@@ -26,9 +26,15 @@ export default function ExitDialog({
         <p style={{ margin: '0 0 8px' }}>
           {state.runningSyncJobs > 0 && `还有 ${state.runningSyncJobs} 个同步任务正在运行。`}
           {state.activeTransfers > 0 && `还有 ${state.activeTransfers} 个传输正在进行。`}
+          {state.externalPlaybacks > 0 &&
+            `还有 ${state.externalPlaybacks} 个视频正在外部播放器里播放，退出后播放会断。`}
+          {state.systemOpenDownloads > 0 &&
+            `还有 ${state.systemOpenDownloads} 个文件正在下载到本机（用其他应用打开），退出会中断下载。`}
+          {state.imageHostUploads > 0 &&
+            `还有 ${state.imageHostUploads} 张图片正在上传图床，退出会中断上传、拿不到链接。`}
         </p>
         <p className="muted" style={{ margin: '0 0 12px' }}>
-          直接退出会中断它们；已传完的部分保留，下次打开可以续跑。Agent 上的任务不受影响，会继续在 Agent 上跑。
+          直接退出会中断它们；同步和传输已传完的部分保留，下次打开可以续跑。Agent 上的任务不受影响，会继续在 Agent 上跑。
         </p>
         <div className="dialog-actions">
           <button className="btn" onClick={onQuitNow}>

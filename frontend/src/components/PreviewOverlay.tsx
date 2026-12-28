@@ -96,6 +96,10 @@ export default function PreviewOverlay({
   onOpenMpvGuide,
   onPlayerStarted,
   topbarExtra,
+  galleryExternalVideo,
+  canLoadMore,
+  onLoadMore,
+  navHint,
 }: {
   mount: Mount
   /** Gallery cross-drive stream: per-file mount, parallel to
@@ -118,6 +122,19 @@ export default function PreviewOverlay({
   /** Gallery: source pill + thumbnail-mode pill beside the
       title (design mockup top bar). Absent elsewhere. */
   topbarExtra?: React.ReactNode
+  /** Gallery: videos play in the external player, exactly
+      like clicking the card — never embedded in the overlay
+      (the two paths disagreed: card = external, arrowing
+      onto a video in the overlay = embedded <video>).
+      Navigating onto a video shows a play panel instead. */
+  galleryExternalVideo?: boolean
+  /** Gallery: more items exist beyond the loaded page.
+      Pressing next at the boundary loads the next page
+      instead of silently stopping at the loaded count. */
+  canLoadMore?: boolean
+  onLoadMore?: () => void
+  /** Gallery: "已加载 300 / 共 1200" style position hint. */
+  navHint?: string
 }) {
   const node = files[index]
   // The current file's own mount (gallery streams mix drives;
@@ -130,7 +147,11 @@ export default function PreviewOverlay({
   // session instead (handlePlayAudio below). 'system' here only
   // means "no fetch": the idle branch below is guarded so the
   // system viewer never renders for audio.
-  const source = usePreviewSource(curMount.id, node.ref, tier === 'audio' ? 'system' : tier, retry)
+  const galleryVideo = !!galleryExternalVideo && (tier === 'video' || tier === 'video-unplayable')
+  const source = usePreviewSource(
+    curMount.id, node.ref,
+    tier === 'audio' || galleryVideo ? 'system' : tier, retry,
+  )
   const coverUrl = useAudioCover(tier === 'audio' ? curMount.id : '', tier === 'audio' ? node.ref : '')
 
   // v0.32.0 最近文件：全屏预览里看到的每个文件记一条
@@ -213,6 +234,7 @@ export default function PreviewOverlay({
   }
   const goNext = () => {
     if (hasNext) onNavigate(index + 1)
+    else if (canLoadMore) onLoadMore?.()
   }
 
   const handleReveal = async () => {
@@ -580,6 +602,37 @@ export default function PreviewOverlay({
               )}
             </>
           )}
+          {galleryVideo && (
+            <div className="preview-audio-panel" onClick={(e) => e.stopPropagation()}>
+              <p style={{ margin: 0, fontSize: 15, color: '#fff', textAlign: 'center' }}>
+                {node.name}
+              </p>
+              <p style={{ margin: 0, fontSize: 13, color: 'rgba(255,255,255,.65)', textAlign: 'center' }}>
+                视频用外部播放器播放，和点卡片打开一致。
+              </p>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || playerStarting}
+                onClick={() => void handlePlayVideo()}
+              >
+                {playerStarting ? '正在启动播放器…' : '用外部播放器播放'}
+              </button>
+            </div>
+          )}
+          {navHint && (
+            <div
+              aria-live="polite"
+              style={{
+                position: 'absolute', left: '50%', transform: 'translateX(-50%)',
+                bottom: 64, fontSize: 12, color: 'rgba(255,255,255,.75)',
+                background: 'rgba(0,0,0,.45)', borderRadius: 999, padding: '3px 10px',
+                pointerEvents: 'none', whiteSpace: 'nowrap',
+              }}
+            >
+              {navHint}
+            </div>
+          )}
           {/* v0.62.0 (M1): the audio tier is a music-session
               panel, not a webview <audio> element — the cover is
               the designed one (no tags are known before playing,
@@ -594,7 +647,7 @@ export default function PreviewOverlay({
               </button>
             </div>
           )}
-          {!viewerFailed && source.status === 'idle' && tier !== 'audio' && (
+          {!viewerFailed && source.status === 'idle' && tier !== 'audio' && !galleryVideo && (
             <SystemViewer
               node={node}
               reason={failReason}
@@ -625,8 +678,9 @@ export default function PreviewOverlay({
           <button
           type="button"
           className="preview-nav next"
-          aria-label="下一个文件"
-          disabled={!hasNext}
+          aria-label={hasNext ? '下一个文件' : '加载更多'}
+          title={hasNext ? undefined : canLoadMore ? '已到已加载的最后一张，点这里加载更多' : '已经是最后一张了'}
+          disabled={!hasNext && !canLoadMore}
           onClick={goNext}
           >
           <IconChevronRight size={28} />
@@ -634,7 +688,7 @@ export default function PreviewOverlay({
 
           {/* Bottom adaptive toolbar: per-type controls, semi-
               transparent, fades out after 2s of mouse stillness. */}
-          {tier !== 'system' && tier !== 'video-unplayable' && tier !== 'audio' && source.status !== 'error' && (
+          {tier !== 'system' && tier !== 'video-unplayable' && tier !== 'audio' && !galleryVideo && source.status !== 'error' && (
             <div className={`preview-toolbar${chromeHidden ? ' hidden' : ''}`} role="toolbar" aria-label="预览工具">
               {tier === 'image' && (
                 <>

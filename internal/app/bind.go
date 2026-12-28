@@ -868,6 +868,11 @@ func (s *DesktopService) ImageHostLink(ctx context.Context, mountID, ref string)
 // link (v0.72.20 图床页面, 目标文件夹可指定 v0.72.21). Only
 // ImageHoster mounts (Caps.SupportsImageHost).
 func (s *DesktopService) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dataBase64 string, expireDays int) (ImageHostUploadResult, error) {
+	// Counted here, at the one RPC entry the page and the
+	// shell's clipboard upload share, so the exit confirmation
+	// can warn that quitting kills the upload.
+	s.app.imageHostUploads.Add(1)
+	defer s.app.imageHostUploads.Add(-1)
 	return s.app.ImageHostUpload(ctx, mountID, folderRef, name, dataBase64, expireDays)
 }
 

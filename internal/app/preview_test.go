@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -357,7 +358,7 @@ func TestPreviewCacheEnsureReuseAndInvalidation(t *testing.T) {
 	mp := newMemProvider()
 	mp.put("doc.pdf", []byte("pdf-bytes"), mod)
 
-	p1, reused, err := pc.ensure(ctx, mp, nil, "m1", "doc.pdf", 9, mod)
+	p1, reused, err := pc.ensure(ctx, mp, nil, "m1", "doc.pdf", "doc.pdf", 9, mod)
 	if err != nil {
 		t.Fatalf("ensure(miss): %v", err)
 	}
@@ -378,7 +379,7 @@ func TestPreviewCacheEnsureReuseAndInvalidation(t *testing.T) {
 		t.Fatalf("manifest row missing: e=%v err=%v", e, err)
 	}
 	// Second call: cache hit, no second download.
-	p2, reused, err := pc.ensure(ctx, mp, nil, "m1", "doc.pdf", 9, mod)
+	p2, reused, err := pc.ensure(ctx, mp, nil, "m1", "doc.pdf", "doc.pdf", 9, mod)
 	if err != nil {
 		t.Fatalf("ensure(hit): %v", err)
 	}
@@ -391,7 +392,7 @@ func TestPreviewCacheEnsureReuseAndInvalidation(t *testing.T) {
 	// Remote changed (same size, newer mtime): re-download.
 	mod2 := mod.Add(time.Hour)
 	mp.put("doc.pdf", []byte("pdf-bytes2"), mod2)
-	p3, reused, err := pc.ensure(ctx, mp, nil, "m1", "doc.pdf", 10, mod2)
+	p3, reused, err := pc.ensure(ctx, mp, nil, "m1", "doc.pdf", "doc.pdf", 10, mod2)
 	if err != nil {
 		t.Fatalf("ensure(changed): %v", err)
 	}
@@ -415,10 +416,10 @@ func TestPreviewCacheTrimLRU(t *testing.T) {
 	mp := newMemProvider()
 	mp.put("old.bin", make([]byte, 600*1024), now.Add(-time.Hour))
 	mp.put("new.bin", make([]byte, 600*1024), now)
-	if _, _, err := pc.ensure(ctx, mp, nil, "m1", "old.bin", 600*1024, now.Add(-time.Hour)); err != nil {
+	if _, _, err := pc.ensure(ctx, mp, nil, "m1", "old.bin", "old.bin", 600*1024, now.Add(-time.Hour)); err != nil {
 		t.Fatalf("ensure old: %v", err)
 	}
-	if _, _, err := pc.ensure(ctx, mp, nil, "m1", "new.bin", 600*1024, now); err != nil {
+	if _, _, err := pc.ensure(ctx, mp, nil, "m1", "new.bin", "new.bin", 600*1024, now); err != nil {
 		t.Fatalf("ensure new: %v", err)
 	}
 	// Age the old entry past the 5-minute guard so it is
@@ -461,7 +462,7 @@ func TestPreviewCacheReconcileAndClear(t *testing.T) {
 	mod := time.Now().UTC()
 	mp := newMemProvider()
 	mp.put("a.txt", []byte("aaa"), mod)
-	if _, _, err := pc.ensure(ctx, mp, nil, "m1", "a.txt", 3, mod); err != nil {
+	if _, _, err := pc.ensure(ctx, mp, nil, "m1", "a.txt", "a.txt", 3, mod); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	// A manifest row whose file was deleted externally.
@@ -535,16 +536,28 @@ func TestPreviewCacheKeyAndFilename(t *testing.T) {
 	if len(k1) != 64 {
 		t.Fatalf("key len = %d, want 64 hex", len(k1))
 	}
+	// The copy lives under its key dir with the REAL name:
+	// spaces and Chinese survive, only hostile chars go.
 	fn := previewCacheFilename(k1, "my file?.docx")
-	if !strings.HasPrefix(fn, k1+"_") || !strings.HasSuffix(fn, ".docx") {
-		t.Fatalf("filename %q must keep the key prefix and the extension", fn)
+	if fn != filepath.Join(k1, "my file_.docx") {
+		t.Fatalf("filename %q, want <key>/my file_.docx", fn)
 	}
-	if strings.Contains(fn, " ") || strings.Contains(fn, "?") {
-		t.Fatalf("filename %q must sanitize unsafe characters", fn)
+	if got := previewCacheFilename(k1, "季度报告（终版）.pdf"); got != filepath.Join(k1, "季度报告（终版）.pdf") {
+		t.Fatalf("chinese name mangled: %q", got)
 	}
 	fn2 := previewCacheFilename(k1, "../../etc/passwd")
-	if strings.Contains(fn2, "/") && !strings.HasPrefix(fn2, k1+"_") {
+	if fn2 != filepath.Join(k1, "passwd") {
 		t.Fatalf("filename %q must not escape the cache dir", fn2)
+	}
+	// Overlong names trim the stem, never the extension, and
+	// never split a multi-byte rune.
+	long := previewCacheFilename(k1, strings.Repeat("报", 100)+".mp4")
+	base := filepath.Base(long)
+	if !strings.HasSuffix(base, ".mp4") || len(base) > 200 || !utf8.ValidString(base) {
+		t.Fatalf("long name %q (len %d) must keep .mp4 within 200 valid bytes", base, len(base))
+	}
+	if got := previewCacheFilename(k1, ""); got != filepath.Join(k1, "file") {
+		t.Fatalf("empty name = %q, want <key>/file", got)
 	}
 }
 

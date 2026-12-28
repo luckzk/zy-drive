@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -169,19 +171,33 @@ type MenuBarJob struct {
 	LastRunAt     string `json:"lastRunAt"`
 }
 
-// MenuBarMount is one loaded drive. FPEnabled/FPState
-// come from the FP status rows (state: off / loading /
-// enabling / on / on_readonly / system_disabled /
-// auth_expired / daemon_offline / error / unknown —
-// "unknown" when the system-domain query did not answer
-// inside the menu's short timeout; "" in the light shape,
-// which does not query FP at all).
+// MenuBarMount is one known drive: loaded, or persisted
+// but still loading at startup (Loading — the Finder
+// submenu shows it as a 加载中 placeholder instead of
+// dropping it while the header counts it unknown).
+// FPEnabled/FPState come from the FP status rows (state:
+// off / loading / enabling / on / on_readonly /
+// system_disabled / auth_expired / daemon_offline /
+// error / unknown — "unknown" when the system-domain
+// query did not answer inside the menu's short timeout;
+// "" in the light shape, which does not query FP at
+// all). FPEnabled mirrors the Settings switch (on only
+// for registered/enabling states), so an error /
+// daemon_offline domain reads FPEnabled=false even
+// though the user turned mounting on and it failed;
+// FPListed is the Finder-submenu membership instead: a
+// domain row exists in any non-off state, so error and
+// daemon_offline drives stay listed (named, with their
+// state) instead of vanishing from the submenu while
+// the header reports a mount error.
 type MenuBarMount struct {
 	ID                string `json:"id"`
 	Name              string `json:"name"`
 	Provider          string `json:"provider"`
 	AuthExpired       bool   `json:"authExpired"`
+	Loading           bool   `json:"loading"`
 	FPEnabled         bool   `json:"fpEnabled"`
+	FPListed          bool   `json:"fpListed"`
 	FPState           string `json:"fpState"`
 	SupportsImageHost bool   `json:"supportsImageHost"`
 }
@@ -205,14 +221,17 @@ type MenuBarImageHost struct {
 	Folder     string `json:"folder"`
 	// Status distinguishes the not-configured reasons the
 	// shell must word differently: "ready" (picked target
-	// loaded), "default" (never picked — the first
-	// supported drive, the same default the 图床 page
-	// shows, resolved here so ⌃⌥U works before any pick),
-	// "pending" (target/default drive exists but is still
-	// loading at startup — not deleted), "missing"
-	// (remembered drive deleted or no longer supports
-	// image hosting — re-pick, never silently switch),
-	// "none" (no supported drive at all).
+	// loaded and healthy), "default" (never picked — the
+	// first healthy supported drive, the same default the
+	// 图床 page shows, resolved here so ⌃⌥U works before
+	// any pick), "pending" (target/default drive exists
+	// but is still loading at startup — not deleted),
+	// "expired" (target drive's auth has expired — named
+	// in MountName, re-auth instead of uploading into a
+	// dead token and surfacing a provider error),
+	// "missing" (remembered drive deleted or no longer
+	// supports image hosting — re-pick, never silently
+	// switch), "none" (no supported drive at all).
 	Status string `json:"status"`
 }
 
@@ -529,24 +548,47 @@ func (a *App) computeMenuBarStatus(ctx context.Context) (MenuBarStatus, bool) {
 		}
 	}
 	fpCancel()
-	mounts := a.ListMounts()
-	for _, m := range mounts {
+	// Every known drive, loaded or still loading: a
+	// loading drive is listed (Loading, FPState from its
+	// domain row) so the Finder submenu can show a 加载中
+	// placeholder in step with the header counting it
+	// unknown, instead of the drive simply being absent.
+	entries := a.menuMountUniverse()
+	for _, e := range entries {
+		m := e.mount
 		mm := MenuBarMount{
 			ID: m.ID, Name: m.DisplayName, Provider: string(m.Provider),
 			AuthExpired:       m.Status == domain.MountAuthExpired,
+			Loading:           !e.loaded,
 			FPState:           "off",
 			SupportsImageHost: m.Caps.SupportsImageHost,
 		}
 		if fp, ok := fpByMount[m.ID]; ok {
 			mm.FPEnabled = fp.Enabled
 			mm.FPState = fp.State
+			// Finder-submenu membership: a domain row in
+			// any non-off state. The loading state word
+			// alone is not membership (every loading
+			// drive reports it, domain or not) — the
+			// domain ID is. FPEnabled stays the switch
+			// position, which is false for error /
+			// daemon_offline; keying the submenu off it
+			// made exactly those drives disappear.
+			mm.FPListed = fp.DomainID != "" && fp.State != "off" ||
+				fp.Enabled && fp.State != "off"
 		}
 		st.Mounts = append(st.Mounts, mm)
-		if mm.AuthExpired || mm.FPState == "auth_expired" {
+		if e.loaded && (mm.AuthExpired || mm.FPState == "auth_expired") {
 			st.ExpiredMounts = append(st.ExpiredMounts, mm)
 		}
 		// One mount state per drive for the header table.
+		// A drive still loading is unknown, not absent and
+		// not yet expired/error whatever its persisted row
+		// last said: it blocks any idle claim and keeps
+		// the aggregation out of the cache until it lands.
 		switch {
+		case !e.loaded:
+			counts.mountsUnknown++
 		case mm.AuthExpired || mm.FPState == "auth_expired":
 			counts.mountsExpired++
 			if counts.firstExpiredName == "" {
@@ -560,15 +602,6 @@ func (a *App) computeMenuBarStatus(ctx context.Context) (MenuBarStatus, bool) {
 		case mm.FPState == "system_disabled" || mm.FPState == "enabling" ||
 			mm.FPState == "loading":
 			counts.mountsPending++
-		}
-	}
-	// Persisted drives that have not finished loading are
-	// unknown, not absent: they block any idle claim and
-	// keep the aggregation out of the cache until they land.
-	entries := a.menuMountUniverse()
-	for _, e := range entries {
-		if !e.loaded {
-			counts.mountsUnknown++
 		}
 	}
 	counts.mounted = st.MountedCount
@@ -723,16 +756,21 @@ func menuBarStamp(t *time.Time) string {
 // presence decides, not non-emptiness.
 //
 // Never picked (MountID "") falls back to the first
-// supported drive in creation order — the same default
-// the 图床 page shows (resolveImageHostMount 'default'),
-// resolved core-side so ⌃⌥U works before the user ever
-// opens the page or picks a drive; the page persists
-// that default on entry, so both sides converge. A
-// remembered drive that is gone is "missing", never a
-// silent switch to the default. A target (picked or
-// default) that exists but has not finished loading is
-// "pending", never "missing" — the just-started ⌃⌥U
-// misreport this fixes.
+// healthy supported drive — the same default the 图床
+// page shows (resolveImageHostMount 'default'), resolved
+// core-side so ⌃⌥U works before the user ever opens the
+// page or picks a drive; the page persists that default
+// on entry, so both sides converge. "Healthy" matters:
+// pinning the default to the first supported drive even
+// when its auth has expired made every ⌃⌥U fail while a
+// working drive sat right there. A remembered drive
+// that is gone is "missing", never a silent switch to
+// the default; a remembered drive whose auth expired is
+// "expired" (named, not configured), so the shell can
+// say 重新授权 instead of uploading into a dead token.
+// A target (picked or default) that exists but has not
+// finished loading is "pending", never "missing" — the
+// just-started ⌃⌥U misreport this fixes.
 func resolveMenuBarImageHost(settings Settings, entries []menuMountEntry) MenuBarImageHost {
 	ih := MenuBarImageHost{
 		MountID: settings.ImageHostMountID,
@@ -757,6 +795,8 @@ func resolveMenuBarImageHost(settings Settings, entries []menuMountEntry) MenuBa
 				ih.Status = "missing"
 			case !e.loaded:
 				ih.Status = "pending"
+			case e.mount.Status == domain.MountAuthExpired:
+				ih.Status = "expired"
 			default:
 				ih.Status = "ready"
 				ih.Configured = true
@@ -766,19 +806,47 @@ func resolveMenuBarImageHost(settings Settings, entries []menuMountEntry) MenuBa
 		ih.Status = "missing"
 		return ih
 	}
-	for _, e := range entries {
+	// Default pick, best first: loaded+healthy, then
+	// still-loading (may turn out healthy — pending, and
+	// a later healthy loaded drive already won above),
+	// then loaded-but-expired (named so the shell can
+	// point at re-auth; never configured).
+	var loading, expired *menuMountEntry
+	for i := range entries {
+		e := &entries[i]
 		if !e.mount.Caps.SupportsImageHost {
 			continue
 		}
-		ih.MountID = e.mount.ID
-		ih.MountName = e.mount.DisplayName
-		ih.Folder = folderFor(e.mount.ID)
-		if e.loaded {
+		switch {
+		case e.loaded && e.mount.Status != domain.MountAuthExpired:
+			ih.MountID = e.mount.ID
+			ih.MountName = e.mount.DisplayName
+			ih.Folder = folderFor(e.mount.ID)
 			ih.Status = "default"
 			ih.Configured = true
-		} else {
-			ih.Status = "pending"
+			return ih
+		case !e.loaded:
+			if loading == nil {
+				loading = e
+			}
+		default: // loaded, auth expired
+			if expired == nil {
+				expired = e
+			}
 		}
+	}
+	if loading != nil {
+		ih.MountID = loading.mount.ID
+		ih.MountName = loading.mount.DisplayName
+		ih.Folder = folderFor(loading.mount.ID)
+		ih.Status = "pending"
+		return ih
+	}
+	if expired != nil {
+		ih.MountID = expired.mount.ID
+		ih.MountName = expired.mount.DisplayName
+		ih.Folder = folderFor(expired.mount.ID)
+		ih.Status = "expired"
 		return ih
 	}
 	// No supported drive known. If drives are still
@@ -927,7 +995,19 @@ func (a *App) PauseAllSyncJobs(ctx context.Context) (paused, unknown int, err er
 	progress, _ := a.ListJobProgress(progressCtx)
 	cancel()
 
-	var failures []string
+	// Pause round-trips run in parallel (bounded): each
+	// Agent job's pause is an independent network call
+	// with its own menuBarPauseTimeout, and serialising
+	// them made the total grow with the job count until
+	// it outlived the shell's request timeout — the menu
+	// then reported 核心没响应 for a core that was still
+	// working (and did pause the jobs). Parallel, the
+	// whole action is bounded by progress pull + one
+	// pause timeout however many jobs are running.
+	type pauseTarget struct {
+		jobID, name, agentName string
+	}
+	var targets []pauseTarget
 	for _, p := range progress {
 		if p.Unavailable {
 			unknown++
@@ -939,26 +1019,42 @@ func (a *App) PauseAllSyncJobs(ctx context.Context) (paused, unknown int, err er
 			// header's PausableJobs count).
 			continue
 		}
-		job := jobByID[p.JobID]
-		pauseCtx, pauseCancel := context.WithTimeout(ctx, menuBarPauseTimeout)
-		pauseErr := a.ControlSyncJob(pauseCtx, p.JobID, "pause")
-		pauseCancel()
-		if pauseErr != nil {
-			name, agentName := p.JobID, ""
-			if job != nil {
-				name, agentName = job.Name, a.menuAgentName(job)
-			}
-			log.Printf("menubar: pause job %q (%s): %v", name, p.JobID, pauseErr)
-			if agentName != "" {
-				failures = append(failures,
-					fmt.Sprintf("「%s」（Agent「%s」）", name, agentName))
-			} else {
-				failures = append(failures, fmt.Sprintf("「%s」", name))
-			}
-			continue
+		name, agentName := p.JobID, ""
+		if job := jobByID[p.JobID]; job != nil {
+			name, agentName = job.Name, a.menuAgentName(job)
 		}
-		paused++
+		targets = append(targets, pauseTarget{p.JobID, name, agentName})
 	}
+	var failures []string
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for _, tg := range targets {
+		wg.Add(1)
+		go func(tg pauseTarget) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			pauseCtx, pauseCancel := context.WithTimeout(ctx, menuBarPauseTimeout)
+			pauseErr := a.ControlSyncJob(pauseCtx, tg.jobID, "pause")
+			pauseCancel()
+			mu.Lock()
+			defer mu.Unlock()
+			if pauseErr != nil {
+				log.Printf("menubar: pause job %q (%s): %v", tg.name, tg.jobID, pauseErr)
+				if tg.agentName != "" {
+					failures = append(failures,
+						fmt.Sprintf("「%s」（Agent「%s」）", tg.name, tg.agentName))
+				} else {
+					failures = append(failures, fmt.Sprintf("「%s」", tg.name))
+				}
+				return
+			}
+			paused++
+		}(tg)
+	}
+	wg.Wait()
+	sort.Strings(failures)
 	if len(failures) == 0 && unknown == 0 {
 		return paused, unknown, nil
 	}

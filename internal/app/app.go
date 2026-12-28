@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
@@ -248,6 +249,11 @@ type App struct {
 	// sysOpenMu.
 	sysOpenMu   sync.Mutex
 	sysOpenJobs map[string]bool
+	// imageHostUploads counts in-flight 图床 uploads (page and
+	// shell clipboard alike — both enter through
+	// DesktopService.ImageHostUpload), for the exit summary:
+	// quitting mid-upload kills it with no link to show.
+	imageHostUploads atomic.Int64
 	// openWithAppFn / revealInFinderFn are the OS-open hooks
 	// for the async open-with path. Nil in production; tests
 	// inject fakes.

@@ -266,3 +266,55 @@ func TestUploadImageHostExpiry(t *testing.T) {
 		t.Fatalf("files uploaded despite expiry failure: %v", p2.files)
 	}
 }
+
+// TestImageHostUploadPrechecks: oversize base64 is
+// refused before decoding with the 50 MB limit named,
+// and an auth-expired target drive is refused by name
+// before any provider work.
+func TestImageHostUploadPrechecks(t *testing.T) {
+	a := newTestApp(t)
+	a.setHandle("mnt-exp", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-exp", DisplayName: "过期图床盘", Provider: domain.ProviderOneDrive,
+		Status: domain.MountAuthExpired, Caps: domain.Caps{SupportsImageHost: true},
+	}})
+	_, err := a.ImageHostUpload(context.Background(), "mnt-exp", "", "a.png",
+		base64.StdEncoding.EncodeToString([]byte("png")), 0)
+	if err == nil || !strings.Contains(err.Error(), "「过期图床盘」的授权已过期") {
+		t.Fatalf("expired target err = %v, want named auth-expired", err)
+	}
+
+	a.setHandle("mnt-ok", MountHandle{Mount: &domain.Mount{
+		ID: "mnt-ok", DisplayName: "健康图床盘", Provider: domain.ProviderOneDrive,
+		Status: domain.MountOK, Caps: domain.Caps{SupportsImageHost: true},
+	}})
+	_, err = a.ImageHostUpload(context.Background(), "mnt-ok", "", "a.png",
+		strings.Repeat("A", imageHostMaxBase64Len+4), 0)
+	if err == nil || !strings.Contains(err.Error(), "超过 50 MB") {
+		t.Fatalf("oversize err = %v, want 50 MB limit named", err)
+	}
+}
+
+// TestClaimImageHostRefConcurrentSameName: two claims
+// for one name (same-second clipboard uploads) get
+// different refs — the second stamps instead of racing
+// the first onto the same cloud path — and a released
+// claim frees the plain name again.
+func TestClaimImageHostRefConcurrentSameName(t *testing.T) {
+	p := newFakeImageHostProvider()
+	now := time.Date(2026, 12, 28, 11, 0, 0, 0, time.Local)
+	ref1, release1 := claimImageHostRef(context.Background(), p, "图床", "截图.png", now)
+	ref2, release2 := claimImageHostRef(context.Background(), p, "图床", "截图.png", now)
+	if ref1 == ref2 {
+		t.Fatalf("concurrent same-name claims both got %q", ref1)
+	}
+	if ref1 != "图床/截图.png" || !strings.Contains(ref2, "20261228-110000") {
+		t.Fatalf("claims = %q, %q; want plain then timestamped", ref1, ref2)
+	}
+	release2()
+	release1()
+	ref3, release3 := claimImageHostRef(context.Background(), p, "图床", "截图.png", now)
+	defer release3()
+	if ref3 != ref1 {
+		t.Fatalf("claim after release = %q, want plain name %q again", ref3, ref1)
+	}
+}

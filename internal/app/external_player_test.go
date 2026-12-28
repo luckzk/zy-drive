@@ -371,14 +371,14 @@ func TestPreviewCachePerFileLockAndSizeVerify(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := pc.ensure(ctx, prov, nil, "m1", "big.bin", 10, mod)
+		_, _, err := pc.ensure(ctx, prov, nil, "m1", "big.bin", "big.bin", 10, mod)
 		done <- err
 	}()
 	// While big.bin is stuck downloading, another file's ensure
 	// must complete — the old global lock blocked it.
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := pc.ensure(ctx, prov, nil, "m1", "sub.srt", 5, mod)
+		_, _, err := pc.ensure(ctx, prov, nil, "m1", "sub.srt", "sub.srt", 5, mod)
 		finished <- err
 	}()
 	select {
@@ -395,7 +395,7 @@ func TestPreviewCachePerFileLockAndSizeVerify(t *testing.T) {
 	}
 	// Size mismatch: a truncated stream must not enter the cache.
 	prov.put("trunc.bin", []byte("short"), mod)
-	if _, _, err := pc.ensure(ctx, prov, nil, "m1", "trunc.bin", 999, mod); err == nil ||
+	if _, _, err := pc.ensure(ctx, prov, nil, "m1", "trunc.bin", "trunc.bin", 999, mod); err == nil ||
 		!strings.Contains(err.Error(), "不完整") {
 		t.Fatalf("truncated ensure err = %v, want size-mismatch refusal", err)
 	}

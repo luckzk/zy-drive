@@ -86,6 +86,11 @@ type previewToken struct {
 	cumBytes atomic.Int64
 	curConc  atomic.Int64
 	peakConc atomic.Int64
+	// lastUsedNano is the last successful lookup (mint time
+	// until first use), for the exit summary: an external
+	// player that pulled bytes moments ago is still playing
+	// from its buffer, and quitting cuts its stream.
+	lastUsedNano atomic.Int64
 }
 
 // previewProxy is the token table + HTTP handler. One instance per
@@ -156,10 +161,12 @@ func (p *previewProxy) mintKind(provider storage.Provider, limiter *transfer.Lim
 			delete(p.tokens, k)
 		}
 	}
-	p.tokens[tok] = &previewToken{
+	t := &previewToken{
 		provider: provider, limiter: limiter, ref: ref,
 		size: size, mime: mime, expires: now.Add(ttl), kind: kind,
 	}
+	t.lastUsedNano.Store(now.UnixNano())
+	p.tokens[tok] = t
 	return tok, nil
 }
 
@@ -194,7 +201,36 @@ func (p *previewProxy) lookup(tok string) (*previewToken, bool) {
 	case "external":
 		t.expires = now.Add(externalSlidingExtension)
 	}
+	t.lastUsedNano.Store(now.UnixNano())
 	return t, true
+}
+
+// externalStreamIdleWindow is how long after its last byte
+// pull an external player still counts as playing for the exit
+// confirmation. A playing player refills its buffer far more
+// often than this; a movie finished or paused long ago does
+// not block the quit dialog.
+const externalStreamIdleWindow = 2 * time.Minute
+
+// activeExternalStreams counts external-player video streams
+// that quitting would cut: a request in flight right now, or
+// one within the idle window (the player is playing from its
+// buffer and will pull again). Subtitle sidecar tokens share
+// the kind but are not a playback of their own — the video
+// token beside them is the one counted.
+func (p *previewProxy) activeExternalStreams(now time.Time) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, t := range p.tokens {
+		if t.kind != "external" || !strings.HasPrefix(t.mime, "video/") {
+			continue
+		}
+		if t.curConc.Load() > 0 || now.Sub(time.Unix(0, t.lastUsedNano.Load())) < externalStreamIdleWindow {
+			n++
+		}
+	}
+	return n
 }
 
 // previewSchemeBase is the URL prefix PreviewURL mints for proxy

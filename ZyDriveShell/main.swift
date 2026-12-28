@@ -533,6 +533,24 @@ func menuHumanError(_ raw: String, fallback: String) -> String {
     return msg
 }
 
+// 图床 single-image cap, pre-checked before any read or
+// encode: same 50 MB the core enforces
+// (imageHostMaxBytes) and the 图床 page checks. A
+// 48–50 MB image used to be read whole, base64'd past
+// the RPC body limit, and misreported as 没连上核心.
+let imageHostMaxBytes = 50 * 1024 * 1024
+
+func menuSizeText(_ bytes: Int) -> String {
+    if bytes >= 1024 * 1024 {
+        return String(format: "%.1f MB", Double(bytes) / 1048576.0)
+    }
+    return "\(max(bytes / 1024, 1)) KB"
+}
+
+func imageHostTooBigText(_ bytes: Int) -> String {
+    "图片超过 50 MB（这张约 \(menuSizeText(bytes))），图床暂不支持这么大的图，请压缩或换一张小一点的"
+}
+
 // Menu titles size the whole menu; a very long drive/job name
 // must not stretch it across the screen.
 func menuShort(_ s: String, limit: Int = 30) -> String {
@@ -724,6 +742,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     let previewHandler = PreviewSchemeHandler()
     var quitting = false
     var quitWaitingDecision = false
+    // Quit handshake with the page: ack = page received
+    // exit-request and is deciding (summary read / dialog
+    // about to open); dialogShown = the frontend confirm
+    // is on screen. Either cancels the 5s native fallback
+    // — it exists only for a page that never responds,
+    // and firing it over an open frontend dialog stacked
+    // two confirms when the user thought for >5s.
+    // quitFallbackGen invalidates a scheduled fallback
+    // when ack/decision lands first.
+    var quitPageAcked = false
+    var quitDialogShown = false
+    var quitFallbackGen = 0
     var coreRestarts = 0
     var coreReadyOnce = false
     // Menu bar (full menu): tray menu rebuilt on every open
@@ -740,11 +770,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     var menuFetchInFlight = false
     var menuPollTimer: Timer?
     var pageLoaded = false
-    var pendingMenuRoute: [String: Any]?
+    // pageReadyForRoutes: the frontend's menu-action
+    // listener is registered (page-ready shell message).
+    // Routes clicked before that — core still starting,
+    // page reloading — queue in pendingMenuRoutes and
+    // flush on ready, instead of broadcasting into a page
+    // with no listener and silently losing the click.
+    var pageReadyForRoutes = false
+    var pendingMenuRoutes: [[String: Any]] = []
     var hotKeyRegistered = false
     var hotKeyRef: EventHotKeyRef?
     var hotKeyHandlerRef: EventHandlerRef?
     var notificationDeniedLogged = false
+    // Last known notification authorization: when denied,
+    // every menu result notification is silently dropped
+    // by macOS, so the menu itself must say so (refreshed
+    // on menu open and whenever notify() learns it).
+    var notificationAuthDenied = false
+    var lastMenuPlaceholder: String?
+    // Menu-action in-flight guards: a second click while
+    // the first is still running must not repeat the
+    // action (⌃⌥U double-press uploaded twice, same-second
+    // same-name; run/pause/update double-clicks stacked
+    // requests with no feedback until completion).
+    var imageHostUploadInFlight = false
+    var runJobInFlight: Set<String> = []
+    var pauseAllInFlight = false
+    var updateCheckInFlight = false
+    var uploadFilesInFlight: Set<String> = []
+    var revealInFlight: Set<String> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -754,6 +808,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(systemWillSleep),
             name: NSWorkspace.willSleepNotification, object: nil)
+        clearStaleProgressNotifications()
         buildMenu()
         buildWindow()
         buildTray()
@@ -765,6 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let url = URL(string: "http://\(addr)/" + (coldStartEnabled ? "?coldstart=1" : ""))!
             shellLog("loading \(url)")
             self.pageLoaded = false
+            self.pageReadyForRoutes = false
             self.webView.load(URLRequest(url: url))
             self.coreReadyOnce = true
             self.pollMenuStatusForDot()
@@ -910,7 +966,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     @objc func closeWindow() { window.orderOut(nil) }
     @objc func minimizeWindow() { window.miniaturize(nil) }
     @objc func zoomWindow() { window.zoom(nil) }
-    @objc func reloadPage() { webView.reload() }
+    @objc func reloadPage() {
+        // Menu routes clicked during the reload queue
+        // until the new page reports ready (didStart also
+        // resets this; doing it here covers the gap before
+        // navigation actually starts).
+        pageLoaded = false
+        pageReadyForRoutes = false
+        webView.reload()
+    }
     @objc func zoomIn() { webView.pageZoom = min(webView.pageZoom * 1.1, 3) }
     @objc func zoomOut() { webView.pageZoom = max(webView.pageZoom / 1.1, 0.5) }
     @objc func zoomReset() { webView.pageZoom = 1 }
@@ -1107,24 +1171,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     // MARK: Menu bar — notifications and page routes
 
+    // Notification kinds double as the grouping key. Without
+    // a threadIdentifier macOS folds every ZyDrive
+    // notification into one stack whose collapsed banner is
+    // just "ZyDrive / N 个通知" — the title/body were filled
+    // in all along, the user simply never saw them (reported
+    // 2026-12-28). One thread per kind keeps unrelated
+    // results in separate stacks, and summaryArgument +
+    // categorySummaryFormat make even a folded stack say
+    // what it holds ("3 条图床通知") instead of a bare count.
+    enum NotifyKind: String, CaseIterable {
+        case imageHost = "image-host"
+        case upload
+        case sync
+        case update
+        case auth
+        case finder
+        case core
+
+        var groupId: String { "com.luckzk.zy-drive.notify.\(rawValue)" }
+        var summary: String {
+            switch self {
+            case .imageHost: return "图床"
+            case .upload: return "上传"
+            case .sync: return "同步任务"
+            case .update: return "检查更新"
+            case .auth: return "授权"
+            case .finder: return "Finder"
+            case .core: return "核心"
+            }
+        }
+    }
+
+    private var notifyCategoriesRegistered = false
+
+    private func registerNotifyCategories(_ center: UNUserNotificationCenter) {
+        guard !notifyCategoriesRegistered else { return }
+        notifyCategoriesRegistered = true
+        center.setNotificationCategories(Set(NotifyKind.allCases.map { kind in
+            UNNotificationCategory(
+                identifier: kind.groupId, actions: [], intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: nil,
+                categorySummaryFormat: "%u 条%@通知", options: [])
+        }))
+    }
+
+    // A progress banner ("正在上传…") left behind by a quit
+    // or crash mid-upload would sit in Notification Center
+    // forever and keep folding newer results into its stack;
+    // drop those at launch. Finished results stay.
+    func clearStaleProgressNotifications() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        registerNotifyCategories(center)
+        center.getDeliveredNotifications { delivered in
+            let stale = delivered
+                .filter { $0.request.content.title.hasPrefix("正在上传") }
+                .map { $0.request.identifier }
+            if !stale.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: stale)
+            }
+        }
+    }
+
     // System notifications for menu actions that finish
     // without opening the window. Permission is requested on
     // first use; if the user said no, stay silent (log once)
     // rather than nagging with alerts.
-    func notify(_ title: String, _ body: String, sound: Bool = false) {
+    //
+    // Every call carries a kind (grouping, see NotifyKind)
+    // and an id: reposting with the same id replaces the
+    // delivered notification instead of stacking a new one,
+    // so a flow's progress banner is replaced by its result
+    // and repeated same-kind results keep only the latest.
+    // Pass a per-entity id (mount/job) when results for
+    // different drives or jobs must not replace each other;
+    // ids are never shown to the user. Title must say what
+    // happened to which drive/job on its own — it is the
+    // one line a folded stack still shows — and body must
+    // not be empty.
+    func notify(_ title: String, _ body: String, sound: Bool = false,
+                kind: NotifyKind, id: String? = nil, subtitle: String? = nil) {
         guard Bundle.main.bundleIdentifier != nil else {
             shellLog("notification skipped (no bundle id): \(title) — \(body)")
             return
         }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
+        registerNotifyCategories(center)
         let post = {
             let content = UNMutableNotificationContent()
             content.title = title
+            if let subtitle = subtitle, !subtitle.isEmpty {
+                content.subtitle = subtitle
+            }
             content.body = body
+            content.threadIdentifier = kind.groupId
+            content.categoryIdentifier = kind.groupId
+            content.summaryArgument = kind.summary
+            // .active for everything: these banners are the
+            // only feedback for a menu action, so .passive
+            // (Notification Center only) would hide the
+            // result, and .timeSensitive needs an entitlement
+            // this ad-hoc-signed app does not have. Sound
+            // already marks "needs attention" at call sites;
+            // reuse it to order a folded stack.
+            content.interruptionLevel = .active
+            content.relevanceScore = sound ? 1.0 : 0.5
             if sound { content.sound = .default }
             center.add(UNNotificationRequest(
-                identifier: UUID().uuidString, content: content, trigger: nil)) { error in
+                identifier: "zydrive.notify.\(id ?? kind.rawValue)",
+                content: content, trigger: nil)) { error in
                 if let error = error {
                     shellLog("notification post failed: \(error.localizedDescription)")
                 }
@@ -1134,13 +1292,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             DispatchQueue.main.async {
                 switch settings.authorizationStatus {
                 case .authorized, .provisional:
+                    self?.notificationAuthDenied = false
                     post()
                 case .notDetermined:
                     center.requestAuthorization(options: [.alert, .sound]) { granted, error in
                         DispatchQueue.main.async {
                             if granted {
+                                self?.notificationAuthDenied = false
                                 post()
                             } else {
+                                // The menu carries a visible
+                                // 通知已被系统关闭 row from
+                                // here on; results are not
+                                // just silently swallowed.
+                                self?.notificationAuthDenied = true
                                 shellLog("notification permission not granted"
                                     + (error.map { ": \($0.localizedDescription)" } ?? "")
                                     + "; menu results will be silent")
@@ -1148,12 +1313,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                         }
                     }
                 default: // .denied
+                    self?.notificationAuthDenied = true
                     if self?.notificationDeniedLogged != true {
                         self?.notificationDeniedLogged = true
                         shellLog("notifications denied for ZyDrive; menu results will be silent")
                     }
                 }
             }
+        }
+    }
+
+    // Refresh the denied flag for the menu row (the user
+    // may have flipped it in System Settings since the
+    // last notify). A change rebuilds the open menu in
+    // place with the last known status.
+    func refreshNotificationAuth() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let denied = settings.authorizationStatus == .denied
+                guard denied != self.notificationAuthDenied else { return }
+                self.notificationAuthDenied = denied
+                if self.trayMenu != nil {
+                    self.rebuildTrayMenu(status: self.lastMenuStatus,
+                                         placeholder: self.lastMenuStatus == nil
+                                            ? self.lastMenuPlaceholder : nil)
+                }
+            }
+        }
+    }
+
+    @objc func openNotificationSettings() {
+        // Notifications pane; the legacy preference URL
+        // redirects to the right pane on current macOS.
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -1175,20 +1370,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     // Menu action -> page: show the window and tell the
-    // frontend where to go (zydrive:menu-action). If the page
-    // has not loaded yet (core still starting), hold the route
-    // and deliver it from didFinish instead of dropping it.
+    // frontend where to go (zydrive:menu-action). Until
+    // the page reports its menu-action listener ready
+    // (core still starting, page reloading, React not yet
+    // mounted), routes queue here and flush on page-ready
+    // — posting earlier broadcast into a page with no
+    // listener and the click silently vanished (window
+    // came forward, no navigation). The core additionally
+    // queues menu-actions broadcast with no SSE
+    // subscriber, covering the reconnect-backoff gap.
     func sendMenuRoute(_ action: String, mountId: String? = nil, jobId: String? = nil) {
         var payload: [String: Any] = ["action": action]
         if let mountId = mountId { payload["mountId"] = mountId }
         if let jobId = jobId { payload["jobId"] = jobId }
         showWindow()
-        if pageLoaded {
+        if pageReadyForRoutes {
             postMenuRoute(payload)
         } else {
-            pendingMenuRoute = payload
-            shellLog("menu route \(action) queued until page loads")
+            pendingMenuRoutes.append(payload)
+            if pendingMenuRoutes.count > 8 {
+                pendingMenuRoutes.removeFirst(pendingMenuRoutes.count - 8)
+            }
+            shellLog("menu route \(action) queued until page ready")
         }
+    }
+
+    func flushPendingMenuRoutes() {
+        guard pageReadyForRoutes, !pendingMenuRoutes.isEmpty else { return }
+        let queued = pendingMenuRoutes
+        pendingMenuRoutes = []
+        for payload in queued { postMenuRoute(payload) }
+        shellLog("flushed \(queued.count) queued menu route(s)")
     }
 
     func postMenuRoute(_ payload: [String: Any]) {
@@ -1218,6 +1430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     // routes) stay usable.
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === trayMenu else { return }
+        refreshNotificationAuth()
         rebuildTrayMenu(status: nil, placeholder: "正在获取状态…")
         // One menu fetch at a time: reopening while the last
         // fetch is still out reuses it (its completion rebuilds
@@ -1290,6 +1503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     func rebuildTrayMenu(status: [String: Any]?, placeholder: String?) {
         let menu = trayMenu!
+        lastMenuPlaceholder = placeholder
         menu.removeAllItems()
         let mounts = menuDicts(status?["mounts"])
         let expired = menuDicts(status?["expiredMounts"])
@@ -1360,15 +1574,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         menu.addItem(.separator())
 
+        // Silent-failure warnings, in the menu itself (not
+        // just the log): notifications denied means every
+        // menu result below would vanish without a trace;
+        // a failed hot-key registration means ⌃⌥U does
+        // nothing system-wide. Both say so where the user
+        // is looking.
+        if notificationAuthDenied {
+            let item = trayItem(menu, "通知已被系统关闭，菜单结果不会弹出（点这里打开系统设置）",
+                                action: #selector(openNotificationSettings))
+            item.toolTip = "在系统设置 → 通知 → ZyDrive 里打开通知后，上传/同步等菜单结果才会弹出"
+        }
+        if !hotKeyRegistered {
+            _ = trayItem(menu, "⌃⌥U 快捷键没注册成功（可能被其他应用占用），可从下面菜单上传",
+                         enabled: false)
+        }
+
         // Image host: clipboard / pick / recent links. The
         // first two re-fetch status when clicked, so they stay
-        // enabled even in the placeholder/failure menu.
-        _ = trayItem(menu, "从剪贴板上传图片到图床",
+        // enabled even in the placeholder/failure menu —
+        // unless an upload is already in flight, when both
+        // disable so a double-press cannot upload twice.
+        _ = trayItem(menu, imageHostUploadInFlight
+                        ? "正在上传图片到图床…"
+                        : "从剪贴板上传图片到图床",
                      action: #selector(uploadClipboardImage),
                      key: hotKeyRegistered ? "u" : "",
-                     modifiers: [.control, .option])
+                     modifiers: [.control, .option],
+                     enabled: !imageHostUploadInFlight)
         _ = trayItem(menu, "选择图片上传到图床…",
-                     action: #selector(chooseImagesToImageHost))
+                     action: #selector(chooseImagesToImageHost),
+                     enabled: !imageHostUploadInFlight)
         let recentMenu = traySubmenu(menu, "复制最近一张图的链接")
         let recents = menuDicts(status?["recentImages"])
         if status == nil {
@@ -1403,25 +1639,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             for m in mounts {
                 let name = menuStr(m["name"])
                 let isExpired = menuBool(m["authExpired"])
+                let mountId = menuStr(m["id"])
+                if menuBool(m["loading"]) {
+                    // Still loading at startup: listed as a
+                    // placeholder, not dropped and not
+                    // clickable into a half-built provider.
+                    _ = trayItem(uploadMenu, menuShort(name) + "（正在加载）",
+                                 enabled: false)
+                    continue
+                }
                 // Expired drives stay clickable: the click
                 // explains itself in a notification instead of
-                // a dead grey row (preview behaviour).
+                // a dead grey row (preview behaviour). A drive
+                // whose upload is already being queued
+                // disables until that finishes.
+                let busy = uploadFilesInFlight.contains(mountId)
                 let item = trayItem(
                     uploadMenu,
-                    menuShort(name) + (isExpired ? "（授权已过期）" : ""),
+                    menuShort(name) + (isExpired ? "（授权已过期）"
+                                       : busy ? "（正在加入队列…）" : ""),
                     action: #selector(uploadFilesToMount),
-                    represented: ["mountId": menuStr(m["id"]), "name": name,
+                    enabled: !busy,
+                    represented: ["mountId": mountId, "name": name,
                                   "authExpired": isExpired])
                 item.toolTip = name
             }
         }
         menu.addItem(.separator())
 
-        // Finder mounts (fpEnabled only, ✓ = mounted).
+        // Finder mounts (fpListed = a domain row exists in
+        // any non-off state, ✓ = mounted right now).
+        // Keying off fpEnabled (the Settings switch) hid
+        // exactly the error / daemon_offline drives the
+        // status header was reporting; fpListed keeps them
+        // listed with their state. fpEnabled remains the
+        // fallback for an older core without fpListed.
         let finderMenu = traySubmenu(menu, "在 Finder 中打开")
-        let fpMounts = mounts.filter { menuBool($0["fpEnabled"]) }
+        let fpMounts = mounts.filter {
+            menuBool($0["fpListed"]) || menuBool($0["fpEnabled"])
+        }
+        let loadingMounts = mounts.filter { menuBool($0["loading"]) }
         if status == nil {
             _ = trayItem(finderMenu, placeholder ?? "状态获取失败，稍后再试", enabled: false)
+        } else if fpMounts.isEmpty && !loadingMounts.isEmpty {
+            // Drives still loading: mount state is not
+            // known yet — a placeholder, not 还没有开启挂载.
+            _ = trayItem(finderMenu, "网盘正在加载，挂载状态稍后确认", enabled: false)
         } else if fpMounts.isEmpty {
             _ = trayItem(finderMenu, "还没有开启挂载", enabled: false)
         } else {
@@ -1451,14 +1714,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 }
                 let suffix = notes.isEmpty
                     ? "" : "（" + notes.joined(separator: " · ") + "）"
+                let mountId = menuStr(m["id"])
                 let item = trayItem(
                     finderMenu, menuShort(name) + suffix,
                     action: #selector(revealMountInFinder),
-                    represented: ["mountId": menuStr(m["id"]), "name": name,
-                                  "authExpired": isExpired],
+                    enabled: !revealInFlight.contains(mountId),
+                    represented: ["mountId": mountId, "name": name,
+                                  "authExpired": isExpired,
+                                  "fpState": fpState,
+                                  "loading": menuBool(m["loading"])],
                     state: (fpState == "on" || fpState == "on_readonly")
                         ? .on : .off)
                 item.toolTip = name
+            }
+            // Loading drives with no domain row yet are not
+            // listed above; say they exist instead of
+            // letting the submenu look complete.
+            let unlistedLoading = loadingMounts.filter {
+                !menuBool($0["fpListed"]) && !menuBool($0["fpEnabled"])
+            }
+            if !unlistedLoading.isEmpty {
+                _ = trayItem(finderMenu,
+                             "另有 \(unlistedLoading.count) 个网盘正在加载",
+                             enabled: false)
             }
         }
         finderMenu.addItem(.separator())
@@ -1530,11 +1808,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 // only unpaused, non-waiting runs can be
                 // newly paused.
                 _ = trayItem(syncMenu,
-                             pausableJobs > 0
+                             pauseAllInFlight
+                                ? "正在暂停全部任务…"
+                                : pausableJobs > 0
                                 ? "暂停全部任务（\(pausableJobs) 个）"
                                 : "暂停全部任务（已全部暂停）",
                              action: #selector(pauseAllJobs),
-                             enabled: pausableJobs > 0)
+                             enabled: pausableJobs > 0 && !pauseAllInFlight)
             }
             let runningIds = Set(runningJobs.map { menuStr($0["id"]) })
             let restJobs = jobs.filter {
@@ -1589,11 +1869,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                         note = "还没运行过"
                     }
                 }
-                let item = trayItem(syncMenu, "\(menuShort(name))  \(note)",
+                let jobId = menuStr(job["id"])
+                let starting = runJobInFlight.contains(jobId)
+                let item = trayItem(syncMenu,
+                                    starting ? "\(menuShort(name))  正在启动…"
+                                             : "\(menuShort(name))  \(note)",
                                     action: #selector(runJobFromMenu),
-                                    represented: ["jobId": menuStr(job["id"]),
+                                    enabled: !starting,
+                                    represented: ["jobId": jobId,
                                                   "name": name])
-                item.toolTip = (state == "failed" || phase == "failed")
+                item.toolTip = starting
+                    ? "\(name)（正在启动）"
+                    : (state == "failed" || phase == "failed")
                     ? "\(name)（上次失败，点击立即重试）"
                     : "\(name)（点击立即运行）"
             }
@@ -1629,7 +1916,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         _ = trayItem(menu, "显示主窗口", action: #selector(showWindow))
         trayRoute(menu, "设置…", "settings")
-        _ = trayItem(menu, "检查更新…", action: #selector(checkUpdateFromMenu))
+        _ = trayItem(menu, updateCheckInFlight ? "正在检查更新…" : "检查更新…",
+                     action: #selector(checkUpdateFromMenu),
+                     enabled: !updateCheckInFlight)
         _ = trayItem(menu, "打开日志文件夹", action: #selector(openLogs))
         menu.addItem(.separator())
         _ = trayItem(menu, "退出 ZyDrive", action: #selector(quit))
@@ -1659,7 +1948,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 shellLog("menu-image-host fetch failed: "
                     + (out.map { menuStr($0["error"]) } ?? "core unreachable"))
                 self.notify("连不上 ZyDrive 核心",
-                            "图片没上传，打开主窗口看看核心是否正常", sound: true)
+                            "图片没上传，打开主窗口看看核心是否正常", sound: true,
+                            kind: .core, id: "core-unreachable")
                 completion(nil)
                 return
             }
@@ -1674,28 +1964,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 // supported drive at all. An older core
                 // without status falls back to mountId.
                 switch menuStr(out["status"]) {
+                case "expired":
+                    // Target drive's auth expired: name it
+                    // and go straight to re-auth instead of
+                    // uploading into a dead token.
+                    let expiredName = menuStr(out["mountName"])
+                    self.notify(expiredName.isEmpty
+                                    ? "图床目标盘的授权已过期"
+                                    : "「\(expiredName)」的授权已过期",
+                                "图片没上传，也没有自动换到其他盘。重新授权后再试，或在图床页换一个网盘。",
+                                sound: true,
+                                kind: .auth, id: "auth-\(mountId)")
+                    if mountId.isEmpty {
+                        self.sendMenuRoute("imagehost")
+                    } else {
+                        self.sendMenuRoute("reauth", mountId: mountId)
+                    }
                 case "pending":
                     self.notify("网盘还在加载",
-                                "图床目标盘还没加载完，图片没上传。等几秒再试一次。")
+                                "图床目标盘还没加载完，图片没上传。等几秒再试一次。",
+                                kind: .imageHost, id: "image-host-target")
                 case "missing":
                     self.notify("图床目标盘已不在",
                                 "之前选的网盘可能已删除或不再支持图床，图片没上传，"
                                     + "也没有自动换到其他盘。请在图床页重新选择。",
-                                sound: true)
+                                sound: true,
+                                kind: .imageHost, id: "image-host-target")
                     self.sendMenuRoute("imagehost")
                 case "none":
                     self.notify("还没有支持图床的网盘",
-                                "先添加一个 OneDrive 或 S3/R2 网盘，之后就能一键上传")
+                                "先添加一个 OneDrive 或 S3/R2 网盘，之后就能一键上传",
+                                kind: .imageHost, id: "image-host-target")
                     self.sendMenuRoute("imagehost")
                 default:
                     if mountId.isEmpty {
                         self.notify("图床还没设置好",
-                                    "在图床页选一个网盘和文件夹，之后就能一键上传")
+                                    "在图床页选一个网盘和文件夹，之后就能一键上传",
+                                    kind: .imageHost, id: "image-host-target")
                     } else {
                         self.notify("图床目标盘已不在",
                                     "之前选的网盘可能已删除或不再支持图床，图片没上传，"
                                         + "也没有自动换到其他盘。请在图床页重新选择。",
-                                    sound: true)
+                                    sound: true,
+                                    kind: .imageHost, id: "image-host-target")
                     }
                     self.sendMenuRoute("imagehost")
                 }
@@ -1720,9 +2031,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func uploadOneImage(mountId: String, folder: String, name: String,
                                 data: Data,
                                 completion: @escaping (String?, String?) -> Void) {
-        core.rpc("DesktopService.ImageHostUpload",
-                 args: [mountId, folder, name, data.base64EncodedString(), 0],
-                 timeout: 300) { result, error in
+        // Last size gate before encoding (callers pre-check
+        // earlier, before reading): over the cap must read
+        // as 太大了 with the limit, never as a transport
+        // failure. Base64 of a near-cap image is ~67 MB of
+        // string work — off the main queue so the shell
+        // does not beachball.
+        guard data.count <= imageHostMaxBytes else {
+            completion(nil, imageHostTooBigText(data.count))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let encoded = data.base64EncodedString()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.core.rpc("DesktopService.ImageHostUpload",
+                              args: [mountId, folder, name, encoded, 0],
+                              timeout: 300) { result, error in
             if let error = error { completion(nil, error); return }
             let dict = result as? [String: Any] ?? [:]
             let markdown = menuStr(dict["markdown"])
@@ -1734,6 +2059,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
             let hostedName = menuStr(dict["name"]).isEmpty ? name : menuStr(dict["name"])
             completion(menuMarkdown(name: hostedName, url: url), nil)
+                }
+            }
         }
     }
 
@@ -1742,104 +2069,248 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    // Clipboard image (PNG first, TIFF converted, NSImage as
-    // the catch-all) -> PNG data.
-    private func clipboardPNGData() -> Data? {
+    // Copy a finished upload's Markdown only if the
+    // clipboard is still what it was when the upload
+    // started: the user may have copied something else
+    // mid-upload, and silently overwriting that is worse
+    // than not copying. Returns whether it copied; the
+    // caller tells the user where the link lives instead
+    // (this notification + 图床记录).
+    private func copyMarkdownIfClipboardUnchanged(_ markdown: String,
+                                                  sinceChangeCount: Int) -> Bool {
+        guard NSPasteboard.general.changeCount == sinceChangeCount else {
+            return false
+        }
+        copyToPasteboard(markdown)
+        return true
+    }
+
+    // Clipboard image -> PNG data, completion on main.
+    // PNG passes through (size-checked before anything
+    // else); TIFF conversion runs off the main queue so a
+    // huge screenshot does not beachball the shell, and
+    // the converted size is checked before upload. The
+    // changeCount is captured with the read so the caller
+    // can tell whether the user copied something newer
+    // while the upload ran.
+    private func clipboardPNGData(
+        _ completion: @escaping (Data?, Int, String?) -> Void) {
         let pb = NSPasteboard.general
-        if let png = pb.data(forType: .png), !png.isEmpty { return png }
-        if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            return png
+        let changeCount = pb.changeCount
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            if png.count > imageHostMaxBytes {
+                completion(nil, changeCount, imageHostTooBigText(png.count))
+            } else {
+                completion(png, changeCount, nil)
+            }
+            return
         }
-        if let image = NSImage(pasteboard: pb),
-           let tiff = image.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            return png
+        guard let tiff = pb.data(forType: .tiff) else {
+            // Rare catch-all (no PNG/TIFF flavor): NSImage
+            // is not documented thread-safe, so this path
+            // stays on main as before; the common
+            // screenshot flavors convert off-main below.
+            if let image = NSImage(pasteboard: pb),
+               let repData = image.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: repData),
+               let png = rep.representation(using: .png, properties: [:]),
+               !png.isEmpty {
+                if png.count > imageHostMaxBytes {
+                    completion(nil, changeCount, imageHostTooBigText(png.count))
+                } else {
+                    completion(png, changeCount, nil)
+                }
+            } else {
+                completion(nil, changeCount, nil)
+            }
+            return
         }
-        return nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            var png: Data?
+            if let rep = NSBitmapImageRep(data: tiff) {
+                png = rep.representation(using: .png, properties: [:])
+            }
+            DispatchQueue.main.async {
+                guard let png = png, !png.isEmpty else {
+                    completion(nil, changeCount, nil)
+                    return
+                }
+                if png.count > imageHostMaxBytes {
+                    completion(nil, changeCount, imageHostTooBigText(png.count))
+                } else {
+                    completion(png, changeCount, nil)
+                }
+            }
+        }
     }
 
     @objc func uploadClipboardImage() {
-        guard let data = clipboardPNGData() else {
-            notify("剪贴板里没有图片", "先截图或复制一张图片，再点这里上传")
+        // In-flight guard first: ⌃⌥U连按 used to upload the
+        // same clipboard repeatedly (same-second same-name
+        // on the cloud). The menu item disables meanwhile;
+        // the hot key lands here and is told, not queued.
+        guard !imageHostUploadInFlight else {
+            notify("图片正在上传", "上一张还没传完，传好后 Markdown 链接会自动复制",
+                   kind: .imageHost, id: "image-host-upload")
             return
         }
-        imageHostTarget { [weak self] target in
-            guard let self = self, let target = target else { return }
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "en_US_POSIX")
-            f.dateFormat = "yyyy-MM-dd HH.mm.ss"
-            let name = "截图 \(f.string(from: Date())).png"
-            self.notify("正在上传剪贴板图片到图床…",
-                        "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
-            self.uploadOneImage(mountId: target.mountId, folder: target.folder,
-                                name: name, data: data) { [weak self] markdown, error in
-                guard let self = self else { return }
-                if let markdown = markdown {
-                    self.copyToPasteboard(markdown)
-                    self.notify("图片已上传，Markdown 链接已复制", markdown, sound: true)
+        imageHostUploadInFlight = true
+        clipboardPNGData { [weak self] data, changeCount, sizeError in
+            guard let self = self else { return }
+            guard let data = data else {
+                self.imageHostUploadInFlight = false
+                if let sizeError = sizeError {
+                    self.notify("图片没传上去", sizeError, sound: true,
+                                kind: .imageHost, id: "image-host-upload")
                 } else {
-                    self.notify("图片上传失败", error ?? "请稍后再试", sound: true)
+                    self.notify("剪贴板里没有图片", "先截图或复制一张图片，再点这里上传",
+                                kind: .imageHost, id: "image-host-hint")
+                }
+                return
+            }
+            self.imageHostTarget { [weak self] target in
+                guard let self = self else { return }
+                guard let target = target else {
+                    self.imageHostUploadInFlight = false
+                    return
+                }
+                let f = DateFormatter()
+                f.locale = Locale(identifier: "en_US_POSIX")
+                f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+                let name = "截图 \(f.string(from: Date())).png"
+                self.notify("正在上传剪贴板图片到图床…",
+                            "传好后 Markdown 链接会自动复制",
+                            kind: .imageHost, id: "image-host-upload",
+                            subtitle: "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
+                self.uploadOneImage(mountId: target.mountId, folder: target.folder,
+                                    name: name, data: data) { [weak self] markdown, error in
+                    guard let self = self else { return }
+                    self.imageHostUploadInFlight = false
+                    if let markdown = markdown {
+                        if self.copyMarkdownIfClipboardUnchanged(
+                            markdown, sinceChangeCount: changeCount) {
+                            self.notify("图片已上传，Markdown 链接已复制", markdown, sound: true,
+                                        kind: .imageHost, id: "image-host-upload",
+                                        subtitle: "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
+                        } else {
+                            self.notify("图片已上传，链接没覆盖剪贴板",
+                                        "上传期间你复制了新内容，剪贴板保持原样。Markdown 链接：\(markdown)（也可在图床记录里复制）",
+                                        sound: true,
+                                        kind: .imageHost, id: "image-host-upload",
+                                        subtitle: "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
+                        }
+                    } else {
+                        self.notify("图片没传上去", error ?? "请稍后再试", sound: true,
+                                    kind: .imageHost, id: "image-host-upload",
+                                    subtitle: "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
+                    }
                 }
             }
         }
     }
 
     @objc func chooseImagesToImageHost() {
+        guard !imageHostUploadInFlight else {
+            notify("图片正在上传", "上一批还没传完，传好后再选新的",
+                   kind: .imageHost, id: "image-host-upload")
+            return
+        }
+        imageHostUploadInFlight = true
         imageHostTarget { [weak self] target in
-            guard let self = self, let target = target else { return }
+            guard let self = self else { return }
+            guard let target = target else {
+                self.imageHostUploadInFlight = false
+                return
+            }
             let panel = NSOpenPanel()
             panel.canChooseFiles = true
             panel.canChooseDirectories = false
             panel.allowsMultipleSelection = true
             panel.allowedContentTypes = [.image]
             panel.prompt = "上传"
-            panel.message = "选择要上传到图床的图片（可多选），目标："
+            panel.message = "选择要上传到图床的图片（可多选，单张不超过 50 MB），目标："
                 + self.imageHostTargetText(target.mountName, target.folder)
             NSApp.activate(ignoringOtherApps: true)
             panel.begin { [weak self] response in
-                guard let self = self, response == .OK, !panel.urls.isEmpty else { return }
+                guard let self = self else { return }
+                guard response == .OK, !panel.urls.isEmpty else {
+                    self.imageHostUploadInFlight = false
+                    return
+                }
                 self.uploadChosenImages(panel.urls, target: target)
             }
         }
     }
 
     // Sequential uploads (order kept, cloud not hammered);
-    // file reads happen off the main queue so a huge TIFF
-    // does not freeze the shell. All-success copies the last
-    // Markdown; partial success copies the last good one and
-    // names what failed.
+    // each file's size is stat-checked before it is read,
+    // and reads happen off the main queue, so an oversize
+    // pick is refused by name without being read whole.
+    // All-success copies the last Markdown (unless the
+    // clipboard changed meanwhile); partial success copies
+    // the last good one and names what failed. Clears
+    // imageHostUploadInFlight when the batch ends.
     private func uploadChosenImages(
         _ urls: [URL],
         target: (mountId: String, mountName: String, folder: String)) {
+        let changeCount = NSPasteboard.general.changeCount
         notify("正在上传 \(urls.count) 张图片到图床…",
-               "目标：\(imageHostTargetText(target.mountName, target.folder))")
+               urls.count == 1 ? "传好后 Markdown 链接会自动复制"
+                   : "传好后最后一张的 Markdown 链接会自动复制",
+               kind: .imageHost, id: "image-host-upload",
+               subtitle: "目标：\(imageHostTargetText(target.mountName, target.folder))")
         var successes: [String] = []
         var failures: [String] = []
         func step(_ index: Int) {
             if index >= urls.count {
+                self.imageHostUploadInFlight = false
+                let copied = successes.last.map {
+                    self.copyMarkdownIfClipboardUnchanged($0, sinceChangeCount: changeCount)
+                } ?? false
                 if failures.isEmpty, let last = successes.last {
-                    self.copyToPasteboard(last)
-                    self.notify("图片已上传，Markdown 链接已复制",
-                                urls.count == 1 ? last
-                                    : "共 \(urls.count) 张，最后一张的链接已复制：\(last)",
-                                sound: true)
+                    if copied {
+                        self.notify("图片已上传，Markdown 链接已复制",
+                                    urls.count == 1 ? last
+                                        : "共 \(urls.count) 张，最后一张的链接已复制：\(last)",
+                                    sound: true,
+                                    kind: .imageHost, id: "image-host-upload",
+                                    subtitle: "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
+                    } else {
+                        self.notify("图片已上传，链接没覆盖剪贴板",
+                                    "上传期间你复制了新内容，剪贴板保持原样。最后一张的 Markdown 链接：\(last)（也可在图床记录里复制）",
+                                    sound: true,
+                                    kind: .imageHost, id: "image-host-upload",
+                                    subtitle: "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
+                    }
                 } else {
-                    if let last = successes.last { self.copyToPasteboard(last) }
                     var body = failures.prefix(3).joined(separator: "\n")
                     if failures.count > 3 { body += "\n等 \(failures.count) 张没传上去" }
                     if !successes.isEmpty {
-                        body += "\n已传好的 \(successes.count) 张里，最后一张的链接已复制"
+                        body += copied
+                            ? "\n已传好的 \(successes.count) 张里，最后一张的链接已复制"
+                            : "\n已传好的 \(successes.count) 张链接在图床记录里（剪贴板已被新内容占用，没覆盖）"
                     }
-                    self.notify("有 \(failures.count) 张图片没传上去", body, sound: true)
+                    self.notify("有 \(failures.count) 张图片没传上去", body, sound: true,
+                                kind: .imageHost, id: "image-host-upload",
+                                subtitle: "目标：\(self.imageHostTargetText(target.mountName, target.folder))")
                 }
                 return
             }
             let url = urls[index]
             let name = url.lastPathComponent
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                // Stat before read: an oversize file is
+                // refused from its metadata, never read
+                // whole just to be rejected.
+                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                let size = (attrs?[.size] as? NSNumber)?.intValue
+                if let size = size, size > imageHostMaxBytes {
+                    DispatchQueue.main.async {
+                        failures.append("\(name)：\(imageHostTooBigText(size))")
+                        step(index + 1)
+                    }
+                    return
+                }
                 let data = try? Data(contentsOf: url)
                 DispatchQueue.main.async {
                     guard let self = self else { return }
@@ -1869,7 +2340,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let markdown = menuStr(info["markdown"])
         guard !markdown.isEmpty else { return }
         copyToPasteboard(markdown)
-        notify("Markdown 链接已复制", markdown)
+        notify("Markdown 链接已复制", markdown,
+               kind: .imageHost, id: "image-host-copy")
     }
 
     @objc func uploadFilesToMount(_ sender: NSMenuItem) {
@@ -1878,9 +2350,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let name = menuStr(info["name"])
         if menuBool(info["authExpired"]) {
             notify("「\(name)」的授权已过期",
-                   "重新授权后再上传，点菜单顶部状态区可直达", sound: true)
+                   "重新授权后再上传，点菜单顶部状态区可直达", sound: true,
+                   kind: .auth, id: "auth-\(mountId)")
             return
         }
+        guard !uploadFilesInFlight.contains(mountId) else {
+            notify("正在加入「\(name)」的上传队列", "上一批还没处理完，稍等一下",
+                   kind: .upload, id: "upload-\(mountId)")
+            return
+        }
+        uploadFilesInFlight.insert(mountId)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true // UploadFiles walks folders recursively
@@ -1889,47 +2368,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         panel.message = "选择要上传到「\(name)」根目录的文件（可多选）"
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] response in
-            guard let self = self, response == .OK, !panel.urls.isEmpty else { return }
+            guard let self = self else { return }
+            guard response == .OK, !panel.urls.isEmpty else {
+                self.uploadFilesInFlight.remove(mountId)
+                return
+            }
             let paths = panel.urls.map { $0.path }
+            // Immediate feedback: walking a big folder tree
+            // can take a while before the result lands.
+            self.notify("正在加入「\(name)」的上传队列…",
+                        "正在检查选中的文件，好了会通知你",
+                        kind: .upload, id: "upload-\(mountId)")
             self.core.rpc("DesktopService.UploadFiles",
                           args: [mountId, "", paths], timeout: 180) { [weak self] result, error in
                 guard let self = self else { return }
+                self.uploadFilesInFlight.remove(mountId)
                 if let error = error {
-                    self.notify("没能加入上传队列", error, sound: true)
+                    self.notify("没能加入「\(name)」的上传队列",
+                                menuHumanError(error, fallback: "打开主窗口看看原因后重试"),
+                                sound: true,
+                                kind: .upload, id: "upload-\(mountId)")
                     return
                 }
                 let dict = result as? [String: Any] ?? [:]
                 let queued = (dict["transfers"] as? [Any])?.count ?? 0
                 let skipped = menuDicts(dict["skipped"])
                 let excluded = menuInt(dict["excluded"])
+                // Skipped rows carry full local paths from
+                // the core; notifications show the file
+                // name only — a home-directory path is
+                // nobody's business in a banner, and the
+                // reason already says what happened.
+                func skippedLine(_ row: [String: Any]) -> String {
+                    let base = (menuStr(row["path"]) as NSString).lastPathComponent
+                    let reason = menuStr(row["reason"])
+                    return reason.isEmpty ? base : "\(base)：\(reason)"
+                }
+                // Excluded = the default exclude rules
+                // (.DS_Store / *.log / *.tmp / .git/ …):
+                // name the rules, not just "系统文件" — a
+                // user's own .log/.tmp being refused needs
+                // its reason, especially when nothing at
+                // all queued.
+                let excludedLine = "有 \(excluded) 个文件被默认排除规则挡下没传"
+                    + "（.DS_Store、*.log、*.tmp、.git/ 等临时/系统文件）"
                 if queued == 0 {
-                    var body = skipped.first.map {
-                        "\(menuStr($0["path"]))：\(menuStr($0["reason"]))"
-                    } ?? "选中的文件没有加入队列"
-                    if skipped.count > 1 { body += "\n等 \(skipped.count) 个文件被跳过" }
-                    self.notify("没有文件加入上传队列", body, sound: true)
+                    var lines: [String] = []
+                    if excluded > 0 { lines.append(excludedLine) }
+                    if let first = skipped.first {
+                        lines.append(skippedLine(first))
+                        if skipped.count > 1 {
+                            lines.append("等 \(skipped.count) 个文件被跳过")
+                        }
+                    }
+                    if lines.isEmpty { lines.append("选中的文件没有加入队列") }
+                    self.notify("没有文件加入「\(name)」的上传队列",
+                                lines.joined(separator: "\n"), sound: true,
+                                kind: .upload, id: "upload-\(mountId)")
                     return
                 }
-                var body = "\(queued) 个文件将上传到「\(name)」根目录，进度在主窗口右下角看"
-                if !skipped.isEmpty { body += "\n有 \(skipped.count) 个文件被跳过" }
-                if excluded > 0 { body += "\n另有 \(excluded) 个系统文件（如 .DS_Store）没传" }
-                self.notify("已加入上传队列", body, sound: true)
+                var body = "\(queued) 个文件将传到根目录，进度在主窗口右下角看"
+                if !skipped.isEmpty {
+                    body += "\n有 \(skipped.count) 个文件被跳过"
+                    if let first = skipped.first {
+                        body += "（如 \(skippedLine(first))）"
+                    }
+                }
+                if excluded > 0 { body += "\n" + excludedLine }
+                self.notify("已加入「\(name)」上传队列", body, sound: true,
+                            kind: .upload, id: "upload-\(mountId)")
             }
         }
     }
 
     @objc func revealMountInFinder(_ sender: NSMenuItem) {
         let info = sender.representedObject as? [String: Any] ?? [:]
+        let mountId = menuStr(info["mountId"])
         let name = menuStr(info["name"])
         if menuBool(info["authExpired"]) {
             notify("「\(name)」的授权已过期",
-                   "点菜单顶部状态区重新授权后，再在 Finder 中打开", sound: true)
+                   "点菜单顶部状态区重新授权后，再在 Finder 中打开", sound: true,
+                   kind: .auth, id: "auth-\(mountId)")
             return
         }
+        // Only a drive actually mounted (on / on_readonly)
+        // goes to the reveal RPC. Every other state explains
+        // itself here instead: the RPC's fallback opens the
+        // CloudStorage parent folder, which for a
+        // not-yet-enabled drive silently showed a folder of
+        // other drives with no word about this one.
+        switch menuStr(info["fpState"]) {
+        case "on", "on_readonly":
+            break
+        case "system_disabled":
+            notify("「\(name)」还没在 Finder 中启用",
+                   "在 Finder 边栏「位置」里点这个网盘，按提示点「启用」后就能打开；已打开挂载管理页",
+                   sound: true, kind: .finder, id: "finder-\(mountId)")
+            sendMenuRoute("settings-mount")
+            return
+        case "loading":
+            notify("「\(name)」还在加载",
+                   "网盘加载完后就能在 Finder 中打开，稍等几秒再试",
+                   kind: .finder, id: "finder-\(mountId)")
+            return
+        case "enabling":
+            notify("「\(name)」正在开启挂载",
+                   "开启完成后就能在 Finder 中打开，稍等一下再试",
+                   kind: .finder, id: "finder-\(mountId)")
+            return
+        case "daemon_offline":
+            notify("「\(name)」的挂载后台没运行",
+                   "打开 ZyDrive 主窗口看看挂载状态；已打开挂载管理页",
+                   sound: true, kind: .finder, id: "finder-\(mountId)")
+            sendMenuRoute("settings-mount")
+            return
+        case "error":
+            notify("「\(name)」挂载异常",
+                   "在挂载管理页看失败原因，重新开启挂载后再试；已打开挂载管理页",
+                   sound: true, kind: .finder, id: "finder-\(mountId)")
+            sendMenuRoute("settings-mount")
+            return
+        case "off":
+            notify("「\(name)」还没开启挂载",
+                   "在挂载管理页开启后，就能在 Finder 中打开；已打开挂载管理页",
+                   kind: .finder, id: "finder-\(mountId)")
+            sendMenuRoute("settings-mount")
+            return
+        default:
+            notify("「\(name)」挂载状态未知",
+                   "系统没确认挂载状态，打开挂载管理页看看；已打开挂载管理页",
+                   sound: true, kind: .finder, id: "finder-\(mountId)")
+            sendMenuRoute("settings-mount")
+            return
+        }
+        guard !revealInFlight.contains(mountId) else { return }
+        revealInFlight.insert(mountId)
         core.rpc("DesktopService.RevealFPDomainInFinder",
-                 args: [menuStr(info["mountId"])], timeout: 30) { [weak self] _, error in
+                 args: [mountId], timeout: 30) { [weak self] _, error in
+            self?.revealInFlight.remove(mountId)
             if let error = error {
-                self?.notify("没能在 Finder 中打开「\(name)」", error, sound: true)
+                self?.notify("没能在 Finder 中打开「\(name)」",
+                             menuHumanError(error, fallback: "打开挂载管理页看看挂载状态"),
+                             sound: true,
+                             kind: .finder, id: "finder-\(mountId)")
             }
         }
     }
@@ -1937,32 +2518,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     @objc func runJobFromMenu(_ sender: NSMenuItem) {
         let info = sender.representedObject as? [String: Any] ?? [:]
         let name = menuStr(info["name"])
+        let jobId = menuStr(info["jobId"])
+        // Immediate feedback + anti-double-click: starting
+        // an Agent job can take seconds, and silence until
+        // the result invited repeat clicks.
+        guard !runJobInFlight.contains(jobId) else {
+            notify("「\(name)」正在启动", "上一点击还在处理，稍等一下",
+                   kind: .sync, id: "sync-job-\(jobId)")
+            return
+        }
+        runJobInFlight.insert(jobId)
+        notify("正在启动「\(name)」…", "好了会通知你，进度在菜单「同步任务」里看",
+               kind: .sync, id: "sync-job-\(jobId)")
         core.api("POST", "/api/menu-action",
-                 body: ["action": "run-job", "jobId": menuStr(info["jobId"])],
+                 body: ["action": "run-job", "jobId": jobId],
                  timeout: 30) { [weak self] out in
             guard let self = self else { return }
+            self.runJobInFlight.remove(jobId)
             if let out = out, menuBool(out["ok"]) {
-                self.notify("已开始运行「\(name)」", "进度在菜单「同步任务」里看")
+                self.notify("已开始运行「\(name)」", "进度在菜单「同步任务」里看",
+                            kind: .sync, id: "sync-job-\(jobId)")
             } else {
                 let raw = menuStr(out?["error"])
                 shellLog("menu-action run-job failed: \(raw.isEmpty ? "core unreachable" : raw)")
                 self.notify("没能开始运行「\(name)」",
                             menuHumanError(raw, fallback: out == nil
-                                ? "核心没响应，打开主窗口看看"
+                                ? "没能确认是否已启动（可能只是慢），打开同步任务页看看"
                                 : "打开主窗口同步任务页看看原因"),
-                            sound: true)
+                            sound: true,
+                            kind: .sync, id: "sync-job-\(jobId)")
             }
         }
     }
 
     @objc func pauseAllJobs() {
+        guard !pauseAllInFlight else {
+            notify("正在暂停全部任务", "上一点击还在处理，好了会通知你",
+                   kind: .sync, id: "sync-pause-all")
+            return
+        }
+        pauseAllInFlight = true
+        notify("正在暂停全部任务…", "好了会通知你",
+               kind: .sync, id: "sync-pause-all")
+        // The core pauses in parallel, bounded by one
+        // Agent round-trip; 30s is headroom, and a timeout
+        // here means unconfirmed — not "core dead", since
+        // the core may still finish pausing after we give
+        // up waiting.
         core.api("POST", "/api/menu-action",
                  body: ["action": "pause-all"], timeout: 30) { [weak self] out in
             guard let self = self else { return }
+            self.pauseAllInFlight = false
             guard let out = out else {
-                shellLog("menu-action pause-all failed: core unreachable")
-                self.notify("没能暂停同步任务",
-                            "核心没响应，打开主窗口看看", sound: true)
+                shellLog("menu-action pause-all failed: core unreachable or timed out")
+                self.notify("没能确认是否已暂停",
+                            "等太久没等到结果，任务可能已经暂停了。打开同步任务页确认一下",
+                            sound: true,
+                            kind: .sync, id: "sync-pause-all")
                 return
             }
             let paused = max(menuInt(out["paused"]), 0)
@@ -1978,10 +2590,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if menuBool(out["ok"]), unknown == 0, raw.isEmpty {
                 if paused > 0 {
                     self.notify("已暂停 \(paused) 个同步任务",
-                                "在主窗口同步任务页恢复")
+                                "在主窗口同步任务页恢复",
+                                kind: .sync, id: "sync-pause-all")
                 } else {
                     self.notify("没有新暂停的同步任务",
-                                "可能已经暂停或没有任务在运行，在主窗口同步任务页确认")
+                                "可能已经暂停或没有任务在运行，在主窗口同步任务页确认",
+                                kind: .sync, id: "sync-pause-all")
                 }
             } else if unknown > 0 {
                 let title = paused > 0
@@ -1990,27 +2604,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 self.notify(title,
                             menuHumanError(raw, fallback:
                                 "连不上 Agent 的任务没能确认是否暂停，打开同步任务页看看"),
-                            sound: true)
+                            sound: true,
+                            kind: .sync, id: "sync-pause-all")
             } else if paused > 0 {
                 self.notify("已暂停 \(paused) 个，但有任务没暂停成功",
                             menuHumanError(raw, fallback:
                                 "打开主窗口同步任务页看看哪些还在运行"),
-                            sound: true)
+                            sound: true,
+                            kind: .sync, id: "sync-pause-all")
             } else {
                 self.notify("没能暂停同步任务",
                             menuHumanError(raw, fallback:
                                 "打开主窗口同步任务页看看原因"),
-                            sound: true)
+                            sound: true,
+                            kind: .sync, id: "sync-pause-all")
             }
         }
     }
 
     @objc func checkUpdateFromMenu() {
+        guard !updateCheckInFlight else {
+            notify("正在检查更新", "上一点击还在处理，好了会通知你",
+                   kind: .update, id: "update-check")
+            return
+        }
+        updateCheckInFlight = true
+        notify("正在检查更新…", "好了会通知你",
+               kind: .update, id: "update-check")
         core.rpc("DesktopService.CheckDesktopUpdate", args: [],
                  timeout: 30) { [weak self] result, error in
             guard let self = self else { return }
+            self.updateCheckInFlight = false
             if let error = error {
-                self.notify("检查更新没成功", error, sound: true)
+                self.notify("检查更新没成功",
+                            menuHumanError(error, fallback: "没能连上更新服务，稍后再试"),
+                            sound: true,
+                            kind: .update, id: "update-check")
                 return
             }
             let dict = result as? [String: Any] ?? [:]
@@ -2020,16 +2649,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let current = versioned(menuStr(dict["currentVersion"]))
             let latest = versioned(menuStr(dict["latestVersion"]))
             if menuBool(dict["hasUpdate"]) {
-                self.notify("有新版本 \(latest)",
-                            "当前 \(current)，已打开设置页看更新", sound: true)
+                self.notify(latest.isEmpty ? "有新版本可用" : "有新版本 \(latest)",
+                            current.isEmpty ? "已打开设置页看更新"
+                                : "当前 \(current)，已打开设置页看更新",
+                            sound: true,
+                            kind: .update, id: "update-check")
                 self.sendMenuRoute("settings-about")
             } else if menuBool(dict["available"]) || !latest.isEmpty {
-                self.notify("已是最新版本", current.isEmpty ? "" : "当前 \(current)")
+                self.notify("已是最新版本",
+                            current.isEmpty ? "没有发现新版本"
+                                : "当前 \(current) 就是最新",
+                            kind: .update, id: "update-check")
             } else {
                 let message = menuStr(dict["message"])
                 self.notify("检查更新没成功",
                             message.isEmpty ? "暂无更新信息，稍后再试" : message,
-                            sound: true)
+                            sound: true,
+                            kind: .update, id: "update-check")
             }
         }
     }
@@ -2038,10 +2674,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     //
     // Cmd+Q / tray quit -> ask the page first (exit dialog
     // via zydrive:exit-request; decision returns as
-    // shell:exit-decision through the bridge). If no decision
-    // arrives in 5s (page dead / not loaded), fall back to a
-    // native alert fed by /api/exit-state, which also covers
-    // running sync jobs and active transfers.
+    // shell:exit-decision through the bridge). The page
+    // acks on receipt (exit-request-ack) and again when
+    // its dialog opens (exit-dialog-open); either cancels
+    // the native fallback, which exists only for a page
+    // that never responds at all. The old unconditional
+    // 5s timer fired while the frontend dialog was open
+    // whenever the user thought for >5s, stacking a
+    // second native confirm on top of the first.
     @objc func quit() {
         if quitting { return }
         showWindow()
@@ -2051,18 +2691,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             NSApp.terminate(nil)
             return
         }
+        if quitWaitingDecision {
+            // A quit is already being decided. Dialog open:
+            // just bring it forward, never stack another
+            // confirm. Acked but no dialog and no decision
+            // (summary read hung): this repeat quit is the
+            // user's escape hatch to the native fallback.
+            // Not even acked: re-ask the page below.
+            if quitDialogShown {
+                shellLog("quit already waiting on open dialog; showing window")
+                return
+            }
+            if quitPageAcked {
+                shellLog("repeat quit while page decision pending; native fallback")
+                nativeQuitFallback()
+                return
+            }
+        }
         quitWaitingDecision = true
+        quitPageAcked = false
+        quitDialogShown = false
+        quitFallbackGen += 1
+        let gen = quitFallbackGen
         shellLog("quit requested; asking page (exit-request)")
         core.api("POST", "/api/shell-event", body: ["name": "zydrive:exit-request"]) { _ in }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self = self, self.quitWaitingDecision, !self.quitting else { return }
-            shellLog("no exit decision in 5s; native fallback")
+            guard let self = self, gen == self.quitFallbackGen,
+                  self.quitWaitingDecision, !self.quitting,
+                  !self.quitPageAcked, !self.quitDialogShown else { return }
+            shellLog("no page ack in 5s; native fallback")
             self.nativeQuitFallback()
         }
     }
 
+    // Page received exit-request (summary read / dialog
+    // opening): the page is alive and deciding, so the
+    // native fallback stands down however long the user
+    // takes.
+    func exitRequestAcked(dialogOpen: Bool) {
+        guard quitWaitingDecision else { return }
+        quitPageAcked = true
+        if dialogOpen { quitDialogShown = true }
+        quitFallbackGen += 1 // invalidate the scheduled fallback
+        shellLog("exit-request acked dialogOpen=\(dialogOpen); native fallback cancelled")
+    }
+
     func exitDecision(quit: Bool) {
         quitWaitingDecision = false
+        quitPageAcked = false
+        quitDialogShown = false
+        quitFallbackGen += 1
         shellLog("exit decision quit=\(quit)")
         if quit {
             quitting = true
@@ -2077,18 +2755,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func nativeQuitFallback() {
+        // Re-check at alert time: the frontend dialog may
+        // have opened while exit-state was in flight, and
+        // stacking the native alert over it is the bug
+        // this whole handshake exists to prevent.
+        if quitDialogShown {
+            shellLog("native fallback skipped: frontend dialog is open")
+            return
+        }
         quitWaitingDecision = false
+        quitPageAcked = false
+        quitFallbackGen += 1
         core.api("GET", "/api/exit-state") { [weak self] state in
-            guard let self = self else { return }
-            let jobs = (state?["runningSyncJobs"] as? NSNumber)?.intValue ?? 0
-            let transfers = (state?["activeTransfers"] as? NSNumber)?.intValue ?? 0
-            if jobs == 0 && transfers == 0 {
+            guard let self = self, !self.quitting else { return }
+            if self.quitDialogShown {
+                // Dialog opened during the fetch; its
+                // decision drives the quit from here.
+                self.quitWaitingDecision = true
+                shellLog("native fallback aborted: frontend dialog opened")
+                return
+            }
+            func count(_ key: String) -> Int {
+                (state?[key] as? NSNumber)?.intValue ?? 0
+            }
+            let jobs = count("runningSyncJobs")
+            let transfers = count("activeTransfers")
+            let playbacks = count("externalPlaybacks")
+            let downloads = count("systemOpenDownloads")
+            let imageUploads = count("imageHostUploads")
+            if jobs + transfers + playbacks + downloads + imageUploads == 0 {
                 self.forceQuit()
                 return
             }
             var lines: [String] = []
             if jobs > 0 { lines.append("有 \(jobs) 个同步任务正在运行，退出会中断（下次打开可续跑）。") }
             if transfers > 0 { lines.append("有 \(transfers) 个传输正在进行，退出会中断（已传部分保留）。") }
+            if playbacks > 0 { lines.append("有 \(playbacks) 个外部播放器正在播放，退出后播放会中断。") }
+            if downloads > 0 { lines.append("有 \(downloads) 个文件正在下载打开，退出会中断。") }
+            if imageUploads > 0 { lines.append("有 \(imageUploads) 张图片正在上传到图床，退出会中断。") }
             let alert = NSAlert()
             alert.messageText = "确定要退出 ZyDrive？"
             alert.informativeText = lines.joined(separator: "\n")
@@ -2284,6 +2988,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if let name = body["name"] as? String {
                 handleShellEvent(name: name, payload: body["payload"] as? [String: Any] ?? [:])
             }
+        case "exit-request-ack":
+            exitRequestAcked(dialogOpen: false)
+        case "exit-dialog-open":
+            exitRequestAcked(dialogOpen: true)
+        case "page-ready":
+            // Menu-action listener registered: queued
+            // routes can go out now.
+            pageReadyForRoutes = true
+            flushPendingMenuRoutes()
         default: shellLog("unknown shell action \(action)")
         }
     }
@@ -2299,15 +3012,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         return nil
     }
 
+    // A new navigation (reload, core restart) takes the
+    // old page's listener away: routes clicked from here
+    // queue until the new page reports page-ready.
+    // Without this reset pageLoaded stayed true through
+    // reloads and routes broadcast into the gap vanished.
+    func webView(_ webView: WKWebView,
+                 didStartProvisionalNavigation navigation: WKNavigation!) {
+        pageLoaded = false
+        pageReadyForRoutes = false
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        pageLoaded = false
+        pageReadyForRoutes = false
+        shellLog("provisional navigation failed: \(error)")
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pageLoaded = true
-        if let pending = pendingMenuRoute {
-            pendingMenuRoute = nil
-            // Give the page a beat to register its menu-action
-            // listener after load before delivering the route
-            // the user picked while the core was still starting.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.postMenuRoute(pending)
+        // Queued routes normally flush on the page-ready
+        // shell message (listener registered). Fallback
+        // for a frontend that never sends it: deliver
+        // after a beat anyway — the core queues
+        // menu-actions with no SSE subscriber, so even a
+        // still-connecting page receives them.
+        if !pendingMenuRoutes.isEmpty && !pageReadyForRoutes {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self = self, self.pageLoaded,
+                      !self.pendingMenuRoutes.isEmpty else { return }
+                if !self.pageReadyForRoutes {
+                    shellLog("no page-ready in 2s; delivering queued menu routes anyway")
+                    self.pageReadyForRoutes = true
+                }
+                self.flushPendingMenuRoutes()
             }
         }
         coldStartMark("page-loaded")

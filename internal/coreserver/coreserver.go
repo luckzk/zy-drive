@@ -38,6 +38,15 @@ type Server struct {
 	mu      sync.Mutex
 	subs    map[chan sseEvent]struct{}
 	pending map[string]chan shellResult
+	// queuedMenuActions holds zydrive:menu-action events
+	// broadcast while no page was subscribed (reload gap,
+	// SSE reconnect backoff): broadcast-to-nobody used to
+	// drop the user's menu click silently — window came
+	// forward, no navigation. Delivered to the next
+	// subscriber; bounded and short-lived so a stale
+	// click never navigates minutes later. Only
+	// menu-action queues: exit-request must never replay.
+	queuedMenuActions []queuedMenuAction
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -47,6 +56,18 @@ type sseEvent struct {
 	name string
 	data any
 }
+
+type queuedMenuAction struct {
+	ev sseEvent
+	at time.Time
+}
+
+// menuActionQueueMax / menuActionQueueTTL bound the
+// no-subscriber menu-action queue (see Server).
+const (
+	menuActionQueueMax = 8
+	menuActionQueueTTL = 60 * time.Second
+)
 
 // Options wires a Server. Token empty disables auth (tests and
 // explicit local dev only; cmd/core always sets one).
@@ -115,6 +136,24 @@ func (s *Server) BroadcastShellEventPayload(name string, payload json.RawMessage
 func (s *Server) broadcast(ev sseEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.subs) == 0 && ev.name == "zydrive:menu-action" {
+		// Nobody listening (page reloading / SSE
+		// reconnecting): queue for the next subscriber
+		// instead of dropping the click. Expired
+		// entries are pruned here and on delivery.
+		now := time.Now()
+		kept := s.queuedMenuActions[:0]
+		for _, q := range s.queuedMenuActions {
+			if now.Sub(q.at) < menuActionQueueTTL {
+				kept = append(kept, q)
+			}
+		}
+		s.queuedMenuActions = append(kept, queuedMenuAction{ev: ev, at: now})
+		if len(s.queuedMenuActions) > menuActionQueueMax {
+			s.queuedMenuActions = s.queuedMenuActions[len(s.queuedMenuActions)-menuActionQueueMax:]
+		}
+		return
+	}
 	for ch := range s.subs {
 		select {
 		case ch <- ev:
@@ -187,24 +226,53 @@ var (
 	errType = reflect.TypeOf((*error)(nil)).Elem()
 )
 
+// rpcMaxBodyBytes bounds one RPC body. It must carry the
+// largest legitimate payload: a 50 MB 图床 image as base64
+// (~66.7 MB) plus JSON overhead — at the old 64 MB bound
+// every 48–50 MB image died here as a plain-text 400,
+// which the shell read as 没连上核心. 72 MB leaves margin
+// over the base64 ceiling while still bounding memory;
+// the app layer rejects images over 50 MB itself, and
+// every entry point pre-checks size before encoding.
+const rpcMaxBodyBytes = 72 << 20
+
 // handleRPC dispatches {"method":"DesktopService.X","args":[...]}
 // to the DesktopService method of that name. A method error is
 // a 200 {"error": "..."} (the bridge rethrows it as CallError,
-// matching mygo bind semantics); protocol problems are 4xx.
+// matching mygo bind semantics); protocol problems are 4xx
+// with the same {"error": "人话"} shape, so the shell and
+// bridge can show the reason instead of guessing 没连上核心
+// from an unparseable plain-text body.
 func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var req rpcRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, rpcMaxBodyBytes)).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		var mbErr *http.MaxBytesError
+		if errors.As(err, &mbErr) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "内容太大了：图床单张图片上限 50 MB，请压缩或换一张小一点的",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": "请求没能读懂，请重试；一直这样请重新打开 ZyDrive",
+		})
 		return
 	}
 	name := strings.TrimPrefix(req.Method, "DesktopService.")
 	fn, ok := s.methods[name]
 	if !ok {
-		http.Error(w, "unknown method "+req.Method, http.StatusNotFound)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": "这个操作在当前版本里不存在，请更新 ZyDrive 后重试",
+		})
 		return
 	}
 	result, err := callMethod(r.Context(), fn, req.Args)
@@ -305,6 +373,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ch := make(chan sseEvent, 64)
 	s.mu.Lock()
 	s.subs[ch] = struct{}{}
+	// Flush menu actions queued while no page was
+	// subscribed, oldest first, dropping expired ones.
+	// The channel is fresh and sized for the whole queue
+	// (menuActionQueueMax < 64), so this never blocks.
+	now := time.Now()
+	for _, q := range s.queuedMenuActions {
+		if now.Sub(q.at) < menuActionQueueTTL {
+			ch <- q.ev
+		}
+	}
+	s.queuedMenuActions = nil
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()

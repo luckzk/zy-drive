@@ -3,7 +3,7 @@
 // 首次渲染后量一次自身尺寸、clamp 到视口内；点外部、按 Esc 或
 // 选一项后关闭。样式走 tokens.css 的 .context-menu（复用侧栏
 // 浮层菜单的卡片、圆角、阴影与入场动画）。无 emoji。
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 export interface ContextMenuItem {
   label: string
@@ -31,9 +31,12 @@ export default function ContextMenu({
   onClose: () => void
 }) {
   const ref = useRef<HTMLDivElement | null>(null)
-  const [pos, setPos] = useState({ left: x, top: y })
-  // Clamp inside the viewport after measuring the rendered menu.
-  useEffect(() => {
+  // Position BEFORE first paint: the menu renders invisible,
+  // a layout effect measures + clamps it into the viewport,
+  // then it shows. The old paint-then-clamp flashed the menu
+  // at the cursor and jumped it inward near an edge.
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
+  useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
     const r = el.getBoundingClientRect()
@@ -41,7 +44,7 @@ export default function ContextMenu({
       left: Math.max(4, Math.min(x, window.innerWidth - r.width - 4)),
       top: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)),
     })
-  }, [x, y])
+  }, [x, y, items])
   useEffect(() => {
     const onPointer = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose()
@@ -76,13 +79,17 @@ export default function ContextMenu({
   )
   // A submenu opens to the right unless the menu already sits
   // near the right edge, then it flips to the left.
-  const flip = pos.left > window.innerWidth - 440
+  const flip = pos !== null && pos.left > window.innerWidth - 440
   return (
     <div
       ref={ref}
       className={flip ? 'context-menu context-menu-flip' : 'context-menu'}
       role="menu"
-      style={{ left: pos.left, top: pos.top }}
+      style={{
+        left: pos?.left ?? x,
+        top: pos?.top ?? y,
+        visibility: pos ? 'visible' : 'hidden',
+      }}
     >
       {items.map((it, i) =>
         it === 'sep' ? (

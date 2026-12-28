@@ -164,10 +164,55 @@ export function cardAspect(width?: number, height?: number): number {
   return Math.min(2.2, Math.max(0.45, width / height))
 }
 
-/** Placeholder wording for a card with no thumbnail: HEIC and
+/** Why a card has no thumbnail, as the backend reports it
+ * (GalleryThumbResult.reason) or the frontend infers from a
+ * failed request / broken <img>. Retryable reasons (network,
+ * auth, rate limit, transient) must never stick forever: the
+ * card retries on reconnect / refocus / rescan / manual tap.
+ * Definitive ones (broken file, unsupported format, no video
+ * cover) only retry after a rescan clears the negative cache. */
+export type ThumbPlaceholderReason =
+  | 'network' | 'auth' | 'rate-limit' | 'transient'
+  | 'broken' | 'missing' | 'unsupported' | 'no-cover' | 'too-large'
+
+export function isRetryableThumbReason(reason: string | undefined): boolean {
+  return reason === 'network' || reason === 'auth' ||
+    reason === 'rate-limit' || reason === 'transient'
+}
+
+/** Classify a failed thumbnail request into a placeholder
+ * reason. The backend's human sentences are the input (auth /
+ * network wording from humanCloudError), never raw codes shown
+ * to the user. Unknown failures are transient: retrying later
+ * is the honest default, a permanent placeholder is not. */
+export function thumbReasonFromError(message: string): ThumbPlaceholderReason {
+  const m = message.toLowerCase()
+  if (/授权已过期|重新授权|unauthorized|invalid_grant|invalid_token|401/.test(m)) return 'auth'
+  if (/限流|429|rate.?limit|too many requests/.test(m)) return 'rate-limit'
+  if (/网络不通|连接超时|connection|no such host|timed out|timeout|network|load failed|failed to fetch/.test(m)) return 'network'
+  if (/找不到|404|not found|no such file/.test(m)) return 'missing'
+  if (/没权限|403|permission denied|access denied/.test(m)) return 'auth'
+  return 'transient'
+}
+
+/** Placeholder wording for a card with no thumbnail. The
+ * reason wins over the format guess: an expired-authorization
+ * HEIC says 授权已过期 (actionable), not HEIC 暂不支持. HEIC and
  * friends say why, videos on generated-tier drives say the
  * cover is missing (local frame extraction is not bundled). */
-export function placeholderLabel(name: string, kind: string): string {
+export function placeholderLabel(name: string, kind: string, reason?: string): string {
+  switch (reason) {
+    case 'auth': return '授权已过期，重新授权后重试'
+    case 'network': return '网络不通，恢复后重试'
+    case 'rate-limit': return '被网盘限流，稍后重试'
+    case 'transient': return '缩略图暂时拿不到，稍后重试'
+    case 'broken': return '文件可能已损坏'
+    case 'missing': return '文件已不在网盘里'
+    case 'too-large': return '文件太大，暂无缩略图'
+    case 'no-cover': return '暂无封面'
+    case 'unsupported': break // fall through to the format wording
+    default: break
+  }
   if (kind === 'video') return '暂无封面'
   const ext = name.split('.').pop()?.toLowerCase() ?? ''
   if (['heic', 'heif'].includes(ext)) return 'HEIC 暂不支持预览'
@@ -175,6 +220,84 @@ export function placeholderLabel(name: string, kind: string): string {
     return 'RAW 暂不支持预览'
   }
   return '暂无缩略图'
+}
+
+/** Canonical gallery source path: leading slash, no trailing
+ * slash (root stays "/"), duplicate slashes collapsed. The
+ * picker, stored sources and overlap checks all speak this
+ * form so "/照片/" and "照片" cannot slip past each other. */
+export function normalizeGalleryPath(path: string): string {
+  const parts = path.split('/').filter((p) => p !== '' && p !== '.')
+  return parts.length === 0 ? '/' : `/${parts.join('/')}`
+}
+
+/** Do two source paths on the same drive overlap (equal, or
+ * one containing the other)? Whole drive "/" contains every
+ * folder; "/照片" contains "/照片/2026" but not "/照片备份".
+ * Case-insensitive only for drives whose paths are
+ * (Dropbox / OneDrive — the backend applies the same rule). */
+export function galleryPathsOverlap(a: string, b: string, caseInsensitive = false): boolean {
+  let x = normalizeGalleryPath(a)
+  let y = normalizeGalleryPath(b)
+  if (caseInsensitive) {
+    x = x.toLowerCase()
+    y = y.toLowerCase()
+  }
+  if (x === y || x === '/' || y === '/') return true
+  return x.startsWith(`${y}/`) || y.startsWith(`${x}/`)
+}
+
+export interface GallerySourcePathLike {
+  mountId: string
+  path: string
+}
+
+/** First existing/picked source on the same drive that a
+ * candidate would overlap, or null. Exact re-picks count as
+ * overlap here; callers that allow idempotent re-add check
+ * exactness first. */
+export function findGalleryOverlap<T extends GallerySourcePathLike>(
+  candidate: GallerySourcePathLike,
+  others: T[],
+  caseInsensitive = false,
+): T | null {
+  for (const other of others) {
+    if (other.mountId !== candidate.mountId) continue
+    if (galleryPathsOverlap(candidate.path, other.path, caseInsensitive)) return other
+  }
+  return null
+}
+
+/** Selection keys that are still actionable: present in the
+ * currently loaded stream. Checked items that left the stream
+ * (filter switch, source hidden/removed, scan prune) drop out
+ * so the selection bar count always matches what download /
+ * delete would actually touch. */
+export function pruneChecked(checked: Set<string>, itemKeys: Iterable<string>): Set<string> {
+  const present = new Set(itemKeys)
+  const next = new Set<string>()
+  for (const key of checked) {
+    if (present.has(key)) next.add(key)
+  }
+  return next
+}
+
+/** Append a page without duplicating items already shown
+ * (double-tapped 加载更多, or a scan shifting offsets between
+ * pages). Order is preserved; first occurrence wins. */
+export function appendGalleryPage<T>(
+  existing: T[],
+  page: T[],
+  keyOf: (item: T) => string,
+): T[] {
+  const seen = new Set(existing.map(keyOf))
+  const fresh = page.filter((item) => {
+    const key = keyOf(item)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  return fresh.length === 0 ? existing : [...existing, ...fresh]
 }
 
 /** Parent ref of a gallery item, for the external player's

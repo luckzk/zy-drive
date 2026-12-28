@@ -83,6 +83,13 @@ const EXPIRY_OPTIONS = [
 
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico|tiff?)$/i
 
+// Single-image cap, checked against File.size BEFORE the
+// file is read into base64: a 48–50 MB image used to be
+// read whole, encoded, and then die at the transport
+// limit misreported as 没连上核心. Same 50 MB the core
+// enforces (imageHostMaxBytes) and the shell pre-checks.
+const IMAGE_HOST_MAX_BYTES = 50 * 1024 * 1024
+
 // First-run default folder; once the user picks a folder (or a
 // mount) the choice is remembered and becomes the default.
 const DEFAULT_FOLDER = 'ZyDrive图床'
@@ -242,12 +249,19 @@ export default function ImageHostPage({
   const resolution = resolveImageHostMount({
     rememberedMountId: mountId,
     supportedMountIds: supported.map((m) => m.id),
+    // Default pick skips auth-expired drives (same rule
+    // as the core's menu default); a remembered expired
+    // target is kept and blocked by name below.
+    healthySupportedMountIds: supported
+      .filter((m) => m.status !== 'auth_expired')
+      .map((m) => m.id),
     rememberedKnown: coreTargetKnown,
     mountsLoading,
   })
   const target = resolution.mountId
     ? (supported.find((m) => m.id === resolution.mountId) ?? null)
     : null
+  const targetExpired = !!target && target.status === 'auth_expired'
   // S3/R2 图床需要公开访问域名 (v0.72.26); 没填先提示,
   // 不上传。有效期只有 S3/R2 能做 (桶生命周期规则)。
   const targetNeedsPublicDomain = !!target && target.provider === 's3' && !target.publicDomain
@@ -410,6 +424,14 @@ export default function ImageHostPage({
         onToast('只支持图片文件（PNG、JPG、GIF、WebP 等）。', 'error')
         return
       }
+      if (images.length < files.length) {
+        // Mixed selection: say what was left out instead
+        // of silently uploading only part of the pick.
+        onToast(
+          `有 ${files.length - images.length} 个不是图片文件，没上传；其余 ${images.length} 张图片继续上传。`,
+          'error',
+        )
+      }
       if (!target) {
         if (resolution.status === 'missing') {
           onToast(
@@ -423,6 +445,13 @@ export default function ImageHostPage({
         }
         return
       }
+      if (targetExpired) {
+        onToast(
+          `「${target.displayName}」的授权已过期，图片没上传。重新授权后再试，或在上面换一个网盘。`,
+          'error',
+        )
+        return
+      }
       if (targetNeedsPublicDomain) {
         onToast('这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址。', 'error')
         return
@@ -430,6 +459,22 @@ export default function ImageHostPage({
       for (const f of images) {
         const id = ++nextId.current
         const name = f.name || 'pasted-image.png'
+        if (f.size > IMAGE_HOST_MAX_BYTES) {
+          // Refused by size before any read/encode: the
+          // card names the file, its size and the limit.
+          setItems((prev) => [
+            {
+              id,
+              name,
+              size: f.size,
+              thumb: URL.createObjectURL(f),
+              status: 'error',
+              error: `图片超过 50 MB（这张 ${formatSize(f.size)}），图床暂不支持这么大的图，请压缩或换一张小一点的。`,
+            },
+            ...prev,
+          ])
+          continue
+        }
         setItems((prev) => [
           { id, name, size: f.size, thumb: URL.createObjectURL(f), status: 'uploading' },
           ...prev,
@@ -452,7 +497,7 @@ export default function ImageHostPage({
         }
       }
     },
-    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, effectiveExpireDays, resolution.status],
+    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, targetExpired, effectiveExpireDays, resolution.status],
   )
 
   // Ctrl+V anywhere on the page: clipboard images upload
@@ -533,7 +578,7 @@ export default function ImageHostPage({
         <div>
           拖拽图片到这里，或<span className="imagehost-pick">点击选择</span>
         </div>
-        <div className="muted">支持 Ctrl+V 粘贴 · 可多张批量上传</div>
+        <div className="muted">支持 Ctrl+V 粘贴 · 可多张批量上传 · 单张不超过 50 MB</div>
         <input
           ref={fileInput}
           type="file"
@@ -564,9 +609,10 @@ export default function ImageHostPage({
                   .sort((a, b) => Number(!!b.caps.supportsImageHost) - Number(!!a.caps.supportsImageHost))
                   .map((m) => {
                     const ok = !!m.caps.supportsImageHost
+                    const expired = m.status === 'auth_expired'
                     return {
                       value: m.id,
-                      label: `${m.displayName} · ${providerLabel(m.provider)}${ok ? '' : ' · 暂不支持'}`,
+                      label: `${m.displayName} · ${providerLabel(m.provider)}${ok ? (expired ? ' · 授权已过期' : '') : ' · 暂不支持'}`,
                       keywords: `${m.displayName} ${providerLabel(m.provider)}`,
                       disabled: !ok,
                     }
@@ -619,6 +665,12 @@ export default function ImageHostPage({
           {effectiveExpireDays > 0 && (
             <span className="muted">到期自动删除（存到日期文件夹下的 expire-{effectiveExpireDays}d 子目录，需 Admin 权限密钥挂生命周期规则）</span>
           )}
+        </div>
+      )}
+
+      {targetExpired && target && (
+        <div className="error-box">
+          「{target.displayName}」的授权已过期，暂时不能上传。重新授权后再试，或在上面换一个网盘。
         </div>
       )}
 

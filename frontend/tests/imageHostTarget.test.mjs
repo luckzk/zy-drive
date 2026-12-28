@@ -167,3 +167,21 @@ test('resolve folder: core folder beats mirror, absent everywhere defaults', () 
   assert.equal(resolveImageHostFolder({}, 'mnt-a', null, 'def'), 'def')
   assert.equal(resolveImageHostFolder({ 'mnt-b': 'x' }, 'mnt-a', undefined, 'def'), 'def')
 })
+
+test('never set defaults to the first healthy mount, skipping expired', () => {
+  assert.deepEqual(
+    resolve({ healthySupportedMountIds: ['mnt-b'] }),
+    { status: 'default', mountId: 'mnt-b' },
+  )
+  // All expired: still the first supported (page names the
+  // re-auth prompt), never 'none'.
+  assert.deepEqual(
+    resolve({ healthySupportedMountIds: [] }),
+    { status: 'default', mountId: 'mnt-a' },
+  )
+  // A remembered expired mount is not swapped for a healthy one.
+  assert.deepEqual(
+    resolve({ rememberedMountId: 'mnt-a', healthySupportedMountIds: ['mnt-b'] }),
+    { status: 'ready', mountId: 'mnt-a' },
+  )
+})

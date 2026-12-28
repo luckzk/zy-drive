@@ -739,6 +739,8 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .sidebar-menu {
   position: absolute; top: calc(100% + 4px); right: 0; z-index: 30;
   min-width: 148px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   background: var(--paper); border: 1px solid var(--border);
   border-radius: 12px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
   padding: 4px;
@@ -759,6 +761,9 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .context-menu {
   position: fixed; z-index: 60;
   min-width: 180px;
+  /* 长菜单限高滚动，不顶出视口（ContextMenu 先定位后显示）。 */
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
   background: var(--paper); border: 1px solid var(--border);
   border-radius: 12px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
   padding: 4px;
@@ -786,6 +791,8 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   display: none;
   position: absolute; left: calc(100% + 2px); top: -4px;
   min-width: 170px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
 }
 .context-menu-sub::before {
   content: ''; position: absolute; left: -6px; top: 0; bottom: 0; width: 6px;
@@ -937,6 +944,25 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   animation: rise-sm 300ms var(--ease) backwards;
 }
 .toast .toast-msg { flex: 1; min-width: 0; word-break: break-word; }
+/* 退场：淡出右滑 + 高度收拢，下面的条平滑上移不跳
+   （Toasts.tsx 保留幽灵条播完这一段再卸载）。 */
+@keyframes toast-leave {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0; transform: translateX(16px); }
+}
+.toast-leaving {
+  animation: toast-leave 260ms var(--ease) both;
+  overflow: hidden;
+  transition: height 260ms var(--ease), padding 260ms var(--ease), margin 260ms var(--ease);
+  pointer-events: none;
+}
+/* 错误条不被上限丢弃，超 3 条时宿主限高滚动。 */
+.toast-host-scroll {
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  pointer-events: auto;
+  padding-right: 2px;
+}
 /* v0.61.0: Toast 里的动作按钮（“查看安装指引”）——下划线 +
    加粗，像链接一样可点；颜色跟文字走，两套主题都可读。 */
 .toast .toast-action {
@@ -1215,9 +1241,18 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .palette {
   position: fixed; top: 64px; left: 0; right: 0; margin-inline: auto;
   width: 560px; max-width: 92vw; z-index: 60;
+  /* 结果再多也不顶出视口：面板限高，结果区自己滚动，
+     搜索框与底部快捷键提示常驻。 */
+  max-height: calc(100vh - 96px);
+  display: flex; flex-direction: column;
   background: var(--paper); border: 1px solid var(--border);
   border-radius: var(--radius); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
   padding: 16px;
+}
+.palette-results {
+  margin-top: 12px;
+  overflow-y: auto;
+  min-height: 0;
 }
 .palette-row { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 8px; cursor: pointer; font-size: 14px; }
 .palette-row:hover { background: var(--card); }
@@ -1349,12 +1384,24 @@ button, .btn, .btn-primary, .btn-danger, .icon-btn, .tab, .nav-item,
     opacity 300ms var(--ease),
     transform 200ms var(--ease);
 }
-button:hover, .btn:hover, .btn-primary:hover, .btn-danger:hover,
-.icon-btn:hover, .nav-item:hover, .tab:hover {
+button:hover:not(:disabled), .btn:hover:not(:disabled),
+.btn-primary:hover:not(:disabled), .btn-danger:hover:not(:disabled),
+.icon-btn:hover:not(:disabled) {
   transform: translateY(-1px);
 }
-button:active, .btn:active, .btn-primary:active, .btn-danger:active,
-.icon-btn:active, .nav-item:active, .tab:active,
+/* 菜单项 / 页签 / 导航 / 分段 / 芯片不上浮：整行菜单项和
+   页签上浮会抖、会错位；禁用按钮更不该有 hover 反应。 */
+.context-menu button:hover, .sidebar-menu button:hover,
+.tab:hover, .settings-tab:hover, .agent-dash-tab:hover,
+.sync-tab:hover, .music-tabs button:hover, .nav-item:hover,
+.segmented-btn:hover, .plan-chip:hover, .crumbs button:hover,
+.file-table th .sort-btn:hover, .group-chevron:hover,
+button:disabled:hover {
+  transform: none;
+}
+button:active:not(:disabled), .btn:active:not(:disabled),
+.btn-primary:active:not(:disabled), .btn-danger:active:not(:disabled),
+.icon-btn:active:not(:disabled),
 .mount-card:active, .agent-row:active, .job-card:active {
   transform: scale(0.98);
 }
@@ -3086,7 +3133,9 @@ button.music-cover-mini { cursor: pointer; }
   background: rgba(255,255,255,.14); color: #fff; white-space: nowrap;
 }
 
-@media (max-width: 860px) {
+/* 侧栏 1100px 以下收成 64px 图标轨，缓存卡在轨里只会被
+   挤扁——与图标轨同一断点隐藏（861–1100 此前漏了）。 */
+@media (max-width: 1100px) {
   .gallery-cache-card { display: none; }
 }
 @media (max-width: 640px) {

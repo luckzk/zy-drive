@@ -97,6 +97,11 @@ export function buildFileContextMenuItems(opts: {
   /** v0.71.0: vault files cannot open in another app (that
       would land plaintext on disk) — items show disabled. */
   canOpenWithApp?: boolean
+  /** 打开 and 预览 are the same entry here (gallery: image
+      open IS the big view; video open goes to the external
+      player, same as the big view's play) — show only 打开,
+      never two items that do one thing. */
+  openCoversPreview?: boolean
   /** Single target is a video file: it already has the
       streaming 用其他播放器打开 submenu, so 用其他应用打开
       never appears for it. */
@@ -123,12 +128,12 @@ export function buildFileContextMenuItems(opts: {
   externalPlayersReady?: boolean
   actions: FileMenuActions
 }): ContextMenuEntry[] {
-  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayExternal, canPlayAudio, canTransferToPersonal, canOpenWithApp, isVideo, openWithApps, canImageHost, webOpenLabel, revealLabel, externalPlayers, externalPlayersReady, actions: a } = opts
+  const { targets, favorite, canRename, canDelete, supportsVersions, canPlayInPlayer, canPlayExternal, canPlayAudio, canTransferToPersonal, canOpenWithApp, isVideo, openWithApps, canImageHost, webOpenLabel, revealLabel, externalPlayers, externalPlayersReady, openCoversPreview, actions: a } = opts
   const single = targets.length === 1 ? targets[0] : null
   const items: ContextMenuEntry[] = []
   if (single) {
     items.push({ label: '打开', onClick: a.open })
-    if (!single.isDir) items.push({ label: '预览', onClick: a.preview })
+    if (!single.isDir && !openCoversPreview) items.push({ label: '预览', onClick: a.preview })
     // v0.60.0: builtin player — single video file only, directly
     // after "预览" (the file's own playback entry, before the
     // transfer actions).
