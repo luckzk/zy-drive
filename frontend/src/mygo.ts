@@ -81,6 +81,8 @@ export interface AddMountInput {
   rootId?: string;
   /** Drime workspace id, default "" = personal workspace (0) */
   workspaceId?: string;
+  /** Drime workspace display name (non-secret, persisted for the sidebar label) */
+  workspaceName?: string;
   /** local mount: absolute folder path */
   localPath?: string;
   /** MEGA account email */
@@ -1255,6 +1257,13 @@ export interface Mount {
    */
   workspaceLabel?: string;
   /**
+   * WorkspaceID is the Drime workspace id this mount is bound
+   * to ("0" = personal space), from the stored non-secret
+   * config. The add-mount wizard uses it to mark workspaces
+   * that are already added; "" for non-Drime mounts.
+   */
+  workspaceId?: string;
+  /**
    * FamilyCloud marks a 189 mount that serves the family cloud
    * (Phase 7): a second mount of the same account, signed with
    * the family session keys. Display only — the driver reads
@@ -1431,6 +1440,7 @@ export interface MountSummary {
   group: string;
   sortOrder: number;
   workspaceLabel?: string;
+  workspaceId?: string;
   endpointHost?: string;
   verified: boolean;
 }

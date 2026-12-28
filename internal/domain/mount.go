@@ -114,6 +114,11 @@ type Mount struct {
 	// workspace is how a team-workspace mount ends up looking like
 	// an account total (fixed 2026-11-25). "" for non-Drime mounts.
 	WorkspaceLabel string `json:"workspaceLabel,omitempty"`
+	// WorkspaceID is the Drime workspace id this mount is bound
+	// to ("0" = personal space), from the stored non-secret
+	// config. The add-mount wizard uses it to mark workspaces
+	// that are already added; "" for non-Drime mounts.
+	WorkspaceID string `json:"workspaceId,omitempty"`
 	// FamilyCloud marks a 189 mount that serves the family cloud
 	// (Phase 7): a second mount of the same account, signed with
 	// the family session keys. Display only — the driver reads
@@ -219,6 +224,7 @@ type MountSummary struct {
 	Group          string       `json:"group"`
 	SortOrder      int          `json:"sortOrder"`
 	WorkspaceLabel string       `json:"workspaceLabel,omitempty"`
+	WorkspaceID    string       `json:"workspaceId,omitempty"`
 	EndpointHost   string       `json:"endpointHost,omitempty"`
 	Verified       bool         `json:"verified"`
 }

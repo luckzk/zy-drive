@@ -81,6 +81,7 @@ import { KeyProviderForm } from './add-mount/key-form'
 import { ConfirmStep, OAuthStep } from './add-mount/oauth-step'
 import { ProviderGrid } from './add-mount/provider-grid'
 import { isKeyProvider, isOAuthProvider, isQRProvider, PROVIDERS } from './add-mount/providers'
+import { addedWorkspaceMounts, autoMountName, pickDefaultWorkspace, workspaceDisplayName, type ExistingDrimeMount } from '../lib/drimeWorkspace'
 
 export { HelpTip } from './add-mount/oauth'
 
@@ -233,7 +234,7 @@ export default function AddMountDialog({
   // Local
   const [localPath, setLocalPath] = useState('')
   // Drime
-  const [workspaceId, setWorkspaceId] = useState('')
+  const [workspaceId, setWorkspaceId] = useState(reauthMount?.workspaceId ?? '')
   // MEGA (C, one-page form): email + password login, optional 2FA.
   // The password is only ever sent to TestMountConfig /
   // AddMountWithCredentials in memory — it is never stored; the
@@ -280,6 +281,40 @@ export default function AddMountDialog({
   const [wsLoading, setWsLoading] = useState(false)
   const [wsError, setWsError] = useState<string | null>(null)
   const [wsManual, setWsManual] = useState(false)
+  // Existing Drime mounts, for marking workspaces already added.
+  const [existingDrime, setExistingDrime] = useState<ExistingDrimeMount[]>([])
+  useEffect(() => {
+    if (provider !== 'drime') return
+    let cancelled = false
+    void api
+      .listMounts()
+      .then((mounts) => {
+        if (cancelled) return
+        setExistingDrime(
+          (mounts ?? [])
+            .filter((m) => m && m.provider === 'drime')
+            .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '' })),
+        )
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [provider])
+  // The last auto-suggested display name: picking a workspace
+  // fills "Drime · <name>" only while the field is empty or still
+  // holds that suggestion — a name the user typed is never clobbered.
+  const autoNameRef = useRef('')
+  const selectWorkspace = (id: string, list: import('../mygo').DrimeWorkspace[] | null = workspaces) => {
+    setWorkspaceId(id)
+    const w = list?.find((x) => String(x.id) === id.trim())
+    if (!w) return
+    const suggestion = autoMountName(w)
+    if (!displayName.trim() || displayName === autoNameRef.current) {
+      autoNameRef.current = suggestion
+      setDisplayName(suggestion)
+    }
+  }
   const fetchWorkspaces = async () => {
     const token = accessToken.trim()
     if (!token) {
@@ -289,13 +324,23 @@ export default function AddMountDialog({
     setWsLoading(true)
     setWsError(null)
     try {
-      const list = await api.listDrimeWorkspaces(token)
+      const [list, mounts] = await Promise.all([
+        api.listDrimeWorkspaces(token),
+        api.listMounts().catch(() => []),
+      ])
+      const existing = (mounts ?? [])
+        .filter((m) => m && m.provider === 'drime')
+        .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '' }))
+      setExistingDrime(existing)
       setWorkspaces(list)
-      if (list.length === 1) {
-        setWorkspaceId(String(list[0].id))
-      } else if (list.length === 0) {
-        setWsError('这个令牌下没有工作区。')
-      }
+      // Always land on a highlighted, selectable card: keep the
+      // current pick when still valid, else personal space, else
+      // the first not-yet-added workspace. Never the old silent
+      // "nothing highlighted but saves onto personal space".
+      const added = addedWorkspaceMounts(existing, reauthMount?.id)
+      const picked = pickDefaultWorkspace(list, workspaceId, added)
+      if (picked !== '') selectWorkspace(picked, list)
+      else setWorkspaceId('')
     } catch (e) {
       setWsError(friendlyError(e))
     } finally {
@@ -666,6 +711,13 @@ export default function AddMountDialog({
         : '') ||
       undefined,
     workspaceId: workspaceId.trim() || undefined,
+    workspaceName:
+      provider === 'drime'
+        ? (() => {
+            const w = workspaces?.find((x) => String(x.id) === workspaceId.trim())
+            return w ? workspaceDisplayName(w) : undefined
+          })()
+        : undefined,
     localPath: localPath.trim() || undefined,
     megaEmail: megaEmail.trim() || undefined,
     megaPassword: megaPassword || undefined,
@@ -1266,7 +1318,7 @@ export default function AddMountDialog({
         <ProviderGrid provider={provider} setProvider={setProvider} step={step} setStep={setStep} requestClose={requestClose} />
         )}
         {step === 2 && chosen && isKeyProvider(provider) && (
-        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} setAccessToken={setAccessToken} localPath={localPath} workspaceId={workspaceId} setWorkspaceId={setWorkspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={reauthMount} requestClose={requestClose} fetchWorkspaces={fetchWorkspaces} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} setWorkspaces={setWorkspaces} setWsError={setWsError} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
+        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} setAccessToken={setAccessToken} localPath={localPath} workspaceId={workspaceId} setWorkspaceId={setWorkspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={reauthMount} requestClose={requestClose} fetchWorkspaces={fetchWorkspaces} selectWorkspace={selectWorkspace} existingDrime={existingDrime} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} setWorkspaces={setWorkspaces} setWsError={setWsError} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
         )}
         {step === 2 && chosen && isQRProvider(provider) && (
         <Cloud189Form provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} qrTab={qrTab} setQrTab={setQrTab} qrDataUrl={qrDataUrl} qrStatus={qrStatus} qrMsg={qrMsg} qrBusy={qrBusy} pwAccount={pwAccount} setPwAccount={setPwAccount} pwPassword={pwPassword} setPwPassword={setPwPassword} pwSmsCode={pwSmsCode} setPwSmsCode={setPwSmsCode} pwNeedSms={pwNeedSms} pwBusy={pwBusy} pwMsg={pwMsg} testing={testing} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} saveCloud189Mount={saveCloud189Mount} beginCloud189QR={beginCloud189QR} beginCloud189Password={beginCloud189Password} submitCloud189SMS={submitCloud189SMS} setQrLoginId={setQrLoginId} setQrUuid={setQrUuid} setQrDataUrl={setQrDataUrl} setQrStatus={setQrStatus} setQrMsg={setQrMsg} stopCloud189QR={stopCloud189QR} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />

@@ -1859,6 +1859,7 @@ export default function FileBrowser({
           if (e.target === e.currentTarget) closeInspector()
         }}
       >
+        <div className="browser-sticky">
         <BrowserToolbar
           mount={mount}
           mounts={mounts}
@@ -1902,6 +1903,7 @@ export default function FileBrowser({
           nodeKey={nodeKey}
           setChecked={setChecked}
         />
+        </div>
 
         {skipped.length > 0 && (
           <div className="error-box">

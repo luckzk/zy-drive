@@ -5,6 +5,13 @@ import SearchableSelect from '../SearchableSelect'
 import { HelpTip } from './oauth'
 import { ProxyField } from './oauth-forms'
 import { S3_REGIONS, type ProviderOption } from './providers'
+import { BrandLogo, IconCheck } from '../icons'
+import {
+  addedWorkspaceMounts,
+  workspaceDisplayName,
+  workspaceRoleLabel,
+  type ExistingDrimeMount,
+} from '../../lib/drimeWorkspace'
 
 export function KeyProviderForm({
   provider,
@@ -62,6 +69,8 @@ export function KeyProviderForm({
   reauthMount,
   requestClose,
   fetchWorkspaces,
+  selectWorkspace,
+  existingDrime,
   resetBuckets,
   fetchBuckets,
   handlePickLocalFolder,
@@ -131,6 +140,8 @@ export function KeyProviderForm({
   reauthMount: Mount | undefined
   requestClose: () => void
   fetchWorkspaces: () => Promise<void>
+  selectWorkspace: (id: string) => void
+  existingDrime: ExistingDrimeMount[]
   resetBuckets: () => void
   fetchBuckets: () => Promise<void>
   handlePickLocalFolder: () => Promise<void>
@@ -309,48 +320,109 @@ export function KeyProviderForm({
                 </div>
                 <div className="field">
                   <label>个人访问令牌（Access Token）</label>
-                  <input className="input" type="password" autoComplete="off" value={accessToken} onChange={(e) => { setAccessToken(e.target.value); setWorkspaces(null); setWsError(null) }} />
+                  <input className="input" type="password" autoComplete="off" value={accessToken} onChange={(e) => { setAccessToken(e.target.value); setWorkspaces(null); setWsError(null); setWorkspaceId('') }} />
                 </div>
                 <div className="field">
-                  <label>工作区</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <label style={{ margin: 0 }}>工作区</label>
+                    <span style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+                      {workspaces && (
+                        <button className="btn btn-sm" type="button" disabled={wsLoading || !accessToken.trim()} onClick={() => void fetchWorkspaces()}>
+                          {wsLoading ? '获取中…' : '重新获取'}
+                        </button>
+                      )}
+                      <button className="btn btn-sm" type="button" onClick={() => setWsManual(!wsManual)}>
+                        {wsManual ? '收起手动输入' : '手动输入 ID'}
+                      </button>
+                    </span>
+                  </div>
+                  <div className="hint">这个令牌能看到的空间，选一个挂为网盘；每个空间是独立的文件和容量。</div>
                   {!workspaces ? (
                     <>
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
                         <button className="btn" type="button" disabled={wsLoading || !accessToken.trim()} onClick={() => void fetchWorkspaces()}>
                           {wsLoading ? '获取中…' : '获取工作区列表'}
                         </button>
                         {!accessToken.trim() && <span className="hint" style={{ margin: 0 }}>先粘贴令牌，再点这里拉列表。</span>}
                       </div>
-                      {wsError && <div className="error-box" style={{ marginTop: 8 }}>{wsError}</div>}
+                      {wsLoading && (
+                        <div aria-hidden="true" style={{ marginTop: 8, display: 'grid', gap: 8 }}>
+                          <div className="ws-skeleton" />
+                          <div className="ws-skeleton" />
+                        </div>
+                      )}
+                      {wsError && (
+                        <div className="error-box" style={{ marginTop: 8, display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <span style={{ flex: 1 }}>{wsError}</span>
+                          <button className="btn btn-sm" type="button" disabled={wsLoading || !accessToken.trim()} onClick={() => void fetchWorkspaces()}>
+                            重试
+                          </button>
+                        </div>
+                      )}
                     </>
                   ) : (
-                    <>
-                      {workspaces.map((w) => (
-                        <label key={w.id} className="radio-row">
-                          <input
-                            type="radio"
-                            name="drime-workspace"
-                            checked={workspaceId === String(w.id)}
-                            onChange={() => setWorkspaceId(String(w.id))}
-                          />
-                          <span>
-                            {w.id === 0 ? '个人空间' : w.name}
-                            {w.role ? `（${w.role}）` : ''}
-                            <span className="muted"> · ID {w.id}</span>
-                          </span>
-                        </label>
-                      ))}
-                      {workspaces.length === 1 && <div className="hint">只有一个工作区，已自动选上。</div>}
-                      <button className="btn btn-sm" type="button" onClick={() => { setWorkspaces(null); setWsError(null) }}>
-                        重新获取
-                      </button>
-                    </>
+                    <div style={{ marginTop: 8, opacity: wsLoading ? 0.6 : 1, display: 'grid', gap: 8 }}>
+                      {(() => {
+                        const added = addedWorkspaceMounts(existingDrime, reauthMount?.id)
+                        const personal = workspaces.filter((w) => w.id === 0)
+                        const team = workspaces.filter((w) => w.id !== 0)
+                        const grouped = team.length > 0
+                        const card = (w: DrimeWorkspace) => {
+                          const id = String(w.id)
+                          const existing = added.get(id)
+                          const isCurrent = !!reauthMount && (reauthMount.workspaceId ?? '') === id
+                          const selected = workspaceId.trim() === id
+                          const role = workspaceRoleLabel(w.role)
+                          const sub = existing
+                            ? `已添加为「${existing.displayName}」 · ID ${w.id}`
+                            : [isCurrent ? '当前工作区' : '', w.id === 0 ? '自己的文件' : role, `ID ${w.id}`]
+                                .filter(Boolean)
+                                .join(' · ')
+                          return (
+                            <button
+                              key={w.id}
+                              type="button"
+                              className={`provider-card${selected && !existing ? ' selected' : ''}`}
+                              aria-pressed={selected}
+                              disabled={!!existing}
+                              title={existing ? `这个工作区已经添加为「${existing.displayName}」` : undefined}
+                              onClick={() => selectWorkspace(id)}
+                            >
+                              <BrandLogo provider="drime" size={28} />
+                              <span style={{ flex: 1, minWidth: 0 }}>
+                                <span className="provider-name">{workspaceDisplayName(w)}</span>
+                                <span className="provider-sub" style={{ display: 'block' }}>
+                                  {sub}
+                                </span>
+                              </span>
+                              {selected && !existing && (
+                                <span className="provider-check" aria-label="已选">
+                                  <IconCheck />
+                                </span>
+                              )}
+                            </button>
+                          )
+                        }
+                        return (
+                          <>
+                            {grouped && personal.length > 0 && <div className="hint" style={{ margin: 0 }}>个人空间</div>}
+                            {personal.map(card)}
+                            {grouped && <div className="hint" style={{ margin: 0 }}>团队工作区</div>}
+                            {team.map(card)}
+                            {workspaces.length === 1 && <div className="hint">只有一个工作区，已自动选上。</div>}
+                            {wsError && (
+                              <div className="error-box" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                                <span style={{ flex: 1 }}>{wsError}</span>
+                                <button className="btn btn-sm" type="button" disabled={wsLoading} onClick={() => void fetchWorkspaces()}>
+                                  重试
+                                </button>
+                              </div>
+                            )}
+                          </>
+                        )
+                      })()}
+                    </div>
                   )}
-                  <div style={{ marginTop: 8 }}>
-                    <button className="btn btn-sm" type="button" onClick={() => setWsManual(!wsManual)}>
-                      {wsManual ? '收起手动输入' : '手动输入 ID'}
-                    </button>
-                  </div>
                   {wsManual && (
                     <>
                       <input
@@ -359,9 +431,17 @@ export function KeyProviderForm({
                         placeholder="例如：8762"
                         autoComplete="off"
                         value={workspaceId}
-                        onChange={(e) => setWorkspaceId(e.target.value)}
+                        onChange={(e) => selectWorkspace(e.target.value)}
                       />
-                      <div className="hint">只挂个人空间就填 0 或留空；要挂某个团队空间，填它的数字 ID。</div>
+                      <div className="hint">
+                        {(() => {
+                          const id = workspaceId.trim()
+                          if (!id) return '留空就是个人空间（ID 0）。'
+                          const hit = workspaces?.find((w) => String(w.id) === id)
+                          if (hit) return `已对应到「${workspaceDisplayName(hit)}」（ID ${hit.id}）。`
+                          return `将挂载 ID ${id}（列表里没有，保存时验证）。`
+                        })()}
+                      </div>
                     </>
                   )}
                 </div>

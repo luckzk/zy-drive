@@ -119,3 +119,84 @@ func TestDrimeWorkspaceLabelPersonal(t *testing.T) {
 		t.Fatalf("WorkspaceLabel: got %q, want %q", m.WorkspaceLabel, "个人空间")
 	}
 }
+
+// TestDrimeWorkspaceNamePersistsAndDuplicateBlocked: the picked
+// workspace name is stored (sidebar shows "Xypass", not
+// "工作区 8822"), summaries expose the workspace id for the
+// wizard's already-added marking, and adding the same workspace
+// twice is rejected naming the existing mount.
+func TestDrimeWorkspaceNamePersistsAndDuplicateBlocked(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	a := newTestAppWithDB(t, dbPath)
+	ctx := context.Background()
+	m, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName:   "drime xypass",
+		Provider:      domain.ProviderDrime,
+		AccessToken:   "test-token",
+		WorkspaceID:   "8822",
+		WorkspaceName: "Xypass",
+		SkipProbe:     true,
+	})
+	if err != nil {
+		t.Fatalf("AddMountWithCredentials: %v", err)
+	}
+	if m.WorkspaceLabel != "Xypass" || m.WorkspaceID != "8822" {
+		t.Fatalf("after add: label=%q id=%q, want Xypass/8822", m.WorkspaceLabel, m.WorkspaceID)
+	}
+	summaries := a.MountSummaries()
+	if len(summaries) != 1 || summaries[0].WorkspaceID != "8822" || summaries[0].WorkspaceLabel != "Xypass" {
+		t.Fatalf("summaries: %+v", summaries)
+	}
+	// Duplicate workspace: blocked, naming the existing mount.
+	_, err = a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName:   "again",
+		Provider:      domain.ProviderDrime,
+		AccessToken:   "test-token",
+		WorkspaceID:   "8822",
+		WorkspaceName: "Xypass",
+		SkipProbe:     true,
+	})
+	if err == nil || !containsAll(err.Error(), "Xypass", "8822", "drime xypass") {
+		t.Fatalf("duplicate add: err=%v, want rejection naming workspace and mount", err)
+	}
+	// Personal space is a workspace too: first add ok, second blocked
+	// even when spelled "" vs "0".
+	if _, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "personal", Provider: domain.ProviderDrime,
+		AccessToken: "test-token", SkipProbe: true,
+	}); err != nil {
+		t.Fatalf("add personal: %v", err)
+	}
+	if _, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "personal2", Provider: domain.ProviderDrime,
+		AccessToken: "test-token", WorkspaceID: "0", SkipProbe: true,
+	}); err == nil {
+		t.Fatal("duplicate personal-space add was not blocked")
+	}
+	// Name survives restart via the non-secret config.
+	b := newTestAppWithDB(t, dbPath)
+	if err := b.LoadMounts(); err != nil {
+		t.Fatalf("LoadMounts: %v", err)
+	}
+	for _, loaded := range b.ListMounts() {
+		if loaded.ID == m.ID && (loaded.WorkspaceLabel != "Xypass" || loaded.WorkspaceID != "8822") {
+			t.Fatalf("after restart: label=%q id=%q, want Xypass/8822", loaded.WorkspaceLabel, loaded.WorkspaceID)
+		}
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}

@@ -8,29 +8,98 @@
 // same context menu as the table. The parent (FileBrowser)
 // switches between the two views; the choice persists in
 // localStorage (key zydrive.view, default list).
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Node } from '../mygo'
 import { formatSize, formatTime } from '../lib/format'
 import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
 import { FileTypeIcon, IconDownload, IconExpand, IconPlay } from './icons'
 import StarButton from './StarButton'
-import { tierOf, usePreviewSource } from './previewShared'
+import { tierOf } from './previewShared'
+import { api } from '../api/client'
+import { createThumbQueue, thumbRequestWidth, type ThumbQueueHandle } from '../lib/gallery'
+import type { GalleryThumbResult } from '../mygo'
 import { EqualizerBars } from './musicShared'
 
-// ImageThumb (v0.53.0): an image file with no driver thumbnail
-// falls back to the preview URL as its thumbnail — the same
-// usePreviewSource the fullscreen preview uses (DirectURL
-// first, otherwise zydrive-preview://). A failed load falls
-// back to the big type icon, so a broken preview never leaves
-// a broken-image box on the card.
-function ImageThumb({ mountID, node }: { mountID: string; node: Node }) {
+// GridThumb: image/video card cover from the unified gallery
+// thumbnail service (sourceID "" = shared bucket) — native-tier
+// drives answer with their official thumbnail, the rest are
+// generated locally and cached; vault mounts get a placeholder
+// from the backend, never a plaintext cache. This replaces the
+// old image-only fallback that loaded the ORIGINAL via the
+// preview URL (slow, and videos got nothing at all — no driver
+// ever filled Node.thumbUrl). Same discipline as the gallery:
+// only near-viewport cards ask, at most 6 in flight, queued
+// asks cancel when scrolled past, failure falls back to the
+// big type icon.
+const gridThumbQueue = createThumbQueue(6)
+
+function GridThumb({ mountID, node, kind }: { mountID: string; node: Node; kind: 'image' | 'video' }) {
+  const ref = useRef<HTMLSpanElement>(null)
+  const [url, setUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
-  const source = usePreviewSource(mountID, node.ref, 'image', 0)
-  if (failed || source.status !== 'ready' || !source.url) {
-    return <FileTypeIcon name={node.name} isDir={node.isDir} size={40} />
+  useEffect(() => {
+    const el = ref.current
+    if (!el || url || failed) return
+    let cancelled = false
+    let handle: ThumbQueueHandle<GalleryThumbResult> | null = null
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const near = entries.some((en) => en.isIntersecting)
+        if (!near) {
+          if (handle?.cancel()) handle = null
+          return
+        }
+        if (handle) return
+        handle = gridThumbQueue.enqueue(() =>
+          api.galleryThumbnail(
+            '', mountID, node.ref, node.name, kind, node.size, node.modTime,
+            thumbRequestWidth(ref.current?.clientWidth ?? 0, window.devicePixelRatio),
+          ),
+        )
+        handle.promise
+          .then((res) => {
+            if (cancelled) return
+            if (res.placeholder || !res.url) setFailed(true)
+            else setUrl(res.url)
+          })
+          .catch((e) => {
+            if (cancelled) return
+            if (e instanceof Error && e.message === 'thumb-queue-cancelled') {
+              handle = null
+              return
+            }
+            setFailed(true)
+          })
+      },
+      { rootMargin: '400px' },
+    )
+    observer.observe(el)
+    return () => {
+      cancelled = true
+      handle?.cancel()
+      observer.disconnect()
+    }
+  }, [mountID, node, kind, url, failed])
+  if (!url) {
+    // Loading and placeholder share the big-icon look: no broken
+    // image box, no layout jump when the cover lands.
+    return (
+      <span ref={ref} className="file-grid-thumb-inner">
+        <FileTypeIcon name={node.name} isDir={node.isDir} size={72} />
+      </span>
+    )
   }
-  return <img src={source.url} alt="" onError={() => setFailed(true)} />
+  return (
+    <span ref={ref} className="file-grid-thumb-inner">
+      <img src={url} alt="" onError={() => { setUrl(null); setFailed(true) }} />
+      {kind === 'video' && (
+        <span className="file-grid-play-badge" aria-hidden="true">
+          <IconPlay size={18} />
+        </span>
+      )}
+    </span>
+  )
 }
 
 export default function FileGrid({
@@ -147,12 +216,10 @@ export default function FileGrid({
               </span>
             )}
             <span className="file-grid-thumb">
-              {n.thumbUrl ? (
-                <img src={n.thumbUrl} alt="" />
-              ) : mountID && tierOf(n) === 'image' ? (
-                <ImageThumb mountID={mountID} node={n} />
+              {mountID && !n.isDir && (tierOf(n) === 'image' || tierOf(n) === 'video' || tierOf(n) === 'video-unplayable') ? (
+                <GridThumb mountID={mountID} node={n} kind={tierOf(n) === 'image' ? 'image' : 'video'} />
               ) : (
-                <FileTypeIcon name={n.name} isDir={n.isDir} size={40} />
+                <FileTypeIcon name={n.name} isDir={n.isDir} size={72} />
               )}
               <span className="file-grid-quick">
                 {!n.isDir && (

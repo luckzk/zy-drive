@@ -724,6 +724,9 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .provider-card .provider-name { font-size: 14px; font-weight: 400; }
 .provider-card .provider-sub { font-size: 12px; color: var(--ink-secondary); margin-top: 2px; }
 .provider-card .provider-check { margin-left: auto; flex-shrink: 0; }
+/* Drime workspace picker loading placeholder: same height as a
+   workspace card so the list does not jump when it arrives. */
+.ws-skeleton { height: 62px; border: 1.5px solid var(--border); border-radius: 12px; background: var(--paper); opacity: 0.55; }
 [data-theme='dark'] .provider-card.selected { background: var(--selected); }
 
 /* ---- 侧栏“网盘”标题行 + 菜单 ----
@@ -864,6 +867,14 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    打开后主体变窄时，优先收缩筛选框与面包屑（截断省略），右侧
    图标组固定不换行、不下移，列表纵向位置不变，防双击点错。 */
 .browser-toolbar { flex-wrap: nowrap; min-height: 38px; }
+/* 操作栏吸顶：滚动容器 padding 16，负 margin 贴齐顶部；
+   背景不透明 + 分隔线，文件滚到下面不透字。列表/网格同用。 */
+.browser-sticky {
+  position: sticky; top: -16px; z-index: 20;
+  margin: -16px -16px 12px; padding: 16px 16px 0;
+  background: var(--paper); border-bottom: 1px solid var(--border);
+}
+.browser-sticky .crumbs { margin-bottom: 10px; }
 .browser-toolbar > button, .browser-toolbar > span { min-width: 0; }
 .browser-toolbar > button, .browser-toolbar .crumb-item button {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -908,8 +919,15 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .file-grid-card.selected { background: var(--selected); border-color: var(--brand); }
 [data-theme='dark'] .file-grid-card.selected { background: var(--selected); }
 .file-grid-card:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-.file-grid-card .file-grid-thumb { display: flex; align-items: center; justify-content: center; height: 64px; }
-.file-grid-card .file-grid-thumb img { max-width: 100%; max-height: 64px; object-fit: contain; border-radius: 4px; }
+.file-grid-card .file-grid-thumb { display: flex; align-items: center; justify-content: center; height: 96px; }
+.file-grid-card .file-grid-thumb img { width: 100%; height: 96px; object-fit: cover; border-radius: 8px; display: block; }
+.file-grid-thumb-inner { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 96px; }
+.file-grid-play-badge {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  display: flex; align-items: center; justify-content: center;
+  width: 36px; height: 36px; border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45); color: #fff; pointer-events: none;
+}
 .file-grid-card .file-grid-name { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .file-grid-card .file-grid-meta { font-size: 12px; color: var(--ink-secondary); }
 .file-grid-card .file-grid-check { display: flex; }

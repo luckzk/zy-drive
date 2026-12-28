@@ -75,6 +75,7 @@ type AddMountInput struct {
 	APIBase       string `json:"apiBase,omitempty"`       // API base override for Dropbox/Drive/cloud189 (tests / proxied deployments; normally empty)
 	RootID        string `json:"rootId,omitempty"`        // Drive root folder id, default "root"
 	WorkspaceID   string `json:"workspaceId,omitempty"`   // Drime workspace id, default "" = personal workspace (0)
+	WorkspaceName string `json:"workspaceName,omitempty"` // Drime workspace display name (non-secret, persisted for the sidebar label)
 	LocalPath     string `json:"localPath,omitempty"`     // local mount: absolute folder path
 	MegaEmail     string `json:"megaEmail,omitempty"`     // MEGA account email
 	MegaPassword  string `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
@@ -301,6 +302,9 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	if in.Provider != domain.ProviderLocal && a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
 	}
+	if err := a.checkDrimeWorkspaceFree(in, ""); err != nil {
+		return nil, err
+	}
 	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
 		return nil, err
@@ -350,6 +354,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		RootRef:        rootRefFor(in),
 		RootLabel:      rootLabelFor(in),
 		WorkspaceLabel: workspaceLabelFor(in),
+		WorkspaceID:    workspaceIDFor(in),
 		EndpointHost:   endpointHost(in.Endpoint),
 		// R2 monitoring edit state (v0.72.25): account id for
 		// the dialog to prefill, token presence only.
@@ -697,8 +702,11 @@ func (a *App) nonSecretConfig(in AddMountInput) map[string]string {
 		if in.Provider == domain.ProviderDrive && strings.TrimSpace(in.RootID) != "" {
 			cfg["rootId"] = strings.TrimSpace(in.RootID)
 		}
-		if in.Provider == domain.ProviderDrime && strings.TrimSpace(in.WorkspaceID) != "" {
-			cfg["workspace_id"] = strings.TrimSpace(in.WorkspaceID)
+		if in.Provider == domain.ProviderDrime {
+			cfg["workspace_id"] = drimeWorkspaceID(in.WorkspaceID)
+			if name := strings.TrimSpace(in.WorkspaceName); name != "" {
+				cfg["workspace_name"] = name
+			}
 		}
 		if in.Provider == domain.ProviderPCloud {
 			// The region (the user's choice) and the resolved
@@ -802,9 +810,38 @@ func rootRefFor(in AddMountInput) string {
 	}
 }
 
+// drimeWorkspaceID normalizes a Drime workspace id: "" (the
+// wizard's untouched default) is the personal space, id 0.
+func drimeWorkspaceID(id string) string {
+	if id = strings.TrimSpace(id); id != "" {
+		return id
+	}
+	return "0"
+}
+
+// workspaceIDFor is the normalized Drime workspace id of an
+// AddMountInput ("0" = personal space); "" for non-Drime mounts.
+func workspaceIDFor(in AddMountInput) string {
+	if in.Provider != domain.ProviderDrime {
+		return ""
+	}
+	return drimeWorkspaceID(in.WorkspaceID)
+}
+
+// workspaceIDFromConfig is workspaceIDFor over a persisted
+// non-secret config map (LoadMounts / summaries path). Old rows
+// without workspace_id are personal-space mounts.
+func workspaceIDFromConfig(provider domain.ProviderKind, cfg map[string]string) string {
+	if provider != domain.ProviderDrime {
+		return ""
+	}
+	return drimeWorkspaceID(cfg["workspace_id"])
+}
+
 // workspaceLabelFor is the display label of the Drime workspace an
-// AddMountInput binds to: "个人空间" when no workspace id was given
-// (workspace 0), "工作区 <id>" otherwise. "" for non-Drime mounts.
+// AddMountInput binds to: the workspace name the wizard picked
+// ("Xypass"), "个人空间" for workspace 0, and "工作区 <id>" when
+// no name is known (manual id entry). "" for non-Drime mounts.
 // The label is display only, but it is also the quota's scope —
 // the Drime quota endpoint returns the usage of exactly this
 // workspace, so the UI always shows the label next to the numbers.
@@ -812,22 +849,67 @@ func workspaceLabelFor(in AddMountInput) string {
 	if in.Provider != domain.ProviderDrime {
 		return ""
 	}
-	if id := strings.TrimSpace(in.WorkspaceID); id != "" {
+	if name := strings.TrimSpace(in.WorkspaceName); name != "" {
+		return name
+	}
+	if id := drimeWorkspaceID(in.WorkspaceID); id != "0" {
 		return "工作区 " + id
 	}
 	return "个人空间"
 }
 
 // workspaceLabelFromConfig is workspaceLabelFor over a persisted
-// non-secret config map (LoadMounts path).
+// non-secret config map (LoadMounts path). Mounts saved before
+// workspace_name existed fall back to "工作区 <id>".
 func workspaceLabelFromConfig(provider domain.ProviderKind, cfg map[string]string) string {
 	if provider != domain.ProviderDrime {
 		return ""
 	}
-	if id := strings.TrimSpace(cfg["workspace_id"]); id != "" {
+	if name := strings.TrimSpace(cfg["workspace_name"]); name != "" {
+		return name
+	}
+	if id := drimeWorkspaceID(cfg["workspace_id"]); id != "0" {
 		return "工作区 " + id
 	}
 	return "个人空间"
+}
+
+// checkDrimeWorkspaceFree rejects adding (or re-authorizing onto)
+// a Drime workspace that another mount already binds: one
+// workspace = one mount, duplicates only confuse the sidebar and
+// split caches. excludeID is the mount being re-authorized (""
+// on add). Persisted rows are the truth (a mount may not be
+// loaded into memory yet); in-memory handles cover DB-less use.
+func (a *App) checkDrimeWorkspaceFree(in AddMountInput, excludeID string) error {
+	if in.Provider != domain.ProviderDrime {
+		return nil
+	}
+	want := drimeWorkspaceID(in.WorkspaceID)
+	label := workspaceLabelFor(in)
+	if a.DB != nil {
+		if persisted, err := a.DB.ListMounts(); err == nil {
+			for _, pm := range persisted {
+				if pm.Mount.ID == excludeID || pm.Mount.Provider != domain.ProviderDrime {
+					continue
+				}
+				if workspaceIDFromConfig(pm.Mount.Provider, pm.Config) == want {
+					return fmt.Errorf("app: 工作区「%s」（ID %s）已经添加为网盘「%s」了，不能重复添加", label, want, pm.Mount.DisplayName)
+				}
+			}
+			return nil
+		}
+	}
+	a.mountsMu.RLock()
+	defer a.mountsMu.RUnlock()
+	for id, h := range a.mounts {
+		if id == excludeID || h.Mount == nil || h.Mount.Provider != domain.ProviderDrime {
+			continue
+		}
+		if drimeWorkspaceID(h.Mount.WorkspaceID) == want {
+			return fmt.Errorf("app: 工作区「%s」（ID %s）已经添加为网盘「%s」了，不能重复添加", label, want, h.Mount.DisplayName)
+		}
+	}
+	return nil
 }
 
 // familyCloudFromConfig reports whether a persisted 189 mount
@@ -943,6 +1025,7 @@ func (a *App) MountSummaries() []*domain.MountSummary {
 			Group:          pm.Mount.Group,
 			SortOrder:      pm.Mount.SortOrder,
 			WorkspaceLabel: workspaceLabelFromConfig(pm.Mount.Provider, pm.Config),
+			WorkspaceID:    workspaceIDFromConfig(pm.Mount.Provider, pm.Config),
 			EndpointHost:   endpointHost(pm.Config["endpoint"]),
 			Verified:       pm.Mount.Verified,
 		})
@@ -1311,6 +1394,19 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	if credentialsEmpty(in) {
 		return a.updateMountCredentialsKeepCreds(ctx, id, in)
 	}
+	// Re-auth without picking from the list (manual id / untouched
+	// form) carries no workspace name: keep the stored name when
+	// the workspace itself did not change, so the sidebar label
+	// does not regress from "Xypass" to "工作区 8822".
+	if in.Provider == domain.ProviderDrime && strings.TrimSpace(in.WorkspaceName) == "" {
+		if cfgMap, err := a.persistedConfig(id); err == nil &&
+			workspaceIDFromConfig(in.Provider, cfgMap) == drimeWorkspaceID(in.WorkspaceID) {
+			in.WorkspaceName = cfgMap["workspace_name"]
+		}
+	}
+	if err := a.checkDrimeWorkspaceFree(in, id); err != nil {
+		return nil, err
+	}
 	// 189 family mount (Phase 7): a re-authorization keeps the
 	// mount on its own cloud — the wizard input never carries
 	// the cloud type, so it is restored from the stored mount
@@ -1405,6 +1501,7 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	m.RootRef = rootRefFor(in)
 	m.RootLabel = rootLabelFor(in)
 	m.WorkspaceLabel = workspaceLabelFor(in)
+	m.WorkspaceID = workspaceIDFor(in)
 	m.EndpointHost = endpointHost(in.Endpoint)
 	m.CloudflareAccountID = strings.TrimSpace(in.CloudflareAccountID)
 	m.HasCloudflareToken = strings.TrimSpace(in.CloudflareAPIToken) != ""
