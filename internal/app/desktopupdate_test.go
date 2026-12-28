@@ -529,7 +529,8 @@ func TestDesktopUpdateRedirectToEvilHostRejected(t *testing.T) {
 func TestDesktopInstallScriptQuoting(t *testing.T) {
 	evil := "/tmp/sta ged/$(rm -rf ~)/it's.app"
 	script := desktopInstallScript(4242, evil, "/Applications/ZyDrive.app",
-		"/tmp/up dates/backup/ZyDrive.app", "/tmp/up dates/a.zip", "/tmp/up dates/update.log")
+		"/tmp/up dates/backup/ZyDrive.app", "/tmp/up dates/a.zip", "/tmp/up dates/update.log",
+		"/tmp/up dates/last-result.json", "99.0.0")
 	if !strings.Contains(script, `STAGED_APP='/tmp/sta ged/$(rm -rf ~)/it'\''s.app'`) {
 		t.Fatalf("staged path not safely quoted:\n%s", script)
 	}
@@ -592,5 +593,330 @@ func TestDesktopUpdateBlockedOnProBuild(t *testing.T) {
 	if _, err := app.StartDesktopUpdate(context.Background()); err == nil ||
 		!strings.Contains(err.Error(), "Pro") {
 		t.Fatalf("start err=%v", err)
+	}
+}
+
+// A failed download keeps the .part; retrying resumes with
+// Range + If-Range and the whole-package SHA256 still verifies.
+func TestDesktopUpdateResumeAfterFailure(t *testing.T) {
+	fakeInstalledEnv(t)
+	zipData := fakeBundleZip(t, "99.0.0", nil)
+	assetName := DesktopAssetName("99.0.0")
+	half := len(zipData) / 2
+	var zipReqs atomic.Int64
+	var gotRange, gotIfRange atomic.Value
+	serveFakeRelease(t, "99.0.0", "", map[string][]byte{
+		checksumsAssetName: checksumsFor(assetName, zipData),
+	}, map[string]http.HandlerFunc{
+		assetName: func(w http.ResponseWriter, r *http.Request) {
+			n := zipReqs.Add(1)
+			w.Header().Set("ETag", `"abc"`)
+			if n == 1 {
+				// Die mid-body: declared length is the full
+				// package, only half arrives.
+				w.Header().Set("Content-Length", fmt.Sprint(len(zipData)))
+				_, _ = w.Write(zipData[:half])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				return
+			}
+			gotRange.Store(r.Header.Get("Range"))
+			gotIfRange.Store(r.Header.Get("If-Range"))
+			w.Header().Set("Content-Range",
+				fmt.Sprintf("bytes %d-%d/%d", half, len(zipData)-1, len(zipData)))
+			w.Header().Set("Content-Length", fmt.Sprint(len(zipData)-half))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(zipData[half:])
+		},
+	}, map[string]int64{assetName: int64(len(zipData))})
+
+	app := &App{configDir: t.TempDir()}
+	if _, err := app.StartDesktopUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := waitUpdatePhase(t, app, "error", "staged")
+	if st.Phase != "error" || !strings.Contains(st.Error, "接着下") {
+		t.Fatalf("first attempt status=%+v", st)
+	}
+	partPath := filepath.Join(app.configDir, "updates", "99.0.0", assetName+".part")
+	info, err := os.Stat(partPath)
+	if err != nil || info.Size() != int64(half) {
+		t.Fatalf("part info=%v err=%v want %d bytes kept", info, err, half)
+	}
+
+	// Retry: resumes instead of restarting.
+	if _, err := app.StartDesktopUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st = waitUpdatePhase(t, app, "staged", "error")
+	if st.Phase != "staged" {
+		t.Fatalf("resume status=%+v", st)
+	}
+	if got := gotRange.Load(); got != fmt.Sprintf("bytes=%d-", half) {
+		t.Fatalf("Range header=%v want bytes=%d-", got, half)
+	}
+	if got := gotIfRange.Load(); got != `"abc"` {
+		t.Fatalf("If-Range header=%v want %q", got, `"abc"`)
+	}
+	if _, err := os.Stat(partPath); !os.IsNotExist(err) {
+		t.Fatalf("part not promoted after resume, stat err=%v", err)
+	}
+}
+
+// Resume fallbacks: server ignores Range (200), answers 416,
+// or the ETag changed under a 206 — all restart from scratch
+// and still stage a verified package.
+func TestDesktopUpdateResumeFallbacks(t *testing.T) {
+	zipData := fakeBundleZip(t, "99.0.0", nil)
+	assetName := DesktopAssetName("99.0.0")
+	cases := []struct {
+		name    string
+		handler func(reqs *atomic.Int64) http.HandlerFunc
+		wantReq int64
+	}{
+		{"range ignored", func(reqs *atomic.Int64) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				reqs.Add(1)
+				w.Header().Set("ETag", `"abc"`)
+				_, _ = w.Write(zipData)
+			}
+		}, 1},
+		{"416 then fresh", func(reqs *atomic.Int64) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				reqs.Add(1)
+				if r.Header.Get("Range") != "" {
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				_, _ = w.Write(zipData)
+			}
+		}, 2},
+		{"etag changed under 206", func(reqs *atomic.Int64) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				n := reqs.Add(1)
+				if n == 1 {
+					w.Header().Set("ETag", `"xyz"`)
+					w.Header().Set("Content-Range",
+						fmt.Sprintf("bytes 100-%d/%d", len(zipData)-1, len(zipData)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(zipData[100:])
+					return
+				}
+				if r.Header.Get("Range") != "" {
+					t.Errorf("fresh retry still sent Range %q", r.Header.Get("Range"))
+				}
+				_, _ = w.Write(zipData)
+			}
+		}, 2},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fakeInstalledEnv(t)
+			var reqs atomic.Int64
+			serveFakeRelease(t, "99.0.0", "", map[string][]byte{
+				checksumsAssetName: checksumsFor(assetName, zipData),
+			}, map[string]http.HandlerFunc{
+				assetName: c.handler(&reqs),
+			}, map[string]int64{assetName: int64(len(zipData))})
+			app := &App{configDir: t.TempDir()}
+			// Pre-seed a trusted partial from a previous attempt.
+			dir := filepath.Join(app.configDir, "updates", "99.0.0")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, assetName+".part"), zipData[:100], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			meta := fmt.Sprintf(`{"asset":%q,"etag":"\"abc\"","total":%d}`, assetName, len(zipData))
+			if err := os.WriteFile(filepath.Join(dir, assetName+".part.meta"), []byte(meta), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := app.StartDesktopUpdate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			st := waitUpdatePhase(t, app, "staged", "error")
+			if st.Phase != "staged" {
+				t.Fatalf("status=%+v", st)
+			}
+			if got := reqs.Load(); got != c.wantReq {
+				t.Fatalf("zip requests=%d want %d", got, c.wantReq)
+			}
+		})
+	}
+}
+
+// No bytes for the idle timeout = stalled: the download stops
+// (instead of hanging on a whole-request timeout that would
+// also kill slow-but-progressing downloads) and the partial
+// is kept for resume.
+func TestDesktopUpdateIdleTimeoutKeepsPart(t *testing.T) {
+	fakeInstalledEnv(t)
+	oldIdle := releaseDownloadIdleTimeout
+	releaseDownloadIdleTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { releaseDownloadIdleTimeout = oldIdle })
+	zipData := fakeBundleZip(t, "99.0.0", nil)
+	assetName := DesktopAssetName("99.0.0")
+	var fr *fakeReleaseServer
+	fr = serveFakeRelease(t, "99.0.0", "", map[string][]byte{
+		checksumsAssetName: checksumsFor(assetName, zipData),
+	}, map[string]http.HandlerFunc{
+		assetName: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprint(10<<20))
+			_, _ = w.Write(zipData[:100])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-fr.release:
+			}
+		},
+	}, map[string]int64{assetName: 10 << 20})
+	app := &App{configDir: t.TempDir()}
+	if _, err := app.StartDesktopUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := waitUpdatePhase(t, app, "error", "staged")
+	if st.Phase != "error" || !strings.Contains(st.Error, "没进展") {
+		t.Fatalf("status=%+v", st)
+	}
+	partPath := filepath.Join(app.configDir, "updates", "99.0.0", assetName+".part")
+	if info, err := os.Stat(partPath); err != nil || info.Size() != 100 {
+		t.Fatalf("part info=%v err=%v want 100 bytes kept", info, err)
+	}
+}
+
+// Install is one-shot: a second call after a successful launch
+// is refused; a launch failure releases the guard for retry.
+func TestInstallDesktopUpdateOneShot(t *testing.T) {
+	fakeInstalledEnv(t)
+	zipData := fakeBundleZip(t, "99.0.0", nil)
+	assetName := DesktopAssetName("99.0.0")
+	serveFakeRelease(t, "99.0.0", "", map[string][]byte{
+		assetName:          zipData,
+		checksumsAssetName: checksumsFor(assetName, zipData),
+	}, nil, nil)
+	app := &App{configDir: t.TempDir()}
+	if _, err := app.StartDesktopUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := waitUpdatePhase(t, app, "staged", "error"); st.Phase != "staged" {
+		t.Fatalf("status=%+v", st)
+	}
+	var launches atomic.Int64
+	oldLaunch := launchUpdateScriptFn
+	launchUpdateScriptFn = func(p string) error {
+		if launches.Add(1) == 1 {
+			return fmt.Errorf("boom")
+		}
+		return nil
+	}
+	t.Cleanup(func() { launchUpdateScriptFn = oldLaunch })
+	if err := app.InstallDesktopUpdate(context.Background()); err == nil {
+		t.Fatal("first install (launch failure) accepted")
+	}
+	if err := app.InstallDesktopUpdate(context.Background()); err != nil {
+		t.Fatalf("retry after launch failure refused: %v", err)
+	}
+	err := app.InstallDesktopUpdate(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "已经在安装") {
+		t.Fatalf("second install err=%v want one-shot refusal", err)
+	}
+	if got := launches.Load(); got != 2 {
+		t.Fatalf("launches=%d want 2 (failed + successful, no third)", got)
+	}
+}
+
+// Script contract: every failure path reopens the old version
+// and writes a result; the backup is deleted only after the
+// new process is confirmed alive; a new version that never
+// comes up rolls back.
+func TestDesktopInstallScriptFailurePaths(t *testing.T) {
+	script := desktopInstallScript(4242, "/tmp/up/extracted/ZyDrive.app",
+		"/Applications/ZyDrive.app", "/tmp/up/backup/ZyDrive.app",
+		"/tmp/up/a.zip", "/tmp/up/update.log", "/tmp/up/last-result.json", "99.0.0")
+	for _, want := range []string{
+		"RESULT_PATH='/tmp/up/last-result.json'",
+		"NEW_VERSION='99.0.0'",
+		"write_result()",
+		"reopen_old()",
+		"fail_early()",
+		`fail_early "更新没装上：下载好的新版不见了`,
+		`等了 120 秒旧版还没退出`,
+		`fail_early "更新没装上：备份旧版失败`,
+		`write_result false`,
+		`write_result true "已更新到 $NEW_VERSION。"`,
+		`rollback "新版打开后没能正常启动"`,
+		`rollback "新版打开失败"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q\n%s", want, script)
+		}
+	}
+	// fail_early and rollback both reopen the old version.
+	if n := strings.Count(script, "reopen_old"); n < 3 {
+		t.Errorf("reopen_old occurrences=%d want definition + fail_early + rollback calls", n)
+	}
+	// Backup deletion happens only after the alive check.
+	aliveIdx := strings.Index(script, "确认进程存活")
+	rmIdx := strings.Index(script, `rm -rf "$BACKUP_APP" "$ZIP_PATH"`)
+	if aliveIdx < 0 || rmIdx < 0 || rmIdx < aliveIdx {
+		t.Errorf("backup removed before alive confirmation (alive=%d rm=%d)", aliveIdx, rmIdx)
+	}
+	// The alive check itself polls the bundle's MacOS dir.
+	if !strings.Contains(script[aliveIdx:], `pgrep -f "$DEST_APP/Contents/MacOS/"`) {
+		t.Errorf("alive check does not pgrep the MacOS dir\n%s", script[aliveIdx:])
+	}
+}
+
+// The install script's result file is consumed once into the
+// status (success and failure alike); corrupt files are
+// dropped silently instead of wedging the about page.
+func TestDesktopUpdateLastResultConsumed(t *testing.T) {
+	writeResult := func(t *testing.T, app *App, body string) string {
+		t.Helper()
+		dir := filepath.Join(app.configDir, "updates")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "last-result.json")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	app := &App{configDir: t.TempDir()}
+	path := writeResult(t, app,
+		`{"ok":false,"version":"99.0.0","message":"更新没装上：新版打开后没能正常启动。已自动恢复到旧版，可以稍后重新下载更新。","time":"2026-12-28T22:00:00+0800"}`)
+	st := app.DesktopUpdateStatus()
+	if st.LastResult == nil || st.LastResult.OK ||
+		!strings.Contains(st.LastResult.Message, "已自动恢复到旧版") {
+		t.Fatalf("status=%+v lastResult=%+v", st, st.LastResult)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("result file not consumed, stat err=%v", err)
+	}
+	// Cached for the session (about page re-renders), but the
+	// file is gone so the next launch won't show it again.
+	if st := app.DesktopUpdateStatus(); st.LastResult == nil {
+		t.Fatal("cached lastResult lost within session")
+	}
+
+	app2 := &App{configDir: t.TempDir()}
+	writeResult(t, app2, `{"ok":true,"version":"99.0.0","message":"已更新到 99.0.0。","time":"2026-12-28T22:00:00+0800"}`)
+	if st := app2.DesktopUpdateStatus(); st.LastResult == nil || !st.LastResult.OK ||
+		st.LastResult.Message != "已更新到 99.0.0。" {
+		t.Fatalf("success status=%+v lastResult=%+v", st, st.LastResult)
+	}
+
+	app3 := &App{configDir: t.TempDir()}
+	path3 := writeResult(t, app3, `not json`)
+	if st := app3.DesktopUpdateStatus(); st.LastResult != nil {
+		t.Fatalf("corrupt result surfaced: %+v", st.LastResult)
+	}
+	if _, err := os.Stat(path3); !os.IsNotExist(err) {
+		t.Fatalf("corrupt result file not dropped, stat err=%v", err)
 	}
 }

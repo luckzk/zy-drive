@@ -17,6 +17,28 @@ export interface ExistingDrimeMount {
   // before workspaceId was exposed may carry "" — treated as "0"
   // only when the backend says so, so callers normalize first.
   workspaceId: string
+  // Which Drime account the mount's token belongs to ("" for
+  // mounts saved before the identity was recorded).
+  accountId?: string
+}
+
+// normalizeWorkspaceId: "" (untouched / cleared selection) is the
+// personal space, id 0 — the same normalization the backend
+// applies at save. Every comparison goes through this so a
+// cleared selection can never silently mean something else.
+export function normalizeWorkspaceId(id: string | undefined | null): string {
+  const v = (id ?? '').trim()
+  return v === '' ? '0' : v
+}
+
+// workspaceLabelForId names a workspace id for messages when the
+// fetched list may not be on hand: personal space, the known
+// name when given, else 工作区 <id>.
+export function workspaceLabelForId(id: string, knownName?: string): string {
+  const norm = normalizeWorkspaceId(id)
+  if (norm === '0') return '个人空间'
+  const name = (knownName ?? '').trim()
+  return name && name !== '个人空间' ? name : `工作区 ${norm}`
 }
 
 // workspaceDisplayName: id 0 is always 个人空间 whatever the API
@@ -42,13 +64,28 @@ export function workspaceRoleLabel(role?: string): string {
 // addedWorkspaceMounts maps workspace id -> the existing mount
 // bound to it (excluding the mount being re-authorized, whose own
 // workspace stays selectable and is marked 当前工作区 instead).
+//
+// The marking is per account: every Drime account has a personal
+// space id 0, so workspace id alone would grey out a second
+// account's personal space as already added. Only mounts of the
+// SAME account as the pasted token (currentAccountId, learned
+// from the workspace-list fetch) count. When the current account
+// is unknown, nothing is greyed — guessing would mis-mark another
+// account's space; the backend guard still catches a true
+// duplicate at save. Legacy mounts with no recorded account are
+// likewise not greyed against a known account (mirrors the
+// backend migration口径; re-authorizing them backfills it).
 export function addedWorkspaceMounts(
   mounts: ExistingDrimeMount[],
   reauthMountId?: string,
+  currentAccountId?: string,
 ): Map<string, ExistingDrimeMount> {
   const out = new Map<string, ExistingDrimeMount>()
+  const current = (currentAccountId ?? '').trim()
+  if (!current) return out
   for (const m of mounts) {
     if (reauthMountId && m.id === reauthMountId) continue
+    if ((m.accountId ?? '').trim() !== current) continue
     const ws = (m.workspaceId ?? '').trim()
     // Unknown binding (stale cache shape): don't guess personal
     // space — the backend duplicate guard still catches it.
@@ -56,6 +93,56 @@ export function addedWorkspaceMounts(
     if (!out.has(ws)) out.set(ws, m)
   }
   return out
+}
+
+// WorkspaceMove is a re-authorization that would rebind the
+// mount to a different workspace than the one it is on now.
+export interface WorkspaceMove {
+  fromId: string
+  fromName: string
+  toId: string
+  toName: string
+}
+
+// reauthWorkspaceMove decides whether saving a re-authorization
+// needs an explicit move confirmation: the selected workspace
+// (empty/cleared = personal space) differs from the mount's
+// current workspace. Returns null when they match — the common
+// paste-a-fresh-token save must not prompt. This is the guard
+// against the old silent slide: token edit cleared the selection
+// and an untouched save quietly moved a team-workspace mount
+// onto the personal space.
+export function reauthWorkspaceMove(
+  current: { workspaceId?: string; workspaceLabel?: string },
+  selectedId: string,
+  selectedName?: string,
+): WorkspaceMove | null {
+  const fromId = normalizeWorkspaceId(current.workspaceId)
+  const toId = normalizeWorkspaceId(selectedId)
+  if (fromId === toId) return null
+  return {
+    fromId,
+    fromName: workspaceLabelForId(fromId, current.workspaceLabel),
+    toId,
+    toName: workspaceLabelForId(toId, selectedName),
+  }
+}
+
+// createWorkspaceFetchGuard is the generation guard for workspace
+// list fetches: each fetch takes a sequence number, editing the
+// token (or starting a newer fetch) invalidates older ones, and
+// only the latest fetch may apply its result — a slow response
+// for the previous token must never overwrite the new list (or
+// resurrect a list the token edit just cleared).
+export function createWorkspaceFetchGuard() {
+  let seq = 0
+  return {
+    begin: (): number => ++seq,
+    invalidate: (): void => {
+      seq++
+    },
+    isCurrent: (mine: number): boolean => mine === seq,
+  }
 }
 
 // pickDefaultWorkspace decides the selection after a list fetch:

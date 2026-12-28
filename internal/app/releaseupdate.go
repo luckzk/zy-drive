@@ -27,6 +27,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/agentapi"
 	"github.com/luckzk/zy-drive/internal/netproxy"
@@ -35,10 +37,69 @@ import (
 
 // 可替换端点（测试注入 httptest）。
 var (
-	githubAPIBase       = "https://api.github.com"
-	githubRepo          = "luckzk/zy-drive"
+	githubAPIBase = "https://api.github.com"
+	githubRepo    = "luckzk/zy-drive"
+	// releaseHTTPClientFn 是 API 查询类小请求的客户端：
+	// 120s 整包超时没问题（响应就几 KB）。
 	releaseHTTPClientFn = func() *http.Client { return netproxy.NewClient(120) }
+	// releaseDownloadIdleTimeout 是资产下载的无进展超时：
+	// 连续这么久一个字节都没收到才断。整包不设总超时——
+	// 慢网下几十 MB 的包下几分钟是正常的，120s 整包超时
+	// 会把好好的下载掐死。测试可调小。
+	releaseDownloadIdleTimeout = 60 * time.Second
 )
+
+// releaseAssetClient is the client for Release asset downloads
+// (desktop zip, checksums, Agent binary): same transport/proxy
+// as the API client but NO whole-request timeout — a slow link
+// legitimately needs minutes for tens of MB. Stalled transfers
+// are caught by the idle watchdog instead (newIdleWatchdog).
+func releaseAssetClient() *http.Client {
+	base := releaseHTTPClientFn()
+	client := *base
+	client.Timeout = 0
+	return &client
+}
+
+// idleWatchdog cancels a download context when no bytes have
+// arrived for the idle timeout. progress() re-arms it on every
+// chunk; fired() distinguishes "stalled" from a user cancel
+// (the parent context is untouched).
+type idleWatchdog struct {
+	timer   *time.Timer
+	timeout time.Duration
+	fired   atomic.Bool
+}
+
+func newIdleWatchdog(ctx context.Context, timeout time.Duration) (context.Context, *idleWatchdog) {
+	ctx, cancel := context.WithCancel(ctx)
+	w := &idleWatchdog{timeout: timeout}
+	w.timer = time.AfterFunc(timeout, func() {
+		w.fired.Store(true)
+		cancel()
+	})
+	return ctx, w
+}
+
+func (w *idleWatchdog) progress() { w.timer.Reset(w.timeout) }
+func (w *idleWatchdog) stop()     { w.timer.Stop() }
+func (w *idleWatchdog) stalled() bool {
+	return w.fired.Load()
+}
+
+// idleProgressReader re-arms the watchdog whenever bytes flow.
+type idleProgressReader struct {
+	r io.Reader
+	w *idleWatchdog
+}
+
+func (p *idleProgressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.w.progress()
+	}
+	return n, err
+}
 
 // AgentAssetName is the Release asset naming convention, kept
 // in sync with .github/workflows/release-macos.yml.
@@ -194,21 +255,31 @@ func (a *App) AgentCheckGitHubUpdate(ctx context.Context, id string) (*AgentGitH
 }
 
 func downloadAsset(ctx context.Context, url string, limit int64) ([]byte, error) {
+	// Asset download: no whole-request timeout (slow links need
+	// minutes), only the no-progress watchdog.
+	ctx, watchdog := newIdleWatchdog(ctx, releaseDownloadIdleTimeout)
+	defer watchdog.stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "ZyDrive/"+version.AppVersion)
-	resp, err := releaseHTTPClientFn().Do(req)
+	resp, err := releaseAssetClient().Do(req)
 	if err != nil {
+		if watchdog.stalled() {
+			return nil, fmt.Errorf("下载长时间没进展（%s 没收到数据），已中止，请重试", releaseDownloadIdleTimeout)
+		}
 		return nil, fmt.Errorf("下载失败（网络不通？）：%v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("下载失败：HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	body, err := io.ReadAll(io.LimitReader(&idleProgressReader{r: resp.Body, w: watchdog}, limit+1))
 	if err != nil {
+		if watchdog.stalled() {
+			return nil, fmt.Errorf("下载长时间没进展（%s 没收到数据），已中止，请重试", releaseDownloadIdleTimeout)
+		}
 		return nil, fmt.Errorf("下载中断：%v", err)
 	}
 	if int64(len(body)) > limit {

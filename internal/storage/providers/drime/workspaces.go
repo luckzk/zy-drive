@@ -56,12 +56,9 @@ func ListWorkspaces(ctx context.Context, apiBase, token string) ([]Workspace, er
 	return ListWorkspacesWithProxy(ctx, apiBase, token, netproxy.Current())
 }
 
-// ListWorkspacesWithProxy is ListWorkspaces on a transport bound
-// to one proxy config (see ListWorkspaces).
-func ListWorkspacesWithProxy(ctx context.Context, apiBase, token string, proxy netproxy.Config) ([]Workspace, error) {
-	if strings.TrimSpace(token) == "" {
-		return nil, fmt.Errorf("drime: 需要先粘贴个人访问令牌，才能拉工作区列表")
-	}
+// staticClient builds the one-shot Bearer client the standalone
+// calls below share (workspace list, account identity).
+func staticClient(apiBase, token string, proxy netproxy.Config) (string, *shttp.Client) {
 	if strings.TrimSpace(apiBase) == "" {
 		apiBase = defaultAPIBase
 	}
@@ -71,6 +68,59 @@ func ListWorkspacesWithProxy(ctx context.Context, apiBase, token string, proxy n
 		Timeout:   30 * time.Second,
 		Transport: staticBearerTransport{base: netproxy.TransportOrShared(proxy), token: strings.TrimSpace(token)},
 	}
+	return apiBase, client
+}
+
+// FetchAccountID resolves which Drime account a token belongs to
+// via GET /users/me ({"user": {"id": N, "email": "..."}}). The id
+// is the account dimension of the duplicate-workspace guard: two
+// accounts both have a personal workspace id 0, and only the
+// account tells them apart. The id is non-secret and persisted in
+// the mount's non-secret config. Email is the fallback identity
+// when the server omits the id.
+func FetchAccountID(ctx context.Context, apiBase, token string, proxy netproxy.Config) (string, error) {
+	if strings.TrimSpace(token) == "" {
+		return "", fmt.Errorf("drime: 需要先粘贴个人访问令牌，才能确认账号")
+	}
+	apiBase, client := staticClient(apiBase, token, proxy)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/users/me", nil)
+	if err != nil {
+		return "", fmt.Errorf("drime: 确认账号：%w", err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	resp, err := client.Do(ctx, req)
+	if err != nil {
+		return "", fmt.Errorf("drime: 确认账号：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", readAPIError(resp)
+	}
+	var body struct {
+		User struct {
+			ID    json.RawMessage `json:"id"`
+			Email string          `json:"email"`
+		} `json:"user"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return "", fmt.Errorf("drime: 确认账号：返回内容解析失败：%w", err)
+	}
+	if id := strings.Trim(strings.TrimSpace(string(body.User.ID)), `"`); id != "" && id != "null" && id != "0" {
+		return id, nil
+	}
+	if email := strings.ToLower(strings.TrimSpace(body.User.Email)); email != "" {
+		return email, nil
+	}
+	return "", fmt.Errorf("drime: 确认账号：服务器没有返回账号标识")
+}
+
+// ListWorkspacesWithProxy is ListWorkspaces on a transport bound
+// to one proxy config (see ListWorkspaces).
+func ListWorkspacesWithProxy(ctx context.Context, apiBase, token string, proxy netproxy.Config) ([]Workspace, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("drime: 需要先粘贴个人访问令牌，才能拉工作区列表")
+	}
+	apiBase, client := staticClient(apiBase, token, proxy)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/me/workspaces", nil)
 	if err != nil {
 		return nil, fmt.Errorf("drime: 工作区列表：%w", err)

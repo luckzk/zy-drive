@@ -119,6 +119,14 @@ type Mount struct {
 	// config. The add-mount wizard uses it to mark workspaces
 	// that are already added; "" for non-Drime mounts.
 	WorkspaceID string `json:"workspaceId,omitempty"`
+	// DrimeAccountID is which Drime account this mount's token
+	// belongs to (GET /users/me id, non-secret, from the stored
+	// config). The add-mount wizard uses it to mark already-added
+	// workspaces per account: a second account's personal space
+	// (also workspace id 0) is not already added. "" for
+	// non-Drime mounts and Drime mounts saved before the identity
+	// was recorded (re-authorizing backfills it).
+	DrimeAccountID string `json:"drimeAccountId,omitempty"`
 	// FamilyCloud marks a 189 mount that serves the family cloud
 	// (Phase 7): a second mount of the same account, signed with
 	// the family session keys. Display only — the driver reads
@@ -225,6 +233,7 @@ type MountSummary struct {
 	SortOrder      int          `json:"sortOrder"`
 	WorkspaceLabel string       `json:"workspaceLabel,omitempty"`
 	WorkspaceID    string       `json:"workspaceId,omitempty"`
+	DrimeAccountID string       `json:"drimeAccountId,omitempty"`
 	EndpointHost   string       `json:"endpointHost,omitempty"`
 	Verified       bool         `json:"verified"`
 }

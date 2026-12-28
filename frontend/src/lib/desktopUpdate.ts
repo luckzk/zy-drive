@@ -6,18 +6,32 @@ import { formatSize, formatTime } from './format.ts'
 
 export type DesktopUpdatePhase = 'idle' | 'downloading' | 'verifying' | 'staged' | 'error'
 
+export interface DesktopUpdateResultLike {
+  ok: boolean
+  version?: string
+  message?: string
+  time?: string
+}
+
 export interface DesktopUpdateStatusLike {
   phase: DesktopUpdatePhase
   version?: string
   downloadedBytes: number
   totalBytes: number
   percent: number
+  // 后端实时估算；0/缺失 = 还估不出来，不显示，不编数。
+  speedBytesPerSec?: number
+  etaSeconds?: number
   message?: string
   error?: string
+  // 上次安装脚本的结论（成功「已更新到 X」/失败原因），
+  // 后端读到结果文件后带在状态里，看过可关闭。
+  lastResult?: DesktopUpdateResultLike | null
 }
 
 // 下载/校验中才需要轮询；staged/error/idle 是终态（error 可重试）。
-export function isUpdateActive(phase: DesktopUpdatePhase): boolean {
+// phase 收 string：生成绑定里它是 string，未知值按非活跃处理。
+export function isUpdateActive(phase: string): boolean {
   return phase === 'downloading' || phase === 'verifying'
 }
 
@@ -48,17 +62,48 @@ export function updatePhaseLabel(status: DesktopUpdateStatusLike): string {
   }
 }
 
-// 「45% · 12.3 MB / 27.0 MB」；总大小未知时只报已下多少，
-// 不编总数。校验阶段字节已下完，只报百分比没意义，给空串
-// 让调用方只显示阶段文案。
+// 剩余时间人话：「还剩约 30 秒 / 3 分钟 / 1.5 小时」。
+// 非正数/非有限数给空串（估不出来就不显示）。
+export function formatEta(seconds?: number | null): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return ''
+  if (seconds < 60) return `还剩约 ${Math.ceil(seconds)} 秒`
+  if (seconds < 3600) return `还剩约 ${Math.ceil(seconds / 60)} 分钟`
+  return `还剩约 ${(seconds / 3600).toFixed(1)} 小时`
+}
+
+// 「45% · 12.3 MB / 27.0 MB · 1.2 MB/s · 还剩约 12 秒」；
+// 总大小未知时只报已下多少，不编总数；速度/剩余估不出来
+// 就不显示那一段。校验阶段字节已下完，只报百分比没意义，
+// 给空串让调用方只显示阶段文案。
 export function updateProgressText(status: DesktopUpdateStatusLike): string {
   if (status.phase === 'verifying' || status.phase === 'staged') return ''
   const pct = `${clampPercent(status)}%`
+  let text: string
   if (status.totalBytes > 0) {
-    return `${pct} · ${formatSize(Math.max(0, status.downloadedBytes))} / ${formatSize(status.totalBytes)}`
+    text = `${pct} · ${formatSize(Math.max(0, status.downloadedBytes))} / ${formatSize(status.totalBytes)}`
+  } else if (status.downloadedBytes > 0) {
+    text = `${pct} · 已下载 ${formatSize(status.downloadedBytes)}`
+  } else {
+    text = pct
   }
-  if (status.downloadedBytes > 0) return `${pct} · 已下载 ${formatSize(status.downloadedBytes)}`
-  return pct
+  if (status.phase === 'downloading' && status.speedBytesPerSec && status.speedBytesPerSec > 0) {
+    text += ` · ${formatSize(status.speedBytesPerSec)}/s`
+    const eta = formatEta(status.etaSeconds)
+    if (eta) text += ` · ${eta}`
+  }
+  return text
+}
+
+// 上次安装结论的人话：优先后端脚本写好的 message；缺失时
+// 按 ok/version 兜底，绝不显示空白或内部字段。无结果给空串。
+export function updateResultText(
+  result?: DesktopUpdateResultLike | null,
+): string {
+  if (!result) return ''
+  const msg = (result.message ?? '').trim()
+  if (msg) return msg
+  if (result.ok) return result.version ? `已更新到 ${result.version}。` : '已更新到最新版。'
+  return '上次更新没装上，已恢复旧版，可以稍后重新下载更新。'
 }
 
 // GitHub 发布时间（ISO）→ 本地时间文案；拿不到/解析不了给

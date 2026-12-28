@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckzk/zy-drive/internal/netproxy"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/storage/contracttest"
 	shttp "github.com/luckzk/zy-drive/internal/storage/http"
@@ -1473,6 +1474,45 @@ func TestListWorkspacesBadToken(t *testing.T) {
 // TestListWorkspacesEmptyToken: no token, no request.
 func TestListWorkspacesEmptyToken(t *testing.T) {
 	if _, err := ListWorkspaces(t.Context(), "", ""); err == nil {
+		t.Fatal("empty token must fail before any request")
+	}
+}
+
+// TestFetchAccountID: GET /users/me resolves the token's account
+// id (the per-account dimension of the duplicate guard); a
+// string id and the email fallback both normalize.
+func TestFetchAccountID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/users/me" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer numeric":
+			_, _ = w.Write([]byte(`{"user":{"id":42,"email":"a@example.com"}}`))
+		case "Bearer stringy":
+			_, _ = w.Write([]byte(`{"user":{"id":"77","email":"b@example.com"}}`))
+		case "Bearer email-only":
+			_, _ = w.Write([]byte(`{"user":{"email":"C@Example.com"}}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Unauthenticated."}`))
+		}
+	}))
+	defer srv.Close()
+	for token, want := range map[string]string{
+		"numeric": "42", "stringy": "77", "email-only": "c@example.com",
+	} {
+		id, err := FetchAccountID(t.Context(), srv.URL+"/api/v1", token, netproxy.Config{})
+		if err != nil || id != want {
+			t.Fatalf("FetchAccountID(%s) = %q, %v; want %q", token, id, err, want)
+		}
+	}
+	if _, err := FetchAccountID(t.Context(), srv.URL+"/api/v1", "wrong", netproxy.Config{}); err == nil {
+		t.Fatal("wrong token must fail")
+	}
+	if _, err := FetchAccountID(t.Context(), "", "", netproxy.Config{}); err == nil {
 		t.Fatal("empty token must fail before any request")
 	}
 }

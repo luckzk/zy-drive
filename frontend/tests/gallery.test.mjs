@@ -21,7 +21,9 @@ import {
   sourceColor,
   sourceLabel,
   streamCount,
+  gridThumbNeedsFetch,
   thumbCacheCleared,
+  thumbFingerprint,
   thumbModeLabel,
   thumbNeedsUpgrade,
   thumbRequestWidth,
@@ -259,4 +261,44 @@ test('thumb cache cleared: collapse trips, eviction trim does not', () => {
   assert.equal(thumbCacheCleared(prev, { sizeBytes: 120_000_000, fileCount: 2400 }), false)
   assert.equal(thumbCacheCleared(null, { sizeBytes: 0, fileCount: 0 }), false)
   assert.equal(thumbCacheCleared({ sizeBytes: 0, fileCount: 0 }, { sizeBytes: 0, fileCount: 0 }), false)
+})
+
+test('grid thumb invalidation: changed version re-asks, refresh retries failures only', () => {
+  const fp = thumbFingerprint('m1', '/照片/a.jpg', 'image', 1000, '2026-12-28T10:00:00Z')
+  // Fingerprint is the file version: any of mount/ref/kind/
+  // size/modTime moving changes it, identical inputs do not.
+  assert.equal(thumbFingerprint('m1', '/照片/a.jpg', 'image', 1000, '2026-12-28T10:00:00Z'), fp)
+  assert.notEqual(thumbFingerprint('m1', '/照片/a.jpg', 'image', 2000, '2026-12-28T10:00:00Z'), fp)
+  assert.notEqual(thumbFingerprint('m1', '/照片/a.jpg', 'image', 1000, '2026-12-28T11:00:00Z'), fp)
+  assert.notEqual(thumbFingerprint('m2', '/照片/a.jpg', 'image', 1000, '2026-12-28T10:00:00Z'), fp)
+  assert.notEqual(thumbFingerprint('m1', '/照片/b.jpg', 'image', 1000, '2026-12-28T10:00:00Z'), fp)
+  assert.notEqual(thumbFingerprint('m1', '/照片/a.jpg', 'video', 1000, '2026-12-28T10:00:00Z'), fp)
+
+  // Never asked: fetch.
+  assert.equal(gridThumbNeedsFetch(null, fp, 0), true)
+
+  const loaded = { fingerprint: fp, status: 'loaded', epoch: 3 }
+  // Same version loaded: refresh/scroll/re-render never refetch.
+  assert.equal(gridThumbNeedsFetch(loaded, fp, 3), false)
+  assert.equal(gridThumbNeedsFetch(loaded, fp, 4), false)
+  assert.equal(gridThumbNeedsFetch(loaded, fp, 99), false)
+  // Same path replaced (size or modTime moved): new cover.
+  const replaced = thumbFingerprint('m1', '/照片/a.jpg', 'image', 2000, '2026-12-28T10:00:00Z')
+  assert.equal(gridThumbNeedsFetch(loaded, replaced, 3), true)
+  const retimed = thumbFingerprint('m1', '/照片/a.jpg', 'image', 1000, '2026-12-28T11:00:00Z')
+  assert.equal(gridThumbNeedsFetch(loaded, retimed, 3), true)
+
+  const failed = { fingerprint: fp, status: 'failed', epoch: 3 }
+  // Failed within the same listing: scrolling past does not
+  // re-hammer the drive.
+  assert.equal(gridThumbNeedsFetch(failed, fp, 3), false)
+  // Listing refreshed since the failure: retry (network back /
+  // re-authorized), and each further refresh retries again
+  // until it loads.
+  assert.equal(gridThumbNeedsFetch(failed, fp, 4), true)
+  assert.equal(gridThumbNeedsFetch({ ...failed, epoch: 4 }, fp, 4), false)
+  assert.equal(gridThumbNeedsFetch({ ...failed, epoch: 4 }, fp, 5), true)
+  // Failed placeholder for a since-replaced file: fetch the
+  // new version even without a refresh epoch bump.
+  assert.equal(gridThumbNeedsFetch(failed, replaced, 3), true)
 })

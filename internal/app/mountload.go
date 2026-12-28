@@ -275,6 +275,7 @@ func (a *App) buildPersistedMount(pm cache.PersistedMount) MountHandle {
 	// this field existed still show their workspace.
 	m.WorkspaceLabel = workspaceLabelFromConfig(m.Provider, pm.Config)
 	m.WorkspaceID = workspaceIDFromConfig(m.Provider, pm.Config)
+	m.DrimeAccountID = drimeAccountIDFromConfig(m.Provider, pm.Config)
 	// Family identity (189 only, Phase 7): recomputed from the
 	// stored non-secret config on every load, so the sidebar
 	// menu gating and the transfer destination never depend on

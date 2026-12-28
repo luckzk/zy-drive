@@ -148,6 +148,56 @@ export function thumbNeedsUpgrade(loadedTier: number, displayWidth: number, devi
   return thumbTier(thumbRequestWidth(displayWidth, devicePixelRatio)) > loadedTier
 }
 
+/** Identity of one file version for thumbnail invalidation:
+ * the same fields the backend cache key carries (mount, ref,
+ * size, modTime — galleryThumbKey), plus kind. A same-path
+ * replacement changes size and/or modTime, so its fingerprint
+ * changes and the card re-asks instead of keeping the old
+ * cover; an untouched file keeps its fingerprint across
+ * refreshes and never re-fetches. */
+export function thumbFingerprint(
+  mountID: string,
+  ref: string,
+  kind: string,
+  size: number,
+  modTime: string,
+): string {
+  return [mountID, ref, kind, String(size), modTime].join('\n')
+}
+
+/** What a grid card remembers about its last thumbnail ask:
+ * which file version it asked for, how that ended, and the
+ * listing-refresh epoch the failure belongs to. */
+export interface GridThumbState {
+  fingerprint: string
+  status: 'loaded' | 'failed'
+  /** Refresh epoch at failure time; meaningless when loaded. */
+  epoch: number
+}
+
+/** Should a grid card (re)ask for its thumbnail?
+ * - never asked: yes
+ * - fingerprint changed (same path, new size/modTime, or a
+ *   different mount/ref/kind): yes, loaded or failed alike —
+ *   the old cover/placeholder describes a file that is gone
+ * - same version, loaded: no — a refresh, scroll or re-render
+ *   must not refetch (and flicker) covers that are still right
+ * - same version, failed: only when the listing has refreshed
+ *   since the failure (epoch moved) — offline/auth-expired
+ *   placeholders retry on refresh instead of sticking until
+ *   the user leaves the folder, while scrolling past a failed
+ *   card within one listing never re-hammers the drive. */
+export function gridThumbNeedsFetch(
+  state: GridThumbState | null,
+  fingerprint: string,
+  refreshEpoch: number,
+): boolean {
+  if (!state) return true
+  if (state.fingerprint !== fingerprint) return true
+  if (state.status === 'loaded') return false
+  return state.epoch !== refreshEpoch
+}
+
 /** Density slider is 3–6 columns; anything else clamps. */
 export function clampColumns(n: number): number {
   if (!Number.isFinite(n)) return 4

@@ -83,6 +83,15 @@ export interface AddMountInput {
   workspaceId?: string;
   /** Drime workspace display name (non-secret, persisted for the sidebar label) */
   workspaceName?: string;
+  /**
+   * DrimeAccountID is which Drime account the token belongs to
+   * (non-secret, from GET /users/me). The wizard supplies the
+   * identity it learned fetching the workspace list; the save
+   * re-resolves it from the token (resolveDrimeAccount) and
+   * persists it, because the duplicate-workspace guard is
+   * per account — every account has a personal space id 0.
+   */
+  drimeAccountId?: string;
   /** local mount: absolute folder path */
   localPath?: string;
   /** MEGA account email */
@@ -546,13 +555,14 @@ export interface DeletePolicyInfo {
 }
 
 /**
- * DesktopUpdateCheck is CheckDesktopUpdate's result: the latest
- * GitHub Release compared with the running version. Available
- * is false when GitHub cannot be reached / has no usable
- * release — the UI must show message, never 已是最新.
- * CanInstall is false when this install cannot be replaced in
- * place (e.g. not in /Applications); InstallBlockReason says
- * why in plain words and Url still leads to the GitHub release.
+ * DesktopUpdateCheck is CheckDesktopUpdate's result. Available is
+ * true only when GitHub answered; when false, Message says why
+ * （连不上 / 限流 / 还没发布） and HasUpdate is false — never
+ * claim 已是最新 on a failed check. CanInstall means "this
+ * update can be downloaded and installed in-app right now":
+ * HasUpdate + desktop zip asset present + running from
+ * /Applications/ZyDrive.app on darwin/arm64. When HasUpdate but
+ * not CanInstall, InstallBlockReason says what to fix.
  */
 export interface DesktopUpdateCheck {
   currentVersion: string;
@@ -570,19 +580,40 @@ export interface DesktopUpdateCheck {
 }
 
 /**
- * DesktopUpdateStatus is the in-place update state machine:
- * idle → downloading → verifying → staged (ready to restart),
- * or error. Percent is 0–100; Error/Message are plain words
- * for the user, never raw internals.
+ * DesktopUpdateResult is the install script's verdict, written
+ * to updates/last-result.json after the old app exits (success
+ * or failure). The next launch reads it once (consuming the
+ * file) and surfaces it in the status so the user sees
+ * 「已更新到 X」or why the update rolled back, instead of the
+ * failure vanishing into a log file.
+ */
+export interface DesktopUpdateResult {
+  ok: boolean;
+  version?: string;
+  message?: string;
+  time?: string;
+}
+
+/**
+ * DesktopUpdateStatus is the download/staging state machine:
+ * idle → downloading → verifying → staged, or error (Message
+ * and Error carry the same human wording; Error is set only in
+ * the error phase). SpeedBytesPerSec/EtaSeconds are live
+ * download estimates (0 = unknown yet). LastResult carries the
+ * previous install's outcome until the user dismisses it in
+ * the UI / starts another download.
  */
 export interface DesktopUpdateStatus {
-  phase: 'idle' | 'downloading' | 'verifying' | 'staged' | 'error';
+  phase: string;
   version?: string;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
+  speedBytesPerSec?: number;
+  etaSeconds?: number;
   message?: string;
   error?: string;
+  lastResult?: DesktopUpdateResult;
 }
 
 /**
@@ -594,6 +625,15 @@ export interface DrimeWorkspace {
   id: number;
   name: string;
   role?: string;
+}
+
+/**
+ * drimeWorkspaceList is the JSON shape of ListDrimeWorkspaces:
+ * the token's account identity plus its workspaces.
+ */
+export interface DrimeWorkspaceList {
+  accountId?: string;
+  workspaces: DrimeWorkspace[];
 }
 
 /** Event is one UI-facing progress notification. It carries no secrets. */
@@ -616,9 +656,11 @@ export type EventType = "browse.refreshed" | "browse.error" | "transfer.progress
 
 /**
  * ExitSummary aggregates everything an exit confirmation must
- * warn about: sync runs and transfers in flight on this
- * process. Agent runs are not counted: they keep running on
- * the Agent.
+ * warn about: everything on this process that quitting would
+ * kill mid-flight — sync runs, transfers, external-player
+ * streams (the player loses its loopback link), 用其他应用打开
+ * downloads, and 图床 uploads. Agent runs are not counted:
+ * they keep running on the Agent.
  */
 export interface ExitSummary {
   runningSyncJobs: number;
@@ -873,9 +915,15 @@ export interface GallerySource {
   videoCount: number;
   thumbMode: GalleryThumbMode;
   scanning: boolean;
-  /** "delta" | "full" while scanning, "" otherwise */
+  /**
+   * ScanningMode is "delta" | "full" while Scanning, ""
+   * otherwise (or before the scan picks its path).
+   */
   scanningMode?: string;
-  /** "delta" | "full" | "" (never scanned) */
+  /**
+   * LastScanMode is "delta" | "full" | "" (never scanned):
+   * how the last completed scan ran, for the card label.
+   */
   lastScanMode?: string;
   /** RFC3339, "" = never */
   lastScanAt?: string;
@@ -932,6 +980,15 @@ export interface GalleryThumbResult {
   placeholder: boolean;
   width?: number;
   height?: number;
+  /**
+   * Reason says why a placeholder is showing, so the card
+   * can word it honestly and know whether to retry:
+   * "network" | "auth" | "rate-limit" | "transient"
+   * (retryable — reconnect / re-authorize / rescan retries)
+   * vs "broken" | "missing" | "unsupported" | "no-cover" |
+   * "too-large" (definitive until a rescan). "" on success.
+   */
+  reason?: string;
 }
 
 /**
@@ -1217,6 +1274,10 @@ export interface LyricLine {
   text: string;
 }
 
+export interface MenuActionPayload {
+  action: string;
+}
+
 /**
  * Mount is one account of one cloud as shown in the left sidebar, e.g.
  * "工作 Drive". The UI is organised by Mount, not by vendor: one account
@@ -1263,6 +1324,16 @@ export interface Mount {
    * that are already added; "" for non-Drime mounts.
    */
   workspaceId?: string;
+  /**
+   * DrimeAccountID is which Drime account this mount's token
+   * belongs to (GET /users/me id, non-secret, from the stored
+   * config). The add-mount wizard uses it to mark already-added
+   * workspaces per account: a second account's personal space
+   * (also workspace id 0) is not already added. "" for
+   * non-Drime mounts and Drime mounts saved before the identity
+   * was recorded (re-authorizing backfills it).
+   */
+  drimeAccountId?: string;
   /**
    * FamilyCloud marks a 189 mount that serves the family cloud
    * (Phase 7): a second mount of the same account, signed with
@@ -1441,6 +1512,7 @@ export interface MountSummary {
   sortOrder: number;
   workspaceLabel?: string;
   workspaceId?: string;
+  drimeAccountId?: string;
   endpointHost?: string;
   verified: boolean;
 }
@@ -2317,7 +2389,7 @@ export interface Settings {
   /**
    * Gallery thumbnail cache (Settings → 缓存）: cap for
    * locally generated / Box-bytes thumbnails, MB — one of
-   * 256 / 512 / 1024 / 2048, default 512. Stored as
+   * 256 / 512 / 1024 / 2048, default 1024. Stored as
    * "gallery.thumb_cache_limit_mb".
    */
   galleryThumbCacheLimitMB: number;
@@ -2367,15 +2439,19 @@ export interface Settings {
    */
   defaultPlayer: string;
   /**
-   * Image-host target (menu-bar batch): the mount the 图床 page
-   * and the menu-bar clipboard upload store into ("" = never
-   * picked), and the remembered folder per mount ID. Persisted
-   * by the core so the shell menu can upload without the page
-   * open; the page migrates its old localStorage values here on
-   * first load. NOTE: this file is generated — these two fields
-   * were synced by hand to match the Go Settings struct ahead
-   * of the next `mygo generate`; regeneration should produce
-   * the same shape.
+   * Image-host target (menu-bar full version): the mount
+   * the 图床 page / menu-bar clipboard upload sends to,
+   * and the remembered folder per mount (mountID ->
+   * folder ref). These used to live only in the
+   * frontend's localStorage, which the native menu bar
+   * cannot read, so they moved into Settings: the 图床
+   * page writes them via getSettings + saveSettings and
+   * the menu bar reads them back through MenuBarStatus.
+   * Stored as "imagehost.mount_id" / "imagehost.folders"
+   * (the map as one JSON object). "" mount = never
+   * picked; a missing folder entry means the default
+   * folder (see menubar.go). GetSettings always returns
+   * a non-nil map so JSON consumers see {} not null.
    */
   imageHostMountId: string;
   imageHostFolders: Record<string, string>;
@@ -2988,7 +3064,7 @@ export const DesktopService = {
    * closed, user gave up).
    */
   cancelCloud189QRCode: bind<[string], void>("DesktopService.CancelCloud189QRCode", (loginID: string) => [loginID]),
-  /** CancelDesktopUpdate stops an in-flight update download. */
+  /** CancelDesktopUpdate cancels an in-flight update download. */
   cancelDesktopUpdate: bind<[], DesktopUpdateStatus | null>("DesktopService.CancelDesktopUpdate", () => []),
   /**
    * CancelOAuth drops a pending authorization and frees its loopback
@@ -3007,7 +3083,7 @@ export const DesktopService = {
    * passphrase after verifying the old one.
    */
   changeVaultPassphrase: bind<[string, string, string], void>("DesktopService.ChangeVaultPassphrase", (id: string, oldPass: string, newPass: string) => [id, oldPass, newPass]),
-  /** CheckDesktopUpdate queries GitHub Releases for a newer desktop build. */
+  /** CheckDesktopUpdate queries the latest GitHub Release. */
   checkDesktopUpdate: bind<[], DesktopUpdateCheck | null>("DesktopService.CheckDesktopUpdate", () => []),
   /**
    * CheckDownloadDir checks a path exists and is a directory, for
@@ -3127,7 +3203,7 @@ export const DesktopService = {
    * first.
    */
   deleteTrashForever: bind<[string, string], void>("DesktopService.DeleteTrashForever", (mountID: string, ref: string) => [mountID, ref]),
-  /** DesktopUpdateStatus reports the update download/verify/staged state. */
+  /** DesktopUpdateStatus returns the update download/staging state. */
   desktopUpdateStatus: bind<[], DesktopUpdateStatus | null>("DesktopService.DesktopUpdateStatus", () => []),
   /**
    * EmptyTrash permanently deletes every trashed item on one
@@ -3262,9 +3338,8 @@ export const DesktopService = {
    */
   inspectGPG: bind<[string, string], GPGInspectResult | null>("DesktopService.InspectGPG", (mountID: string, ref: string) => [mountID, ref]),
   /**
-   * InstallDesktopUpdate arms the staged update: a helper waits
-   * for this process to exit, swaps the app bundle and relaunches.
-   * The caller quits right after (ConfirmExit).
+   * InstallDesktopUpdate launches the detached installer for a
+   * staged update; the frontend then confirms exit.
    */
   installDesktopUpdate: bind<[], void>("DesktopService.InstallDesktopUpdate", () => []),
   /**
@@ -3290,10 +3365,13 @@ export const DesktopService = {
   listCloud189Families: bind<[string], Cloud189Family[]>("DesktopService.ListCloud189Families", (sourceMountID: string) => [sourceMountID]),
   /**
    * ListDrimeWorkspaces lists the workspaces a Drime token can see
-   * (GET /me/workspaces), personal workspace first. The add-mount
-   * wizard shows this as a picker instead of asking for a number.
+   * (GET /me/workspaces), personal workspace first, plus which
+   * account the token belongs to (GET /users/me, best effort —
+   * AccountID "" when unknown). The add-mount wizard shows this as
+   * a picker instead of asking for a number, and marks
+   * already-added workspaces per account.
    */
-  listDrimeWorkspaces: bind<[string], DrimeWorkspace[]>("DesktopService.ListDrimeWorkspaces", (accessToken: string) => [accessToken]),
+  listDrimeWorkspaces: bind<[string], DrimeWorkspaceList>("DesktopService.ListDrimeWorkspaces", (accessToken: string) => [accessToken]),
   /**
    * ListExternalPlayers returns the external video players
    * detected on this machine (Movist Pro / Infuse / IINA / VLC /
@@ -3805,7 +3883,10 @@ export const DesktopService = {
    * driver implements storage.Sharer offer this (Caps.SupportsShare).
    */
   shareLink: bind<[string, string], ShareLink>("DesktopService.ShareLink", (mountID: string, ref: string) => [mountID, ref]),
-  /** StartDesktopUpdate begins downloading + verifying the new release. */
+  /**
+   * StartDesktopUpdate starts downloading + verifying + staging
+   * the latest desktop release in the background.
+   */
   startDesktopUpdate: bind<[], DesktopUpdateStatus | null>("DesktopService.StartDesktopUpdate", () => []),
   /**
    * StartSync starts a local job as a background task (v0.72.33):
@@ -3948,6 +4029,7 @@ export const events = {
    * the running sync/transfer counts itself via GetExitSummary.
    */
   zydriveExitRequest: event<{}>("zydrive:exit-request"),
+  zydriveMenuAction: event<MenuActionPayload>("zydrive:menu-action"),
   /**
    * appEvent forwards the in-process EventBus to the frontend
    * (v0.22.0): one multiplexed mygo event carrying app.Event —

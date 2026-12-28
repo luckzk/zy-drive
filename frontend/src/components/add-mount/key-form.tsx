@@ -9,6 +9,7 @@ import { BrandLogo, IconCheck } from '../icons'
 import {
   addedWorkspaceMounts,
   workspaceDisplayName,
+  workspaceLabelForId,
   workspaceRoleLabel,
   type ExistingDrimeMount,
 } from '../../lib/drimeWorkspace'
@@ -42,10 +43,8 @@ export function KeyProviderForm({
   publicDomain,
   setPublicDomain,
   accessToken,
-  setAccessToken,
   localPath,
   workspaceId,
-  setWorkspaceId,
   megaEmail,
   setMegaEmail,
   megaPassword,
@@ -76,8 +75,9 @@ export function KeyProviderForm({
   handlePickLocalFolder,
   testConnection,
   saveKeyMount,
-  setWorkspaces,
-  setWsError,
+  onDrimeTokenChange,
+  drimeAccountId,
+  selectedWsName,
   setLocalPath,
   testedKey,
   buildInput,
@@ -113,10 +113,8 @@ export function KeyProviderForm({
   publicDomain: string
   setPublicDomain: Dispatch<SetStateAction<string>>
   accessToken: string
-  setAccessToken: Dispatch<SetStateAction<string>>
   localPath: string
   workspaceId: string
-  setWorkspaceId: Dispatch<SetStateAction<string>>
   megaEmail: string
   setMegaEmail: Dispatch<SetStateAction<string>>
   megaPassword: string
@@ -147,8 +145,14 @@ export function KeyProviderForm({
   handlePickLocalFolder: () => Promise<void>
   testConnection: () => Promise<void>
   saveKeyMount: () => Promise<void>
-  setWorkspaces: Dispatch<SetStateAction<DrimeWorkspace[] | null>>
-  setWsError: Dispatch<SetStateAction<string | null>>
+  // Token edit clears the fetched list/account but keeps the
+  // workspace selection (see AddMountDialog.onDrimeTokenChange).
+  onDrimeTokenChange: (value: string) => void
+  // Account the pasted token belongs to ("" = unknown): the
+  // already-added greying is per account.
+  drimeAccountId: string
+  // Name of the kept selection when no list is on hand.
+  selectedWsName: string
   setLocalPath: Dispatch<SetStateAction<string>>
   testedKey: string | null
   buildInput: () => AddMountInput
@@ -320,7 +324,7 @@ export function KeyProviderForm({
                 </div>
                 <div className="field">
                   <label>个人访问令牌（Access Token）</label>
-                  <input className="input" type="password" autoComplete="off" value={accessToken} onChange={(e) => { setAccessToken(e.target.value); setWorkspaces(null); setWsError(null); setWorkspaceId('') }} />
+                  <input className="input" type="password" autoComplete="off" value={accessToken} onChange={(e) => onDrimeTokenChange(e.target.value)} />
                 </div>
                 <div className="field">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -339,6 +343,11 @@ export function KeyProviderForm({
                   <div className="hint">这个令牌能看到的空间，选一个挂为网盘；每个空间是独立的文件和容量。</div>
                   {!workspaces ? (
                     <>
+                      {workspaceId.trim() !== '' && (
+                        <div className="notice-box" style={{ marginTop: 8 }}>
+                          当前选择：{workspaceLabelForId(workspaceId, selectedWsName)}（ID {workspaceId.trim()}），重新获取列表可改。
+                        </div>
+                      )}
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
                         <button className="btn" type="button" disabled={wsLoading || !accessToken.trim()} onClick={() => void fetchWorkspaces()}>
                           {wsLoading ? '获取中…' : '获取工作区列表'}
@@ -363,7 +372,7 @@ export function KeyProviderForm({
                   ) : (
                     <div style={{ marginTop: 8, opacity: wsLoading ? 0.6 : 1, display: 'grid', gap: 8 }}>
                       {(() => {
-                        const added = addedWorkspaceMounts(existingDrime, reauthMount?.id)
+                        const added = addedWorkspaceMounts(existingDrime, reauthMount?.id, drimeAccountId)
                         const personal = workspaces.filter((w) => w.id === 0)
                         const team = workspaces.filter((w) => w.id !== 0)
                         const grouped = team.length > 0
@@ -436,7 +445,10 @@ export function KeyProviderForm({
                       <div className="hint">
                         {(() => {
                           const id = workspaceId.trim()
-                          if (!id) return '留空就是个人空间（ID 0）。'
+                          if (!id)
+                            return reauthMount
+                              ? '留空就是个人空间（ID 0）；和现在的工作区不一样时，保存前会先确认挪移。'
+                              : '留空就是个人空间（ID 0）。'
                           const hit = workspaces?.find((w) => String(w.id) === id)
                           if (hit) return `已对应到「${workspaceDisplayName(hit)}」（ID ${hit.id}）。`
                           return `将挂载 ID ${id}（列表里没有，保存时验证）。`

@@ -5,12 +5,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   clampPercent,
+  formatEta,
   formatPublishedAt,
   hasRunningWork,
   isUpdateActive,
   truncateNotes,
   updatePhaseLabel,
   updateProgressText,
+  updateResultText,
 } from '../src/lib/desktopUpdate.ts'
 
 const st = (over) => ({
@@ -99,4 +101,55 @@ test('hasRunningWork 任一在途 >0 即警告', () => {
   }
   // 旧后端缺新字段时不误报。
   assert.equal(hasRunningWork({ runningSyncJobs: 0, activeTransfers: 0 }), false)
+})
+
+test('进度文案带速度与剩余时间，估不出来不显示', () => {
+  const mb = 1024 * 1024
+  assert.equal(
+    updateProgressText(
+      st({
+        percent: 50,
+        downloadedBytes: 10 * mb,
+        totalBytes: 20 * mb,
+        speedBytesPerSec: 1.5 * mb,
+        etaSeconds: 7,
+      }),
+    ),
+    '50% · 10.0 MB / 20.0 MB · 1.5 MB/s · 还剩约 7 秒',
+  )
+  // 无速度（刚开始/旧后端）不编数。
+  assert.equal(
+    updateProgressText(st({ percent: 50, downloadedBytes: 10 * mb, totalBytes: 20 * mb })),
+    '50% · 10.0 MB / 20.0 MB',
+  )
+  // 有速度没剩余（总大小未知）只报速度。
+  assert.equal(
+    updateProgressText(
+      st({ percent: 10, downloadedBytes: 2 * mb, speedBytesPerSec: 512 * 1024 }),
+    ),
+    '10% · 已下载 2.0 MB · 512 KB/s',
+  )
+})
+
+test('formatEta 人话剩余时间', () => {
+  assert.equal(formatEta(30), '还剩约 30 秒')
+  assert.equal(formatEta(59.2), '还剩约 60 秒')
+  assert.equal(formatEta(90), '还剩约 2 分钟')
+  assert.equal(formatEta(3600), '还剩约 1.0 小时')
+  for (const bad of [0, -5, undefined, null, NaN]) assert.equal(formatEta(bad), '')
+})
+
+test('上次安装结论文案：脚本 message 优先，缺失兜底', () => {
+  assert.equal(
+    updateResultText({ ok: true, version: '0.74.0', message: '已更新到 0.74.0。' }),
+    '已更新到 0.74.0。',
+  )
+  assert.equal(updateResultText({ ok: true, version: '0.74.0' }), '已更新到 0.74.0。')
+  assert.equal(
+    updateResultText({ ok: false, message: '更新没装上：已自动恢复到旧版。' }),
+    '更新没装上：已自动恢复到旧版。',
+  )
+  assert.match(updateResultText({ ok: false }), /已恢复旧版/)
+  assert.equal(updateResultText(null), '')
+  assert.equal(updateResultText(undefined), '')
 })

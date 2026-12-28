@@ -189,6 +189,11 @@ export default function FileBrowser({
   // v0.54.0: 手动刷新是 quiet 的（不置 loading、不闪骨架），
   // 刷新按钮自己的转圈用这个状态，不再复用 loading。
   const [refreshing, setRefreshing] = useState(false)
+  // Grid thumbnail retry epoch: bumped on every successful
+  // re-list (load/loadQuiet). Failed covers retry on refresh;
+  // unchanged loaded covers ignore it (gridThumbNeedsFetch),
+  // so this never refetches the whole grid.
+  const [thumbRefreshEpoch, setThumbRefreshEpoch] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Node | null>(null)
   // #4: a node to select once its directory finishes loading
@@ -1191,6 +1196,7 @@ export default function FileBrowser({
       if (epoch !== loadQuietEpochRef.current) return
       nodesKeyRef.current = key
       setNodes(fresh)
+      setThumbRefreshEpoch((n) => n + 1)
       setListingStale(null)
       if (!isVaultMountId(mount.id)) {
         saveFirstScreenCache({
@@ -1298,6 +1304,7 @@ export default function FileBrowser({
       if (epoch !== loadQuietEpochRef.current) return
       nodesKeyRef.current = `${mount.id}\n${ref}`
       setNodes(fresh)
+      setThumbRefreshEpoch((n) => n + 1)
       setError(null)
       setListingStale(null)
       if (!isVaultMountId(mount.id)) {
@@ -2008,6 +2015,7 @@ export default function FileBrowser({
           <FileGrid
             {...listProps}
             mountID={mount.id}
+            thumbRefreshEpoch={thumbRefreshEpoch}
             favoriteRefs={favoriteRefs}
             onToggleFavorite={(n) => void toggleFavorite(n)}
             onDownload={(n) => void handleBatchDownload([nodeKey(n)])}

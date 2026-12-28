@@ -200,3 +200,167 @@ func containsAll(s string, subs ...string) bool {
 	}
 	return true
 }
+
+// TestDrimeDuplicatePerAccount: the duplicate guard is per
+// account — a second Drime account's personal space (also id 0)
+// is addable, the same account's is not, and the account id
+// persists across restart (config drime_account_id -> Mount /
+// MountSummary). Identity here is the wizard-supplied one (the
+// workspace-list fetch learned it); SkipProbe keeps the save
+// off the network.
+func TestDrimeDuplicatePerAccount(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	a := newTestAppWithDB(t, dbPath)
+	ctx := context.Background()
+	add := func(name, acct, ws string) error {
+		_, err := a.AddMountWithCredentials(ctx, AddMountInput{
+			DisplayName: name, Provider: domain.ProviderDrime,
+			AccessToken: "test-token", WorkspaceID: ws,
+			DrimeAccountID: acct, SkipProbe: true,
+		})
+		return err
+	}
+	if err := add("账号一 个人", "42", "0"); err != nil {
+		t.Fatalf("account 42 personal: %v", err)
+	}
+	if err := add("账号二 个人", "77", "0"); err != nil {
+		t.Fatalf("account 77 personal must be addable: %v", err)
+	}
+	if err := add("账号一 个人 again", "42", ""); err == nil {
+		t.Fatal("same account personal-space duplicate was not blocked")
+	}
+	if err := add("账号一 团队", "42", "8822"); err != nil {
+		t.Fatalf("account 42 team: %v", err)
+	}
+	if err := add("账号一 团队 again", "42", "8822"); err == nil {
+		t.Fatal("same account team-workspace duplicate was not blocked")
+	}
+	// Identity survives restart and reaches summaries.
+	b := newTestAppWithDB(t, dbPath)
+	if err := b.LoadMounts(); err != nil {
+		t.Fatalf("LoadMounts: %v", err)
+	}
+	byName := map[string]string{}
+	for _, m := range b.ListMounts() {
+		byName[m.DisplayName] = m.DrimeAccountID
+	}
+	if byName["账号一 个人"] != "42" || byName["账号二 个人"] != "77" {
+		t.Fatalf("account ids after restart: %v", byName)
+	}
+	for _, s := range b.MountSummaries() {
+		if s.DisplayName == "账号二 个人" && s.DrimeAccountID != "77" {
+			t.Fatalf("summary account id: %+v", s)
+		}
+	}
+}
+
+// TestDrimeDuplicateLegacyMountMigration: a mount saved before
+// the account id existed (unknown account) must not block a
+// known second account, while an incoming save whose account is
+// unknown still falls back to the workspace-only guard.
+func TestDrimeDuplicateLegacyMountMigration(t *testing.T) {
+	a := newTestAppWithDB(t, filepath.Join(t.TempDir(), "app.db"))
+	ctx := context.Background()
+	add := func(name, acct string) error {
+		_, err := a.AddMountWithCredentials(ctx, AddMountInput{
+			DisplayName: name, Provider: domain.ProviderDrime,
+			AccessToken: "test-token", DrimeAccountID: acct, SkipProbe: true,
+		})
+		return err
+	}
+	if err := add("老盘 个人", ""); err != nil {
+		t.Fatalf("legacy personal: %v", err)
+	}
+	if err := add("新账号 个人", "77"); err != nil {
+		t.Fatalf("known new account blocked by legacy mount: %v", err)
+	}
+	if err := add("新账号 个人 again", "77"); err == nil {
+		t.Fatal("same known account duplicate was not blocked")
+	}
+	err := add("未知账号 个人", "")
+	if err == nil || !containsAll(err.Error(), "另一个 Drime 账号") {
+		t.Fatalf("unknown-account duplicate: err=%v, want block with account hint", err)
+	}
+}
+
+// mockDrimeAccountServer answers /users/me per token (token-a ->
+// account 42, token-b -> 77) plus the root list probe.
+func mockDrimeAccountServer() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/users/me":
+			id := 42
+			if r.Header.Get("Authorization") == "Bearer token-b" {
+				id = 77
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user": map[string]any{"id": id, "email": "u@example.com"},
+			})
+		case "/api/v1/drive/file-entries":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{}, "current_page": 1, "last_page": 1, "total": 0,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+// TestDrimeAccountResolvedAtProbedSave: a probed save resolves
+// the account from the token itself (no wizard-supplied id),
+// persists it, and the guard uses it — second account personal
+// space in, same account again blocked. Re-authorizing a legacy
+// mount backfills its account id and keeps its workspace.
+func TestDrimeAccountResolvedAtProbedSave(t *testing.T) {
+	srv := mockDrimeAccountServer()
+	defer srv.Close()
+	a := newTestAppWithDB(t, filepath.Join(t.TempDir(), "app.db"))
+	ctx := context.Background()
+	add := func(name, token string) (*domain.Mount, error) {
+		return a.AddMountWithCredentials(ctx, AddMountInput{
+			DisplayName: name, Provider: domain.ProviderDrime,
+			AccessToken: token, APIBase: srv.URL + "/api/v1",
+		})
+	}
+	mA, err := add("账号一", "token-a")
+	if err != nil {
+		t.Fatalf("add account A: %v", err)
+	}
+	if mA.DrimeAccountID != "42" {
+		t.Fatalf("resolved account id: got %q, want 42", mA.DrimeAccountID)
+	}
+	mB, err := add("账号二", "token-b")
+	if err != nil {
+		t.Fatalf("second account personal space must be addable: %v", err)
+	}
+	if mB.DrimeAccountID != "77" {
+		t.Fatalf("resolved account id: got %q, want 77", mB.DrimeAccountID)
+	}
+	if _, err := add("账号一 again", "token-a"); err == nil {
+		t.Fatal("same account duplicate was not blocked at probed save")
+	}
+
+	// Legacy team mount (no account id) re-authorized with a
+	// fresh token: identity backfilled, workspace kept.
+	legacy, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "老团队盘", Provider: domain.ProviderDrime,
+		AccessToken: "old-token", WorkspaceID: "8822", WorkspaceName: "Xypass",
+		SkipProbe: true,
+	})
+	if err != nil {
+		t.Fatalf("add legacy team: %v", err)
+	}
+	updated, err := a.UpdateMountCredentials(ctx, legacy.ID, AddMountInput{
+		DisplayName: "老团队盘", Provider: domain.ProviderDrime,
+		AccessToken: "token-a", WorkspaceID: "8822",
+		APIBase: srv.URL + "/api/v1",
+	})
+	if err != nil {
+		t.Fatalf("re-auth legacy: %v", err)
+	}
+	if updated.DrimeAccountID != "42" || updated.WorkspaceID != "8822" || updated.WorkspaceLabel != "Xypass" {
+		t.Fatalf("after re-auth: account=%q ws=%q label=%q, want 42/8822/Xypass",
+			updated.DrimeAccountID, updated.WorkspaceID, updated.WorkspaceLabel)
+	}
+}

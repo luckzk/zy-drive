@@ -729,18 +729,28 @@ func (s *DesktopService) UpdateMountCredentials(ctx context.Context, id string, 
 }
 
 // ListDrimeWorkspaces lists the workspaces a Drime token can see
-// (GET /me/workspaces), personal workspace first. The add-mount
-// wizard shows this as a picker instead of asking for a number.
-func (s *DesktopService) ListDrimeWorkspaces(ctx context.Context, accessToken string) ([]drimeWorkspace, error) {
-	ws, err := s.app.ListDrimeWorkspaces(ctx, accessToken)
+// (GET /me/workspaces), personal workspace first, plus which
+// account the token belongs to (GET /users/me, best effort —
+// AccountID "" when unknown). The add-mount wizard shows this as
+// a picker instead of asking for a number, and marks
+// already-added workspaces per account.
+func (s *DesktopService) ListDrimeWorkspaces(ctx context.Context, accessToken string) (drimeWorkspaceList, error) {
+	list, err := s.app.ListDrimeWorkspaces(ctx, accessToken)
 	if err != nil {
-		return nil, err
+		return drimeWorkspaceList{}, err
 	}
-	out := make([]drimeWorkspace, 0, len(ws))
-	for _, w := range ws {
-		out = append(out, drimeWorkspace{ID: w.ID, Name: w.Name, Role: w.Role})
+	out := drimeWorkspaceList{AccountID: list.AccountID, Workspaces: make([]drimeWorkspace, 0, len(list.Workspaces))}
+	for _, w := range list.Workspaces {
+		out.Workspaces = append(out.Workspaces, drimeWorkspace{ID: w.ID, Name: w.Name, Role: w.Role})
 	}
 	return out, nil
+}
+
+// drimeWorkspaceList is the JSON shape of ListDrimeWorkspaces:
+// the token's account identity plus its workspaces.
+type drimeWorkspaceList struct {
+	AccountID  string           `json:"accountId,omitempty"`
+	Workspaces []drimeWorkspace `json:"workspaces"`
 }
 
 // drimeWorkspace is the JSON shape of one Drime workspace for the

@@ -19,6 +19,8 @@ import {
   truncateNotes,
   updatePhaseLabel,
   updateProgressText,
+  updateResultText,
+  type DesktopUpdateStatusLike,
 } from '../../lib/desktopUpdate'
 import { FRONTEND_VERSION } from '../../version'
 import ExitDialog from '../../components/ExitDialog'
@@ -58,6 +60,11 @@ export function AboutSection({
   const [starting, setStarting] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [installing, setInstalling] = useState(false)
+  // 同步守卫：setState 是异步的，连点两下在同一帧内都可能
+  // 读到旧的 installing=false；ref 立刻生效，后端另有一
+  // 次性守卫兜底。
+  const installingRef = useRef(false)
+  const [dismissedResultKey, setDismissedResultKey] = useState<string | null>(null)
   const [notesExpanded, setNotesExpanded] = useState(false)
   const [exitSummary, setExitSummary] = useState<ExitSummary | null>(null)
   const pollRef = useRef<number | null>(null)
@@ -181,9 +188,14 @@ export function AboutSection({
     }
   }
 
+  const setInstallingBoth = (v: boolean) => {
+    installingRef.current = v
+    setInstalling(v)
+  }
+
   const doInstall = async () => {
-    if (installing) return
-    setInstalling(true)
+    if (installingRef.current) return
+    setInstallingBoth(true)
     try {
       await api.installDesktopUpdate()
       onToast?.('正在重启更新…')
@@ -191,36 +203,56 @@ export function AboutSection({
       await api.confirmExit(true)
     } catch (e) {
       onToast?.(friendlyError(e), 'error')
-      setInstalling(false)
+      setInstallingBoth(false)
     }
   }
 
   const doRestart = async () => {
-    if (installing) return
+    if (installingRef.current) return
+    // 点击即禁用：退出汇总返回前按钮也不能再点，免得连点
+    // 两次各启动一个安装脚本（后端一次性守卫是第二道）。
+    setInstallingBoth(true)
     let summary: ExitSummary
     try {
       summary = await api.getExitSummary()
     } catch (e) {
       // 读不到在途状态就不盲目重启，免得打断正在跑的任务。
       onToast?.(friendlyError(e), 'error')
+      setInstallingBoth(false)
       return
     }
     if (hasRunningWork(summary)) {
+      // 弹窗确认期间恢复按钮可用状态由弹窗接管；选「继续」
+      // 走 doInstall 重新上锁，选「先不更新」按钮恢复可点。
+      setInstallingBoth(false)
       setExitSummary(summary)
       return
     }
+    // doInstall 会因守卫已上锁直接返回——先解锁再交给它。
+    setInstallingBoth(false)
     await doInstall()
   }
 
   const active = status !== null && isUpdateActive(status.phase)
   const staged = status?.phase === 'staged'
   const failed = status?.phase === 'error'
+  // 上次安装结论（脚本结果文件，后端读后即删、状态里带回）：
+  // 成功一句「已更新到 X」，失败说清原因与已恢复旧版；
+  // 关闭后本会话不再显示，下次启动也不会再出现。
+  // 生成绑定的 phase 是 string，lib 的 Like 是联合类型，统一 cast。
+  const statusLike = status as DesktopUpdateStatusLike | null
+  const lastResult = statusLike?.lastResult ?? null
+  const lastResultKey = lastResult
+    ? `${lastResult.time ?? ''}|${lastResult.version ?? ''}|${lastResult.message ?? ''}`
+    : null
+  const showLastResult =
+    lastResult !== null && lastResultKey !== dismissedResultKey && !active && !staged
   const published = check?.hasUpdate ? formatPublishedAt(check.publishedAt) : ''
   const notes = check?.hasUpdate ? truncateNotes(check.notes) : { text: '', truncated: false }
 
   const desc = (() => {
     if (status && (active || staged || failed)) {
-      return updatePhaseLabel(status)
+      return statusLike ? updatePhaseLabel(statusLike) : ''
     }
     if (check?.hasUpdate) {
       const parts = [`GitHub 上有新版 ${check.latestVersion ?? ''}（当前 ${check.currentVersion}）`]
@@ -312,6 +344,28 @@ export function AboutSection({
         </span>
       }
     >
+      {showLastResult && lastResult && (
+        <p
+          style={{
+            margin: 0,
+            fontSize: 13,
+            color: lastResult.ok ? 'var(--muted, inherit)' : 'var(--danger, #c0392b)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>{updateResultText(lastResult)}</span>
+          <button
+            className="btn"
+            style={{ padding: '2px 10px', fontSize: 12 }}
+            onClick={() => setDismissedResultKey(lastResultKey)}
+          >
+            知道了
+          </button>
+        </p>
+      )}
       {active && status && (
         <div style={{ maxWidth: 420 }}>
           <div
@@ -319,14 +373,14 @@ export function AboutSection({
             role="progressbar"
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={clampPercent(status)}
+            aria-valuenow={statusLike ? clampPercent(statusLike) : 0}
             aria-label="更新下载进度"
           >
-            <div style={{ width: `${clampPercent(status)}%` }} />
+            <div style={{ width: `${statusLike ? clampPercent(statusLike) : 0}%` }} />
           </div>
           <p className="muted" style={{ margin: '6px 0 0', fontSize: 13 }}>
-            {updatePhaseLabel(status)}
-            {updateProgressText(status) ? ` ${updateProgressText(status)}` : ''}
+            {statusLike ? updatePhaseLabel(statusLike) : ''}
+            {statusLike && updateProgressText(statusLike) ? ` ${updateProgressText(statusLike)}` : ''}
             {status.message ? ` · ${status.message}` : ''}
           </p>
         </div>

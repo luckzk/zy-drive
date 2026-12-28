@@ -23,6 +23,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -89,18 +91,37 @@ type DesktopUpdateCheck struct {
 	InstallBlockReason string `json:"installBlockReason,omitempty"`
 }
 
+// DesktopUpdateResult is the install script's verdict, written
+// to updates/last-result.json after the old app exits (success
+// or failure). The next launch reads it once (consuming the
+// file) and surfaces it in the status so the user sees
+// 「已更新到 X」or why the update rolled back, instead of the
+// failure vanishing into a log file.
+type DesktopUpdateResult struct {
+	OK      bool   `json:"ok"`
+	Version string `json:"version,omitempty"`
+	Message string `json:"message,omitempty"`
+	Time    string `json:"time,omitempty"`
+}
+
 // DesktopUpdateStatus is the download/staging state machine:
 // idle → downloading → verifying → staged, or error (Message
 // and Error carry the same human wording; Error is set only in
-// the error phase).
+// the error phase). SpeedBytesPerSec/EtaSeconds are live
+// download estimates (0 = unknown yet). LastResult carries the
+// previous install's outcome until the user dismisses it in
+// the UI / starts another download.
 type DesktopUpdateStatus struct {
-	Phase           string `json:"phase"`
-	Version         string `json:"version,omitempty"`
-	DownloadedBytes int64  `json:"downloadedBytes"`
-	TotalBytes      int64  `json:"totalBytes"`
-	Percent         int    `json:"percent"`
-	Message         string `json:"message,omitempty"`
-	Error           string `json:"error,omitempty"`
+	Phase            string               `json:"phase"`
+	Version          string               `json:"version,omitempty"`
+	DownloadedBytes  int64                `json:"downloadedBytes"`
+	TotalBytes       int64                `json:"totalBytes"`
+	Percent          int                  `json:"percent"`
+	SpeedBytesPerSec int64                `json:"speedBytesPerSec,omitempty"`
+	EtaSeconds       int64                `json:"etaSeconds,omitempty"`
+	Message          string               `json:"message,omitempty"`
+	Error            string               `json:"error,omitempty"`
+	LastResult       *DesktopUpdateResult `json:"lastResult,omitempty"`
 }
 
 const (
@@ -118,6 +139,8 @@ type desktopUpdateState struct {
 	cancel        context.CancelFunc
 	done          chan struct{} // closed when the download goroutine exits
 	running       bool
+	installing    bool // one-shot guard: installer already launched
+	lastResult    *DesktopUpdateResult
 	stagedDir     string // updates/<version>
 	stagedAppPath string // stagedDir/extracted/ZyDrive.app
 	stagedZipPath string
@@ -264,6 +287,7 @@ func (a *App) checkFromRelease(rel *githubRelease) *DesktopUpdateCheck {
 // fails hard: Available=false + a specific Message when GitHub
 // cannot be reached / rate-limits / has no Release yet.
 func (a *App) CheckDesktopUpdate(ctx context.Context) *DesktopUpdateCheck {
+	a.consumeDesktopUpdateResult()
 	out := &DesktopUpdateCheck{CurrentVersion: version.AppVersion}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -331,11 +355,12 @@ var releaseRedirectHosts = map[string]bool{
 	"release-assets.githubusercontent.com": true,
 }
 
-// releaseDownloadClient is the release HTTP client with redirect
+// releaseDownloadClient is the asset-download HTTP client (no
+// whole-request timeout — see releaseAssetClient) with redirect
 // policing: ≤5 hops, https only, GitHub asset hosts only (plus
 // the one test host under httptest injection).
 func releaseDownloadClient() *http.Client {
-	base := releaseHTTPClientFn()
+	base := releaseAssetClient()
 	client := *base
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
@@ -380,11 +405,52 @@ func (a *App) desktopUpdateSnapshotLocked() *DesktopUpdateStatus {
 	if st.Phase == "" {
 		st.Phase = desktopUpdatePhaseIdle
 	}
+	st.LastResult = a.desktopUpdate.lastResult
 	return &st
+}
+
+// desktopUpdateResultPath is where the install script leaves
+// its verdict: <updates>/last-result.json (outside the
+// per-version staging dir so staging cleanup can't eat it).
+func (a *App) desktopUpdateResultPath() (string, error) {
+	root, err := a.desktopUpdatesRoot()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, "last-result.json"), nil
+}
+
+// consumeDesktopUpdateResult reads + deletes the install
+// script's result file if present, caching it for the status.
+// Consuming on read is what makes it show once: the about page
+// is the only status reader, so first read = user is looking
+// at the update UI; the cached copy stays for this session
+// until dismissed (frontend) or a new download starts, and
+// never reappears on the next launch.
+func (a *App) consumeDesktopUpdateResult() {
+	path, err := a.desktopUpdateResultPath()
+	if err != nil {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return // no result waiting (the normal case)
+	}
+	_ = os.Remove(path)
+	var res DesktopUpdateResult
+	if err := json.Unmarshal(data, &res); err != nil || res.Message == "" {
+		log.Printf("desktop update: unreadable last-result %s: %v", path, err)
+		return
+	}
+	log.Printf("desktop update: last install result ok=%v version=%s: %s", res.OK, res.Version, res.Message)
+	a.desktopUpdateMu.Lock()
+	a.desktopUpdate.lastResult = &res
+	a.desktopUpdateMu.Unlock()
 }
 
 // DesktopUpdateStatus returns the current download/staging state.
 func (a *App) DesktopUpdateStatus() *DesktopUpdateStatus {
+	a.consumeDesktopUpdateResult()
 	return a.desktopUpdateSnapshot()
 }
 
@@ -471,26 +537,42 @@ func (a *App) StartDesktopUpdate(ctx context.Context) (*DesktopUpdateStatus, err
 	if old := a.desktopUpdate.stagedDir; old != "" && old != stagedDir {
 		_ = os.RemoveAll(old)
 	}
-	// Fresh staging dir for this version (drops any half-finished
-	// or older staged copy of the same version).
-	if err := os.RemoveAll(stagedDir); err != nil {
-		a.desktopUpdateMu.Unlock()
-		log.Printf("desktop update: clean staging %s: %v", stagedDir, err)
-		return nil, fmt.Errorf("清理旧更新暂存失败，已中止更新")
-	}
+	// Clean the staging dir but KEEP a resumable partial
+	// download (<asset>.part + .meta) from a previous failed
+	// attempt of this same version: retrying continues with a
+	// Range request instead of starting over. Everything else
+	// (extracted bundle, zip, backup, scripts) is stale.
 	if err := os.MkdirAll(stagedDir, 0o755); err != nil {
 		a.desktopUpdateMu.Unlock()
 		log.Printf("desktop update: mkdir staging %s: %v", stagedDir, err)
 		return nil, fmt.Errorf("创建更新暂存目录失败，已中止更新")
 	}
+	partName := asset.Name + ".part"
+	if entries, err := os.ReadDir(stagedDir); err == nil {
+		for _, e := range entries {
+			if e.Name() == partName || e.Name() == partName+".meta" {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(stagedDir, e.Name()))
+		}
+	}
+	var resumedBytes int64
+	if info, err := os.Stat(filepath.Join(stagedDir, partName)); err == nil {
+		resumedBytes = info.Size()
+	}
 	dlCtx, dlCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	startMsg := fmt.Sprintf("正在下载新版 %s…", latest)
+	if resumedBytes > 0 {
+		startMsg = fmt.Sprintf("继续下载新版 %s（接着上次的进度）…", latest)
+	}
 	a.desktopUpdate = desktopUpdateState{
 		status: DesktopUpdateStatus{
-			Phase:      desktopUpdatePhaseDownloading,
-			Version:    latest,
-			TotalBytes: asset.Size,
-			Message:    fmt.Sprintf("正在下载新版 %s…", latest),
+			Phase:           desktopUpdatePhaseDownloading,
+			Version:         latest,
+			DownloadedBytes: resumedBytes,
+			TotalBytes:      asset.Size,
+			Message:         startMsg,
 		},
 		cancel:  dlCancel,
 		done:    done,
@@ -538,11 +620,16 @@ func (a *App) setDesktopUpdateStatus(mut func(*DesktopUpdateStatus)) {
 
 // runDesktopUpdateDownload is the async pipeline. Every failure
 // lands in phase=error with human wording (raw error to the
-// log), staging removed; cancellation lands in idle.
+// log); cancellation lands in idle. Partial-download policy:
+// a FAILED download keeps the .part file so retrying resumes
+// with Range; a user CANCEL deletes the partial (the UI copy
+// says 已取消下载 and the next download starts fresh); a
+// checksum/extract/bundle failure deletes everything (the
+// bytes are proven bad, resuming onto them is pointless).
 func (a *App) runDesktopUpdateDownload(ctx context.Context, done chan struct{}, rel *githubRelease, asset, sumsAsset *githubAsset, stagedDir string) {
 	defer close(done)
 	latest := rel.version()
-	fail := func(human string, raw error) {
+	fail := func(human string, raw error, keepPart bool) {
 		if ctx.Err() != nil {
 			log.Printf("desktop update: %s cancelled: %v", latest, raw)
 			_ = os.RemoveAll(stagedDir)
@@ -555,7 +642,14 @@ func (a *App) runDesktopUpdateDownload(ctx context.Context, done chan struct{}, 
 			return
 		}
 		log.Printf("desktop update: %s failed: %s (%v)", latest, human, raw)
-		_ = os.RemoveAll(stagedDir)
+		if keepPart {
+			// Keep <asset>.part + .meta for Range resume; drop
+			// anything downstream of the download itself.
+			_ = os.RemoveAll(filepath.Join(stagedDir, "extracted"))
+			_ = os.Remove(filepath.Join(stagedDir, asset.Name))
+		} else {
+			_ = os.RemoveAll(stagedDir)
+		}
 		a.desktopUpdateMu.Lock()
 		a.desktopUpdate.status = DesktopUpdateStatus{
 			Phase:   desktopUpdatePhaseError,
@@ -565,23 +659,31 @@ func (a *App) runDesktopUpdateDownload(ctx context.Context, done chan struct{}, 
 		}
 		a.desktopUpdate.running = false
 		a.desktopUpdate.cancel = nil
-		a.desktopUpdate.stagedDir, a.desktopUpdate.stagedAppPath, a.desktopUpdate.stagedZipPath = "", "", ""
+		a.desktopUpdate.stagedAppPath, a.desktopUpdate.stagedZipPath = "", ""
+		if keepPart {
+			// Remember the dir so a newer version superseding
+			// this one still cleans the orphan partial up.
+			a.desktopUpdate.stagedDir = stagedDir
+		} else {
+			a.desktopUpdate.stagedDir = ""
+		}
 		a.desktopUpdateMu.Unlock()
 	}
 
 	// 1. Expected SHA256 first, so a bad zip is caught before
-	//    anything is extracted.
+	//    anything is extracted. (Failure here keeps any .part
+	//    from a previous attempt — it may still be resumable.)
 	wantHash, err := downloadExpectedHash(ctx, sumsAsset, asset.Name)
 	if err != nil {
-		fail(err.Error(), err)
+		fail(err.Error(), err, true)
 		return
 	}
 
 	// 2. Stream the zip to staging, hashing as it lands.
 	zipPath := filepath.Join(stagedDir, asset.Name)
-	gotHash, err := a.downloadDesktopZip(ctx, asset, zipPath)
+	gotHash, keepPart, err := a.downloadDesktopZip(ctx, asset, zipPath)
 	if err != nil {
-		fail(err.Error(), err)
+		fail(err.Error(), err, keepPart)
 		return
 	}
 
@@ -590,24 +692,26 @@ func (a *App) runDesktopUpdateDownload(ctx context.Context, done chan struct{}, 
 		st.Phase = desktopUpdatePhaseVerifying
 		st.Message = "正在校验下载包…"
 		st.Percent = 100
+		st.SpeedBytesPerSec = 0
+		st.EtaSeconds = 0
 	})
 	if gotHash != wantHash {
 		fail("下载的安装包校验对不上（SHA256 不一致），已中止更新、没有解压。请重新下载；反复对不上就到 GitHub Release 页手动下载",
-			fmt.Errorf("sha256 got %s want %s", gotHash, wantHash))
+			fmt.Errorf("sha256 got %s want %s", gotHash, wantHash), false)
 		return
 	}
 
 	// 4. Extract with zip-slip / size / entry guards.
 	extractDir := filepath.Join(stagedDir, "extracted")
 	if err := extractDesktopZip(ctx, zipPath, extractDir); err != nil {
-		fail(err.Error(), err)
+		fail(err.Error(), err, false)
 		return
 	}
 
 	// 5. Bundle structure + version must match the Release.
 	appPath := filepath.Join(extractDir, "ZyDrive.app")
 	if err := verifyStagedBundle(appPath, latest); err != nil {
-		fail(err.Error(), err)
+		fail(err.Error(), err, false)
 		return
 	}
 
@@ -633,6 +737,8 @@ func (a *App) runDesktopUpdateDownload(ctx context.Context, done chan struct{}, 
 // fallback) and returns the expected lowercase hex SHA256 for
 // assetName. Errors are already human-worded.
 func downloadExpectedHash(ctx context.Context, sumsAsset *githubAsset, assetName string) (string, error) {
+	ctx, watchdog := newIdleWatchdog(ctx, releaseDownloadIdleTimeout)
+	defer watchdog.stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsAsset.BrowserDownloadURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("下载校验文件失败，已中止更新")
@@ -640,7 +746,7 @@ func downloadExpectedHash(ctx context.Context, sumsAsset *githubAsset, assetName
 	req.Header.Set("User-Agent", "ZyDrive/"+version.AppVersion)
 	resp, err := releaseDownloadClient().Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !watchdog.stalled() {
 			return "", fmt.Errorf("已取消")
 		}
 		log.Printf("desktop update: checksums download: %v", err)
@@ -650,7 +756,7 @@ func downloadExpectedHash(ctx context.Context, sumsAsset *githubAsset, assetName
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("下载校验文件失败：HTTP %d，已中止更新", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	data, err := io.ReadAll(io.LimitReader(&idleProgressReader{r: resp.Body, w: watchdog}, (1<<20)+1))
 	if err != nil || len(data) > 1<<20 {
 		return "", fmt.Errorf("校验文件下载中断或异常大，已中止更新")
 	}
@@ -669,61 +775,268 @@ func downloadExpectedHash(ctx context.Context, sumsAsset *githubAsset, assetName
 	return strings.ToLower(fields[0]), nil
 }
 
-// downloadDesktopZip streams the zip to zipPath (via .part),
-// updating progress, enforcing the size cap, and returns the
-// SHA256 of what landed. Errors are human-worded.
-func (a *App) downloadDesktopZip(ctx context.Context, asset *githubAsset, zipPath string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.BrowserDownloadURL, nil)
+// desktopPartMeta is the sidecar next to a partial download
+// (<asset>.part.meta): it pins which asset/version the partial
+// bytes belong to and the ETag they came from, so a resume can
+// send If-Range and never splice bytes from a re-uploaded
+// asset onto an old partial. A .part without a matching meta
+// is untrusted and discarded.
+type desktopPartMeta struct {
+	Asset string `json:"asset"` // asset name embeds the version
+	ETag  string `json:"etag,omitempty"`
+	Total int64  `json:"total,omitempty"`
+}
+
+// resumablePart returns the trusted partial size + ETag for
+// zipPath's .part, or 0 when there is nothing safe to resume
+// (missing/mismatched meta, oversize, already-complete handled
+// by the caller). Untrusted partials are deleted.
+func resumablePart(asset *githubAsset, zipPath string) (int64, string) {
+	partPath := zipPath + ".part"
+	info, err := os.Stat(partPath)
+	if err != nil || info.Size() <= 0 {
+		return 0, ""
+	}
+	discard := func() (int64, string) {
+		_ = os.Remove(partPath)
+		_ = os.Remove(partPath + ".meta")
+		return 0, ""
+	}
+	data, err := os.ReadFile(partPath + ".meta")
 	if err != nil {
-		return "", fmt.Errorf("下载新版失败，已中止更新")
+		return discard()
+	}
+	var meta desktopPartMeta
+	if err := json.Unmarshal(data, &meta); err != nil ||
+		meta.Asset != asset.Name ||
+		(meta.Total > 0 && asset.Size > 0 && meta.Total != asset.Size) {
+		return discard()
+	}
+	if info.Size() > desktopUpdateMaxZipBytes ||
+		(asset.Size > 0 && info.Size() > asset.Size) {
+		return discard()
+	}
+	return info.Size(), meta.ETag
+}
+
+func writePartMeta(partPath string, meta desktopPartMeta) {
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(partPath+".meta", data, 0o644)
+}
+
+// hashExistingPart feeds the already-downloaded prefix into
+// hash (resume still verifies the WHOLE package's SHA256).
+func hashExistingPart(partPath string, hash io.Writer) error {
+	f, err := os.Open(partPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(hash, f)
+	return err
+}
+
+// parseContentRangeStart extracts the start offset from a
+// "bytes <start>-<end>/<total>" Content-Range header.
+func parseContentRangeStart(h string) (int64, bool) {
+	h = strings.TrimSpace(strings.TrimPrefix(h, "bytes "))
+	dash := strings.IndexByte(h, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(h[:dash], 10, 64)
+	return n, err == nil
+}
+
+// downloadDesktopZip streams the zip to zipPath (via .part),
+// updating progress (bytes + speed + ETA), enforcing the size
+// cap, and returns the SHA256 of the whole package. There is
+// no whole-download timeout — only the no-progress watchdog
+// (releaseDownloadIdleTimeout without a single byte). A
+// previous failed attempt's .part is resumed with
+// Range/If-Range; a server that ignores Range (200), answers
+// 416, or changed the ETag falls back to a fresh download.
+// keepPart tells the caller whether the partial may stay for
+// the next retry (network failure: yes; proven-bad bytes or
+// disk failure: no). Errors are human-worded.
+func (a *App) downloadDesktopZip(ctx context.Context, asset *githubAsset, zipPath string) (string, bool, error) {
+	partPath := zipPath + ".part"
+	existing, etag := resumablePart(asset, zipPath)
+
+	// Already fully downloaded by a previous attempt that died
+	// before the rename: just hash + promote, no network.
+	if existing > 0 && asset.Size > 0 && existing == asset.Size {
+		hash := sha256.New()
+		if err := hashExistingPart(partPath, hash); err != nil {
+			log.Printf("desktop update: hash existing part: %v", err)
+			_ = os.Remove(partPath)
+			_ = os.Remove(partPath + ".meta")
+			return "", false, fmt.Errorf("读取上次下载的半成品失败，已中止更新，请重试")
+		}
+		if err := os.Rename(partPath, zipPath); err != nil {
+			log.Printf("desktop update: rename %s: %v", partPath, err)
+			return "", true, fmt.Errorf("写入更新暂存失败，已中止更新")
+		}
+		_ = os.Remove(partPath + ".meta")
+		return hex.EncodeToString(hash.Sum(nil)), false, nil
+	}
+
+	// At most two requests: the resume attempt, plus one fresh
+	// retry when the server rejects the Range (416 / wrong
+	// Content-Range / ETag changed under a 206).
+	for attempt := 0; attempt < 2; attempt++ {
+		hash, keepPart, retryFresh, err := a.downloadDesktopZipOnce(ctx, asset, zipPath, existing, etag)
+		if err == nil {
+			return hash, false, nil
+		}
+		if retryFresh && existing > 0 && ctx.Err() == nil {
+			log.Printf("desktop update: resume rejected (%v), restarting download from scratch", err)
+			_ = os.Remove(partPath)
+			_ = os.Remove(partPath + ".meta")
+			existing, etag = 0, ""
+			continue
+		}
+		return "", keepPart, err
+	}
+	return "", false, fmt.Errorf("下载新版失败，已中止更新，请重试")
+}
+
+// downloadDesktopZipOnce is one HTTP attempt. retryFresh=true
+// means the resume was rejected in a way a from-scratch retry
+// fixes (416, mismatched Content-Range, ETag changed).
+func (a *App) downloadDesktopZipOnce(ctx context.Context, asset *githubAsset, zipPath string, existing int64, etag string) (string, bool, bool, error) {
+	partPath := zipPath + ".part"
+	wctx, watchdog := newIdleWatchdog(ctx, releaseDownloadIdleTimeout)
+	defer watchdog.stop()
+	req, err := http.NewRequestWithContext(wctx, http.MethodGet, asset.BrowserDownloadURL, nil)
+	if err != nil {
+		return "", existing > 0, false, fmt.Errorf("下载新版失败，已中止更新")
 	}
 	req.Header.Set("User-Agent", "ZyDrive/"+version.AppVersion)
+	if existing > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existing))
+		if etag != "" {
+			req.Header.Set("If-Range", etag)
+		}
+	}
 	resp, err := releaseDownloadClient().Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("已取消")
+			return "", false, false, fmt.Errorf("已取消")
+		}
+		if watchdog.stalled() {
+			return "", true, false, fmt.Errorf("下载长时间没进展（%s 没收到数据），已暂停。已下载的部分保留着，点重试会接着下", releaseDownloadIdleTimeout)
 		}
 		log.Printf("desktop update: zip download: %v", err)
-		return "", fmt.Errorf("下载新版失败（连不上 GitHub？），已中止更新")
+		return "", true, false, fmt.Errorf("下载新版失败（连不上 GitHub？），已下载的部分保留着，点重试会接着下")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载新版失败：HTTP %d，已中止更新", resp.StatusCode)
+
+	resume := false
+	switch {
+	case existing > 0 && resp.StatusCode == http.StatusPartialContent:
+		start, ok := parseContentRangeStart(resp.Header.Get("Content-Range"))
+		if !ok || start != existing {
+			return "", false, true, fmt.Errorf("服务器续传位置对不上")
+		}
+		if etag != "" {
+			if got := resp.Header.Get("ETag"); got != "" && got != etag {
+				return "", false, true, fmt.Errorf("安装包在服务器上变了")
+			}
+		}
+		resume = true
+	case existing > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		return "", false, true, fmt.Errorf("服务器不接受续传位置")
+	case resp.StatusCode == http.StatusOK:
+		// Fresh download, or the server ignored Range / If-Range
+		// mismatched: either way the body is the whole package.
+		existing = 0
+	default:
+		return "", true, false, fmt.Errorf("下载新版失败：HTTP %d，已下载的部分保留着，点重试会接着下", resp.StatusCode)
 	}
-	if resp.ContentLength > desktopUpdateMaxZipBytes {
-		return "", fmt.Errorf("安装包异常大（超过 %d MB），已中止更新", desktopUpdateMaxZipBytes>>20)
+
+	total := asset.Size
+	if total <= 0 && resp.ContentLength > 0 {
+		total = existing + resp.ContentLength
 	}
-	partPath := zipPath + ".part"
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if total > desktopUpdateMaxZipBytes {
+		_ = os.Remove(partPath)
+		_ = os.Remove(partPath + ".meta")
+		return "", false, false, fmt.Errorf("安装包异常大（超过 %d MB），已中止更新", desktopUpdateMaxZipBytes>>20)
+	}
+	// Pin the meta before streaming so even a hard kill leaves
+	// a resumable, identifiable partial behind.
+	respETag := resp.Header.Get("ETag")
+	if respETag == "" {
+		respETag = etag
+	}
+	writePartMeta(partPath, desktopPartMeta{Asset: asset.Name, ETag: respETag, Total: total})
+
+	hash := sha256.New()
+	if resume {
+		if err := hashExistingPart(partPath, hash); err != nil {
+			log.Printf("desktop update: hash existing part: %v", err)
+			return "", false, true, fmt.Errorf("读取上次下载的半成品失败")
+		}
+	}
+	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if resume {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	}
+	f, err := os.OpenFile(partPath, flags, 0o644)
 	if err != nil {
 		log.Printf("desktop update: create %s: %v", partPath, err)
-		return "", fmt.Errorf("写入更新暂存失败，已中止更新")
+		return "", false, false, fmt.Errorf("写入更新暂存失败，已中止更新")
 	}
-	hash := sha256.New()
-	var downloaded int64
+	downloaded := existing
 	buf := make([]byte, 64<<10)
+	// Speed estimate: EMA over >=500ms windows so the number
+	// doesn't jitter per chunk.
+	var speed float64
+	lastSampleAt := time.Now()
+	lastSampleBytes := downloaded
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			watchdog.progress()
 			downloaded += int64(n)
 			if downloaded > desktopUpdateMaxZipBytes {
 				_ = f.Close()
 				_ = os.Remove(partPath)
-				return "", fmt.Errorf("安装包异常大（超过 %d MB），已中止更新", desktopUpdateMaxZipBytes>>20)
+				_ = os.Remove(partPath + ".meta")
+				return "", false, false, fmt.Errorf("安装包异常大（超过 %d MB），已中止更新", desktopUpdateMaxZipBytes>>20)
 			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				_ = f.Close()
-				_ = os.Remove(partPath)
 				log.Printf("desktop update: write %s: %v", partPath, werr)
-				return "", fmt.Errorf("写入更新暂存失败（磁盘满了？），已中止更新")
+				return "", false, false, fmt.Errorf("写入更新暂存失败（磁盘满了？），已中止更新")
 			}
 			_, _ = hash.Write(buf[:n])
-			d := downloaded
+			now := time.Now()
+			if dt := now.Sub(lastSampleAt); dt >= 500*time.Millisecond {
+				inst := float64(downloaded-lastSampleBytes) / dt.Seconds()
+				if speed == 0 {
+					speed = inst
+				} else {
+					speed = speed*0.7 + inst*0.3
+				}
+				lastSampleAt, lastSampleBytes = now, downloaded
+			}
+			d, sp := downloaded, int64(speed)
+			var eta int64
+			if speed > 0 && total > downloaded {
+				eta = int64(float64(total-downloaded) / speed)
+			}
 			a.setDesktopUpdateStatus(func(st *DesktopUpdateStatus) {
 				st.DownloadedBytes = d
-				if st.TotalBytes <= 0 && resp.ContentLength > 0 {
-					st.TotalBytes = resp.ContentLength
+				if total > 0 {
+					st.TotalBytes = total
 				}
+				st.SpeedBytesPerSec = sp
+				st.EtaSeconds = eta
 			})
 		}
 		if rerr == io.EOF {
@@ -731,25 +1044,30 @@ func (a *App) downloadDesktopZip(ctx context.Context, asset *githubAsset, zipPat
 		}
 		if rerr != nil {
 			_ = f.Close()
-			_ = os.Remove(partPath)
 			if ctx.Err() != nil {
-				return "", fmt.Errorf("已取消")
+				return "", false, false, fmt.Errorf("已取消")
+			}
+			if watchdog.stalled() {
+				return "", true, false, fmt.Errorf("下载长时间没进展（%s 没收到数据），已暂停。已下载的部分保留着，点重试会接着下", releaseDownloadIdleTimeout)
 			}
 			log.Printf("desktop update: zip read: %v", rerr)
-			return "", fmt.Errorf("下载新版中断，已中止更新，请重试")
+			return "", true, false, fmt.Errorf("下载新版中断，已下载的部分保留着，点重试会接着下")
 		}
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(partPath)
 		log.Printf("desktop update: close %s: %v", partPath, err)
-		return "", fmt.Errorf("写入更新暂存失败，已中止更新")
+		return "", true, false, fmt.Errorf("写入更新暂存失败，已中止更新")
+	}
+	if total > 0 && downloaded < total {
+		// Clean EOF but short: server/proxy closed early.
+		return "", true, false, fmt.Errorf("下载新版中断（只下到一部分），已下载的部分保留着，点重试会接着下")
 	}
 	if err := os.Rename(partPath, zipPath); err != nil {
-		_ = os.Remove(partPath)
 		log.Printf("desktop update: rename %s: %v", partPath, err)
-		return "", fmt.Errorf("写入更新暂存失败，已中止更新")
+		return "", true, false, fmt.Errorf("写入更新暂存失败，已中止更新")
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	_ = os.Remove(partPath + ".meta")
+	return hex.EncodeToString(hash.Sum(nil)), false, false, nil
 }
 
 // extractDesktopZip unzips into destDir with zip-slip, entry
@@ -961,11 +1279,21 @@ func shellQuote(s string) string {
 // for the old app to exit (core PID gone and nothing running
 // from the destination bundle's MacOS dir, 120s), backs the old
 // bundle up into staging, moves the new one in, strips
-// quarantine from the new bundle only, and relaunches. Any
-// failure after the backup rolls the old bundle back and
-// relaunches it; a wait timeout leaves the old version
-// untouched. Success removes backup + zip, keeps the log.
-func desktopInstallScript(corePID int, stagedApp, destApp, backupApp, zipPath, logPath string) string {
+// quarantine from the new bundle only, and relaunches.
+//
+// Failure policy: EVERY failure path tries to (re)open the old
+// version — if it is still running `open` just focuses it, if
+// it already exited this brings it back, so the user is never
+// left with no app and no explanation. After launching the new
+// version the script waits until its process is actually alive
+// (pgrep on the bundle's MacOS dir, seen twice a few seconds
+// apart) before deleting the backup; a new version that never
+// comes up (or dies immediately) rolls back to the backup and
+// relaunches the old one. The verdict (success or failure, in
+// plain words) is written to resultPath as JSON; the next
+// launch surfaces it in the about page (see
+// consumeDesktopUpdateResult).
+func desktopInstallScript(corePID int, stagedApp, destApp, backupApp, zipPath, logPath, resultPath, newVersion string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# ZyDrive desktop update installer (generated; do not edit)\n")
@@ -975,12 +1303,37 @@ func desktopInstallScript(corePID int, stagedApp, destApp, backupApp, zipPath, l
 	fmt.Fprintf(&b, "DEST_APP=%s\n", shellQuote(destApp))
 	fmt.Fprintf(&b, "BACKUP_APP=%s\n", shellQuote(backupApp))
 	fmt.Fprintf(&b, "ZIP_PATH=%s\n", shellQuote(zipPath))
+	fmt.Fprintf(&b, "RESULT_PATH=%s\n", shellQuote(resultPath))
+	fmt.Fprintf(&b, "NEW_VERSION=%s\n", shellQuote(newVersion))
 	b.WriteString(`
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+# write_result <true|false> <message>: verdict for the next
+# launch's about page. Messages are fixed strings from this
+# script (no quotes/backslashes), version is digits+dots.
+write_result() {
+  mkdir -p "$(dirname "$RESULT_PATH")" 2>/dev/null || true
+  printf '{"ok":%s,"version":"%s","message":"%s","time":"%s"}\n' \
+    "$1" "$NEW_VERSION" "$2" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$RESULT_PATH" \
+    || log "结果文件写入失败（$RESULT_PATH）。"
+}
+# reopen_old: bring the old version back (or just focus it if
+# it never exited). Harmless when there is nothing to open.
+reopen_old() {
+  if [ -d "$DEST_APP" ]; then
+    open "$DEST_APP" || log "重新打开旧版失败，请手动从「应用程序」打开 ZyDrive。"
+  fi
+}
+# fail_early <message>: failure before the bundle swap; the old
+# version is untouched on disk, just make sure it is running.
+fail_early() {
+  log "$1"
+  write_result false "$1"
+  reopen_old
+  exit 1
+}
 log "更新脚本启动，等待旧版 ZyDrive 退出（核心 PID $CORE_PID）…"
 if [ ! -d "$STAGED_APP" ]; then
-  log "暂存的新版不存在（$STAGED_APP），放弃更新，旧版未动。"
-  exit 1
+  fail_early "更新没装上：下载好的新版不见了，旧版未动。请重新下载更新。"
 fi
 WAITED=0
 while [ "$WAITED" -lt 120 ]; do
@@ -993,40 +1346,64 @@ while [ "$WAITED" -lt 120 ]; do
   WAITED=$((WAITED + 1))
 done
 if [ "$WAITED" -ge 120 ]; then
-  log "等了 120 秒旧版还没退出，放弃更新，旧版未动。请完全退出 ZyDrive 后重新点安装。"
-  exit 1
+  fail_early "更新没装上：等了 120 秒旧版还没退出，已放弃替换，旧版未动。请完全退出 ZyDrive 后重新点安装。"
 fi
 log "旧版已退出，开始替换。"
-mkdir -p "$(dirname "$BACKUP_APP")" || { log "创建备份目录失败，放弃更新，旧版未动。"; exit 1; }
+mkdir -p "$(dirname "$BACKUP_APP")" || fail_early "更新没装上：创建备份目录失败，旧版未动。"
 rm -rf "$BACKUP_APP"
 rollback() {
   log "更新失败（$1）。"
   if [ ! -d "$BACKUP_APP" ]; then
-    log "没有旧版备份（原位置本来就没有 ZyDrive.app），保留已装的新版，请手动从「应用程序」打开。"
+    # Nothing was there before, so nothing to roll back to;
+    # keep whatever is installed and say so plainly.
+    write_result false "更新没装上：$1。原来位置没有旧版可回滚，请手动从「应用程序」打开 ZyDrive，必要时到 GitHub 重新下载。"
+    reopen_old
     exit 1
   fi
   log "回滚旧版…"
   rm -rf "$DEST_APP"
   if mv "$BACKUP_APP" "$DEST_APP"; then
     xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
-    open "$DEST_APP" || log "旧版回滚后打开失败，请手动从「应用程序」打开 ZyDrive。"
+    write_result false "更新没装上：$1。已自动恢复到旧版，可以稍后重新下载更新。"
+    reopen_old
     log "已回滚到旧版。"
   else
+    write_result false "更新没装上：$1，回滚也失败了。旧版备份还在更新暂存目录里，请手动把它移回「应用程序」，或到 GitHub 重新下载。"
     log "回滚也失败了！旧版备份还在 $BACKUP_APP，请手动把它移回 /Applications。"
   fi
   exit 1
 }
 if [ -d "$DEST_APP" ]; then
-  mv "$DEST_APP" "$BACKUP_APP" || { log "备份旧版失败，放弃更新，旧版未动。"; exit 1; }
+  mv "$DEST_APP" "$BACKUP_APP" || fail_early "更新没装上：备份旧版失败，旧版未动。"
   log "旧版已备份到 $BACKUP_APP。"
 fi
-mv "$STAGED_APP" "$DEST_APP" || rollback "新版移入 /Applications 失败"
+mv "$STAGED_APP" "$DEST_APP" || rollback "新版移入「应用程序」失败"
 log "新版已装到 $DEST_APP。"
 xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
 open "$DEST_APP" || rollback "新版打开失败"
-rm -rf "$BACKUP_APP" "$ZIP_PATH"
-log "更新完成，新版已打开。"
-exit 0
+# open returning success only means LaunchServices accepted
+# it — the app may still crash on startup. The backup is
+# deleted only after the new process is seen alive twice,
+# a few seconds apart; never coming up rolls back.
+log "新版已启动，确认进程存活…"
+ALIVE=0
+WAITED=0
+while [ "$WAITED" -lt 30 ]; do
+  if pgrep -f "$DEST_APP/Contents/MacOS/" >/dev/null 2>&1; then ALIVE=1; break; fi
+  sleep 1
+  WAITED=$((WAITED + 1))
+done
+if [ "$ALIVE" = 1 ]; then
+  sleep 3
+  if pgrep -f "$DEST_APP/Contents/MacOS/" >/dev/null 2>&1; then
+    rm -rf "$BACKUP_APP" "$ZIP_PATH"
+    write_result true "已更新到 $NEW_VERSION。"
+    log "更新完成，新版进程存活，备份已清理。"
+    exit 0
+  fi
+  log "新版进程起来后又退出了。"
+fi
+rollback "新版打开后没能正常启动"
 `)
 	return b.String()
 }
@@ -1034,30 +1411,57 @@ exit 0
 // InstallDesktopUpdate launches the detached installer script
 // for a staged update and returns immediately. The frontend
 // then calls confirmExit(true) so the old app actually exits
-// and the script can swap the bundle.
+// and the script can swap the bundle. One-shot: once an
+// installer has been launched, a second call is refused (a
+// double-click must not spawn two scripts racing to swap the
+// bundle); a launch failure releases the guard so the user
+// can retry.
 func (a *App) InstallDesktopUpdate(ctx context.Context) error {
+	// Claim the one-shot guard atomically with the staged check.
 	a.desktopUpdateMu.Lock()
+	if a.desktopUpdate.installing {
+		a.desktopUpdateMu.Unlock()
+		return fmt.Errorf("更新已经在安装中了，正在重启，不要重复点")
+	}
 	st := a.desktopUpdate
-	a.desktopUpdateMu.Unlock()
 	if st.status.Phase != desktopUpdatePhaseStaged || st.stagedAppPath == "" {
+		a.desktopUpdateMu.Unlock()
 		return fmt.Errorf("还没有下载好的新版，先下载再安装")
 	}
+	a.desktopUpdate.installing = true
+	a.desktopUpdateMu.Unlock()
+	releaseGuard := func() {
+		a.desktopUpdateMu.Lock()
+		a.desktopUpdate.installing = false
+		a.desktopUpdateMu.Unlock()
+	}
+
 	if reason := a.desktopEnvBlockReason(); reason != "" {
+		releaseGuard()
 		return fmt.Errorf("%s", reason)
 	}
 	if info, err := os.Stat(st.stagedAppPath); err != nil || !info.IsDir() {
+		releaseGuard()
 		log.Printf("desktop update: staged app gone %s: %v", st.stagedAppPath, err)
 		return fmt.Errorf("下载好的新版不见了，请重新下载")
+	}
+	resultPath, err := a.desktopUpdateResultPath()
+	if err != nil {
+		releaseGuard()
+		log.Printf("desktop update: result path: %v", err)
+		return fmt.Errorf("找不到放更新结果的位置，已中止更新")
 	}
 	backupApp := filepath.Join(st.stagedDir, "backup", "ZyDrive.app")
 	logPath := filepath.Join(st.stagedDir, "update.log")
 	scriptPath := filepath.Join(st.stagedDir, "install-update.sh")
-	script := desktopInstallScript(os.Getpid(), st.stagedAppPath, "/Applications/ZyDrive.app", backupApp, st.stagedZipPath, logPath)
+	script := desktopInstallScript(os.Getpid(), st.stagedAppPath, "/Applications/ZyDrive.app", backupApp, st.stagedZipPath, logPath, resultPath, st.status.Version)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		releaseGuard()
 		log.Printf("desktop update: write script %s: %v", scriptPath, err)
 		return fmt.Errorf("生成安装脚本失败，已中止更新")
 	}
 	if err := launchUpdateScriptFn(scriptPath); err != nil {
+		releaseGuard()
 		log.Printf("desktop update: launch script %s: %v", scriptPath, err)
 		return fmt.Errorf("启动安装脚本失败，已中止更新")
 	}

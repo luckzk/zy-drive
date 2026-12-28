@@ -17,7 +17,14 @@ import { FileTypeIcon, IconDownload, IconExpand, IconPlay } from './icons'
 import StarButton from './StarButton'
 import { tierOf } from './previewShared'
 import { api } from '../api/client'
-import { createThumbQueue, thumbRequestWidth, type ThumbQueueHandle } from '../lib/gallery'
+import {
+  createThumbQueue,
+  gridThumbNeedsFetch,
+  thumbFingerprint,
+  thumbRequestWidth,
+  type GridThumbState,
+  type ThumbQueueHandle,
+} from '../lib/gallery'
 import type { GalleryThumbResult } from '../mygo'
 import { EqualizerBars } from './musicShared'
 
@@ -32,15 +39,58 @@ import { EqualizerBars } from './musicShared'
 // only near-viewport cards ask, at most 6 in flight, queued
 // asks cancel when scrolled past, failure falls back to the
 // big type icon.
+//
+// Invalidation: the card key is the file ref, so a refresh
+// reuses this component with a fresh Node object — the ask
+// state must therefore be keyed by the file VERSION
+// (thumbFingerprint: mount/ref/kind/size/modTime, the backend
+// cache key's fields), never terminal. Same path replaced
+// (size/modTime moved) re-asks and shows the new cover; a
+// failure retries when the listing refreshes (refreshEpoch
+// bumped by FileBrowser on every successful re-list); an
+// unchanged loaded cover is never re-asked, so refresh and
+// scrolling cause no refetch flicker. Decision logic is the
+// pure gridThumbNeedsFetch in lib/gallery.ts.
 const gridThumbQueue = createThumbQueue(6)
 
-function GridThumb({ mountID, node, kind }: { mountID: string; node: Node; kind: 'image' | 'video' }) {
+type GridThumbAsk = GridThumbState & {
+  url: string | null
+  // mount+ref+kind the url belongs to: while a replaced file
+  // re-asks, its old cover stays up (no icon flash); a cover
+  // from a different mount/ref is never shown for this card.
+  identity: string
+}
+
+function GridThumb({
+  mountID,
+  node,
+  kind,
+  refreshEpoch,
+}: {
+  mountID: string
+  node: Node
+  kind: 'image' | 'video'
+  refreshEpoch: number
+}) {
   const ref = useRef<HTMLSpanElement>(null)
-  const [url, setUrl] = useState<string | null>(null)
-  const [failed, setFailed] = useState(false)
+  const [ask, setAsk] = useState<GridThumbAsk | null>(null)
+  const fingerprint = thumbFingerprint(mountID, node.ref, kind, node.size, node.modTime)
+  const identity = [mountID, node.ref, kind].join('\n')
+  const needsFetch = gridThumbNeedsFetch(ask, fingerprint, refreshEpoch)
+  // One effect run per distinct ask: unchanged loaded covers
+  // keep fetchKey '' across refreshes/scrolls (no observer, no
+  // refetch); a changed version or a post-refresh failure
+  // retry gets a new key and re-asks (still only near the
+  // viewport, still through the 6-wide queue).
+  const fetchKey = needsFetch ? `${fingerprint}\n${refreshEpoch}` : ''
+  // Latest node fields for the ask, without making the effect
+  // depend on the Node object identity (a refresh replaces
+  // every Node; only fingerprint/epoch changes may re-ask).
+  const askRef = useRef({ mountID, node, kind, fingerprint, identity, refreshEpoch })
+  askRef.current = { mountID, node, kind, fingerprint, identity, refreshEpoch }
   useEffect(() => {
     const el = ref.current
-    if (!el || url || failed) return
+    if (!el || !fetchKey) return
     let cancelled = false
     let handle: ThumbQueueHandle<GalleryThumbResult> | null = null
     const observer = new IntersectionObserver(
@@ -51,25 +101,32 @@ function GridThumb({ mountID, node, kind }: { mountID: string; node: Node; kind:
           return
         }
         if (handle) return
+        const a = askRef.current
         handle = gridThumbQueue.enqueue(() =>
           api.galleryThumbnail(
-            '', mountID, node.ref, node.name, kind, node.size, node.modTime,
+            '', a.mountID, a.node.ref, a.node.name, a.kind, a.node.size, a.node.modTime,
             thumbRequestWidth(ref.current?.clientWidth ?? 0, window.devicePixelRatio),
           ),
         )
-        handle.promise
-          .then((res) => {
-            if (cancelled) return
-            if (res.placeholder || !res.url) setFailed(true)
-            else setUrl(res.url)
+        const settle = (url: string | null) => {
+          if (cancelled) return
+          setAsk({
+            fingerprint: a.fingerprint,
+            identity: a.identity,
+            status: url ? 'loaded' : 'failed',
+            epoch: a.refreshEpoch,
+            url,
           })
+        }
+        handle.promise
+          .then((res) => settle(res.placeholder || !res.url ? null : res.url))
           .catch((e) => {
             if (cancelled) return
             if (e instanceof Error && e.message === 'thumb-queue-cancelled') {
               handle = null
               return
             }
-            setFailed(true)
+            settle(null)
           })
       },
       { rootMargin: '400px' },
@@ -80,7 +137,8 @@ function GridThumb({ mountID, node, kind }: { mountID: string; node: Node; kind:
       handle?.cancel()
       observer.disconnect()
     }
-  }, [mountID, node, kind, url, failed])
+  }, [fetchKey])
+  const url = ask?.identity === identity ? ask.url : null
   if (!url) {
     // Loading and placeholder share the big-icon look: no broken
     // image box, no layout jump when the cover lands.
@@ -92,7 +150,23 @@ function GridThumb({ mountID, node, kind }: { mountID: string; node: Node; kind:
   }
   return (
     <span ref={ref} className="file-grid-thumb-inner">
-      <img src={url} alt="" onError={() => { setUrl(null); setFailed(true) }} />
+      <img
+        src={url}
+        alt=""
+        onError={() => {
+          // A native link that will not load (expired, offline)
+          // falls back to the icon, retryable on the next
+          // listing refresh. Only the CURRENT version's cover
+          // may fail the card: a stale cover erroring while its
+          // replacement is already being asked must not cancel
+          // that ask.
+          setAsk((prev) =>
+            prev && prev.fingerprint === fingerprint && prev.url === url
+              ? { ...prev, status: 'failed', epoch: refreshEpoch, url: null }
+              : prev,
+          )
+        }}
+      />
       {kind === 'video' && (
         <span className="file-grid-play-badge" aria-hidden="true">
           <IconPlay size={18} />
@@ -105,6 +179,7 @@ function GridThumb({ mountID, node, kind }: { mountID: string; node: Node; kind:
 export default function FileGrid({
   nodes,
   mountID,
+  thumbRefreshEpoch = 0,
   selectedId,
   checked,
   onSelect,
@@ -125,6 +200,10 @@ export default function FileGrid({
   // v0.53.0: the thumbnail fallback needs the mount to ask
   // for a preview URL. Absent = no fallback, big icon only.
   mountID?: string
+  // Bumped by FileBrowser on every successful re-list (manual
+  // refresh, background refresh, navigation): failed covers
+  // retry then, unchanged loaded covers do not re-ask.
+  thumbRefreshEpoch?: number
   selectedId: string | null
   checked: Set<string>
   onSelect: (n: Node | null) => void
@@ -217,7 +296,7 @@ export default function FileGrid({
             )}
             <span className="file-grid-thumb">
               {mountID && !n.isDir && (tierOf(n) === 'image' || tierOf(n) === 'video' || tierOf(n) === 'video-unplayable') ? (
-                <GridThumb mountID={mountID} node={n} kind={tierOf(n) === 'image' ? 'image' : 'video'} />
+                <GridThumb mountID={mountID} node={n} kind={tierOf(n) === 'image' ? 'image' : 'video'} refreshEpoch={thumbRefreshEpoch} />
               ) : (
                 <FileTypeIcon name={n.name} isDir={n.isDir} size={72} />
               )}

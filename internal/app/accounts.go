@@ -76,11 +76,18 @@ type AddMountInput struct {
 	RootID        string `json:"rootId,omitempty"`        // Drive root folder id, default "root"
 	WorkspaceID   string `json:"workspaceId,omitempty"`   // Drime workspace id, default "" = personal workspace (0)
 	WorkspaceName string `json:"workspaceName,omitempty"` // Drime workspace display name (non-secret, persisted for the sidebar label)
-	LocalPath     string `json:"localPath,omitempty"`     // local mount: absolute folder path
-	MegaEmail     string `json:"megaEmail,omitempty"`     // MEGA account email
-	MegaPassword  string `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
-	MegaTwoFactor string `json:"megaTwoFactor,omitempty"` // MEGA 2FA code (optional, one login only)
-	PCloudRegion  string `json:"pcloudRegion,omitempty"`  // pCloud region: "auto" | "us" | "eu", default "auto"
+	// DrimeAccountID is which Drime account the token belongs to
+	// (non-secret, from GET /users/me). The wizard supplies the
+	// identity it learned fetching the workspace list; the save
+	// re-resolves it from the token (resolveDrimeAccount) and
+	// persists it, because the duplicate-workspace guard is
+	// per account — every account has a personal space id 0.
+	DrimeAccountID string `json:"drimeAccountId,omitempty"`
+	LocalPath      string `json:"localPath,omitempty"`     // local mount: absolute folder path
+	MegaEmail      string `json:"megaEmail,omitempty"`     // MEGA account email
+	MegaPassword   string `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
+	MegaTwoFactor  string `json:"megaTwoFactor,omitempty"` // MEGA 2FA code (optional, one login only)
+	PCloudRegion   string `json:"pcloudRegion,omitempty"`  // pCloud region: "auto" | "us" | "eu", default "auto"
 	// Cloud189LoginID hands a confirmed 189 login to the save
 	// (plan §4.1, G5): BeginCloud189QRCode / BeginCloud189Password
 	// Login hold the session server-side, and mountConfig takes it
@@ -302,6 +309,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	if in.Provider != domain.ProviderLocal && a.secrets == nil {
 		return nil, fmt.Errorf("app: 凭证存储还没初始化（主密钥缺失），请重启应用再试")
 	}
+	a.resolveDrimeAccount(ctx, &in)
 	if err := a.checkDrimeWorkspaceFree(in, ""); err != nil {
 		return nil, err
 	}
@@ -355,6 +363,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		RootLabel:      rootLabelFor(in),
 		WorkspaceLabel: workspaceLabelFor(in),
 		WorkspaceID:    workspaceIDFor(in),
+		DrimeAccountID: strings.TrimSpace(in.DrimeAccountID),
 		EndpointHost:   endpointHost(in.Endpoint),
 		// R2 monitoring edit state (v0.72.25): account id for
 		// the dialog to prefill, token presence only.
@@ -707,6 +716,9 @@ func (a *App) nonSecretConfig(in AddMountInput) map[string]string {
 			if name := strings.TrimSpace(in.WorkspaceName); name != "" {
 				cfg["workspace_name"] = name
 			}
+			if acct := strings.TrimSpace(in.DrimeAccountID); acct != "" {
+				cfg["drime_account_id"] = acct
+			}
 		}
 		if in.Provider == domain.ProviderPCloud {
 			// The region (the user's choice) and the resolved
@@ -838,6 +850,17 @@ func workspaceIDFromConfig(provider domain.ProviderKind, cfg map[string]string) 
 	return drimeWorkspaceID(cfg["workspace_id"])
 }
 
+// drimeAccountIDFromConfig is the persisted Drime account id of
+// a mount ("" for non-Drime mounts and for Drime mounts saved
+// before the identity was recorded — see drimeDuplicate for how
+// the guard treats those).
+func drimeAccountIDFromConfig(provider domain.ProviderKind, cfg map[string]string) string {
+	if provider != domain.ProviderDrime {
+		return ""
+	}
+	return strings.TrimSpace(cfg["drime_account_id"])
+}
+
 // workspaceLabelFor is the display label of the Drime workspace an
 // AddMountInput binds to: the workspace name the wizard picked
 // ("Xypass"), "个人空间" for workspace 0, and "工作区 <id>" when
@@ -875,9 +898,11 @@ func workspaceLabelFromConfig(provider domain.ProviderKind, cfg map[string]strin
 }
 
 // checkDrimeWorkspaceFree rejects adding (or re-authorizing onto)
-// a Drime workspace that another mount already binds: one
-// workspace = one mount, duplicates only confuse the sidebar and
-// split caches. excludeID is the mount being re-authorized (""
+// a Drime workspace that another mount of the SAME account
+// already binds: one account + workspace = one mount, duplicates
+// only confuse the sidebar and split caches. A different
+// account's same-id workspace (every personal space is id 0) is
+// a different space and stays addable. excludeID is the mount being re-authorized (""
 // on add). Persisted rows are the truth (a mount may not be
 // loaded into memory yet); in-memory handles cover DB-less use.
 func (a *App) checkDrimeWorkspaceFree(in AddMountInput, excludeID string) error {
@@ -886,14 +911,27 @@ func (a *App) checkDrimeWorkspaceFree(in AddMountInput, excludeID string) error 
 	}
 	want := drimeWorkspaceID(in.WorkspaceID)
 	label := workspaceLabelFor(in)
+	// Per account (drimeDuplicate): a second account's personal
+	// space is not a duplicate of the first account's. When the
+	// incoming account is unknown the old workspace-only判定
+	// blocks, and the error says how to unblock a genuinely
+	// different account (get the identity lookup to succeed).
+	dupErr := func(name string) error {
+		if strings.TrimSpace(in.DrimeAccountID) == "" {
+			return fmt.Errorf("app: 工作区「%s」（ID %s）已经添加为网盘「%s」了，不能重复添加。如果这是另一个 Drime 账号的空间，请联网后在向导里重新获取工作区列表再保存，以便确认账号", label, want, name)
+		}
+		return fmt.Errorf("app: 工作区「%s」（ID %s）已经添加为网盘「%s」了，不能重复添加", label, want, name)
+	}
 	if a.DB != nil {
 		if persisted, err := a.DB.ListMounts(); err == nil {
 			for _, pm := range persisted {
 				if pm.Mount.ID == excludeID || pm.Mount.Provider != domain.ProviderDrime {
 					continue
 				}
-				if workspaceIDFromConfig(pm.Mount.Provider, pm.Config) == want {
-					return fmt.Errorf("app: 工作区「%s」（ID %s）已经添加为网盘「%s」了，不能重复添加", label, want, pm.Mount.DisplayName)
+				if drimeDuplicate(want, in.DrimeAccountID,
+					workspaceIDFromConfig(pm.Mount.Provider, pm.Config),
+					drimeAccountIDFromConfig(pm.Mount.Provider, pm.Config)) {
+					return dupErr(pm.Mount.DisplayName)
 				}
 			}
 			return nil
@@ -905,8 +943,8 @@ func (a *App) checkDrimeWorkspaceFree(in AddMountInput, excludeID string) error 
 		if id == excludeID || h.Mount == nil || h.Mount.Provider != domain.ProviderDrime {
 			continue
 		}
-		if drimeWorkspaceID(h.Mount.WorkspaceID) == want {
-			return fmt.Errorf("app: 工作区「%s」（ID %s）已经添加为网盘「%s」了，不能重复添加", label, want, h.Mount.DisplayName)
+		if drimeDuplicate(want, in.DrimeAccountID, drimeWorkspaceID(h.Mount.WorkspaceID), h.Mount.DrimeAccountID) {
+			return dupErr(h.Mount.DisplayName)
 		}
 	}
 	return nil
@@ -1026,6 +1064,7 @@ func (a *App) MountSummaries() []*domain.MountSummary {
 			SortOrder:      pm.Mount.SortOrder,
 			WorkspaceLabel: workspaceLabelFromConfig(pm.Mount.Provider, pm.Config),
 			WorkspaceID:    workspaceIDFromConfig(pm.Mount.Provider, pm.Config),
+			DrimeAccountID: drimeAccountIDFromConfig(pm.Mount.Provider, pm.Config),
 			EndpointHost:   endpointHost(pm.Config["endpoint"]),
 			Verified:       pm.Mount.Verified,
 		})
@@ -1404,6 +1443,7 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 			in.WorkspaceName = cfgMap["workspace_name"]
 		}
 	}
+	a.resolveDrimeAccount(ctx, &in)
 	if err := a.checkDrimeWorkspaceFree(in, id); err != nil {
 		return nil, err
 	}
@@ -1502,6 +1542,11 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	m.RootLabel = rootLabelFor(in)
 	m.WorkspaceLabel = workspaceLabelFor(in)
 	m.WorkspaceID = workspaceIDFor(in)
+	// The account identity follows the NEW token: known identity
+	// replaces (and backfills legacy mounts); unknown clears
+	// rather than keeping the old account's id on a token that
+	// may belong to someone else.
+	m.DrimeAccountID = strings.TrimSpace(in.DrimeAccountID)
 	m.EndpointHost = endpointHost(in.Endpoint)
 	m.CloudflareAccountID = strings.TrimSpace(in.CloudflareAccountID)
 	m.HasCloudflareToken = strings.TrimSpace(in.CloudflareAPIToken) != ""

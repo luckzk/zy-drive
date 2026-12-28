@@ -81,7 +81,7 @@ import { KeyProviderForm } from './add-mount/key-form'
 import { ConfirmStep, OAuthStep } from './add-mount/oauth-step'
 import { ProviderGrid } from './add-mount/provider-grid'
 import { isKeyProvider, isOAuthProvider, isQRProvider, PROVIDERS } from './add-mount/providers'
-import { addedWorkspaceMounts, autoMountName, pickDefaultWorkspace, workspaceDisplayName, type ExistingDrimeMount } from '../lib/drimeWorkspace'
+import { addedWorkspaceMounts, autoMountName, createWorkspaceFetchGuard, pickDefaultWorkspace, reauthWorkspaceMove, workspaceDisplayName, type ExistingDrimeMount, type WorkspaceMove } from '../lib/drimeWorkspace'
 
 export { HelpTip } from './add-mount/oauth'
 
@@ -281,6 +281,36 @@ export default function AddMountDialog({
   const [wsLoading, setWsLoading] = useState(false)
   const [wsError, setWsError] = useState<string | null>(null)
   const [wsManual, setWsManual] = useState(false)
+  // Which Drime account the pasted token belongs to, learned from
+  // the workspace-list fetch ("" = unknown). Already-added marking
+  // is per account, and the identity rides into the save input.
+  // Editing the token clears it: it described the old token.
+  const [drimeAccountId, setDrimeAccountId] = useState('')
+  // Display name of the current workspace selection, kept when
+  // the fetched list is cleared (token edit) so the form can still
+  // say 当前选择：X（ID N） instead of silently dropping to
+  // personal space. Seeded from the re-auth mount's own label.
+  const [selectedWsName, setSelectedWsName] = useState(reauthMount?.workspaceLabel ?? '')
+  // Generation guard: a slow workspace-list response for a
+  // previous token/fetch must never overwrite the current list.
+  const wsGuardRef = useRef(createWorkspaceFetchGuard())
+  // Pending re-auth workspace-move confirmation (see saveKeyMount).
+  const [wsMoveConfirm, setWsMoveConfirm] = useState<WorkspaceMove | null>(null)
+  // Token edit: the fetched list and account identity belong to
+  // the old token, so they go — but the workspace SELECTION stays.
+  // Clearing it here was the silent-move bug: re-authorizing a
+  // team-workspace mount, pasting a fresh token and saving
+  // without re-fetching quietly rebound the mount to personal
+  // space. The kept selection is shown in the form, and saving
+  // onto a different workspace asks first (wsMoveConfirm).
+  const onDrimeTokenChange = (value: string) => {
+    setAccessToken(value)
+    wsGuardRef.current.invalidate()
+    setWorkspaces(null)
+    setWsError(null)
+    setWsLoading(false)
+    setDrimeAccountId('')
+  }
   // Existing Drime mounts, for marking workspaces already added.
   const [existingDrime, setExistingDrime] = useState<ExistingDrimeMount[]>([])
   useEffect(() => {
@@ -293,7 +323,7 @@ export default function AddMountDialog({
         setExistingDrime(
           (mounts ?? [])
             .filter((m) => m && m.provider === 'drime')
-            .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '' })),
+            .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' })),
         )
       })
       .catch(() => undefined)
@@ -308,6 +338,7 @@ export default function AddMountDialog({
   const selectWorkspace = (id: string, list: import('../mygo').DrimeWorkspace[] | null = workspaces) => {
     setWorkspaceId(id)
     const w = list?.find((x) => String(x.id) === id.trim())
+    setSelectedWsName(w ? workspaceDisplayName(w) : '')
     if (!w) return
     const suggestion = autoMountName(w)
     if (!displayName.trim() || displayName === autoNameRef.current) {
@@ -321,30 +352,43 @@ export default function AddMountDialog({
       setWsError('请先粘贴个人访问令牌，再获取工作区列表。')
       return
     }
+    const mine = wsGuardRef.current.begin()
     setWsLoading(true)
     setWsError(null)
     try {
-      const [list, mounts] = await Promise.all([
+      const [result, mounts] = await Promise.all([
         api.listDrimeWorkspaces(token),
         api.listMounts().catch(() => []),
       ])
+      // A newer fetch (or a token edit) superseded this one while
+      // it was in flight: its list/account/selection must not
+      // overwrite the current state.
+      if (!wsGuardRef.current.isCurrent(mine)) return
+      const list = result?.workspaces ?? []
+      const accountId = result?.accountId ?? ''
       const existing = (mounts ?? [])
         .filter((m) => m && m.provider === 'drime')
-        .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '' }))
+        .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' }))
       setExistingDrime(existing)
       setWorkspaces(list)
+      setDrimeAccountId(accountId)
       // Always land on a highlighted, selectable card: keep the
-      // current pick when still valid, else personal space, else
-      // the first not-yet-added workspace. Never the old silent
-      // "nothing highlighted but saves onto personal space".
-      const added = addedWorkspaceMounts(existing, reauthMount?.id)
+      // current pick when still valid (re-auth keeps its current
+      // workspace), else personal space, else the first
+      // not-yet-added workspace. Never the old silent "nothing
+      // highlighted but saves onto personal space" — and when the
+      // pick does change on a re-auth, saving asks first.
+      const added = addedWorkspaceMounts(existing, reauthMount?.id, accountId)
       const picked = pickDefaultWorkspace(list, workspaceId, added)
       if (picked !== '') selectWorkspace(picked, list)
-      else setWorkspaceId('')
+      else {
+        setWorkspaceId('')
+        setSelectedWsName('')
+      }
     } catch (e) {
-      setWsError(friendlyError(e))
+      if (wsGuardRef.current.isCurrent(mine)) setWsError(friendlyError(e))
     } finally {
-      setWsLoading(false)
+      if (wsGuardRef.current.isCurrent(mine)) setWsLoading(false)
     }
   }
 
@@ -715,9 +759,16 @@ export default function AddMountDialog({
       provider === 'drime'
         ? (() => {
             const w = workspaces?.find((x) => String(x.id) === workspaceId.trim())
-            return w ? workspaceDisplayName(w) : undefined
+            if (w) return workspaceDisplayName(w)
+            // List cleared by a token edit but selection kept:
+            // the remembered name still describes it.
+            return workspaceId.trim() && selectedWsName ? selectedWsName : undefined
           })()
         : undefined,
+    // Identity of the pasted token's account, learned with the
+    // workspace list; the backend re-resolves it at a probed save
+    // and persists it for the per-account duplicate guard.
+    drimeAccountId: provider === 'drime' && drimeAccountId ? drimeAccountId : undefined,
     localPath: localPath.trim() || undefined,
     megaEmail: megaEmail.trim() || undefined,
     megaPassword: megaPassword || undefined,
@@ -996,11 +1047,27 @@ export default function AddMountDialog({
   // anything else saves unverified ("未验证"，侧栏会标出来，之后
   // 在设置页 → 网盘 → 重新测试）— saving is the user's choice,
   // the test is only information.
-  const saveKeyMount = async () => {
+  const saveKeyMount = async (confirmedMove = false) => {
     const err = validateStep2()
     if (err) {
       setFormError(err)
       return
+    }
+    // Re-authorizing onto a DIFFERENT workspace than the mount is
+    // on now (including a cleared selection, which means personal
+    // space) is a move, not a credential refresh: say so and ask,
+    // never slide silently.
+    if (provider === 'drime' && reauthMount && !confirmedMove) {
+      const w = workspaces?.find((x) => String(x.id) === workspaceId.trim())
+      const move = reauthWorkspaceMove(
+        reauthMount,
+        workspaceId,
+        w ? workspaceDisplayName(w) : selectedWsName,
+      )
+      if (move) {
+        setWsMoveConfirm(move)
+        return
+      }
     }
     setFormError(null)
     setSaving(true)
@@ -1318,7 +1385,7 @@ export default function AddMountDialog({
         <ProviderGrid provider={provider} setProvider={setProvider} step={step} setStep={setStep} requestClose={requestClose} />
         )}
         {step === 2 && chosen && isKeyProvider(provider) && (
-        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} setAccessToken={setAccessToken} localPath={localPath} workspaceId={workspaceId} setWorkspaceId={setWorkspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={reauthMount} requestClose={requestClose} fetchWorkspaces={fetchWorkspaces} selectWorkspace={selectWorkspace} existingDrime={existingDrime} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} setWorkspaces={setWorkspaces} setWsError={setWsError} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
+        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} localPath={localPath} workspaceId={workspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={reauthMount} requestClose={requestClose} fetchWorkspaces={fetchWorkspaces} selectWorkspace={selectWorkspace} existingDrime={existingDrime} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} onDrimeTokenChange={onDrimeTokenChange} drimeAccountId={drimeAccountId} selectedWsName={selectedWsName} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
         )}
         {step === 2 && chosen && isQRProvider(provider) && (
         <Cloud189Form provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} qrTab={qrTab} setQrTab={setQrTab} qrDataUrl={qrDataUrl} qrStatus={qrStatus} qrMsg={qrMsg} qrBusy={qrBusy} pwAccount={pwAccount} setPwAccount={setPwAccount} pwPassword={pwPassword} setPwPassword={setPwPassword} pwSmsCode={pwSmsCode} setPwSmsCode={setPwSmsCode} pwNeedSms={pwNeedSms} pwBusy={pwBusy} pwMsg={pwMsg} testing={testing} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} saveCloud189Mount={saveCloud189Mount} beginCloud189QR={beginCloud189QR} beginCloud189Password={beginCloud189Password} submitCloud189SMS={submitCloud189SMS} setQrLoginId={setQrLoginId} setQrUuid={setQrUuid} setQrDataUrl={setQrDataUrl} setQrStatus={setQrStatus} setQrMsg={setQrMsg} stopCloud189QR={stopCloud189QR} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
@@ -1331,6 +1398,31 @@ export default function AddMountDialog({
         )}
 
       </div>
+      {wsMoveConfirm && (
+        <div className="dialog-backdrop" onClick={(e) => { e.stopPropagation(); setWsMoveConfirm(null) }}>
+          <div className="dialog" role="alertdialog" aria-label="确认挪移工作区" onClick={(e) => e.stopPropagation()}>
+            <h1>挪到另一个工作区？</h1>
+            <p style={{ margin: '0 0 12px' }}>
+              这个网盘现在挂在「{wsMoveConfirm.fromName}」（ID {wsMoveConfirm.fromId}），按现在的选法保存会挪到「{wsMoveConfirm.toName}」（ID {wsMoveConfirm.toId}）。挪过去之后，这个网盘看到的就是新工作区的文件，同步任务也会跟着指过去。
+            </p>
+            <div className="dialog-actions">
+              <button className="btn" disabled={saving} onClick={() => setWsMoveConfirm(null)}>
+                取消
+              </button>
+              <button
+                className="btn-primary"
+                disabled={saving}
+                onClick={() => {
+                  setWsMoveConfirm(null)
+                  void saveKeyMount(true)
+                }}
+              >
+                确认挪移并保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
