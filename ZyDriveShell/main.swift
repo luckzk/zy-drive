@@ -754,6 +754,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     var quitPageAcked = false
     var quitDialogShown = false
     var quitFallbackGen = 0
+    // Native fallback bookkeeping: the exit-state fetch and
+    // the modal alert each suppress a second fallback (a
+    // repeat Cmd+Q must not stack native-on-native), and
+    // quitEscape* arms the acked-but-no-dialog escape hatch
+    // only after a repeat quit re-asks the page and another
+    // 5s passes with still no dialog/decision.
+    var quitFallbackFetchInFlight = false
+    var quitNativeAlertShown = false
+    var quitEscapeArmed = false
+    var quitEscapeGen = 0
     var coreRestarts = 0
     var coreReadyOnce = false
     // Menu bar (full menu): tray menu rebuilt on every open
@@ -1980,6 +1990,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     } else {
                         self.sendMenuRoute("reauth", mountId: mountId)
                     }
+                case "needs_domain":
+                    let domainName = menuStr(out["mountName"])
+                    self.notify(domainName.isEmpty
+                                    ? "图床目标盘还没填公开访问域名"
+                                    : "「\(domainName)」还没填公开访问域名",
+                                "图片没上传。编辑这个 S3/R2 网盘填上公开访问域名，或在图床页换一个网盘。",
+                                sound: true,
+                                kind: .imageHost, id: "image-host-target")
+                    self.sendMenuRoute("imagehost")
                 case "pending":
                     self.notify("网盘还在加载",
                                 "图床目标盘还没加载完，图片没上传。等几秒再试一次。",
@@ -2682,10 +2701,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     // 5s timer fired while the frontend dialog was open
     // whenever the user thought for >5s, stacking a
     // second native confirm on top of the first.
+    //
+    // Shell-side uploads the core cannot count yet: 图床
+    // clipboard/pick uploads are in flight from encode /
+    // panel / between-batch gaps where the backend
+    // imageHostUploads counter is still (or again) zero,
+    // and menu file uploads sit in uploadFilesInFlight
+    // while the panel is up / the queueing RPC runs. The
+    // exit judgement must include these or quitting in
+    // those gaps interrupts with no warning at all.
+    var shellUploadInFlight: Bool {
+        imageHostUploadInFlight || !uploadFilesInFlight.isEmpty
+    }
+
+    // Ask (or re-ask) the page to decide/refresh the exit
+    // dialog. The payload carries the shell-side in-flight
+    // state above so the page can merge it into its
+    // summary; a repeat quit while the dialog is open is
+    // the refresh signal (the dialog must not stay a
+    // static snapshot). Old frontends ignore the payload.
+    func sendExitRequest() {
+        let shellInFlight: [String: Any] = [
+            "imageHostUpload": imageHostUploadInFlight,
+            "fileUploadBatches": uploadFilesInFlight.count,
+        ]
+        core.api("POST", "/api/shell-event",
+                 body: ["name": "zydrive:exit-request",
+                        "payload": ["shellInFlight": shellInFlight]]) { _ in }
+    }
+
     @objc func quit() {
         if quitting { return }
         showWindow()
+        if quitNativeAlertShown || quitFallbackFetchInFlight {
+            // The native confirm (or its exit-state fetch)
+            // is already up: a repeat quit must not stack
+            // a second native alert on top of it.
+            shellLog("quit already in native fallback; ignoring repeat")
+            return
+        }
         guard core.isRunning, core.addr != nil else {
+            if shellUploadInFlight {
+                // Core is gone but a shell upload is mid-
+                // encode/panel: still warn before killing
+                // it (the fallback's state fetch will fail
+                // and say the state is unconfirmed).
+                quitWaitingDecision = true
+                shellLog("quit with core down but shell upload in flight; native fallback")
+                nativeQuitFallback()
+                return
+            }
             quitting = true
             core.stop()
             NSApp.terminate(nil)
@@ -2693,28 +2758,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         if quitWaitingDecision {
             // A quit is already being decided. Dialog open:
-            // just bring it forward, never stack another
-            // confirm. Acked but no dialog and no decision
-            // (summary read hung): this repeat quit is the
-            // user's escape hatch to the native fallback.
-            // Not even acked: re-ask the page below.
+            // bring it forward and re-ask so the page
+            // refreshes its summary in place, never stack
+            // another confirm. Acked but no dialog and no
+            // decision (summary read hung): re-ask first,
+            // and only if another 5s passes with still no
+            // dialog/decision does the native fallback act
+            // as the escape hatch — popping it immediately
+            // stacked it over a dialog that was merely slow
+            // to open. Not even acked: re-ask below.
             if quitDialogShown {
-                shellLog("quit already waiting on open dialog; showing window")
+                shellLog("quit already waiting on open dialog; asking page to refresh summary")
+                sendExitRequest()
                 return
             }
             if quitPageAcked {
-                shellLog("repeat quit while page decision pending; native fallback")
-                nativeQuitFallback()
+                shellLog("repeat quit while page decision pending; re-asking page")
+                sendExitRequest()
+                if !quitEscapeArmed {
+                    quitEscapeArmed = true
+                    quitEscapeGen += 1
+                    let gen = quitEscapeGen
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                        guard let self = self, gen == self.quitEscapeGen else { return }
+                        self.quitEscapeArmed = false
+                        guard self.quitWaitingDecision, !self.quitting,
+                              !self.quitDialogShown, !self.quitNativeAlertShown,
+                              !self.quitFallbackFetchInFlight else { return }
+                        shellLog("page still no dialog 5s after repeat quit; native fallback")
+                        self.nativeQuitFallback()
+                    }
+                }
                 return
             }
         }
         quitWaitingDecision = true
         quitPageAcked = false
         quitDialogShown = false
+        quitEscapeArmed = false
+        quitEscapeGen += 1
         quitFallbackGen += 1
+        if shellUploadInFlight {
+            // The page summary cannot see the shell-side
+            // upload gaps, so it would decide "nothing
+            // running" and quit unwarned. The native
+            // fallback lists backend + shell state instead.
+            shellLog("quit with shell upload in flight; native fallback")
+            nativeQuitFallback()
+            return
+        }
         let gen = quitFallbackGen
         shellLog("quit requested; asking page (exit-request)")
-        core.api("POST", "/api/shell-event", body: ["name": "zydrive:exit-request"]) { _ in }
+        sendExitRequest()
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self = self, gen == self.quitFallbackGen,
                   self.quitWaitingDecision, !self.quitting,
@@ -2731,16 +2826,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     func exitRequestAcked(dialogOpen: Bool) {
         guard quitWaitingDecision else { return }
         quitPageAcked = true
-        if dialogOpen { quitDialogShown = true }
+        if dialogOpen {
+            quitDialogShown = true
+            quitEscapeArmed = false
+            quitEscapeGen += 1
+        }
         quitFallbackGen += 1 // invalidate the scheduled fallback
         shellLog("exit-request acked dialogOpen=\(dialogOpen); native fallback cancelled")
+        if quitNativeAlertShown {
+            // The page took over while the native alert was
+            // modal (its dialog is opening / decision is
+            // coming): dismiss the native alert instead of
+            // stacking the two confirms. runModal returns
+            // aborted and its handler leaves the handshake
+            // state to the page.
+            shellLog("page took over during native alert; dismissing it")
+            NSApp.abortModal()
+        }
     }
 
     func exitDecision(quit: Bool) {
         quitWaitingDecision = false
         quitPageAcked = false
         quitDialogShown = false
+        quitEscapeArmed = false
+        quitEscapeGen += 1
         quitFallbackGen += 1
+        if quitNativeAlertShown {
+            // Decision supersedes the native alert still on
+            // screen; dismiss it (its handler sees the
+            // cleared handshake and does not act again).
+            NSApp.abortModal()
+        }
         shellLog("exit decision quit=\(quit)")
         if quit {
             quitting = true
@@ -2763,18 +2880,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             shellLog("native fallback skipped: frontend dialog is open")
             return
         }
-        quitWaitingDecision = false
-        quitPageAcked = false
+        if quitNativeAlertShown || quitFallbackFetchInFlight {
+            shellLog("native fallback skipped: already in progress")
+            return
+        }
+        // Keep quitWaitingDecision true during the fetch:
+        // clearing it here made exitRequestAcked drop a
+        // late ack/dialog-open arriving mid-fetch, so the
+        // completion check below never saw the page take
+        // over and the native alert stacked over the
+        // frontend dialog. The acked-at-entry snapshot
+        // distinguishes the escape hatch (page acked long
+        // ago, still no dialog — alert may proceed) from
+        // a fresh takeover during the fetch (stand down).
+        quitWaitingDecision = true
+        quitFallbackFetchInFlight = true
+        let ackedAtEntry = quitPageAcked
         quitFallbackGen += 1
-        core.api("GET", "/api/exit-state") { [weak self] state in
-            guard let self = self, !self.quitting else { return }
-            if self.quitDialogShown {
-                // Dialog opened during the fetch; its
-                // decision drives the quit from here.
+        core.api("GET", "/api/exit-state", timeout: 5) { [weak self] state in
+            guard let self = self else { return }
+            self.quitFallbackFetchInFlight = false
+            guard !self.quitting else { return }
+            if self.quitDialogShown || (self.quitPageAcked && !ackedAtEntry) {
+                // Page took over during the fetch; its
+                // dialog/decision drives the quit from here.
                 self.quitWaitingDecision = true
-                shellLog("native fallback aborted: frontend dialog opened")
+                shellLog("native fallback aborted: page took over during exit-state fetch")
                 return
             }
+            guard self.quitWaitingDecision else {
+                // A decision already landed during the fetch.
+                shellLog("native fallback aborted: decision already made")
+                return
+            }
+            // A failed/unreadable exit-state (nil, or an
+            // error body without the count fields) is NOT
+            // "all zero": never force-quit unwarned on it.
+            // The alert below says the state could not be
+            // confirmed and lets the user choose.
+            let countKeys = ["runningSyncJobs", "activeTransfers",
+                             "externalPlaybacks", "systemOpenDownloads",
+                             "imageHostUploads"]
+            let stateKnown = state != nil
+                && countKeys.allSatisfy { (state?[$0] as? NSNumber) != nil }
             func count(_ key: String) -> Int {
                 (state?[key] as? NSNumber)?.intValue ?? 0
             }
@@ -2783,31 +2931,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let playbacks = count("externalPlaybacks")
             let downloads = count("systemOpenDownloads")
             let imageUploads = count("imageHostUploads")
-            if jobs + transfers + playbacks + downloads + imageUploads == 0 {
+            let shellImageUpload = self.imageHostUploadInFlight
+            let shellFileBatches = self.uploadFilesInFlight.count
+            if stateKnown
+                && jobs + transfers + playbacks + downloads + imageUploads == 0
+                && !shellImageUpload && shellFileBatches == 0 {
                 self.forceQuit()
                 return
             }
             var lines: [String] = []
+            if !stateKnown {
+                lines.append("没能确认现在有没有同步任务或传输在跑（核心没回应退出状态查询），直接退出可能会中断正在进行的工作。")
+                shellLog("exit-state unreadable; warning instead of force quit")
+            }
             if jobs > 0 { lines.append("有 \(jobs) 个同步任务正在运行，退出会中断（下次打开可续跑）。") }
             if transfers > 0 { lines.append("有 \(transfers) 个传输正在进行，退出会中断（已传部分保留）。") }
             if playbacks > 0 { lines.append("有 \(playbacks) 个外部播放器正在播放，退出后播放会中断。") }
             if downloads > 0 { lines.append("有 \(downloads) 个文件正在下载打开，退出会中断。") }
             if imageUploads > 0 { lines.append("有 \(imageUploads) 张图片正在上传到图床，退出会中断。") }
+            if shellImageUpload && imageUploads == 0 {
+                // Encode / panel / between-batch gap: the
+                // core counter is zero but the shell upload
+                // is still in flight.
+                lines.append("有图片正在准备上传到图床（还没开始传或批次间隙），退出会中断，拿不到链接。")
+            }
+            if shellFileBatches > 0 {
+                lines.append("有 \(shellFileBatches) 批文件正在准备加入上传队列，退出会中断。")
+            }
             let alert = NSAlert()
-            alert.messageText = "确定要退出 ZyDrive？"
+            alert.messageText = stateKnown
+                ? "确定要退出 ZyDrive？" : "没能确认任务状态，确定要退出？"
             alert.informativeText = lines.joined(separator: "\n")
             alert.addButton(withTitle: "留在应用里")
             alert.addButton(withTitle: "直接退出")
-            if alert.runModal() == .alertSecondButtonReturn {
+            self.quitNativeAlertShown = true
+            let response = alert.runModal()
+            self.quitNativeAlertShown = false
+            if response == .alertSecondButtonReturn,
+               self.quitWaitingDecision, !self.quitDialogShown {
                 self.forceQuit()
-            } else {
+            } else if response == .alertFirstButtonReturn,
+                      self.quitWaitingDecision, !self.quitDialogShown {
+                self.quitWaitingDecision = false
+                self.quitPageAcked = false
+                self.quitEscapeArmed = false
+                self.quitEscapeGen += 1
                 shellLog("quit cancelled in native fallback")
+            } else {
+                // Aborted by a page takeover / decision
+                // while modal: that path owns the handshake
+                // state now, do not clear or re-decide it.
+                shellLog("native fallback alert superseded response=\(response.rawValue)")
             }
         }
     }
 
     func forceQuit() {
         quitting = true
+        quitWaitingDecision = false
+        quitPageAcked = false
+        quitDialogShown = false
+        quitEscapeArmed = false
+        quitEscapeGen += 1
         shellLog("force quit; stopping core")
         core.stop()
         NSApp.terminate(nil)

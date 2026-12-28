@@ -192,6 +192,18 @@ func (g *galleryScanState) cancel(id string) {
 	}
 }
 
+// uncancel rolls back cancel's tombstone when the removal
+// that prompted it failed: the source row still exists, so
+// it must stay scannable instead of being refused by
+// tryStart for the rest of the process. A scan cancelled by
+// the attempt stays cancelled (its context is dead); only
+// future scans are re-admitted.
+func (g *galleryScanState) uncancel(id string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.cancelled, id)
+}
+
 func (g *galleryScanState) isCancelled(id string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -386,20 +398,43 @@ func (a *App) AddGallerySources(inputs []GallerySourceInput) ([]GallerySource, e
 			mountName: mountName, ci: ci,
 		})
 	}
-	var out []GallerySource
-	for _, pk := range picks {
-		row, added, err := a.DB.AddGallerySource(pk.row)
-		if err != nil {
-			if isGalleryOverlapErr(err) {
-				// Lost a race with a concurrent add: word it
-				// with the conflicting stored path.
-				return nil, galleryOverlapError(pk.mountName, pk.row.Path, row.Path, true)
+	// One transaction for the whole batch, serialised
+	// against concurrent adds: a refusal rolls back every
+	// pick (nothing stored, nothing scanning behind the
+	// error), and the read-then-write transaction cannot
+	// lose to SQLITE_BUSY_SNAPSHOT under a racing add.
+	batch := make([]cache.GallerySource, len(picks))
+	for i, pk := range picks {
+		batch[i] = pk.row
+	}
+	var rows []cache.GallerySource
+	var added []bool
+	err = a.DB.RunSerialized(func() error {
+		var err error
+		rows, added, err = a.DB.AddGallerySources(batch)
+		return err
+	})
+	if err != nil {
+		var oe *cache.GalleryOverlapError
+		if errors.As(err, &oe) {
+			// Lost a race with a concurrent add: word it
+			// with the conflicting stored path.
+			mountName := ""
+			for _, pk := range picks {
+				if pk.row.ID == oe.Candidate.ID {
+					mountName = pk.mountName
+					break
+				}
 			}
-			log.Printf("gallery: add source mount=%s: %v", pk.row.MountID, err)
-			return nil, fmt.Errorf("app: 添加画廊来源失败，请重试")
+			return nil, galleryOverlapError(mountName, oe.Candidate.Path, oe.Existing.Path, true)
 		}
+		log.Printf("gallery: add sources: %v", err)
+		return nil, fmt.Errorf("app: 添加画廊来源失败，请重试")
+	}
+	out := make([]GallerySource, 0, len(rows))
+	for i, row := range rows {
 		out = append(out, a.gallerySourceView(row))
-		if added {
+		if added[i] {
 			a.startGalleryScan(row)
 		}
 	}
@@ -441,10 +476,6 @@ func galleryPathsOverlapApp(a, b string, caseInsensitive bool) bool {
 	return strings.HasPrefix(x, y+"/") || strings.HasPrefix(y, x+"/")
 }
 
-func isGalleryOverlapErr(err error) bool {
-	return errors.Is(err, cache.ErrGallerySourceOverlap)
-}
-
 // RemoveGallerySource deletes one source, its index and its
 // thumbnail cache bucket. Cloud files are never touched. A
 // scan still running for it is cancelled first: it stops
@@ -455,6 +486,10 @@ func isGalleryOverlapErr(err error) bool {
 func (a *App) RemoveGallerySource(id string) error {
 	a.galleryScans().cancel(id)
 	if err := a.DB.RemoveGallerySource(id); err != nil {
+		// The row survives, so the tombstone must not: left
+		// in place it would refuse every future scan of a
+		// source the user still has, permanently.
+		a.galleryScans().uncancel(id)
 		log.Printf("gallery: remove source: %v", err)
 		return fmt.Errorf("app: 移除画廊来源失败，请重试")
 	}
@@ -767,7 +802,53 @@ func (a *App) runGalleryFullScan(ctx context.Context, src cache.GallerySource, q
 		ref  string
 		path string // display path with trailing slash, "/" for root
 	}
-	rootPath := galleryDisplayPath(src.Path)
+	// Root rename refresh: on ID-based drives the ref survives
+	// a rename but the stored display path does not, and the
+	// overlap guard + source card would keep using the old
+	// path forever (adding the renamed folder's child slipped
+	// past the guard). Delta scans already rewrite the stored
+	// path; a full scan asks Stat for the root's current
+	// display path and writes it back in the same transaction
+	// (res.NewSourcePath), rewriting child paths that still
+	// carry the old prefix so item paths move with it.
+	// Best-effort: a Stat failure or a path that does not look
+	// like this folder's (last segment != its name) keeps the
+	// stored path — the scan itself is unaffected. Path-based
+	// refs (ref IS the path) skip this: a rename there is a
+	// different ref, and the root listing fails honestly.
+	oldRoot := galleryNormalizeSourcePath(src.Path)
+	newRoot := ""
+	if oldRoot != "/" && src.Ref != "" &&
+		src.Ref != oldRoot && src.Ref != strings.Trim(oldRoot, "/") {
+		if st, serr := h.Provider.Stat(ctx, src.Ref); serr == nil &&
+			st.IsDir && st.Path != "" {
+			fresh := galleryNormalizeSourcePath(galleryDisplayPath(st.Path))
+			if fresh != "/" && fresh != oldRoot &&
+				(st.Name == "" || path.Base(fresh) == st.Name) {
+				newRoot = fresh
+			}
+		}
+	}
+	rewriteRoot := func(p string) string {
+		if newRoot == "" {
+			return p
+		}
+		dp := galleryDisplayPath(p)
+		if dp == oldRoot {
+			return newRoot
+		}
+		if strings.HasPrefix(dp, oldRoot+"/") {
+			return newRoot + dp[len(oldRoot):]
+		}
+		return p
+	}
+	rootPath := oldRoot
+	if newRoot != "" {
+		rootPath = newRoot
+		res.NewSourcePath = newRoot
+		src.Path = newRoot
+		label = a.gallerySourceLabel(src)
+	}
 	if !strings.HasSuffix(rootPath, "/") {
 		rootPath += "/"
 	}
@@ -813,6 +894,16 @@ func (a *App) runGalleryFullScan(ctx context.Context, src cache.GallerySource, q
 		}
 		visited++
 		seenDirs[dir.ref] = dir.path
+		if newRoot != "" {
+			// Children may still carry the pre-rename prefix
+			// (provider display-path cache): move them under
+			// the new root before fingerprinting, so their
+			// folders rewrite with fresh item paths instead
+			// of keeping the old ones beside a renamed source.
+			for i := range nodes {
+				nodes[i].Path = rewriteRoot(nodes[i].Path)
+			}
+		}
 		fp := galleryDirFingerprint(nodes)
 		res.Fingerprints[dir.ref] = fp
 		res.DirPaths[dir.ref] = dir.path

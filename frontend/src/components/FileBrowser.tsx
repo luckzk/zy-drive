@@ -66,6 +66,7 @@ export default function FileBrowser({
   onSwitchMount,
   onMountsChanged,
   onReauth,
+  reauthNonce,
 }: {
   mount: Mount
   // 首屏缓存：这个盘还没被本次刷新确认（后台还在建）。确认
@@ -98,6 +99,10 @@ export default function FileBrowser({
   // 授权过期就地重新授权：报错框里的按钮直达 App 的重授权
   // 弹窗，不用先去设置页找这个盘。
   onReauth?: (m: Mount) => void
+  // 重授权成功信号（App）：变化时清 error 与旧列表、强制重
+  // 拉当前目录——同 id/rootRef 时 load 的依赖不变，不靠它
+  // 就不会刷新，换账号后旧列表还留在屏上可操作。
+  reauthNonce?: number
 }) {
   const nodeKey = (n: Node) => n.ref || n.path
   // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
@@ -162,8 +167,15 @@ export default function FileBrowser({
   const [loading, setLoading] = useState(() => !seededListing)
   // 当前显示的列表是不是缓存的旧列表：savedAt 标注时间，
   // failed 表示这次刷新没成功（断网/盘还没建好）。
-  const [listingStale, setListingStale] = useState<{ savedAt: number; failed: boolean } | null>(() =>
-    seededListing ? { savedAt: seededListing.savedAt, failed: false } : null,
+  const [listingStale, setListingStale] = useState<{
+    savedAt: number
+    failed: boolean
+    // 种子列表被截断过：横幅明说只显示部分，别让用户以为
+    // 文件丢了。reason 是刷新失败原因（人话），不丢。
+    truncated?: boolean
+    reason?: string
+  } | null>(() =>
+    seededListing ? { savedAt: seededListing.savedAt, failed: false, truncated: seededListing.truncated } : null,
   )
   // nodes 现在属于哪个目录（mount+ref）：load 失败时只有同
   // 目录的旧列表才保留，换目录失败仍是原来的错误框。
@@ -613,7 +625,11 @@ export default function FileBrowser({
   // target (null = still looking up). Cached per extension so
   // repeat right-clicks on the same type answer at once.
   const [openWithApps, setOpenWithApps] = useState<OpenWithMenuApp[] | null>(null)
-  const openWithCache = useRef<Map<string, OpenWithMenuApp[]>>(new Map())
+  // 缓存带短 TTL：新装的应用过一会儿能出现，不必重启。
+  const openWithCache = useRef<Map<string, { apps: OpenWithMenuApp[]; at: number }>>(new Map())
+  // 代际校验：右键 A 的慢查询不能把应用列表串到后来右键的
+  // B 菜单上；每次右键（任何目标）都推进代际。
+  const openWithGenRef = useRef(0)
   // v0.69.0: GPG 解密下载对话框的目标文件（右键菜单打开）。
   const [decryptTargets, setDecryptTargets] = useState<Node[] | null>(null)
   // v0.72.19: 图床直链弹窗（OneDrive 试点）：目标图片 + 生成结果。
@@ -787,6 +803,7 @@ export default function FileBrowser({
       setSelected(n)
     }
     setCtxMenu({ x: e.clientX, y: e.clientY, nodes: targets })
+    const openWithGen = ++openWithGenRef.current
     // Non-video single file: look up the apps that can open
     // its type for the 用其他应用打开 submenu. The menu shows
     // a 正在查找 disabled entry until this lands, then
@@ -795,18 +812,22 @@ export default function FileBrowser({
     if (single && !single.isDir && !isVideoNode(single) && !isVaultMountId(mount.id)) {
       const ext = single.name.split('.').pop()?.toLowerCase() ?? ''
       const cached = openWithCache.current.get(ext)
-      if (cached) {
-        setOpenWithApps(cached)
+      if (cached && Date.now() - cached.at < 60_000) {
+        setOpenWithApps(cached.apps)
       } else {
         setOpenWithApps(null)
         const forName = single.name
         void api
           .listOpenWithApps(forName)
           .then((apps) => {
-            openWithCache.current.set(ext, apps)
-            setOpenWithApps(apps)
+            // 结果按扩展名缓存仍然有效；但只有当前这次右键
+            // 还没被下一次取代时才上屏。
+            openWithCache.current.set(ext, { apps, at: Date.now() })
+            if (openWithGenRef.current === openWithGen) setOpenWithApps(apps)
           })
-          .catch(() => setOpenWithApps([]))
+          .catch(() => {
+            if (openWithGenRef.current === openWithGen) setOpenWithApps([])
+          })
       }
     }
   }
@@ -1201,7 +1222,12 @@ export default function FileBrowser({
         // 刷新失败（断网、盘还没建好、授权过期）：旧列表留
         // 在屏上，标注上次更新时间；盘确认建好后
         // mountPending 变化会触发自动重试（见下方 effect）。
-        setListingStale((prev) => ({ savedAt: prev?.savedAt ?? Date.now(), failed: true }))
+        setListingStale((prev) => ({
+          savedAt: prev?.savedAt ?? Date.now(),
+          failed: true,
+          truncated: prev?.truncated ?? false,
+          reason: friendlyError(e),
+        }))
         setError(null)
         return
       }
@@ -1212,6 +1238,26 @@ export default function FileBrowser({
       if (!effectiveQuiet) setLoading(false)
     }
   }, [mount.id, mount.rootRef, ref])
+
+  // 重授权成功：清 error 与旧账号列表（选中/勾选/预览一并
+  // 清，旧列表不能再操作），强制重拉当前目录。只认 nonce
+  // 变化——组件因切页重挂时带着旧 nonce 不重复触发（那时
+  // 缓存种子已被 App 失效，正常加载即可）。
+  const loadRef = useRef(load)
+  loadRef.current = load
+  const prevReauthNonceRef = useRef(reauthNonce ?? 0)
+  useEffect(() => {
+    if (!reauthNonce || reauthNonce === prevReauthNonceRef.current) return
+    prevReauthNonceRef.current = reauthNonce
+    setError(null)
+    setListingStale(null)
+    setNodes([])
+    setChecked(new Set())
+    setSelected(null)
+    setOverlayIdx(null)
+    nodesKeyRef.current = null
+    void loadRef.current()
+  }, [reauthNonce])
 
   // v0.43.0: remember the browse position on every navigation
   // (entering a directory, going up, crumbs, sidebar picks —
@@ -1889,13 +1935,26 @@ export default function FileBrowser({
           <div
             className="muted"
             role="status"
-            style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '4px 0 8px' }}
+            style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5, margin: '4px 0 8px' }}
           >
             <span>
               {listingStale.failed
                 ? `刷新失败，先显示上次的列表（${staleLabel(listingStale.savedAt) || '时间未知'}）`
                 : `正在更新… ${staleLabel(listingStale.savedAt)}`}
+              {listingStale.truncated && '，只显示了部分文件，刷新成功后显示全部'}
+              {listingStale.failed && listingStale.reason && `。${listingStale.reason}`}
             </span>
+            {listingStale.failed &&
+              onReauth &&
+              (mount.status === 'auth_expired' || listingStale.reason?.includes('授权')) && (
+                <button
+                  className="btn-primary btn-sm"
+                  style={{ width: 'fit-content' }}
+                  onClick={() => onReauth(mount)}
+                >
+                  重新授权「{mount.displayName}」
+                </button>
+              )}
             {listingStale.failed && (
               <button className="btn btn-sm" style={{ width: 'fit-content' }} onClick={() => void load(true)}>
                 重试

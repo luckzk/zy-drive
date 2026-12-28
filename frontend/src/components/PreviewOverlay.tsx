@@ -98,6 +98,7 @@ export default function PreviewOverlay({
   topbarExtra,
   galleryExternalVideo,
   canLoadMore,
+  loadingMore,
   onLoadMore,
   navHint,
 }: {
@@ -132,6 +133,10 @@ export default function PreviewOverlay({
       Pressing next at the boundary loads the next page
       instead of silently stopping at the loaded count. */
   canLoadMore?: boolean
+  /** Gallery: a boundary page load is in flight — the next
+      arrow shows a spinner and ignores repeat presses
+      instead of looking dead. */
+  loadingMore?: boolean
   onLoadMore?: () => void
   /** Gallery: "已加载 300 / 共 1200" style position hint. */
   navHint?: string
@@ -234,7 +239,7 @@ export default function PreviewOverlay({
   }
   const goNext = () => {
     if (hasNext) onNavigate(index + 1)
-    else if (canLoadMore) onLoadMore?.()
+    else if (canLoadMore && !loadingMore) onLoadMore?.()
   }
 
   const handleReveal = async () => {
@@ -678,12 +683,14 @@ export default function PreviewOverlay({
           <button
           type="button"
           className="preview-nav next"
-          aria-label={hasNext ? '下一个文件' : '加载更多'}
-          title={hasNext ? undefined : canLoadMore ? '已到已加载的最后一张，点这里加载更多' : '已经是最后一张了'}
-          disabled={!hasNext && !canLoadMore}
+          aria-label={hasNext ? '下一个文件' : loadingMore ? '正在加载更多' : '加载更多'}
+          title={hasNext ? undefined : loadingMore ? '正在加载更多…' : canLoadMore ? '已到已加载的最后一张，点这里加载更多' : '已经是最后一张了'}
+          disabled={(!hasNext && !canLoadMore) || (!hasNext && !!loadingMore)}
           onClick={goNext}
           >
-          <IconChevronRight size={28} />
+          {!hasNext && loadingMore
+            ? <span className="player-starting-spinner" style={{ display: 'inline-block' }} aria-hidden="true" />
+            : <IconChevronRight size={28} />}
           </button>
 
           {/* Bottom adaptive toolbar: per-type controls, semi-

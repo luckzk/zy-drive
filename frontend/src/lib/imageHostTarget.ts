@@ -56,7 +56,11 @@ export function imageHostTargetEquals(a: ImageHostTarget, b: ImageHostTarget): b
 // Settings not read yet, mounts still loading): no target and
 // no missing warning yet, uploads wait instead of guessing.
 export type ImageHostMountResolution =
-  | { status: 'ready' | 'default'; mountId: string }
+  | { status: 'ready'; mountId: string }
+  // persistable=false：默认盘是授权过期的（无健康盘时只能先
+  // 指着它显示重新授权提示），绝不能把它持久化成记住的目
+  // 标——否则之后加了健康盘/别的盘恢复，过期盘仍被钉死。
+  | { status: 'default'; mountId: string; persistable: boolean }
   | { status: 'missing'; mountId: null; rememberedMountId: string }
   | { status: 'pending' | 'none'; mountId: null }
 
@@ -95,7 +99,13 @@ export function resolveImageHostMount(input: {
     input.supportedMountIds.includes(id),
   )
   const first = firstHealthy ?? input.supportedMountIds[0]
-  if (first) return { status: 'default', mountId: first }
+  if (first) {
+    // 健康名单没给（未知）按旧行为可持久化；给了且选中的不
+    // 在名单里（无健康盘、只能指过期盘）则不可持久化。
+    const persistable =
+      input.healthySupportedMountIds === undefined || input.healthySupportedMountIds.includes(first)
+    return { status: 'default', mountId: first, persistable }
+  }
   return input.mountsLoading
     ? { status: 'pending', mountId: null }
     : { status: 'none', mountId: null }

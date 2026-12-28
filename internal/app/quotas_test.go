@@ -247,10 +247,12 @@ func TestMountQuotasProbesInParallel(t *testing.T) {
 	now := time.Now()
 	for i, id := range []string{"m-1", "m-2", "m-3", "m-4"} {
 		at := now.Add(time.Duration(i) * time.Second)
-		a.mounts[id] = MountHandle{
-			Mount:    &domain.Mount{ID: id, DisplayName: id, Provider: domain.ProviderDropbox, Status: domain.MountOK, CreatedAt: at, UpdatedAt: at},
-			Provider: slowQuotaProvider{},
-		}
+		m := &domain.Mount{ID: id, DisplayName: id, Provider: domain.ProviderDropbox,
+			AccountID: secretIDFor(id), Status: domain.MountOK, CreatedAt: at, UpdatedAt: at}
+		// Four different accounts (distinct refresh tokens):
+		// the per-account lock must not serialise them.
+		saveMountWithCreds(t, a, m, nil, mountCredentials{RefreshToken: "refresh-" + id})
+		a.mounts[id] = MountHandle{Mount: m, Provider: slowQuotaProvider{}}
 	}
 	start := time.Now()
 	quotas := a.MountQuotas(context.Background())

@@ -300,6 +300,123 @@ export function appendGalleryPage<T>(
   return fresh.length === 0 ? existing : [...existing, ...fresh]
 }
 
+/** Apply one fetched page and advance the server window.
+ * nextOffset moves by the RAW page size, never by how many
+ * items survived de-duplication: when a scan inserts a page
+ * worth of photos at the front between two fetches, the next
+ * window is all duplicates — advancing by items.length would
+ * re-request that same window forever （分页卡死）, while the
+ * raw advance walks past it. freshCount 0 with rawCount > 0
+ * is the drift signal the caller rebuilds from. */
+export function applyGalleryPage<T>(
+  existing: T[],
+  page: T[],
+  keyOf: (item: T) => string,
+  requestedOffset: number,
+): { items: T[]; freshCount: number; rawCount: number; nextOffset: number } {
+  const items = appendGalleryPage(existing, page, keyOf)
+  return {
+    items,
+    freshCount: items.length - existing.length,
+    rawCount: page.length,
+    nextOffset: requestedOffset + page.length,
+  }
+}
+
+/** What 加载更多 should do next, given the loaded count, the
+ * server total and the raw window offset. 'rebuild' = the
+ * window already walked past the end yet items are missing
+ * (front inserts the loaded stream never saw): an in-place
+ * refresh re-reads from the top instead of fetching an
+ * offset that can only return duplicates or nothing. */
+export function galleryLoadMorePlan(
+  loadedCount: number,
+  total: number,
+  nextOffset: number,
+): 'fetch' | 'done' | 'rebuild' {
+  if (loadedCount >= total) return 'done'
+  if (nextOffset >= total) return 'rebuild'
+  return 'fetch'
+}
+
+/** The real scroll container above an element: the first
+ * ancestor whose computed overflow-y scrolls. The gallery
+ * page lives inside App's anonymous overflowY:auto div —
+ * there is no '.main' ancestor to closest() to, which is
+ * why the old anchor silently never engaged. Structural
+ * typing so node:test can drive it with fake nodes. */
+export interface ScrollAncestorLike<T> {
+  parentElement: T | null
+}
+export function findScrollAncestor<T extends ScrollAncestorLike<T>>(
+  el: T | null,
+  overflowYOf: (node: T) => string,
+): T | null {
+  let node = el?.parentElement ?? null
+  while (node) {
+    const overflow = overflowYOf(node)
+    if (overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay') {
+      return node
+    }
+    node = node.parentElement
+  }
+  return null
+}
+
+/** May a finished boundary loadMore move the preview? Only
+ * when the user is still on the exact item that asked, in
+ * the same open session (generation unchanged): closing the
+ * preview or arrowing away while the page loads must not
+ * reopen it or yank the user forward on completion. */
+export function shouldAdvanceOverlay(
+  captured: { key: string; generation: number },
+  current: { key: string | null; generation: number },
+): boolean {
+  return current.key === captured.key && current.generation === captured.generation
+}
+
+/** Key after `boundaryKey` in the applied stream, or null
+ * when the boundary item is last (or gone). Advancing by
+ * key, not by remembered index, stays right when a drift
+ * rebuild reorders the stream under the preview. */
+export function nextOverlayKey(keys: string[], boundaryKey: string): string | null {
+  const i = keys.indexOf(boundaryKey)
+  return i >= 0 && i + 1 < keys.length ? keys[i + 1] : null
+}
+
+/** Targets a batch operation actually succeeded on, matched
+ * by the refs the backend reports back (transfer srcRefs /
+ * move done refs). Skipped and failed items are absent, so
+ * their checkboxes survive for a retry; a group where one
+ * file queued and one was skipped unchecks only the queued
+ * one. Null/empty success refs (null transfer rows) match
+ * nothing. */
+export function batchSucceeded<T extends { ref: string }>(
+  targets: T[],
+  successRefs: Iterable<string | null | undefined>,
+): T[] {
+  const ok = new Set<string>()
+  for (const ref of successRefs) {
+    if (ref) ok.add(ref)
+  }
+  return targets.filter((t) => ok.has(t.ref))
+}
+
+/** Did the thumbnail cache get wiped between two info
+ * polls? A clear drops size and file count to ~0 in one
+ * step; routine eviction only trims to ~90% of the limit,
+ * and ordinary browsing grows the cache. A drop past half
+ * (with something there before) is the clear signal the
+ * gallery uses to retry placeholders — there is no backend
+ * event for a sidebar/settings cache clear. */
+export function thumbCacheCleared(
+  prev: { sizeBytes: number; fileCount: number } | null,
+  next: { sizeBytes: number; fileCount: number },
+): boolean {
+  if (!prev || prev.fileCount <= 0 || prev.sizeBytes <= 0) return false
+  return next.fileCount * 2 < prev.fileCount && next.sizeBytes * 2 < prev.sizeBytes
+}
+
 /** Parent ref of a gallery item, for the external player's
  * subtitle lookup (dirRef). Display-path refs only; an
  * ID-shaped ref yields '' (unknown), never a guess. */

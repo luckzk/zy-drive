@@ -100,8 +100,8 @@ test('remembered supported mount is the target', () => {
 })
 
 test('never set defaults to the first supported mount', () => {
-  assert.deepEqual(resolve({ rememberedMountId: '' }), { status: 'default', mountId: 'mnt-a' })
-  assert.deepEqual(resolve({ rememberedMountId: null }), { status: 'default', mountId: 'mnt-a' })
+  assert.deepEqual(resolve({ rememberedMountId: '' }), { status: 'default', mountId: 'mnt-a', persistable: true })
+  assert.deepEqual(resolve({ rememberedMountId: null }), { status: 'default', mountId: 'mnt-a', persistable: true })
 })
 
 test('remembered mount deleted: missing, never silently switched', () => {
@@ -171,13 +171,14 @@ test('resolve folder: core folder beats mirror, absent everywhere defaults', () 
 test('never set defaults to the first healthy mount, skipping expired', () => {
   assert.deepEqual(
     resolve({ healthySupportedMountIds: ['mnt-b'] }),
-    { status: 'default', mountId: 'mnt-b' },
+    { status: 'default', mountId: 'mnt-b', persistable: true },
   )
   // All expired: still the first supported (page names the
-  // re-auth prompt), never 'none'.
+  // re-auth prompt), never 'none' — but NOT persistable: the
+  // expired drive must not be pinned as the remembered target.
   assert.deepEqual(
     resolve({ healthySupportedMountIds: [] }),
-    { status: 'default', mountId: 'mnt-a' },
+    { status: 'default', mountId: 'mnt-a', persistable: false },
   )
   // A remembered expired mount is not swapped for a healthy one.
   assert.deepEqual(

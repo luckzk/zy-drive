@@ -96,7 +96,7 @@ func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dat
 	if err != nil {
 		return ImageHostUploadResult{}, fmt.Errorf("app: 图片数据读不出来，请重新选择或粘贴")
 	}
-	res, err := uploadImageHost(ctx, p, folderRef, name, data, expireDays, time.Now())
+	res, err := uploadImageHost(ctx, mountID, p, folderRef, name, data, expireDays, time.Now())
 	if err == nil {
 		a.recordImageHostLink(mountID, res.Ref, res.Name, res.Size, res.URL, res.ShareURL, res.ExpireDays, res.ExpiresAt)
 	}
@@ -113,7 +113,7 @@ func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dat
 	return res, nil
 }
 
-func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name string, data []byte, expireDays int, now time.Time) (ImageHostUploadResult, error) {
+func uploadImageHost(ctx context.Context, mountID string, p storage.Provider, folderRef, name string, data []byte, expireDays int, now time.Time) (ImageHostUploadResult, error) {
 	hoster, ok := p.(storage.ImageHoster)
 	if !ok {
 		return ImageHostUploadResult{}, fmt.Errorf("app: 这个网盘还不支持图床")
@@ -191,7 +191,10 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 	// overwrites the first (or fails on providers that
 	// refuse same-name creates). A reserved ref counts as
 	// taken, so the second upload stamps instead.
-	ref, release := claimImageHostRef(ctx, p, folder, name, now)
+	ref, release, err := claimImageHostRef(ctx, mountID, p, folder, name, now)
+	if err != nil {
+		return ImageHostUploadResult{}, err
+	}
 	defer release()
 	name = path.Base(ref)
 	node, err := p.Upload(ctx, ref, bytes.NewReader(data), int64(len(data)))
@@ -225,8 +228,12 @@ func uploadImageHost(ctx context.Context, p storage.Provider, folderRef, name st
 
 // imageHostRefClaims holds the refs uploadImageHost has
 // claimed but not yet landed (see the claim site). Keyed
-// by provider identity + ref: two mounts may share a
-// folder path without blocking each other.
+// by mount ID + ref — a stable identity, unlike the
+// provider pointer, which a mount rebuild replaces while
+// an upload is still in flight (the rebuilt provider's
+// claim then missed the held ref and raced it). Two
+// mounts may share a folder path without blocking each
+// other.
 var imageHostRefClaims = struct {
 	sync.Mutex
 	held map[string]bool
@@ -234,10 +241,15 @@ var imageHostRefClaims = struct {
 
 // claimImageHostRef picks the first free ref for name in
 // folder — the name itself, then name-<timestamp>, then
-// name-<timestamp>-<n> — where "free" means neither on
-// the cloud (Stat) nor claimed by a concurrent upload,
-// and reserves it until the returned release runs.
-func claimImageHostRef(ctx context.Context, p storage.Provider, folder, name string, now time.Time) (string, func()) {
+// name-<timestamp>-<n> — where "free" means provably not
+// on the cloud (Stat says not-found) nor claimed by a
+// concurrent upload, and reserves it until the returned
+// release runs. Any other Stat failure (network, auth,
+// rate limit) aborts the claim: the name may well be
+// taken, and uploading onto it would overwrite the
+// earlier hosted image — the exact thing the claim
+// exists to prevent.
+func claimImageHostRef(ctx context.Context, mountID string, p storage.Provider, folder, name string, now time.Time) (string, func(), error) {
 	stem := strings.TrimSuffix(name, path.Ext(name))
 	ext := path.Ext(name)
 	candidate := func(i int) string {
@@ -252,7 +264,7 @@ func claimImageHostRef(ctx context.Context, p storage.Provider, folder, name str
 	}
 	for i := 0; ; i++ {
 		ref := candidate(i)
-		key := fmt.Sprintf("%p|%s", p, ref)
+		key := mountID + "\x00" + ref
 		imageHostRefClaims.Lock()
 		held := imageHostRefClaims.held[key]
 		if !held {
@@ -274,8 +286,13 @@ func claimImageHostRef(ctx context.Context, p storage.Provider, folder, name str
 		if _, err := p.Stat(ctx, ref); err == nil {
 			release() // already on the cloud; try the next name
 			continue
+		} else if !storage.IsNotFound(err) {
+			release()
+			log.Printf("imagehost: claim stat mount=%s ref=%s: %v", mountID, ref, err)
+			return "", func() {}, fmt.Errorf(
+				"app: 检查图床目标位置时网盘没响应，图片没有上传（怕覆盖已有的图），请稍后再试")
 		}
-		return ref, release
+		return ref, release, nil
 	}
 }
 

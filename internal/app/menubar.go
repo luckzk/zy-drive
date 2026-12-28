@@ -229,6 +229,9 @@ type MenuBarImageHost struct {
 	// "expired" (target drive's auth has expired — named
 	// in MountName, re-auth instead of uploading into a
 	// dead token and surfacing a provider error),
+	// "needs_domain" (S3/R2 target without a public
+	// domain — cannot mint a link; the default pick
+	// skips such drives for a usable one),
 	// "missing" (remembered drive deleted or no longer
 	// supports image hosting — re-pick, never silently
 	// switch), "none" (no supported drive at all).
@@ -771,6 +774,15 @@ func menuBarStamp(t *time.Time) string {
 // A target (picked or default) that exists but has not
 // finished loading is "pending", never "missing" — the
 // just-started ⌃⌥U misreport this fixes.
+// imageHostNeedsDomain: an S3/R2 drive without a public
+// domain cannot mint a direct link (the upload preflight
+// refuses), so it is proven unusable as a 图床 target
+// until the user fills the domain in the mount edit.
+func imageHostNeedsDomain(m *domain.Mount) bool {
+	return m.Provider == domain.ProviderS3 &&
+		strings.TrimSpace(m.PublicDomain) == ""
+}
+
 func resolveMenuBarImageHost(settings Settings, entries []menuMountEntry) MenuBarImageHost {
 	ih := MenuBarImageHost{
 		MountID: settings.ImageHostMountID,
@@ -797,6 +809,8 @@ func resolveMenuBarImageHost(settings Settings, entries []menuMountEntry) MenuBa
 				ih.Status = "pending"
 			case e.mount.Status == domain.MountAuthExpired:
 				ih.Status = "expired"
+			case imageHostNeedsDomain(e.mount):
+				ih.Status = "needs_domain"
 			default:
 				ih.Status = "ready"
 				ih.Configured = true
@@ -806,47 +820,54 @@ func resolveMenuBarImageHost(settings Settings, entries []menuMountEntry) MenuBa
 		ih.Status = "missing"
 		return ih
 	}
-	// Default pick, best first: loaded+healthy, then
-	// still-loading (may turn out healthy — pending, and
-	// a later healthy loaded drive already won above),
-	// then loaded-but-expired (named so the shell can
-	// point at re-auth; never configured).
-	var loading, expired *menuMountEntry
+	// Default pick in list order, skipping only drives
+	// proven unusable (loaded + auth expired, or S3/R2
+	// without a public domain): the first
+	// supported drive that is still loading decides
+	// "pending" even if a later drive is already loaded
+	// and healthy — otherwise the never-picked target
+	// would depend on which drive happened to finish
+	// loading first, and ⌃⌥U at different startup
+	// moments would scatter images across drives. An
+	// expired drive is remembered (named so the shell
+	// can point at re-auth; never configured) but a
+	// later healthy or still-loading drive beats it.
+	var unusable *menuMountEntry
+	unusableStatus := ""
 	for i := range entries {
 		e := &entries[i]
 		if !e.mount.Caps.SupportsImageHost {
 			continue
 		}
 		switch {
-		case e.loaded && e.mount.Status != domain.MountAuthExpired:
+		case !e.loaded:
+			ih.MountID = e.mount.ID
+			ih.MountName = e.mount.DisplayName
+			ih.Folder = folderFor(e.mount.ID)
+			ih.Status = "pending"
+			return ih
+		case e.mount.Status == domain.MountAuthExpired:
+			if unusable == nil {
+				unusable, unusableStatus = e, "expired"
+			}
+		case imageHostNeedsDomain(e.mount):
+			if unusable == nil {
+				unusable, unusableStatus = e, "needs_domain"
+			}
+		default:
 			ih.MountID = e.mount.ID
 			ih.MountName = e.mount.DisplayName
 			ih.Folder = folderFor(e.mount.ID)
 			ih.Status = "default"
 			ih.Configured = true
 			return ih
-		case !e.loaded:
-			if loading == nil {
-				loading = e
-			}
-		default: // loaded, auth expired
-			if expired == nil {
-				expired = e
-			}
 		}
 	}
-	if loading != nil {
-		ih.MountID = loading.mount.ID
-		ih.MountName = loading.mount.DisplayName
-		ih.Folder = folderFor(loading.mount.ID)
-		ih.Status = "pending"
-		return ih
-	}
-	if expired != nil {
-		ih.MountID = expired.mount.ID
-		ih.MountName = expired.mount.DisplayName
-		ih.Folder = folderFor(expired.mount.ID)
-		ih.Status = "expired"
+	if unusable != nil {
+		ih.MountID = unusable.mount.ID
+		ih.MountName = unusable.mount.DisplayName
+		ih.Folder = folderFor(unusable.mount.ID)
+		ih.Status = unusableStatus
 		return ih
 	}
 	// No supported drive known. If drives are still
@@ -1019,7 +1040,10 @@ func (a *App) PauseAllSyncJobs(ctx context.Context) (paused, unknown int, err er
 			// header's PausableJobs count).
 			continue
 		}
-		name, agentName := p.JobID, ""
+		// Never the job ID in user copy: a progress row whose
+		// job is not in the list (deleted mid-pull) still gets
+		// a human name.
+		name, agentName := "一个同步任务", ""
 		if job := jobByID[p.JobID]; job != nil {
 			name, agentName = job.Name, a.menuAgentName(job)
 		}

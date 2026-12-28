@@ -214,7 +214,7 @@ export function MountSection({
                   )}
                   <Switch
                     checked={e.enabled}
-                    disabled={fpToggling[e.mountId] || e.state === 'loading'}
+                    disabled={fpToggling[e.mountId] || e.state === 'loading' || resetBusy}
                     busy={fpToggling[e.mountId]}
                     onChange={(next) => void toggleFP(e, next)}
                     label={`${e.displayName} Finder 挂载开关`}

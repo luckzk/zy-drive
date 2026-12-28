@@ -20,21 +20,28 @@ import { api, friendlyError } from '../api/client'
 import { formatDurationSecs, formatSize, formatTime, providerLabel } from '../lib/format'
 import {
   appendGalleryPage,
+  applyGalleryPage,
+  batchSucceeded,
   cardAspect,
   createThumbQueue,
   clampColumns,
   filterChips,
   findGalleryOverlap,
+  findScrollAncestor,
   galleryEmptyState,
+  galleryLoadMorePlan,
   galleryPathsOverlap,
   groupByMonth,
   isRetryableThumbReason,
+  nextOverlayKey,
   normalizeGalleryPath,
   parentRefOf,
   placeholderLabel,
   pruneChecked,
+  shouldAdvanceOverlay,
   sourceColor,
   sourceLabel,
+  thumbCacheCleared,
   thumbModeLabel,
   thumbNeedsUpgrade,
   thumbReasonFromError,
@@ -147,6 +154,30 @@ export default function GalleryPage({
   const itemsSeqRef = useRef(0)
   const sourcesSeqRef = useRef(0)
   const loadMoreRef = useRef<Promise<GalleryItem[] | null> | null>(null)
+  // Latest in-place refresh still running; loadMore waits for
+  // it (and a refresh waits for loadMore) so the two never
+  // fetch against different orderings and discard each other.
+  const refreshRef = useRef<Promise<GalleryItem[] | null> | null>(null)
+  // Raw server window offset for the next page. Advances by
+  // raw page size, not items.length: scan inserts at the
+  // front make a fetched window all-duplicates, and offset =
+  // items.length would re-request it forever.
+  const nextOffsetRef = useRef(0)
+  // Context-menu generation: async app-list / favorite
+  // answers only apply to the menu that asked for them.
+  const ctxMenuGenRef = useRef(0)
+  // Preview identity for boundary loadMore: key + generation
+  // bumped on every open/close/navigate, so a page landing
+  // after the user closed or arrowed away cannot reopen or
+  // yank the preview.
+  const scrollAnchorsRef = useRef<Set<{ dispose: () => void }>>(new Set())
+  const overlayKeyRef = useRef<string | null>(null)
+  const overlayGenRef = useRef(0)
+  const updateOverlayKey = useCallback((key: string | null) => {
+    overlayKeyRef.current = key
+    overlayGenRef.current++
+    setOverlayKey(key)
+  }, [])
   const itemsRef = useRef<GalleryItem[]>([])
   const totalRef = useRef(0)
   const filterRef = useRef('')
@@ -184,8 +215,9 @@ export default function GalleryPage({
   // One stream page. offset 0 replaces (limit may exceed
   // PAGE_SIZE to preserve the loaded count across a scan
   // refresh); offset > 0 appends de-duplicated. Returns the
-  // applied items, or null when a newer load superseded this
-  // one (stale response discarded, never applied).
+  // applied items plus raw/fresh counts (drift detection),
+  // or null when a newer load superseded this one (stale
+  // response discarded, never applied).
   const loadItems = useCallback(
     async (sourceId: string, offset: number, videos = true, limit = PAGE_SIZE) => {
       const seq = ++itemsSeqRef.current
@@ -193,37 +225,79 @@ export default function GalleryPage({
       if (seq !== itemsSeqRef.current) return null
       setTotal(page.total)
       totalRef.current = page.total
-      let applied: GalleryItem[]
-      if (offset === 0) {
-        applied = appendGalleryPage([], page.items, itemKey)
-      } else {
-        applied = appendGalleryPage(itemsRef.current, page.items, itemKey)
-      }
-      itemsRef.current = applied
-      setItems(applied)
+      const result = offset === 0
+        ? {
+            items: appendGalleryPage([], page.items, itemKey),
+            freshCount: page.items.length,
+            rawCount: page.items.length,
+            nextOffset: page.items.length,
+          }
+        : applyGalleryPage(itemsRef.current, page.items, itemKey, offset)
+      // The window advances by raw page size even when every
+      // item was a duplicate (scan inserts shifted it).
+      nextOffsetRef.current = result.nextOffset
+      itemsRef.current = result.items
+      setItems(result.items)
       // Selection only ever counts what is on screen now.
-      setChecked((prev) => pruneChecked(prev, applied.map(itemKey)))
-      return applied
+      setChecked((prev) => pruneChecked(prev, result.items.map(itemKey)))
+      return result
     },
     [],
   )
 
   // Scroll anchor: remember the first card at/after the top
   // of the scroll container so a scan refresh can put the
-  // user back on the same photo instead of jumping.
+  // user back on the same photo instead of jumping. The
+  // scroller is App's anonymous overflowY:auto ancestor
+  // (there is no '.main' element — the old closest('.main')
+  // never matched, so the anchor never engaged). While the
+  // refresh is in flight, real user scroll input (wheel /
+  // touch / scroll keys) marks the anchor stale: a slow
+  // refresh must not yank a user who already scrolled on.
   const captureScrollAnchor = useCallback(() => {
     const page = pageRef.current
-    const scroller = page?.closest('.main') as HTMLElement | null
+    const scroller = findScrollAncestor<HTMLElement>(
+      page,
+      (node) => getComputedStyle(node).overflowY,
+    )
     if (!page || !scroller) return null
     const top = scroller.getBoundingClientRect().top
-    const cards = page.querySelectorAll<HTMLElement>('[data-gallery-key]')
-    for (const card of cards) {
+    let key = ''
+    let offset = 0
+    for (const card of page.querySelectorAll<HTMLElement>('[data-gallery-key]')) {
       const rect = card.getBoundingClientRect()
       if (rect.bottom > top) {
-        return { scroller, key: card.dataset.galleryKey ?? '', offset: rect.top - top, scrollTop: scroller.scrollTop }
+        key = card.dataset.galleryKey ?? ''
+        offset = rect.top - top
+        break
       }
     }
-    return { scroller, key: '', offset: 0, scrollTop: scroller.scrollTop }
+    const anchor = {
+      scroller, key, offset,
+      scrollTop: scroller.scrollTop,
+      userScrolled: false,
+      dispose: () => {},
+    }
+    const mark = () => { anchor.userScrolled = true }
+    const markKey = (e: KeyboardEvent) => {
+      if (['PageDown', 'PageUp', 'Home', 'End', 'ArrowDown', 'ArrowUp', ' '].includes(e.key)) mark()
+    }
+    scroller.addEventListener('wheel', mark, { passive: true })
+    scroller.addEventListener('touchmove', mark, { passive: true })
+    window.addEventListener('keydown', markKey)
+    anchor.dispose = () => {
+      scroller.removeEventListener('wheel', mark)
+      scroller.removeEventListener('touchmove', mark)
+      window.removeEventListener('keydown', markKey)
+      scrollAnchorsRef.current.delete(anchor)
+    }
+    scrollAnchorsRef.current.add(anchor)
+    return anchor
+  }, [])
+
+  // Never leak anchor listeners past the page.
+  useEffect(() => () => {
+    for (const anchor of scrollAnchorsRef.current) anchor.dispose()
   }, [])
 
   const restoreScrollAnchor = useCallback(
@@ -231,15 +305,20 @@ export default function GalleryPage({
       if (!anchor) return
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          const page = pageRef.current
-          const card = anchor.key && page
-            ? page.querySelector<HTMLElement>(`[data-gallery-key="${CSS.escape(anchor.key)}"]`)
-            : null
-          if (card) {
-            const top = anchor.scroller.getBoundingClientRect().top
-            anchor.scroller.scrollTop += card.getBoundingClientRect().top - top - anchor.offset
-          } else {
-            anchor.scroller.scrollTop = anchor.scrollTop
+          try {
+            if (anchor.userScrolled) return // user moved on; leave them there
+            const page = pageRef.current
+            const card = anchor.key && page
+              ? page.querySelector<HTMLElement>(`[data-gallery-key="${CSS.escape(anchor.key)}"]`)
+              : null
+            if (card) {
+              const top = anchor.scroller.getBoundingClientRect().top
+              anchor.scroller.scrollTop += card.getBoundingClientRect().top - top - anchor.offset
+            } else {
+              anchor.scroller.scrollTop = anchor.scrollTop
+            }
+          } finally {
+            anchor.dispose()
           }
         })
       })
@@ -247,31 +326,105 @@ export default function GalleryPage({
     [],
   )
 
-  // Refresh the stream in place (scan finished, source
-  // toggled): keep the loaded count and the scroll position.
-  const refreshItemsInPlace = useCallback(
-    async (sourceId: string, videos: boolean) => {
+  // Refresh core (no waiting): keep the loaded count and
+  // the scroll position. Callers that must not race a
+  // loadMore go through refreshItemsInPlace below; loadMore
+  // itself calls this directly for a drift rebuild (waiting
+  // for itself would deadlock).
+  const refreshCore = useCallback(
+    async (sourceId: string, videos: boolean): Promise<GalleryItem[] | null> => {
+      // A refresh that waited behind loadMore must not land
+      // after the user switched filter / video switch: its
+      // seq would be newest and overwrite the new stream
+      // with the old selection. The newer intent owns it.
+      if (sourceId !== filterRef.current || videos !== (showVideosRef.current ?? true)) {
+        return null
+      }
       const anchor = captureScrollAnchor()
       const limit = Math.max(PAGE_SIZE, itemsRef.current.length)
-      const applied = await loadItems(sourceId, 0, videos, limit)
-      if (applied) restoreScrollAnchor(anchor)
-      return applied
+      try {
+        const result = await loadItems(sourceId, 0, videos, limit)
+        if (result) restoreScrollAnchor(anchor)
+        else anchor?.dispose()
+        return result?.items ?? null
+      } catch (e) {
+        anchor?.dispose()
+        throw e
+      }
     },
     [captureScrollAnchor, loadItems, restoreScrollAnchor],
   )
 
+  // Refresh the stream in place (scan finished, source
+  // toggled). Waits for an in-flight loadMore first: racing
+  // it used to discard one of the two responses (seq guard),
+  // and a discarded refresh left scan inserts at the front
+  // unseen while loadMore paged a shifted window.
+  const refreshItemsInPlace = useCallback(
+    (sourceId: string, videos: boolean): Promise<GalleryItem[] | null> => {
+      const run = (async () => {
+        if (loadMoreRef.current) await loadMoreRef.current.catch(() => null)
+        return refreshCore(sourceId, videos)
+      })()
+      refreshRef.current = run
+      void run.catch(() => {}).finally(() => {
+        if (refreshRef.current === run) refreshRef.current = null
+      })
+      return run
+    },
+    [refreshCore],
+  )
+
   // 加载更多 with an in-flight guard: double-taps join the
   // same request instead of appending the page twice, and a
-  // failure Toasts instead of dying silently.
+  // failure Toasts instead of dying silently. Waits for an
+  // in-flight refresh (recomputing the offset afterwards),
+  // pages by the raw window offset, and rebuilds in place
+  // when drift makes a window all-duplicates or walks past
+  // the end with items still missing — never卡死 re-asking
+  // for the same window.
   const loadMore = useCallback((): Promise<GalleryItem[] | null> => {
     if (loadMoreRef.current) return loadMoreRef.current
-    if (itemsRef.current.length >= totalRef.current) return Promise.resolve(null)
+    if (galleryLoadMorePlan(itemsRef.current.length, totalRef.current, nextOffsetRef.current) === 'done') {
+      return Promise.resolve(null)
+    }
     setLoadingMore(true)
-    const run = (async () => {
+    const run = (async (): Promise<GalleryItem[] | null> => {
       try {
-        return await loadItems(
-          filterRef.current, itemsRef.current.length, showVideosRef.current ?? true,
-        )
+        // A refresh that started first wins the ordering.
+        // Only that one: a refresh starting after us is
+        // itself waiting for this loadMore, so waiting for
+        // it too would deadlock.
+        const pendingRefresh = refreshRef.current
+        if (pendingRefresh) await pendingRefresh.catch(() => null)
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const plan = galleryLoadMorePlan(
+            itemsRef.current.length, totalRef.current, nextOffsetRef.current,
+          )
+          if (plan === 'done') return itemsRef.current
+          if (plan === 'rebuild') {
+            return await refreshCore(filterRef.current, showVideosRef.current ?? true)
+          }
+          const result = await loadItems(
+            filterRef.current, nextOffsetRef.current, showVideosRef.current ?? true,
+          )
+          if (!result) return null // superseded (filter switch); caller re-asks
+          if (result.freshCount > 0) return result.items
+          if (result.rawCount === 0) {
+            // Empty window but total says more exist: the
+            // ordering shrank/shifted — rebuild from the top
+            // rather than re-asking for the same empty page.
+            return await refreshCore(filterRef.current, showVideosRef.current ?? true)
+          }
+          // All duplicates: the window shifted under us
+          // (scan inserts). nextOffset already advanced past
+          // it; one more window may reach fresh items, else
+          // rebuild from the top to pick up the inserts.
+          if (attempt === 2) {
+            return await refreshCore(filterRef.current, showVideosRef.current ?? true)
+          }
+        }
+        return itemsRef.current
       } catch (e) {
         onToast(`加载更多失败：${friendlyError(e)}`, 'error')
         return null
@@ -282,7 +435,7 @@ export default function GalleryPage({
     })()
     loadMoreRef.current = run
     return run
-  }, [loadItems, onToast])
+  }, [loadItems, onToast, refreshCore])
 
   const reload = useCallback(async () => {
     setError(null)
@@ -357,6 +510,36 @@ export default function GalleryPage({
     }
   }, [])
 
+  // Clearing the thumbnail cache (sidebar card on this very
+  // page, or Settings) emits no event, and definitive
+  // placeholders would otherwise sit until a rescan. Poll
+  // the cache info (the sidebar card already polls the same
+  // endpoint) and force-retry placeholders when size/count
+  // collapse in one step — the clear signature; routine
+  // eviction only trims ~10% and never trips it.
+  useEffect(() => {
+    let prev: { sizeBytes: number; fileCount: number } | null = null
+    let cancelled = false
+    const poll = () => {
+      void api.galleryThumbCacheInfo()
+        .then((info) => {
+          if (cancelled) return
+          const next = { sizeBytes: info.sizeBytes, fileCount: info.fileCount }
+          if (thumbCacheCleared(prev, next)) {
+            setThumbRetryEpoch((e) => ({ n: e.n + 1, force: true }))
+          }
+          prev = next
+        })
+        .catch(() => {})
+    }
+    poll()
+    const timer = window.setInterval(poll, 10000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [])
+
   // The previewed item vanished from the stream (deleted,
   // source hidden/removed, scan prune): close with a word,
   // never silently swap to whatever took its index.
@@ -365,14 +548,14 @@ export default function GalleryPage({
     : items.findIndex((x) => itemKey(x) === overlayKey)
   useEffect(() => {
     if (overlayKey !== null && !loading && items.length > 0 && overlayIdx < 0) {
-      setOverlayKey(null)
+      updateOverlayKey(null)
       onToast('这张已经不在画廊里了（可能被删除，或来源被关掉/移除），大图已关闭。')
     }
     if (overlayKey !== null && !loading && items.length === 0 && total === 0 && sources !== null) {
-      setOverlayKey(null)
+      updateOverlayKey(null)
       onToast('这张已经不在画廊里了（可能被删除，或来源被关掉/移除），大图已关闭。')
     }
-  }, [overlayKey, overlayIdx, items.length, loading, total, sources, onToast])
+  }, [overlayKey, overlayIdx, items.length, loading, total, sources, onToast, updateOverlayKey])
 
   // Arrow-keying near the end of the loaded page prefetches
   // the next one, so the boundary rarely stops the user.
@@ -453,9 +636,9 @@ export default function GalleryPage({
         void openVideo(it)
         return
       }
-      setOverlayKey(itemKey(it))
+      updateOverlayKey(itemKey(it))
     },
-    [openVideo],
+    [openVideo, updateOverlayKey],
   )
 
   // ---- source management ----
@@ -594,10 +777,12 @@ export default function GalleryPage({
     // the source immediately, even if the reload is slow.
     setSources((prev) => (prev ?? []).filter((r) => r.id !== target.id))
     const kept = itemsRef.current.filter((x) => x.sourceId !== target.id)
+    // The server window shrank by the removed rows too.
+    nextOffsetRef.current = Math.max(0, nextOffsetRef.current - (itemsRef.current.length - kept.length))
     itemsRef.current = kept
     setItems(kept)
     setChecked((prev) => pruneChecked(prev, kept.map(itemKey)))
-    if (overlayKey && overlayKey.startsWith(`${target.id}\n`)) setOverlayKey(null)
+    if (overlayKey && overlayKey.startsWith(`${target.id}\n`)) updateOverlayKey(null)
     if (filterRef.current === target.id) {
       setFilter('')
       filterRef.current = ''
@@ -637,10 +822,28 @@ export default function GalleryPage({
     })
   }
 
+  // Uncheck succeeded files everywhere they appear (the
+  // same file can be checked under two legacy overlapping
+  // sources; dropping only the deduped target's key would
+  // leave it selected). Skipped/failed items keep their
+  // check so the user can retry exactly those.
   const dropChecked = (targets: GalleryItem[]) => {
-    const keys = new Set(targets.map(itemKey))
+    const files = new Set(targets.map((t) => `${t.mountId}\n${t.ref}`))
+    const keys = new Set(
+      itemsRef.current
+        .filter((x) => files.has(`${x.mountId}\n${x.ref}`))
+        .map(itemKey),
+    )
+    for (const t of targets) keys.add(itemKey(t))
     setChecked((prev) => new Set([...prev].filter((k) => !keys.has(k))))
   }
+
+  // Skipped/failed wording by file name, never by ref (a
+  // ref can be an opaque provider ID the user must not see).
+  const skippedLabel = (
+    group: GalleryItem[],
+    sk: { path: string; reason: string },
+  ) => `${group.find((t) => t.ref === sk.path)?.name ?? '一个文件'}（${sk.reason}）`
 
   const downloadTargets = async (rawTargets: GalleryItem[]) => {
     const targets = dedupeTargets(rawTargets)
@@ -669,8 +872,10 @@ export default function GalleryPage({
         try {
           const res = await api.batchDownload(mountId, group.map((t) => t.ref), dir)
           queued += res?.transfers?.length ?? 0
-          for (const sk of res?.skipped ?? []) skipped.push(`${sk.path}（${sk.reason}）`)
-          if ((res?.transfers?.length ?? 0) > 0) doneTargets.push(...group)
+          for (const sk of res?.skipped ?? []) skipped.push(skippedLabel(group, sk))
+          // Only files that actually queued lose their
+          // check; skipped ones stay checked for a retry.
+          doneTargets.push(...batchSucceeded(group, (res?.transfers ?? []).map((t) => t?.srcRef)))
         } catch (e) {
           failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
         }
@@ -720,12 +925,13 @@ export default function GalleryPage({
     if (deleted.length > 0) {
       const gone = new Set(deleted.map((t) => `${t.mountId}\n${t.ref}`))
       const kept = itemsRef.current.filter((x) => !gone.has(`${x.mountId}\n${x.ref}`))
+      nextOffsetRef.current = Math.max(0, nextOffsetRef.current - (itemsRef.current.length - kept.length))
       itemsRef.current = kept
       setItems(kept)
       setTotal((n) => Math.max(0, n - deleted.length))
       totalRef.current = Math.max(0, totalRef.current - deleted.length)
       setChecked((prev) => pruneChecked(prev, kept.map(itemKey)))
-      if (overlayKey && kept.every((x) => itemKey(x) !== overlayKey)) setOverlayKey(null)
+      if (overlayKey && kept.every((x) => itemKey(x) !== overlayKey)) updateOverlayKey(null)
       rescanAffected(deleted)
       void loadSources().catch(() => {})
     }
@@ -772,11 +978,15 @@ export default function GalleryPage({
     }
     setBusy(true)
     let queued = 0
+    const skipped: string[] = []
     const failures: string[] = []
+    const doneTargets: GalleryItem[] = []
     for (const [mountId, group] of groupByMount(targets)) {
       try {
         const res = await api.batchCopy(mountId, group.map((t) => t.ref), dst.id, targetRef)
         queued += res?.transfers?.length ?? 0
+        for (const sk of res?.skipped ?? []) skipped.push(skippedLabel(group, sk))
+        doneTargets.push(...batchSucceeded(group, (res?.transfers ?? []).map((t) => t?.srcRef)))
       } catch (e) {
         failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
       }
@@ -784,12 +994,15 @@ export default function GalleryPage({
     setBusy(false)
     if (queued > 0) {
       onToast(
-        `已把 ${queued} 个文件加入复制队列（→ ${dst.displayName}），进度见右下角传输胶囊${failures.length ? `；失败：${failures.join('；')}` : ''}。`,
+        `已把 ${queued} 个文件加入复制队列（→ ${dst.displayName}），进度见右下角传输胶囊${skipped.length ? `；${skipped.length} 个没复制：${skipped.join('、')}` : ''}${failures.length ? `；失败：${failures.join('；')}` : ''}。`,
         failures.length ? 'error' : undefined,
       )
-      dropChecked(targets)
+      dropChecked(doneTargets)
     } else {
-      onToast(`复制没能开始：${failures.join('；') || '请重试。'}`, 'error')
+      onToast(
+        `复制没能开始：${failures.join('；') || (skipped.length ? skipped.join('、') : '请重试。')}`,
+        'error',
+      )
     }
   }
 
@@ -805,6 +1018,7 @@ export default function GalleryPage({
     setBusy(true)
     let done = 0
     let queued = 0
+    const failedItems: string[] = []
     const failures: string[] = []
     const moved: GalleryItem[] = []
     for (const [mountId, group] of groupByMount(targets)) {
@@ -812,7 +1026,13 @@ export default function GalleryPage({
         const res = await api.moveNodes(mountId, group.map((t) => t.ref), dst.id, targetRef)
         done += res?.done?.length ?? 0
         queued += res?.transfers?.length ?? 0
-        moved.push(...group)
+        for (const sk of res?.failed ?? []) failedItems.push(skippedLabel(group, sk))
+        // Done (same-drive) + queued (cross-drive) refs are
+        // the successes; res.failed keeps its check.
+        moved.push(...batchSucceeded(group, [
+          ...(res?.done ?? []),
+          ...(res?.transfers ?? []).map((t) => t?.srcRef),
+        ]))
       } catch (e) {
         failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
       }
@@ -823,13 +1043,17 @@ export default function GalleryPage({
         (queued > 0
           ? `已把 ${queued} 个文件加入移动队列（→ ${dst.displayName}），复制完成后自动删除源文件，进度见右下角传输胶囊`
           : `已移动 ${done} 个文件到 ${dst.displayName}`) +
+          (failedItems.length ? `；${failedItems.length} 个没移动：${failedItems.join('、')}` : '') +
           (failures.length ? `；失败：${failures.join('；')}。` : '。'),
         failures.length ? 'error' : undefined,
       )
       dropChecked(moved)
       rescanAffected(moved)
     } else {
-      onToast(`移动没能开始：${failures.join('；') || '请重试。'}`, 'error')
+      onToast(
+        `移动没能开始：${failures.join('；') || (failedItems.length ? failedItems.join('、') : '请重试。')}`,
+        'error',
+      )
     }
   }
 
@@ -857,9 +1081,18 @@ export default function GalleryPage({
       ? items.filter((x) => checked.has(itemKey(x)))
       : [it]
     setCtxMenu({ x: e.clientX, y: e.clientY, targets })
+    // Generation guard: right-clicking a .jpg then quickly
+    // a .png must not let the slower .jpg answer overwrite
+    // the .png menu's app list (same for the favorite flag).
+    const gen = ++ctxMenuGenRef.current
     const single = targets.length === 1 ? targets[0] : null
+    if (!single || isVideoFileName(single.name)) {
+      setOpenWithApps(null)
+    }
     if (single) {
-      void api.isFavorite(single.mountId, single.ref).then(setFavorite).catch(() => setFavorite(false))
+      void api.isFavorite(single.mountId, single.ref)
+        .then((fav) => { if (gen === ctxMenuGenRef.current) setFavorite(fav) })
+        .catch(() => { if (gen === ctxMenuGenRef.current) setFavorite(false) })
       if (!isVideoFileName(single.name)) {
         const ext = single.name.split('.').pop()?.toLowerCase() ?? ''
         const cached = openWithCache.current.get(ext)
@@ -870,10 +1103,12 @@ export default function GalleryPage({
           void api
             .listOpenWithApps(single.name)
             .then((apps) => {
-              openWithCache.current.set(ext, apps)
-              setOpenWithApps(apps)
+              openWithCache.current.set(ext, apps) // cache is per-ext, always valid
+              if (gen === ctxMenuGenRef.current) setOpenWithApps(apps)
             })
-            .catch(() => setOpenWithApps([]))
+            .catch(() => {
+              if (gen === ctxMenuGenRef.current) setOpenWithApps([])
+            })
         }
       }
     }
@@ -903,7 +1138,7 @@ export default function GalleryPage({
         preview: () => {
           // Same overlay as clicking; a video there plays in
           // the external player too (galleryExternalVideo).
-          if (single) setOverlayKey(itemKey(single))
+          if (single) updateOverlayKey(itemKey(single))
         },
         playInPlayer: () => {},
         openExternal: (playerID) => {
@@ -1280,27 +1515,39 @@ export default function GalleryPage({
           dirRef={parentRefOf(overlayItem.ref)}
           onNavigate={(i) => {
             const next = items[i]
-            if (next) setOverlayKey(itemKey(next))
+            if (next) updateOverlayKey(itemKey(next))
           }}
-          onClose={() => setOverlayKey(null)}
+          onClose={() => updateOverlayKey(null)}
           onToast={onToast}
           galleryExternalVideo
           canLoadMore={items.length < total}
+          loadingMore={loadingMore}
           onLoadMore={() => {
-            const before = itemsRef.current.length
+            // Capture who asked: if the user closes the
+            // preview or arrows away while the page loads,
+            // completion must not reopen it or yank them
+            // forward (generation/key check on landing).
+            const captured = {
+              key: overlayKeyRef.current ?? '',
+              generation: overlayGenRef.current,
+            }
             void loadMore().then((applied) => {
-              if (applied && applied.length > before) {
-                setOverlayKey(itemKey(applied[before]))
-              } else if (applied) {
-                onToast('已经是最后一张了。')
-              }
-              // Failure already Toasted by loadMore.
+              if (!applied) return // failure already Toasted by loadMore
+              if (!shouldAdvanceOverlay(captured, {
+                key: overlayKeyRef.current,
+                generation: overlayGenRef.current,
+              })) return
+              const next = nextOverlayKey(applied.map(itemKey), captured.key)
+              if (next) updateOverlayKey(next)
+              else onToast('已经是最后一张了。')
             })
           }}
           navHint={
-            total > items.length
-              ? `第 ${overlayIdx + 1} 张 · 已加载 ${items.length} / 共 ${total}，翻到最后会自动加载更多`
-              : `第 ${overlayIdx + 1} / ${total} 张`
+            loadingMore
+              ? `第 ${overlayIdx + 1} 张 · 正在加载更多…`
+              : total > items.length
+                ? `第 ${overlayIdx + 1} 张 · 已加载 ${items.length} / 共 ${total}，翻到最后会自动加载更多`
+                : `第 ${overlayIdx + 1} / ${total} 张`
           }
           topbarExtra={
             sourceOf(overlayItem.sourceId) ? (
@@ -1667,6 +1914,10 @@ function GalleryCard({
       tabIndex={0}
       aria-label={`${item.name}，${item.kind === 'video' ? '视频' : '照片'}`}
       onKeyDown={(e) => {
+        // Keys aimed at an inner button （勾选/重试） belong
+        // to that button: Enter/Space there must not also
+        // open the card or toggle selection via bubbling.
+        if (e.target !== e.currentTarget) return
         if (e.key === 'Enter') onOpen()
         if (e.key === ' ') {
           e.preventDefault()
@@ -1714,6 +1965,7 @@ function GalleryCard({
               type="button"
               className="gallery-source-rescan"
               aria-label={`重试加载 ${item.name} 的缩略图`}
+              onKeyDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation()
                 setThumb(null)
@@ -1740,6 +1992,7 @@ function GalleryCard({
         className={`gallery-check${selected ? ' on' : ''}`}
         aria-label={selected ? `取消选择 ${item.name}` : `选择 ${item.name}`}
         aria-pressed={selected}
+        onKeyDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation()
           onToggleSelect()

@@ -186,6 +186,13 @@ export default function CommandPalette({
     [],
   )
 
+  // 搜索依赖只认盘 id 集合，不认 mounts 数组身份：启动期
+  // 800ms 轮询每轮都换新数组，身份变化会反复 abort 正在跑
+  // 的搜索、重启防抖，搜索永远出不来。新盘加入（id 集合
+  // 变）仍会重搜，能搜到新盘。
+  const mountIdsKey = mounts.map((m) => m.id).join('\n')
+  const currentMountId = currentMount?.id ?? null
+
   // Live search: 400ms after the user stops typing (roadmap §21
   // rate guard — no duplicate queries on fast continuous input).
   useEffect(() => {
@@ -208,9 +215,9 @@ export default function CommandPalette({
       searchAbort.current?.abort()
     }
     // run reads the query through its argument; only the query,
-    // the scope and the mount list restart the timer.
+    // the scope and the mount id set restart the timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, mounts, scope])
+  }, [query, mountIdsKey, scope, currentMountId])
 
   // Closing the palette cancels any in-flight search at once
   // (#15) — not only when the component unmounts after the

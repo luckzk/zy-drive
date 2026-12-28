@@ -591,7 +591,12 @@ func TestLoadMountsBuildsInParallel(t *testing.T) {
 	})
 	a := newTestAppWithRegistry(t, reg)
 	for _, id := range []string{"mnt-1", "mnt-2", "mnt-3", "mnt-4"} {
-		saveTestMountRow(t, a, id, domain.ProviderDropbox)
+		// Four different accounts (distinct refresh tokens):
+		// the per-account lock must not serialise them.
+		now := time.Now().UTC()
+		m := &domain.Mount{ID: id, DisplayName: "盘 " + id, Provider: domain.ProviderDropbox,
+			AccountID: secretIDFor(id), Status: domain.MountOK, CreatedAt: now, UpdatedAt: now}
+		saveMountWithCreds(t, a, m, nil, mountCredentials{RefreshToken: "refresh-" + id})
 	}
 	start := time.Now()
 	if err := a.LoadMounts(); err != nil {

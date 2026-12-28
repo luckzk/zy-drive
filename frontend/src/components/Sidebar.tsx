@@ -852,7 +852,7 @@ export default function Sidebar({
         )}
       </div>
       {staleNote && (
-        <p className="muted" style={{ fontSize: 12, margin: '2px 4px 6px' }} role="status">
+        <p className="muted sidebar-stale-note" style={{ fontSize: 12, margin: '2px 4px 6px' }} role="status">
           {staleNote}
         </p>
       )}

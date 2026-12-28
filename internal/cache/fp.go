@@ -648,6 +648,20 @@ func (db *DB) FPRunningDownload(domainID, itemID string) (*FPStagingTask, error)
 		   AND state = 'running' ORDER BY created_at LIMIT 1`, domainID, itemID))
 }
 
+// CountFPRunningUploads counts mount uploads in flight
+// right now (state='running'). The exit summary reads it in
+// embedded mode, where quitting kills those uploads; with
+// the resident helper they survive and are not counted.
+func (db *DB) CountFPRunningUploads() (int, error) {
+	var n int
+	err := db.SQL.QueryRow(`SELECT COUNT(*) FROM fp_staging
+		WHERE direction = 'upload' AND state = 'running'`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("cache: count fp running uploads: %w", err)
+	}
+	return n, nil
+}
+
 func (db *DB) UpdateFPStagingTask(t *FPStagingTask) error {
 	// item_id must be written too: a brand-new file's upload
 	// task is inserted without one and only learns the

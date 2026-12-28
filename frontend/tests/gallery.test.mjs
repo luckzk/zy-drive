@@ -4,17 +4,24 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  applyGalleryPage,
+  batchSucceeded,
   cardAspect,
   clampColumns,
   filterChips,
+  findScrollAncestor,
   galleryEmptyState,
+  galleryLoadMorePlan,
   groupByMonth,
   monthLabel,
+  nextOverlayKey,
   parentRefOf,
   placeholderLabel,
+  shouldAdvanceOverlay,
   sourceColor,
   sourceLabel,
   streamCount,
+  thumbCacheCleared,
   thumbModeLabel,
   thumbNeedsUpgrade,
   thumbRequestWidth,
@@ -165,4 +172,91 @@ test('thumb tier upgrade: grown cards re-fetch, shrunk cards keep', () => {
   assert.equal(thumbNeedsUpgrade(320, 160, 2), false)
   // Nothing loaded yet: the initial fetch handles it.
   assert.equal(thumbNeedsUpgrade(0, 480, 2), false)
+})
+
+test('pagination drift: raw offset advance + rebuild plan never re-asks the same window', () => {
+  const keyOf = (x) => x
+  // Loaded newest 300 of 600. A scan then inserts 300 newer
+  // photos at the front (total 900) before loadMore fetches:
+  // window [300,600) of the new ordering is exactly the 300
+  // already shown — all duplicates.
+  const loaded = Array.from({ length: 300 }, (_, i) => `old-${i}`)
+  const dupPage = [...loaded]
+  const r1 = applyGalleryPage(loaded, dupPage, keyOf, 300)
+  assert.equal(r1.freshCount, 0)
+  assert.equal(r1.items.length, 300)
+  // Offset advanced by the raw page, not items.length: the
+  // next fetch asks [600,900), which is fresh — not卡死.
+  assert.equal(r1.nextOffset, 600)
+  assert.equal(galleryLoadMorePlan(300, 900, r1.nextOffset), 'fetch')
+  const freshPage = Array.from({ length: 300 }, (_, i) => `old-${300 + i}`)
+  const r2 = applyGalleryPage(r1.items, freshPage, keyOf, r1.nextOffset)
+  assert.equal(r2.freshCount, 300)
+  assert.equal(r2.nextOffset, 900)
+  // Window walked past the end but the front inserts were
+  // never seen (600 loaded of 900): rebuild from the top.
+  assert.equal(galleryLoadMorePlan(600, 900, 900), 'rebuild')
+  // Fully loaded is done; ordinary paging fetches.
+  assert.equal(galleryLoadMorePlan(900, 900, 900), 'done')
+  assert.equal(galleryLoadMorePlan(300, 600, 300), 'fetch')
+  // Small insert (10): window overlaps by 10, fresh 290,
+  // offset still lands on the true continuation.
+  const r3 = applyGalleryPage(
+    loaded,
+    [...loaded.slice(290), ...Array.from({ length: 290 }, (_, i) => `old-${300 + i}`)],
+    keyOf, 300,
+  )
+  assert.equal(r3.freshCount, 290)
+  assert.equal(r3.nextOffset, 600)
+})
+
+test('scroll ancestor: first overflow-y auto/scroll ancestor wins', () => {
+  const mk = (overflow, parent = null) => ({ overflow, parentElement: parent })
+  const scroller = mk('auto', mk('visible'))
+  const mid = mk('visible', scroller)
+  const page = mk('visible', mid)
+  assert.equal(findScrollAncestor(page, (n) => n.overflow), scroller)
+  assert.equal(findScrollAncestor(mk('visible', mk('hidden')), (n) => n.overflow), null)
+  assert.equal(findScrollAncestor(null, (n) => n.overflow), null)
+  const scrollEl = mk('scroll')
+  assert.equal(findScrollAncestor(mk('visible', scrollEl), (n) => n.overflow), scrollEl)
+})
+
+test('overlay boundary advance only for the same open item and generation', () => {
+  const captured = { key: 's\n/a.jpg', generation: 3 }
+  assert.equal(shouldAdvanceOverlay(captured, { key: 's\n/a.jpg', generation: 3 }), true)
+  // Closed while loading: no reopen.
+  assert.equal(shouldAdvanceOverlay(captured, { key: null, generation: 4 }), false)
+  // Arrowing away (and even back) bumps the generation.
+  assert.equal(shouldAdvanceOverlay(captured, { key: 's\n/b.jpg', generation: 4 }), false)
+  assert.equal(shouldAdvanceOverlay(captured, { key: 's\n/a.jpg', generation: 5 }), false)
+  // Advance by key survives a drift rebuild reordering.
+  assert.equal(nextOverlayKey(['x', 'a', 'b'], 'a'), 'b')
+  assert.equal(nextOverlayKey(['x', 'a'], 'a'), null)
+  assert.equal(nextOverlayKey(['x', 'a'], 'gone'), null)
+})
+
+test('batch succeeded: only reported refs uncheck, skipped/failed stay', () => {
+  const group = [{ ref: 'a' }, { ref: 'b' }, { ref: 'c' }]
+  // One queued, one skipped, one in a failed group (absent).
+  assert.deepEqual(batchSucceeded(group, ['a']), [{ ref: 'a' }])
+  // Move: done + transfer srcRefs, null rows match nothing.
+  assert.deepEqual(
+    batchSucceeded(group, ['b', null, undefined, '']),
+    [{ ref: 'b' }],
+  )
+  assert.deepEqual(batchSucceeded(group, []), [])
+})
+
+test('thumb cache cleared: collapse trips, eviction trim does not', () => {
+  const prev = { sizeBytes: 100_000_000, fileCount: 2000 }
+  assert.equal(thumbCacheCleared(prev, { sizeBytes: 0, fileCount: 0 }), true)
+  // Cleared then a few thumbs regenerated before the poll.
+  assert.equal(thumbCacheCleared(prev, { sizeBytes: 2_000_000, fileCount: 40 }), true)
+  // Routine eviction to ~90% of the limit: no retry storm.
+  assert.equal(thumbCacheCleared(prev, { sizeBytes: 90_000_000, fileCount: 1800 }), false)
+  // Growth / first poll / empty cache: never.
+  assert.equal(thumbCacheCleared(prev, { sizeBytes: 120_000_000, fileCount: 2400 }), false)
+  assert.equal(thumbCacheCleared(null, { sizeBytes: 0, fileCount: 0 }), false)
+  assert.equal(thumbCacheCleared({ sizeBytes: 0, fileCount: 0 }, { sizeBytes: 0, fileCount: 0 }), false)
 })

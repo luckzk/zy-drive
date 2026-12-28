@@ -50,23 +50,60 @@ const quotaProbeTimeout = 15 * time.Second
 // out), results still in ListMounts order.
 const quotaProbeConcurrency = 4
 
+// quotaAccountLockWait bounds the per-account lock wait: two
+// probe timeouts cover a same-account sibling probe ahead in
+// the queue; beyond that something is hung and this mount
+// reports retryable instead of blocking the batch. A var so
+// tests can shrink it.
+var quotaAccountLockWait = 2 * quotaProbeTimeout
+
 // MountQuotas returns one MountQuota per mount, in ListMounts order.
 func (a *App) MountQuotas(ctx context.Context) []*domain.MountQuota {
 	mounts := a.ListMounts()
 	out := make([]*domain.MountQuota, len(mounts))
-	var accountLocks sync.Map // accountID -> *sync.Mutex
+	// Persisted config per mount for the account-identity
+	// ladder (mega_email / 189 login / local root live there;
+	// the refresh token is decrypted per mount). A read
+	// failure degrades identity to credentials-only, never to
+	// no lock.
+	configs := map[string]map[string]string{}
+	if a.DB != nil {
+		if persisted, err := a.DB.ListMounts(); err == nil {
+			for _, pm := range persisted {
+				configs[pm.Mount.ID] = pm.Config
+			}
+		}
+	}
 	sem := make(chan struct{}, quotaProbeConcurrency)
 	var wg sync.WaitGroup
 	for i, m := range mounts {
 		wg.Add(1)
 		go func(i int, m *domain.Mount) {
 			defer wg.Done()
-			if m.AccountID != "" {
-				mu, _ := accountLocks.LoadOrStore(m.AccountID, &sync.Mutex{})
-				mu.(*sync.Mutex).Lock()
-				defer mu.(*sync.Mutex).Unlock()
+			// Process-wide per-account lock, shared with the
+			// startup mount build (accountlock.go): a quota
+			// probe refreshing the shared token must not race
+			// a same-account build or sibling probe. The wait
+			// is bounded — a hung same-account build holding
+			// the lock must not hang the whole batch; this
+			// mount reports retryable instead.
+			release, ok := acquireAccountLock(
+				a.mountAccountLockKey(m, configs[m.ID]), quotaAccountLockWait)
+			if !ok {
+				out[i] = &domain.MountQuota{MountID: m.ID,
+					Error: "同账号的另一个网盘正在处理，容量稍后再查"}
+				return
 			}
-			sem <- struct{}{}
+			defer release()
+			semTimer := time.NewTimer(quotaAccountLockWait)
+			select {
+			case sem <- struct{}{}:
+				semTimer.Stop()
+			case <-semTimer.C:
+				out[i] = &domain.MountQuota{MountID: m.ID,
+					Error: "容量查询正忙，稍后再查"}
+				return
+			}
 			defer func() { <-sem }()
 			out[i] = a.mountQuota(ctx, m)
 		}(i, m)

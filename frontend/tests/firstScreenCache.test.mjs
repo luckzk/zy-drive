@@ -9,8 +9,10 @@ import {
   MAX_CACHED_NODES,
   loadFirstScreenCache,
   makeCachedListing,
+  isQuotaAuthExpiredError,
   mergeMounts,
   mergeQuotas,
+  pruneCacheMounts,
   parseFirstScreenCache,
   sanitizeMount,
   saveFirstScreenCache,
@@ -164,4 +166,43 @@ test('分部写入互不覆盖：App 写网盘、FileBrowser 写列表', () => {
   assert.equal(got.mounts.length, 1)
   assert.equal(got.listing.mountId, 'a')
   assert.equal(got.savedAt, 5)
+})
+
+test('配额探活授权过期：错误盖掉旧数字，不假装正常', () => {
+  const current = { a: { mountId: 'a', used: 5, total: 10, unlimited: false, isLocalDisk: false } }
+  const next = mergeQuotas(current, [
+    { mountId: 'a', used: 0, total: 0, unlimited: false, isLocalDisk: false, error: '授权已过期或被撤销：请重新授权这个网盘' },
+  ])
+  assert.match(next.a.error, /授权已过期/)
+  assert.equal(isQuotaAuthExpiredError(next.a.error), true)
+  assert.equal(isQuotaAuthExpiredError('网络问题，容量暂时查不到'), false)
+  assert.equal(isQuotaAuthExpiredError(undefined), false)
+})
+
+test('删盘清缓存残留：配额/列表/active 一并清，别的盘不动', () => {
+  const s = fakeStorage()
+  saveFirstScreenCache(
+    {
+      savedAt: 1000,
+      mounts: [mount('a'), mount('gone')],
+      quotas: {
+        a: { mountId: 'a', used: 5, total: 10, unlimited: false, isLocalDisk: false },
+        gone: { mountId: 'gone', used: 1, total: 10, unlimited: false, isLocalDisk: false },
+      },
+      activeMountId: 'gone',
+      listing: makeCachedListing('gone', '', [], [
+        { ref: '/x', path: '/x', name: 'x', isDir: false, size: 1, modTime: '' },
+      ], 1000),
+    },
+    s,
+  )
+  const pruned = pruneCacheMounts(loadFirstScreenCache(s), ['a'])
+  assert.deepEqual(pruned.mounts.map((m) => m.id), ['a'])
+  assert.deepEqual(Object.keys(pruned.quotas), ['a'])
+  assert.equal(pruned.activeMountId, null)
+  assert.equal(pruned.listing, null)
+  // 保留盘的 listing/active 不动。
+  const kept = pruneCacheMounts({ ...pruned, activeMountId: 'a', listing: makeCachedListing('a', '', [], [], 1) }, ['a'])
+  assert.equal(kept.activeMountId, 'a')
+  assert.equal(kept.listing.mountId, 'a')
 })

@@ -223,7 +223,11 @@ func (p *previewProxy) activeExternalStreams(now time.Time) int {
 	defer p.mu.Unlock()
 	n := 0
 	for _, t := range p.tokens {
-		if t.kind != "external" || !strings.HasPrefix(t.mime, "video/") {
+		// .rm/.rmvb carry the RealMedia application mime, not
+		// video/* — they are playbacks all the same, and
+		// quitting cuts them like any other.
+		if t.kind != "external" ||
+			(!strings.HasPrefix(t.mime, "video/") && t.mime != "application/vnd.rn-realmedia-vbr") {
 			continue
 		}
 		if t.curConc.Load() > 0 || now.Sub(time.Unix(0, t.lastUsedNano.Load())) < externalStreamIdleWindow {

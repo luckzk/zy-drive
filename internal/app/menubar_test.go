@@ -754,7 +754,8 @@ func TestMenuBarImageHostExpiredAndDefaultHealthy(t *testing.T) {
 	}})
 	a.setHandle("mnt-ok", MountHandle{Mount: &domain.Mount{
 		ID: "mnt-ok", DisplayName: "健康图床盘", Provider: domain.ProviderS3,
-		Status: domain.MountOK, Caps: domain.Caps{SupportsImageHost: true},
+		PublicDomain: "img.example.com",
+		Status:       domain.MountOK, Caps: domain.Caps{SupportsImageHost: true},
 	}})
 
 	// Never picked: default is the healthy drive, not the

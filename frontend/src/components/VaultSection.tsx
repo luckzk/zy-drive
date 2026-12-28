@@ -156,7 +156,7 @@ export default function VaultSection({
           key={v.id}
           data-vault-id={v.id}
           className={`mount-card${v.id === activeVaultId ? ' active' : ''}`}
-          title={v.unlocked ? '点击进入浏览，右键有更多操作' : '点击解锁，右键有更多操作'}
+          title={`保险库「${v.name}」：${v.unlocked ? '点击进入浏览，右键有更多操作' : '点击解锁，右键有更多操作'}`}
           onClick={() => {
             if (v.unlocked) onOpenVault(v)
             else setUnlocking(v)

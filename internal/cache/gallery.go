@@ -146,70 +146,133 @@ func scanGallerySource(row interface{ Scan(...any) error }) (GallerySource, erro
 
 const gallerySourceCols = `id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at, delta_cursor, last_full_scan_at, last_scan_mode`
 
-// AddGallerySource inserts one source. Adding the same
-// (mount, ref) twice returns the existing row with added=false
-// instead of duplicating it. A source that overlaps an
-// existing one on the same drive (whole drive vs folder,
-// parent vs child) is refused with ErrGallerySourceOverlap
-// naming the conflicting stored path — checked inside the
-// insert transaction so two concurrent adds cannot both win.
-func (db *DB) AddGallerySource(s GallerySource) (GallerySource, bool, error) {
-	if s.ID == "" || s.MountID == "" {
-		return s, false, fmt.Errorf("cache: gallery source needs an id and a mount")
-	}
-	s.Path = normalizeGalleryPath(s.Path)
+// GalleryOverlapError names both sides of a refused add so
+// the app layer can word it with the drive and folder names.
+// It unwraps to ErrGallerySourceOverlap.
+type GalleryOverlapError struct {
+	Candidate GallerySource
+	Existing  GallerySource
+}
+
+func (e *GalleryOverlapError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrGallerySourceOverlap, e.Existing.Path)
+}
+
+func (e *GalleryOverlapError) Unwrap() error { return ErrGallerySourceOverlap }
+
+// AddGallerySources inserts a whole batch in ONE transaction:
+// any refusal (overlap, store error) rolls back every source
+// in the batch, so a failed add never leaves half the picks
+// stored (and scanning) behind an error message. Adding the
+// same (mount, ref) twice returns the existing row with
+// added=false instead of duplicating it. A source that
+// overlaps an existing one on the same drive (whole drive vs
+// folder, parent vs child) is refused with
+// *GalleryOverlapError — checked inside the insert
+// transaction, against stored rows and earlier batch picks
+// alike. Callers serialise concurrent batches with
+// RunSerialized: a deferred transaction that reads then
+// writes can otherwise fail SQLITE_BUSY_SNAPSHOT, which
+// busy_timeout does not retry.
+func (db *DB) AddGallerySources(batch []GallerySource) ([]GallerySource, []bool, error) {
 	now := time.Now().UTC()
-	if s.CreatedAt.IsZero() {
-		s.CreatedAt = now
+	for i := range batch {
+		if batch[i].ID == "" || batch[i].MountID == "" {
+			return nil, nil, fmt.Errorf("cache: gallery source needs an id and a mount")
+		}
+		batch[i].Path = normalizeGalleryPath(batch[i].Path)
+		if batch[i].CreatedAt.IsZero() {
+			batch[i].CreatedAt = now
+		}
 	}
 	tx, err := db.SQL.Begin()
 	if err != nil {
-		return s, false, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT `+gallerySourceCols+`
-		FROM gallery_sources WHERE mount_id = ?`, s.MountID)
-	if err != nil {
-		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
-	}
-	var existing []GallerySource
-	for rows.Next() {
-		row, err := scanGallerySource(rows)
+	byMount := map[string][]GallerySource{}
+	loadMount := func(mountID string) error {
+		if _, ok := byMount[mountID]; ok {
+			return nil
+		}
+		rows, err := tx.Query(`SELECT `+gallerySourceCols+`
+			FROM gallery_sources WHERE mount_id = ?`, mountID)
 		if err != nil {
-			rows.Close()
-			return s, false, fmt.Errorf("cache: add gallery source: %w", err)
+			return fmt.Errorf("cache: add gallery source: %w", err)
 		}
-		existing = append(existing, row)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
-	}
-	rows.Close()
-	for _, row := range existing {
-		// Same folder identity (ID-based drives keep the ref
-		// across a rename, so the stored path may differ), or
-		// the whole drive re-added: idempotent, not overlap.
-		if row.Ref == s.Ref && (s.Ref != "" || s.Path == "/") {
-			return row, false, nil
+		defer rows.Close()
+		var existing []GallerySource
+		for rows.Next() {
+			row, err := scanGallerySource(rows)
+			if err != nil {
+				return fmt.Errorf("cache: add gallery source: %w", err)
+			}
+			existing = append(existing, row)
 		}
-	}
-	for _, row := range existing {
-		if galleryPathsOverlap(s.Path, row.Path, s.CaseInsensitivePaths) {
-			return row, false, fmt.Errorf("%w: %s", ErrGallerySourceOverlap, row.Path)
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("cache: add gallery source: %w", err)
 		}
+		byMount[mountID] = existing
+		return nil
 	}
-	if _, err := tx.Exec(`INSERT INTO gallery_sources
-		(id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at)
-		VALUES (?, ?, ?, ?, ?, 0, '', ?)`,
-		s.ID, s.MountID, s.Ref, s.Path, boolToInt(s.Enabled),
-		s.CreatedAt.UTC().Format(time.RFC3339)); err != nil {
-		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
+	out := make([]GallerySource, 0, len(batch))
+	added := make([]bool, 0, len(batch))
+	for _, s := range batch {
+		if err := loadMount(s.MountID); err != nil {
+			return nil, nil, err
+		}
+		existing := byMount[s.MountID]
+		dup := -1
+		for i, row := range existing {
+			// Same folder identity (ID-based drives keep the
+			// ref across a rename, so the stored path may
+			// differ), or the whole drive re-added:
+			// idempotent, not overlap.
+			if row.Ref == s.Ref && (s.Ref != "" || s.Path == "/") {
+				dup = i
+				break
+			}
+		}
+		if dup >= 0 {
+			out = append(out, existing[dup])
+			added = append(added, false)
+			continue
+		}
+		for _, row := range existing {
+			if galleryPathsOverlap(s.Path, row.Path, s.CaseInsensitivePaths) {
+				return nil, nil, &GalleryOverlapError{Candidate: s, Existing: row}
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO gallery_sources
+			(id, mount_id, ref, path, enabled, item_count, last_scan_at, created_at)
+			VALUES (?, ?, ?, ?, ?, 0, '', ?)`,
+			s.ID, s.MountID, s.Ref, s.Path, boolToInt(s.Enabled),
+			s.CreatedAt.UTC().Format(time.RFC3339)); err != nil {
+			return nil, nil, fmt.Errorf("cache: add gallery source: %w", err)
+		}
+		byMount[s.MountID] = append(existing, s)
+		out = append(out, s)
+		added = append(added, true)
 	}
 	if err := tx.Commit(); err != nil {
-		return s, false, fmt.Errorf("cache: add gallery source: %w", err)
+		return nil, nil, fmt.Errorf("cache: add gallery source: %w", err)
 	}
-	return s, true, nil
+	return out, added, nil
+}
+
+// AddGallerySource inserts one source (AddGallerySources of
+// one). On overlap the returned row is the conflicting
+// existing source.
+func (db *DB) AddGallerySource(s GallerySource) (GallerySource, bool, error) {
+	rows, added, err := db.AddGallerySources([]GallerySource{s})
+	if err != nil {
+		var oe *GalleryOverlapError
+		if errors.As(err, &oe) {
+			return oe.Existing, false, err
+		}
+		return s, false, err
+	}
+	return rows[0], added[0], nil
 }
 
 // GallerySourceByMountRef returns the source for one mount+ref.
@@ -388,6 +451,12 @@ type GalleryScanResult struct {
 	// index in the same transaction. Empty keeps any stored
 	// cursor (replaying from it later is idempotent).
 	DeltaCursor string
+	// NewSourcePath, when non-empty, is the source root's
+	// current display path (the root folder was renamed
+	// since the source was added): the stored path is
+	// rewritten in the same transaction, so overlap checks
+	// and the source card stop using the pre-rename path.
+	NewSourcePath string
 	// TotalItems is the source's item count after the scan.
 	TotalItems int
 }
@@ -494,9 +563,11 @@ func (db *DB) ApplyGalleryScan(sourceID string, res GalleryScanResult) error {
 	stamp, err := tx.Exec(`UPDATE gallery_sources
 		SET item_count = ?, last_scan_at = ?, last_full_scan_at = ?,
 			last_scan_mode = 'full',
-			delta_cursor = CASE WHEN ? <> '' THEN ? ELSE delta_cursor END
+			delta_cursor = CASE WHEN ? <> '' THEN ? ELSE delta_cursor END,
+			path = CASE WHEN ? <> '' THEN ? ELSE path END
 		WHERE id = ?`,
-		total, now, now, res.DeltaCursor, res.DeltaCursor, sourceID)
+		total, now, now, res.DeltaCursor, res.DeltaCursor,
+		res.NewSourcePath, res.NewSourcePath, sourceID)
 	if err != nil {
 		return fmt.Errorf("cache: gallery scan stamp: %w", err)
 	}

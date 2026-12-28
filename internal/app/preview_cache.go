@@ -264,6 +264,12 @@ func (pc *previewCache) reconcileLocked() error {
 	var firstErr error
 	for _, e := range entries {
 		known[e.Filename] = true
+		// Case-only rename: the manifest spelling and the
+		// on-disk spelling may differ in case on a
+		// case-insensitive filesystem; both name the known
+		// copy, so the walk below must not delete it as an
+		// orphan.
+		known[strings.ToLower(e.Filename)] = true
 		if _, err := os.Stat(filepath.Join(pc.dir, e.Filename)); err != nil {
 			if err := pc.db.DeletePreviewEntry(e.Key); err != nil && firstErr == nil {
 				firstErr = err
@@ -286,7 +292,7 @@ func (pc *previewCache) reconcileLocked() error {
 		if d.IsDir() {
 			return nil
 		}
-		if !known[rel] {
+		if !known[rel] && !known[strings.ToLower(rel)] {
 			if rerr := os.Remove(path); rerr != nil && firstErr == nil {
 				firstErr = rerr
 			}
@@ -384,18 +390,44 @@ func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage
 
 	var staleFilename string
 	if e, err := pc.db.LoadPreviewEntry(key); err == nil && e != nil {
-		if e.Filename != filename {
+		// A case-only rename ("Foo.txt" -> "foo.txt") is the
+		// SAME file on a case-insensitive filesystem: treating
+		// the old spelling as a stale copy to delete after the
+		// download removed the copy just landed. It is never
+		// stale, whatever the filesystem.
+		sameFile := strings.EqualFold(e.Filename, filename)
+		if e.Filename != filename && !sameFile {
 			// Renamed remotely, or a flat "<key>_<name>" copy
 			// from an older build: the old copy goes once the
 			// new one lands (below), never before.
 			staleFilename = e.Filename
 		}
-		if e.Size == size && e.RemoteMtime.Equal(mtime) && staleFilename == "" {
-			if fi, serr := os.Stat(full); serr == nil && fi.Size() == size {
-				now := time.Now().UTC()
-				e.LastAccess = now
-				_ = pc.db.SavePreviewEntry(e)
-				return full, true, nil
+		if e.Size == size && e.RemoteMtime.Equal(mtime) {
+			// Fresh copy, possibly under the pre-rename name:
+			// a pure rename reuses the bytes — rename the copy
+			// into place instead of re-downloading it.
+			oldFull := filepath.Join(pc.dir, e.Filename)
+			if fi, serr := os.Stat(oldFull); serr == nil && fi.Size() == size {
+				renamed := e.Filename == filename
+				if !renamed {
+					if err := os.MkdirAll(filepath.Dir(full), 0o700); err == nil &&
+						os.Rename(oldFull, full) == nil {
+						renamed = true
+						staleFilename = ""
+					}
+				}
+				if renamed {
+					e.Filename = filename
+					e.LastAccess = time.Now().UTC()
+					_ = pc.db.SavePreviewEntry(e)
+					return full, true, nil
+				}
+				// Rename failed (real rename): fall through to
+				// the download; the stale copy is removed once
+				// the new one lands. A case-only rename whose
+				// rename failed still reuses below via the
+				// download landing on the same file — and the
+				// stale guard there never deletes it.
 			}
 		}
 	}
@@ -463,7 +495,7 @@ func (pc *previewCache) ensureWithProgress(ctx context.Context, provider storage
 		log.Printf("preview: cache write mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		return "", false, fmt.Errorf("app: %s", humanCloudError("预览", "", err))
 	}
-	if staleFilename != "" {
+	if staleFilename != "" && !strings.EqualFold(staleFilename, filename) {
 		stale := filepath.Join(pc.dir, staleFilename)
 		_ = os.Remove(stale)
 		if dir := filepath.Dir(stale); dir != pc.dir {

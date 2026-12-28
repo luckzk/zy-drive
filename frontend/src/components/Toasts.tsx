@@ -155,6 +155,18 @@ function Toast({
 const TOAST_LEAVE_MS = 260
 
 export default function ToastHost({ toasts, onDismiss }: { toasts: ToastItem[]; onDismiss: (id: number) => void }) {
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  // 错误 Toast 堆满后 host 滚动，新条加在底部、视口还停在
+  // 顶部就看不见。新条到达时滚到底——但用户正悬停阅读或
+  // 手动滚上去看旧条时不抢：pinned 表示视口本来就在底部
+  // 附近，手动上滚即解除，滚回底部或鼠标离开后恢复跟随。
+  const hoveredRef = useRef(false)
+  const pinnedRef = useRef(true)
+  const maxSeenIdRef = useRef(0)
+  const scrollToBottom = () => {
+    const host = hostRef.current
+    if (host) host.scrollTop = host.scrollHeight
+  }
   // Leaving toasts stay mounted for one exit animation
   // (fade/slide + height collapse, tokens.css .toast-leaving)
   // instead of vanishing and letting the stack jump up.
@@ -181,9 +193,33 @@ export default function ToastHost({ toasts, onDismiss }: { toasts: ToastItem[]; 
       return next
     })
   }, [toasts])
+  useEffect(() => {
+    const maxId = rendered.reduce((n, t) => Math.max(n, t.id), 0)
+    const isNew = maxId > maxSeenIdRef.current
+    maxSeenIdRef.current = Math.max(maxSeenIdRef.current, maxId)
+    if (!isNew || hoveredRef.current || !pinnedRef.current) return
+    const raf = requestAnimationFrame(scrollToBottom)
+    return () => cancelAnimationFrame(raf)
+  }, [rendered])
   if (rendered.length === 0) return null
   return (
-    <div className={`toast-host${rendered.length > 3 ? ' toast-host-scroll' : ''}`} aria-live="polite">
+    <div
+      ref={hostRef}
+      className={`toast-host${rendered.length > 3 ? ' toast-host-scroll' : ''}`}
+      aria-live="polite"
+      onMouseEnter={() => {
+        hoveredRef.current = true
+      }}
+      onMouseLeave={() => {
+        hoveredRef.current = false
+        if (pinnedRef.current) scrollToBottom()
+      }}
+      onScroll={() => {
+        const host = hostRef.current
+        if (!host) return
+        pinnedRef.current = host.scrollHeight - host.scrollTop - host.clientHeight < 24
+      }}
+    >
       {rendered.map((t) => (
         <Toast key={t.id} toast={t} onDismiss={onDismiss} leaving={t.leaving} />
       ))}

@@ -315,18 +315,44 @@ export function mergeMounts(
 
 // mergeQuotas：刷新成功的配额覆盖缓存；某个盘这次探失败
 // （error）时保留它上次的数字（卡片不闪成「容量暂不可
-// 用」），没有旧数字才把错误放出来。授权过期等真实状态由
-// 网盘列表本身的状态行表达，不靠配额错误。
+// 用」），没有旧数字才把错误放出来。例外是授权过期：后端
+// 探活发现凭证已死会把盘标 auth_expired，旧数字留着会让
+// 卡片看起来一切正常——这类错误必须盖掉旧数字放出来
+// （App 同时重拉网盘列表更新侧栏状态）。
+export function isQuotaAuthExpiredError(error: string | undefined): boolean {
+  return !!error && error.includes('授权已过期')
+}
+
 export function mergeQuotas(
   current: Record<string, MountQuota>,
   fresh: MountQuota[],
 ): Record<string, MountQuota> {
   const next = { ...current }
   for (const q of fresh) {
-    if (q.error && next[q.mountId] && !next[q.mountId].error) continue
+    if (q.error && !isQuotaAuthExpiredError(q.error) && next[q.mountId] && !next[q.mountId].error) continue
     next[q.mountId] = q
   }
   return next
+}
+
+// pruneCacheMounts 把已删盘在缓存里的残留清干净：网盘行、
+// 配额、它那份文件夹列表、active 指向它时一并清。删盘后
+// 若只靠下次完整刷新覆盖 mounts，listing/配额/active 会
+// 留在 localStorage 里，下次启动可能把已删盘的列表当种子
+// 渲染、或把 active 指到不存在的盘。keepIds 是仍存在的盘。
+export function pruneCacheMounts(cache: FirstScreenCache, keepIds: readonly string[]): FirstScreenCache {
+  const keep = new Set(keepIds)
+  const quotas: Record<string, MountQuota> = {}
+  for (const [id, q] of Object.entries(cache.quotas)) {
+    if (keep.has(id)) quotas[id] = q
+  }
+  return {
+    ...cache,
+    mounts: cache.mounts.filter((m) => keep.has(m.id)),
+    quotas,
+    activeMountId: cache.activeMountId && keep.has(cache.activeMountId) ? cache.activeMountId : null,
+    listing: cache.listing && keep.has(cache.listing.mountId) ? cache.listing : null,
+  }
 }
 
 // staleLabel 把缓存时间说成人话：「上次更新 09:41」，不是今

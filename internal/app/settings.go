@@ -771,6 +771,23 @@ func (a *App) ExitSummary() ExitSummary {
 			}
 		}
 	}
+	// Embedded mount uploads are transfers quitting kills
+	// too: Finder edits uploading through the in-process FP
+	// runtime die with the process, so they fold into
+	// ActiveTransfers (the dialog's "传输正在进行" line).
+	// With the resident helper (fpExternal) uploads survive
+	// the quit and are not counted; with no runtime running
+	// there is nothing in flight to count (a stale 'running'
+	// row from a crash must not warn forever — the runtime
+	// sweeps those at start).
+	a.fpMu.Lock()
+	embeddedFP := a.fp != nil && !a.fpExternal
+	a.fpMu.Unlock()
+	if embeddedFP && a.DB != nil {
+		if n, err := a.DB.CountFPRunningUploads(); err == nil {
+			transfers += n
+		}
+	}
 	a.sysOpenMu.Lock()
 	sysOpen := len(a.sysOpenJobs)
 	a.sysOpenMu.Unlock()

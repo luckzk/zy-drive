@@ -28,6 +28,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -1527,34 +1528,78 @@ func (a *App) ClearFPCache(mountID string) error {
 // ResetFPData unregisters every domain and clears all FP
 // state (plan §13.2). Local downloaded copies stay on disk
 // but detach from the cloud; tokens rotate on next enable.
+//
+// A domain whose unregister fails keeps its DB row (deleting
+// it would orphan the still-registered Finder domain with no
+// record to retry from) and is named in the returned error;
+// the rest still reset, so a partial success says exactly
+// what remains instead of reporting a clean reset that did
+// not happen.
 func (a *App) ResetFPData(ctx context.Context) error {
 	if a.DB == nil {
 		return fmt.Errorf("app: 本地数据库还没初始化")
 	}
 	domains, err := a.DB.ListFPDomains()
 	if err != nil {
-		return err
+		log.Printf("fp: reset list domains: %v", err)
+		return fmt.Errorf("app: 读取挂载状态失败，重置没有进行，请重试")
 	}
 	var rt *fpRuntime
 	if !a.fpExternal {
 		rt, _ = a.fpRuntime()
 	}
+	var failed []string
+	reset := 0
 	for _, d := range domains {
 		if rt != nil {
 			rt.feed.Stop(d.MountID)
 		}
-		_ = a.runFPHelper(ctx, "remove", "--domain-id", d.DomainID)
-		if err := a.DB.DeleteFPDataForMount(d.MountID); err != nil {
-			return err
+		name := d.DisplayName
+		if name == "" {
+			name = "一个网盘"
 		}
-		_ = a.saveFPEnabledFlag(d.MountID, false)
+		if err := a.runFPHelper(ctx, "remove", "--domain-id", d.DomainID); err != nil {
+			log.Printf("fp: reset unregister mount=%s: %v", d.MountID, err)
+			failed = append(failed, "「"+name+"」")
+			continue
+		}
+		if err := a.DB.DeleteFPDataForMount(d.MountID); err != nil {
+			log.Printf("fp: reset delete data mount=%s: %v", d.MountID, err)
+			failed = append(failed, "「"+name+"」")
+			continue
+		}
+		if err := a.saveFPEnabledFlag(d.MountID, false); err != nil &&
+			!errors.Is(err, errUnknownMount) {
+			// The domain is gone and its data cleared; a flag
+			// that would not save only means the next start
+			// may try to re-enable a mount with no domain —
+			// worth naming, not worth undoing the reset.
+			log.Printf("fp: reset save flag mount=%s: %v", d.MountID, err)
+			failed = append(failed, "「"+name+"」")
+			continue
+		}
+		reset++
 	}
 	if rt != nil {
 		// Clear staging files.
 		_ = os.RemoveAll(filepath.Join(rt.stagingRoot, "staging"))
 		_ = os.MkdirAll(filepath.Join(rt.stagingRoot, "staging"), 0o700)
 	}
-	return a.fpAfterDomainChange(rt)
+	if err := a.fpAfterDomainChange(rt); err != nil {
+		log.Printf("fp: reset after domain change: %v", err)
+		if len(failed) == 0 {
+			return fmt.Errorf("app: 挂载已重置，但同步挂载状态失败，请重启 ZyDrive 后确认 Finder 里是否还留着旧挂载")
+		}
+	}
+	if len(failed) > 0 {
+		if reset > 0 {
+			return fmt.Errorf("app: 已重置 %d 个挂载，但 %s 没能注销（Finder 里可能还留着），请重试重置",
+				reset, strings.Join(failed, "、"))
+		}
+		return fmt.Errorf("app: %s 没能注销（Finder 里可能还留着），重置没有完成，请重试",
+			strings.Join(failed, "、"))
+	}
+	return nil
 }
 
 // RevealFPDomainInFinder opens the domain's CloudStorage

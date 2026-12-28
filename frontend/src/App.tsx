@@ -25,9 +25,11 @@ import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
 import {
+  isQuotaAuthExpiredError,
   loadFirstScreenCache,
   mergeMounts,
   mergeQuotas,
+  pruneCacheMounts,
   sanitizeMount,
   sanitizeQuotas,
   saveFirstScreenCache,
@@ -77,6 +79,58 @@ function parentDirOf(p: string): string {
   const trimmed = p.replace(/\/+$/, '')
   const i = trimmed.lastIndexOf('/')
   return i <= 0 ? '/' : trimmed.slice(0, i)
+}
+
+// 退出事件 payload（Swift 壳协议）：对话框开着时重复
+// Cmd+Q，壳重发 zydrive:exit-request 并带 shellInFlight——
+// 壳侧在途工作（菜单栏图床上传、文件上传批次），后端计数
+// 可能还是 0（间隙期）。形状不对一律当没带，不编数。
+interface ShellInFlight {
+  imageHostUpload: boolean
+  fileUploadBatches: number
+}
+
+function parseShellInFlight(payload: unknown): ShellInFlight | null {
+  if (typeof payload !== 'object' || payload === null) return null
+  const shell = (payload as { shellInFlight?: unknown }).shellInFlight
+  if (typeof shell !== 'object' || shell === null) return null
+  const { imageHostUpload, fileUploadBatches } = shell as {
+    imageHostUpload?: unknown
+    fileUploadBatches?: unknown
+  }
+  return {
+    imageHostUpload: imageHostUpload === true,
+    fileUploadBatches:
+      typeof fileUploadBatches === 'number' && Number.isFinite(fileUploadBatches) && fileUploadBatches > 0
+        ? Math.floor(fileUploadBatches)
+        : 0,
+  }
+}
+
+// 合并退出汇总呈现：后端计数为准；shellInFlight 只在后端
+// 对应计数为 0 时补（避免与后端已计的同一批重复）。本地
+// 图床 in-flight（含编码间隙）与后端取 max——本地计数包
+// 含已进后端阶段的那批，相加会重复。ExitSummary 没有
+// fileUploadBatches 字段，批次并入 activeTransfers 行呈现。
+function mergeExitSummary(
+  st: ExitSummary,
+  shell: ShellInFlight | null,
+  localImageHostUploads: number,
+): ExitSummary {
+  const backendImageHost = st.imageHostUploads ?? 0
+  const backendTransfers = st.activeTransfers ?? 0
+  return {
+    ...st,
+    imageHostUploads: Math.max(
+      backendImageHost,
+      localImageHostUploads,
+      backendImageHost === 0 && shell?.imageHostUpload ? 1 : 0,
+    ),
+    activeTransfers:
+      backendTransfers === 0 && shell && shell.fileUploadBatches > 0
+        ? shell.fileUploadBatches
+        : backendTransfers,
+  }
 }
 
 export default function App() {
@@ -136,10 +190,18 @@ export default function App() {
   // behaviour). Never re-fetched: skeletons only render while
   // mountsLoading is true, i.e. during the startup load.
   const [mountSummaries, setMountSummaries] = useState<MountSummary[] | null>(null)
+  const mountSummariesRef = useRef<MountSummary[] | null>(null)
+  useEffect(() => {
+    mountSummariesRef.current = mountSummaries
+  }, [mountSummaries])
   const [loadError, setLoadError] = useState<string | null>(null)
   const [showPalette, setShowPalette] = useState(false)
   const [showAddMount, setShowAddMount] = useState(false)
   const [reauthMount, setReauthMount] = useState<Mount | null>(null)
+  // 重授权成功信号：同 id/rootRef 时 FileBrowser 不会因 props
+  // 变化重拉，靠这个 nonce 强制它清旧列表重拉当前目录（换
+  // 账号后旧列表不能继续操作）。
+  const [reauthRefresh, setReauthRefresh] = useState<{ mountId: string; nonce: number } | null>(null)
   // Toasts (v0.13.0, top-right): transient confirmations such as
   // "已在文件管理器中打开 … 所在位置。" — at most three at once;
   // only ok toasts are dropped to make room, never errors.
@@ -313,6 +375,12 @@ export default function App() {
   // DOM 事件回传，落点是 api.confirmExit（ConfirmExit Bind）。
   const [exitDialog, setExitDialog] = useState<ExitSummary | null>(null)
   const exitDialogOpenRef = useRef(false)
+  // 图床页本地 in-flight 上传数（含编码间隙，后端还不知道
+  // 的那段）：ImageHostPage 增减上报，退出汇总合并呈现。
+  const imageHostLocalUploadsRef = useRef(0)
+  const handleImageHostInFlight = useCallback((delta: number) => {
+    imageHostLocalUploadsRef.current = Math.max(0, imageHostLocalUploadsRef.current + delta)
+  }, [])
   // Tell the Swift shell the page is alive and handling the
   // quit / menu route: without this the shell's 5s native
   // fallback fires while this dialog is still open (user
@@ -347,49 +415,64 @@ export default function App() {
     },
     [notifyExitDecision],
   )
-  const requestExit = useCallback(async () => {
-    // Ack first, even if the dialog is already open: the
-    // shell cancels its native fallback on this, so a slow
-    // summary read or a long think never stacks two
-    // confirm dialogs.
-    postShellMessage('exit-request-ack')
-    if (exitDialogOpenRef.current) {
+  const requestExit = useCallback(
+    async (payload?: unknown) => {
+      // Ack first, even if the dialog is already open: the
+      // shell cancels its native fallback on this, so a slow
+      // summary read or a long think never stacks two
+      // confirm dialogs.
+      postShellMessage('exit-request-ack')
+      const shell = parseShellInFlight(payload)
+      const alreadyOpen = exitDialogOpenRef.current
+      let raw: ExitSummary
+      try {
+        raw = await api.getExitSummary()
+      } catch {
+        if (alreadyOpen) {
+          // 对话框开着时重读失败：保留现有对话框，不擅自退出。
+          postShellMessage('exit-dialog-open')
+          return
+        }
+        // 读不到退出状态（没接后端）：不拦退出，决定权交回后端。
+        closeExitDialog(true)
+        return
+      }
+      // 首次打开与对话框已开（重复 Cmd+Q）都合并
+      // shellInFlight + 本地图床 in-flight；已开时原地更新
+      // 对话框内容，不叠第二个。
+      const st = mergeExitSummary(raw, shell, imageHostLocalUploadsRef.current)
+      if (
+        st.runningSyncJobs === 0 &&
+        st.activeTransfers === 0 &&
+        (st.externalPlaybacks ?? 0) === 0 &&
+        (st.systemOpenDownloads ?? 0) === 0 &&
+        (st.imageHostUploads ?? 0) === 0
+      ) {
+        // 没有在途工作了（含对话框开着期间跑完又按 Cmd+Q）：
+        // 直接退出，不留一个没有内容的确认框。
+        closeExitDialog(true)
+        return
+      }
+      exitDialogOpenRef.current = true
+      setExitDialog(st)
       postShellMessage('exit-dialog-open')
-      return
-    }
-    let st: ExitSummary
-    try {
-      st = await api.getExitSummary()
-    } catch {
-      // 读不到退出状态（没接后端）：不拦退出，决定权交回后端。
-      closeExitDialog(true)
-      return
-    }
-    if (
-      st.runningSyncJobs === 0 &&
-      st.activeTransfers === 0 &&
-      (st.externalPlaybacks ?? 0) === 0 &&
-      (st.systemOpenDownloads ?? 0) === 0 &&
-      (st.imageHostUploads ?? 0) === 0
-    ) {
-      closeExitDialog(true)
-      return
-    }
-    exitDialogOpenRef.current = true
-    setExitDialog(st)
-    postShellMessage('exit-dialog-open')
-  }, [closeExitDialog, postShellMessage])
+    },
+    [closeExitDialog, postShellMessage],
+  )
   useEffect(() => {
     let off: (() => void) | undefined
     try {
-      off = mygoEvent<unknown>('zydrive:exit-request').on(() => void requestExit())
+      off = mygoEvent<unknown>('zydrive:exit-request').on((payload) => void requestExit(payload))
     } catch {
       // 不在桌面窗口里（开发壳 / 纯浏览器）：没有这个事件源。
     }
-    const onDom = () => void requestExit()
+    const onDom = (e: Event) => void requestExit((e as CustomEvent).detail)
     window.addEventListener('zydrive:exit-request', onDom)
-    const w = window as unknown as { __zydriveRequestExit?: () => void; __zydriveExitDecision?: (quit: boolean) => void }
-    w.__zydriveRequestExit = () => void requestExit()
+    const w = window as unknown as {
+      __zydriveRequestExit?: (payload?: unknown) => void
+      __zydriveExitDecision?: (quit: boolean) => void
+    }
+    w.__zydriveRequestExit = (payload?: unknown) => void requestExit(payload)
     w.__zydriveExitDecision = (quit: boolean) => {
       void api.confirmExit(quit).catch(() => {
         // 不在桌面窗口里（开发壳 / 纯浏览器）：没有后端可回传，忽略。
@@ -491,6 +574,30 @@ export default function App() {
     }
   }
 
+  // 删盘清理：已删盘的配额（内存+缓存）、缓存文件夹列表、
+  // active 指向一并清掉，别让首屏缓存留着已删盘的残留。
+  // 返回要并进 saveFirstScreenCache 的 patch。
+  const pruneMountCache = (keepIds: string[]) => {
+    const keep = new Set(keepIds)
+    const nextQuotas = Object.fromEntries(
+      Object.entries(quotasRef.current).filter(([id]) => keep.has(id)),
+    )
+    if (Object.keys(nextQuotas).length !== Object.keys(quotasRef.current).length) {
+      quotasRef.current = nextQuotas
+      setQuotas(nextQuotas)
+    }
+    const cached = loadFirstScreenCache()
+    const pruned = cached ? pruneCacheMounts(cached, keepIds) : null
+    return {
+      quotas: sanitizeQuotas(nextQuotas),
+      listing: pruned ? pruned.listing : undefined,
+      activeMountId:
+        activeMountIdRef.current && keep.has(activeMountIdRef.current)
+          ? activeMountIdRef.current
+          : null,
+    }
+  }
+
   // v0.30.0: loadMounts goes through the generation guard
   // (lib/latestFetch.ts) — it is called from the startup effect,
   // the 2s mountsLoading poll, and every manual refresh, so two
@@ -524,11 +631,26 @@ export default function App() {
           cacheSavedAtRef.current = Date.now()
           setCacheSavedAt(cacheSavedAtRef.current)
         }
-        saveFirstScreenCache({
-          savedAt: cacheSavedAtRef.current || Date.now(),
-          mounts: merged.mounts.map(sanitizeMount),
-          activeMountId: activeMountIdRef.current,
-        })
+        if (complete) {
+          // 完整列表确认后清已删盘残留（配额/缓存列表/active），
+          // 设置页删盘也走这条（onMountsChanged 重拉）。
+          const patch = pruneMountCache(merged.mounts.map((m) => m.id))
+          if (activeMountIdRef.current && !merged.mounts.some((m) => m.id === activeMountIdRef.current)) {
+            activeMountIdRef.current = null
+            setActiveMountId(null)
+          }
+          saveFirstScreenCache({
+            savedAt: cacheSavedAtRef.current || Date.now(),
+            mounts: merged.mounts.map(sanitizeMount),
+            ...patch,
+          })
+        } else {
+          saveFirstScreenCache({
+            savedAt: cacheSavedAtRef.current || Date.now(),
+            mounts: merged.mounts.map(sanitizeMount),
+            activeMountId: activeMountIdRef.current,
+          })
+        }
         trySelectMount()
       },
       (e) => {
@@ -593,11 +715,20 @@ export default function App() {
       quotasRef.current = next
       setQuotas(next)
       saveFirstScreenCache({ quotas: sanitizeQuotas(next) })
+      // 配额探活发现授权过期时后端已把盘标 auth_expired，但
+      // 侧栏状态来自网盘列表——不重拉就一直显示正常。只在
+      // 本地状态还没跟上时重拉一次，避免每轮探活都刷列表。
+      const authGone = qs.some(
+        (q) =>
+          isQuotaAuthExpiredError(q.error) &&
+          mountsRef.current.some((m) => m.id === q.mountId && m.status !== 'auth_expired'),
+      )
+      if (authGone) void loadMounts()
     } catch {
       // Quota failure never breaks the app: cached numbers stay
       // on the cards until the next refresh.
     }
-  }, [])
+  }, [loadMounts])
 
   // v0.40.0: saved-mount summaries for the sidebar loading
   // skeletons (see the state above). One SQLite read, no
@@ -1055,6 +1186,7 @@ export default function App() {
   // mount) must not double. Unknown actions are ignored so a
   // newer shell menu never breaks an older frontend.
   const lastMenuActionRef = useRef<{ key: string; at: number }>({ key: '', at: 0 })
+  const pendingMenuReauthRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     const handle = (raw: unknown) => {
       const payload = parseMenuAction(raw)
@@ -1107,9 +1239,44 @@ export default function App() {
           }
           break
         case 'reauth': {
-          const m = payload.mountId ? mountsRef.current.find((x) => x.id === payload.mountId) : undefined
-          if (m) openReauth(m)
-          else pushToast('没找到要重新授权的网盘，可能已经被移除了。', 'error')
+          const id = payload.mountId
+          const m = id ? mountsRef.current.find((x) => x.id === id) : undefined
+          if (m) {
+            openReauth(m)
+            break
+          }
+          if (!id) {
+            pushToast('没找到要重新授权的网盘，可能已经被移除了。', 'error')
+            break
+          }
+          // 网盘还没加载完时 mounts 里没有它不等于被移除：
+          // 等完整列表（或摘要证明它不存在）再下结论，别误报。
+          if (pendingMenuReauthRef.current.has(id)) break
+          pendingMenuReauthRef.current.add(id)
+          void (async () => {
+            try {
+              // 与启动轮询的 120s 上限对齐。
+              for (let i = 0; i < 400; i++) {
+                const found = mountsRef.current.find((x) => x.id === id)
+                if (found) {
+                  openReauth(found)
+                  return
+                }
+                const summaries = mountSummariesRef.current
+                if (
+                  mountsLoadCompleteRef.current ||
+                  (summaries !== null && !summaries.some((s) => s.id === id))
+                ) {
+                  pushToast('没找到要重新授权的网盘，可能已经被移除了。', 'error')
+                  return
+                }
+                await new Promise((r) => setTimeout(r, 300))
+              }
+              pushToast('网盘还在加载，稍等一下再点重新授权。', 'error')
+            } finally {
+              pendingMenuReauthRef.current.delete(id)
+            }
+          })()
           break
         }
         default:
@@ -1223,7 +1390,16 @@ export default function App() {
           agentStatus={agentStatus}
           onGroupsChanged={() => void loadMounts()}
           onAddMount={() => setShowAddMount(true)}
-          onRemoveMount={() => void loadMounts()}
+          onRemoveMount={(id) => {
+            // 先清缓存残留再重拉：重拉失败也不能让已删盘的
+            // 列表/配额/active 留在首屏缓存里。
+            const patch = pruneMountCache(mountsRef.current.filter((m) => m.id !== id).map((m) => m.id))
+            saveFirstScreenCache({
+              mounts: mountsRef.current.filter((m) => m.id !== id).map(sanitizeMount),
+              ...patch,
+            })
+            void loadMounts()
+          }}
           onRefreshQuota={() => void loadQuotas()}
           onToast={pushToast}
           // v0.11.0：拖拽排序松手时先乐观更新本地顺序（Sidebar
@@ -1290,6 +1466,7 @@ export default function App() {
                     onSwitchMount={selectMount}
                     onMountsChanged={() => void loadMounts()}
                     onReauth={openReauth}
+                    reauthNonce={reauthRefresh?.mountId === browseMount.id ? reauthRefresh.nonce : 0}
                   />
                 ) : null}
               </>
@@ -1354,7 +1531,7 @@ export default function App() {
             )}
             {page === 'imagehost' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <ImageHostPage mounts={mounts} mountsLoading={mountsLoading} onToast={pushToast} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
+                <ImageHostPage mounts={mounts} mountsLoading={mountsLoading} onToast={pushToast} onReauth={openReauth} onUploadInFlightChange={handleImageHostInFlight} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
               </div>
             )}
             {page === 'settings' && (
@@ -1421,8 +1598,18 @@ export default function App() {
           }}
           onToast={pushToast}
           onAdded={(m) => {
+            const wasReauth = reauthMount?.id === m.id
             setShowAddMount(false)
             setReauthMount(null)
+            if (wasReauth) {
+              // 换账号/换凭证后旧列表作废：失效该盘缓存列表，
+              // 并通知 FileBrowser 清 error、清旧列表强制重拉
+              // 当前目录（同 id/rootRef 也不能跳过）。
+              if (loadFirstScreenCache()?.listing?.mountId === m.id) {
+                saveFirstScreenCache({ listing: null })
+              }
+              setReauthRefresh({ mountId: m.id, nonce: Date.now() })
+            }
             void loadMounts().then(() => setActiveMount(m.id))
           }}
         />

@@ -49,6 +49,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/version"
 )
 
@@ -668,7 +669,23 @@ func (a *App) LoadFPMounts() error {
 		if h, ok := a.Mount(pm.Mount.ID); ok && h.Provider != nil {
 			continue
 		}
-		a.setHandle(pm.Mount.ID, a.loadPersistedMountWithTimeout(pm, mountLoadTimeoutPerMount))
+		// Same per-account serialisation as the desktop load
+		// (accountlock.go): a timed-out build keeps the lock
+		// until it truly ends, so the next same-account mount
+		// waits — bounded, then listed failed rather than
+		// building concurrently against the shared token.
+		releaseAccount, ok := acquireAccountLock(
+			a.mountAccountLockKey(pm.Mount, pm.Config), mountLoadTimeoutPerMount)
+		if !ok {
+			m := *pm.Mount
+			m.Status = domain.MountError
+			m.LoadError = "加载超时：同账号的另一个网盘还没加载完，请稍后点“重试”"
+			a.setHandle(m.ID, MountHandle{Mount: &m})
+			continue
+		}
+		handle, release := a.loadPersistedMountWithTimeout(pm, mountLoadTimeoutPerMount, releaseAccount)
+		a.setHandle(pm.Mount.ID, handle)
+		release()
 	}
 	return nil
 }

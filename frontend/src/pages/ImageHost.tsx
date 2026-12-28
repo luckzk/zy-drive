@@ -204,6 +204,8 @@ export default function ImageHostPage({
   mounts,
   mountsLoading = false,
   onToast,
+  onReauth,
+  onUploadInFlightChange,
   focusRecordsNonce,
   onFocusRecordsConsumed,
 }: {
@@ -213,6 +215,11 @@ export default function ImageHostPage({
   // proven deleted.
   mountsLoading?: boolean
   onToast: (message: string, tone?: 'ok' | 'error') => void
+  // 目标盘授权过期时就地重新授权（App 的重授权弹窗）。
+  onReauth?: (m: Mount) => void
+  // 页面内上传 in-flight 计数增减（编码阶段后端还不知道）：
+  // App 合并进退出汇总，编码间隙退出也会提醒。
+  onUploadInFlightChange?: (delta: number) => void
   // Menu-bar "imagehost-records": scroll the history into view
   // once, then report consumed so a later plain visit to the
   // page does not scroll again.
@@ -253,7 +260,11 @@ export default function ImageHostPage({
     // as the core's menu default); a remembered expired
     // target is kept and blocked by name below.
     healthySupportedMountIds: supported
-      .filter((m) => m.status !== 'auth_expired')
+      .filter(
+        (m) =>
+          m.status !== 'auth_expired' &&
+          !(m.provider === 's3' && !m.publicDomain),
+      )
       .map((m) => m.id),
     rememberedKnown: coreTargetKnown,
     mountsLoading,
@@ -368,6 +379,10 @@ export default function ImageHostPage({
   const healedDefaultRef = useRef('')
   useEffect(() => {
     if (resolution.status !== 'default' || mountsLoading) return
+    // 无健康盘时默认指着过期盘只是为了显示重新授权提示，
+    // 不能持久化成记住的目标钉死它；等有健康盘（或它重授
+    // 权恢复）后这里会再跑并落盘。
+    if (!resolution.persistable) return
     if (healedDefaultRef.current === resolution.mountId) return
     healedDefaultRef.current = resolution.mountId
     setMountId(resolution.mountId)
@@ -479,6 +494,10 @@ export default function ImageHostPage({
           { id, name, size: f.size, thumb: URL.createObjectURL(f), status: 'uploading' },
           ...prev,
         ])
+        // 编码（fileToBase64）阶段后端计数还是 0，先报给
+        // App，退出汇总能算上这段间隙；finally 里减回，
+        // 切页卸载后闭包仍会减，不留假计数。
+        onUploadInFlightChange?.(1)
         try {
           const data = await fileToBase64(f)
           const r = await api.imageHostUpload(target.id, folder, name, data, effectiveExpireDays)
@@ -494,10 +513,12 @@ export default function ImageHostPage({
           setItems((prev) =>
             prev.map((it) => (it.id === id ? { ...it, status: 'error', error: friendlyError(e) } : it)),
           )
+        } finally {
+          onUploadInFlightChange?.(-1)
         }
       }
     },
-    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, targetExpired, effectiveExpireDays, resolution.status],
+    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, targetExpired, effectiveExpireDays, resolution.status, onUploadInFlightChange],
   )
 
   // Ctrl+V anywhere on the page: clipboard images upload
@@ -671,6 +692,17 @@ export default function ImageHostPage({
       {targetExpired && target && (
         <div className="error-box">
           「{target.displayName}」的授权已过期，暂时不能上传。重新授权后再试，或在上面换一个网盘。
+          {onReauth && (
+            <div style={{ marginTop: 8 }}>
+              <button
+                className="btn-primary btn-sm"
+                style={{ width: 'fit-content' }}
+                onClick={() => onReauth(target)}
+              >
+                重新授权「{target.displayName}」
+              </button>
+            </div>
+          )}
         </div>
       )}
 

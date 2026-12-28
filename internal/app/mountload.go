@@ -79,49 +79,77 @@ func (a *App) LoadMounts() error {
 	// each other; different accounts never wait on each other.
 	// The total deadline is unchanged: a mount that has not even
 	// started by then is listed failed, exactly as before.
-	var accountLocks sync.Map // accountID -> *sync.Mutex
-	lockFor := func(accountID string) *sync.Mutex {
-		mu, _ := accountLocks.LoadOrStore(accountID, &sync.Mutex{})
-		return mu.(*sync.Mutex)
-	}
 	sem := make(chan struct{}, mountLoadConcurrency)
 	var wg sync.WaitGroup
 	for _, pm := range persisted {
 		wg.Add(1)
 		go func(pm cache.PersistedMount) {
 			defer wg.Done()
-			// Account lock before the semaphore: mounts queued
-			// behind a same-account sibling must not eat the
-			// parallel slots other accounts could be using.
-			if pm.Mount.AccountID != "" {
-				mu := lockFor(pm.Mount.AccountID)
-				mu.Lock()
-				defer mu.Unlock()
-			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if time.Now().After(deadline) {
-				// Total budget spent: the mounts still unloaded are
-				// not retried this start — they are listed failed
-				// with a reason, and the user retries them from
-				// Settings (TestMount) once the network is fixed.
-				// Copy: no build goroutine was started for this
-				// mount, but the row must never be mutated in
-				// place — the *domain.Mount from ListMounts is
-				// shared with nobody, and keeping that invariant
-				// is what makes the timeout path below safe.
+			// Total budget spent: the mounts still unloaded are
+			// not retried this start — they are listed failed
+			// with a reason, and the user retries them from
+			// Settings (TestMount) once the network is fixed.
+			// Copy: no build goroutine was started for this
+			// mount, but the row must never be mutated in
+			// place — the *domain.Mount from ListMounts is
+			// shared with nobody, and keeping that invariant
+			// is what makes the timeout path below safe.
+			budgetSpent := func() {
 				m := *pm.Mount
 				m.Status = domain.MountError
 				m.LoadError = fmt.Sprintf("加载超时：总限时 %s 已到，还没轮到这个网盘，请检查网络或代理后点“重试”", mountLoadTimeoutTotal)
 				log.Printf("mounts: mount=%s provider=%s: skipped, total load budget exhausted", m.ID, m.Provider)
 				a.setHandle(m.ID, MountHandle{Mount: &m})
+			}
+			// Account lock before the semaphore: mounts queued
+			// behind a same-account sibling must not eat the
+			// parallel slots other accounts could be using.
+			// The key is the account's real identity (hashed),
+			// shared process-wide with the quota probe — see
+			// accountlock.go. The wait is bounded by the total
+			// deadline: a sibling build abandoned on timeout
+			// keeps holding the lock until it truly ends (its
+			// login may still rotate the shared token), and a
+			// hung login must not wedge this mount — or
+			// LoadMounts itself — past the budget.
+			if time.Until(deadline) <= 0 {
+				budgetSpent()
+				return
+			}
+			releaseAccount, ok := acquireAccountLock(
+				a.mountAccountLockKey(pm.Mount, pm.Config), time.Until(deadline))
+			if !ok {
+				budgetSpent()
+				return
+			}
+			// Semaphore wait bounded the same way: slots held
+			// by abandoned builds are only freed when those
+			// builds end.
+			semTimer := time.NewTimer(time.Until(deadline))
+			select {
+			case sem <- struct{}{}:
+				semTimer.Stop()
+			case <-semTimer.C:
+				releaseAccount()
+				budgetSpent()
+				return
+			}
+			releaseAll := func() {
+				<-sem
+				releaseAccount()
+			}
+			if time.Now().After(deadline) {
+				releaseAll()
+				budgetSpent()
 				return
 			}
 			timeout := mountLoadTimeoutPerMount
 			if rest := time.Until(deadline); rest < timeout {
 				timeout = rest
 			}
-			a.setHandle(pm.Mount.ID, a.loadPersistedMountWithTimeout(pm, timeout))
+			handle, release := a.loadPersistedMountWithTimeout(pm, timeout, releaseAll)
+			a.setHandle(pm.Mount.ID, handle)
+			release()
 		}(pm)
 	}
 	wg.Wait()
@@ -179,16 +207,28 @@ func (a *App) MountsLoading() bool {
 // up after timeout. The build runs in its own goroutine because a
 // provider login (MEGA LoginWithKeys) does not take a context and
 // cannot be cancelled: on timeout the goroutine is abandoned — its
-// result channel is buffered and never read, and buildPersistedMount
-// never touches a.mounts, so a late login cannot overwrite the
-// failure record or resurrect the mount.
-func (a *App) loadPersistedMountWithTimeout(pm cache.PersistedMount, timeout time.Duration) MountHandle {
+// result channel is buffered, and buildPersistedMount never
+// touches a.mounts, so a late login cannot overwrite the failure
+// record or resurrect the mount.
+//
+// releaseAll frees the caller's account lock + build slot. It is
+// NOT run when the caller stops waiting: an abandoned build may
+// still be mid-login refreshing the account's shared token, so
+// ownership passes to a reaper goroutine that releases only when
+// the build truly ends. The returned release is the caller's to
+// run after publishing the handle — a no-op on the timeout path,
+// where the reaper owns it.
+func (a *App) loadPersistedMountWithTimeout(pm cache.PersistedMount, timeout time.Duration, releaseAll func()) (MountHandle, func()) {
 	ch := make(chan MountHandle, 1)
 	go func() { ch <- a.buildPersistedMount(pm) }()
 	select {
 	case h := <-ch:
-		return h
+		return h, releaseAll
 	case <-time.After(timeout):
+		go func() {
+			<-ch
+			releaseAll()
+		}()
 		// Copy, never mutate pm.Mount in place: the abandoned
 		// build goroutine still owns that struct (its heal path
 		// reads it in SaveMount, and it sets Status itself) —
@@ -199,7 +239,7 @@ func (a *App) loadPersistedMountWithTimeout(pm cache.PersistedMount, timeout tim
 		m.Status = domain.MountError
 		m.LoadError = fmt.Sprintf("加载超时（%s 内无响应）：可能是网络挂起，请检查代理设置后点“重试”", timeout)
 		log.Printf("mounts: mount=%s provider=%s: load timed out after %s", m.ID, m.Provider, timeout)
-		return MountHandle{Mount: &m}
+		return MountHandle{Mount: &m}, func() {}
 	}
 }
 

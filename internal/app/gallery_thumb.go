@@ -147,7 +147,16 @@ const (
 )
 
 type galleryThumbService struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// bucketMu serialises bucket file mutations against
+	// deleteBucket: the tombstone check + mkdir + write in
+	// writeCache/writeNegative and the tombstone + RemoveAll
+	// in deleteBucket are one critical section each, so a
+	// thumbnail finishing as its source is removed cannot
+	// recreate the bucket after the delete (the old
+	// check-then-write outside any lock could). Lock order
+	// is bucketMu -> mu, never the reverse.
+	bucketMu sync.Mutex
 	dir      string
 	sem      chan struct{}
 	inflight map[string]*galleryThumbCall
@@ -370,6 +379,8 @@ func (svc *galleryThumbService) readNegative(bucket, key string) string {
 }
 
 func (svc *galleryThumbService) writeNegative(bucket, key, reason string) {
+	svc.bucketMu.Lock()
+	defer svc.bucketMu.Unlock()
 	if svc.bucketRemoved(bucket) {
 		return
 	}
@@ -476,11 +487,24 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 		return placeholder(true, "unsupported")
 	}
 	if size > galleryThumbMaxOriginal {
+		// Too large to generate locally — but a transient
+		// native failure above may succeed next entry, so
+		// only a definitive native miss may harden into the
+		// 24h negative marker.
+		if !definitiveNoNative {
+			return placeholder(false, nativeReason)
+		}
 		return placeholder(true, "too-large")
 	}
 	res, err := svc.generate(ctx, a, h, bucket, mountID, ref, name, width, key)
 	if err != nil {
 		if errors.Is(err, errGalleryUndecodable) {
+			// Locally undecodable — same guard: a transient
+			// native failure must retry, not pin 文件可能已损坏
+			// for 24h over a network blip.
+			if !definitiveNoNative {
+				return placeholder(false, nativeReason)
+			}
 			return placeholder(true, "broken")
 		}
 		// Network/auth/rate-limit while downloading the
@@ -850,15 +874,24 @@ func (svc *galleryThumbService) readCache(bucket, key string) ([]byte, string, e
 }
 
 func (svc *galleryThumbService) writeCache(a *App, bucket, key string, data []byte) {
+	// Tombstone check through rename under bucketMu: a
+	// concurrent deleteBucket either runs wholly before
+	// (tombstone seen, nothing written) or wholly after
+	// (its RemoveAll takes this file too) — never between
+	// the check and the write, resurrecting the bucket.
+	svc.bucketMu.Lock()
 	if svc.bucketRemoved(bucket) {
+		svc.bucketMu.Unlock()
 		return // source removed mid-generation: do not resurrect
 	}
 	p := svc.cachePath(bucket, key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		svc.bucketMu.Unlock()
 		return
 	}
 	tmp := p + ".part"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		svc.bucketMu.Unlock()
 		return
 	}
 	var oldSize int64
@@ -868,6 +901,7 @@ func (svc *galleryThumbService) writeCache(a *App, bucket, key string, data []by
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)
+		svc.bucketMu.Unlock()
 		return
 	}
 	svc.mu.Lock()
@@ -877,6 +911,7 @@ func (svc *galleryThumbService) writeCache(a *App, bucket, key string, data []by
 	}
 	over := svc.totalBytes
 	svc.mu.Unlock()
+	svc.bucketMu.Unlock()
 	limitMB := galleryThumbDefaultLimitMB
 	if s, err := a.GetSettings(); err == nil && s.GalleryThumbCacheLimitMB > 0 {
 		limitMB = s.GalleryThumbCacheLimitMB
@@ -897,6 +932,11 @@ func (svc *galleryThumbService) trim(limitBytes int64) {
 	if !over {
 		return
 	}
+	// Walk + evict + account under bucketMu so a concurrent
+	// deleteBucket/writeCache cannot double-count the same
+	// bytes in the in-memory account.
+	svc.bucketMu.Lock()
+	defer svc.bucketMu.Unlock()
 	type f struct {
 		path string
 		size int64
@@ -947,6 +987,8 @@ func (svc *galleryThumbService) trim(limitBytes int64) {
 // deleteBucket removes one source's whole cache bucket
 // (source removed / drive deleted) and settles the account.
 func (svc *galleryThumbService) deleteBucket(bucket string) {
+	svc.bucketMu.Lock()
+	defer svc.bucketMu.Unlock()
 	svc.mu.Lock()
 	if svc.removedBuckets == nil {
 		svc.removedBuckets = map[string]bool{}
@@ -982,6 +1024,8 @@ func (svc *galleryThumbService) deleteBucket(bucket string) {
 // marker (file changed/deleted in a scan) at one width;
 // callers loop galleryThumbWidths.
 func (svc *galleryThumbService) deleteKey(bucket, key string) {
+	svc.bucketMu.Lock()
+	defer svc.bucketMu.Unlock()
 	p := svc.cachePath(bucket, key)
 	if fi, err := os.Stat(p); err == nil {
 		if os.Remove(p) == nil {
@@ -1026,12 +1070,25 @@ func (a *App) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error) {
 		}
 		if sourcesKnown && b.Name() != "_shared" {
 			if _, ok := names[b.Name()]; !ok {
-				// Orphan bucket (source removed while a
-				// thumbnail was in flight, or by an older
-				// build): delete it instead of listing a
-				// dead "已移除的来源" row in Settings forever.
-				svc.deleteBucket(b.Name())
-				continue
+				// The names snapshot predates the bucket
+				// walk: a source added in between (its first
+				// thumbnail already landed) is live, and
+				// deleteBucket would tombstone it for the
+				// process — its thumbs would never cache
+				// again. Re-check the source list right
+				// before pruning; only a bucket still
+				// unknown then is a true orphan (source
+				// removed while a thumbnail was in flight,
+				// or by an older build).
+				if rows, err := a.DB.ListGallerySources(); err == nil {
+					for _, r := range rows {
+						names[r.ID] = a.gallerySourceLabel(r)
+					}
+				}
+				if _, ok := names[b.Name()]; !ok {
+					svc.deleteBucket(b.Name())
+					continue
+				}
 			}
 		}
 		row := GalleryThumbCacheSource{SourceID: b.Name(), SourceName: names[b.Name()]}
@@ -1069,6 +1126,7 @@ func (a *App) ClearGalleryThumbCache() (*GalleryThumbCacheInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: 缩略图缓存目录不可用，请重试")
 	}
+	svc.bucketMu.Lock()
 	entries, _ := os.ReadDir(svc.dir)
 	for _, e := range entries {
 		_ = os.RemoveAll(filepath.Join(svc.dir, e.Name()))
@@ -1083,6 +1141,7 @@ func (a *App) ClearGalleryThumbCache() (*GalleryThumbCacheInfo, error) {
 	svc.totalBytes = 0
 	svc.fileCount = 0
 	svc.mu.Unlock()
+	svc.bucketMu.Unlock()
 	return a.GalleryThumbCacheInfo()
 }
 

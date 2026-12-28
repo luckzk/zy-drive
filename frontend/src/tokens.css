@@ -1743,7 +1743,8 @@ button.preview-tb-label:hover { color: #ffffff; }
   }
   .sidebar .drives-head,
   .sidebar .group-row,
-  .sidebar .agent-card {
+  .sidebar .agent-card,
+  .sidebar .sidebar-stale-note {
     display: none;
   }
   .sidebar .mount-card {

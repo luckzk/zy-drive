@@ -141,7 +141,11 @@ func TestResolveMenuBarImageHost(t *testing.T) {
 	od := &domain.Mount{ID: "mnt-od", DisplayName: "我的 OneDrive",
 		Caps: domain.Caps{SupportsImageHost: true}}
 	s3 := &domain.Mount{ID: "mnt-s3", DisplayName: "图床桶",
+		Provider: domain.ProviderS3, PublicDomain: "img.example.com",
 		Caps: domain.Caps{SupportsImageHost: true}}
+	s3NoDomain := &domain.Mount{ID: "mnt-s3nd", DisplayName: "没域名桶",
+		Provider: domain.ProviderS3,
+		Caps:     domain.Caps{SupportsImageHost: true}}
 	local := &domain.Mount{ID: "mnt-local", DisplayName: "本地盘"}
 	loaded := func(m *domain.Mount) menuMountEntry { return menuMountEntry{m, true} }
 	loading := func(m *domain.Mount) menuMountEntry { return menuMountEntry{m, false} }
@@ -182,6 +186,16 @@ func TestResolveMenuBarImageHost(t *testing.T) {
 			Settings{ImageHostMountID: "mnt-gone"},
 			[]menuMountEntry{loaded(od)}, "missing", "mnt-gone",
 			menuBarDefaultImageHostFolder, false},
+		{"never picked, s3 without domain skipped for usable",
+			Settings{}, []menuMountEntry{loaded(s3NoDomain), loaded(od)},
+			"default", "mnt-od", menuBarDefaultImageHostFolder, true},
+		{"never picked, only s3 without domain",
+			Settings{}, []menuMountEntry{loaded(s3NoDomain)},
+			"needs_domain", "mnt-s3nd", menuBarDefaultImageHostFolder, false},
+		{"picked s3 without domain",
+			Settings{ImageHostMountID: "mnt-s3nd"},
+			[]menuMountEntry{loaded(s3NoDomain), loaded(od)},
+			"needs_domain", "mnt-s3nd", menuBarDefaultImageHostFolder, false},
 		{"picked no longer supports",
 			Settings{ImageHostMountID: "mnt-local"},
 			[]menuMountEntry{loaded(local), loaded(od)}, "missing", "mnt-local",

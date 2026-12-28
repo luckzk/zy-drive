@@ -7,7 +7,7 @@
 // unreachable Agent shows its offline reason, never stale
 // data dressed as live. Notifications go through the
 // top-right Toast (onToast), errors inside a card stay there.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { AgentCard, AgentGitHubCheck, AgentSpeedTestResult, JobResponse, SystemInfo } from '../api/client'
 import { api, friendlyError } from '../api/client'
 import { IconAgentServer } from '../components/icons'
@@ -56,13 +56,17 @@ export default function AgentDashboardPage({
     jobsError: string
     loaded: boolean
   } | null>(null)
-  const [speed, setSpeed] = useState<AgentSpeedTestResult | null>(null)
-  const [speedBusy, setSpeedBusy] = useState(false)
+  // 结果与 busy 都按台标记：切台后别台的测速/检查/更新不能
+  // 串到当前台呈现，异步完成也只作用于发起台。busy 用 id
+  // 集合——A 在跑时切到 B，B 不显示忙、也能自己发起；切回
+  // A 仍如实显示 A 在忙。
+  const [speed, setSpeed] = useState<{ forId: string; result: AgentSpeedTestResult } | null>(null)
+  const [speedBusyIds, setSpeedBusyIds] = useState<ReadonlySet<string>>(new Set())
   const [updatePath, setUpdatePath] = useState('')
   const [updateVersion, setUpdateVersion] = useState('')
-  const [updateBusy, setUpdateBusy] = useState(false)
-  const [ghCheck, setGhCheck] = useState<AgentGitHubCheck | null>(null)
-  const [ghBusy, setGhBusy] = useState(false)
+  const [updateBusyIds, setUpdateBusyIds] = useState<ReadonlySet<string>>(new Set())
+  const [ghCheck, setGhCheck] = useState<{ forId: string; check: AgentGitHubCheck } | null>(null)
+  const [ghBusyIds, setGhBusyIds] = useState<ReadonlySet<string>>(new Set())
   const [confirmDeleteJob, setConfirmDeleteJob] = useState<string | null>(null)
   // 低频操作收进页签：任务 / 测速 / 更新 / 系统。
   const [tab, setTab] = useState<'jobs' | 'speed' | 'update' | 'system'>('jobs')
@@ -117,8 +121,8 @@ export default function AgentDashboardPage({
 
   useEffect(() => {
     if (!selectedId) return
-    setSpeed(null)
-    setGhCheck(null)
+    // speed/ghCheck 带 forId 标记、只渲染当前台的，切台不用
+    // 清（切回来还在）；busy 按台派生，切台自动不串。
     setConfirmDeleteJob(null)
     // Clear the previous Agent's detail up front: the panel
     // shows loading for THIS machine, not the last one's data.
@@ -135,42 +139,67 @@ export default function AgentDashboardPage({
   const jobs = mine?.jobs ?? []
   const jobsError = mine?.jobsError ?? ''
   const jobsLoaded = mine?.loaded ?? false
+  const speedBusy = !!selectedId && speedBusyIds.has(selectedId)
+  const ghBusy = !!selectedId && ghBusyIds.has(selectedId)
+  const updateBusy = !!selectedId && updateBusyIds.has(selectedId)
+  const speedResult = speed && speed.forId === selectedId ? speed.result : null
+  const ghResult = ghCheck && ghCheck.forId === selectedId ? ghCheck.check : null
+  const markBusy = (
+    setter: Dispatch<SetStateAction<ReadonlySet<string>>>,
+    id: string,
+    on: boolean,
+  ) =>
+    setter((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
 
   const jobAction = async (jobID: string, action: 'run' | 'stop' | 'delete', name: string) => {
     if (!selectedId) return
+    const forId = selectedId
+    const forName = selected?.agent?.name ?? 'Agent'
     try {
-      if (action === 'run') await api.agentJobRun(selectedId, jobID)
-      if (action === 'stop') await api.agentJobStop(selectedId, jobID)
-      if (action === 'delete') await api.agentJobDelete(selectedId, jobID)
+      if (action === 'run') await api.agentJobRun(forId, jobID)
+      if (action === 'stop') await api.agentJobStop(forId, jobID)
+      if (action === 'delete') await api.agentJobDelete(forId, jobID)
       onToast(
-        action === 'run' ? `任务「${name}」已在 Agent 上启动` : action === 'stop' ? `任务「${name}」已停止` : `任务「${name}」已从 Agent 删除`,
+        action === 'run'
+          ? `任务「${name}」已在「${forName}」上启动`
+          : action === 'stop'
+            ? `任务「${name}」已在「${forName}」上停止`
+            : `任务「${name}」已从「${forName}」删除`,
       )
-      setConfirmDeleteJob(null)
-      await loadDetail(selectedId)
+      if (selectedRef.current === forId) setConfirmDeleteJob(null)
+      await loadDetail(forId)
       await loadCards()
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${forName}」上任务「${name}」操作失败：${friendlyError(e)}`, 'error')
     }
   }
 
   const runSpeedTest = async () => {
     if (!selectedId || speedBusy) return
-    setSpeedBusy(true)
     const forId = selectedId
+    const forName = selected?.agent?.name ?? 'Agent'
+    markBusy(setSpeedBusyIds, forId, true)
     try {
       const r = await api.agentSpeedTest(forId)
-      if (selectedRef.current === forId) setSpeed(r)
+      setSpeed({ forId, result: r })
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${forName}」测速失败：${friendlyError(e)}`, 'error')
     } finally {
-      setSpeedBusy(false)
+      markBusy(setSpeedBusyIds, forId, false)
     }
   }
 
   const pickBinary = async () => {
+    const forId = selectedId
     try {
       const paths = await api.pickFiles()
-      if (paths.length > 0) setUpdatePath(paths[0])
+      // 选文件期间切了台：路径是给发起台选的，别填到别台。
+      if (paths.length > 0 && selectedRef.current === forId) setUpdatePath(paths[0])
     } catch (e) {
       onToast(friendlyError(e), 'error')
     }
@@ -182,73 +211,86 @@ export default function AgentDashboardPage({
       onToast('先选新版 Agent 二进制文件，并填它的版本号', 'error')
       return
     }
-    setUpdateBusy(true)
+    const forId = selectedId
+    const forName = selected?.agent?.name ?? 'Agent'
+    markBusy(setUpdateBusyIds, forId, true)
     try {
-      const resp = await api.agentUpdate(selectedId, updatePath.trim(), updateVersion.trim())
-      onToast(resp.message)
+      const resp = await api.agentUpdate(forId, updatePath.trim(), updateVersion.trim())
+      onToast(`「${forName}」：${resp.message}`)
       // 切换是进程 exec，几秒后版本才变；延迟刷新两轮。
       setTimeout(() => void loadCards(), 3000)
       setTimeout(() => {
         void loadCards()
-        if (selectedRef.current) void loadDetail(selectedRef.current)
+        void loadDetail(forId)
       }, 8000)
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${forName}」更新失败：${friendlyError(e)}`, 'error')
     } finally {
-      setUpdateBusy(false)
+      markBusy(setUpdateBusyIds, forId, false)
     }
   }
 
   const checkGitHub = async () => {
     if (!selectedId || ghBusy) return
-    setGhBusy(true)
     const forId = selectedId
+    const forName = selected?.agent?.name ?? 'Agent'
+    markBusy(setGhBusyIds, forId, true)
     try {
       const r = await api.agentCheckGitHubUpdate(forId)
-      if (selectedRef.current === forId) setGhCheck(r)
-      onToast(r.hasUpdate ? `GitHub 最新版 ${r.latestVersion}，可更新` : `已是 GitHub 最新版 ${r.latestVersion}`)
+      setGhCheck({ forId, check: r })
+      onToast(
+        r.hasUpdate
+          ? `「${forName}」：GitHub 最新版 ${r.latestVersion}，可更新`
+          : `「${forName}」已是 GitHub 最新版 ${r.latestVersion}`,
+      )
     } catch (e) {
-      setGhCheck(null)
-      onToast(friendlyError(e), 'error')
+      // 只清发起台自己的检查结果，别抹别台的。
+      setGhCheck((prev) => (prev?.forId === forId ? null : prev))
+      onToast(`「${forName}」检查 GitHub 更新失败：${friendlyError(e)}`, 'error')
     } finally {
-      setGhBusy(false)
+      markBusy(setGhBusyIds, forId, false)
     }
   }
 
   const updateFromGitHub = async () => {
     if (!selectedId || updateBusy) return
-    setUpdateBusy(true)
+    const forId = selectedId
+    const forName = selected?.agent?.name ?? 'Agent'
+    markBusy(setUpdateBusyIds, forId, true)
     try {
-      const resp = await api.agentUpdateFromGitHub(selectedId)
-      onToast(resp.message)
-      setGhCheck(null)
+      const resp = await api.agentUpdateFromGitHub(forId)
+      onToast(`「${forName}」：${resp.message}`)
+      // 更新完成只清发起台的检查结果，别抹别台的 ghCheck。
+      setGhCheck((prev) => (prev?.forId === forId ? null : prev))
       setTimeout(() => void loadCards(), 3000)
       setTimeout(() => {
         void loadCards()
-        if (selectedRef.current) void loadDetail(selectedRef.current)
+        void loadDetail(forId)
       }, 8000)
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${forName}」从 GitHub 更新失败：${friendlyError(e)}`, 'error')
     } finally {
-      setUpdateBusy(false)
+      markBusy(setUpdateBusyIds, forId, false)
     }
   }
 
   const doRollback = async () => {
     if (!selectedId || updateBusy) return
-    setUpdateBusy(true)
+    const forId = selectedId
+    const forName = selected?.agent?.name ?? 'Agent'
+    markBusy(setUpdateBusyIds, forId, true)
     try {
-      const resp = await api.agentRollback(selectedId)
-      onToast(resp.message)
+      const resp = await api.agentRollback(forId)
+      onToast(`「${forName}」：${resp.message}`)
       setTimeout(() => void loadCards(), 3000)
       setTimeout(() => {
         void loadCards()
-        if (selectedRef.current) void loadDetail(selectedRef.current)
+        void loadDetail(forId)
       }, 8000)
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${forName}」回滚失败：${friendlyError(e)}`, 'error')
     } finally {
-      setUpdateBusy(false)
+      markBusy(setUpdateBusyIds, forId, false)
     }
   }
 
@@ -442,8 +484,8 @@ export default function AgentDashboardPage({
                   {label}
                   {key === 'jobs' && jobs.length > 0 && <span className="agent-dash-tag">{jobs.length}</span>}
                   {key === 'update' && selectedOutdated && <span className="agent-dash-tag warn">有新版</span>}
-                  {key === 'speed' && speed?.internet && (
-                    <span className="agent-dash-tag">{speed.internet.mbps.toFixed(1)} Mbps</span>
+                  {key === 'speed' && speedResult?.internet && (
+                    <span className="agent-dash-tag">{speedResult.internet.mbps.toFixed(1)} Mbps</span>
                   )}
                 </button>
               ))}
@@ -528,54 +570,54 @@ export default function AgentDashboardPage({
                   >
                     {speedBusy ? '测速中…' : '开始测速'}
                   </button>
-                  {speed && (
+                  {speedResult && (
                     <div className="agent-dash-speed-grid">
                       <div className="agent-dash-speed">
                         <div className="agent-dash-metric-label">延迟</div>
                         <div className="agent-dash-speed-value">
-                          {speed.latencyMs}
+                          {speedResult.latencyMs}
                           <span className="agent-dash-metric-unit">ms</span>
                         </div>
                       </div>
                       <div className="agent-dash-speed">
                         <div className="agent-dash-metric-label">下行 Agent → 桌面</div>
                         <div className="agent-dash-speed-value">
-                          {speed.download ? (
+                          {speedResult.download ? (
                             <>
-                              {speed.download.mbps.toFixed(1)}
+                              {speedResult.download.mbps.toFixed(1)}
                               <span className="agent-dash-metric-unit">Mbps</span>
                             </>
                           ) : (
-                            <span className="agent-dash-speed-fail">失败：{speed.downloadError}</span>
+                            <span className="agent-dash-speed-fail">失败：{speedResult.downloadError}</span>
                           )}
                         </div>
                       </div>
                       <div className="agent-dash-speed">
                         <div className="agent-dash-metric-label">上行 桌面 → Agent</div>
                         <div className="agent-dash-speed-value">
-                          {speed.upload ? (
+                          {speedResult.upload ? (
                             <>
-                              {speed.upload.mbps.toFixed(1)}
+                              {speedResult.upload.mbps.toFixed(1)}
                               <span className="agent-dash-metric-unit">Mbps</span>
                             </>
                           ) : (
-                            <span className="agent-dash-speed-fail">失败：{speed.uploadError}</span>
+                            <span className="agent-dash-speed-fail">失败：{speedResult.uploadError}</span>
                           )}
                         </div>
                       </div>
                       <div className="agent-dash-speed hero">
                         <div className="agent-dash-metric-label">Agent 公网下行</div>
                         <div className="agent-dash-speed-value">
-                          {speed.internet ? (
+                          {speedResult.internet ? (
                             <>
-                              {speed.internet.mbps.toFixed(1)}
+                              {speedResult.internet.mbps.toFixed(1)}
                               <span className="agent-dash-metric-unit">Mbps</span>
                             </>
                           ) : (
-                            <span className="agent-dash-speed-fail">失败：{speed.internetError}</span>
+                            <span className="agent-dash-speed-fail">失败：{speedResult.internetError}</span>
                           )}
                         </div>
-                        {speed.internet?.source && <div className="muted">源 {speed.internet.source}</div>}
+                        {speedResult.internet?.source && <div className="muted">源 {speedResult.internet.source}</div>}
                       </div>
                     </div>
                   )}
@@ -601,15 +643,15 @@ export default function AgentDashboardPage({
                     <button className="btn agent-dash-action-btn" disabled={!selected.online || ghBusy} onClick={() => void checkGitHub()}>
                       {ghBusy ? '检查中…' : '检查 GitHub 最新版'}
                     </button>
-                    {ghCheck && (
+                    {ghResult && (
                       <span className="muted">
-                        GitHub 最新版 {ghCheck.latestVersion}
-                        {ghCheck.hasUpdate ? '，可更新' : '，已是最新'}
+                        GitHub 最新版 {ghResult.latestVersion}
+                        {ghResult.hasUpdate ? '，可更新' : '，已是最新'}
                       </span>
                     )}
-                    {ghCheck?.hasUpdate && (
+                    {ghResult?.hasUpdate && (
                       <button className="btn-primary agent-dash-action-btn" disabled={!selected.online || updateBusy} onClick={() => void updateFromGitHub()}>
-                        {updateBusy ? '下载更新中…' : `从 GitHub 更新到 ${ghCheck.latestVersion}`}
+                        {updateBusy ? '下载更新中…' : `从 GitHub 更新到 ${ghResult.latestVersion}`}
                       </button>
                     )}
                   </div>

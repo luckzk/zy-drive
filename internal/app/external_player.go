@@ -251,18 +251,23 @@ func (a *App) OpenInExternalPlayer(ctx context.Context, mountID, ref, dirRef, pl
 	// Range probe does not pay the whole cold-open cost.
 	go prewarmExternal(h, ref, st.Size)
 	target := streamURL
+	subTok := ""
 	if playerID == "infuse" {
-		target = a.infusePlayURL(ctx, mountID, ref, dirRef, st.Name, streamURL)
+		target, subTok = a.infusePlayURL(ctx, mountID, ref, dirRef, st.Name, streamURL)
 	}
 	launch := a.extPlayerLaunch
 	if launch == nil {
 		launch = launchExternalPlayer
 	}
 	if err := launch(playerID, target); err != nil {
-		// The player never got the link: revoke it instead of
-		// leaving a live stream token (and a phantom "external
+		// The player never got the link: revoke it (and the
+		// Infuse subtitle link beside it) instead of leaving
+		// live stream tokens (and a phantom "external
 		// playback" in the exit summary) behind.
 		a.previewProxy().revoke(streamTok)
+		if subTok != "" {
+			a.previewProxy().revoke(subTok)
+		}
 		// Never log target: it carries the stream token.
 		log.Printf("external-player: launch %s for mount=%s ref=%s: %v", playerID, mountID, logRef(mountID, ref), err)
 		return "", fmt.Errorf("app: 用 %s 打开失败，请确认它能正常打开后再试", playerName)
@@ -292,14 +297,16 @@ func (a *App) mintExternalURL(h MountHandle, ref, name string, size int64) (stri
 // filename, the same-stem sidecar subtitle (if any) as its own
 // external link, and the saved breakpoint position (if any).
 // Subtitle / position failures never block playback — they just
-// don't ride along.
-func (a *App) infusePlayURL(ctx context.Context, mountID, ref, dirRef, name, streamURL string) string {
+// don't ride along. The subtitle token rides back so a failed
+// launch can revoke it with the stream token.
+func (a *App) infusePlayURL(ctx context.Context, mountID, ref, dirRef, name, streamURL string) (string, string) {
 	var b strings.Builder
 	b.WriteString("infuse://x-callback-url/play?url=")
 	b.WriteString(url.QueryEscape(streamURL))
 	b.WriteString("&filename=")
 	b.WriteString(url.QueryEscape(name))
-	if subURL := a.infuseSubtitleURL(ctx, mountID, dirRef, name); subURL != "" {
+	subURL, subTok := a.infuseSubtitleURL(ctx, mountID, dirRef, name)
+	if subURL != "" {
 		b.WriteString("&sub=")
 		b.WriteString(url.QueryEscape(subURL))
 	}
@@ -309,18 +316,19 @@ func (a *App) infusePlayURL(ctx context.Context, mountID, ref, dirRef, name, str
 		b.WriteString("&position=")
 		b.WriteString(strconv.FormatInt(int64(info.Position), 10))
 	}
-	return b.String()
+	return b.String(), subTok
 }
 
 // infuseSubtitleURL finds the same-stem sidecar subtitle in the
 // containing directory (the built-in player's candidate rule,
 // player.SubtitleCandidates) and mints an external link for it.
-// "" means no subtitle rides along.
-func (a *App) infuseSubtitleURL(ctx context.Context, mountID, dirRef, videoName string) string {
+// "" means no subtitle rides along. The token is returned so
+// the caller can revoke it if the launch fails.
+func (a *App) infuseSubtitleURL(ctx context.Context, mountID, dirRef, videoName string) (string, string) {
 	nodes, err := a.Browse(ctx, mountID, dirRef)
 	if err != nil {
 		log.Printf("external-player: subtitle listing mount=%s: %v", mountID, err)
-		return ""
+		return "", ""
 	}
 	entries := make([]player.DirEntry, 0, len(nodes))
 	for _, n := range nodes {
@@ -328,7 +336,7 @@ func (a *App) infuseSubtitleURL(ctx context.Context, mountID, dirRef, videoName 
 	}
 	cands := player.SubtitleCandidates(videoName, entries)
 	if len(cands) == 0 {
-		return ""
+		return "", ""
 	}
 	// Prefer text subtitles Infuse renders best; listing order
 	// breaks ties within a rank.
@@ -348,13 +356,13 @@ func (a *App) infuseSubtitleURL(ctx context.Context, mountID, dirRef, videoName 
 	sub := cands[0]
 	h, ok := a.Mount(mountID)
 	if !ok || sub.Size <= 0 {
-		return ""
+		return "", ""
 	}
-	u, _, err := a.mintExternalURL(h, sub.Ref, sub.Name, sub.Size)
+	u, tok, err := a.mintExternalURL(h, sub.Ref, sub.Name, sub.Size)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return u
+	return u, tok
 }
 
 // prewarmExternal opens (and immediately closes) a 1-byte head

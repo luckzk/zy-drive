@@ -88,7 +88,7 @@ func (f *fakeImageHostProvider) EnsureImageHostExpiry(_ context.Context, prefix 
 func TestUploadImageHost(t *testing.T) {
 	p := newFakeImageHostProvider()
 	now := time.Date(2026, 12, 10, 16, 50, 0, 0, time.Local)
-	res, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "pasted-image.png", []byte("png-bytes"), 0, now)
+	res, err := uploadImageHost(context.Background(), "mnt-test", p, "ZyDrive图床", "pasted-image.png", []byte("png-bytes"), 0, now)
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestUploadImageHost(t *testing.T) {
 		t.Fatal("folder was not created")
 	}
 	// Same name again: timestamp suffix, never overwrite.
-	res2, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "pasted-image.png", []byte("other"), 0, now)
+	res2, err := uploadImageHost(context.Background(), "mnt-test", p, "ZyDrive图床", "pasted-image.png", []byte("other"), 0, now)
 	if err != nil {
 		t.Fatalf("second upload: %v", err)
 	}
@@ -110,11 +110,11 @@ func TestUploadImageHost(t *testing.T) {
 		t.Fatal("first file was overwritten")
 	}
 	// Non-image and empty are refused in plain language.
-	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.txt", []byte("x"), 0, now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), "mnt-test", p, "ZyDrive图床", "a.txt", []byte("x"), 0, now); err == nil ||
 		!strings.Contains(err.Error(), "只支持图片") {
 		t.Fatalf("txt err = %v", err)
 	}
-	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.png", nil, 0, now); err == nil {
+	if _, err := uploadImageHost(context.Background(), "mnt-test", p, "ZyDrive图床", "a.png", nil, 0, now); err == nil {
 		t.Fatal("empty image accepted")
 	}
 }
@@ -124,7 +124,7 @@ func TestUploadImageHostFolderChoice(t *testing.T) {
 	now := time.Date(2026, 12, 10, 16, 50, 0, 0, time.Local)
 	// A user-picked nested folder that does not exist yet is
 	// created with its parents; surrounding slashes are dropped.
-	res, err := uploadImageHost(context.Background(), p, "/照片/图床/", "a.png", []byte("x"), 0, now)
+	res, err := uploadImageHost(context.Background(), "mnt-test", p, "/照片/图床/", "a.png", []byte("x"), 0, now)
 	if err != nil {
 		t.Fatalf("nested upload: %v", err)
 	}
@@ -132,16 +132,16 @@ func TestUploadImageHostFolderChoice(t *testing.T) {
 		t.Fatalf("ref = %q dirs = %v", res.Ref, p.dirs)
 	}
 	// Root is a valid choice: bare date folder at the root.
-	res, err = uploadImageHost(context.Background(), p, "", "b.png", []byte("x"), 0, now)
+	res, err = uploadImageHost(context.Background(), "mnt-test", p, "", "b.png", []byte("x"), 0, now)
 	if err != nil || res.Ref != "2026-12-10/b.png" {
 		t.Fatalf("root upload: %v ref = %q", err, res.Ref)
 	}
 	// ".." and a file as the target are refused in plain language.
-	if _, err := uploadImageHost(context.Background(), p, "../elsewhere", "c.png", []byte("x"), 0, now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), "mnt-test", p, "../elsewhere", "c.png", []byte("x"), 0, now); err == nil ||
 		!strings.Contains(err.Error(), "重新选择文件夹") {
 		t.Fatalf("dotdot err = %v", err)
 	}
-	if _, err := uploadImageHost(context.Background(), p, "2026-12-10/b.png", "c.png", []byte("x"), 0, now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), "mnt-test", p, "2026-12-10/b.png", "c.png", []byte("x"), 0, now); err == nil ||
 		!strings.Contains(err.Error(), "不是文件夹") {
 		t.Fatalf("file-target err = %v", err)
 	}
@@ -239,7 +239,7 @@ func TestImageHostRecords(t *testing.T) {
 func TestUploadImageHostExpiry(t *testing.T) {
 	p := newFakeImageHostProvider()
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-	res, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.png", []byte("x"), 7, now)
+	res, err := uploadImageHost(context.Background(), "mnt-test", p, "ZyDrive图床", "a.png", []byte("x"), 7, now)
 	if err != nil {
 		t.Fatalf("expiry upload: %v", err)
 	}
@@ -251,14 +251,14 @@ func TestUploadImageHostExpiry(t *testing.T) {
 		t.Fatalf("expiryCalls = %v", p.expiryCalls)
 	}
 	// Bad lifetime refused.
-	if _, err := uploadImageHost(context.Background(), p, "ZyDrive图床", "a.png", []byte("x"), 3, now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), "mnt-test", p, "ZyDrive图床", "a.png", []byte("x"), 3, now); err == nil ||
 		!strings.Contains(err.Error(), "有效期只能选") {
 		t.Fatalf("bad days err = %v", err)
 	}
 	// Permission failure: nothing uploaded, Admin explained.
 	p2 := newFakeImageHostProvider()
 	p2.expiryErr = fmt.Errorf("%w: AccessDenied", storage.ErrImageHostExpiryPermission)
-	if _, err := uploadImageHost(context.Background(), p2, "ZyDrive图床", "a.png", []byte("x"), 1, now); err == nil ||
+	if _, err := uploadImageHost(context.Background(), "mnt-test", p2, "ZyDrive图床", "a.png", []byte("x"), 1, now); err == nil ||
 		!strings.Contains(err.Error(), "Admin") {
 		t.Fatalf("permission err = %v", err)
 	}
@@ -302,8 +302,14 @@ func TestImageHostUploadPrechecks(t *testing.T) {
 func TestClaimImageHostRefConcurrentSameName(t *testing.T) {
 	p := newFakeImageHostProvider()
 	now := time.Date(2026, 12, 28, 11, 0, 0, 0, time.Local)
-	ref1, release1 := claimImageHostRef(context.Background(), p, "图床", "截图.png", now)
-	ref2, release2 := claimImageHostRef(context.Background(), p, "图床", "截图.png", now)
+	ref1, release1, err := claimImageHostRef(context.Background(), "mnt-test", p, "图床", "截图.png", now)
+	if err != nil {
+		t.Fatalf("claim 1: %v", err)
+	}
+	ref2, release2, err := claimImageHostRef(context.Background(), "mnt-test", p, "图床", "截图.png", now)
+	if err != nil {
+		t.Fatalf("claim 2: %v", err)
+	}
 	if ref1 == ref2 {
 		t.Fatalf("concurrent same-name claims both got %q", ref1)
 	}
@@ -312,7 +318,10 @@ func TestClaimImageHostRefConcurrentSameName(t *testing.T) {
 	}
 	release2()
 	release1()
-	ref3, release3 := claimImageHostRef(context.Background(), p, "图床", "截图.png", now)
+	ref3, release3, err := claimImageHostRef(context.Background(), "mnt-test", p, "图床", "截图.png", now)
+	if err != nil {
+		t.Fatalf("claim 3: %v", err)
+	}
 	defer release3()
 	if ref3 != ref1 {
 		t.Fatalf("claim after release = %q, want plain name %q again", ref3, ref1)
