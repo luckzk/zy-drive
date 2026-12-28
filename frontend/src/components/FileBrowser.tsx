@@ -35,6 +35,13 @@ import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems, type OpenWithMenuApp } from '../lib/contextMenu'
 import { validateName } from '../lib/nameRules'
 import { isVaultMountId } from '../lib/vault'
+import {
+  loadFirstScreenCache,
+  makeCachedListing,
+  saveFirstScreenCache,
+  staleLabel,
+  type CachedListing,
+} from '../lib/firstScreenCache'
 import UploadTargetDialog from './UploadTargetDialog'
 import GPGDecryptDialog from './GPGDecryptDialog'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
@@ -47,6 +54,7 @@ export type { SearchTarget } from './file-browser/utils'
 
 export default function FileBrowser({
   mount,
+  mountPending,
   mounts,
   onToast,
   onOpenMpvGuide,
@@ -59,6 +67,9 @@ export default function FileBrowser({
   onMountsChanged,
 }: {
   mount: Mount
+  // 首屏缓存：这个盘还没被本次刷新确认（后台还在建）。确认
+  // 的瞬间若缓存列表刷新失败过，自动重试一次。
+  mountPending?: boolean
   mounts: Mount[]
   onToast?: ToastFn
   // v0.61.0 (Phase 3): mpv 未安装时，播放入口的 Toast 带“查看
@@ -129,9 +140,36 @@ export default function FileBrowser({
     )
     return cands.length === 1 ? cands[0] : undefined
   }
-  const [crumbs, setCrumbs] = useState<Crumb[]>([])
-  const [nodes, setNodes] = useState<Node[]>([])
-  const [loading, setLoading] = useState(true)
+  // 首屏缓存：上次打开的盘+文件夹列表先渲染（stale-while-
+  // revalidate），后台 browse 原地纠正；失败保留缓存列表并
+  // 标注，不清空、不闪骨架。保险库绝不进缓存（明文文件名
+  // 不能落 localStorage），搜索定位进来时也不用缓存盖住目
+  // 标目录。组件按 mount.id keyed，切盘即重挂、重新取种子。
+  const seededListingRef = useRef<CachedListing | null | undefined>(undefined)
+  if (seededListingRef.current === undefined) {
+    const listing = isVaultMountId(mount.id) || navigateTarget?.mountId === mount.id
+      ? null
+      : (loadFirstScreenCache()?.listing ?? null)
+    seededListingRef.current = listing && listing.mountId === mount.id ? listing : null
+  }
+  const seededListing = seededListingRef.current
+  const [crumbs, setCrumbs] = useState<Crumb[]>(() => seededListing?.crumbs ?? [])
+  const [nodes, setNodes] = useState<Node[]>(() => seededListing?.nodes ?? [])
+  const [loading, setLoading] = useState(() => !seededListing)
+  // 当前显示的列表是不是缓存的旧列表：savedAt 标注时间，
+  // failed 表示这次刷新没成功（断网/盘还没建好）。
+  const [listingStale, setListingStale] = useState<{ savedAt: number; failed: boolean } | null>(() =>
+    seededListing ? { savedAt: seededListing.savedAt, failed: false } : null,
+  )
+  // nodes 现在属于哪个目录（mount+ref）：load 失败时只有同
+  // 目录的旧列表才保留，换目录失败仍是原来的错误框。
+  const nodesKeyRef = useRef<string | null>(
+    seededListing ? `${mount.id}\n${seededListing.ref}` : null,
+  )
+  const crumbsRef = useRef<Crumb[]>(crumbs)
+  useEffect(() => {
+    crumbsRef.current = crumbs
+  }, [crumbs])
   // v0.54.0: 手动刷新是 quiet 的（不置 loading、不闪骨架），
   // 刷新按钮自己的转圈用这个状态，不再复用 loading。
   const [refreshing, setRefreshing] = useState(false)
@@ -156,7 +194,7 @@ export default function FileBrowser({
   // the crumbs then); restoreDoneRef is the same gate for the
   // background-refresh event handler, which must not subscribe
   // to restoreDone state itself.
-  const [restoreDone, setRestoreDone] = useState(false)
+  const [restoreDone, setRestoreDone] = useState(() => !!seededListing)
   const restoredMountRef = useRef<string | null>(null)
   const restoreDoneRef = useRef(false)
   // loadQuiet 读 selected 时用的镜像 ref：loadQuiet 是
@@ -1121,15 +1159,29 @@ export default function FileBrowser({
   // 先发起的晚到结果直接丢弃，不会把旧目录的列表盖到新目录上。
   const load = useCallback(async (quiet = false) => {
     const epoch = ++loadQuietEpochRef.current
-    if (!quiet) setLoading(true)
+    const key = `${mount.id}\n${ref}`
+    // 同目录已有列表在屏（首屏缓存种子或上次加载）：这次刷
+    // 新一律 quiet——不闪骨架，失败保留旧列表只标注过期。
+    const hasShownListing = nodesKeyRef.current === key
+    const effectiveQuiet = quiet || hasShownListing
+    if (!effectiveQuiet) {
+      setLoading(true)
+      setListingStale(null)
+    }
     setError(null)
     try {
       const fresh = await api.browse(mount.id, ref)
       if (epoch !== loadQuietEpochRef.current) return
+      nodesKeyRef.current = key
       setNodes(fresh)
+      setListingStale(null)
+      if (!isVaultMountId(mount.id)) {
+        saveFirstScreenCache({
+          listing: makeCachedListing(mount.id, ref, crumbsRef.current, fresh, Date.now()),
+        })
+      }
     } catch (e) {
       if (epoch !== loadQuietEpochRef.current) return
-      setNodes([])
       // v0.43.0: the remembered directory may have vanished
       // between restore and this load — re-validate; if the
       // backend now says the directory is gone, fall back to
@@ -1139,19 +1191,31 @@ export default function FileBrowser({
         try {
           const st = await api.getBrowseState(mount.id)
           if (!st || !st.ref) {
+            nodesKeyRef.current = null
             setCrumbs([])
             setError(null)
+            setListingStale(null)
             return
           }
         } catch {
           // Re-validation itself failed: keep the error.
         }
       }
+      if (hasShownListing) {
+        // 刷新失败（断网、盘还没建好、授权过期）：旧列表留
+        // 在屏上，标注上次更新时间；盘确认建好后
+        // mountPending 变化会触发自动重试（见下方 effect）。
+        setListingStale((prev) => ({ savedAt: prev?.savedAt ?? Date.now(), failed: true }))
+        setError(null)
+        return
+      }
+      nodesKeyRef.current = null
+      setNodes([])
       setError(friendlyError(e))
     } finally {
-      if (!quiet) setLoading(false)
+      if (!effectiveQuiet) setLoading(false)
     }
-  }, [mount.id, ref])
+  }, [mount.id, mount.rootRef, ref])
 
   // v0.43.0: remember the browse position on every navigation
   // (entering a directory, going up, crumbs, sidebar picks —
@@ -1190,8 +1254,15 @@ export default function FileBrowser({
     try {
       const fresh = await api.browseCached(mount.id, ref)
       if (epoch !== loadQuietEpochRef.current) return
+      nodesKeyRef.current = `${mount.id}\n${ref}`
       setNodes(fresh)
       setError(null)
+      setListingStale(null)
+      if (!isVaultMountId(mount.id)) {
+        saveFirstScreenCache({
+          listing: makeCachedListing(mount.id, ref, crumbsRef.current, fresh, Date.now()),
+        })
+      }
       // Inspector 跟随刷新（用户 2026-11-29 定：直接刷新，不暂
       // 缓）：选中文件还在新列表里 → 就地换成新 Node（名字、
       // 大小、修改时间、分享状态等以新数据为准）；不在了（删
@@ -1311,8 +1382,18 @@ export default function FileBrowser({
     }
   }, [mount.id, load])
 
-  // Reset navigation when switching mounts.
+  // Reset navigation when switching mounts. 首屏缓存种子在
+  // 第一次挂载时已经把 crumbs/nodes 放好，reset 不能把它们
+  // 清掉（组件按 mount.id keyed，切盘是新挂载、种子重取，
+  // 这里只跳过种子那一次）。
+  const seededResetSkippedRef = useRef(false)
   useEffect(() => {
+    if (seededListing && !seededResetSkippedRef.current) {
+      seededResetSkippedRef.current = true
+      return
+    }
+    nodesKeyRef.current = null
+    setListingStale(null)
     setCrumbs([])
     setSelected(null)
     setPendingSelectRef(null)
@@ -1347,10 +1428,21 @@ export default function FileBrowser({
         const st = await api.getBrowseState(mount.id)
         if (cancelled) return
         if (st && st.ref) {
-          setCrumbs(buildCrumbs(mount.provider, st.ref, st.path))
+          // 与缓存种子目录一致就不动 crumbs（列表已在屏，
+          // load 正在后台纠正）；不一致以核心记录为准。
+          if (!seededListing || seededListing.ref !== st.ref) {
+            setCrumbs(buildCrumbs(mount.provider, st.ref, st.path))
+          }
+        } else if (seededListing && seededListing.crumbs.length > 0) {
+          // 核心说这个盘现在开根目录（记住的目录已没了）：
+          // 缓存的子目录列表作废，回根目录重新加载。
+          nodesKeyRef.current = null
+          setListingStale(null)
+          setCrumbs([])
         }
       } catch {
-        // No stored state / no backend: open at the root.
+        // No stored state / no backend: keep the cached listing
+        // if there is one, else open at the root.
       }
       if (cancelled) return
       restoredMountRef.current = mount.id
@@ -1431,6 +1523,18 @@ export default function FileBrowser({
     if (!restoreDone) return
     void load()
   }, [load, restoreDone])
+
+  // 首屏缓存列表刷新失败时（盘还没建好 browse 就报错），等
+  // 这个盘被刷新确认（mountPending 变 false）后自动重试一
+  // 次，不用用户手动刷新。状态没变不重试，避免失败循环。
+  const prevMountPendingRef = useRef(mountPending ?? false)
+  useEffect(() => {
+    const wasPending = prevMountPendingRef.current
+    prevMountPendingRef.current = mountPending ?? false
+    if (wasPending && !mountPending && listingStale?.failed) {
+      void load(true)
+    }
+  }, [mountPending, listingStale, load])
 
   // Background-refresh events (v0.22.0): Go forwards the EventBus
   // over the single "zydrive:app-event" mygo event
@@ -1785,6 +1889,24 @@ export default function FileBrowser({
         <ContinueWatching items={watchItems} onPlay={(item) => void handleWatchPlay(item)} />
         {playerStarting && <PlayerStartingPill />}
 
+        {listingStale && !error && (
+          <div
+            className="muted"
+            role="status"
+            style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '4px 0 8px' }}
+          >
+            <span>
+              {listingStale.failed
+                ? `刷新失败，先显示上次的列表（${staleLabel(listingStale.savedAt) || '时间未知'}）`
+                : `正在更新… ${staleLabel(listingStale.savedAt)}`}
+            </span>
+            {listingStale.failed && (
+              <button className="btn btn-sm" style={{ width: 'fit-content' }} onClick={() => void load(true)}>
+                重试
+              </button>
+            )}
+          </div>
+        )}
         {error ? (
           <div className="error-box">
             {error}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
@@ -40,13 +41,37 @@ import (
 
 const quotaProbeTimeout = 15 * time.Second
 
+// quotaProbeConcurrency bounds parallel quota probes. The batch
+// used to probe serially, so one slow mount (15s timeout) delayed
+// every later mount's capacity line — at startup that made the
+// sidebar cards fill in one by one. Four at a time, same-account
+// mounts serialised (a quota probe can refresh the shared token;
+// two concurrent refreshes of one account can rotate each other
+// out), results still in ListMounts order.
+const quotaProbeConcurrency = 4
+
 // MountQuotas returns one MountQuota per mount, in ListMounts order.
 func (a *App) MountQuotas(ctx context.Context) []*domain.MountQuota {
 	mounts := a.ListMounts()
-	out := make([]*domain.MountQuota, 0, len(mounts))
-	for _, m := range mounts {
-		out = append(out, a.mountQuota(ctx, m))
+	out := make([]*domain.MountQuota, len(mounts))
+	var accountLocks sync.Map // accountID -> *sync.Mutex
+	sem := make(chan struct{}, quotaProbeConcurrency)
+	var wg sync.WaitGroup
+	for i, m := range mounts {
+		wg.Add(1)
+		go func(i int, m *domain.Mount) {
+			defer wg.Done()
+			if m.AccountID != "" {
+				mu, _ := accountLocks.LoadOrStore(m.AccountID, &sync.Mutex{})
+				mu.(*sync.Mutex).Lock()
+				defer mu.(*sync.Mutex).Unlock()
+			}
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			out[i] = a.mountQuota(ctx, m)
+		}(i, m)
 	}
+	wg.Wait()
 	return out
 }
 

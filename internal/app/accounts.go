@@ -937,10 +937,14 @@ func (a *App) MountSummaries() []*domain.MountSummary {
 	out := make([]*domain.MountSummary, 0, len(persisted))
 	for _, pm := range persisted {
 		out = append(out, &domain.MountSummary{
-			ID:          pm.Mount.ID,
-			DisplayName: pm.Mount.DisplayName,
-			Group:       pm.Mount.Group,
-			SortOrder:   pm.Mount.SortOrder,
+			ID:             pm.Mount.ID,
+			DisplayName:    pm.Mount.DisplayName,
+			Provider:       pm.Mount.Provider,
+			Group:          pm.Mount.Group,
+			SortOrder:      pm.Mount.SortOrder,
+			WorkspaceLabel: workspaceLabelFromConfig(pm.Mount.Provider, pm.Config),
+			EndpointHost:   endpointHost(pm.Config["endpoint"]),
+			Verified:       pm.Mount.Verified,
 		})
 	}
 	return out

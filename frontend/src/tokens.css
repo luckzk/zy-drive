@@ -636,6 +636,16 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    on the title attribute (Sidebar sets it). */
 .mount-card .mount-name { font-size: 14px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mount-card .mount-meta { font-size: 12px; color: var(--ink-secondary); margin-top: 2px; }
+/* 首屏缓存：卡片已按缓存渲染、后台还没确认时的轻量标记——
+   小转圈 + 「更新中」，整卡不骨架、不闪烁。 */
+.mount-updating { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; color: var(--ink-secondary); }
+.mount-updating::before {
+  content: ''; width: 10px; height: 10px; border-radius: 50%;
+  border: 2px solid var(--border); border-top-color: var(--brand);
+  animation: spin 0.8s linear infinite;
+}
+/* 配额还没到时占住配额行高度，数字到了卡片不跳高。 */
+.quota-placeholder { height: 27px; }
 
 /* ---- 长按拖拽排序（v0.11.0，重写 v0.10.0 的换组拖拽） ----
    拖拽模型：原卡片留在原位占位（.drag-source，visibility:

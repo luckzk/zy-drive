@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -565,5 +566,69 @@ func TestProxyListPersistsAcrossRestart(t *testing.T) {
 	got := a2.ListProxies()
 	if len(got) != 1 || got[0].ID != entry.ID || got[0].Addr != "socks5://127.0.0.1:1080" {
 		t.Fatalf("proxy list after restart: %+v", got)
+	}
+}
+
+// First-screen cache batch: mounts build in parallel (bounded), so
+// one mount's slow network login no longer makes every later mount
+// wait behind it in the sidebar. Four mounts whose factories each
+// sleep 300ms must finish well under the 1.2s a serial loop needs,
+// and at least two builds must actually overlap.
+func TestLoadMountsBuildsInParallel(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int32
+	reg := storage.NewRegistry()
+	reg.Register(domain.ProviderDropbox, func(storage.Config) (storage.Provider, error) {
+		n := inFlight.Add(1)
+		for {
+			old := maxInFlight.Load()
+			if n <= old || maxInFlight.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+		inFlight.Add(-1)
+		return stubProvider{}, nil
+	})
+	a := newTestAppWithRegistry(t, reg)
+	for _, id := range []string{"mnt-1", "mnt-2", "mnt-3", "mnt-4"} {
+		saveTestMountRow(t, a, id, domain.ProviderDropbox)
+	}
+	start := time.Now()
+	if err := a.LoadMounts(); err != nil {
+		t.Fatalf("LoadMounts: %v", err)
+	}
+	if took := time.Since(start); took > 900*time.Millisecond {
+		t.Fatalf("LoadMounts of 4x300ms builds took %s, want parallel (<900ms, serial would be ~1.2s)", took)
+	}
+	if got := maxInFlight.Load(); got < 2 {
+		t.Fatalf("max concurrent builds = %d, want >= 2", got)
+	}
+	if got := a.ListMounts(); len(got) != 4 {
+		t.Fatalf("ListMounts after parallel load: %d mounts, want 4", len(got))
+	}
+}
+
+// First-screen cache batch: summaries carry provider + display
+// labels so the sidebar can render a real card (icon, name,
+// provider line) for a mount that has not finished building,
+// instead of a blank skeleton.
+func TestMountSummariesCarryProviderAndLabels(t *testing.T) {
+	reg := storage.NewRegistry()
+	a := newTestAppWithRegistry(t, reg)
+	now := time.Now().UTC()
+	if err := a.DB.SaveMount(&domain.Mount{
+		ID: "mnt-s3", DisplayName: "R2 盘", Provider: domain.ProviderS3,
+		AccountID: secretIDFor("mnt-s3"), Status: domain.MountOK, Verified: true,
+		CreatedAt: now, UpdatedAt: now,
+	}, map[string]string{"endpoint": "https://acct.r2.cloudflarestorage.com"}); err != nil {
+		t.Fatalf("SaveMount: %v", err)
+	}
+	got := a.MountSummaries()
+	if len(got) != 1 {
+		t.Fatalf("MountSummaries: %d, want 1", len(got))
+	}
+	s := got[0]
+	if s.Provider != domain.ProviderS3 || s.EndpointHost != "acct.r2.cloudflarestorage.com" || !s.Verified {
+		t.Fatalf("summary = %+v, want provider s3, endpoint host and verified", s)
 	}
 }

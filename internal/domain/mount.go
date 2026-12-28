@@ -203,16 +203,24 @@ type Mount struct {
 }
 
 // MountSummary is the lightweight shape of a saved mount (v0.40.0):
-// just enough for the sidebar to render loading skeletons grouped
-// like the real cards — id, name, group, sort order. No provider
-// construction, no network: it comes straight from the mounts
-// table, so it is available the moment the window opens, before
-// any mount has finished loading.
+// just enough for the sidebar to render a real-looking card grouped
+// like the loaded ones — id, name, provider (icon + label), group,
+// sort order, plus the display-only workspace/endpoint labels and
+// the verified flag the card shows. No provider construction, no
+// network: it comes straight from the mounts table and its
+// non-secret config map, so it is available the moment the window
+// opens, before any mount has finished loading. The card it feeds
+// is marked "loading" until the real mount arrives; it never
+// carries credentials or a status claim.
 type MountSummary struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"displayName"`
-	Group       string `json:"group"`
-	SortOrder   int    `json:"sortOrder"`
+	ID             string       `json:"id"`
+	DisplayName    string       `json:"displayName"`
+	Provider       ProviderKind `json:"provider"`
+	Group          string       `json:"group"`
+	SortOrder      int          `json:"sortOrder"`
+	WorkspaceLabel string       `json:"workspaceLabel,omitempty"`
+	EndpointHost   string       `json:"endpointHost,omitempty"`
+	Verified       bool         `json:"verified"`
 }
 
 // MountQuota is one mount's storage usage as returned by the batch

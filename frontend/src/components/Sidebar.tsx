@@ -46,6 +46,8 @@ export default function Sidebar({
   // failure): then no skeletons, today's behaviour. Only used
   // while mountsLoading is true and no mountFilter is set.
   mountSummaries,
+  pendingMountIds,
+  staleNote,
   agentStatus,
   onGroupsChanged,
   onAddMount,
@@ -85,6 +87,13 @@ export default function Sidebar({
   activeMountId: string | null
   onSelectMount: (m: Mount) => void
   mountSummaries?: MountSummary[] | null
+  // 首屏缓存：还没被本次刷新确认的盘 id。卡片照常渲染（名
+  // 称/图标/配额都在），只在 meta 行加轻量「更新中」标记，
+  // 不整卡骨架；确认后标记消失，变化原地发生。
+  pendingMountIds?: string[]
+  // 缓存过期标注（「正在更新… 上次更新 09:41」/刷新失败），
+  // 一行弱提示，不占卡片位置。null = 不显示。
+  staleNote?: string | null
   agentStatus: AgentStatus | null
   onGroupsChanged: () => void
   onAddMount: () => void
@@ -683,6 +692,7 @@ export default function Sidebar({
   // group whose mounts haven't arrived yet still shows its
   // header + skeletons instead of vanishing until loaded.
   const showSkeletons = mountsLoading === true && !mountFilter && mountSummaries !== null && mountSummaries !== undefined
+  const pendingIds = new Set(pendingMountIds ?? [])
   const groupsInUse = Array.from(new Set([
     ...visibleMounts.map((m) => m.group ?? ''),
     ...(showSkeletons ? (mountSummaries ?? []).map((s) => s.group ?? '') : []),
@@ -837,21 +847,26 @@ export default function Sidebar({
           </div>
         )}
       </div>
+      {staleNote && (
+        <p className="muted" style={{ fontSize: 12, margin: '2px 4px 6px' }} role="status">
+          {staleNote}
+        </p>
+      )}
       {error && <div className="error-box">{error}</div>}
-      {loading ? (
+      {loading && mounts.length === 0 && !(mountSummaries && mountSummaries.length > 0) ? (
         <div style={{ display: 'grid', gap: 8, padding: '4px 0' }}>
           {[0, 1, 2].map((i) => (
-            <Skeleton key={i} height={56} radius={12} />
+            <Skeleton key={i} height={82} radius={12} />
           ))}
         </div>
-      ) : mounts.length === 0 ? (
+      ) : mounts.length === 0 && !(showSkeletons && (mountSummaries?.length ?? 0) > 0) ? (
         <div style={{ padding: '4px 4px 8px' }}>
           {mountsLoading ? (
             // v0.52.0: 加载中只留骨架，不写“正在加载网盘…”文字
             // （与设置页“加载态只用骨架”的规范一致）。
             <div style={{ display: 'grid', gap: 8, padding: '4px 0' }} aria-label="正在加载网盘">
               {[0, 1, 2].map((i) => (
-                <Skeleton key={i} height={56} radius={12} />
+                <Skeleton key={i} height={82} radius={12} />
               ))}
             </div>
           ) : (
@@ -875,7 +890,7 @@ export default function Sidebar({
           新建分组输入框都要等加载完成再渲染——之前分组列表
           在三元表达式之外无条件渲染，网盘先出来了、骨架还在
           上面转。 */}
-      {!loading && orderedGroups.map((g) => {
+      {(!loading || mounts.length > 0 || (mountSummaries?.length ?? 0) > 0) && orderedGroups.map((g) => {
         const members = mountsOf(g)
         // v0.40.0: display rows — real cards + skeletons for
         // mounts that haven't arrived yet (see skeletonRows).
@@ -1001,29 +1016,43 @@ export default function Sidebar({
               </div>
             )}
             {/* v0.53.0：空分组的提示行（折叠时不显示）。 */}
-            {!collapsed && members.length === 0 && (
+            {!collapsed && rows.length === 0 && (
               <p className="group-empty-note">空分组，把盘拖到这里</p>
             )}
             {!collapsed &&
               rows.map((row, mi) => {
-              // v0.40.0: a row whose mount hasn't loaded yet is a
-              // skeleton shaped like the card; once loaded it is
-              // the real card. A failed mount IS in `mounts` (with
-              // an error status), so it renders its failure card
-              // here, never a skeleton.
+              // 还没建完的盘也渲染真实卡片：摘要（SQLite 直
+              // 读）带名称/厂商/工作区，配额用首屏缓存的数
+              // 字，只加一个「加载中」小标记——不再是空白骨
+              // 架。建完后同一位置换成真实卡片，高度一致不
+              // 跳动。加载失败的盘在 mounts 里（带错误状态），
+              // 走下面真实卡片的失败行。
               if (!('mount' in row)) {
                 const s = row.summary
                 return (
-                  <div key={`sk-${s.id}`} className="mount-card" aria-hidden style={{ cursor: 'default' }}>
-                    <Skeleton width={32} height={32} radius={8} />
-                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, display: 'grid', gap: 6, paddingRight: 28 }}>
-                      <Skeleton width="55%" height={14} radius={4} />
-                      <Skeleton width="38%" height={12} radius={4} />
+                  <div key={`sk-${s.id}`} className="mount-card" style={{ cursor: 'default' }} aria-label={`${s.displayName} 加载中`}>
+                    <BrandLogo provider={s.provider} endpointHost={s.endpointHost} />
+                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
+                      <div className="mount-name" title={s.displayName}>
+                        {s.displayName}
+                      </div>
+                      <div className="mount-meta">
+                        {providerLabel(s.provider)}
+                        {s.workspaceLabel ? ` · ${s.workspaceLabel}` : ''}
+                        {!s.verified && (
+                          <span className="badge badge-amber" style={{ marginLeft: 6 }}>
+                            未验证
+                          </span>
+                        )}
+                        <span className="mount-updating">加载中</span>
+                      </div>
+                      {quotas?.[s.id] ? <QuotaBar quota={quotas[s.id]} compact /> : <div className="quota-placeholder" aria-hidden />}
                     </div>
                   </div>
                 )
               }
               const m = row.mount
+              const isPending = pendingIds.has(m.id)
               const st = mountStatusLabel(m.status, m.provider)
               // 主页卡片不写挂载状态词。st 只剩授权/离线/出错这类
               // 异常提示（ok 时为空），照常保留；v0.52.0：未验
@@ -1035,7 +1064,7 @@ export default function Sidebar({
                     data-mount-id={m.id}
                     className={`mount-card stagger-item${m.id === activeMountId ? ' active' : ''}${pressMountId === m.id ? ' pressing' : ''}`}
                     style={staggerStyle(mi)}
-                    title="长按拖动可排序 / 换组"
+                    title={isPending ? '正在更新这个网盘的状态…' : '长按拖动可排序 / 换组'}
                     onClick={() => {
                       if (suppressClickRef.current) {
                         suppressClickRef.current = false
@@ -1048,10 +1077,11 @@ export default function Sidebar({
                     // 长按拖拽期间仍不弹浏览器原生菜单。
                     onContextMenu={(e) => {
                       e.preventDefault()
+                      if (isPending) return
                       if (pressMountId === m.id) return
                       setMenuMount({ mount: m, x: e.clientX, y: e.clientY })
                     }}
-                    onPointerDown={onMountPointerDown(m)}
+                    onPointerDown={isPending ? undefined : onMountPointerDown(m)}
                   >
                     <BrandLogo provider={m.provider} endpointHost={m.endpointHost} />
                     <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
@@ -1067,6 +1097,7 @@ export default function Sidebar({
                             未验证
                           </span>
                         )}
+                        {isPending && <span className="mount-updating">更新中</span>}
                       </div>
                       {m.loadError && (
                         <div
@@ -1076,13 +1107,14 @@ export default function Sidebar({
                           加载失败：{m.loadError}
                         </div>
                       )}
-                      <QuotaBar quota={quotas?.[m.id]} compact />
+                      {quotas?.[m.id] ? <QuotaBar quota={quotas[m.id]} compact /> : <div className="quota-placeholder" aria-hidden />}
                     </div>
                     {/* v0.26.0 右端操作列（tokens.css
                         .mount-side-actions）：挂载开关已搬去
                         设置 → 挂载专页，这里只剩刷新容量 + 移除
                         （悬停才出现）。点按不选中卡片、不触发
                         长按拖拽。 */}
+                    {!isPending && (
                     <div className="mount-side-actions" onPointerDown={(e) => e.stopPropagation()}>
                       {/* v0.72.18：改名给可见入口（悬停铅笔），
                           不再只有右键菜单——家庭云挂载同款。 */}
@@ -1123,6 +1155,7 @@ export default function Sidebar({
                         <IconTrash />
                       </button>
                     </div>
+                    )}
                   </div>
                   {removingMount === m.id && (
                     <div className="card" style={{ padding: 12, margin: '4px 0 8px 12px' }}>
@@ -1559,7 +1592,7 @@ function RenameMountDialog({
             ))}
           </datalist>
         </div>
-        {error && <div className="error-box">{error}</div>}
+      {error && <div className="error-box">{error}</div>}
         <div className="dialog-actions">
           <button className="btn" disabled={busy} onClick={requestClose}>
             取消
@@ -1622,7 +1655,7 @@ function NewGroupDialog({
             }}
           />
         </div>
-        {error && <div className="error-box">{error}</div>}
+      {error && <div className="error-box">{error}</div>}
         <div className="dialog-actions">
           <button className="btn" onClick={requestClose}>
             取消

@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
@@ -40,6 +41,18 @@ var (
 	mountLoadTimeoutTotal    = 120 * time.Second
 )
 
+// mountLoadConcurrency bounds how many mounts build at once.
+// Building is not just local work: some drivers log in over the
+// network in New (MEGA LoginWithKeys, 189 ensureSession +
+// probeSession), so the old one-at-a-time loop made the sidebar
+// fill in mount by mount, each waiting on the previous mount's
+// login. Four at a time keeps a slow login from blocking the rest
+// without stampeding every provider (and the proxy) at once.
+// Mounts that share one account still build serially (see
+// LoadMounts): two mounts of one 189/OAuth account refreshing the
+// same session concurrently could rotate each other's tokens.
+const mountLoadConcurrency = 4
+
 // LoadMounts rebuilds every persisted mount after a restart: the
 // mount row gives metadata + non-secret config, the secrets table
 // gives the encrypted credentials (decrypted in memory only). A
@@ -57,30 +70,61 @@ func (a *App) LoadMounts() error {
 		return err
 	}
 	deadline := time.Now().Add(mountLoadTimeoutTotal)
-	for _, pm := range persisted {
-		if time.Now().After(deadline) {
-			// Total budget spent: the mounts still unloaded are
-			// not retried this start — they are listed failed
-			// with a reason, and the user retries them from
-			// Settings (TestMount) once the network is fixed.
-			// Copy: no build goroutine was started for this
-			// mount, but the row must never be mutated in
-			// place — the *domain.Mount from ListMounts is
-			// shared with nobody, and keeping that invariant
-			// is what makes the timeout path below safe.
-			m := *pm.Mount
-			m.Status = domain.MountError
-			m.LoadError = fmt.Sprintf("加载超时：总限时 %s 已到，还没轮到这个网盘，请检查网络或代理后点“重试”", mountLoadTimeoutTotal)
-			log.Printf("mounts: mount=%s provider=%s: skipped, total load budget exhausted", m.ID, m.Provider)
-			a.setHandle(m.ID, MountHandle{Mount: &m})
-			continue
-		}
-		timeout := mountLoadTimeoutPerMount
-		if rest := time.Until(deadline); rest < timeout {
-			timeout = rest
-		}
-		a.setHandle(pm.Mount.ID, a.loadPersistedMountWithTimeout(pm, timeout))
+	// Bounded-parallel build: each mount is set into the live map
+	// the moment IT finishes, so ListMounts (and the sidebar poll)
+	// sees mounts as they land, but no mount waits behind another
+	// mount's network login. Same-account mounts serialise on a
+	// per-account lock — they share one stored session/token pair,
+	// and two concurrent logins/refreshes of it can invalidate
+	// each other; different accounts never wait on each other.
+	// The total deadline is unchanged: a mount that has not even
+	// started by then is listed failed, exactly as before.
+	var accountLocks sync.Map // accountID -> *sync.Mutex
+	lockFor := func(accountID string) *sync.Mutex {
+		mu, _ := accountLocks.LoadOrStore(accountID, &sync.Mutex{})
+		return mu.(*sync.Mutex)
 	}
+	sem := make(chan struct{}, mountLoadConcurrency)
+	var wg sync.WaitGroup
+	for _, pm := range persisted {
+		wg.Add(1)
+		go func(pm cache.PersistedMount) {
+			defer wg.Done()
+			// Account lock before the semaphore: mounts queued
+			// behind a same-account sibling must not eat the
+			// parallel slots other accounts could be using.
+			if pm.Mount.AccountID != "" {
+				mu := lockFor(pm.Mount.AccountID)
+				mu.Lock()
+				defer mu.Unlock()
+			}
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if time.Now().After(deadline) {
+				// Total budget spent: the mounts still unloaded are
+				// not retried this start — they are listed failed
+				// with a reason, and the user retries them from
+				// Settings (TestMount) once the network is fixed.
+				// Copy: no build goroutine was started for this
+				// mount, but the row must never be mutated in
+				// place — the *domain.Mount from ListMounts is
+				// shared with nobody, and keeping that invariant
+				// is what makes the timeout path below safe.
+				m := *pm.Mount
+				m.Status = domain.MountError
+				m.LoadError = fmt.Sprintf("加载超时：总限时 %s 已到，还没轮到这个网盘，请检查网络或代理后点“重试”", mountLoadTimeoutTotal)
+				log.Printf("mounts: mount=%s provider=%s: skipped, total load budget exhausted", m.ID, m.Provider)
+				a.setHandle(m.ID, MountHandle{Mount: &m})
+				return
+			}
+			timeout := mountLoadTimeoutPerMount
+			if rest := time.Until(deadline); rest < timeout {
+				timeout = rest
+			}
+			a.setHandle(pm.Mount.ID, a.loadPersistedMountWithTimeout(pm, timeout))
+		}(pm)
+	}
+	wg.Wait()
 	return nil
 }
 

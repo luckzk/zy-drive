@@ -229,3 +229,37 @@ func TestMountQuotaTransientFailureDoesNotMarkAuthExpired(t *testing.T) {
 		t.Fatalf("mount status after transient quota failure: got %q, want MountOK (no auth marking for blips)", st)
 	}
 }
+
+// slowQuotaProvider sleeps in Quota so the parallel batch is
+// observable: four 300ms probes must not take the serial 1.2s.
+type slowQuotaProvider struct{ stubProvider }
+
+func (slowQuotaProvider) Quota(context.Context) (int64, int64, error) {
+	time.Sleep(300 * time.Millisecond)
+	return 1, 10, nil
+}
+
+// First-screen cache batch: quota probes run in parallel (bounded)
+// and results stay in ListMounts order — one slow mount no longer
+// delays every later mount's capacity line at startup.
+func TestMountQuotasProbesInParallel(t *testing.T) {
+	a := newTestApp(t)
+	now := time.Now()
+	for i, id := range []string{"m-1", "m-2", "m-3", "m-4"} {
+		at := now.Add(time.Duration(i) * time.Second)
+		a.mounts[id] = MountHandle{
+			Mount:    &domain.Mount{ID: id, DisplayName: id, Provider: domain.ProviderDropbox, Status: domain.MountOK, CreatedAt: at, UpdatedAt: at},
+			Provider: slowQuotaProvider{},
+		}
+	}
+	start := time.Now()
+	quotas := a.MountQuotas(context.Background())
+	if took := time.Since(start); took > 900*time.Millisecond {
+		t.Fatalf("MountQuotas of 4x300ms probes took %s, want parallel (<900ms)", took)
+	}
+	for i, want := range []string{"m-1", "m-2", "m-3", "m-4"} {
+		if quotas[i].MountID != want || quotas[i].Used != 1 || quotas[i].Total != 10 || quotas[i].Error != "" {
+			t.Fatalf("quota %d = %+v, want %s 1/10 in order", i, quotas[i], want)
+		}
+	}
+}

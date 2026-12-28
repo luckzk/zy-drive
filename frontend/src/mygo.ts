@@ -1386,17 +1386,25 @@ export type MountStatus = "ok" | "auth_expired" | "offline" | "error";
 
 /**
  * MountSummary is the lightweight shape of a saved mount (v0.40.0):
- * just enough for the sidebar to render loading skeletons grouped
- * like the real cards — id, name, group, sort order. No provider
- * construction, no network: it comes straight from the mounts
- * table, so it is available the moment the window opens, before
- * any mount has finished loading.
+ * just enough for the sidebar to render a real-looking card grouped
+ * like the loaded ones — id, name, provider (icon + label), group,
+ * sort order, plus the display-only workspace/endpoint labels and
+ * the verified flag the card shows. No provider construction, no
+ * network: it comes straight from the mounts table and its
+ * non-secret config map, so it is available the moment the window
+ * opens, before any mount has finished loading. The card it feeds
+ * is marked "loading" until the real mount arrives; it never
+ * carries credentials or a status claim.
  */
 export interface MountSummary {
   id: string;
   displayName: string;
+  provider: ProviderKind;
   group: string;
   sortOrder: number;
+  workspaceLabel?: string;
+  endpointHost?: string;
+  verified: boolean;
 }
 
 /**

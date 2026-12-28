@@ -24,6 +24,16 @@ import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
+import {
+  loadFirstScreenCache,
+  mergeMounts,
+  mergeQuotas,
+  sanitizeMount,
+  sanitizeQuotas,
+  saveFirstScreenCache,
+  staleLabel,
+  type FirstScreenCache,
+} from './lib/firstScreenCache'
 import { decideMountSelection } from './lib/mountRestore'
 import { parseMenuAction } from './lib/menuAction'
 import { Skeleton } from './components/motion'
@@ -53,6 +63,13 @@ function applyTheme(theme: string) {
   document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light'
 }
 
+// 首屏缓存（lib/firstScreenCache.ts）：模块加载时同步读一次，
+// 第一帧就用上次确认过的网盘/配额/上次打开的盘渲染，后台刷
+// 新原地纠正。没有缓存（首次启动/版本失效）就是 null，走原
+// 来的骨架路径。主题也在这里先应用，避免深色用户先闪白。
+const firstScreenCache: FirstScreenCache | null = loadFirstScreenCache()
+if (firstScreenCache) applyTheme(firstScreenCache.theme)
+
 // parentDirOf returns the parent directory of a display path:
 // "/照片/2026/报告.pdf" -> "/照片/2026", "/报告.pdf" -> "/".
 // Display paths always start with "/" (domain.Node.Path).
@@ -64,21 +81,38 @@ function parentDirOf(p: string): string {
 
 export default function App() {
   const [page, setPage] = useState<Page>('browse')
-  const [mounts, setMounts] = useState<Mount[]>([])
+  // 首屏缓存先行：有缓存时 mounts/quotas/上次盘直接以缓存为
+  // 初值渲染全部卡片，pendingMountIds 标记还没被本次刷新确
+  // 认的盘（卡片上轻量「更新中」，不是骨架）；刷新逐个纠正，
+  // 全部确认后 pending 清空。cacheSavedAt 是缓存的确认时
+  // 间，刷新失败时侧栏标注「上次更新 HH:MM」。
+  const [mounts, setMounts] = useState<Mount[]>(() => firstScreenCache?.mounts ?? [])
+  const [pendingMountIds, setPendingMountIds] = useState<string[]>(() =>
+    (firstScreenCache?.mounts ?? []).map((m) => m.id),
+  )
+  const [cacheSavedAt, setCacheSavedAt] = useState<number>(() => firstScreenCache?.savedAt ?? 0)
+  const cacheSavedAtRef = useRef(firstScreenCache?.savedAt ?? 0)
+  const [refreshFailed, setRefreshFailed] = useState(false)
   // Quotas: one batch call for all mounts, on open + every 5 min
   // (+ manual refresh from the browse header). Never per listing:
   // Drime must not be polled per List. A failed mount stays in the
   // map with quota.error set — the sidebar shows "容量暂不可用"
   // for that mount only, the rest still render.
-  const [quotas, setQuotas] = useState<Record<string, MountQuota>>({})
+  const [quotas, setQuotas] = useState<Record<string, MountQuota>>(() => firstScreenCache?.quotas ?? {})
   const [agents, setAgents] = useState<Agent[]>([])
-  const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(null)
+  const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(() => firstScreenCache?.agentStatus ?? null)
   const [transfers, setTransfers] = useState<Transfer[]>([])
   // 已保存同步任务数（v0.15.0）：导航“同步任务”旁的角标
   // （Demo v8 .cnt）。只在 browse 页加载 + 回到 browse 页时
   // 重数——任务在同步页里增删，App 靠页面切换感知变化。
-  const [syncJobCount, setSyncJobCount] = useState(0)
-  const [activeMountId, setActiveMountId] = useState<string | null>(null)
+  const [syncJobCount, setSyncJobCount] = useState(() => firstScreenCache?.syncJobCount ?? 0)
+  // 上次打开的盘先从缓存选上，文件列表立刻有落点；核心的
+  // getLastActiveMount 返回后若不一致，trySelectMount 纠正
+  // （缓存的 active 只在它还在缓存列表里时才用）。
+  const [activeMountId, setActiveMountId] = useState<string | null>(() => {
+    const c = firstScreenCache
+    return c?.activeMountId && c.mounts.some((m) => m.id === c.activeMountId) ? c.activeMountId : null
+  })
   // v0.70.0：端到端加密保险库。vaults 是后端登记列表（侧栏
   // 分组用）；activeVaultId 是当前浏览的保险库，与普通挂载
   // 浏览互斥——它非空且已解锁时主区浏览保险库，activeMountId
@@ -90,7 +124,9 @@ export default function App() {
   // consumes it (and reports back) once; sidebar navigation clears
   // it. Null the rest of the time.
   const [searchTarget, setSearchTarget] = useState<SearchTarget | null>(null)
-  const [loading, setLoading] = useState(true)
+  // 有首屏缓存就没有骨架：loading 只在真没缓存的首次启动为
+  // 真，且只等网盘列表/摘要先到者，不再等配额/Agent/设置。
+  const [loading, setLoading] = useState(() => !firstScreenCache || firstScreenCache.mounts.length === 0)
   // v0.18.0: async startup mount load — true while the backend
   // is still building mounts (the window is already open).
   const [mountsLoading, setMountsLoading] = useState(false)
@@ -334,10 +370,10 @@ export default function App() {
   // moment they change (Settings page edits them through these
   // handlers, which save + apply immediately).
   const [settings, setSettings] = useState<Settings | null>(null)
-  const [theme, setTheme] = useState('light')
-  const [lang, setLang] = useState<Lang>('zh')
+  const [theme, setTheme] = useState(() => firstScreenCache?.theme ?? 'light')
+  const [lang, setLang] = useState<Lang>(() => (firstScreenCache?.lang === 'en' ? 'en' : 'zh'))
 
-  const activeMountIdRef = useRef<string | null>(null)
+  const activeMountIdRef = useRef<string | null>(activeMountId)
   // v0.72.0: last browsed regular mount, restored at startup so
   // reopening lands on the mount (and, via browse_state, folder)
   // the user left — not always the first mount in the list.
@@ -350,18 +386,53 @@ export default function App() {
   // mount has loaded or the whole list finished loading.
   const restoreKnownRef = useRef(false)
   const mountsLoadCompleteRef = useRef(false)
-  const mountsRef = useRef<Mount[]>([])
+  // mountsFinalRef：轮询确认后端建完、做最终刷新时置位——这
+  // 一次的列表是完整集，mergeMounts 整体替换（删盘/改名在
+  // 这一步纠正）；此前的部分列表只原地纠正已到的盘。
+  const mountsFinalRef = useRef(false)
+  const mountsRef = useRef<Mount[]>(mounts)
+  const quotasRef = useRef<Record<string, MountQuota>>(quotas)
   const restoreWaitedRef = useRef(false)
   const setActiveMount = (id: string | null, record = true) => {
     activeMountIdRef.current = id
     setActiveMountId(id)
+    saveFirstScreenCache({ activeMountId: id })
     if (record && id) void api.setLastActiveMount(id).catch(() => {})
   }
 
   // v0.72.7: the one place startup/fallback selection happens,
   // re-evaluated whenever the mount list, the restore answer, or
   // the load-complete flag changes (see lib/mountRestore.ts).
+  // 用户本次会话手动选过盘后，缓存/恢复的自动纠正不再抢选。
+  const userSelectedMountRef = useRef(false)
   const trySelectMount = () => {
+    // 首屏缓存先选了上次的盘；核心的恢复记录若与缓存不一致
+    // （如另一台设备改过），以核心为准纠正一次——但绝不抢
+    // 用户本次手动选的盘。
+    if (
+      restoreKnownRef.current &&
+      restoredMountIdRef.current &&
+      restoredMountIdRef.current !== activeMountIdRef.current &&
+      !userSelectedMountRef.current &&
+      mountsRef.current.some((m) => m.id === restoredMountIdRef.current)
+    ) {
+      setActiveMount(restoredMountIdRef.current, false)
+      return
+    }
+    // 有缓存列表、核心确认没有恢复记录时，直接选缓存的第一个
+    // 盘打开文件列表，不等全部网盘建完（被删了会在完整刷新
+    // 时回退）。
+    if (
+      firstScreenCache &&
+      restoreKnownRef.current &&
+      !restoredMountIdRef.current &&
+      !activeMountIdRef.current &&
+      !userSelectedMountRef.current &&
+      mountsRef.current.length > 0
+    ) {
+      setActiveMount(mountsRef.current[0].id, false)
+      return
+    }
     const decision = decideMountSelection({
       restoreKnown: restoreKnownRef.current,
       restoredId: restoredMountIdRef.current,
@@ -398,23 +469,56 @@ export default function App() {
     loadMountsFetcherRef.current = createLatestFetcher<Mount[]>(
       () => api.listMounts(),
       (ms) => {
-        mountsRef.current = ms
-        setMounts(ms)
+        // 首屏缓存 SWR：启动中途的部分列表只原地纠正已到的
+        // 盘、没到的缓存卡保留（pending 标记）；最终刷新/
+        // 运行期刷新是完整集，整体替换——删盘、改名、授权
+        // 过期都在这一步落定。确认过的数据落回缓存供下次
+        // 启动，savedAt 只在确认时推进。
+        const complete = mountsFinalRef.current || mountsLoadCompleteRef.current
+        const merged = mergeMounts(mountsRef.current, ms, complete)
+        mountsRef.current = merged.mounts
+        setMounts(merged.mounts)
+        setPendingMountIds(merged.pendingIds)
         setLoadError(null)
+        setRefreshFailed(false)
+        setLoading(false)
+        // savedAt 只在全部确认（无 pending）时推进：部分确认
+        // 时没到的盘仍是旧数据，标注不能假装刚更新过。
+        if (merged.pendingIds.length === 0) {
+          cacheSavedAtRef.current = Date.now()
+          setCacheSavedAt(cacheSavedAtRef.current)
+        }
+        saveFirstScreenCache({
+          savedAt: cacheSavedAtRef.current || Date.now(),
+          mounts: merged.mounts.map(sanitizeMount),
+          activeMountId: activeMountIdRef.current,
+        })
         trySelectMount()
       },
-      (e) => setLoadError(friendlyError(e)),
+      (e) => {
+        // 刷新失败保留缓存渲染，只标注过期；没缓存可显时才
+        // 是原来的错误框。
+        setLoading(false)
+        if (mountsRef.current.length > 0) {
+          setRefreshFailed(true)
+        } else {
+          setLoadError(friendlyError(e))
+        }
+      },
     )
   }
   const loadMounts = useCallback(() => loadMountsFetcherRef.current!(), [])
 
   const loadAgents = useCallback(async () => {
     try {
-      setAgents(await api.listAgents())
-      setAgentStatus(await api.agentStatus())
+      // 列表与状态并行拉（原来串行 await，首屏白等一轮）。
+      const [list, status] = await Promise.all([api.listAgents(), api.agentStatus()])
+      setAgents(list)
+      setAgentStatus(status)
+      saveFirstScreenCache({ agentStatus: status })
     } catch {
       // Agent list is non-fatal for browsing; the Settings page
-      // reports its own load error.
+      // reports its own load error. Cached status stays on screen.
     }
   }, [])
 
@@ -433,7 +537,9 @@ export default function App() {
 
   const loadSyncJobCount = useCallback(async () => {
     try {
-      setSyncJobCount((await api.listSyncJobs()).length)
+      const n = (await api.listSyncJobs()).length
+      setSyncJobCount(n)
+      saveFirstScreenCache({ syncJobCount: n })
     } catch {
       // 角标是非致命信息：失败就留着旧数，不挡浏览。
     }
@@ -442,19 +548,18 @@ export default function App() {
   const loadQuotas = useCallback(async () => {
     try {
       const qs = await api.mountQuotas()
-      // v0.40.0: merge into the existing map instead of replacing
-      // it — one fetch only covers the mounts loaded so far, so a
-      // wholesale replace would drop the capacity of mounts that
-      // arrived later (or that this fetch skipped). Entries this
-      // fetch did not cover keep their old values.
-      setQuotas((prev) => {
-        const next = { ...prev }
-        for (const q of qs) next[q.mountId] = q
-        return next
-      })
+      // Merge, never replace: one fetch only covers the mounts
+      // loaded so far. A mount whose probe failed this round
+      // keeps its cached numbers instead of flashing to
+      // 「容量暂不可用」 (mergeQuotas); fresh numbers land in
+      // the first-screen cache for the next start.
+      const next = mergeQuotas(quotasRef.current, qs)
+      quotasRef.current = next
+      setQuotas(next)
+      saveFirstScreenCache({ quotas: sanitizeQuotas(next) })
     } catch {
-      // Quota failure never breaks the app: the sidebar simply
-      // shows no quota line until the next refresh.
+      // Quota failure never breaks the app: cached numbers stay
+      // on the cards until the next refresh.
     }
   }, [])
 
@@ -464,6 +569,9 @@ export default function App() {
   const loadMountSummaries = useCallback(async () => {
     try {
       setMountSummaries(await api.mountSummaries())
+      // 摘要一到侧栏就能渲染真实卡片（名称/图标/分组），首
+      // 屏骨架到此为止，不等全部网盘建完。
+      setLoading(false)
     } catch {
       // Summaries are display-only: without them the sidebar
       // behaves exactly as before (no skeletons).
@@ -496,15 +604,18 @@ export default function App() {
       setTheme(s.theme)
       setLang(s.language === 'en' ? 'en' : 'zh')
       applyTheme(s.theme)
+      saveFirstScreenCache({ theme: s.theme, lang: s.language === 'en' ? 'en' : 'zh' })
     } catch {
-      // Dev shell / no backend yet: keep light + zh defaults.
+      // Dev shell / no backend yet: keep cached theme/language.
     }
   }, [])
 
   useEffect(() => {
-    setLoading(true)
-    // Restore the last browsed mount before the first mount list
-    // lands, so loadMounts picks it instead of the first mount.
+    // 首屏请求全并行、互不等待：原来 getLastActiveMount 串行
+    // 挡在所有请求前面，且 loading 要等 Promise.all 里最慢的
+    // 一个（配额逐盘探时能拖几十秒）才熄，侧栏与主区一起骨
+    // 架。现在缓存先渲染，各项刷新各自原地纠正；loading 只
+    // 由网盘列表/摘要先到者熄灭（见各自的 setLoading(false)）。
     void (async () => {
       try {
         const last = await api.getLastActiveMount()
@@ -514,12 +625,16 @@ export default function App() {
         // No recorded mount: first-mount fallback as before.
       }
       restoreKnownRef.current = true
-      // The poll may already have delivered the restored mount
-      // while this query was in flight — select now instead of
-      // waiting for the next poll tick.
       trySelectMount()
-      await Promise.all([loadMounts(), loadAgents(), loadTransfers(), loadSettings(), loadQuotas(), loadMountSummaries(), loadSyncJobCount(), loadVaults()])
-    })().finally(() => setLoading(false))
+    })()
+    void loadMounts()
+    void loadMountSummaries()
+    void loadQuotas()
+    void loadAgents()
+    void loadTransfers()
+    void loadSettings()
+    void loadSyncJobCount()
+    void loadVaults()
   }, [loadMounts, loadAgents, loadTransfers, loadSettings, loadQuotas, loadMountSummaries, loadSyncJobCount, loadVaults])
 
   // v0.18.0: the backend loads mounts asynchronously after the
@@ -557,7 +672,10 @@ export default function App() {
     let elapsed = 0
     let finalRetries = 0
     const scheduleNext = () => {
-      if (!cancelled) mountsPollTimer.current = setTimeout(() => void tick(), 2000)
+      // 800ms：缓存卡片的「更新中」标记靠这一轮轮纠正，2s 一
+      // 轮会让已建好的盘还挂着旧状态多等一会儿。ListMounts
+      // 是内存读，轮询只在启动加载期跑。
+      if (!cancelled) mountsPollTimer.current = setTimeout(() => void tick(), 800)
     }
     // v0.40.0: the refresh that runs when the chain ends —
     // mounts first, then quotas for the mounts that just
@@ -581,6 +699,9 @@ export default function App() {
     // logs and gives up instead of dying silently.
     const finishPoll = async (reason: string): Promise<void> => {
       setMountsLoading(false)
+      // 这一次刷新拿到的是完整集：mergeMounts 整体替换，缓
+      // 存里已被删/改名的盘在这一步纠正，不留假卡片。
+      mountsFinalRef.current = true
       if (await finalRefresh()) {
         // v0.72.7: list is complete — a restored mount still
         // missing now truly does not exist, fall back to first.
@@ -612,7 +733,7 @@ export default function App() {
         setMountsLoading(true)
         await loadMounts()
         if (cancelled) return
-        elapsed += 2000
+        elapsed += 800
         if (elapsed >= 120000) {
           await finishPoll('after 120s')
           return
@@ -622,7 +743,7 @@ export default function App() {
         // return without scheduling the next tick.
         console.error('[mounts] poll tick failed, will retry', e)
         if (cancelled) return
-        elapsed += 2000
+        elapsed += 800
         if (elapsed >= 120000) {
           await finishPoll('after 120s')
           return
@@ -742,6 +863,7 @@ export default function App() {
   }, [navigate])
 
   const selectMount = (m: Mount) => {
+    userSelectedMountRef.current = true
     setSearchTarget(null)
     // v0.70.0：选普通挂载即离开保险库浏览（互斥）。
     setActiveVaultId(null)
@@ -867,11 +989,13 @@ export default function App() {
   const changeTheme = (next: string) => {
     setTheme(next)
     applyTheme(next)
+    saveFirstScreenCache({ theme: next })
     setSettings((prev) => (prev ? { ...prev, theme: next } : prev))
   }
 
   const changeLanguage = (next: Lang) => {
     setLang(next)
+    saveFirstScreenCache({ lang: next })
     setSettings((prev) => (prev ? { ...prev, language: next } : prev))
   }
 
@@ -1021,6 +1145,14 @@ export default function App() {
           loading={loading}
           mountsLoading={mountsLoading}
           mountSummaries={mountSummaries}
+          pendingMountIds={pendingMountIds}
+          staleNote={
+            refreshFailed
+              ? `刷新失败，先显示${staleLabel(cacheSavedAt) || '上次的网盘列表'}`
+              : pendingMountIds.length > 0 && cacheSavedAt > 0
+                ? `正在更新… ${staleLabel(cacheSavedAt)}`
+                : null
+          }
           onNavigate={navigate}
           mounts={mounts}
           quotas={quotas}
@@ -1052,7 +1184,11 @@ export default function App() {
           onToast={pushToast}
           // v0.11.0：拖拽排序松手时先乐观更新本地顺序（Sidebar
           // 内部算好新数组直接 setMounts），再调后端确认。
-          onMountsReordered={(next) => { mountsRef.current = next; setMounts(next) }}
+          onMountsReordered={(next) => {
+            mountsRef.current = next
+            setMounts(next)
+            saveFirstScreenCache({ mounts: next.map(sanitizeMount) })
+          }}
           syncJobCount={syncJobCount}
           runningTransfers={transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}
           onManageAgents={() => openSettingsTab('agent')}
@@ -1065,7 +1201,7 @@ export default function App() {
           <div key={page} className="page-enter" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {page === 'browse' && (
               <>
-                {loading || (!browseMount && (mountsLoading || mounts.length > 0)) ? (
+                {(loading && mounts.length === 0) || (!browseMount && (mountsLoading || mounts.length > 0)) ? (
                   <div style={{ padding: 16 }}>
                     <Skeleton height={20} width={240} />
                     <div style={{ marginTop: 16, display: 'grid', gap: 8 }}>
@@ -1074,7 +1210,7 @@ export default function App() {
                       ))}
                     </div>
                   </div>
-                ) : loadError ? (
+                ) : loadError && mounts.length === 0 ? (
                   <div style={{ padding: 16 }}>
                     <div className="error-box">{loadError}</div>
                     <button className="btn" onClick={() => void loadMounts()}>
@@ -1095,6 +1231,7 @@ export default function App() {
                   <FileBrowser
                     key={browseMount.id}
                     mount={browseMount}
+                    mountPending={pendingMountIds.includes(browseMount.id)}
                     mounts={mounts}
                     onToast={pushToast}
                     onOpenMpvGuide={() => openSettingsTab('player')}
