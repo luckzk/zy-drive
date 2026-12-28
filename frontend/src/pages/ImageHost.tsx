@@ -340,6 +340,27 @@ export default function ImageHostPage({
     }
   }, [enqueueCoreSync])
 
+  // Default-target self-heal: never picked anywhere, the
+  // page defaults to the first supported drive — persist
+  // that default to core Settings (and the local mirror)
+  // once mounts have finished loading, so the menu-bar
+  // ⌃⌥U target and the page agree instead of the page
+  // working while ⌃⌥U forever says 还没设置好. The core
+  // also resolves the same default on its own, so ⌃⌥U
+  // works even before this page is ever opened; this
+  // write just makes the choice explicit and stable if
+  // drive order later changes. A remembered-but-deleted
+  // target is 'missing', never healed over.
+  const healedDefaultRef = useRef('')
+  useEffect(() => {
+    if (resolution.status !== 'default' || mountsLoading) return
+    if (healedDefaultRef.current === resolution.mountId) return
+    healedDefaultRef.current = resolution.mountId
+    setMountId(resolution.mountId)
+    mirrorMount(resolution.mountId)
+    enqueueCoreSync({ mountId: resolution.mountId })
+  }, [resolution, mountsLoading, enqueueCoreSync])
+
   const pickMount = (id: string) => {
     userPickedMountRef.current = true
     setMountId(id)

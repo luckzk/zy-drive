@@ -539,16 +539,6 @@ func menuShort(_ s: String, limit: Int = 30) -> String {
     s.count <= limit ? s : String(s.prefix(limit - 1)) + "…"
 }
 
-func menuBps(_ bps: Double) -> String {
-    let units = ["B/s", "KB/s", "MB/s", "GB/s"]
-    var v = max(bps, 0)
-    var u = 0
-    while v >= 1024, u < units.count - 1 { v /= 1024; u += 1 }
-    if u == 0 { return "\(Int(v.rounded())) \(units[u])" }
-    let text = String(format: "%.1f", v)
-    return "\(text.hasSuffix(".0") ? String(text.dropLast(2)) : text) \(units[u])"
-}
-
 // lastSyncAt / lastSuccessAt / createdAt may arrive as an
 // ISO-8601 string or epoch seconds/millis; accept all three.
 // Same-day times show HH:mm (preview), older ones get the date
@@ -585,12 +575,14 @@ func menuTimeText(_ v: Any?) -> String? {
 // shell does not know yet (or one already in Chinese from the
 // core) passes through instead of vanishing.
 func menuPhaseText(_ phase: String, paused: Bool) -> String {
+    // Waiting for the delete confirmation outranks the
+    // generic paused wording: it needs the user's answer.
+    if phase == "waiting-confirm" { return "等待你确认删除" }
     if paused { return "已暂停" }
     switch phase {
     case "scanning": return "扫描中"
     case "comparing": return "比对差异中"
     case "transferring": return "传输中"
-    case "waiting-confirm": return "已暂停，等待删除确认"
     case "done": return "同步完成"
     case "failed": return "同步失败"
     case "cancelled": return "已取消"
@@ -1303,8 +1295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let expired = menuDicts(status?["expiredMounts"])
         let runningJobs = menuDicts(status?["runningJobs"])
         let jobs = menuDicts(status?["jobs"])
-        // unavailable/failed counts come from the core; derive
-        // from the job phases only if an older core omits them.
+        // Counts come from the core's classified state table
+        // (menubar_header.go); the shell renders, never
+        // re-derives. unavailable/failed keep a phase-derived
+        // fallback for an older core.
         let unavailableJobs = status?["unavailableJobs"] != nil
             ? max(menuInt(status?["unavailableJobs"]), 0)
             : jobs.filter { menuStr($0["phase"]) == "unavailable" }.count
@@ -1312,105 +1306,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             ? max(menuInt(status?["failedJobs"]), 0)
             : jobs.filter { menuStr($0["phase"]) == "failed" }.count
         let activeTransfers = max(menuInt(status?["activeTransfers"]), 0)
-        let mountedCount = menuInt(status?["mountedCount"])
-        let mountPart = mountedCount > 0
-            ? "\(mountedCount) 个网盘已挂载到 Finder" : "还没有网盘挂载到 Finder"
+        let pausedTransfers = max(menuInt(status?["pausedTransfers"]), 0)
+        let failedTransfers = max(menuInt(status?["failedTransfers"]), 0)
+            + max(menuInt(status?["interruptedTransfers"]), 0)
+        let pausableJobs = status?["pausableJobs"] != nil
+            ? max(menuInt(status?["pausableJobs"]), 0)
+            : runningJobs.filter { !menuBool($0["paused"]) }.count
 
-        // Status header. Expired auth outranks syncing/idle.
-        // One expired drive: the whole header clicks through
-        // to re-auth that drive. Several: header names the
-        // first + count and clicks to 设置-网盘 to redo them
-        // one by one (a single reauth target would hide the
-        // rest).
+        // Status header: computed core-side from the full
+        // state table (never-ran / cancelled / paused /
+        // waiting-confirm / mount errors / unknown all have
+        // their own row; idle only when every source is
+        // known and settled). The shell maps tone to a dot
+        // and, for expired auth, wires the click: one drive
+        // re-auths directly, several go to 设置-网盘.
         if let placeholder = placeholder {
             trayStatusItem(menu, main: placeholder, sub: "", dot: .secondaryLabelColor)
         } else if status == nil {
             trayStatusItem(menu, main: "状态获取失败",
                            sub: "核心没响应，点「显示主窗口」看看",
                            dot: .systemOrange)
-        } else if !expired.isEmpty {
-            let firstName = menuShort(menuStr(expired[0]["name"]), limit: 24)
-            if expired.count == 1 {
-                // mountedCount counts only drives actually
-                // usable in Finder (on / on_readonly), so the
-                // expired drive is already excluded from it.
-                let others = mountedCount
-                let sub = others > 0
-                    ? "点这里重新授权 · 其余 \(others) 个网盘挂载正常"
-                    : "点这里重新授权"
-                let mountId = menuStr(expired[0]["id"])
-                trayStatusItem(menu, main: "「\(firstName)」的授权已过期", sub: sub,
-                               dot: .systemOrange) { [weak self] in
-                    self?.sendMenuRoute("reauth", mountId: mountId)
-                }
-            } else {
-                trayStatusItem(menu,
-                               main: "「\(firstName)」等 \(expired.count) 个网盘授权已过期",
-                               sub: "点这里去设置里逐个重新授权",
-                               dot: .systemOrange) { [weak self] in
-                    self?.sendMenuRoute("settings-mount")
+        } else if let header = status?["header"] as? [String: Any],
+                  !menuStr(header["main"]).isEmpty {
+            let dot: NSColor
+            switch menuStr(header["tone"]) {
+            case "orange": dot = .systemOrange
+            case "green": dot = .systemGreen
+            default: dot = .secondaryLabelColor
+            }
+            var onClick: (() -> Void)? = nil
+            if menuStr(header["state"]) == "expired", !expired.isEmpty {
+                if expired.count == 1 {
+                    let mountId = menuStr(expired[0]["id"])
+                    onClick = { [weak self] in
+                        self?.sendMenuRoute("reauth", mountId: mountId)
+                    }
+                } else {
+                    onClick = { [weak self] in
+                        self?.sendMenuRoute("settings-mount")
+                    }
                 }
             }
-        } else if !runningJobs.isEmpty {
-            // Running outranks the rest, but unavailable /
-            // failed / manual transfers still get named in the
-            // sub line so "syncing" never implies "all well".
-            var sub = "↑ \(menuBps(menuDouble(status?["uploadBps"])))"
-                + " · ↓ \(menuBps(menuDouble(status?["downloadBps"])))"
-            if activeTransfers > 0 {
-                sub += " · 另有 \(activeTransfers) 个传输进行中"
-            }
-            if unavailableJobs > 0 {
-                sub += " · \(unavailableJobs) 个任务状态未知（连不上 Agent）"
-            }
-            if failedJobs > 0 {
-                sub += " · \(failedJobs) 个任务上次失败"
-            }
-            sub += " · \(mountPart)"
-            trayStatusItem(
-                menu, main: "正在同步 \(runningJobs.count) 个任务",
-                sub: sub,
-                dot: (unavailableJobs > 0 || failedJobs > 0)
-                    ? .systemOrange : .systemGreen)
-        } else if unavailableJobs > 0 {
-            var sub = "\(unavailableJobs) 个任务状态未知"
-            if failedJobs > 0 {
-                sub += " · \(failedJobs) 个任务上次失败"
-            }
-            if activeTransfers > 0 {
-                sub += " · \(activeTransfers) 个传输进行中"
-            }
-            sub += " · \(mountPart)"
-            trayStatusItem(menu, main: "连不上 Agent，状态未知",
-                           sub: sub, dot: .systemOrange)
-        } else if failedJobs > 0 {
-            var sub = "打开同步任务页看失败原因"
-            if activeTransfers > 0 {
-                sub += " · \(activeTransfers) 个传输进行中"
-                    + "（↑ \(menuBps(menuDouble(status?["uploadBps"])))"
-                    + " · ↓ \(menuBps(menuDouble(status?["downloadBps"])))）"
-            }
-            sub += " · \(mountPart)"
-            trayStatusItem(menu, main: "有 \(failedJobs) 个任务上次失败",
-                           sub: sub, dot: .systemOrange)
-        } else if activeTransfers > 0 {
-            trayStatusItem(
-                menu, main: "正在传输（\(activeTransfers) 个进行中）",
-                sub: "↑ \(menuBps(menuDouble(status?["uploadBps"])))"
-                    + " · ↓ \(menuBps(menuDouble(status?["downloadBps"])))"
-                    + " · \(mountPart)",
-                dot: .systemGreen)
-        } else if jobs.isEmpty {
-            trayStatusItem(menu, main: "空闲",
-                           sub: mountPart, dot: .secondaryLabelColor)
+            trayStatusItem(menu, main: menuStr(header["main"]),
+                           sub: menuStr(header["sub"]), dot: dot,
+                           onClick: onClick)
         } else {
-            // Only here — nothing running, unknown, failed or
-            // transferring — is "全部同步完成" true.
-            let last = menuTimeText(status?["lastSyncAt"])
-            trayStatusItem(
-                menu, main: "空闲 · 全部同步完成",
-                sub: "\(mountPart) · \(last.map { "上次同步 \($0)" } ?? "还没同步过")",
-                dot: .secondaryLabelColor)
+            // Older core without a computed header: say
+            // unknown rather than dressing partial counts
+            // up as idle/syncing.
+            trayStatusItem(menu, main: "状态未知",
+                           sub: "打开主窗口看看同步和挂载状态",
+                           dot: .systemOrange)
         }
         menu.addItem(.separator())
 
@@ -1526,11 +1472,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         // re-run and say so, idle jobs show their last finish
         // and run on click. The list caps at 8 in total, the
         // overflow goes to the sync page.
+        // Submenu title follows the same classified counts
+        // as the header: waiting/paused/missing are named,
+        // an all-paused set is never "运行中".
+        let waitingJobs = max(menuInt(status?["waitingConfirmJobs"]), 0)
+        let pausedJobCount = max(menuInt(status?["pausedJobs"]), 0)
+        let missingJobs = max(menuInt(status?["agentMissingJobs"]), 0)
         let syncTitle: String
-        if !runningJobs.isEmpty {
-            syncTitle = "同步任务（\(runningJobs.count) 个运行中）"
+        if waitingJobs > 0 {
+            syncTitle = "同步任务（\(waitingJobs) 个等你确认删除）"
+        } else if pausableJobs > 0 {
+            syncTitle = "同步任务（\(pausableJobs) 个运行中）"
+        } else if pausedJobCount > 0 {
+            syncTitle = "同步任务（\(pausedJobCount) 个已暂停）"
         } else if unavailableJobs > 0 {
             syncTitle = "同步任务（\(unavailableJobs) 个状态未知）"
+        } else if missingJobs > 0 {
+            syncTitle = "同步任务（\(missingJobs) 个找不到 Agent）"
         } else if failedJobs > 0 {
             syncTitle = "同步任务（\(failedJobs) 个上次失败）"
         } else {
@@ -1568,9 +1526,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
             if !runningJobs.isEmpty {
                 syncMenu.addItem(.separator())
-                let anyUnpaused = runningJobs.contains { !menuBool($0["paused"]) }
-                _ = trayItem(syncMenu, "暂停全部任务",
-                             action: #selector(pauseAllJobs), enabled: anyUnpaused)
+                // Enablement + count from the core table:
+                // only unpaused, non-waiting runs can be
+                // newly paused.
+                _ = trayItem(syncMenu,
+                             pausableJobs > 0
+                                ? "暂停全部任务（\(pausableJobs) 个）"
+                                : "暂停全部任务（已全部暂停）",
+                             action: #selector(pauseAllJobs),
+                             enabled: pausableJobs > 0)
             }
             let runningIds = Set(runningJobs.map { menuStr($0["id"]) })
             let restJobs = jobs.filter {
@@ -1582,32 +1546,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             for job in restJobs.prefix(max(8 - shown, 0)) {
                 let name = menuStr(job["name"])
                 let phase = menuStr(job["phase"])
-                if phase == "unavailable" {
-                    // Agent unreachable: last stamps would dress
-                    // stale state up as live, and there is
-                    // nobody to run the job — grey it out.
+                let state = menuStr(job["state"])
+                // canRun from the core table; an older core
+                // without it falls back to phase != unavailable.
+                let canRun = job["canRun"] != nil
+                    ? menuBool(job["canRun"]) : phase != "unavailable"
+                if !canRun {
+                    // Unavailable / agent-missing: nobody to
+                    // run the job from here — grey it out and
+                    // say which, in human words.
+                    let why = state == "agent-missing"
+                        ? "找不到 Agent，去同步页重新选择执行位置"
+                        : "连不上 Agent，状态未知"
                     let item = trayItem(
-                        syncMenu, "\(menuShort(name))  连不上 Agent，状态未知",
+                        syncMenu, "\(menuShort(name))  \(why)",
                         enabled: false)
-                    item.toolTip = "\(name)（连不上 Agent，状态未知，暂时不能从这里运行）"
+                    item.toolTip = "\(name)（\(why)，暂时不能从这里运行）"
                     continue
                 }
                 let note: String
-                if phase == "failed" {
+                switch state {
+                case "failed":
                     note = menuTimeText(job["lastRunAt"])
                         .map { "上次失败（\($0)）" } ?? "上次失败"
-                } else if let done = menuTimeText(job["lastSuccessAt"]) {
-                    note = "上次完成 \(done)"
-                } else if let ran = menuTimeText(job["lastRunAt"]) {
-                    note = "上次运行 \(ran)"
-                } else {
+                case "cancelled":
+                    note = menuTimeText(job["lastRunAt"])
+                        .map { "上次被取消（\($0)）" } ?? "上次被取消"
+                case "interrupted":
+                    note = menuTimeText(job["lastRunAt"])
+                        .map { "上次被中断（\($0)）" } ?? "上次被中断"
+                case "never-ran":
                     note = "还没运行过"
+                default:
+                    if phase == "failed" {
+                        note = menuTimeText(job["lastRunAt"])
+                            .map { "上次失败（\($0)）" } ?? "上次失败"
+                    } else if let done = menuTimeText(job["lastSuccessAt"]) {
+                        note = "上次完成 \(done)"
+                    } else if let ran = menuTimeText(job["lastRunAt"]) {
+                        note = "上次运行 \(ran)"
+                    } else {
+                        note = "还没运行过"
+                    }
                 }
                 let item = trayItem(syncMenu, "\(menuShort(name))  \(note)",
                                     action: #selector(runJobFromMenu),
                                     represented: ["jobId": menuStr(job["id"]),
                                                   "name": name])
-                item.toolTip = phase == "failed"
+                item.toolTip = (state == "failed" || phase == "failed")
                     ? "\(name)（上次失败，点击立即重试）"
                     : "\(name)（点击立即运行）"
             }
@@ -1618,11 +1604,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         // Transfer queue. No status (placeholder / fetch
         // failed) is "状态未知", never dressed up as empty;
-        // only a successful answer of 0 earns "（空）".
+        // paused/failed entries are named, and only a
+        // successful all-zero answer earns "（空）".
         if status == nil {
             _ = trayItem(menu, "传输队列（状态未知）", enabled: false)
-        } else if activeTransfers > 0 {
-            trayRoute(menu, "查看传输队列（\(activeTransfers) 个进行中）", "transfers")
+        } else if activeTransfers > 0 || pausedTransfers > 0 || failedTransfers > 0 {
+            var bits: [String] = []
+            if activeTransfers > 0 { bits.append("\(activeTransfers) 个进行中") }
+            if pausedTransfers > 0 { bits.append("\(pausedTransfers) 个已暂停") }
+            if failedTransfers > 0 { bits.append("\(failedTransfers) 个失败") }
+            trayRoute(menu, "查看传输队列（" + bits.joined(separator: " · ") + "）",
+                      "transfers")
         } else {
             _ = trayItem(menu, "传输队列（空）", enabled: false)
         }
@@ -1673,19 +1665,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
             let mountId = menuStr(out["mountId"])
             guard menuBool(out["configured"]), !mountId.isEmpty else {
-                if mountId.isEmpty {
-                    self.notify("图床还没设置好",
-                                "在图床页选一个网盘和文件夹，之后就能一键上传")
-                } else {
-                    // Remembered target drive deleted (or no
-                    // longer supports image hosting): say so,
-                    // never quietly upload somewhere else.
+                // Status from the core (ready/default are
+                // configured above): pending is still
+                // loading at startup — not deleted, and not
+                // a reason to open the page; missing is the
+                // remembered drive gone — say so, never
+                // quietly upload somewhere else; none is no
+                // supported drive at all. An older core
+                // without status falls back to mountId.
+                switch menuStr(out["status"]) {
+                case "pending":
+                    self.notify("网盘还在加载",
+                                "图床目标盘还没加载完，图片没上传。等几秒再试一次。")
+                case "missing":
                     self.notify("图床目标盘已不在",
                                 "之前选的网盘可能已删除或不再支持图床，图片没上传，"
                                     + "也没有自动换到其他盘。请在图床页重新选择。",
                                 sound: true)
+                    self.sendMenuRoute("imagehost")
+                case "none":
+                    self.notify("还没有支持图床的网盘",
+                                "先添加一个 OneDrive 或 S3/R2 网盘，之后就能一键上传")
+                    self.sendMenuRoute("imagehost")
+                default:
+                    if mountId.isEmpty {
+                        self.notify("图床还没设置好",
+                                    "在图床页选一个网盘和文件夹，之后就能一键上传")
+                    } else {
+                        self.notify("图床目标盘已不在",
+                                    "之前选的网盘可能已删除或不再支持图床，图片没上传，"
+                                        + "也没有自动换到其他盘。请在图床页重新选择。",
+                                    sound: true)
+                    }
+                    self.sendMenuRoute("imagehost")
                 }
-                self.sendMenuRoute("imagehost")
                 completion(nil)
                 return
             }

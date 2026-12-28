@@ -193,9 +193,25 @@ func TestMenuBarStatusAggregates(t *testing.T) {
 	if len(st.RunningJobs) != 1 || st.RunningJobs[0].ID != "job-run" {
 		t.Fatalf("runningJobs = %+v, want only job-run", st.RunningJobs)
 	}
-	if st.UnavailableJobs != 1 || st.FailedJobs != 0 {
-		t.Fatalf("unavailableJobs=%d failedJobs=%d, want 1/0 (agent job unreachable, nothing failed)",
-			st.UnavailableJobs, st.FailedJobs)
+	// The fixture Agent job names no Agent at all: that is
+	// agent-missing (known config problem), not unavailable
+	// (Agent exists but unreachable). The expired drive
+	// still wins the header.
+	if st.UnavailableJobs != 0 || st.AgentMissingJobs != 1 || st.FailedJobs != 0 {
+		t.Fatalf("unavailable=%d missing=%d failed=%d, want 0/1/0",
+			st.UnavailableJobs, st.AgentMissingJobs, st.FailedJobs)
+	}
+	if st.Header.State != "expired" || st.Header.Tone != "orange" {
+		t.Fatalf("header = %+v, want expired/orange", st.Header)
+	}
+	if agent.State != "agent-missing" || agent.CanRun {
+		t.Fatalf("agent job state = %q canRun=%v, want agent-missing/false", agent.State, agent.CanRun)
+	}
+	if idle.State != "never-ran" || !idle.CanRun {
+		t.Fatalf("idle job state = %q canRun=%v, want never-ran/true", idle.State, idle.CanRun)
+	}
+	if st.PausableJobs != 1 {
+		t.Fatalf("pausableJobs = %d, want 1 (the running local job)", st.PausableJobs)
 	}
 	// LastSyncAt is the newest success across jobs (the
 	// Agent job's, even though its Agent is unreachable —
@@ -278,8 +294,9 @@ func TestMenuBarStatusEmptyAndStaleTarget(t *testing.T) {
 		t.Fatalf("empty status = %+v", st)
 	}
 	if st.ImageHost.Configured || st.ImageHost.MountID != "" ||
-		st.ImageHost.Folder != menuBarDefaultImageHostFolder {
-		t.Fatalf("unset imageHost = %+v, want unconfigured + default folder", st.ImageHost)
+		st.ImageHost.Folder != menuBarDefaultImageHostFolder ||
+		st.ImageHost.Status != "none" {
+		t.Fatalf("unset imageHost = %+v, want unconfigured/none + default folder", st.ImageHost)
 	}
 
 	// Stale target: mount deleted since it was picked —
@@ -293,8 +310,9 @@ func TestMenuBarStatusEmptyAndStaleTarget(t *testing.T) {
 	}
 	st = a.MenuBarStatus(context.Background())
 	if st.ImageHost.Configured || st.ImageHost.MountID != "mnt-gone" ||
-		st.ImageHost.MountName != "" || st.ImageHost.Folder != "旧文件夹" {
-		t.Fatalf("stale imageHost = %+v, want kept id/folder, unconfigured", st.ImageHost)
+		st.ImageHost.MountName != "" || st.ImageHost.Folder != "旧文件夹" ||
+		st.ImageHost.Status != "missing" {
+		t.Fatalf("stale imageHost = %+v, want kept id/folder, unconfigured/missing", st.ImageHost)
 	}
 
 	// Mount exists but does not support image hosting.
@@ -309,8 +327,9 @@ func TestMenuBarStatusEmptyAndStaleTarget(t *testing.T) {
 	}
 	st = a.MenuBarStatus(context.Background())
 	if st.ImageHost.Configured || st.ImageHost.MountName != "本地盘" ||
-		st.ImageHost.Folder != menuBarDefaultImageHostFolder {
-		t.Fatalf("unsupported imageHost = %+v, want named, unconfigured, default folder", st.ImageHost)
+		st.ImageHost.Folder != menuBarDefaultImageHostFolder ||
+		st.ImageHost.Status != "missing" {
+		t.Fatalf("unsupported imageHost = %+v, want named, unconfigured/missing, default folder", st.ImageHost)
 	}
 }
 
@@ -352,8 +371,8 @@ func TestRunSyncJobByIDUnknownAndPauseAll(t *testing.T) {
 	paused, unknown, err := a.PauseAllSyncJobs(context.Background())
 	if paused != 0 || unknown != 1 || err == nil ||
 		!strings.Contains(err.Error(), "照片同步") ||
-		!strings.Contains(err.Error(), "状态未知") {
-		t.Fatalf("PauseAllSyncJobs = %d, %d, %v; want 0, 1 + summary naming 照片同步/状态未知",
+		!strings.Contains(err.Error(), "没能确认是否已暂停") {
+		t.Fatalf("PauseAllSyncJobs = %d, %d, %v; want 0, 1 + summary naming 照片同步/没能确认",
 			paused, unknown, err)
 	}
 
@@ -364,15 +383,15 @@ func TestRunSyncJobByIDUnknownAndPauseAll(t *testing.T) {
 	defer cleanup()
 	paused, unknown, err = a.PauseAllSyncJobs(context.Background())
 	if paused != 1 || unknown != 1 || err == nil || !gate.Paused() ||
-		!strings.Contains(err.Error(), "状态未知") {
-		t.Fatalf("PauseAllSyncJobs = %d, %d, %v, gate paused=%v; want 1, 1, 状态未知 error, true",
+		!strings.Contains(err.Error(), "没能确认是否已暂停") {
+		t.Fatalf("PauseAllSyncJobs = %d, %d, %v, gate paused=%v; want 1, 1, 没能确认 error, true",
 			paused, unknown, err, gate.Paused())
 	}
 	// A second pause-all counts nothing new (already
 	// held is not newly paused); unknown stays unknown.
 	paused, unknown, err = a.PauseAllSyncJobs(context.Background())
 	if paused != 0 || unknown != 1 || err == nil {
-		t.Fatalf("second PauseAllSyncJobs = %d, %d, %v; want 0, 1, 状态未知 error", paused, unknown, err)
+		t.Fatalf("second PauseAllSyncJobs = %d, %d, %v; want 0, 1, 没能确认 error", paused, unknown, err)
 	}
 	// The menu now shows the job paused but still running.
 	st := a.MenuBarStatus(context.Background())
@@ -417,6 +436,9 @@ func TestMenuBarStatusCounts(t *testing.T) {
 	if err := a.AddAgent(&domain.Agent{ID: "ag-1", Name: "服务器甲", Address: srv.URL}); err != nil {
 		t.Fatalf("AddAgent: %v", err)
 	}
+	if err := a.AddAgent(&domain.Agent{ID: "ag-dead", Name: "死机", Address: "http://127.0.0.1:1"}); err != nil {
+		t.Fatalf("AddAgent dead: %v", err)
+	}
 	jobs := []*domain.SyncJob{
 		{ID: "job-failed", Name: "失败任务", RunOn: domain.RunOnAgent, AgentID: "ag-1", Enabled: true},
 		{ID: "job-cancelled", Name: "取消任务", RunOn: domain.RunOnAgent, AgentID: "ag-1", Enabled: true},
@@ -425,7 +447,9 @@ func TestMenuBarStatusCounts(t *testing.T) {
 		{ID: "job-running", Name: "运行中", RunOn: domain.RunOnLocal, Enabled: true,
 			LastRunAt: &last, LastRunOK: false},
 		{ID: "job-never", Name: "没跑过", RunOn: domain.RunOnLocal, Enabled: true},
-		{ID: "job-unavailable", Name: "连不上", RunOn: domain.RunOnAgent, AgentID: "ag-gone", Enabled: true,
+		{ID: "job-unavailable", Name: "连不上", RunOn: domain.RunOnAgent, AgentID: "ag-dead", Enabled: true,
+			LastRunAt: &last, LastRunOK: false},
+		{ID: "job-missing", Name: "找不到", RunOn: domain.RunOnAgent, AgentID: "ag-gone", Enabled: true,
 			LastRunAt: &last, LastRunOK: false},
 	}
 	for _, j := range jobs {
@@ -438,8 +462,13 @@ func TestMenuBarStatusCounts(t *testing.T) {
 	a.markJobRunning("job-running", true)
 
 	st := a.MenuBarStatus(context.Background())
-	if st.UnavailableJobs != 1 {
-		t.Fatalf("unavailableJobs = %d, want 1 (%+v)", st.UnavailableJobs, st.Jobs)
+	if st.UnavailableJobs != 1 || st.AgentMissingJobs != 1 {
+		t.Fatalf("unavailable=%d missing=%d, want 1/1 (%+v)",
+			st.UnavailableJobs, st.AgentMissingJobs, st.Jobs)
+	}
+	if st.NeverRanJobs != 1 || st.CancelledJobs != 1 || st.PausableJobs != 1 {
+		t.Fatalf("never=%d cancelled=%d pausable=%d, want 1/1/1",
+			st.NeverRanJobs, st.CancelledJobs, st.PausableJobs)
 	}
 	if st.FailedJobs != 2 {
 		t.Fatalf("failedJobs = %d, want 2 (phase-failed + stamp-failed; cancelled/running/never/unavailable excluded) jobs=%+v",

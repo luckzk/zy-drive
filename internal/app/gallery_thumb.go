@@ -212,9 +212,19 @@ func galleryThumbBucket(sourceID string) string {
 	return sourceID
 }
 
+// galleryThumbCacheVersion versions every thumbnail cache
+// key (disk + memory). v1 keys (pre-2026-12-28 audit) had
+// no version marker, so a 220px/320px image cached by an
+// old build hashed to the same filename as the new 320
+// tier and kept serving blurry. v2 keys can never collide
+// with v1; initCacheDir purges the orphaned v1 files once
+// (cache only — thumbnails regenerate, cloud data is
+// never in here).
+const galleryThumbCacheVersion = "v2"
+
 func galleryThumbKey(mountID, ref string, size int64, modTime string, width int) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%d",
-		mountID, ref, size, modTime, width)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%d",
+		galleryThumbCacheVersion, mountID, ref, size, modTime, width)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -342,7 +352,7 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 			}
 		}
 		if th, ok := h.Provider.(storage.Thumber); ok {
-			if res, err := svc.nativeURLCached(ctx, a, th, bucket, mountID, ref, width, key); err == nil {
+			if res, err := svc.nativeURLCached(ctx, a, th, bucket, mountID, ref, size, modTime, width, key); err == nil {
 				return res, nil
 			} else if !errors.Is(err, storage.ErrNoThumbnail) {
 				definitiveNoNative = false
@@ -389,11 +399,15 @@ func (a *App) galleryThumbnailOnce(ctx context.Context, svc *galleryThumbService
 // exactly as before — never worse than link-direct. Only
 // bytes that decode as an image are cached, so a provider
 // placeholder page can never poison the cache.
-func (svc *galleryThumbService) nativeURLCached(ctx context.Context, a *App, th storage.Thumber, bucket, mountID, ref string, width int, key string) (*GalleryThumbResult, error) {
-	// The memory cache key carries the width: a link minted
-	// for the 320 tier must never answer a 960 request (the
-	// disk key already separates tiers, this one now does too).
-	ck := fmt.Sprintf("%s\x00%s\x00%d", mountID, ref, width)
+func (svc *galleryThumbService) nativeURLCached(ctx context.Context, a *App, th storage.Thumber, bucket, mountID, ref string, size int64, modTime string, width int, key string) (*GalleryThumbResult, error) {
+	// The memory cache key carries version + width + the
+	// file's size/modTime: a link minted for the 320 tier
+	// must never answer a 960 request, and a photo replaced
+	// at the same path (same ref, new size/time) must never
+	// keep showing the old image for the TTL — the disk key
+	// already separates all of these, this one now does too.
+	ck := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%d",
+		galleryThumbCacheVersion, mountID, ref, size, modTime, width)
 	svc.mu.Lock()
 	hit, ok := svc.native[ck]
 	svc.mu.Unlock()
@@ -650,17 +664,36 @@ func (svc *galleryThumbService) cachePath(bucket, key string) string {
 	return filepath.Join(svc.dir, bucket, key+".img")
 }
 
+// galleryThumbVersionMarker records that the cache dir
+// holds only current-version keys. Its absence means
+// pre-v2 files may be present (old small images under
+// keys the new tiers would have collided with).
+const galleryThumbVersionMarker = ".thumb-cache-" + galleryThumbCacheVersion
+
 // initCacheDir clears crash leftovers (.part), invalidates
-// the legacy flat layout, and builds the in-memory account
-// with one walk.
+// the legacy flat layout, purges pre-version cache files
+// once, and builds the in-memory account with one walk.
+// The purge is safe: this is the OS cache dir, every file
+// regenerates on demand, and cloud data is never here —
+// keeping the old files would only leave them counting
+// against the cap until LRU eventually evicted them.
 func (svc *galleryThumbService) initCacheDir() {
 	entries, err := os.ReadDir(svc.dir)
 	if err != nil {
 		return
 	}
+	versioned := false
+	for _, e := range entries {
+		if e.Name() == galleryThumbVersionMarker {
+			versioned = true
+		}
+	}
 	for _, e := range entries {
 		p := filepath.Join(svc.dir, e.Name())
 		if !e.IsDir() {
+			if e.Name() == galleryThumbVersionMarker {
+				continue
+			}
 			// Legacy flat file or stray .part: invalidate.
 			_ = os.Remove(p)
 			continue
@@ -672,6 +705,14 @@ func (svc *galleryThumbService) initCacheDir() {
 				_ = os.Remove(fp)
 				continue
 			}
+			if !versioned &&
+				(strings.HasSuffix(f.Name(), ".img") || strings.HasSuffix(f.Name(), ".neg")) {
+				// Pre-v2 key: unreachable by the new keys,
+				// possibly a blurry old-tier image. Delete
+				// rather than let it linger against the cap.
+				_ = os.Remove(fp)
+				continue
+			}
 			if strings.HasSuffix(f.Name(), ".img") {
 				if fi, err := f.Info(); err == nil {
 					svc.totalBytes += fi.Size()
@@ -679,6 +720,10 @@ func (svc *galleryThumbService) initCacheDir() {
 				}
 			}
 		}
+	}
+	if !versioned {
+		_ = os.WriteFile(filepath.Join(svc.dir, galleryThumbVersionMarker),
+			[]byte(galleryThumbCacheVersion+"\n"), 0o644)
 	}
 }
 
@@ -904,6 +949,11 @@ func (a *App) ClearGalleryThumbCache() (*GalleryThumbCacheInfo, error) {
 	for _, e := range entries {
 		_ = os.RemoveAll(filepath.Join(svc.dir, e.Name()))
 	}
+	// Keep the version marker: without it the next start
+	// would purge the fresh current-version cache as if
+	// it were pre-version leftovers.
+	_ = os.WriteFile(filepath.Join(svc.dir, galleryThumbVersionMarker),
+		[]byte(galleryThumbCacheVersion+"\n"), 0o644)
 	svc.mu.Lock()
 	svc.native = map[string]galleryNativeThumb{}
 	svc.totalBytes = 0

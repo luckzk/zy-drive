@@ -257,6 +257,9 @@ func TestGalleryThumbTrimLRU(t *testing.T) {
 	if err := os.MkdirAll(bucket, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Current-version cache (marker present; pre-version
+	// purge is TestGalleryThumbCacheVersioned).
+	_ = os.WriteFile(filepath.Join(dir, galleryThumbVersionMarker), []byte("v2\n"), 0o644)
 	// Legacy flat file + crash leftover.
 	_ = os.WriteFile(filepath.Join(dir, "legacy.img"), make([]byte, 50), 0o644)
 	_ = os.WriteFile(filepath.Join(bucket, "half.img.part"), make([]byte, 50), 0o644)
@@ -955,5 +958,105 @@ func TestGalleryNativeThumbSizedFallbackNotCached(t *testing.T) {
 	}
 	if info, err := a.GalleryThumbCacheInfo(); err != nil || info.FileCount != 0 {
 		t.Fatalf("cache info = %+v err=%v, want nothing cached", info, err)
+	}
+}
+
+// TestGalleryThumbCacheVersioned: cache keys carry a
+// version, so an old build's small (220/320px) image can
+// never hash to a new tier's filename; initCacheDir
+// purges the orphaned pre-version files once and keeps
+// current-version ones.
+func TestGalleryThumbCacheVersioned(t *testing.T) {
+	// The v1 key formula (no version) must differ from v2
+	// for every tier, including 320 where the old small
+	// image used to collide.
+	for _, w := range []int{320, 640, 960} {
+		if galleryThumbKey("m", "a.jpg", 10, "2026-12-01T00:00:00Z", w) ==
+			galleryThumbKey("m", "a.jpg", 10, "2026-12-01T00:00:00Z", 220) {
+			t.Fatalf("tier %d key collides with old 220 key", w)
+		}
+	}
+	dir := t.TempDir()
+	bucket := filepath.Join(dir, "src1")
+	if err := os.MkdirAll(bucket, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldImg := filepath.Join(bucket, "oldkey.img")
+	oldNeg := filepath.Join(bucket, "oldkey.neg")
+	if err := os.WriteFile(oldImg, []byte("blurry"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldNeg, []byte("no"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc := &galleryThumbService{dir: dir}
+	svc.initCacheDir()
+	for _, p := range []string{oldImg, oldNeg} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("pre-version cache file %s not purged", p)
+		}
+	}
+	if svc.fileCount != 0 || svc.totalBytes != 0 {
+		t.Fatalf("account after purge = %d files %d bytes, want 0/0", svc.fileCount, svc.totalBytes)
+	}
+	// A current-version file survives the next init (marker
+	// present), and is accounted.
+	newImg := filepath.Join(bucket, galleryThumbKey("m", "a.jpg", 10, "t", 640)+".img")
+	if err := os.WriteFile(newImg, []byte("sharp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc2 := &galleryThumbService{dir: dir}
+	svc2.initCacheDir()
+	if _, err := os.Stat(newImg); err != nil {
+		t.Fatalf("current-version cache purged: %v", err)
+	}
+	if svc2.fileCount != 1 || svc2.totalBytes != 5 {
+		t.Fatalf("account = %d files %d bytes, want 1/5", svc2.fileCount, svc2.totalBytes)
+	}
+}
+
+// TestGalleryNativeMemoryKeyIncludesFileVersion: the
+// in-memory native-link cache is keyed by size+modTime
+// (and tier), so a photo replaced at the same path does
+// not keep showing the old image for the TTL.
+func TestGalleryNativeMemoryKeyIncludesFileVersion(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	var imgBuf bytes.Buffer
+	if err := jpeg.Encode(&imgBuf, image.NewRGBA(image.Rect(0, 0, 40, 30)), nil); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(imgBuf.Bytes())
+	}))
+	defer srv.Close()
+	th := &galleryStubThumber{
+		galleryStubProvider: &galleryStubProvider{listings: map[string][]domain.Node{}},
+		url:                 srv.URL + "/thumb.jpg",
+	}
+	a := newTestApp(t)
+	svc, err := a.galleryThumbs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	call := func(size int64, modTime string, width int) {
+		t.Helper()
+		key := galleryThumbKey("mnt-od", "a.jpg", size, modTime, width)
+		if _, err := svc.nativeURLCached(ctx, a, th, "_shared", "mnt-od", "a.jpg",
+			size, modTime, width, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call(10, "2026-12-01T00:00:00Z", 320)
+	call(10, "2026-12-01T00:00:00Z", 320) // memory hit
+	if th.calls != 1 {
+		t.Fatalf("provider calls = %d, want 1 (memory hit)", th.calls)
+	}
+	call(99, "2026-12-01T00:00:00Z", 320) // replaced photo, new size
+	call(99, "2026-12-02T00:00:00Z", 320) // new modTime
+	call(99, "2026-12-02T00:00:00Z", 640) // higher tier
+	if th.calls != 4 {
+		t.Fatalf("provider calls = %d, want 4 (size/modTime/tier each re-mint)", th.calls)
 	}
 }

@@ -88,20 +88,41 @@ const menuBarRecentImageLimit = 5
 // fine" apart from "something needs attention" without
 // re-deriving it from the job list.
 type MenuBarStatus struct {
-	Version         string               `json:"version"`
-	RunningJobs     []MenuBarJob         `json:"runningJobs"`
-	UploadBps       int64                `json:"uploadBps"`
-	DownloadBps     int64                `json:"downloadBps"`
-	MountedCount    int                  `json:"mountedCount"`
-	Mounts          []MenuBarMount       `json:"mounts"`
-	ExpiredMounts   []MenuBarMount       `json:"expiredMounts"`
-	LastSyncAt      string               `json:"lastSyncAt"`
-	ActiveTransfers int                  `json:"activeTransfers"`
-	UnavailableJobs int                  `json:"unavailableJobs"`
-	FailedJobs      int                  `json:"failedJobs"`
-	Jobs            []MenuBarJob         `json:"jobs"`
-	ImageHost       MenuBarImageHost     `json:"imageHost"`
-	RecentImages    []MenuBarRecentImage `json:"recentImages"`
+	Version         string         `json:"version"`
+	Header          MenuBarHeader  `json:"header"`
+	RunningJobs     []MenuBarJob   `json:"runningJobs"`
+	UploadBps       int64          `json:"uploadBps"`
+	DownloadBps     int64          `json:"downloadBps"`
+	MountedCount    int            `json:"mountedCount"`
+	Mounts          []MenuBarMount `json:"mounts"`
+	ExpiredMounts   []MenuBarMount `json:"expiredMounts"`
+	LastSyncAt      string         `json:"lastSyncAt"`
+	ActiveTransfers int            `json:"activeTransfers"`
+	UnavailableJobs int            `json:"unavailableJobs"`
+	FailedJobs      int            `json:"failedJobs"`
+	// Classified counts behind Header (menubar_header.go
+	// state table). PausableJobs is the 暂停全部 enablement
+	// count; the transfer counts partition the unsettled
+	// manual queue so the queue row never claims 空 over
+	// paused/failed entries.
+	WaitingConfirmJobs   int                  `json:"waitingConfirmJobs"`
+	PausedJobs           int                  `json:"pausedJobs"`
+	PausableJobs         int                  `json:"pausableJobs"`
+	AgentMissingJobs     int                  `json:"agentMissingJobs"`
+	NeverRanJobs         int                  `json:"neverRanJobs"`
+	CancelledJobs        int                  `json:"cancelledJobs"`
+	InterruptedJobs      int                  `json:"interruptedJobs"`
+	RunningTransfers     int                  `json:"runningTransfers"`
+	QueuedTransfers      int                  `json:"queuedTransfers"`
+	PausedTransfers      int                  `json:"pausedTransfers"`
+	FailedTransfers      int                  `json:"failedTransfers"`
+	InterruptedTransfers int                  `json:"interruptedTransfers"`
+	MountErrorCount      int                  `json:"mountErrorCount"`
+	MountUnknownCount    int                  `json:"mountUnknownCount"`
+	MountPendingCount    int                  `json:"mountPendingCount"`
+	Jobs                 []MenuBarJob         `json:"jobs"`
+	ImageHost            MenuBarImageHost     `json:"imageHost"`
+	RecentImages         []MenuBarRecentImage `json:"recentImages"`
 }
 
 // MenuBarStatusLight is the badge-poll shape
@@ -128,13 +149,22 @@ type MenuBarStatusLight struct {
 // recorded phase. LastSuccessAt / LastRunAt are RFC3339
 // UTC, "" when never.
 type MenuBarJob struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Phase         string `json:"phase"`
-	Percent       int    `json:"percent"`
-	Paused        bool   `json:"paused"`
-	Running       bool   `json:"running"`
-	RunOn         string `json:"runOn"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Phase   string `json:"phase"`
+	Percent int    `json:"percent"`
+	Paused  bool   `json:"paused"`
+	Running bool   `json:"running"`
+	RunOn   string `json:"runOn"`
+	// State is the job's one classified state from the
+	// header table (waiting-confirm / running / paused /
+	// agent-missing / unavailable / failed / interrupted /
+	// cancelled / never-ran / succeeded); CanRun is the
+	// menu's 立即运行 availability from the same table —
+	// false while running, waiting, unavailable or when
+	// the job's Agent is gone.
+	State         string `json:"state"`
+	CanRun        bool   `json:"canRun"`
 	LastSuccessAt string `json:"lastSuccessAt"`
 	LastRunAt     string `json:"lastRunAt"`
 }
@@ -173,6 +203,17 @@ type MenuBarImageHost struct {
 	MountID    string `json:"mountId"`
 	MountName  string `json:"mountName"`
 	Folder     string `json:"folder"`
+	// Status distinguishes the not-configured reasons the
+	// shell must word differently: "ready" (picked target
+	// loaded), "default" (never picked — the first
+	// supported drive, the same default the 图床 page
+	// shows, resolved here so ⌃⌥U works before any pick),
+	// "pending" (target/default drive exists but is still
+	// loading at startup — not deleted), "missing"
+	// (remembered drive deleted or no longer supports
+	// image hosting — re-pick, never silently switch),
+	// "none" (no supported drive at all).
+	Status string `json:"status"`
 }
 
 // MenuBarRecentImage is one recent 图床 link, ready to
@@ -197,6 +238,11 @@ type menuStatusCall struct {
 	result    MenuBarStatus
 	cacheable bool
 	retry     bool
+	// gen is the invalidation generation the aggregation
+	// started in; a later generation means an action
+	// (pause-all, run-job, settings save) landed while it
+	// was pulling, so its result is pre-action state.
+	gen uint64
 }
 
 func emptyMenuBarStatus() MenuBarStatus {
@@ -228,6 +274,7 @@ func cloneMenuBarStatus(st MenuBarStatus) MenuBarStatus {
 func (a *App) invalidateMenuStatusCache() {
 	a.menuStatusMu.Lock()
 	a.menuStatusCachedAt = time.Time{}
+	a.menuStatusGen++
 	a.menuStatusMu.Unlock()
 }
 
@@ -250,18 +297,24 @@ func (a *App) MenuBarStatus(ctx context.Context) MenuBarStatus {
 			return st
 		}
 		if call := a.menuStatusInflight; call != nil {
+			stale := call.gen != a.menuStatusGen
 			a.menuStatusMu.Unlock()
 			select {
 			case <-call.done:
-				if call.retry && ctx.Err() == nil {
-					continue // leader was cancelled; re-lead
+				if (call.retry || stale) && ctx.Err() == nil {
+					// Leader was cancelled, or an action
+					// invalidated mid-pull: its result is
+					// pre-action state — re-lead instead of
+					// showing it (暂停全部后重开菜单仍显示
+					// 运行中 was exactly this).
+					continue
 				}
 				return cloneMenuBarStatus(call.result)
 			case <-ctx.Done():
 				return emptyMenuBarStatus()
 			}
 		}
-		call := &menuStatusCall{done: make(chan struct{})}
+		call := &menuStatusCall{done: make(chan struct{}), gen: a.menuStatusGen}
 		a.menuStatusInflight = call
 		a.menuStatusMu.Unlock()
 
@@ -279,7 +332,7 @@ func (a *App) MenuBarStatus(ctx context.Context) MenuBarStatus {
 		}()
 
 		a.menuStatusMu.Lock()
-		if cacheable {
+		if cacheable && call.gen == a.menuStatusGen {
 			a.menuStatusCache = cloneMenuBarStatus(result)
 			a.menuStatusCachedAt = time.Now()
 		}
@@ -314,6 +367,8 @@ func (a *App) computeMenuBarStatus(ctx context.Context) (MenuBarStatus, bool) {
 		progressByID[p.JobID] = i
 	}
 	var lastSync *time.Time
+	var counts menuCounts
+	counts.jobs = len(jobs)
 	for _, job := range jobs {
 		mj := MenuBarJob{
 			ID: job.ID, Name: job.Name, Percent: -1,
@@ -353,24 +408,60 @@ func (a *App) computeMenuBarStatus(ctx context.Context) (MenuBarStatus, bool) {
 				}
 			}
 		}
-		// Status tiers for the menu header. Unavailable is
-		// its own tier (state unknown — neither running nor
-		// failed can be claimed). Failed means the most
-		// recent finished run failed and nothing is running
-		// now: phase "failed" when the executor reports it,
-		// else the run stamps (a last run exists and was not
-		// OK). A known cancelled/interrupted/done phase is
-		// not a failure even though its stamp is not-OK;
-		// LastRunOK=false with no last run means never ran.
+		// Classify into exactly one state from the header
+		// table (menubar_header.go). Unavailable splits
+		// into agent-missing (the job's Agent was deleted /
+		// never picked — a known configuration problem)
+		// vs unavailable proper (Agent exists, unreachable
+		// — state unknown). Failed means the most recent
+		// finished run failed and nothing is running now:
+		// phase "failed" when the executor reports it, else
+		// the run stamps. A known cancelled/interrupted/
+		// done phase is not a failure even though its stamp
+		// is not-OK; no last run at all means never ran.
+		agentMissing := false
+		if unavailable && job.RunOn != domain.RunOnLocal {
+			if ag, err := a.AgentForJob(job); err != nil || ag == nil {
+				agentMissing = true
+			}
+		}
 		switch {
+		case agentMissing:
+			mj.State = "agent-missing"
+			counts.agentMissing++
 		case unavailable:
-			st.UnavailableJobs++
+			mj.State = "unavailable"
+			counts.unavailable++
+		case mj.Running && mj.Phase == "waiting-confirm":
+			mj.State = "waiting-confirm"
+			counts.waitingConfirm++
+		case mj.Running && mj.Paused:
+			mj.State = "paused"
+			counts.pausedJobs++
 		case mj.Running:
-		case mj.Phase == "failed":
-			st.FailedJobs++
-		case lastRun != nil && !lastRunOK &&
-			mj.Phase != "cancelled" && mj.Phase != "interrupted" && mj.Phase != "done":
-			st.FailedJobs++
+			mj.State = "running"
+			counts.running++
+		case mj.Phase == "failed" ||
+			(lastRun != nil && !lastRunOK &&
+				mj.Phase != "cancelled" && mj.Phase != "interrupted" && mj.Phase != "done"):
+			mj.State = "failed"
+			counts.failedJobs++
+		case mj.Phase == "interrupted":
+			mj.State = "interrupted"
+			counts.interrupted++
+		case mj.Phase == "cancelled":
+			mj.State = "cancelled"
+			counts.cancelled++
+		case lastRun == nil && lastSuccess == nil && mj.Phase != "done":
+			mj.State = "never-ran"
+			counts.neverRan++
+		default:
+			mj.State = "succeeded"
+			counts.succeeded++
+		}
+		switch mj.State {
+		case "succeeded", "failed", "interrupted", "cancelled", "never-ran":
+			mj.CanRun = true
 		}
 		mj.LastRunAt = menuBarStamp(lastRun)
 		mj.LastSuccessAt = menuBarStamp(lastSuccess)
@@ -397,6 +488,7 @@ func (a *App) computeMenuBarStatus(ctx context.Context) (MenuBarStatus, bool) {
 		for _, t := range a.Queue.List() {
 			switch t.Status {
 			case domain.TransferRunning:
+				counts.transfersRunning++
 				st.ActiveTransfers++
 				switch t.Kind {
 				case domain.TransferUpload:
@@ -405,8 +497,17 @@ func (a *App) computeMenuBarStatus(ctx context.Context) (MenuBarStatus, bool) {
 					st.DownloadBps += t.SpeedBps
 				}
 			case domain.TransferQueued:
+				counts.transfersQueued++
 				st.ActiveTransfers++
+			case domain.TransferPaused:
+				counts.transfersPaused++
+			case domain.TransferFailed:
+				counts.transfersFailed++
+			case domain.TransferInterrupted:
+				counts.transfersInterrupted++
 			}
+			// Completed / cancelled are settled: counted
+			// nowhere, they block no idle claim.
 		}
 	}
 
@@ -441,16 +542,111 @@ func (a *App) computeMenuBarStatus(ctx context.Context) (MenuBarStatus, bool) {
 			mm.FPState = fp.State
 		}
 		st.Mounts = append(st.Mounts, mm)
-		if mm.AuthExpired {
+		if mm.AuthExpired || mm.FPState == "auth_expired" {
 			st.ExpiredMounts = append(st.ExpiredMounts, mm)
 		}
+		// One mount state per drive for the header table.
+		switch {
+		case mm.AuthExpired || mm.FPState == "auth_expired":
+			counts.mountsExpired++
+			if counts.firstExpiredName == "" {
+				counts.firstExpiredName = m.DisplayName
+			}
+		case m.Status == domain.MountError || m.Status == domain.MountOffline ||
+			mm.FPState == "error" || mm.FPState == "daemon_offline":
+			counts.mountsError++
+		case mm.FPState == "unknown":
+			counts.mountsUnknown++
+		case mm.FPState == "system_disabled" || mm.FPState == "enabling" ||
+			mm.FPState == "loading":
+			counts.mountsPending++
+		}
 	}
+	// Persisted drives that have not finished loading are
+	// unknown, not absent: they block any idle claim and
+	// keep the aggregation out of the cache until they land.
+	entries := a.menuMountUniverse()
+	for _, e := range entries {
+		if !e.loaded {
+			counts.mountsUnknown++
+		}
+	}
+	counts.mounted = st.MountedCount
 
 	// --- 图床 target + recent links ---
 	settings, _ := a.GetSettings()
-	st.ImageHost = menuBarImageHost(settings, mounts)
+	st.ImageHost = resolveMenuBarImageHost(settings, entries)
 	st.RecentImages = a.menuBarRecentImages(time.Now())
-	return st, ctx.Err() == nil
+
+	// --- Header + classified counts (one table) ---
+	st.Header = computeMenuHeader(counts, st.UploadBps, st.DownloadBps, lastSync, time.Now())
+	st.UnavailableJobs = counts.unavailable
+	st.FailedJobs = counts.failedJobs
+	st.WaitingConfirmJobs = counts.waitingConfirm
+	st.PausedJobs = counts.pausedJobs
+	st.PausableJobs = counts.pausable()
+	st.AgentMissingJobs = counts.agentMissing
+	st.NeverRanJobs = counts.neverRan
+	st.CancelledJobs = counts.cancelled
+	st.InterruptedJobs = counts.interrupted
+	st.RunningTransfers = counts.transfersRunning
+	st.QueuedTransfers = counts.transfersQueued
+	st.PausedTransfers = counts.transfersPaused
+	st.FailedTransfers = counts.transfersFailed
+	st.InterruptedTransfers = counts.transfersInterrupted
+	st.MountErrorCount = counts.mountsError
+	st.MountUnknownCount = counts.mountsUnknown
+	st.MountPendingCount = counts.mountsPending
+	// Cacheable only when every source was actually read:
+	// a degraded pull (unavailable jobs, unknown mounts,
+	// 图床 target still loading) or a cut-short one must
+	// not be replayed for the TTL as if authoritative —
+	// closing and reopening the menu re-pulls instead of
+	// showing the same wrong header.
+	cacheable := ctx.Err() == nil && !counts.degraded() &&
+		st.ImageHost.Status != "pending"
+	return st, cacheable
+}
+
+// menuMountEntry is one known drive: loaded in memory, or
+// persisted in the DB but still loading at startup.
+type menuMountEntry struct {
+	mount  *domain.Mount
+	loaded bool
+}
+
+// menuMountUniverse lists every known drive in persisted
+// (sidebar) order, loaded version winning, plus any
+// loaded-only drives after. Existence questions (图床
+// target deleted? default target?) answer from this list,
+// so "still loading" is never misread as "deleted" — the
+// DB row is proof the drive exists before it loads.
+func (a *App) menuMountUniverse() []menuMountEntry {
+	loaded := a.ListMounts()
+	loadedByID := make(map[string]*domain.Mount, len(loaded))
+	for _, m := range loaded {
+		loadedByID[m.ID] = m
+	}
+	var out []menuMountEntry
+	seen := map[string]bool{}
+	if a.DB != nil {
+		if persisted, err := a.DB.ListMounts(); err == nil {
+			for _, pm := range persisted {
+				seen[pm.Mount.ID] = true
+				if m, ok := loadedByID[pm.Mount.ID]; ok {
+					out = append(out, menuMountEntry{m, true})
+				} else {
+					out = append(out, menuMountEntry{pm.Mount, false})
+				}
+			}
+		}
+	}
+	for _, m := range loaded {
+		if !seen[m.ID] {
+			out = append(out, menuMountEntry{m, true})
+		}
+	}
+	return out
 }
 
 // MenuBarStatusLight is the badge poll: auth-expired
@@ -480,7 +676,11 @@ func (a *App) MenuBarStatusLight() MenuBarStatusLight {
 // aggregation to wait behind.
 func (a *App) MenuBarImageHostTarget() MenuBarImageHost {
 	settings, _ := a.GetSettings()
-	return menuBarImageHost(settings, a.ListMounts())
+	return a.menuBarImageHost(settings)
+}
+
+func (a *App) menuBarImageHost(settings Settings) MenuBarImageHost {
+	return resolveMenuBarImageHost(settings, a.menuMountUniverse())
 }
 
 // menuBarPercent derives a 0–100 percent, preferring
@@ -516,25 +716,77 @@ func menuBarStamp(t *time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// menuBarImageHost resolves the Settings 图床 target
-// against the loaded mounts (see MenuBarImageHost). A
-// remembered folder of "" is the mount root the user
-// picked — key presence decides, not non-emptiness.
-func menuBarImageHost(settings Settings, mounts []*domain.Mount) MenuBarImageHost {
+// resolveMenuBarImageHost resolves the Settings 图床
+// target against every known drive (loaded + still
+// loading; see MenuBarImageHost.Status). A remembered
+// folder of "" is the mount root the user picked — key
+// presence decides, not non-emptiness.
+//
+// Never picked (MountID "") falls back to the first
+// supported drive in creation order — the same default
+// the 图床 page shows (resolveImageHostMount 'default'),
+// resolved core-side so ⌃⌥U works before the user ever
+// opens the page or picks a drive; the page persists
+// that default on entry, so both sides converge. A
+// remembered drive that is gone is "missing", never a
+// silent switch to the default. A target (picked or
+// default) that exists but has not finished loading is
+// "pending", never "missing" — the just-started ⌃⌥U
+// misreport this fixes.
+func resolveMenuBarImageHost(settings Settings, entries []menuMountEntry) MenuBarImageHost {
 	ih := MenuBarImageHost{
 		MountID: settings.ImageHostMountID,
 		Folder:  menuBarDefaultImageHostFolder,
+		Status:  "none",
 	}
-	if ih.MountID == "" {
+	folderFor := func(mountID string) string {
+		if folder, ok := settings.ImageHostFolders[mountID]; ok {
+			return folder
+		}
+		return menuBarDefaultImageHostFolder
+	}
+	if ih.MountID != "" {
+		ih.Folder = folderFor(ih.MountID)
+		for _, e := range entries {
+			if e.mount.ID != ih.MountID {
+				continue
+			}
+			ih.MountName = e.mount.DisplayName
+			switch {
+			case !e.mount.Caps.SupportsImageHost:
+				ih.Status = "missing"
+			case !e.loaded:
+				ih.Status = "pending"
+			default:
+				ih.Status = "ready"
+				ih.Configured = true
+			}
+			return ih
+		}
+		ih.Status = "missing"
 		return ih
 	}
-	if folder, ok := settings.ImageHostFolders[ih.MountID]; ok {
-		ih.Folder = folder
+	for _, e := range entries {
+		if !e.mount.Caps.SupportsImageHost {
+			continue
+		}
+		ih.MountID = e.mount.ID
+		ih.MountName = e.mount.DisplayName
+		ih.Folder = folderFor(e.mount.ID)
+		if e.loaded {
+			ih.Status = "default"
+			ih.Configured = true
+		} else {
+			ih.Status = "pending"
+		}
+		return ih
 	}
-	for _, m := range mounts {
-		if m.ID == ih.MountID {
-			ih.MountName = m.DisplayName
-			ih.Configured = m.Caps.SupportsImageHost
+	// No supported drive known. If drives are still
+	// loading, one of them may support it — pending, not
+	// a definitive "none".
+	for _, e := range entries {
+		if !e.loaded {
+			ih.Status = "pending"
 			return ih
 		}
 	}
@@ -681,7 +933,10 @@ func (a *App) PauseAllSyncJobs(ctx context.Context) (paused, unknown int, err er
 			unknown++
 			continue
 		}
-		if !p.Running || p.Paused {
+		if !p.Running || p.Paused || p.Phase == "waiting-confirm" {
+			// Already paused, or held at the delete gate:
+			// neither is newly pausable (same table as the
+			// header's PausableJobs count).
 			continue
 		}
 		job := jobByID[p.JobID]
@@ -717,7 +972,7 @@ func (a *App) PauseAllSyncJobs(ctx context.Context) (paused, unknown int, err er
 	}
 	if unknown > 0 {
 		parts = append(parts, fmt.Sprintf(
-			"有 %d 个任务状态未知（拿不到它所在 Agent 的状态），没能确认是否已暂停", unknown))
+			"有 %d 个任务没能确认是否已暂停（连不上或找不到它所在的 Agent）", unknown))
 	}
 	return paused, unknown, fmt.Errorf("app: %s", strings.Join(parts, "；"))
 }

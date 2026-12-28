@@ -118,8 +118,9 @@ export function galleryEmptyState(
  * Retina is 2, beyond that is bytes nobody can see), so a
  * 300px card on a Retina screen asks for 600 and the backend
  * serves its 640 tier instead of upscaling 320. Measured per
- * card at request time, so column-count/window changes apply
- * to cards not yet loaded without re-fetching loaded ones.
+ * card at request time; loaded cards re-fetch only when a
+ * column-count/window change grows them into a higher tier
+ * (thumbNeedsUpgrade).
  * Unknown width (not laid out yet) falls back to 320. */
 export function thumbRequestWidth(displayWidth: number, devicePixelRatio: number): number {
   if (!Number.isFinite(displayWidth) || displayWidth <= 0) return 320
@@ -127,6 +128,24 @@ export function thumbRequestWidth(displayWidth: number, devicePixelRatio: number
     ? Math.min(devicePixelRatio, 2)
     : 1
   return Math.ceil(displayWidth * dpr)
+}
+
+/** Backend tier a request width lands in (mirrors
+ * galleryThumbWidth in gallery_thumb.go: >800 → 960,
+ * >400 → 640, else 320). */
+export function thumbTier(requestWidth: number): number {
+  if (!Number.isFinite(requestWidth) || requestWidth <= 400) return 320
+  return requestWidth > 800 ? 960 : 640
+}
+
+/** A loaded card needs a sharper thumbnail when its display
+ * size grew into a higher tier (fewer columns / wider
+ * window): the loaded tier no longer covers card × DPR.
+ * Same or lower tier keeps the loaded image — no refetch
+ * churn when cards shrink. */
+export function thumbNeedsUpgrade(loadedTier: number, displayWidth: number, devicePixelRatio: number): boolean {
+  if (!loadedTier) return false
+  return thumbTier(thumbRequestWidth(displayWidth, devicePixelRatio)) > loadedTier
 }
 
 /** Density slider is 3–6 columns; anything else clamps. */

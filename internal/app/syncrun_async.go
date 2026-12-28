@@ -76,6 +76,7 @@ func (a *App) StartSyncJobAsyncMode(job *domain.SyncJob, plan *sync.Plan, requir
 // "confirm" (run with deletes), "non-deletes" (strip deletes
 // and run the rest), "cancel" (run nothing).
 func (a *App) ResolveSyncConfirm(jobID, choice string) error {
+	defer a.invalidateMenuStatusCache()
 	switch choice {
 	case "confirm", "non-deletes", "cancel":
 	default:

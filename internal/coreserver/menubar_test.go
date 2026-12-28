@@ -43,6 +43,11 @@ func TestMenuStatusShapeAndAuth(t *testing.T) {
 		"version", "runningJobs", "uploadBps", "downloadBps",
 		"mountedCount", "mounts", "expiredMounts", "lastSyncAt",
 		"activeTransfers", "unavailableJobs", "failedJobs",
+		"header", "waitingConfirmJobs", "pausedJobs", "pausableJobs",
+		"agentMissingJobs", "neverRanJobs", "cancelledJobs",
+		"interruptedJobs", "runningTransfers", "queuedTransfers",
+		"pausedTransfers", "failedTransfers", "interruptedTransfers",
+		"mountErrorCount", "mountUnknownCount", "mountPendingCount",
 		"jobs", "imageHost", "recentImages",
 	} {
 		if _, ok := out[key]; !ok {
@@ -59,7 +64,7 @@ func TestMenuStatusShapeAndAuth(t *testing.T) {
 	if !ok {
 		t.Fatalf("imageHost = %v, want object", out["imageHost"])
 	}
-	for _, key := range []string{"configured", "mountId", "mountName", "folder"} {
+	for _, key := range []string{"configured", "mountId", "mountName", "folder", "status"} {
 		if _, ok := ih[key]; !ok {
 			t.Errorf("imageHost missing key %q (%v)", key, ih)
 		}
@@ -222,16 +227,16 @@ func TestMenuStatusLightAndImageHost(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("menu-image-host code = %d, out = %v", code, out)
 	}
-	if len(out) != 4 {
-		t.Fatalf("menu-image-host shape = %v, want exactly {configured, mountId, mountName, folder}", out)
+	if len(out) != 5 {
+		t.Fatalf("menu-image-host shape = %v, want exactly {configured, mountId, mountName, folder, status}", out)
 	}
-	for _, key := range []string{"configured", "mountId", "mountName", "folder"} {
+	for _, key := range []string{"configured", "mountId", "mountName", "folder", "status"} {
 		if _, ok := out[key]; !ok {
 			t.Errorf("menu-image-host missing key %q (%v)", key, out)
 		}
 	}
-	if out["configured"] != false {
-		t.Fatalf("menu-image-host configured = %v, want false on an empty app", out["configured"])
+	if out["configured"] != false || out["status"] != "none" {
+		t.Fatalf("menu-image-host = %v, want configured=false status=none on an empty app", out)
 	}
 	if code, _ := menuReq(t, s, http.MethodGet, "/api/menu-image-host", "", "wrong"); code != http.StatusUnauthorized {
 		t.Fatalf("menu-image-host wrong token code = %d, want 401", code)

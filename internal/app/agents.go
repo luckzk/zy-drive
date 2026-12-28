@@ -561,6 +561,7 @@ func (a *App) TriggerAgentJobMode(ctx context.Context, jobID string, incremental
 // resume/cancel, v0.72.37): local runs flip their in-process
 // gate/context, Agent runs get the action over the Agent API.
 func (a *App) ControlSyncJob(ctx context.Context, jobID, action string) error {
+	defer a.invalidateMenuStatusCache()
 	var job *domain.SyncJob
 	for _, j := range a.ListSyncJobs() {
 		if j.ID == jobID {

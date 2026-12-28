@@ -157,6 +157,13 @@ type App struct {
 	menuStatusCache    MenuBarStatus
 	menuStatusCachedAt time.Time
 	menuStatusInflight *menuStatusCall
+	// menuStatusGen bumps on every invalidation (menu
+	// actions, settings saves): an aggregation that started
+	// before the bump must neither be joined by later
+	// callers nor written into the cache when it lands —
+	// that is how 暂停全部 used to resurrect "运行中" for
+	// the cache TTL.
+	menuStatusGen uint64
 	// continuous is the desktop's 持续同步 watcher set for
 	// local jobs (v0.72.57), created lazily by
 	// StartContinuousWatchers. Guarded by continuousMu.

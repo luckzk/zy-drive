@@ -16,7 +16,9 @@ import {
   sourceLabel,
   streamCount,
   thumbModeLabel,
+  thumbNeedsUpgrade,
   thumbRequestWidth,
+  thumbTier,
   createThumbQueue,
 } from '../src/lib/gallery.ts'
 
@@ -144,4 +146,23 @@ test('thumbnail request width: display width x DPR capped at 2', () => {
   assert.equal(thumbRequestWidth(Number.NaN, 2), 320)
   assert.equal(thumbRequestWidth(300, 0), 300)
   assert.equal(thumbRequestWidth(300, Number.NaN), 300)
+})
+
+test('thumb tier upgrade: grown cards re-fetch, shrunk cards keep', () => {
+  assert.equal(thumbTier(320), 320)
+  assert.equal(thumbTier(400), 320)
+  assert.equal(thumbTier(401), 640)
+  assert.equal(thumbTier(800), 640)
+  assert.equal(thumbTier(801), 960)
+  // Loaded at 320 (160px card @2x), columns drop so the card
+  // is now 300px @2x = 600 -> 640 tier: upgrade.
+  assert.equal(thumbNeedsUpgrade(320, 300, 2), true)
+  // 480px @2x = 960 tier from 640: upgrade.
+  assert.equal(thumbNeedsUpgrade(640, 480, 2), true)
+  // Same tier, or card shrank: keep the loaded image.
+  assert.equal(thumbNeedsUpgrade(640, 300, 2), false)
+  assert.equal(thumbNeedsUpgrade(960, 160, 2), false)
+  assert.equal(thumbNeedsUpgrade(320, 160, 2), false)
+  // Nothing loaded yet: the initial fetch handles it.
+  assert.equal(thumbNeedsUpgrade(0, 480, 2), false)
 })

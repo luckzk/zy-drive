@@ -30,7 +30,9 @@ import {
   sourceColor,
   sourceLabel,
   thumbModeLabel,
+  thumbNeedsUpgrade,
   thumbRequestWidth,
+  thumbTier,
   type GalleryLayout,
   type ThumbQueueHandle,
 } from '../lib/gallery'
@@ -847,9 +849,10 @@ export default function GalleryPage({
               >
                 {group.items.map((it) => (
                   <GalleryCard
-                    key={`${itemKey(it)}\n${it.modTime}`}
+                    key={`${itemKey(it)}\n${it.modTime}\n${it.size}`}
                     item={it}
                     layout={layout}
+                    columns={columns}
                     sourceName={sourceOf(it.sourceId) ? sourceLabel(sourceOf(it.sourceId)!) : ''}
                     selected={checked.has(itemKey(it))}
                     onOpen={() => openItem(it)}
@@ -1069,6 +1072,7 @@ const thumbQueue = createThumbQueue(6)
 function GalleryCard({
   item,
   layout,
+  columns,
   sourceName,
   selected,
   onOpen,
@@ -1077,6 +1081,7 @@ function GalleryCard({
 }: {
   item: GalleryItem
   layout: GalleryLayout
+  columns: number
   sourceName: string
   selected: boolean
   onOpen: () => void
@@ -1088,6 +1093,9 @@ function GalleryCard({
   const [dims, setDims] = useState<{ w: number; h: number } | null>(
     item.width && item.height ? { w: item.width, h: item.height } : null,
   )
+  // Tier the loaded thumbnail was fetched at (320/640/960);
+  // growing the card into a higher tier re-fetches sharper.
+  const loadedTierRef = useRef(0)
 
   useEffect(() => {
     const el = ref.current
@@ -1110,17 +1118,22 @@ function GalleryCard({
         // Retina cards get 640/960-tier thumbnails instead of
         // an upscaled 320. Cards already loaded keep theirs —
         // a column/window change only affects new requests.
-        handle = thumbQueue.enqueue(() =>
-          api.galleryThumbnail(
+        let requestWidth = 320
+        handle = thumbQueue.enqueue(() => {
+          requestWidth = thumbRequestWidth(ref.current?.clientWidth ?? 0, window.devicePixelRatio)
+          return api.galleryThumbnail(
             item.sourceId, item.mountId, item.ref, item.name, item.kind, item.size, item.modTime,
-            thumbRequestWidth(ref.current?.clientWidth ?? 0, window.devicePixelRatio),
-          ),
-        )
+            requestWidth,
+          )
+        })
         handle.promise
           .then((res) => {
             if (cancelled) return
             if (res.placeholder || !res.url) setThumb('placeholder')
-            else setThumb({ url: res.url, generated: res.generated })
+            else {
+              loadedTierRef.current = thumbTier(requestWidth)
+              setThumb({ url: res.url, generated: res.generated })
+            }
             if (res.width && res.height) setDims({ w: res.width, h: res.height })
           })
           .catch((e) => {
@@ -1141,6 +1154,52 @@ function GalleryCard({
       observer.disconnect()
     }
   }, [item, thumb])
+
+  // Card grew (fewer columns / layout switch / wider
+  // window) into a higher thumbnail tier: re-fetch sharper
+  // through the same 6-concurrency queue, debounced so a
+  // slider drag does not queue a fetch per step. The old
+  // image stays on screen until the sharper one lands —
+  // no placeholder flash, and a failed upgrade keeps it.
+  useEffect(() => {
+    if (!thumb || thumb === 'placeholder') return
+    let cancelled = false
+    let handle: ThumbQueueHandle<GalleryThumbResult> | null = null
+    let timer = 0
+    const schedule = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(check, 300)
+    }
+    const check = () => {
+      const el = ref.current
+      if (!el || cancelled) return
+      if (!thumbNeedsUpgrade(loadedTierRef.current, el.clientWidth, window.devicePixelRatio)) return
+      let requestWidth = 320
+      handle = thumbQueue.enqueue(() => {
+        requestWidth = thumbRequestWidth(ref.current?.clientWidth ?? 0, window.devicePixelRatio)
+        return api.galleryThumbnail(
+          item.sourceId, item.mountId, item.ref, item.name, item.kind, item.size, item.modTime,
+          requestWidth,
+        )
+      })
+      handle.promise
+        .then((res) => {
+          if (cancelled || res.placeholder || !res.url) return
+          loadedTierRef.current = thumbTier(requestWidth)
+          setThumb({ url: res.url, generated: res.generated })
+          if (res.width && res.height) setDims({ w: res.width, h: res.height })
+        })
+        .catch(() => { /* keep the loaded image */ })
+    }
+    schedule()
+    window.addEventListener('resize', schedule)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      window.removeEventListener('resize', schedule)
+      handle?.cancel()
+    }
+  }, [columns, layout, item, thumb])
 
   const aspect = layout === 'grid' ? 4 / 3 : cardAspect(dims?.w, dims?.h)
   return (
