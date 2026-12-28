@@ -8,10 +8,10 @@ package app
 // SHA256 校验后喂现有 Agent /api/update 切换（校验架构/版本、
 // 保留旧版回滚都在 Agent 侧）。手动上传保留作兜底。
 //
-// 桌面：查官网 https://zydrive.tool.mba/version.json（格式见
-// docs/update-channels.md），有新版只提示 + 给下载链接，不做
-// 静默自替换。接口不存在/查不到如实报「暂无更新信息」，
-// 不假装已是最新。
+// 桌面：同样查 GitHub 最新 Release（desktopupdate.go），
+// 下载 zip + SHA256 校验 + 解压校验后，由独立脚本在旧版
+// 退出后替换 /Applications/ZyDrive.app。查不到如实报
+// 连不上/限流，不假装已是最新。
 //
 // 未认证 GitHub API 有速率限制（60 次/小时/IP），403/429
 // 如实报错，不重试轰炸。
@@ -27,7 +27,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/luckzk/zy-drive/internal/agentapi"
 	"github.com/luckzk/zy-drive/internal/netproxy"
@@ -38,7 +37,6 @@ import (
 var (
 	githubAPIBase       = "https://api.github.com"
 	githubRepo          = "luckzk/zy-drive"
-	desktopVersionURL   = "https://zydrive.tool.mba/version.json"
 	releaseHTTPClientFn = func() *http.Client { return netproxy.NewClient(120) }
 )
 
@@ -61,6 +59,7 @@ type githubRelease struct {
 	Name        string        `json:"name"`
 	HTMLURL     string        `json:"html_url"`
 	PublishedAt string        `json:"published_at"`
+	Body        string        `json:"body"`
 	Assets      []githubAsset `json:"assets"`
 }
 
@@ -104,23 +103,23 @@ func fetchLatestRelease(ctx context.Context) (*githubRelease, error) {
 	req.Header.Set("User-Agent", "ZyDrive/"+version.AppVersion)
 	resp, err := releaseHTTPClientFn().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("查 GitHub 最新版失败（网络不通？）：%v", err)
+		return nil, &releaseFetchError{kind: releaseFetchNetwork, msg: fmt.Sprintf("查 GitHub 最新版失败（网络不通？）：%v", err)}
 	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, fmt.Errorf("GitHub 上还没有发布任何 Release，暂时无法从 GitHub 更新，可用手动上传")
+		return nil, &releaseFetchError{kind: releaseFetchNotFound, msg: "GitHub 上还没有发布任何 Release，暂时无法从 GitHub 更新，可用手动上传"}
 	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests:
-		return nil, fmt.Errorf("GitHub 接口限流（未认证每小时 60 次），稍后再试，或用手动上传")
+		return nil, &releaseFetchError{kind: releaseFetchRateLimit, msg: "GitHub 接口限流（未认证每小时 60 次），稍后再试，或用手动上传"}
 	case resp.StatusCode != http.StatusOK:
-		return nil, fmt.Errorf("查 GitHub 最新版失败：HTTP %d", resp.StatusCode)
+		return nil, &releaseFetchError{kind: releaseFetchHTTP, msg: fmt.Sprintf("查 GitHub 最新版失败：HTTP %d", resp.StatusCode)}
 	}
 	var rel githubRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("GitHub 返回看不懂：%v", err)
+		return nil, &releaseFetchError{kind: releaseFetchParse, msg: fmt.Sprintf("GitHub 返回看不懂：%v", err)}
 	}
 	if rel.version() == "" {
-		return nil, fmt.Errorf("GitHub 最新 Release 没有版本号")
+		return nil, &releaseFetchError{kind: releaseFetchParse, msg: "GitHub 最新 Release 没有版本号"}
 	}
 	return &rel, nil
 }
@@ -267,64 +266,4 @@ func (a *App) AgentUpdateFromGitHub(ctx context.Context, id string) (*agentapi.U
 		return nil, fmt.Errorf("%s", humanAgentError(ag, err))
 	}
 	return resp, nil
-}
-
-// DesktopUpdateCheck is CheckDesktopUpdate's result. Available
-// is false when version.json cannot be fetched — the UI must
-// say 暂无更新信息， never 已是最新.
-type DesktopUpdateCheck struct {
-	CurrentVersion string `json:"currentVersion"`
-	LatestVersion  string `json:"latestVersion,omitempty"`
-	HasUpdate      bool   `json:"hasUpdate"`
-	Available      bool   `json:"available"`
-	URL            string `json:"url,omitempty"`
-	Notes          string `json:"notes,omitempty"`
-	Message        string `json:"message,omitempty"`
-}
-
-// desktopVersionFile is https://zydrive.tool.mba/version.json:
-// {"version":"0.74.0","url":"https://…/ZyDrive-….zip","notes":"…"}
-type desktopVersionFile struct {
-	Version string `json:"version"`
-	URL     string `json:"url"`
-	Notes   string `json:"notes"`
-}
-
-// CheckDesktopUpdate queries the official version.json.
-func (a *App) CheckDesktopUpdate(ctx context.Context) *DesktopUpdateCheck {
-	out := &DesktopUpdateCheck{CurrentVersion: version.AppVersion}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, desktopVersionURL, nil)
-	if err != nil {
-		out.Message = "暂无更新信息"
-		return out
-	}
-	req.Header.Set("User-Agent", "ZyDrive/"+version.AppVersion)
-	resp, err := releaseHTTPClientFn().Do(req)
-	if err != nil {
-		out.Message = "暂无更新信息（官网连不上）"
-		return out
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		out.Message = "暂无更新信息"
-		return out
-	}
-	var vf desktopVersionFile
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&vf); err != nil || vf.Version == "" {
-		out.Message = "暂无更新信息"
-		return out
-	}
-	out.Available = true
-	out.LatestVersion = strings.TrimPrefix(vf.Version, "v")
-	out.URL = vf.URL
-	out.Notes = vf.Notes
-	out.HasUpdate = compareVersions(out.LatestVersion, out.CurrentVersion) > 0
-	if out.HasUpdate {
-		out.Message = fmt.Sprintf("有新版 %s", out.LatestVersion)
-	} else {
-		out.Message = "已是最新版"
-	}
-	return out
 }

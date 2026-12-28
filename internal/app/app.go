@@ -337,7 +337,12 @@ type App struct {
 	vaultMu       sync.Mutex
 	vaultUnlocked map[string]*vaultUnlocked
 	// cloud189Mu guards cloud189Login.
-	cloud189Mu sync.Mutex
+	// desktopUpdate is the GitHub desktop-update download/
+	// staging state (desktopupdate.go), guarded by
+	// desktopUpdateMu. Zero value usable (idle).
+	desktopUpdateMu sync.Mutex
+	desktopUpdate   desktopUpdateState
+	cloud189Mu      sync.Mutex
 	// cloud189Login holds the in-flight 189 login state (plan
 	// §4.1/§4.2a, G5): pending QR/password logins, held sessions
 	// waiting for the wizard save, and stashed token rotations.

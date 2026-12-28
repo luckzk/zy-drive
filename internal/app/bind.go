@@ -403,9 +403,31 @@ func (s *DesktopService) AgentUpdateFromGitHub(ctx context.Context, id string) (
 	return s.app.AgentUpdateFromGitHub(ctx, id)
 }
 
-// CheckDesktopUpdate queries the official version.json.
+// CheckDesktopUpdate queries the latest GitHub Release.
 func (s *DesktopService) CheckDesktopUpdate(ctx context.Context) *DesktopUpdateCheck {
 	return s.app.CheckDesktopUpdate(ctx)
+}
+
+// StartDesktopUpdate starts downloading + verifying + staging
+// the latest desktop release in the background.
+func (s *DesktopService) StartDesktopUpdate(ctx context.Context) (*DesktopUpdateStatus, error) {
+	return s.app.StartDesktopUpdate(ctx)
+}
+
+// DesktopUpdateStatus returns the update download/staging state.
+func (s *DesktopService) DesktopUpdateStatus() *DesktopUpdateStatus {
+	return s.app.DesktopUpdateStatus()
+}
+
+// CancelDesktopUpdate cancels an in-flight update download.
+func (s *DesktopService) CancelDesktopUpdate() *DesktopUpdateStatus {
+	return s.app.CancelDesktopUpdate()
+}
+
+// InstallDesktopUpdate launches the detached installer for a
+// staged update; the frontend then confirms exit.
+func (s *DesktopService) InstallDesktopUpdate(ctx context.Context) error {
+	return s.app.InstallDesktopUpdate(ctx)
 }
 
 // TestAgent calls the Agent's unauthenticated /api/health and reports

@@ -14,9 +14,9 @@ export { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExi
 import type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo } from '../lib/vault'
 
 export type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo }
-import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
+import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, DesktopUpdateStatus, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
 
-export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
+export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, DesktopUpdateStatus, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path)
@@ -262,6 +262,15 @@ export const api = {
   agentUpdateFromGitHub: async (id: string) =>
     nonNullOne(await DesktopService.agentUpdateFromGitHub(id)),
   checkDesktopUpdate: async () => nonNullOne(await DesktopService.checkDesktopUpdate()),
+  // 桌面版从 GitHub 更新：start/cancel 可能只回状态或不回
+  // （undefined 归一成 null，调用方随后拉 status 为准）。
+  startDesktopUpdate: async (): Promise<DesktopUpdateStatus | null> =>
+    (await DesktopService.startDesktopUpdate()) ?? null,
+  desktopUpdateStatus: async (): Promise<DesktopUpdateStatus> =>
+    nonNullOne(await DesktopService.desktopUpdateStatus()),
+  cancelDesktopUpdate: async (): Promise<DesktopUpdateStatus | null> =>
+    (await DesktopService.cancelDesktopUpdate()) ?? null,
+  installDesktopUpdate: () => DesktopService.installDesktopUpdate(),
   updateMountGroup: (id: string, group: string) => DesktopService.updateMountGroup(id, group),
   updateMountMeta: (id: string, displayName: string, group: string) => DesktopService.updateMountMeta(id, displayName, group),
   moveMount: (id: string, group: string, index: number) => DesktopService.moveMount(id, group, index),

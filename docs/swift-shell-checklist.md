@@ -39,7 +39,7 @@
 | ☑ | `AgentSystem` | `api.agentSystem` | id←ListAgents（联网只读） |
 | ☑ | `BrowseCached` | `api.browseCached` | mountID←ListMounts，ref←该盘 rootRef（只读缓存，不触发刷新） |
 | ☑ | `BuiltinOAuthClientID` | `api.builtinOAuthClientID` | provider←枚举任一值（只判非空，不打印值） |
-| ☑ | `CheckDesktopUpdate` | `api.checkDesktopUpdate` | 无参（联网查 version.json） |
+| ☑ | `CheckDesktopUpdate` | `api.checkDesktopUpdate` | 无参（联网查 GitHub Release） |
 | ☑ | `CheckDownloadDir` | `api.checkDownloadDir` | path←GetSettings 的 downloadDir 或已知存在目录 |
 | ☑ | `DeletePolicyForJob` | `api.deletePolicyForJob` | job←ListSyncJobs 任一项（纯计算） |
 | ☑ | `GetBrowseState` | `api.getBrowseState` | mountID←ListMounts（会向 provider 校验，联网只读） |

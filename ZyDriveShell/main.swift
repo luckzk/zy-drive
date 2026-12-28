@@ -2656,7 +2656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             self.updateCheckInFlight = false
             if let error = error {
                 self.notify("检查更新没成功",
-                            menuHumanError(error, fallback: "没能连上更新服务，稍后再试"),
+                            menuHumanError(error, fallback: "没能连上 GitHub，稍后再试"),
                             sound: true,
                             kind: .update, id: "update-check")
                 return
@@ -2669,12 +2669,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let latest = versioned(menuStr(dict["latestVersion"]))
             if menuBool(dict["hasUpdate"]) {
                 self.notify(latest.isEmpty ? "有新版本可用" : "有新版本 \(latest)",
-                            current.isEmpty ? "已打开设置页看更新"
-                                : "当前 \(current)，已打开设置页看更新",
+                            current.isEmpty ? "已打开设置页，可在那里下载并更新"
+                                : "当前 \(current)，已打开设置页，可在那里下载并更新",
                             sound: true,
                             kind: .update, id: "update-check")
                 self.sendMenuRoute("settings-about")
-            } else if menuBool(dict["available"]) || !latest.isEmpty {
+            } else if menuBool(dict["available"]) {
                 self.notify("已是最新版本",
                             current.isEmpty ? "没有发现新版本"
                                 : "当前 \(current) 就是最新",
@@ -2682,7 +2682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             } else {
                 let message = menuStr(dict["message"])
                 self.notify("检查更新没成功",
-                            message.isEmpty ? "暂无更新信息，稍后再试" : message,
+                            message.isEmpty ? "没能从 GitHub 查到更新信息，稍后再试" : message,
                             sound: true,
                             kind: .update, id: "update-check")
             }

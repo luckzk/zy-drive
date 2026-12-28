@@ -69,24 +69,17 @@ func TestFetchLatestReleaseErrors(t *testing.T) {
 }
 
 func TestCheckDesktopUpdate(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"version":"99.0.0","url":"https://example/dl.zip","notes":"新版说明"}`)
-	}))
-	defer srv.Close()
-	oldURL, oldFn := desktopVersionURL, releaseHTTPClientFn
-	desktopVersionURL = srv.URL
-	releaseHTTPClientFn = func() *http.Client { return srv.Client() }
-	defer func() { desktopVersionURL, releaseHTTPClientFn = oldURL, oldFn }()
+	fakeInstalledEnv(t)
+	zipData := fakeBundleZip(t, "99.0.0", nil)
+	assetName := DesktopAssetName("99.0.0")
+	serveFakeRelease(t, "99.0.0", "新版说明", map[string][]byte{
+		assetName:          zipData,
+		checksumsAssetName: checksumsFor(assetName, zipData),
+	}, nil, nil)
 	out := (&App{}).CheckDesktopUpdate(context.Background())
-	if !out.Available || !out.HasUpdate || out.LatestVersion != "99.0.0" || out.URL == "" {
-		t.Fatalf("out=%+v", out)
-	}
-	// 404 → 暂无更新信息，不假装最新。
-	srv2 := httptest.NewServer(http.NotFoundHandler())
-	defer srv2.Close()
-	desktopVersionURL = srv2.URL
-	out = (&App{}).CheckDesktopUpdate(context.Background())
-	if out.Available || out.HasUpdate || !strings.Contains(out.Message, "暂无更新信息") {
+	if !out.Available || !out.HasUpdate || out.LatestVersion != "99.0.0" ||
+		out.URL == "" || out.Notes != "新版说明" || !out.CanInstall ||
+		out.AssetName != assetName || out.AssetSize != int64(len(zipData)) {
 		t.Fatalf("out=%+v", out)
 	}
 }

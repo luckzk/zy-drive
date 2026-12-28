@@ -12,17 +12,27 @@ export default function ExitDialog({
   state,
   onQuitNow,
   onStay,
+  title = '退出 ZyDrive？',
+  quitLabel = '直接退出',
+  stayLabel = '留在应用里',
+  note = '直接退出会中断它们；同步和传输已传完的部分保留，下次打开可以续跑。Agent 上的任务不受影响，会继续在 Agent 上跑。',
 }: {
   state: ExitSummary
   onQuitNow: () => void
   // 背景点掉 / 关掉 = 留在应用里，不退出。
   onStay: () => void
+  // 可选文案：重启更新等复用场景换标题/按钮/说明，默认即退出语义，
+  // 原有调用不传、行为不变。
+  title?: string
+  quitLabel?: string
+  stayLabel?: string
+  note?: string
 }) {
   const [closing, requestClose] = useClosing(onStay)
   return (
     <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
       <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
-        <h1>退出 ZyDrive？</h1>
+        <h1>{title}</h1>
         <p style={{ margin: '0 0 8px' }}>
           {state.runningSyncJobs > 0 && `还有 ${state.runningSyncJobs} 个同步任务正在运行。`}
           {state.activeTransfers > 0 && `还有 ${state.activeTransfers} 个传输正在进行。`}
@@ -34,14 +44,14 @@ export default function ExitDialog({
             `还有 ${state.imageHostUploads} 张图片正在上传图床，退出会中断上传、拿不到链接。`}
         </p>
         <p className="muted" style={{ margin: '0 0 12px' }}>
-          直接退出会中断它们；同步和传输已传完的部分保留，下次打开可以续跑。Agent 上的任务不受影响，会继续在 Agent 上跑。
+          {note}
         </p>
         <div className="dialog-actions">
           <button className="btn" onClick={onQuitNow}>
-            直接退出
+            {quitLabel}
           </button>
           <button className="btn-primary" onClick={onStay}>
-            留在应用里
+            {stayLabel}
           </button>
         </div>
       </div>

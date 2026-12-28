@@ -544,9 +544,13 @@ export interface DeletePolicyInfo {
 }
 
 /**
- * DesktopUpdateCheck is CheckDesktopUpdate's result. Available
- * is false when version.json cannot be fetched — the UI must
- * say 暂无更新信息， never 已是最新.
+ * DesktopUpdateCheck is CheckDesktopUpdate's result: the latest
+ * GitHub Release compared with the running version. Available
+ * is false when GitHub cannot be reached / has no usable
+ * release — the UI must show message, never 已是最新.
+ * CanInstall is false when this install cannot be replaced in
+ * place (e.g. not in /Applications); InstallBlockReason says
+ * why in plain words and Url still leads to the GitHub release.
  */
 export interface DesktopUpdateCheck {
   currentVersion: string;
@@ -556,6 +560,27 @@ export interface DesktopUpdateCheck {
   url?: string;
   notes?: string;
   message?: string;
+  publishedAt?: string;
+  assetName?: string;
+  assetSize?: number;
+  canInstall: boolean;
+  installBlockReason?: string;
+}
+
+/**
+ * DesktopUpdateStatus is the in-place update state machine:
+ * idle → downloading → verifying → staged (ready to restart),
+ * or error. Percent is 0–100; Error/Message are plain words
+ * for the user, never raw internals.
+ */
+export interface DesktopUpdateStatus {
+  phase: 'idle' | 'downloading' | 'verifying' | 'staged' | 'error';
+  version?: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message?: string;
+  error?: string;
 }
 
 /**
@@ -2953,6 +2978,8 @@ export const DesktopService = {
    * closed, user gave up).
    */
   cancelCloud189QRCode: bind<[string], void>("DesktopService.CancelCloud189QRCode", (loginID: string) => [loginID]),
+  /** CancelDesktopUpdate stops an in-flight update download. */
+  cancelDesktopUpdate: bind<[], DesktopUpdateStatus | null>("DesktopService.CancelDesktopUpdate", () => []),
   /**
    * CancelOAuth drops a pending authorization and frees its loopback
    * port at once (dialog closed, user gave up).
@@ -2970,7 +2997,7 @@ export const DesktopService = {
    * passphrase after verifying the old one.
    */
   changeVaultPassphrase: bind<[string, string, string], void>("DesktopService.ChangeVaultPassphrase", (id: string, oldPass: string, newPass: string) => [id, oldPass, newPass]),
-  /** CheckDesktopUpdate queries the official version.json. */
+  /** CheckDesktopUpdate queries GitHub Releases for a newer desktop build. */
   checkDesktopUpdate: bind<[], DesktopUpdateCheck | null>("DesktopService.CheckDesktopUpdate", () => []),
   /**
    * CheckDownloadDir checks a path exists and is a directory, for
@@ -3090,6 +3117,8 @@ export const DesktopService = {
    * first.
    */
   deleteTrashForever: bind<[string, string], void>("DesktopService.DeleteTrashForever", (mountID: string, ref: string) => [mountID, ref]),
+  /** DesktopUpdateStatus reports the update download/verify/staged state. */
+  desktopUpdateStatus: bind<[], DesktopUpdateStatus | null>("DesktopService.DesktopUpdateStatus", () => []),
   /**
    * EmptyTrash permanently deletes every trashed item on one
    * mount (v0.53.0) and returns how many were deleted.
@@ -3222,6 +3251,12 @@ export const DesktopService = {
    * matched imported keys, symmetric/anonymous flags.
    */
   inspectGPG: bind<[string, string], GPGInspectResult | null>("DesktopService.InspectGPG", (mountID: string, ref: string) => [mountID, ref]),
+  /**
+   * InstallDesktopUpdate arms the staged update: a helper waits
+   * for this process to exit, swaps the app bundle and relaunches.
+   * The caller quits right after (ConfirmExit).
+   */
+  installDesktopUpdate: bind<[], void>("DesktopService.InstallDesktopUpdate", () => []),
   /**
    * IsFavorite reports whether a file is starred (v0.32.0), for
    * the row star / Inspector toggle state. ref is the display path.
@@ -3760,6 +3795,8 @@ export const DesktopService = {
    * driver implements storage.Sharer offer this (Caps.SupportsShare).
    */
   shareLink: bind<[string, string], ShareLink>("DesktopService.ShareLink", (mountID: string, ref: string) => [mountID, ref]),
+  /** StartDesktopUpdate begins downloading + verifying the new release. */
+  startDesktopUpdate: bind<[], DesktopUpdateStatus | null>("DesktopService.StartDesktopUpdate", () => []),
   /**
    * StartSync starts a local job as a background task (v0.72.33):
    * scan/compare/transfer happen inside the task; the card polls
