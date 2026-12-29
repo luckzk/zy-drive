@@ -2,7 +2,7 @@
 // 有旧列表不骨架/不整页报错，挂载页种子行第一帧列全。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mountListView, fpSeedRows, mergeFPRows } from '../src/lib/mountList.ts'
+import { mountListView, fpSeedRows, mergeFPRows, mountStillBuilding, seedMountFetchError, mergeSettingsMounts } from '../src/lib/mountList.ts'
 
 const mount = (id, extra = {}) => ({
   id,
@@ -104,4 +104,54 @@ test('mountProxyNotice: 新鲜前禁用、刷新失败保持禁用可重试、�
   assert.equal(failedStale.retry, true)
   assert.match(failedStale.text, /上次读到的/)
   assert.deepEqual(mountProxyNotice(true, false, null), { disabled: false, text: null, retry: false })
+})
+
+test('mountStillBuilding: 种子盘 pending 且启动加载中才算还在建', () => {
+  assert.equal(mountStillBuilding('a', ['a'], true), true)
+  assert.equal(mountStillBuilding('a', [], true), false)
+  assert.equal(mountStillBuilding('a', ['a'], false), false)
+  assert.equal(mountStillBuilding(null, ['a'], true), false)
+})
+
+test('seedMountFetchError: 加载中 unknown mount 不报移除，加载完才报', () => {
+  const waiting = seedMountFetchError(new Error('unknown mount mnt-abc'), '慢盘', true, 'x')
+  assert.equal(waiting.waiting, true)
+  assert.match(waiting.text, /还在加载中/)
+  assert.doesNotMatch(waiting.text, /已被移除|mnt-/)
+  const gone = seedMountFetchError(new Error('unknown mount mnt-abc'), '慢盘', false, 'x')
+  assert.equal(gone.waiting, false)
+  assert.match(gone.text, /找不到「慢盘」，它可能已被移除/)
+  const other = seedMountFetchError(new Error('boom'), '慢盘', true, '人话错误')
+  assert.deepEqual(other, { waiting: false, text: '人话错误' })
+})
+
+test('mergeSettingsMounts: 部分列表保留慢盘种子行+pending，不标 fresh', () => {
+  const seed = [mount('fast'), mount('slow')]
+  const fresh = [mount('fast', { proxyRef: 'p1' })]
+  const merged = mergeSettingsMounts({ seed, fresh, freshComplete: false, seedComplete: false, seedPendingIds: ['slow'] })
+  assert.deepEqual(merged.mounts.map((m) => m.id), ['fast', 'slow'])
+  assert.equal(merged.mounts[0].proxyRef, 'p1')
+  assert.deepEqual(merged.pendingIds, ['slow'])
+  assert.equal(merged.fresh, false)
+})
+
+test('mergeSettingsMounts: App 补全先跟随种子，完整集回来才 fresh', () => {
+  const seed = [mount('fast'), mount('slow')]
+  const partial = [mount('fast')]
+  const followed = mergeSettingsMounts({ seed, fresh: partial, freshComplete: false, seedComplete: true })
+  assert.deepEqual(followed.mounts.map((m) => m.id), ['fast', 'slow'])
+  assert.deepEqual(followed.pendingIds, [])
+  assert.equal(followed.fresh, false)
+  const done = mergeSettingsMounts({ seed, fresh: [mount('fast'), mount('slow', { proxyRef: 'p2' })], freshComplete: true, seedComplete: true })
+  assert.equal(done.fresh, true)
+  assert.equal(done.mounts[1].proxyRef, 'p2')
+  // 完整集里已删的盘不被种子补回
+  const pruned = mergeSettingsMounts({ seed, fresh: [mount('fast')], freshComplete: true, seedComplete: true })
+  assert.deepEqual(pruned.mounts.map((m) => m.id), ['fast'])
+})
+
+test('mergeSettingsMounts: 本页还没拉到时只标 App pending 的盘', () => {
+  const merged = mergeSettingsMounts({ seed: [mount('a'), mount('b')], fresh: null, freshComplete: false, seedComplete: false, seedPendingIds: ['b'] })
+  assert.deepEqual(merged.pendingIds, ['b'])
+  assert.equal(merged.fresh, false)
 })

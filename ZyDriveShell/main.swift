@@ -12,6 +12,7 @@
 // LaunchAgent) relayed from core shell:* events.
 import AppKit
 import Carbon
+import CryptoKit
 import FileProvider
 import UniformTypeIdentifiers
 import UserNotifications
@@ -82,7 +83,14 @@ final class SingleInstance {
 // MARK: - Core process (supervised)
 
 final class CoreProcess {
-    let token = UUID().uuidString + UUID().uuidString
+    // Per-launch token, rotated on EVERY core start (audit
+    // item 9): it used to live for the whole shell lifetime,
+    // so a local process squatting the fixed port 18765
+    // during a crash gap could harvest it from the old
+    // page's SSE reconnect / preview requests and then use
+    // it against the restarted core. A harvested token is
+    // now worthless the moment the next core starts.
+    private(set) var token = UUID().uuidString + UUID().uuidString
     private var process: Process?
     private(set) var addr: String?
     var onReady: ((String) -> Void)?
@@ -104,6 +112,7 @@ final class CoreProcess {
     }
 
     func start() {
+        token = UUID().uuidString + UUID().uuidString
         guard let bin = locateCore() else {
             shellLog("zydrive-core not found (set ZYDRIVE_CORE_BIN)")
             onExit?(-1)
@@ -197,7 +206,11 @@ final class CoreProcess {
     func api(_ method: String, _ path: String, body: [String: Any]? = nil,
              timeout: TimeInterval? = nil,
              completion: @escaping ([String: Any]?) -> Void) {
-        guard let addr = addr, let url = URL(string: "http://\(addr)\(path)") else {
+        // isRunning too: in the gap between the core dying
+        // and terminationHandler clearing addr, a squatter
+        // may already hold the port — never send the token
+        // to an origin whose core is not our live child.
+        guard isRunning, let addr = addr, let url = URL(string: "http://\(addr)\(path)") else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
@@ -242,6 +255,41 @@ final class CoreProcess {
             let result = out["result"]
             completion(result is NSNull ? nil : result, nil)
         }
+    }
+}
+
+extension CoreProcess {
+    // Identity challenge (audit item 9): ask the process at
+    // addr to prove it holds this launch's token via
+    // HMAC(nonce) — the token itself is never sent to the
+    // unverified source. The shell verifies before loading
+    // or reloading the page and before injecting the bridge
+    // script, so a squatter on the fixed port cannot be
+    // loaded as if it were the core. (The ready address
+    // itself comes from our child's stdout pipe; this
+    // covers reloads and any stale-origin reuse.)
+    func verifyIdentity(addr: String, completion: @escaping (Bool) -> Void) {
+        let nonce = UUID().uuidString + UUID().uuidString
+        guard let url = URL(string: "http://\(addr)/api/identity?nonce=\(nonce)") else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        let expected = HMAC<SHA256>.authenticationCode(
+            for: Data("zydrive-core-identity:\(nonce)".utf8),
+            using: SymmetricKey(data: Data(token.utf8)))
+        let expectedHex = expected.map { String(format: "%02x", $0) }.joined()
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            var ok = false
+            if let data = data,
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let proof = obj["proof"] as? String {
+                ok = proof == expectedHex
+            }
+            DispatchQueue.main.async { completion(ok) }
+        }.resume()
     }
 }
 
@@ -777,9 +825,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     // embeds that host:port for its in-page origin gate, so
     // it cannot be built at window-creation time.
     let userContentController = WKUserContentController()
-    // Core origin from the last ready report. Kept across a
-    // core restart gap so a reload of the old page still
-    // counts as core navigation; replaced on the next ready.
+    // Core origin from the last verified ready report.
+    // Revoked the moment the core exits (revokeCoreTrust):
+    // during the restart gap the fixed port may be held by
+    // a squatter, and that origin must not count as core
+    // navigation or receive the bridge token.
     var coreHost: String?
     var corePort: Int?
     var statusItem: NSStatusItem!
@@ -866,36 +916,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         buildMenu()
         buildWindow()
         buildTray()
-        previewHandler.token = core.token
+        // previewHandler.token stays empty until the core's
+        // identity is verified on ready — never hand a token
+        // to an unverified origin (audit item 9).
         core.onReady = { [weak self] addr in
             guard let self = self else { return }
-            self.coreRestarts = 0
-            self.previewHandler.coreAddr = addr
-            self.installBridgeScript(addr: addr)
-            let url = URL(string: "http://\(addr)/" + (coldStartEnabled ? "?coldstart=1" : ""))!
-            shellLog("loading \(url)")
-            self.pageLoaded = false
-            self.pageReadyForRoutes = false
-            self.webView.load(URLRequest(url: url))
-            self.coreReadyOnce = true
-            self.pollMenuStatusForDot()
+            self.core.verifyIdentity(addr: addr) { [weak self] verified in
+                guard let self = self else { return }
+                guard verified, self.core.isRunning, self.core.addr == addr else {
+                    shellLog("core identity verification failed for \(addr); not loading page")
+                    return
+                }
+                self.coreRestarts = 0
+                self.previewHandler.coreAddr = addr
+                self.previewHandler.token = self.core.token
+                self.installBridgeScript(addr: addr)
+                let url = URL(string: "http://\(addr)/" + (coldStartEnabled ? "?coldstart=1" : ""))!
+                shellLog("loading \(url)")
+                self.pageLoaded = false
+                self.pageReadyForRoutes = false
+                self.webView.load(URLRequest(url: url))
+                self.coreReadyOnce = true
+                self.pollMenuStatusForDot()
+            }
         }
         core.onExit = { [weak self] status in
             guard let self = self else { return }
-            // Clean core exit while a quit decision is pending
-            // means the page confirmed via ConfirmExit and the
-            // core quit hook fired: that IS the decision. The
-            // shell must terminate, not restart the core and
-            // wait out the 5s native fallback (2026-12-23
-            // compile-Mac measurement: 5.8s quit, core already
-            // gone and relaunched once).
-            if self.quitting || (self.quitWaitingDecision && status == 0) {
+            // A clean core exit (status 0) only ever comes from
+            // the quit hook / a termination signal — never a
+            // crash. That IS a quit decision, whether or not
+            // this shell asked first: the update-install path
+            // calls ConfirmExit(true) from the page without the
+            // Cmd+Q handshake, and if the exit-decision event
+            // is lost the shell must still terminate instead of
+            // relaunching the old core while the installer
+            // waits for the app to disappear (2026-12-29
+            // 一键更新没换上; earlier 2026-12-23 measurement:
+            // 5.8s quit, core relaunched once).
+            if self.quitting || status == 0 {
                 self.quitting = true
                 self.quitWaitingDecision = false
                 shellLog("core stopped for quit; terminating shell")
                 NSApp.terminate(nil)
                 return
             }
+            self.revokeCoreTrust()
             self.scheduleCoreRestart(status: status)
         }
         core.start()
@@ -1021,14 +1086,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     @objc func closeWindow() { window.orderOut(nil) }
     @objc func minimizeWindow() { window.miniaturize(nil) }
     @objc func zoomWindow() { window.zoom(nil) }
-    @objc func reloadPage() {
-        // Menu routes clicked during the reload queue
-        // until the new page reports ready (didStart also
-        // resets this; doing it here covers the gap before
-        // navigation actually starts).
+    // Core died: revoke trust in its origin immediately
+    // (audit item 9). The bridge script (which carries the
+    // token) is removed, the preview handler forgets the
+    // address/token, and the old page is replaced so its JS
+    // stops reconnecting SSE / fetching previews against
+    // whoever may squat the fixed port in the gap. The next
+    // core starts with a fresh token and is identity-
+    // verified before anything loads again.
+    func revokeCoreTrust() {
+        userContentController.removeAllUserScripts()
+        coreHost = nil
+        corePort = nil
+        previewHandler.coreAddr = nil
+        previewHandler.token = ""
         pageLoaded = false
         pageReadyForRoutes = false
-        webView.reload()
+        webView.loadHTMLString(
+            "<html><head><meta charset='utf-8'><style>"
+            + ":root{color-scheme:light dark}"
+            + "body{font-family:-apple-system,sans-serif;display:flex;"
+            + "align-items:center;justify-content:center;height:100vh;margin:0}"
+            + "</style></head><body><p>ZyDrive 核心意外退出，正在重启…</p></body></html>",
+            baseURL: nil)
+    }
+
+    @objc func reloadPage() {
+        // Cmd+R must never load whoever holds the fixed port
+        // during a crash gap (audit item 9): only reload
+        // when our core child is live, the page is on its
+        // origin, and that origin just proved it holds this
+        // launch's token.
+        guard core.isRunning, let addr = core.addr,
+              let url = webView.url, isCoreOrigin(url) else {
+            shellLog("reload ignored: core not running or page not on core origin")
+            return
+        }
+        core.verifyIdentity(addr: addr) { [weak self] verified in
+            guard let self = self else { return }
+            guard verified, self.core.isRunning, self.core.addr == addr else {
+                shellLog("reload ignored: core identity verification failed")
+                return
+            }
+            // Menu routes clicked during the reload queue
+            // until the new page reports ready (didStart also
+            // resets this; doing it here covers the gap before
+            // navigation actually starts).
+            self.pageLoaded = false
+            self.pageReadyForRoutes = false
+            self.webView.reload()
+        }
     }
     @objc func zoomIn() { webView.pageZoom = min(webView.pageZoom * 1.1, 3) }
     @objc func zoomOut() { webView.pageZoom = max(webView.pageZoom / 1.1, 0.5) }

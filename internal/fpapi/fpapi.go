@@ -102,6 +102,19 @@ type Server struct {
 	cacheStat  cacheStats
 	refreshMu  sync.Mutex
 	refreshing map[string]chan struct{}
+
+	// Change generations (audit item 5): dirGen bumps when
+	// a change touches a known folder, domainGen when a
+	// change cannot be attributed to a folder (or the whole
+	// tree is marked stale for calibration). refreshDir
+	// captures both before listing; if either advanced, its
+	// snapshot predates the change and the folder stays
+	// stale + re-queued instead of the change being
+	// swallowed. The DB stale_gen column is the persistent
+	// half of the same guard (cross-process marks).
+	genMu     sync.Mutex
+	dirGen    map[string]uint64
+	domainGen map[string]uint64
 }
 
 type domainSems struct {

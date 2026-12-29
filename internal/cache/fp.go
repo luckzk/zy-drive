@@ -796,7 +796,13 @@ type FPDirCache struct {
 	ParentRef string
 	ItemCount int
 	Stale     bool
-	CachedAt  time.Time
+	// StaleGen increments on every stale mark. A refresh
+	// captures it before listing; if it advanced while the
+	// provider List was in flight, the snapshot predates a
+	// remote change and must not clear the stale flag
+	// (audit item 5: change during refresh was swallowed).
+	StaleGen int64
+	CachedAt time.Time
 }
 
 // NormalizeFPParentID folds the root spellings ("",
@@ -813,7 +819,7 @@ func scanFPDirCache(row interface{ Scan(...any) error }) (*FPDirCache, error) {
 	var stale int
 	var cached string
 	err := row.Scan(&c.DomainID, &c.ParentID, &c.ParentRef,
-		&c.ItemCount, &stale, &cached)
+		&c.ItemCount, &stale, &cached, &c.StaleGen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -825,7 +831,7 @@ func scanFPDirCache(row interface{ Scan(...any) error }) (*FPDirCache, error) {
 	return &c, nil
 }
 
-const fpDirCacheCols = `domain_id, parent_id, parent_ref, item_count, stale, cached_at`
+const fpDirCacheCols = `domain_id, parent_id, parent_ref, item_count, stale, cached_at, stale_gen`
 
 // FPDirCacheGet returns nil, nil when the folder has no
 // cached listing.
@@ -838,24 +844,47 @@ func (db *DB) FPDirCacheGet(domainID, parentID string) (*FPDirCache, error) {
 
 // FPDirCachePut records a freshly fetched complete listing.
 func (db *DB) FPDirCachePut(c *FPDirCache) error {
+	_, err := db.FPDirCachePutGen(c, -1)
+	return err
+}
+
+// FPDirCachePutGen is FPDirCachePut for a listing fetched
+// against stale generation gen (captured before the List;
+// -1 = unconditional). When the stored generation has
+// advanced past gen, a change was marked stale while the
+// List was in flight: the listing is stored (it is still
+// the newest snapshot we have) but stale stays set so the
+// folder is refreshed again instead of the change being
+// swallowed by the older snapshot. Returns whether stale
+// was preserved that way.
+func (db *DB) FPDirCachePutGen(c *FPDirCache, gen int64) (bool, error) {
 	c.ParentID = NormalizeFPParentID(c.DomainID, c.ParentID)
-	_, err := db.SQL.Exec(`INSERT INTO fp_dir_cache (`+fpDirCacheCols+`)
-		VALUES (?, ?, ?, ?, 0, ?)
+	if _, err := db.SQL.Exec(`INSERT INTO fp_dir_cache
+		(domain_id, parent_id, parent_ref, item_count, stale, cached_at, stale_gen)
+		VALUES (?, ?, ?, ?, 0, ?, 0)
 		ON CONFLICT(domain_id, parent_id) DO UPDATE SET
 			parent_ref=excluded.parent_ref, item_count=excluded.item_count,
-			stale=0, cached_at=excluded.cached_at`,
-		c.DomainID, c.ParentID, c.ParentRef, c.ItemCount, fpNow())
-	if err != nil {
-		return fmt.Errorf("cache: put fp dir cache: %w", err)
+			stale=CASE WHEN ? >= 0 AND stale_gen > ? THEN 1 ELSE 0 END,
+			cached_at=excluded.cached_at`,
+		c.DomainID, c.ParentID, c.ParentRef, c.ItemCount, fpNow(), gen, gen); err != nil {
+		return false, fmt.Errorf("cache: put fp dir cache: %w", err)
 	}
-	return nil
+	if gen < 0 {
+		return false, nil
+	}
+	row, err := db.FPDirCacheGet(c.DomainID, c.ParentID)
+	if err != nil || row == nil {
+		return false, err
+	}
+	return row.Stale && row.StaleGen > gen, nil
 }
 
 // FPDirCacheMarkStale flags folders for refresh without
 // dropping their cached listing.
 func (db *DB) FPDirCacheMarkStale(domainID string, parentIDs ...string) error {
 	for _, pid := range parentIDs {
-		if _, err := db.SQL.Exec(`UPDATE fp_dir_cache SET stale = 1
+		if _, err := db.SQL.Exec(`UPDATE fp_dir_cache
+			SET stale = 1, stale_gen = stale_gen + 1
 			WHERE domain_id = ? AND parent_id = ?`,
 			domainID, NormalizeFPParentID(domainID, pid)); err != nil {
 			return fmt.Errorf("cache: mark fp dir cache stale: %w", err)
@@ -868,7 +897,8 @@ func (db *DB) FPDirCacheMarkStale(domainID string, parentIDs ...string) error {
 // stored parent_ref matches (change-feed entries name
 // parents by display path / ref, not surrogate ID).
 func (db *DB) FPDirCacheMarkStaleByParentRef(domainID, parentRef string) error {
-	_, err := db.SQL.Exec(`UPDATE fp_dir_cache SET stale = 1
+	_, err := db.SQL.Exec(`UPDATE fp_dir_cache
+		SET stale = 1, stale_gen = stale_gen + 1
 		WHERE domain_id = ? AND parent_ref = ?`, domainID, parentRef)
 	if err != nil {
 		return fmt.Errorf("cache: mark fp dir cache stale by ref: %w", err)
@@ -883,8 +913,12 @@ func (db *DB) FPDirCacheMarkStaleByParentRef(domainID, parentRef string) error {
 // claiming freshness — the calibration round re-lists the
 // whole tree (listings stay served stale-first meanwhile).
 func (db *DB) FPDirCacheMarkAllStale(domainID string) (int, error) {
-	res, err := db.SQL.Exec(`UPDATE fp_dir_cache SET stale = 1
-		WHERE domain_id = ? AND stale = 0`, domainID)
+	// Every row's generation advances, already-stale ones
+	// included: a refresh in flight against any of them
+	// must not clear the mark with its older snapshot.
+	res, err := db.SQL.Exec(`UPDATE fp_dir_cache
+		SET stale = 1, stale_gen = stale_gen + 1
+		WHERE domain_id = ?`, domainID)
 	if err != nil {
 		return 0, fmt.Errorf("cache: mark all fp dir cache stale: %w", err)
 	}

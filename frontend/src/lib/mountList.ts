@@ -150,3 +150,107 @@ export function mountProxyNotice(
   }
   return { disabled: false, text: null, retry: false }
 }
+
+// ---- 种子盘早拉（分享/回收站/画廊选文件夹） ----
+//
+// 冷启动种子盘（首屏缓存行）后端还没建完时就被选中拉取，
+// listShares/listTrash/browse 会报 unknown mount；旧文案一律
+// 「可能已被移除」，且盘建好后 id 不变、effect 不重跑，错误
+// 态永久挂着。口径：
+// - 盘还在 pending 且 App 还在启动加载中 = 还在建，先不拉，
+//   显示「加载中」；pending 清掉（确认建好）或加载结束时
+//   effect 靠 mountStillBuilding 翻转自动重拉。
+// - 拉取途中撞上 unknown mount 且启动还没结束（竞态：pending
+//   标记已清但后端还没接上）= 同样是加载中，不报移除，加载
+//   结束后自动重试一次（调用方记 retry 标记）。
+// - 启动已结束还 unknown mount = 真不在了，才说可能已被移除。
+export function mountStillBuilding(
+  mountId: string | null | undefined,
+  pendingMountIds: readonly string[],
+  mountsLoading: boolean,
+): boolean {
+  return !!mountId && mountsLoading && pendingMountIds.includes(mountId)
+}
+
+export function isUnknownMountError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e)
+  return /unknown mount/i.test(msg) || /找不到这个网盘/.test(msg)
+}
+
+export interface SeedMountFetchError {
+  // waiting=true：还在加载中，调用方显示加载态并在加载结束
+  // 后自动重试，不许把 text 当错误框报「已被移除」。
+  waiting: boolean
+  text: string
+}
+
+export function seedMountFetchError(
+  e: unknown,
+  mountName: string,
+  mountsLoading: boolean,
+  fallbackText: string,
+): SeedMountFetchError {
+  if (isUnknownMountError(e)) {
+    if (mountsLoading) {
+      return { waiting: true, text: `「${mountName}」还在加载中，加载好后会自动显示…` }
+    }
+    return { waiting: false, text: `找不到「${mountName}」，它可能已被移除。` }
+  }
+  return { waiting: false, text: fallbackText }
+}
+
+// ---- 设置页部分列表合并 ----
+//
+// 冷启动设置页自拉 listMounts 只回一部分（慢盘没建完）时，
+// 旧代码整表替换种子并标 mountsFresh：慢盘在网盘/代理/搜索
+// 三节消失无标注，App 后续补全也不再跟随（fresh 后种子
+// effect 停）。口径：
+// - complete（App 启动加载已结束）且本页新鲜结果在手：以
+//   新鲜结果为准整体替换，fresh=true，代理可改。
+// - 未 complete：种子行保留（慢盘不消失），已到的盘换新鲜
+//   行，未到的标 pending（行上「更新中」），fresh=false——
+//   代理下拉继续禁用防误改（种子 proxyRef 是假空值）。
+// - complete 但本页还没拉到新鲜结果：先显示 App 完整种子，
+//   pending 清空，但 fresh 仍 false，等本页重拉回来才放行
+//   代理（调用方在 seedComplete 翻转时重拉）。
+export interface SettingsMountsMerge {
+  mounts: Mount[]
+  pendingIds: string[]
+  fresh: boolean
+}
+
+export function mergeSettingsMounts(input: {
+  seed: Mount[]
+  fresh: Mount[] | null
+  // freshComplete：本页 listMounts 是在 App 启动加载结束后
+  // 拉的（完整集）；seedComplete：App 种子已是完整集。
+  freshComplete: boolean
+  seedComplete: boolean
+  seedPendingIds?: readonly string[]
+}): SettingsMountsMerge {
+  const { seed, fresh, freshComplete, seedComplete } = input
+  if (freshComplete && fresh) return { mounts: fresh, pendingIds: [], fresh: true }
+  // App 已补全、本页还没重拉到完整集：先跟随 App 完整种子
+  // （慢盘出现、不再标更新中），fresh 仍 false 拦代理改选，
+  // 等本页重拉回来（调用方在 seedComplete 翻转时重拉）。
+  if (seedComplete) return { mounts: seed, pendingIds: [], fresh: false }
+  const freshById = new Map((fresh ?? []).map((m) => [m.id, m]))
+  const seedPending = new Set(input.seedPendingIds ?? [])
+  const mounts: Mount[] = []
+  const pendingIds: string[] = []
+  for (const m of seed) {
+    const f = freshById.get(m.id)
+    if (f) {
+      mounts.push(f)
+    } else {
+      mounts.push(m)
+      // 本页新鲜结果已回来却没有它 = 还没建完；还没回来时只
+      // 认 App 的 pending 标记，不把已确认的盘误标更新中。
+      if (fresh || seedPending.has(m.id)) pendingIds.push(m.id)
+    }
+  }
+  for (const f of fresh ?? []) {
+    if (!seed.some((m) => m.id === f.id)) mounts.push(f)
+  }
+  return { mounts, pendingIds, fresh: false }
+}

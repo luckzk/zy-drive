@@ -53,3 +53,27 @@ export function reauthSaveBlock(state: ReauthConfigState): string | null {
       return null
   }
 }
+
+// reauthMountMissingVerdict：新鲜 listMounts 里找不到重授权
+// 盘时，是真被移除还是冷启动还没建完。启动加载未结束（或
+// 该盘还在 pending）时缺席不算数：保持 loading，加载结束
+// 后自动重读，绝不误报「可能已被移除」把保存永久拦死；
+// 加载已结束还找不到，才是真移除。
+export function reauthMountMissingVerdict(input: {
+  found: boolean
+  mountsLoading: boolean
+  mountPending: boolean
+}): 'ready' | 'waiting' | 'removed' {
+  if (input.found) return 'ready'
+  if (input.mountsLoading || input.mountPending) return 'waiting'
+  return 'removed'
+}
+
+// pendingOAuthExchange：授权回调先于现有设置读到时，code
+// 不能丢也不能拿假代理去换——先排队，设置读到（ready）后
+// 自动续换。纯决策函数供组件与测试共用。
+export type OAuthExchangeDecision = 'exchange-now' | 'queue-until-ready'
+
+export function oauthExchangeDecision(state: ReauthConfigState): OAuthExchangeDecision {
+  return state === 'loading' || state === 'failed' ? 'queue-until-ready' : 'exchange-now'
+}

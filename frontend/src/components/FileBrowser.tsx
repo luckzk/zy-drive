@@ -36,6 +36,12 @@ import { buildFileContextMenuItems, type OpenWithMenuApp } from '../lib/contextM
 import { validateName } from '../lib/nameRules'
 import { isVaultMountId } from '../lib/vault'
 import {
+  dragOverlayIdle,
+  dragOverlayReduce,
+  type DragOverlayEvent,
+  type DragOverlayState,
+} from '../lib/dragOverlay'
+import {
   loadFirstScreenCache,
   makeCachedListing,
   saveFirstScreenCache,
@@ -1620,9 +1626,33 @@ export default function FileBrowser({
 
   // ---- Drag-drop upload ----
   const zoneRef = useRef<HTMLDivElement>(null)
-  const dragCount = useRef(0)
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [dragOver, setDragOver] = useState(false)
+  // 拖拽遮罩状态机（lib/dragOverlay）：桌面窗口里 drop 被原生
+  // 层消费、DOM drop/dragleave 可能不触发，只靠计数清遮罩会
+  // 卡死盖住列表（2026-12-29 真机）。原生 drop、选择器完成、
+  // 失焦、切盘切页都走 reset 事件无条件清。
+  const [dragState, setDragState] = useState<DragOverlayState>(dragOverlayIdle)
+  const dragOver = dragState.over
+  const dragEvent = useCallback((ev: DragOverlayEvent) => {
+    setDragState((s) => dragOverlayReduce(s, ev))
+  }, [])
+  useEffect(() => {
+    const onBlur = () => dragEvent('blur')
+    const onVis = () => {
+      if (document.hidden) dragEvent('hidden')
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') dragEvent('escape')
+    }
+    window.addEventListener('blur', onBlur)
+    document.addEventListener('visibilitychange', onVis)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [dragEvent])
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [skipped, setSkipped] = useState<UploadSkipped[]>([])
   const [failedPaths, setFailedPaths] = useState<string[]>([])
@@ -1633,6 +1663,11 @@ export default function FileBrowser({
   // 的文案与入队成功的 Toast）；拖拽进来的一律按文件算。
   const [pendingPathsKind, setPendingPathsKind] = useState<'files' | 'folders'>('files')
   const [lastTargetRef, setLastTargetRef] = useState<string | null>(null)
+
+  // 切盘/切文件夹时遮罩无条件清：拖拽中途导航后计数无从平衡。
+  useEffect(() => {
+    dragEvent('navigate')
+  }, [mount.id, ref, dragEvent])
 
   // Unmount 时清掉两个轮询计时器（上传、跨盘移动收尾）。
   useEffect(
@@ -1776,6 +1811,9 @@ export default function FileBrowser({
     let unsubscribe: (() => void) | undefined
     try {
       unsubscribe = onFileDrop(({ paths, x, y }) => {
+        // 原生 drop 即清遮罩：DOM drop 在桌面窗口可能不触发，
+        // 不清计数遮罩会一直盖住列表（2026-12-29 真机）。
+        dragEvent('nativeDrop')
         const zone = zoneRef.current
         const el = document.elementFromPoint(x, y)
         if (!zone || !el || !zone.contains(el)) return
@@ -1787,7 +1825,7 @@ export default function FileBrowser({
     return () => {
       unsubscribe?.()
     }
-  }, [])
+  }, [dragEvent])
 
   // List and grid views share exactly the same props (same data,
   // same selection, same context menu, same open behaviour) — one
@@ -1833,21 +1871,18 @@ export default function FileBrowser({
       style={{ flex: 1, minHeight: 0, position: 'relative' }}
       onDragEnter={(e) => {
         e.preventDefault()
-        dragCount.current += 1
-        setDragOver(true)
+        dragEvent('enter')
       }}
       onDragOver={(e) => {
         e.preventDefault()
         e.dataTransfer.dropEffect = isMyGo() ? 'copy' : 'none'
       }}
       onDragLeave={() => {
-        dragCount.current = Math.max(0, dragCount.current - 1)
-        if (dragCount.current === 0) setDragOver(false)
+        dragEvent('leave')
       }}
       onDrop={(e) => {
         e.preventDefault()
-        dragCount.current = 0
-        setDragOver(false)
+        dragEvent('drop')
         if (!isMyGo()) {
           // Plain browser: DOM File objects carry no local path, so
           // say so instead of pretending the drop worked.
@@ -2178,9 +2213,13 @@ export default function FileBrowser({
             const paths = pendingPaths
             const folders = pendingPathsKind === 'folders'
             setPendingPaths(null)
+            dragEvent('pickerDone')
             void handleUpload(paths, targetRef, folders ? { folders: true } : undefined)
           }}
-          onCancel={() => setPendingPaths(null)}
+          onCancel={() => {
+            setPendingPaths(null)
+            dragEvent('pickerDone')
+          }}
         />
       )}
       {/* Fullscreen preview overlay (v0.14.0): files only, in

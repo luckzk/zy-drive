@@ -11,7 +11,7 @@
 package version
 
 // AppVersion is the backend version.
-const AppVersion = "0.73.46"
+const AppVersion = "0.73.47"
 
 // EngineVersion identifies the sync/transfer engine build.
 const EngineVersion = "0.1.0"

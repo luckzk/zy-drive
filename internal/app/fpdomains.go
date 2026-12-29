@@ -108,6 +108,15 @@ type FPDomainStatus struct {
 	CachePauseReason  string `json:"cachePauseReason,omitempty"`
 	CachePauseUntil   string `json:"cachePauseUntil,omitempty"`
 	CacheLastDoneAt   string `json:"cacheLastDoneAt,omitempty"`
+	// CacheFailedDirs: folders parked after bounded retries
+	// (no permission / huge) — the round completed without
+	// them and they retry after a cooldown. Reported so a
+	// "complete" cache never silently hides them.
+	CacheFailedDirs int `json:"cacheFailedDirs,omitempty"`
+	// CacheLastCalibratedAt: last full calibration/baseline
+	// completion (the weekly clock), separate from small
+	// change-driven rounds.
+	CacheLastCalibratedAt string `json:"cacheLastCalibratedAt,omitempty"`
 	// FeedCursorOK: the delta/longpoll cursor is
 	// established (channel maintenance carrying the cache).
 	FeedCursorOK bool `json:"feedCursorOk"`
@@ -788,9 +797,25 @@ func (a *App) writeFPDescriptor(rt *fpRuntime) error {
 	// Root-item filename in Finder comes from the
 	// descriptor name; keep it in step with mount renames.
 	a.syncFPDomainNames(domains)
+	raw, err := json.Marshal(buildFPDescriptor(domains, rt.server.Port(), rt.stagingRoot))
+	if err != nil {
+		return err
+	}
+	return writeFPDescriptorCopies(fpStagingCandidates(), raw)
+}
+
+// buildFPDescriptor assembles the descriptor for the
+// enabled domains. Domains is never nil (see below).
+func buildFPDescriptor(domains []*cache.FPDomain, port int, stagingRoot string) fpDescriptor {
 	desc := fpDescriptor{
-		Protocol: fpapi.Protocol, Port: rt.server.Port(),
-		StagingDir: rt.stagingRoot, WrittenAt: time.Now().UnixNano(),
+		Protocol: fpapi.Protocol, Port: port,
+		StagingDir: stagingRoot, WrittenAt: time.Now().UnixNano(),
+		// Never nil: closing the last mount must write
+		// "domains":[], not null — a null failed the
+		// extension's decode and it fell back to the stale
+		// group-container copy, still serving the closed
+		// mount (audit item 7).
+		Domains: []fpDescriptorDomain{},
 	}
 	for _, d := range domains {
 		if d.State == "off" {
@@ -801,11 +826,7 @@ func (a *App) writeFPDescriptor(rt *fpRuntime) error {
 			DisplayName: d.DisplayName, Token: d.Token,
 		})
 	}
-	raw, err := json.Marshal(desc)
-	if err != nil {
-		return err
-	}
-	return writeFPDescriptorCopies(fpStagingCandidates(), raw)
+	return desc
 }
 
 // writeFPDescriptorCopies writes the descriptor to the
@@ -1458,6 +1479,16 @@ func (a *App) getFPStatus(ctx context.Context, light bool) []FPDomainStatus {
 						if !pst.LastCompletedAt.IsZero() {
 							st.CacheLastDoneAt = pst.LastCompletedAt.Format(time.RFC3339)
 						}
+						if !pst.LastCalibratedAt.IsZero() {
+							st.CacheLastCalibratedAt = pst.LastCalibratedAt.Format(time.RFC3339)
+						}
+						st.CacheFailedDirs = pst.FailedDirs
+						if parked, err := a.DB.FPPrefetchParkedCount(dom.DomainID); err == nil && parked > st.CacheFailedDirs {
+							st.CacheFailedDirs = parked
+						}
+						if st.CacheFailedDirs > 0 && st.CacheWarning == "" {
+							st.CacheWarning = fmt.Sprintf("有 %d 个文件夹获取失败（可能没权限或太大），其余目录已缓存，稍后会自动再试", st.CacheFailedDirs)
+						}
 					}
 					if st.CacheMode == "" {
 						st.CacheMode = fpCacheModeForKind(m.Provider)
@@ -1814,9 +1845,10 @@ func (a *App) deleteFPLocalCopiesFrom(dir string, dom *cache.FPDomain) error {
 //
 // Dataless placeholders are skipped without reading them
 // (reading would trigger a download, and a placeholder
-// holds no edit). Files whose size and mtime still match
-// the recorded remote state are not hashed — a downloaded
-// library can be gigabytes.
+// holds no edit). A file with a recorded BaseHash is
+// always hashed — size+mtime cannot prove a same-size
+// edit clean (audit item 8); only hash-less records fall
+// back to the size+mtime shape check.
 func (a *App) fpUnuploadedLocalEdits(dom *cache.FPDomain, roots []string) []string {
 	var dirty []string
 	if a.DB == nil {
@@ -1906,21 +1938,28 @@ func fpItemPathsByDisplayPath(domainID string, items []*cache.FPItem) map[string
 // upload, for any same-path candidate.
 func fpLocalFileMatchesBase(path string, info os.FileInfo, cands []*cache.FPItem) bool {
 	for _, it := range cands {
-		// Untouched shape: same size, mtime not past the
-		// recorded remote mtime (materialisation stamps
-		// it). Skip hashing what is plainly untouched.
-		if it.Size == info.Size() && it.ModTime != "" {
-			if mt, err := time.Parse(time.RFC3339, it.ModTime); err == nil &&
-				!info.ModTime().After(mt.Add(2*time.Second)) {
-				return true
-			}
-		}
+		// A recorded BaseHash is the proof of cleanliness
+		// and must be checked first: the size+mtime shortcut
+		// below judged a same-size edit with a preserved /
+		// backdated mtime as untouched and let 删本地副本
+		// delete an unuploaded modification (audit item 8).
+		// Hash mismatch or hash failure never falls through
+		// to the shortcut for this candidate.
 		if it.BaseHash != "" && it.HashKind != "" {
 			if h, err := fileops.HashFile(path, it.HashKind); err == nil &&
 				strings.EqualFold(h, it.BaseHash) {
 				return true
 			}
 			continue
+		}
+		// No hash recorded: untouched shape (same size,
+		// mtime not past the recorded remote mtime —
+		// materialisation stamps it) is the only signal.
+		if it.Size == info.Size() && it.ModTime != "" {
+			if mt, err := time.Parse(time.RFC3339, it.ModTime); err == nil &&
+				!info.ModTime().After(mt.Add(2*time.Second)) {
+				return true
+			}
 		}
 		// No recorded hash to compare: an mtime past the
 		// recorded remote mtime is the only edit signal.

@@ -8,6 +8,7 @@ import {
   addedWorkspaceMounts,
   autoMountName,
   createWorkspaceFetchGuard,
+  mergeExistingDrimeMounts,
   normalizeWorkspaceId,
   pickDefaultWorkspace,
   reauthWorkspaceMove,
@@ -146,4 +147,16 @@ test('fetch guard: stale fetch and token edit lose to the latest', async () => {
   d3.resolve('pre-edit list')
   await p3
   assert.deepEqual(applied, ['new-token list'])
+})
+
+test('mergeExistingDrimeMounts: 部分列表不抹慢盘已添加标记，完整集为准', () => {
+  const seed = [
+    { id: 'a', displayName: 'A', workspaceId: '0', accountId: 'acc' },
+    { id: 'slow', displayName: '慢盘', workspaceId: '8', accountId: 'acc' },
+  ]
+  const partial = [{ id: 'a', displayName: 'A2', workspaceId: '0', accountId: 'acc' }]
+  const merged = mergeExistingDrimeMounts(seed, partial, false)
+  assert.deepEqual(merged.map((m) => m.id), ['a', 'slow'])
+  assert.equal(merged[0].displayName, 'A2')
+  assert.deepEqual(mergeExistingDrimeMounts(seed, partial, true).map((m) => m.id), ['a'])
 })

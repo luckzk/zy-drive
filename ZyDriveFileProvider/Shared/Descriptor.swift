@@ -96,6 +96,23 @@ public struct Descriptor: Codable, Equatable, Sendable {
         self.domains = domains
     }
 
+    // Tolerant decode (audit item 7): closing the last mount
+    // used to serialize "domains":null, which failed the
+    // synthesized decode; the loader then fell back to the
+    // stale group-container copy and kept serving the closed
+    // mount. Null / missing domains now decode as the empty
+    // list they mean, so the newest copy wins and reports
+    // "no such domain" instead of resurrecting the old one.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        protocolVersion = try c.decode(Int.self, forKey: .protocolVersion)
+        port = try c.decode(Int.self, forKey: .port)
+        stagingDir = try c.decode(String.self, forKey: .stagingDir)
+        writtenAt = try c.decodeIfPresent(Int64.self, forKey: .writtenAt)
+        domains = try c.decodeIfPresent([DescriptorDomain].self,
+                                        forKey: .domains) ?? []
+    }
+
     public func domain(_ domainId: String) -> DescriptorDomain? {
         domains.first { $0.domainId == domainId }
     }
@@ -118,6 +135,12 @@ public struct Descriptor: Codable, Equatable, Sendable {
             throw FPError.daemonOffline("描述符 stagingDir 不是绝对路径")
         }
     }
+}
+
+/// 只读 writtenAt 的探针：新副本解码失败时也要知道它比
+/// 旧副本新，不能回退旧副本（见 DescriptorLoader.load）。
+private struct WrittenAtProbe: Decodable {
+    var writtenAt: Int64?
 }
 
 /// 描述符读取器。无状态：每次 load() 都重新读文件，
@@ -159,8 +182,20 @@ public enum DescriptorLoader {
         var best: Descriptor?
         var firstProblem: String?
         var sawVersionMismatch = false
+        // Newest writtenAt seen on ANY copy, decodable or
+        // not: a newer copy that fails to decode must not
+        // let an older copy resurrect a closed mount — the
+        // daemon wrote that newer copy last for a reason.
+        var newestSeen: Int64 = 0
+        var newestUndecodable = false
         for url in urls {
             guard let data = try? Data(contentsOf: url) else { continue }
+            if let probe = try? JSONDecoder().decode(
+                WrittenAtProbe.self, from: data),
+               let writtenAt = probe.writtenAt, writtenAt > newestSeen {
+                newestSeen = writtenAt
+                newestUndecodable = false
+            }
             do {
                 let descriptor = try JSONDecoder().decode(Descriptor.self, from: data)
                 try descriptor.validate()
@@ -169,15 +204,25 @@ public enum DescriptorLoader {
                     best = descriptor
                 }
             } catch let error as FPError {
+                if newestSeen > (best?.writtenAt ?? 0) {
+                    newestUndecodable = true
+                }
                 if error.code == .versionMismatch {
                     sawVersionMismatch = true
                 }
                 if firstProblem == nil { firstProblem = error.message }
             } catch {
+                if newestSeen > (best?.writtenAt ?? 0) {
+                    newestUndecodable = true
+                }
                 if firstProblem == nil {
                     firstProblem = "描述符解析失败（\(url.lastPathComponent)）"
                 }
             }
+        }
+        if newestUndecodable {
+            throw FPError.daemonOffline(
+                firstProblem ?? "描述符解析失败，ZyDrive 可能未运行")
         }
         if let best { return best }
         if sawVersionMismatch {

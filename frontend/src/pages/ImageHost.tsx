@@ -393,12 +393,16 @@ export default function ImageHostPage({
     // 不能持久化成记住的目标钉死它；等有健康盘（或它重授
     // 权恢复）后这里会再跑并落盘。
     if (!resolution.persistable) return
+    // 只钉确认过的盘：种子盘还没被本次刷新确认（状态/公开
+    // 域名都可能是缓存旧值），钉下去会把未确认的盘写成记住
+    // 的目标；等它确认（pending 清掉）effect 再跑。
+    if (pendingMountIds.includes(resolution.mountId)) return
     if (healedDefaultRef.current === resolution.mountId) return
     healedDefaultRef.current = resolution.mountId
     setMountId(resolution.mountId)
     mirrorMount(resolution.mountId)
     enqueueCoreSync({ mountId: resolution.mountId })
-  }, [resolution, mountsLoading, enqueueCoreSync])
+  }, [resolution, mountsLoading, pendingMountIds, enqueueCoreSync])
 
   const pickMount = (id: string) => {
     userPickedMountRef.current = true

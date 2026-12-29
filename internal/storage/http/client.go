@@ -12,6 +12,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -171,10 +172,22 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 			}
 			continue
 		case resp.StatusCode >= 500:
-			io.Copy(io.Discard, resp.Body)
+			// Keep the provider error code (Graph quotaLimitReached
+			// on a 507, 2026-12-29 图床真机): discarding the body
+			// left only "server error 507" and the app layer could
+			// not tell quota-full from a transient 5xx. Only the
+			// sanitized code is kept, never the raw body.
+			code := providerErrorCode(resp.Body)
 			resp.Body.Close()
-			lastErr = fmt.Errorf("http: server error %d", resp.StatusCode)
-			if attempt >= c.Policy.MaxRetries {
+			if code != "" {
+				lastErr = fmt.Errorf("http: server error %d (%s)", resp.StatusCode, code)
+			} else {
+				lastErr = fmt.Errorf("http: server error %d", resp.StatusCode)
+			}
+			// 507 Insufficient Storage is a quota refusal, not a
+			// transient failure: retrying it three times only
+			// delays the same answer.
+			if resp.StatusCode == http.StatusInsufficientStorage || attempt >= c.Policy.MaxRetries {
 				return nil, lastErr
 			}
 			if !sleep(ctx, c.backoff(attempt)) {
@@ -188,6 +201,41 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 			return resp, nil
 		}
 	}
+}
+
+// providerErrorCode extracts the machine error code from a 5xx
+// body (Graph {"error":{"code":"quotaLimitReached"}}, or a flat
+// {"code":...}) for the error chain/log. Bounded read, code
+// sanitized to [A-Za-z0-9._-]; anything else yields "".
+func providerErrorCode(body io.Reader) string {
+	raw, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var nested struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(raw, &nested) != nil {
+		return ""
+	}
+	code := nested.Error.Code
+	if code == "" {
+		code = nested.Code
+	}
+	if len(code) > 64 {
+		return ""
+	}
+	for _, r := range code {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '.' || r == '_' || r == '-'
+		if !ok {
+			return ""
+		}
+	}
+	return code
 }
 
 func (c *Client) backoff(attempt int) time.Duration {

@@ -20,16 +20,18 @@
 // always fail". If the drive still answers 400, the backend
 // reports the human error "这个 OneDrive 账号不支持查看回收站",
 // shown in the inline error box.
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Mount, TrashItem } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatTime } from '../lib/format'
+import { mountStillBuilding, seedMountFetchError } from '../lib/mountList'
 import { Skeleton, useClosing } from '../components/motion'
 import { FileTypeIcon, IconRotate, IconTrash } from '../components/icons'
 
 export default function TrashPage({
   mounts,
   mountsLoading,
+  pendingMountIds = [],
   selectedMountId,
   onToast,
   onAddMount,
@@ -38,6 +40,9 @@ export default function TrashPage({
   // v0.53.0：App 启动时 mounts 初始是 []，先渲染骨架而不是
   // 错误的空态（见下面的渲染顺序）。
   mountsLoading: boolean
+  // 还没被本次刷新确认的种子盘：选中它先不拉（后端还没建
+  // 完会报 unknown mount），确认建好后自动拉。
+  pendingMountIds?: string[]
   // Page-local selection, owned by App (the Sidebar lives
   // outside this page, so the state has to sit one level up;
   // it never touches the browse activeMountId). Null = take
@@ -75,10 +80,28 @@ export default function TrashPage({
   // for it again). The effect reads selected?.id only — the
   // Mount object identity changes every App render.
   const selectedId = selected?.id ?? null
+  const selectedName = selected?.displayName ?? '这个网盘'
+  // 种子盘还在建：先不拉，显示加载中；确认建好（pending 清
+  // 掉）或启动加载结束时 building 翻转，effect 自动重跑拉取
+  // ——旧代码早拉失败落「可能已被移除」，id 不变永不自愈。
+  const building = mountStillBuilding(selectedId, pendingMountIds, mountsLoading)
+  const retryWhenLoadedRef = useRef(false)
+  useEffect(() => {
+    if (!mountsLoading && retryWhenLoadedRef.current) {
+      retryWhenLoadedRef.current = false
+      setReloadNonce((n) => n + 1)
+    }
+  }, [mountsLoading])
   useEffect(() => {
     if (!selectedId) {
       setItems(null)
       setLoading(false)
+      setError(null)
+      return
+    }
+    if (building) {
+      setItems(null)
+      setLoading(true)
       setError(null)
       return
     }
@@ -98,14 +121,21 @@ export default function TrashPage({
         if (cancelled) return
         // 人话上屏，原始错误进 console（v0.25.0 收口规则）。
         console.error('[trash] list failed', selectedId, e)
-        setError(friendlyError(e))
+        const verdict = seedMountFetchError(e, selectedName, mountsLoading, friendlyError(e))
+        if (verdict.waiting) {
+          retryWhenLoadedRef.current = true
+          setError(null)
+          setLoading(true)
+          return
+        }
+        setError(verdict.text)
         setLoading(false)
       })
     return () => {
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, reloadNonce])
+  }, [selectedId, reloadNonce, building])
 
   const handleRestore = async (item: TrashItem) => {
     if (!selected || busyRef) return
@@ -228,7 +258,7 @@ export default function TrashPage({
           </button>
         </div>
       ) : loading ? (
-        <div style={{ display: 'grid', gap: 8 }}>
+        <div style={{ display: 'grid', gap: 8 }} aria-label={building ? `「${selectedName}」还在加载中，加载好后会自动显示` : '正在加载回收站'}>
           {[0, 1, 2, 3].map((i) => (
             <Skeleton key={i} height={36} />
           ))}

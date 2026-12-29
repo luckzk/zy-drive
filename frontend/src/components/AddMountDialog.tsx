@@ -81,8 +81,8 @@ import { KeyProviderForm } from './add-mount/key-form'
 import { ConfirmStep, OAuthStep } from './add-mount/oauth-step'
 import { ProviderGrid } from './add-mount/provider-grid'
 import { isKeyProvider, isOAuthProvider, isQRProvider, PROVIDERS } from './add-mount/providers'
-import { findReauthMount, reauthConfigFromMount, reauthSaveBlock, type ReauthConfigState } from '../lib/reauthConfig'
-import { addedWorkspaceMounts, autoMountName, createWorkspaceFetchGuard, pickDefaultWorkspace, reauthWorkspaceMove, workspaceDisplayName, type ExistingDrimeMount, type WorkspaceMove } from '../lib/drimeWorkspace'
+import { findReauthMount, oauthExchangeDecision, reauthConfigFromMount, reauthMountMissingVerdict, reauthSaveBlock, type ReauthConfigState } from '../lib/reauthConfig'
+import { addedWorkspaceMounts, autoMountName, createWorkspaceFetchGuard, mergeExistingDrimeMounts, pickDefaultWorkspace, reauthWorkspaceMove, workspaceDisplayName, type ExistingDrimeMount, type WorkspaceMove } from '../lib/drimeWorkspace'
 
 export { HelpTip } from './add-mount/oauth'
 
@@ -96,6 +96,8 @@ export default function AddMountDialog({
   reauthMount,
   onToast,
   seedMounts,
+  seedComplete = true,
+  seedPendingIds = [],
 }: {
   onClose: () => void
   onAdded: (m: Mount) => void
@@ -113,6 +115,11 @@ export default function AddMountDialog({
   reauthMount?: Mount
   // App 网盘列表种子：Drime 已添加标记第一帧就有，后台拉取纠正。
   seedMounts?: Mount[]
+  // App 启动加载是否已结束：未结束时 listMounts 只回一部分，
+  // 缺席不等于已移除/未添加（Drime 标记取并集、重授权保持
+  // 读取中，补全后自动重读）。
+  seedComplete?: boolean
+  seedPendingIds?: string[]
 }) {
   const [closing, requestClose] = useClosing(onClose)
   const [step, setStep] = useState<1 | 2 | 3>(initialStep ?? 1)
@@ -126,6 +133,14 @@ export default function AddMountDialog({
   // (there is no mount yet at that point). Re-auth prefills the
   // mount's saved choice.
   const [proxyRef, setProxyRef] = useState(reauthMount?.proxyRef ?? '')
+  // 最新值镜像：OAuth 回调轮询的闭包是生成链接那一帧的，
+  // 换 Token 时必须读最新代理/配置状态，不能读陈旧闭包。
+  const proxyRefRef = useRef(proxyRef)
+  proxyRefRef.current = proxyRef
+  const seedCompleteRef = useRef(seedComplete)
+  seedCompleteRef.current = seedComplete
+  const seedPendingRef = useRef(seedPendingIds)
+  seedPendingRef.current = seedPendingIds
   const [proxies, setProxies] = useState<ProxyEntry[]>([])
   useEffect(() => {
     void api
@@ -171,6 +186,19 @@ export default function AddMountDialog({
         if (reauthConfigGenRef.current !== gen) return
         const fresh = findReauthMount(mounts, reauthMount.id)
         if (!fresh) {
+          // 冷启动部分列表里缺席 ≠ 已移除：盘还没建完时保持
+          // 读取中，App 补全后下面的 effect 自动重读；加载
+          // 已结束还找不到才是真移除。
+          const verdict = reauthMountMissingVerdict({
+            found: false,
+            mountsLoading: !seedCompleteRef.current,
+            mountPending: seedPendingRef.current.includes(reauthMount.id),
+          })
+          if (verdict === 'waiting') {
+            setReauthConfigState('loading')
+            setReauthConfigError(null)
+            return
+          }
           setReauthConfigState('failed')
           setReauthConfigError(`没找到「${reauthMount.displayName}」现在的设置，它可能已被移除。`)
           return
@@ -205,6 +233,31 @@ export default function AddMountDialog({
   }, [])
   const reauthBlock = reauthSaveBlock(reauthConfigState)
   const configPending = reauthBlock !== null
+  const reauthConfigStateRef = useRef(reauthConfigState)
+  reauthConfigStateRef.current = reauthConfigState
+  // App 补全后自动重读重授权设置：冷启动时盘没建完读不到，
+  // 不用用户点「重新读取」。
+  const prevSeedCompleteRef = useRef(seedComplete)
+  useEffect(() => {
+    const was = prevSeedCompleteRef.current
+    prevSeedCompleteRef.current = seedComplete
+    if (!was && seedComplete && reauthMount && reauthConfigStateRef.current !== 'ready') {
+      loadReauthConfig()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seedComplete])
+  // 授权回调先于现有设置读到时排队的换 Token：设置读到后
+  // 自动续换，code 不丢、也不拿假代理去换。
+  const pendingExchangeRef = useRef<{ code: string; state?: string } | null>(null)
+  const exchangeCodeRef = useRef<((autoCode?: string, stateOverride?: string) => Promise<void>) | null>(null)
+  const runAuthTestRef = useRef<((overrideTokens?: { accessToken: string; refreshToken: string }) => Promise<void>) | null>(null)
+  useEffect(() => {
+    if (reauthConfigState !== 'ready') return
+    const pending = pendingExchangeRef.current
+    if (!pending) return
+    pendingExchangeRef.current = null
+    void exchangeCodeRef.current?.(pending.code, pending.state)
+  }, [reauthConfigState])
   // OAuth
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
@@ -376,24 +429,28 @@ export default function AddMountDialog({
       .filter((m) => m.provider === 'drime')
       .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' })),
   )
+  // 种子标记留底：部分列表合并时种子独有行保留（慢盘的
+  // 「已添加」不被抹掉），完整列表才以新鲜结果为准。
+  const seedExistingDrimeRef = useRef(existingDrime)
   useEffect(() => {
     if (provider !== 'drime') return
     let cancelled = false
+    const completeAtStart = seedCompleteRef.current
     void api
       .listMounts()
       .then((mounts) => {
         if (cancelled) return
-        setExistingDrime(
-          (mounts ?? [])
-            .filter((m) => m && m.provider === 'drime')
-            .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' })),
-        )
+        const fresh = (mounts ?? [])
+          .filter((m) => m && m.provider === 'drime')
+          .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' }))
+        setExistingDrime(mergeExistingDrimeMounts(seedExistingDrimeRef.current, fresh, completeAtStart))
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
-  }, [provider])
+    // seedComplete 翻转后重拉完整集，标记按完整集纠正。
+  }, [provider, seedComplete])
   // The last auto-suggested display name: picking a workspace
   // fills "Drime · <name>" only while the field is empty or still
   // holds that suggestion — a name the user typed is never clobbered.
@@ -1248,7 +1305,7 @@ export default function AddMountDialog({
             // effect, so the `oauthState` state variable here is
             // STALE ('' on the first flow) and the auto-exchange
             // would die with "链接已失效" (2026-11-25).
-            void exchangeCode(res.code, state)
+            void (exchangeCodeRef.current ?? exchangeCode)(res.code, state)
           } else if (res.status === 'error' || res.status === 'expired') {
             stopWaiting(false)
             setOauthMsg({ text: res.message || '浏览器没有跳回，请复制地址栏里的 code 粘贴到下面，点“换取 Token”。', tone: 'info' })
@@ -1370,13 +1427,23 @@ export default function AddMountDialog({
 
   const exchangeCode = async (autoCode?: string, stateOverride?: string) => {
     if (!provider || !isOAuthProvider(provider)) return
-    // 换 Token 走这个盘的代理：没读到现有设置前不换，免得走
-    // 错代理还把保存时的代理清掉。
-    if (reauthBlock) {
-      setOauthMsg({ text: reauthBlock, tone: 'error' })
+    const useCode = (autoCode ?? code).trim()
+    // 换 Token 走这个盘的代理：没读到现有设置前不拿假代理
+    // 去换；但授权回调的 code 是单次的，不能拦下就丢——
+    // 排队等设置读到后自动续换（上面的 effect）。状态读
+    // ref 最新值，回调轮询闭包可能是生成链接那一帧的。
+    if (oauthExchangeDecision(reauthConfigStateRef.current) === 'queue-until-ready') {
+      if (useCode) {
+        pendingExchangeRef.current = { code: useCode, state: stateOverride ?? oauthStateRef.current }
+        setOauthMsg({
+          text: '授权已回来，正在读取这个网盘现在的设置（代理等），读到后会自动换 Token，不用重新授权。',
+          tone: 'info',
+        })
+      } else {
+        setOauthMsg({ text: reauthSaveBlock(reauthConfigStateRef.current) ?? '正在读取设置…', tone: 'info' })
+      }
       return
     }
-    const useCode = (autoCode ?? code).trim()
     if (!useCode) {
       setOauthMsg({ text: '请先粘贴授权码（code）。', tone: 'error' })
       return
@@ -1404,7 +1471,7 @@ export default function AddMountDialog({
       // answers "链接已失效" for a perfectly good code
       // (2026-11-25, user report on 0.8.4).
       const useState = stateOverride ?? oauthStateRef.current
-      const tokens = await api.exchangeOAuthCode(provider, useClientId, useSecret, useCode, useState, '', proxyRef)
+      const tokens = await api.exchangeOAuthCode(provider, useClientId, useSecret, useCode, useState, '', proxyRefRef.current)
       if (!tokens) throw new Error('换取 Token 失败。')
       setAccessToken(tokens.accessToken)
       if (tokens.refreshToken) setRefreshToken(tokens.refreshToken)
@@ -1413,7 +1480,7 @@ export default function AddMountDialog({
       // filled the tokens — probe the root listing now, with the
       // fresh tokens, so the result shows here (step 2) and step
       // 3 never tests again.
-      await runAuthTest({ accessToken: tokens.accessToken, refreshToken: tokens.refreshToken ?? '' })
+      await (runAuthTestRef.current ?? runAuthTest)({ accessToken: tokens.accessToken, refreshToken: tokens.refreshToken ?? '' })
     } catch (e) {
       const msg = friendlyError(e)
       setOauthMsg({ text: msg, tone: 'error' })
@@ -1431,6 +1498,9 @@ export default function AddMountDialog({
       setOauthBusy(false)
     }
   }
+
+  exchangeCodeRef.current = exchangeCode
+  runAuthTestRef.current = runAuthTest
 
   // Switching the authorization source: drop any half-built
   // authorize link (its Client ID belongs to the other source),
@@ -1545,7 +1615,7 @@ export default function AddMountDialog({
         <Cloud189Form provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} qrTab={qrTab} setQrTab={setQrTab} qrDataUrl={qrDataUrl} qrStatus={qrStatus} qrMsg={qrMsg} qrBusy={qrBusy} pwAccount={pwAccount} setPwAccount={setPwAccount} pwPassword={pwPassword} setPwPassword={setPwPassword} pwSmsCode={pwSmsCode} setPwSmsCode={setPwSmsCode} pwNeedSms={pwNeedSms} pwBusy={pwBusy} pwMsg={pwMsg} testing={testing} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} saveCloud189Mount={saveCloud189Mount} beginCloud189QR={beginCloud189QR} beginCloud189Password={beginCloud189Password} submitCloud189SMS={submitCloud189SMS} setQrLoginId={setQrLoginId} setQrUuid={setQrUuid} setQrDataUrl={setQrDataUrl} setQrStatus={setQrStatus} setQrMsg={setQrMsg} stopCloud189QR={stopCloud189QR} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} />
         )}
         {step === 2 && chosen && isOAuthProvider(provider) && (
-        <OAuthStep provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} clientId={clientId} authUrl={authUrl} code={code} oauthBusy={oauthBusy} oauthMsg={oauthMsg} authTest={authTest} authTestMsg={authTestMsg} exchangeRetryable={exchangeRetryable} popupBlocked={popupBlocked} saveCustomAppChecked={saveCustomAppChecked} setSaveCustomAppChecked={setSaveCustomAppChecked} linkAt={linkAt} builtinClientId={builtinClientId} appSource={appSource} customApp={customApp} customError={customError} confirmDeleteCustom={confirmDeleteCustom} waiting={waiting} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} goStep3={goStep3} genAuthLink={genAuthLink} exchangeCode={exchangeCode} runAuthTest={runAuthTest} pickAppSource={pickAppSource} saveCustomApp={saveCustomApp} deleteCustomApp={deleteCustomApp} stopWaiting={stopWaiting} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} accessToken={accessToken} refreshToken={refreshToken} setCode={setCode} showManual={showManual} setShowManual={setShowManual} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} setClientId={setClientId} clientSecret={clientSecret} setClientSecret={setClientSecret} needSecret={needSecret} setNeedSecret={setNeedSecret} pcloudRegion={pcloudRegion} setPcloudRegion={setPcloudRegion} />
+        <OAuthStep provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} clientId={clientId} authUrl={authUrl} code={code} oauthBusy={oauthBusy} oauthMsg={oauthMsg} authTest={authTest} authTestMsg={authTestMsg} exchangeRetryable={exchangeRetryable} popupBlocked={popupBlocked} saveCustomAppChecked={saveCustomAppChecked} setSaveCustomAppChecked={setSaveCustomAppChecked} linkAt={linkAt} builtinClientId={builtinClientId} appSource={appSource} customApp={customApp} customError={customError} confirmDeleteCustom={confirmDeleteCustom} waiting={waiting} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} goStep3={goStep3} genAuthLink={genAuthLink} exchangeCode={exchangeCode} runAuthTest={runAuthTest} pickAppSource={pickAppSource} saveCustomApp={saveCustomApp} deleteCustomApp={deleteCustomApp} stopWaiting={stopWaiting} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} accessToken={accessToken} refreshToken={refreshToken} setCode={setCode} showManual={showManual} setShowManual={setShowManual} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} setClientId={setClientId} clientSecret={clientSecret} setClientSecret={setClientSecret} needSecret={needSecret} setNeedSecret={setNeedSecret} pcloudRegion={pcloudRegion} setPcloudRegion={setPcloudRegion} />
         )}
         {step === 3 && chosen && isOAuthProvider(provider) && (
         <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={requestClose} testAndSave={testAndSave} configPending={configPending} />

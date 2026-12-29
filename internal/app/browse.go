@@ -296,8 +296,14 @@ func humanCloudError(what string, provider domain.ProviderKind, err error) strin
 		// contains "not enough space".
 		return what + "失败：本地磁盘空间不足，请清理后再试"
 	case strings.Contains(msg, "insufficient_storage"), strings.Contains(msg, "insufficient_space"),
-		strings.Contains(msg, "storage quota"), strings.Contains(msg, "not enough space"):
-		return what + "失败：网盘空间不足，请清理后再试"
+		strings.Contains(msg, "storage quota"), strings.Contains(msg, "not enough space"),
+		containsHTTPCode(msg, "507"), strings.Contains(msg, "quotaLimitReached"),
+		strings.Contains(msg, "Insufficient Storage"):
+		// 507 是 OneDrive/Graph 的配额已满（quotaLimitReached，
+		// 2026-12-29 图床真机）：建文件夹这种几乎不占字节的
+		// 操作也被挡。裸 507 必须按独立 token 匹配，文件名里
+		// 的 507 不算。
+		return what + "失败：网盘空间已满，请清理后再试（回收站也占空间）"
 	case strings.Contains(msg, "already exists"), strings.Contains(msg, "nameAlreadyExists"),
 		strings.Contains(msg, "name already exists"):
 		return what + "失败：已经有同名文件了，请换个名字再试"

@@ -17,6 +17,7 @@ export function DrivesSection({
   mounts,
   mountsError,
   mountsLoading,
+  pendingMountIds = [],
   onAddMount,
   onReauth,
   quotas,
@@ -39,6 +40,8 @@ export function DrivesSection({
   mounts: Mount[]
   mountsError: string | null
   mountsLoading: boolean
+  // 还没确认的种子行：标「更新中」，不假装状态已确认。
+  pendingMountIds?: string[]
   onAddMount: () => void
   onReauth: (m: Mount) => void
   quotas: Record<string, MountQuota> | undefined
@@ -121,6 +124,11 @@ export function DrivesSection({
                   未验证
                 </span>
               )}
+              {pendingMountIds.includes(m.id) && (
+                <span className="badge" style={{ marginLeft: 8 }}>
+                  更新中…
+                </span>
+              )}
             </div>
             <div className="agent-meta">
               {providerLabel(m.provider)}
@@ -156,7 +164,7 @@ export function DrivesSection({
             )}
           </div>
           {(!m.verified || m.loadError) && (
-            <button className="icon-btn" title="重新测试" aria-label="重新测试" disabled={testingMountId === m.id} onClick={() => void retestMount(m)}>
+            <button className="icon-btn" title="重新测试" aria-label="重新测试" disabled={testingMountId === m.id || pendingMountIds.includes(m.id)} onClick={() => void retestMount(m)}>
               <span className={testingMountId === m.id ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
                 <IconRefresh size={18} />
               </span>
@@ -166,6 +174,7 @@ export function DrivesSection({
             className="icon-btn"
             title={isOAuthProvider(m.provider) ? '重新授权' : m.provider === 'cloud189' ? '重新扫码' : '重新填写凭证'}
             aria-label={isOAuthProvider(m.provider) ? '重新授权' : m.provider === 'cloud189' ? '重新扫码' : '重新填写凭证'}
+            disabled={pendingMountIds.includes(m.id)}
             onClick={() => {
               setReauthTarget(m)
               onReauth(m)
@@ -178,6 +187,7 @@ export function DrivesSection({
               className="icon-btn"
               title="修改桶 / 前缀"
               aria-label="修改桶 / 前缀"
+              disabled={pendingMountIds.includes(m.id)}
               onClick={() => {
                 // 当前桶/前缀从显示用的 rootLabel 里拆出来
                 // （"bucket" 或 "bucket/prefix"）；凭证不动。
@@ -203,7 +213,7 @@ export function DrivesSection({
               </button>
             </>
           ) : (
-            <button className="icon-btn" title={t(lang, 'delete')} aria-label={t(lang, 'delete')} style={{ color: 'var(--danger)' }} onClick={() => setDeletingMountId(m.id)}>
+            <button className="icon-btn" title={t(lang, 'delete')} aria-label={t(lang, 'delete')} style={{ color: 'var(--danger)' }} disabled={pendingMountIds.includes(m.id)} onClick={() => setDeletingMountId(m.id)}>
               <IconTrash size={18} />
             </button>
           )}

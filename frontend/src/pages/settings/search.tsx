@@ -15,6 +15,7 @@ export function SearchSection({
   mounts,
   mountsError,
   mountsLoading,
+  pendingMountIds = [],
   onAddMount,
   saved,
   searchLive,
@@ -27,6 +28,7 @@ export function SearchSection({
   mounts: Mount[]
   mountsError: string | null
   mountsLoading: boolean
+  pendingMountIds?: string[]
   onAddMount: () => void
   saved: Settings | null
   searchLive: boolean
@@ -81,6 +83,11 @@ export function SearchSection({
                       <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
                         {m.displayName}
+                        {pendingMountIds.includes(m.id) && (
+                          <span className="badge" style={{ marginLeft: 8 }}>
+                            更新中…
+                          </span>
+                        )}
                       </div>
                       {indexOnly ? (
                         <div className="agent-meta">仅本地索引（没有服务端搜索）</div>
@@ -92,6 +99,7 @@ export function SearchSection({
                     {!indexOnly && (
                       <Switch
                         checked={mountSearchLiveValue(m)}
+                        disabled={pendingMountIds.includes(m.id)}
                         onChange={() => void changeMountSearchLive(m, !mountSearchLiveValue(m))}
                         label={`${m.displayName}实时搜索`}
                       />

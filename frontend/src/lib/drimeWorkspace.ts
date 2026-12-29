@@ -174,3 +174,22 @@ export function pickDefaultWorkspace(
 export function autoMountName(w: DrimeWorkspaceLike): string {
   return `Drime · ${workspaceDisplayName(w)}`
 }
+
+// mergeExistingDrimeMounts：已添加标记的种子与本页新鲜结果
+// 合并。冷启动 listMounts 只回一部分时整表替换会把慢盘的
+// 「已添加」标记抹掉，用户能重复选同一工作区（保存时才被
+// 后端拦）。未完整时取并集（新鲜行覆盖同 id 种子行，种子
+// 独有行保留）；完整时以新鲜结果为准（已删盘标记消失）。
+export function mergeExistingDrimeMounts(
+  seed: ExistingDrimeMount[],
+  fresh: ExistingDrimeMount[],
+  complete: boolean,
+): ExistingDrimeMount[] {
+  if (complete) return fresh
+  const freshById = new Map(fresh.map((m) => [m.id, m]))
+  const out = seed.map((m) => freshById.get(m.id) ?? m)
+  for (const f of fresh) {
+    if (!seed.some((m) => m.id === f.id)) out.push(f)
+  }
+  return out
+}

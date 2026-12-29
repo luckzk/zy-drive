@@ -106,7 +106,25 @@ func (a *App) ImageHostUpload(ctx context.Context, mountID, folderRef, name, dat
 		// for the cases it can name; anything else is a cloud
 		// failure and goes through humanCloudError.
 		if strings.HasPrefix(err.Error(), "app: ") {
+			// Quota preflight refusal: name the drive.
+			if strings.Contains(err.Error(), "这个网盘空间已满") {
+				if m, merr := a.MountByID(mountID); merr == nil && m != nil && m.DisplayName != "" {
+					return ImageHostUploadResult{}, fmt.Errorf("app: %s",
+						strings.Replace(err.Error()[len("app: "):], "这个网盘", "「"+m.DisplayName+"」", 1))
+				}
+			}
 			return ImageHostUploadResult{}, err
+		}
+		if isQuotaError(err) {
+			// 507/quotaLimitReached（2026-12-29 真机）：说清
+			// 哪个盘满了、图片没传、出路在哪，照授权过期
+			// 那条的口径，不让用户反复重试。
+			mountName := "这个网盘"
+			if m, merr := a.MountByID(mountID); merr == nil && m != nil && m.DisplayName != "" {
+				mountName = "「" + m.DisplayName + "」"
+			}
+			return ImageHostUploadResult{}, fmt.Errorf(
+				"app: %s空间已满，图片没上传。清理该盘（含回收站，回收站也占空间）或在图床页换一个网盘", mountName)
 		}
 		return ImageHostUploadResult{}, fmt.Errorf("app: %s", humanCloudError("上传图片", providerKindOf(a, mountID), err))
 	}
@@ -145,6 +163,9 @@ func uploadImageHost(ctx context.Context, mountID string, p storage.Provider, fo
 		return ImageHostUploadResult{}, fmt.Errorf(
 			"app: 图片超过 50 MB（这张约 %.1f MB），图床暂不支持这么大的图，请压缩或换一张小一点的",
 			float64(len(data))/(1<<20))
+	}
+	if err := imageHostQuotaPreflight(ctx, p, int64(len(data))); err != nil {
+		return ImageHostUploadResult{}, err
 	}
 	folder, err := cleanImageHostFolder(folderRef)
 	if err != nil {
@@ -224,6 +245,53 @@ func uploadImageHost(ctx context.Context, mountID string, p storage.Provider, fo
 		res.CanRevoke = true
 	}
 	return res, nil
+}
+
+// isQuotaError reports whether err is a storage-quota refusal:
+// Graph 507 / quotaLimitReached (OneDrive, 2026-12-29 图床真机)
+// and the quota wordings humanCloudError already maps. 507 only
+// counts as a standalone token, never inside a filename.
+func isQuotaError(err error) bool {
+	msg := err.Error()
+	return containsHTTPCode(msg, "507") ||
+		strings.Contains(msg, "quotaLimitReached") ||
+		strings.Contains(msg, "insufficient_storage") ||
+		strings.Contains(msg, "insufficient_space") ||
+		strings.Contains(msg, "storage quota") ||
+		strings.Contains(msg, "Insufficient Storage")
+}
+
+// imageHostQuotaPreflight refuses the upload up front when the
+// target drive provably has no room, instead of walking into a
+// 507 at Mkdir/Upload time. RemainingQuotaSource (OneDrive
+// remaining+state) wins; QuotaSource total-used is the fallback.
+// A probe failure never blocks the upload — the write itself
+// will surface the real error. The mount name is added by the
+// caller for write-path quota errors; the preflight refusal is
+// already plain language, so it names the way out generically.
+func imageHostQuotaPreflight(ctx context.Context, p storage.Provider, size int64) error {
+	full := fmt.Errorf("app: 这个网盘空间已满，图片没上传。清理该盘（含回收站，回收站也占空间）或在图床页换一个网盘")
+	if rq, ok := p.(storage.RemainingQuotaSource); ok {
+		remaining, state, err := rq.QuotaRemaining(ctx)
+		if err == nil {
+			if state == "exceeded" || (remaining >= 0 && remaining < size) {
+				return full
+			}
+			return nil
+		}
+		log.Printf("imagehost: quota preflight probe failed (upload continues): %v", err)
+		return nil
+	}
+	if qs, ok := p.(storage.QuotaSource); ok {
+		used, total, err := qs.Quota(ctx)
+		if err == nil && total > 0 && total-used < size {
+			return full
+		}
+		if err != nil {
+			log.Printf("imagehost: quota preflight probe failed (upload continues): %v", err)
+		}
+	}
+	return nil
 }
 
 // imageHostRefClaims holds the refs uploadImageHost has
@@ -330,6 +398,12 @@ func ensureImageHostFolder(ctx context.Context, p storage.Provider, folder strin
 				return fmt.Errorf("app: 目标位置「%s」不是文件夹，请重新选择文件夹", folder)
 			}
 			continue
+		}
+		if !storage.IsNotFound(err) {
+			// Only a provable not-found earns a Mkdir. Any other
+			// Stat failure (auth, network, quota) is the real
+			// error — a Mkdir on top would mask it with its own.
+			return err
 		}
 		if err := p.Mkdir(ctx, ref); err != nil {
 			// A racing create (batch upload) can lose here;

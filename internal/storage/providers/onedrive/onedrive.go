@@ -2407,6 +2407,29 @@ func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
 	return resp.Quota.Used, total, nil
 }
 
+// QuotaRemaining implements storage.RemainingQuotaSource from the
+// same /me/drive quota object: Graph reports remaining bytes and
+// a state (normal/nearing/critical/exceeded) that used/total
+// arithmetic cannot reproduce for pooled/tenant quotas — an
+// exceeded state refuses writes (507 quotaLimitReached) while
+// the personal numbers may still show room.
+func (p *Provider) QuotaRemaining(ctx context.Context) (int64, string, error) {
+	var resp struct {
+		Quota struct {
+			Remaining *int64 `json:"remaining"`
+			State     string `json:"state"`
+		} `json:"quota"`
+	}
+	if err := p.doJSON(ctx, "Quota", http.MethodGet, p.apiBase+"/me/drive?$select=id,quota", nil, &resp); err != nil {
+		return -1, "", err
+	}
+	remaining := int64(-1)
+	if resp.Quota.Remaining != nil {
+		remaining = *resp.Quota.Remaining
+	}
+	return remaining, resp.Quota.State, nil
+}
+
 func mimeOf(name string) string {
 	switch strings.ToLower(path.Ext(name)) {
 	case ".jpg", ".jpeg":
@@ -2433,13 +2456,14 @@ func mimeOf(name string) string {
 }
 
 var (
-	_ storage.Provider          = (*Provider)(nil)
-	_ storage.Searcher          = (*Provider)(nil)
-	_ storage.DeltaSource       = (*Provider)(nil)
-	_ storage.Sharer            = (*Provider)(nil)
-	_ storage.Versioner         = (*Provider)(nil)
-	_ storage.Thumber           = (*Provider)(nil)
-	_ storage.ThumbnailSized    = (*Provider)(nil)
-	_ storage.QuotaSource       = (*Provider)(nil)
-	_ storage.ResumableUploader = (*Provider)(nil)
+	_ storage.Provider             = (*Provider)(nil)
+	_ storage.Searcher             = (*Provider)(nil)
+	_ storage.DeltaSource          = (*Provider)(nil)
+	_ storage.Sharer               = (*Provider)(nil)
+	_ storage.Versioner            = (*Provider)(nil)
+	_ storage.Thumber              = (*Provider)(nil)
+	_ storage.ThumbnailSized       = (*Provider)(nil)
+	_ storage.QuotaSource          = (*Provider)(nil)
+	_ storage.RemainingQuotaSource = (*Provider)(nil)
+	_ storage.ResumableUploader    = (*Provider)(nil)
 )

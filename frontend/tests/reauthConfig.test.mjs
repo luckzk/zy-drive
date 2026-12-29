@@ -7,6 +7,8 @@ import {
   findReauthMount,
   reauthConfigFromMount,
   reauthSaveBlock,
+  reauthMountMissingVerdict,
+  oauthExchangeDecision,
 } from '../src/lib/reauthConfig.ts'
 
 test('reauthConfigFromMount: 三项原样带出，缺字段才为空', () => {
@@ -45,4 +47,18 @@ test('reauthSaveBlock: 加载中/拉不到拦保存并说清，ready/非重授�
   assert.match(reauthSaveBlock('failed'), /清掉/)
   assert.equal(reauthSaveBlock('ready'), null)
   assert.equal(reauthSaveBlock('not-reauth'), null)
+})
+
+test('reauthMountMissingVerdict: 冷启动缺席是 waiting 不误报移除', () => {
+  assert.equal(reauthMountMissingVerdict({ found: true, mountsLoading: true, mountPending: true }), 'ready')
+  assert.equal(reauthMountMissingVerdict({ found: false, mountsLoading: true, mountPending: false }), 'waiting')
+  assert.equal(reauthMountMissingVerdict({ found: false, mountsLoading: false, mountPending: true }), 'waiting')
+  assert.equal(reauthMountMissingVerdict({ found: false, mountsLoading: false, mountPending: false }), 'removed')
+})
+
+test('oauthExchangeDecision: 设置未读到时回调排队自动续，读到后立即换', () => {
+  assert.equal(oauthExchangeDecision('loading'), 'queue-until-ready')
+  assert.equal(oauthExchangeDecision('failed'), 'queue-until-ready')
+  assert.equal(oauthExchangeDecision('ready'), 'exchange-now')
+  assert.equal(oauthExchangeDecision('not-reauth'), 'exchange-now')
 })

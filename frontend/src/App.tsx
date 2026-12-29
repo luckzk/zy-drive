@@ -865,11 +865,16 @@ export default function App() {
     // refresh — a failed one is retried (bounded), then the chain
     // logs and gives up instead of dying silently.
     const finishPoll = async (reason: string): Promise<void> => {
-      setMountsLoading(false)
       // 这一次刷新拿到的是完整集：mergeMounts 整体替换，缓
       // 存里已被删/改名的盘在这一步纠正，不留假卡片。
       mountsFinalRef.current = true
+      // mountsLoading 必须等最终刷新成功后才熄：提前熄灭会
+      // 让消费方误判「已完整」——设置页挂载节按部分集剔行
+      // （挂载行消失）、图床把部分集里的盘钉成默认目标、设
+      // 置页 seedComplete 提前为真。刷新失败重试期间保持
+      // 加载中，放弃时才熄。
       if (await finalRefresh()) {
+        setMountsLoading(false)
         // v0.72.7: list is complete — a restored mount still
         // missing now truly does not exist, fall back to first.
         mountsLoadCompleteRef.current = true
@@ -881,6 +886,7 @@ export default function App() {
       if (finalRetries >= 5) {
         // Giving up: unblock startup selection with the list we
         // have instead of leaving the browse page loading forever.
+        setMountsLoading(false)
         mountsLoadCompleteRef.current = true
         trySelectMount()
         console.log(`[mounts] poll stopped (${reason}): final refresh failed 5 times`)
@@ -1493,6 +1499,7 @@ export default function App() {
                 <SharesPage
                   mounts={mounts}
                   mountsLoading={mountsLoading}
+                  pendingMountIds={pendingMountIds}
                   selectedMountId={sharesMountId}
                   onToast={pushToast}
                   onAddMount={() => setShowAddMount(true)}
@@ -1518,6 +1525,7 @@ export default function App() {
                 <TrashPage
                   mounts={mounts}
                   mountsLoading={mountsLoading}
+                  pendingMountIds={pendingMountIds}
                   selectedMountId={trashMountId}
                   onToast={pushToast}
                   onAddMount={() => setShowAddMount(true)}
@@ -1526,7 +1534,7 @@ export default function App() {
             )}
             {page === 'gallery' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <GalleryPage mounts={mounts} mountsLoading={mountsLoading} onToast={pushToast} onLocate={locateFile} />
+                <GalleryPage mounts={mounts} mountsLoading={mountsLoading} pendingMountIds={pendingMountIds} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'imagehost' && (
@@ -1542,6 +1550,7 @@ export default function App() {
                   quotas={quotas}
                   seedMounts={mounts}
                   seedComplete={!mountsLoading}
+                  seedPendingIds={pendingMountIds}
                   onThemeChange={changeTheme}
                   onLanguageChange={changeLanguage}
                   onReauth={openReauth}
@@ -1595,6 +1604,8 @@ export default function App() {
           initialGroup={reauthMount?.group ?? ''}
           reauthMount={reauthMount ?? undefined}
           seedMounts={mounts}
+          seedComplete={!mountsLoading}
+          seedPendingIds={pendingMountIds}
           onClose={() => {
             setShowAddMount(false)
             setReauthMount(null)

@@ -157,6 +157,12 @@ func TestPrefetchPauseVisible(t *testing.T) {
 		t.Fatalf("rate-limit pause not visible: %+v", st)
 	}
 	_ = env.db.FPPrefetchSetPause("dom-1", "", time.Time{})
+	// Battery pause is only meaningful with work owed: an
+	// active round. Bookkeeping alone must not invent one
+	// (audit item 4), so ensure the round as real work would.
+	if _, err := env.db.FPPrefetchEnsureRound("dom-1"); err != nil {
+		t.Fatal(err)
+	}
 	off := false
 	onACPowerOverride = &off
 	defer func() { onACPowerOverride = nil }()

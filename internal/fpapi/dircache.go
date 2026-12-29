@@ -55,6 +55,33 @@ type cacheStats struct {
 	enumNanos  atomic.Int64
 }
 
+// --- change generations (audit item 5) ---
+
+func (s *Server) bumpDirGen(domainID, parentID string) {
+	s.genMu.Lock()
+	if s.dirGen == nil {
+		s.dirGen = map[string]uint64{}
+	}
+	s.dirGen[domainID+"\x00"+cache.NormalizeFPParentID(domainID, parentID)]++
+	s.genMu.Unlock()
+}
+
+func (s *Server) bumpDomainGen(domainID string) {
+	s.genMu.Lock()
+	if s.domainGen == nil {
+		s.domainGen = map[string]uint64{}
+	}
+	s.domainGen[domainID]++
+	s.genMu.Unlock()
+}
+
+func (s *Server) changeGen(domainID, parentID string) (dir, domain uint64) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	return s.dirGen[domainID+"\x00"+cache.NormalizeFPParentID(domainID, parentID)],
+		s.domainGen[domainID]
+}
+
 // refreshDir fetches one folder's complete listing from
 // the provider, upserts every child (surrogate IDs stable),
 // tombstones enumerated-only children that vanished, and
@@ -88,6 +115,15 @@ func (s *Server) refreshDir(ctx context.Context, dom *cache.FPDomain, parentID, 
 	}()
 
 	started := time.Now()
+	// Capture the change generations BEFORE listing: any
+	// stale mark landing during the List describes a change
+	// this snapshot may not contain, so completing must not
+	// clear it (audit item 5).
+	dirGenAt, domainGenAt := s.changeGen(dom.DomainID, parentID)
+	dbGenAt := int64(0)
+	if row, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, parentID); row != nil {
+		dbGenAt = row.StaleGen
+	}
 	nodes, err := s.ops.List(ctx, dom.MountID, parentRef)
 	if err != nil {
 		return nil, err
@@ -124,11 +160,26 @@ func (s *Server) refreshDir(ctx context.Context, dom *cache.FPDomain, parentID, 
 		old.Deleted = true
 		_ = s.deps.DB.UpsertFPItem(old)
 	}
-	if err := s.deps.DB.FPDirCachePut(&cache.FPDirCache{
+	staleKept, err := s.deps.DB.FPDirCachePutGen(&cache.FPDirCache{
 		DomainID: dom.DomainID, ParentID: parentID,
 		ParentRef: parentRef, ItemCount: len(items),
-	}); err != nil {
+	}, dbGenAt)
+	if err != nil {
 		return nil, err
+	}
+	dirGenNow, domainGenNow := s.changeGen(dom.DomainID, parentID)
+	if staleKept || dirGenNow != dirGenAt || domainGenNow != domainGenAt {
+		// A change arrived while listing: this snapshot is
+		// already behind. Keep the folder stale and queue
+		// one more refresh round instead of declaring it
+		// fresh (the queue entry InvalidateForChanges made
+		// may already exist — enqueue dedups/upgrades).
+		_ = s.deps.DB.FPDirCacheMarkStale(dom.DomainID, parentID)
+		if s.prefetch != nil {
+			s.prefetch.enqueueKind(dom, parentID, prioRefresh, -1, kindRefresh)
+		}
+		log.Printf("[fp-cache] refresh mount=%q parent=%q raced a change; kept stale and re-queued",
+			dom.DisplayName, parentID)
 	}
 	return items, nil
 }
@@ -189,6 +240,13 @@ func (s *Server) InvalidateForChanges(mountID string, entries []cache.ChangeEntr
 		it, _ := s.deps.DB.FPItemByStableIDAny(dom.DomainID, e.StableID)
 		if it == nil {
 			it, _ = s.deps.DB.FPItemByRefAny(dom.DomainID, e.Ref)
+		}
+		if !local && (e.ParentRef == cache.ParentRefUnknown ||
+			(it == nil && e.ParentRef != "")) {
+			// The touched folder cannot be named: any
+			// refresh in flight in this domain may be
+			// listing it from a pre-change snapshot.
+			s.bumpDomainGen(dom.DomainID)
 		}
 		if it == nil {
 			// New item the cache has never seen: its parent
@@ -253,6 +311,7 @@ func (s *Server) InvalidateForChanges(mountID string, entries []cache.ChangeEntr
 		}
 	}
 	for pid := range parents {
+		s.bumpDirGen(dom.DomainID, pid)
 		_ = s.deps.DB.FPDirCacheMarkStale(dom.DomainID, pid)
 		if s.prefetch != nil {
 			s.prefetch.enqueueKind(dom, pid, prioRefresh, -1, kindRefresh)

@@ -42,7 +42,7 @@ import { MountSection } from './settings/mount'
 import { AgentSection, AgentDialog, ExportDialog } from './settings/agent'
 import { AboutSection } from './settings/about'
 import { ProSection } from './settings/pro'
-import { fpPollDelayMs, fpShouldAutoPoll, mergeFPRows } from '../lib/mountList'
+import { fpPollDelayMs, fpShouldAutoPoll, mergeFPRows, mergeSettingsMounts } from '../lib/mountList'
 
 export type { SettingsSection } from './settings/shared'
 
@@ -71,6 +71,7 @@ export default function SettingsPage({
   onToast,
   seedMounts,
   seedComplete = false,
+  seedPendingIds = [],
 }: {
   lang: Lang
   theme: string
@@ -98,6 +99,8 @@ export default function SettingsPage({
   // App 启动加载是否已结束：结束后 seedMounts 是完整集，挂
   // 载节可据此剔除已删盘的行；加载中种子/部分集不剔除。
   seedComplete?: boolean
+  // 种子里还没被 App 刷新确认的盘（行上标「更新中」）。
+  seedPendingIds?: string[]
   initialTab?: SettingsSection | null
   onInitialTabConsumed?: () => void
 }) {
@@ -140,16 +143,31 @@ export default function SettingsPage({
   const [mountSearchMsg, setMountSearchMsg] = useState<Record<string, string>>({})
 
   // ---- mounts ----
-  const [mounts, setMounts] = useState<Mount[]>(() => seedMounts ?? [])
+  // 本页 listMounts 结果与它是否完整集：冷启动只回一部分时
+  // 不许整表替换种子、不许标 fresh（慢盘会消失、代理防误改
+  // 被绕过）；显示列表由 mergeSettingsMounts 合并种子+新鲜
+  // 行，慢盘保留种子行标「更新中」，App 补全后跟随种子并
+  // 重拉本页完整集，回来才 fresh 放行代理。
+  const [freshMounts, setFreshMounts] = useState<Mount[] | null>(null)
+  const [freshComplete, setFreshComplete] = useState(false)
   const [mountsLoading, setMountsLoading] = useState(() => (seedMounts ?? []).length === 0)
-  // 本页 listMounts 是否已成功回来：回来前行是种子（proxyRef
-  // 等字段不在缓存里），代理下拉禁用防误改；回来后以本页为
-  // 准，App 种子后续变化不再覆盖。
-  const [mountsFresh, setMountsFresh] = useState(false)
+  const seedCompleteRef = useRef(seedComplete)
+  seedCompleteRef.current = seedComplete
+  const mergedMounts = mergeSettingsMounts({
+    seed: seedMounts ?? [],
+    fresh: freshMounts,
+    freshComplete,
+    seedComplete,
+    seedPendingIds,
+  })
+  const mounts = mergedMounts.mounts
+  const pendingMountIds = mergedMounts.pendingIds
+  const mountsFresh = mergedMounts.fresh
   const mountsFreshRef = useRef(false)
-  useEffect(() => {
-    if (!mountsFreshRef.current && seedMounts) setMounts(seedMounts)
-  }, [seedMounts])
+  mountsFreshRef.current = mountsFresh
+  // 启动加载未结束也算更新中：三节不闪假空态、代理提示说
+  // 更新中而不是「还没确认」。
+  const mountsUpdating = mountsLoading || !seedComplete
   const [mountsError, setMountsError] = useState<string | null>(null)
   const [deletingMountId, setDeletingMountId] = useState<string | null>(null)
   const [reauthTarget, setReauthTarget] = useState<Mount | null>(null)
@@ -636,21 +654,39 @@ export default function SettingsPage({
     }
   }, [])
 
+  const loadMountsGenRef = useRef(0)
   const loadMounts = useCallback(async () => {
+    const gen = ++loadMountsGenRef.current
+    // 拉取开始时 App 是否已补全决定这份结果算不算完整集：
+    // 启动中途拉的只是一部分，绝不标 fresh；中途补全了也
+    // 不冒充完整（seedComplete 翻转 effect 会再拉一次，
+    // 代次守卫保证旧的部分结果不盖新的完整结果）。
+    const completeAtStart = seedCompleteRef.current
     setMountsLoading(true)
     try {
-      setMounts(await api.listMounts())
-      mountsFreshRef.current = true
-      setMountsFresh(true)
+      const rows = await api.listMounts()
+      if (loadMountsGenRef.current !== gen) return
+      setFreshMounts(rows)
+      setFreshComplete(completeAtStart)
       setMountsError(null)
     } catch (e) {
+      if (loadMountsGenRef.current !== gen) return
       // 失败保留已有列表（种子或上次结果），错误作标注展示，
       // 不整页换成错误框（mountListView 口径）。
       setMountsError(friendlyError(e))
     } finally {
-      setMountsLoading(false)
+      if (loadMountsGenRef.current === gen) setMountsLoading(false)
     }
   }, [])
+
+  // App 补全（启动加载结束）后设置页跟随：重拉本页完整集，
+  // 回来才标 fresh；翻转前慢盘靠种子行+更新中标注保留。
+  const prevSeedCompleteRef = useRef(seedComplete)
+  useEffect(() => {
+    const was = prevSeedCompleteRef.current
+    prevSeedCompleteRef.current = seedComplete
+    if (!was && seedComplete) void loadMounts()
+  }, [seedComplete, loadMounts])
 
   useEffect(() => {
     void loadSettings()
@@ -1462,7 +1498,8 @@ export default function SettingsPage({
           mountSearchMsg={mountSearchMsg}
           mounts={mounts}
           mountsError={mountsError}
-          mountsLoading={mountsLoading}
+          mountsLoading={mountsUpdating}
+          pendingMountIds={pendingMountIds}
           onAddMount={onAddMount}
           saved={saved}
           searchLive={searchLive}
@@ -1511,8 +1548,9 @@ export default function SettingsPage({
           mountProxyMsg={mountProxyMsg}
           mounts={mounts}
           mountsError={mountsError}
-          mountsLoading={mountsLoading}
+          mountsLoading={mountsUpdating}
           mountsFresh={mountsFresh}
+          pendingMountIds={pendingMountIds}
           onAddMount={onAddMount}
           openProxyTestDialog={openProxyTestDialog}
           proxies={proxies}
@@ -1546,7 +1584,8 @@ export default function SettingsPage({
           loadMounts={loadMounts}
           mounts={mounts}
           mountsError={mountsError}
-          mountsLoading={mountsLoading}
+          mountsLoading={mountsUpdating}
+          pendingMountIds={pendingMountIds}
           onAddMount={onAddMount}
           onReauth={onReauth}
           quotas={quotas}

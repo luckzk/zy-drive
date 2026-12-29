@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -400,6 +401,27 @@ func TestDeleteFPLocalCopiesGuardsUnuploadedEdits(t *testing.T) {
 		t.Fatal("edited copy was deleted despite refusal")
 	}
 
+	// Same-size edit with the mtime set back to the
+	// recorded remote time (audit item 8): size+mtime look
+	// untouched, but BaseHash proves the edit — refused.
+	a, cloud, dom, root = setup(t)
+	seedItem(t, a, "cloud version")
+	sameSize := filepath.Join(root, "资料", "笔记.txt")
+	if err := os.WriteFile(sameSize, []byte("local version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(sameSize, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deleteFPLocalCopiesFrom(cloud, dom); err == nil ||
+		!strings.Contains(err.Error(), "笔记.txt") {
+		t.Fatalf("same-size backdated edit delete = %v, want refusal", err)
+	}
+	if _, serr := os.Stat(sameSize); serr != nil {
+		t.Fatal("same-size edited copy was deleted despite refusal")
+	}
+
 	// Materialised file the item table cannot account for
 	// (new local file / preserved across a reset): refused.
 	a, cloud, dom, root = setup(t)
@@ -437,6 +459,30 @@ func TestDeleteFPLocalCopiesGuardsUnuploadedEdits(t *testing.T) {
 	}
 	if err := a.deleteFPLocalCopiesFrom(cloud, dom); err != nil {
 		t.Fatalf("delete after successful re-upload refused: %v", err)
+	}
+}
+
+// Audit item 7: closing the last mount writes
+// "domains":[] — never null, which failed the extension's
+// decode and resurrected the stale group-container copy.
+func TestFPDescriptorEmptyDomainsSerializesArray(t *testing.T) {
+	for _, domains := range [][]*cache.FPDomain{
+		nil,
+		{{DomainID: "d1", MountID: "m1", DisplayName: "工作", State: "off", Token: "tok"}},
+	} {
+		raw, err := json.Marshal(buildFPDescriptor(domains, 12345, "/tmp/staging"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"domains":[]`) {
+			t.Fatalf("descriptor = %s, want domains:[]", raw)
+		}
+	}
+	raw, err := json.Marshal(buildFPDescriptor(
+		[]*cache.FPDomain{{DomainID: "d1", MountID: "m1", DisplayName: "工作", State: "on", Token: "tok"}},
+		12345, "/tmp/staging"))
+	if err != nil || !strings.Contains(string(raw), `"domainId":"d1"`) {
+		t.Fatalf("enabled descriptor = %s err=%v", raw, err)
 	}
 }
 

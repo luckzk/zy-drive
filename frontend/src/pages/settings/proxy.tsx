@@ -23,6 +23,7 @@ export function ProxySection({
   mountsError,
   mountsLoading,
   mountsFresh = true,
+  pendingMountIds = [],
   onAddMount,
   openProxyTestDialog,
   proxies,
@@ -52,6 +53,7 @@ export function ProxySection({
   mountsError: string | null
   mountsLoading: boolean
   mountsFresh?: boolean
+  pendingMountIds?: string[]
   onAddMount: () => void
   openProxyTestDialog: (proxyRef: string, title: string) => void
   proxies: ProxyEntry[]
@@ -212,6 +214,11 @@ export function ProxySection({
                 <span className="badge" style={{ marginLeft: 8 }}>
                   {providerLabel(m.provider)}
                 </span>
+                {pendingMountIds.includes(m.id) && (
+                  <span className="badge" style={{ marginLeft: 8 }}>
+                    更新中…
+                  </span>
+                )}
               </div>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' }}>
                 <label htmlFor={`mount-proxy-${m.id}`} style={{ fontSize: 13 }}>

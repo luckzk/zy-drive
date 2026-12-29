@@ -514,6 +514,17 @@ type DetailedQuotaSource interface {
 	QuotaDetail(ctx context.Context) (QuotaDetail, error)
 }
 
+// RemainingQuotaSource is implemented by drivers whose quota API
+// reports remaining bytes and a quota state directly (OneDrive
+// Graph: quota.remaining / quota.state normal|nearing|critical|
+// exceeded). remaining < 0 means the API gave no remaining figure;
+// state "" means no state reported. The 图床 upload preflight
+// uses it: a tenant-level exceeded state blocks writes even when
+// used/total arithmetic still shows room (2026-12-29 507).
+type RemainingQuotaSource interface {
+	QuotaRemaining(ctx context.Context) (remaining int64, state string, err error)
+}
+
 // SeekableSource is what UploadResumable reads from: a local
 // file (or any source that supports random access). It needs
 // ReadAt for part reads (io.SectionReader) and Seek+Read for

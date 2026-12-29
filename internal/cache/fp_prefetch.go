@@ -24,14 +24,32 @@ import (
 // PauseReason is "" while running, else battery /
 // rate_limit / backoff; PauseUntil bounds the timed ones.
 type FPPrefetchState struct {
-	DomainID        string
-	Round           int
-	Active          bool
-	DoneDirs        int
-	RoundStartedAt  time.Time
+	DomainID       string
+	Round          int
+	Active         bool
+	DoneDirs       int
+	RoundStartedAt time.Time
+	// LastCompletedAt is the last FULL round's completion
+	// (baseline acquisition / calibration / scan sweep) —
+	// what Settings shows as 上次获取完成. A small
+	// change-driven round completing does not move it, and
+	// neither does a helper restart (audit item 4).
 	LastCompletedAt time.Time
-	PauseReason     string
-	PauseUntil      time.Time
+	// LastCalibratedAt is the weekly-calibration clock,
+	// stamped only when a full round completes. It is
+	// deliberately separate from round completion: small
+	// rounds used to reset it, so calibration never fired.
+	LastCalibratedAt time.Time
+	// FullRound marks the active round as a full sweep
+	// (baseline / calibration / scan) whose completion may
+	// stamp the two clocks above.
+	FullRound bool
+	// FailedDirs counts folders parked this round after
+	// bounded retries (audit item 6); retained after the
+	// round completes so Settings can report it honestly.
+	FailedDirs  int
+	PauseReason string
+	PauseUntil  time.Time
 	// Mode is how the cache is maintained between rounds:
 	// "push" (longpoll, Dropbox), "incremental" (delta
 	// cursor query, OneDrive/Google Drive) or "scan" (no
@@ -56,14 +74,26 @@ type FPPrefetchJob struct {
 	Depth    int
 	Kind     string
 	Seq      int64
+	// FailCount / FailedAt track folder-specific failures
+	// (no permission, huge folder timing out). At
+	// PrefetchParkFailures the job is parked: kept in the
+	// table, out of the queue, retried after a cooldown —
+	// one poison folder must not starve the whole drive.
+	FailCount int
+	FailedAt  time.Time
 }
+
+// PrefetchParkFailures is the folder-specific failure
+// count at which a prefetch job parks (see FPPrefetchJob).
+const PrefetchParkFailures = 3
 
 func scanFPPrefetchState(row interface{ Scan(...any) error }) (*FPPrefetchState, error) {
 	var st FPPrefetchState
-	var active, calibrating int
-	var started, completed, until, updated string
+	var active, calibrating, fullRound int
+	var started, completed, calibrated, until, updated string
 	err := row.Scan(&st.DomainID, &st.Round, &active, &st.DoneDirs,
-		&started, &completed, &st.PauseReason, &until, &st.Mode, &calibrating, &updated)
+		&started, &completed, &st.PauseReason, &until, &st.Mode, &calibrating, &updated,
+		&calibrated, &fullRound, &st.FailedDirs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -72,15 +102,18 @@ func scanFPPrefetchState(row interface{ Scan(...any) error }) (*FPPrefetchState,
 	}
 	st.Active = active != 0
 	st.Calibrating = calibrating != 0
+	st.FullRound = fullRound != 0
 	st.RoundStartedAt = parseFPTime(started)
 	st.LastCompletedAt = parseFPTime(completed)
+	st.LastCalibratedAt = parseFPTime(calibrated)
 	st.PauseUntil = parseFPTime(until)
 	st.UpdatedAt = parseFPTime(updated)
 	return &st, nil
 }
 
 const fpPrefetchStateCols = `domain_id, round, active, done_dirs,
-	round_started_at, last_completed_at, pause_reason, pause_until, mode, calibrating, updated_at`
+	round_started_at, last_completed_at, pause_reason, pause_until, mode, calibrating, updated_at,
+	last_calibrated_at, full_round, failed_dirs`
 
 func (db *DB) FPPrefetchStateGet(domainID string) (*FPPrefetchState, error) {
 	return scanFPPrefetchState(db.SQL.QueryRow(
@@ -102,25 +135,27 @@ func (db *DB) FPPrefetchEnsureRound(domainID string) (*FPPrefetchState, error) {
 		return st, nil
 	}
 	now := fpNow()
-	round, lastCompleted := 1, ""
+	round, lastCompleted, lastCalibrated := 1, "", ""
+	mode := ""
 	if st != nil {
 		round = st.Round + 1
+		mode = st.Mode
 		if !st.LastCompletedAt.IsZero() {
 			lastCompleted = st.LastCompletedAt.UTC().Format(time.RFC3339Nano)
 		}
-	}
-	mode := ""
-	if st != nil {
-		mode = st.Mode
+		if !st.LastCalibratedAt.IsZero() {
+			lastCalibrated = st.LastCalibratedAt.UTC().Format(time.RFC3339Nano)
+		}
 	}
 	if _, err := db.SQL.Exec(`INSERT INTO fp_prefetch_state (`+fpPrefetchStateCols+`)
-		VALUES (?, ?, 1, 0, ?, ?, '', '', ?, 0, ?)
+		VALUES (?, ?, 1, 0, ?, ?, '', '', ?, 0, ?, ?, 0, 0)
 		ON CONFLICT(domain_id) DO UPDATE SET
 			round=excluded.round, active=1, done_dirs=0,
 			round_started_at=excluded.round_started_at,
 			pause_reason='', pause_until='', calibrating=0,
+			full_round=0, failed_dirs=0,
 			updated_at=excluded.updated_at`,
-		domainID, round, now, lastCompleted, mode, now); err != nil {
+		domainID, round, now, lastCompleted, mode, now, lastCalibrated); err != nil {
 		return nil, fmt.Errorf("cache: start fp prefetch round: %w", err)
 	}
 	return db.FPPrefetchStateGet(domainID)
@@ -130,9 +165,10 @@ func (db *DB) FPPrefetchEnsureRound(domainID string) (*FPPrefetchState, error) {
 // active round (persisted immediately, so a restart never
 // re-counts or re-fetches it as round progress).
 func (db *DB) FPPrefetchJobDone(domainID string) error {
-	if _, err := db.FPPrefetchEnsureRound(domainID); err != nil {
-		return err
-	}
+	// No EnsureRound here: recording progress must never
+	// invent a round (a helper restart doing bookkeeping
+	// used to open a fake round that then "completed" and
+	// stamped the completion/calibration clocks).
 	_, err := db.SQL.Exec(`UPDATE fp_prefetch_state
 		SET done_dirs = done_dirs + 1, updated_at = ?
 		WHERE domain_id = ? AND active = 1`, fpNow(), domainID)
@@ -142,18 +178,62 @@ func (db *DB) FPPrefetchJobDone(domainID string) error {
 	return nil
 }
 
+// FPPrefetchJobFailed records one folder parked after
+// bounded retries in the active round.
+func (db *DB) FPPrefetchJobFailed(domainID string) error {
+	_, err := db.SQL.Exec(`UPDATE fp_prefetch_state
+		SET failed_dirs = failed_dirs + 1, updated_at = ?
+		WHERE domain_id = ? AND active = 1`, fpNow(), domainID)
+	if err != nil {
+		return fmt.Errorf("cache: fp prefetch job failed: %w", err)
+	}
+	return nil
+}
+
 // FPPrefetchCompleteRound closes the active round. The
 // caller has verified the queue is empty and no known
-// folder is uncached; last_completed_at is what Settings
-// shows as 上次获取完成.
+// folder is uncached (parked failures excluded, counted in
+// failed_dirs). Only a full round that actually did work
+// stamps last_completed_at / last_calibrated_at: a small
+// change-driven round, or a round with zero folders done
+// (the old restart-invented fake round), must not move
+// the completion display or the weekly calibration clock.
 func (db *DB) FPPrefetchCompleteRound(domainID string) error {
+	st, err := db.FPPrefetchStateGet(domainID)
+	if err != nil {
+		return err
+	}
+	if st == nil || !st.Active {
+		return nil
+	}
 	now := fpNow()
-	_, err := db.SQL.Exec(`UPDATE fp_prefetch_state
-		SET active = 0, last_completed_at = ?, pause_reason = '',
-			pause_until = '', calibrating = 0, updated_at = ?
-		WHERE domain_id = ? AND active = 1`, now, now, domainID)
+	stamp := ""
+	if st.FullRound && st.DoneDirs+st.FailedDirs > 0 {
+		stamp = now
+	}
+	_, err = db.SQL.Exec(`UPDATE fp_prefetch_state
+		SET active = 0,
+			last_completed_at = CASE WHEN ? <> '' THEN ? ELSE last_completed_at END,
+			last_calibrated_at = CASE WHEN ? <> '' THEN ? ELSE last_calibrated_at END,
+			pause_reason = '', pause_until = '', calibrating = 0,
+			full_round = 0, updated_at = ?
+		WHERE domain_id = ? AND active = 1`,
+		stamp, stamp, stamp, stamp, now, domainID)
 	if err != nil {
 		return fmt.Errorf("cache: complete fp prefetch round: %w", err)
+	}
+	return nil
+}
+
+// ensureFPPrefetchStateRow creates the state row if absent
+// WITHOUT activating a round — bookkeeping writes (mode,
+// pause) after a helper restart must not invent work.
+func (db *DB) ensureFPPrefetchStateRow(domainID string) error {
+	_, err := db.SQL.Exec(`INSERT INTO fp_prefetch_state (`+fpPrefetchStateCols+`)
+		VALUES (?, 0, 0, 0, '', '', '', '', '', 0, ?, '', 0, 0)
+		ON CONFLICT(domain_id) DO NOTHING`, domainID, fpNow())
+	if err != nil {
+		return fmt.Errorf("cache: ensure fp prefetch state: %w", err)
 	}
 	return nil
 }
@@ -163,7 +243,7 @@ func (db *DB) FPPrefetchCompleteRound(domainID string) error {
 // it). Reason "" clears. Battery has no until; backoff and
 // rate_limit carry their resume time.
 func (db *DB) FPPrefetchSetPause(domainID, reason string, until time.Time) error {
-	if _, err := db.FPPrefetchEnsureRound(domainID); err != nil {
+	if err := db.ensureFPPrefetchStateRow(domainID); err != nil {
 		return err
 	}
 	untilStr := ""
@@ -188,6 +268,7 @@ func (db *DB) FPPrefetchJobPut(j *FPPrefetchJob) error {
 		(domain_id, parent_id, prio, depth, kind, seq, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(domain_id, parent_id) DO UPDATE SET
+			seq = MAX(seq, excluded.seq),
 			prio = MIN(prio, excluded.prio),
 			depth = CASE
 				WHEN excluded.depth >= 0 AND (depth < 0 OR excluded.depth < depth)
@@ -215,8 +296,8 @@ func (db *DB) FPPrefetchJobDelete(domainID, parentID string) error {
 // fetched before the restart are filtered by the caller
 // against fp_dir_cache freshness.
 func (db *DB) FPPrefetchJobsList() ([]*FPPrefetchJob, error) {
-	rows, err := db.SQL.Query(`SELECT domain_id, parent_id, prio, depth, kind, seq
-		FROM fp_prefetch_jobs ORDER BY seq`)
+	rows, err := db.SQL.Query(`SELECT domain_id, parent_id, prio, depth, kind, seq,
+		fail_count, failed_at FROM fp_prefetch_jobs ORDER BY seq`)
 	if err != nil {
 		return nil, fmt.Errorf("cache: list fp prefetch jobs: %w", err)
 	}
@@ -224,9 +305,12 @@ func (db *DB) FPPrefetchJobsList() ([]*FPPrefetchJob, error) {
 	var out []*FPPrefetchJob
 	for rows.Next() {
 		var j FPPrefetchJob
-		if err := rows.Scan(&j.DomainID, &j.ParentID, &j.Prio, &j.Depth, &j.Kind, &j.Seq); err != nil {
+		var failedAt string
+		if err := rows.Scan(&j.DomainID, &j.ParentID, &j.Prio, &j.Depth, &j.Kind, &j.Seq,
+			&j.FailCount, &failedAt); err != nil {
 			return nil, err
 		}
+		j.FailedAt = parseFPTime(failedAt)
 		out = append(out, &j)
 	}
 	return out, rows.Err()
@@ -259,19 +343,36 @@ type FPDirCachePendingSplit struct {
 func (db *DB) FPDirCachePendingSplit(domainID string, staleBefore time.Time) (FPDirCachePendingSplit, error) {
 	cutoff := staleBefore.UTC().Format(time.RFC3339Nano)
 	var out FPDirCachePendingSplit
+	// Parked poison folders (fail_count at the park
+	// threshold) are excluded from both counts: they are
+	// reported as failed, and counting them as pending
+	// would block round completion forever (audit item 6).
 	err := db.SQL.QueryRow(`
 		SELECT
 		  (SELECT COUNT(*) FROM (SELECT 1) WHERE NOT EXISTS (
 		     SELECT 1 FROM fp_dir_cache
-		     WHERE domain_id = ? AND parent_id = ''))
+		     WHERE domain_id = ? AND parent_id = '')
+		   AND NOT EXISTS (
+		     SELECT 1 FROM fp_prefetch_jobs
+		     WHERE domain_id = ? AND parent_id = '' AND fail_count >= ?))
 		+ (SELECT COUNT(*) FROM fp_items i
 		   WHERE i.domain_id = ? AND i.is_dir = 1 AND i.deleted = 0
 		     AND NOT EXISTS (
 		       SELECT 1 FROM fp_dir_cache c
-		       WHERE c.domain_id = i.domain_id AND c.parent_id = i.item_id)),
-		  (SELECT COUNT(*) FROM fp_dir_cache
-		   WHERE domain_id = ? AND (stale = 1 OR cached_at < ?))`,
-		domainID, domainID, domainID, cutoff).Scan(&out.Uncached, &out.Refresh)
+		       WHERE c.domain_id = i.domain_id AND c.parent_id = i.item_id)
+		     AND NOT EXISTS (
+		       SELECT 1 FROM fp_prefetch_jobs j
+		       WHERE j.domain_id = i.domain_id AND j.parent_id = i.item_id
+		         AND j.fail_count >= ?)),
+		  (SELECT COUNT(*) FROM fp_dir_cache c
+		   WHERE c.domain_id = ? AND (c.stale = 1 OR c.cached_at < ?)
+		     AND NOT EXISTS (
+		       SELECT 1 FROM fp_prefetch_jobs j
+		       WHERE j.domain_id = c.domain_id AND j.parent_id = c.parent_id
+		         AND j.fail_count >= ?))`,
+		domainID, domainID, PrefetchParkFailures,
+		domainID, PrefetchParkFailures,
+		domainID, cutoff, PrefetchParkFailures).Scan(&out.Uncached, &out.Refresh)
 	if err != nil {
 		return out, fmt.Errorf("cache: fp dir cache pending split: %w", err)
 	}
@@ -282,7 +383,11 @@ func (db *DB) FPDirCachePendingSplit(domainID string, staleBefore time.Time) (FP
 // incremental / scan) so Settings can name it without
 // probing the provider from another process.
 func (db *DB) FPPrefetchSetMode(domainID, mode string) error {
-	if _, err := db.FPPrefetchEnsureRound(domainID); err != nil {
+	// Bookkeeping only — never opens a round (the seeder
+	// writes the mode before deciding whether any work
+	// exists; ensuring here invented a fake round on every
+	// helper restart).
+	if err := db.ensureFPPrefetchStateRow(domainID); err != nil {
 		return err
 	}
 	_, err := db.SQL.Exec(`UPDATE fp_prefetch_state
@@ -297,18 +402,108 @@ func (db *DB) FPPrefetchSetMode(domainID, mode string) error {
 // FPPrefetchMarkCalibrating flags the active round as a
 // full calibration (delta cursor lost, or the weekly
 // check) so Settings says 已回退校准 instead of implying
-// the change channel is carrying the cache.
+// the change channel is carrying the cache. The caller
+// ensures the round first (real work is being queued);
+// marking alone never opens one.
 func (db *DB) FPPrefetchMarkCalibrating(domainID string) error {
-	if _, err := db.FPPrefetchEnsureRound(domainID); err != nil {
-		return err
-	}
 	_, err := db.SQL.Exec(`UPDATE fp_prefetch_state
-		SET calibrating = 1, updated_at = ? WHERE domain_id = ?`,
+		SET calibrating = 1, full_round = 1, updated_at = ?
+		WHERE domain_id = ? AND active = 1`,
 		fpNow(), domainID)
 	if err != nil {
 		return fmt.Errorf("cache: fp prefetch calibrating: %w", err)
 	}
 	return nil
+}
+
+// FPPrefetchMarkFullRound flags the active round as a full
+// sweep (baseline acquisition or scan-mode timed sweep)
+// whose completion stamps the completion/calibration
+// clocks. Caller ensures the round first.
+func (db *DB) FPPrefetchMarkFullRound(domainID string) error {
+	_, err := db.SQL.Exec(`UPDATE fp_prefetch_state
+		SET full_round = 1, updated_at = ?
+		WHERE domain_id = ? AND active = 1`,
+		fpNow(), domainID)
+	if err != nil {
+		return fmt.Errorf("cache: fp prefetch full round: %w", err)
+	}
+	return nil
+}
+
+// FPPrefetchJobFail increments a job's folder-specific
+// failure count and stamps failed_at, returning the new
+// count. The job row must exist (enqueue persisted it).
+func (db *DB) FPPrefetchJobFail(domainID, parentID string) (int, error) {
+	parentID = NormalizeFPParentID(domainID, parentID)
+	if _, err := db.SQL.Exec(`UPDATE fp_prefetch_jobs
+		SET fail_count = fail_count + 1, failed_at = ?
+		WHERE domain_id = ? AND parent_id = ?`,
+		fpNow(), domainID, parentID); err != nil {
+		return 0, fmt.Errorf("cache: fp prefetch job fail: %w", err)
+	}
+	var n int
+	err := db.SQL.QueryRow(`SELECT fail_count FROM fp_prefetch_jobs
+		WHERE domain_id = ? AND parent_id = ?`, domainID, parentID).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("cache: fp prefetch job fail count: %w", err)
+	}
+	return n, nil
+}
+
+// FPPrefetchJobResetFailures clears a parked job's failure
+// count so it can be retried after its cooldown.
+func (db *DB) FPPrefetchJobResetFailures(domainID, parentID string) error {
+	_, err := db.SQL.Exec(`UPDATE fp_prefetch_jobs
+		SET fail_count = 0, failed_at = ''
+		WHERE domain_id = ? AND parent_id = ?`,
+		domainID, NormalizeFPParentID(domainID, parentID))
+	if err != nil {
+		return fmt.Errorf("cache: fp prefetch job reset failures: %w", err)
+	}
+	return nil
+}
+
+// FPPrefetchParkedJobs returns the domain's parked poison
+// folders (fail_count at the park threshold), keyed by
+// parent_id, with their last failure time for cooldown
+// checks.
+func (db *DB) FPPrefetchParkedJobs(domainID string) (map[string]*FPPrefetchJob, error) {
+	rows, err := db.SQL.Query(`SELECT domain_id, parent_id, prio, depth, kind, seq,
+		fail_count, failed_at FROM fp_prefetch_jobs
+		WHERE domain_id = ? AND fail_count >= ?`, domainID, PrefetchParkFailures)
+	if err != nil {
+		return nil, fmt.Errorf("cache: list parked fp prefetch jobs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]*FPPrefetchJob{}
+	for rows.Next() {
+		var j FPPrefetchJob
+		var failedAt string
+		if err := rows.Scan(&j.DomainID, &j.ParentID, &j.Prio, &j.Depth, &j.Kind, &j.Seq,
+			&j.FailCount, &failedAt); err != nil {
+			return nil, err
+		}
+		j.FailedAt = parseFPTime(failedAt)
+		out[j.ParentID] = &j
+	}
+	return out, rows.Err()
+}
+
+// FPPrefetchParkedCount is how many folders are currently
+// parked as failed for the domain (Settings reporting).
+func (db *DB) FPPrefetchParkedCount(domainID string) (int, error) {
+	var n int
+	err := db.SQL.QueryRow(`SELECT COUNT(*) FROM fp_prefetch_jobs
+		WHERE domain_id = ? AND fail_count >= ?`,
+		domainID, PrefetchParkFailures).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("cache: count parked fp prefetch jobs: %w", err)
+	}
+	return n, nil
 }
 
 // FeedStateInfo is the cursor health view for Settings:

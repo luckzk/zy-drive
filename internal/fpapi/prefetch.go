@@ -89,8 +89,20 @@ var (
 	// channel-maintained drive goes without one full
 	// verification round. Conservative on purpose: the
 	// channel is the maintenance path, this only catches
-	// silently-missed changes.
+	// silently-missed changes. The clock is
+	// last_calibrated_at, stamped only by a full round —
+	// small change-driven rounds do not reset it.
 	PrefetchCalibrationInterval = 7 * 24 * time.Hour
+	// PrefetchFailedRetryInterval is the cooldown before a
+	// parked poison folder (no permission / huge) is
+	// retried. The round completes without it and reports
+	// the failure; the retry rides a later round, not a
+	// hot loop against a folder that keeps failing.
+	PrefetchFailedRetryInterval = time.Hour
+	// PrefetchFolderRetryDelays is the per-folder backoff
+	// between bounded retries before parking (index =
+	// failure count - 1, last value repeats).
+	PrefetchFolderRetryDelays = []time.Duration{10 * time.Second, 30 * time.Second}
 )
 
 type prefetchJob struct {
@@ -101,6 +113,11 @@ type prefetchJob struct {
 	depth    int // -1 unknown (invalidation refresh)
 	kind     string
 	seq      int64
+	// failCount is the persisted folder-specific failure
+	// count; notBefore is this job's own retry backoff
+	// (other folders of the drive keep running meanwhile).
+	failCount int
+	notBefore time.Time
 }
 
 type prefetcher struct {
@@ -184,7 +201,18 @@ func (p *prefetcher) loadPersisted() {
 			_ = p.srv.deps.DB.FPPrefetchJobDelete(j.DomainID, j.ParentID)
 			continue
 		}
-		p.enqueueMemory(dom, j.ParentID, j.Prio, j.Depth, j.Kind, j.Seq)
+		if j.FailCount >= cache.PrefetchParkFailures {
+			// Parked poison folder: stays persisted for the
+			// cooldown retry, out of the queue so a restart
+			// does not put it back at the head.
+			continue
+		}
+		job := p.enqueueMemory(dom, j.ParentID, j.Prio, j.Depth, j.Kind, j.Seq)
+		p.mu.Lock()
+		if i, ok := p.index[job.domainID+"\x00"+job.parentID]; ok && i < len(p.queue) {
+			p.queue[i].failCount = j.FailCount
+		}
+		p.mu.Unlock()
 		restored++
 	}
 	if restored > 0 {
@@ -357,6 +385,9 @@ func (p *prefetcher) modeFor(dom *cache.FPDomain) string {
 // in fresh-looking listings.
 func (p *prefetcher) calibrate(mountID string) {
 	if dom, err := p.srv.deps.DB.FPDomainByMount(mountID); err == nil && dom != nil {
+		// Any refresh in flight predates the cursor loss;
+		// its snapshot must not clear the stale marks below.
+		p.srv.bumpDomainGen(dom.DomainID)
 		if n, err := p.srv.deps.DB.FPDirCacheMarkAllStale(dom.DomainID); err == nil {
 			log.Printf("[fp-cache] prefetch mount=%q cursor invalid, marked %d cached folders stale for calibration",
 				dom.DisplayName, n)
@@ -411,6 +442,9 @@ func (p *prefetcher) clearPause(dom *cache.FPDomain, why string) {
 // the drive's own backoff — never on deep idle, and never
 // on another drive's delta round.
 func (p *prefetcher) runnableLocked(job prefetchJob, now time.Time) bool {
+	if now.Before(job.notBefore) && job.prio != prioUser {
+		return false
+	}
 	if until, ok := p.paused[job.domainID]; ok && now.Before(until) {
 		return job.prio == prioUser && !p.srv.feedBackingOff(job.mountID)
 	}
@@ -518,7 +552,17 @@ func (p *prefetcher) worker() {
 // checks round completion.
 func (p *prefetcher) finishJob(job prefetchJob, dom *cache.FPDomain, done bool) {
 	if done {
-		_ = p.srv.deps.DB.FPPrefetchJobDelete(job.domainID, job.parentID)
+		// A change that arrived while this job ran enqueued
+		// a NEW entry for the same folder (audit item 5):
+		// its persisted row is that entry's, not this job's
+		// to delete — deleting it lost the refresh across a
+		// restart and let the round complete over it.
+		p.mu.Lock()
+		_, requeued := p.index[job.domainID+"\x00"+job.parentID]
+		p.mu.Unlock()
+		if !requeued {
+			_ = p.srv.deps.DB.FPPrefetchJobDelete(job.domainID, job.parentID)
+		}
 		if dom != nil {
 			_ = p.srv.deps.DB.FPPrefetchJobDone(job.domainID)
 		}
@@ -564,8 +608,8 @@ func (p *prefetcher) maybeComplete(dom *cache.FPDomain) {
 	delete(p.ensured, dom.DomainID)
 	p.mu.Unlock()
 	if err := p.srv.deps.DB.FPPrefetchCompleteRound(dom.DomainID); err == nil {
-		log.Printf("[fp-cache] prefetch mount=%q round=%d complete done=%d mode=%s",
-			dom.DisplayName, st.Round, st.DoneDirs, st.Mode)
+		log.Printf("[fp-cache] prefetch mount=%q round=%d complete done=%d failed=%d full=%v mode=%s",
+			dom.DisplayName, st.Round, st.DoneDirs, st.FailedDirs, st.FullRound, st.Mode)
 	}
 }
 
@@ -640,13 +684,48 @@ func (p *prefetcher) runJob(job prefetchJob) {
 			p.finishJob(job, dom, true)
 			return
 		}
-		p.noteError(dom, err)
-		// The job stays queued (persisted) behind the
-		// backoff pause; the round resumes after it.
-		p.requeueMemory(job)
+		if isDomainWideErr(err) {
+			// Rate limit / expired auth: the provider, not
+			// this folder, is the problem. Pause the whole
+			// drive with backoff (visible in Settings) and
+			// keep the job at its place; parking folders one
+			// by one would misreport an account problem as
+			// dozens of failed folders.
+			p.noteError(dom, err)
+			p.requeueMemory(job)
+			p.finishJob(job, nil, false)
+			return
+		}
+		// Folder-specific failure (no permission, huge
+		// folder whose List times out, ...): degrade this
+		// folder only. It used to pause the whole drive and
+		// requeue at the head, so one poison folder starved
+		// every other folder forever (audit item 6). Now it
+		// goes to the tail with its own backoff while other
+		// folders proceed, and after bounded retries it
+		// parks: the round completes, reports the failure,
+		// and the folder is retried after a cooldown.
+		fails, _ := s.deps.DB.FPPrefetchJobFail(job.domainID, job.parentID)
+		if fails == 0 {
+			fails = job.failCount + 1
+		}
+		job.failCount = fails
+		if fails >= cache.PrefetchParkFailures {
+			_ = s.deps.DB.FPPrefetchJobFailed(job.domainID)
+			log.Printf("[fp-cache] prefetch mount=%q folder parked after %d failures parent=%s err=%v",
+				dom.DisplayName, fails, job.parentID, err)
+			p.finishJob(job, dom, false)
+			return
+		}
+		delay := PrefetchFolderRetryDelays[min(fails-1, len(PrefetchFolderRetryDelays)-1)]
+		job.notBefore = time.Now().Add(delay)
+		log.Printf("[fp-cache] prefetch mount=%q folder failed (%d/%d) parent=%s retry-in=%s err=%v",
+			dom.DisplayName, fails, cache.PrefetchParkFailures, job.parentID, delay, err)
+		p.requeueTail(job)
 		p.finishJob(job, nil, false)
 		return
 	}
+	_ = s.deps.DB.FPPrefetchJobResetFailures(job.domainID, job.parentID)
 	p.mu.Lock()
 	p.errCount[dom.DomainID] = 0
 	delete(p.paused, dom.DomainID)
@@ -700,7 +779,46 @@ func (p *prefetcher) requeue(job prefetchJob, dom *cache.FPDomain, delay time.Du
 
 func (p *prefetcher) requeueMemory(job prefetchJob) {
 	dom := &cache.FPDomain{DomainID: job.domainID, MountID: job.mountID}
-	p.enqueueMemory(dom, job.parentID, job.prio, job.depth, job.kind, job.seq)
+	queued := p.enqueueMemory(dom, job.parentID, job.prio, job.depth, job.kind, job.seq)
+	p.mu.Lock()
+	if i, ok := p.index[queued.domainID+"\x00"+queued.parentID]; ok && i < len(p.queue) {
+		p.queue[i].failCount = job.failCount
+		p.queue[i].notBefore = job.notBefore
+	}
+	p.mu.Unlock()
+}
+
+// requeueTail puts a failed job behind every other queued
+// job (fresh sequence number, persisted) so the drive's
+// other folders run before its retry.
+func (p *prefetcher) requeueTail(job prefetchJob) {
+	p.mu.Lock()
+	p.seq++
+	job.seq = p.seq
+	p.mu.Unlock()
+	p.requeueMemory(job)
+	_ = p.srv.deps.DB.FPPrefetchJobPut(&cache.FPPrefetchJob{
+		DomainID: job.domainID, ParentID: job.parentID,
+		Prio: job.prio, Depth: job.depth, Kind: job.kind, Seq: job.seq})
+}
+
+// isDomainWideErr classifies failures that indict the
+// provider/account rather than the one folder: rate
+// limiting and expired auth pause the drive; everything
+// else (403 on one folder, List timeout on a huge folder)
+// degrades per-folder.
+func isDomainWideErr(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"429", "too many", "rate limit", "ratelimit",
+		"401", "unauthorized", "invalid_grant",
+		"token expired", "auth expired", "授权已过期", "授权过期",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func isNotFoundErr(err error) bool {
@@ -862,33 +980,72 @@ func (p *prefetcher) seedDomain(dom *cache.FPDomain) {
 	sort.Slice(frontier, func(i, j int) bool { return frontier[i].Name < frontier[j].Name })
 
 	st, _ := s.deps.DB.FPPrefetchStateGet(dom.DomainID)
+	// Parked poison folders stay out of seeding until their
+	// cooldown elapses; then they retry in a later round
+	// with a fresh failure count (audit item 6).
+	parked, _ := s.deps.DB.FPPrefetchParkedJobs(dom.DomainID)
+	parkedDue := map[string]bool{}
+	for pid, pj := range parked {
+		if time.Since(pj.FailedAt) >= PrefetchFailedRetryInterval {
+			parkedDue[pid] = true
+		}
+	}
 	// Calibration triggers for channel drives: cursor lost
-	// (feed hook), cursor missing while a completed round
+	// (feed hook), cursor missing while a calibrated cache
 	// exists (lost across a restart), or the weekly check.
+	// The weekly clock is last_calibrated_at — stamped only
+	// by a full round — and it is checked even while a
+	// small round is active: the small round upgrades to a
+	// calibration round instead of postponing it (audit
+	// item 4: any small round completing used to reset the
+	// clock, so calibration never fired).
 	calibrating := forceCalib
-	if mode != modeScan && st != nil && !st.Active && !st.LastCompletedAt.IsZero() {
-		if time.Since(st.LastCompletedAt) >= PrefetchCalibrationInterval {
+	baseline := st == nil || (st.LastCalibratedAt.IsZero() &&
+		st.LastCompletedAt.IsZero() && st.Round <= 1)
+	if mode != modeScan && len(rows) > 0 && !baseline {
+		if st == nil || st.LastCalibratedAt.IsZero() ||
+			time.Since(st.LastCalibratedAt) >= PrefetchCalibrationInterval {
 			calibrating = true
 		}
-		if cursor, cerr := s.deps.DB.FeedCursor(dom.MountID); cerr == nil && cursor == "" && len(rows) > 0 {
+		if cursor, cerr := s.deps.DB.FeedCursor(dom.MountID); cerr == nil && cursor == "" {
 			calibrating = true
 		}
 	}
 	if st != nil && st.Active && st.Calibrating {
 		calibrating = true
 	}
+	// A full round is a baseline acquisition, a calibration,
+	// or a scan-mode timed sweep; only its completion
+	// stamps the completion/calibration clocks.
+	fullRound := calibrating || baseline || mode == modeScan
 
 	// Refresh work: stale (change-touched) always; TTL-only
 	// expiry only for scan drives and calibration rounds.
+	// Parked folders are skipped until their cooldown ends.
 	var refresh []*cache.FPDirCache
 	for _, row := range rows {
+		if _, isParked := parked[row.ParentID]; isParked && !parkedDue[row.ParentID] {
+			continue
+		}
 		ttlExpired := time.Since(row.CachedAt) >= DirCacheTTL
 		if row.Stale || (ttlExpired && (mode == modeScan || calibrating)) {
 			refresh = append(refresh, row)
 		}
 	}
+	keptFrontier := frontier[:0]
+	for _, it := range frontier {
+		if _, isParked := parked[it.ItemID]; isParked && !parkedDue[it.ItemID] {
+			continue
+		}
+		keptFrontier = append(keptFrontier, it)
+	}
+	frontier = keptFrontier
 	rootRow := cached[""]
-	work := len(frontier) > 0 || len(refresh) > 0 || rootRow == nil
+	rootParked := false
+	if _, isParked := parked[""]; isParked && !parkedDue[""] {
+		rootParked = true
+	}
+	work := len(frontier) > 0 || len(refresh) > 0 || (rootRow == nil && !rootParked)
 	if !work {
 		p.maybeComplete(dom)
 		return
@@ -898,8 +1055,15 @@ func (p *prefetcher) seedDomain(dom *cache.FPDomain) {
 	}
 	if calibrating && mode != modeScan {
 		_ = s.deps.DB.FPPrefetchMarkCalibrating(dom.DomainID)
+	} else if fullRound {
+		_ = s.deps.DB.FPPrefetchMarkFullRound(dom.DomainID)
 	}
-	if rootRow == nil {
+	// Cooldown-elapsed parked folders retry with a clean
+	// failure count.
+	for pid := range parkedDue {
+		_ = s.deps.DB.FPPrefetchJobResetFailures(dom.DomainID, pid)
+	}
+	if rootRow == nil && !rootParked {
 		p.enqueueKind(dom, "", prioFrontier, 0, kindFrontier)
 	}
 	for _, it := range frontier {
@@ -982,9 +1146,9 @@ func (p *prefetcher) logSummary() {
 		if !pst.PauseUntil.IsZero() && time.Now().Before(pst.PauseUntil) {
 			pause += " until=" + pst.PauseUntil.Format("15:04:05")
 		}
-		log.Printf("[fp-cache-summary] mount=%q mode=%s round=%d active=%v calibrating=%v done=%d uncached=%d refresh=%d queued=%d pause=%s",
+		log.Printf("[fp-cache-summary] mount=%q mode=%s round=%d active=%v calibrating=%v done=%d failed=%d uncached=%d refresh=%d queued=%d pause=%s",
 			dom.DisplayName, pst.Mode, pst.Round, pst.Active, pst.Calibrating,
-			pst.DoneDirs, split.Uncached, split.Refresh, queuedBy[dom.DomainID], pause)
+			pst.DoneDirs, pst.FailedDirs, split.Uncached, split.Refresh, queuedBy[dom.DomainID], pause)
 	}
 }
 

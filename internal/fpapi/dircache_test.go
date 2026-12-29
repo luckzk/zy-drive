@@ -52,6 +52,13 @@ type cacheEnv struct {
 
 func newCacheEnv(t *testing.T) *cacheEnv {
 	t.Helper()
+	return newCacheEnvWrapped(t, nil)
+}
+
+// newCacheEnvWrapped lets a test wrap the provider (blocking
+// or failing List) while keeping the same fixture.
+func newCacheEnvWrapped(t *testing.T, wrap func(storage.Provider) storage.Provider) *cacheEnv {
+	t.Helper()
 	db, err := cache.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -64,11 +71,15 @@ func newCacheEnv(t *testing.T) *cacheEnv {
 	mock.put(domain.Node{Ref: "f2", StableID: "f2", Path: "/照片/2026/a.jpg",
 		Name: "a.jpg", Size: 3, Version: "v1"}, []byte("jpg"))
 	count := &countingProvider{mockProvider: mock, counts: map[string]int{}}
+	var prov storage.Provider = count
+	if wrap != nil {
+		prov = wrap(count)
+	}
 	env := &cacheEnv{mock: mock, count: count, db: db, signals: make(chan string, 16)}
-	feed := changefeed.New(db, func(string) (storage.Provider, error) { return count, nil }, nil)
+	feed := changefeed.New(db, func(string) (storage.Provider, error) { return prov, nil }, nil)
 	env.srv = New(Deps{
 		DB:          db,
-		ProviderFor: func(string) (storage.Provider, error) { return count, nil },
+		ProviderFor: func(string) (storage.Provider, error) { return prov, nil },
 		MountInfo: func(string) (MountInfo, error) {
 			return MountInfo{DisplayName: "工作", Provider: domain.ProviderOneDrive,
 				Status: domain.MountOK, Caps: mock.Caps()}, nil

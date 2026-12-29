@@ -56,6 +56,7 @@ import { openInExternalPlayer, startOpenWithApp, startReveal } from '../lib/open
 import { decideVideoOpen } from '../lib/playerDefaults'
 import { isVideoFileName } from '../lib/videoExt'
 import type { LocateTarget } from '../lib/locate'
+import { mountStillBuilding, seedMountFetchError } from '../lib/mountList'
 import ContextMenu, { type ContextMenuEntry } from '../components/ContextMenu'
 import PreviewOverlay from '../components/PreviewOverlay'
 import UploadTargetDialog from '../components/UploadTargetDialog'
@@ -101,11 +102,15 @@ function toNode(it: GalleryItem): Node {
 export default function GalleryPage({
   mounts,
   mountsLoading = false,
+  pendingMountIds = [],
   onToast,
   onLocate,
 }: {
   mounts: Mount[]
   mountsLoading?: boolean
+  // 还没确认的种子盘：添加来源展开它先不拉文件夹，确认建好
+  // 后自动拉，不报「可能已被移除」。
+  pendingMountIds?: string[]
   onToast: ToastFn
   onLocate: (item: LocateTarget, openFile: boolean) => void
 }) {
@@ -1574,6 +1579,7 @@ export default function GalleryPage({
         <AddSourceDialog
           mounts={mounts.filter((m) => !m.id.startsWith('vault:'))}
           mountsLoading={mountsLoading}
+          pendingMountIds={pendingMountIds}
           existing={sources ?? []}
           onCancel={() => setAddOpen(false)}
           onConfirm={async (inputs) => {
@@ -2065,12 +2071,14 @@ function ConfirmDialog({
 function AddSourceDialog({
   mounts,
   mountsLoading = false,
+  pendingMountIds = [],
   existing,
   onCancel,
   onConfirm,
 }: {
   mounts: Mount[]
   mountsLoading?: boolean
+  pendingMountIds?: string[]
   existing: GallerySource[]
   onCancel: () => void
   onConfirm: (inputs: { mountId: string; ref: string; path: string }[]) => Promise<boolean>
@@ -2250,6 +2258,8 @@ function AddSourceDialog({
                         </label>
                         <FolderPicker
                           mount={mount}
+                          mountsLoading={mountsLoading}
+                          pendingMountIds={pendingMountIds}
                           refPath={mount.rootRef}
                           depth={0}
                           picked={picked}
@@ -2306,6 +2316,8 @@ function AddSourceDialog({
 // folder picks it recursively.
 function FolderPicker({
   mount,
+  mountsLoading = false,
+  pendingMountIds = [],
   refPath,
   depth,
   picked,
@@ -2314,6 +2326,8 @@ function FolderPicker({
   onToggle,
 }: {
   mount: Mount
+  mountsLoading?: boolean
+  pendingMountIds?: string[]
   refPath: string
   depth: number
   picked: Map<string, { mountId: string; ref: string; path: string }>
@@ -2324,8 +2338,22 @@ function FolderPicker({
   const [dirs, setDirs] = useState<Node[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [reloadNonce, setReloadNonce] = useState(0)
+  // 种子盘还在建：先不拉文件夹（早拉报 unknown mount 落
+  // 「可能已被移除」、id 不变不自愈）；确认建好或启动加载
+  // 结束时 building 翻转自动拉。竞态撞 unknown mount 同理
+  // 按加载中显示，加载结束后自动重试一次。
+  const building = mountStillBuilding(mount.id, pendingMountIds, mountsLoading)
+  const retryWhenLoadedRef = useRef(false)
+  useEffect(() => {
+    if (!mountsLoading && retryWhenLoadedRef.current) {
+      retryWhenLoadedRef.current = false
+      setReloadNonce((n) => n + 1)
+    }
+  }, [mountsLoading])
 
   useEffect(() => {
+    if (building) return
     let cancelled = false
     api
       .browse(mount.id, refPath)
@@ -2333,13 +2361,27 @@ function FolderPicker({
         if (!cancelled) setDirs(rows.filter((n) => n.isDir))
       })
       .catch((e) => {
-        if (!cancelled) setError(friendlyError(e))
+        if (cancelled) return
+        const verdict = seedMountFetchError(e, mount.displayName, mountsLoading, friendlyError(e))
+        if (verdict.waiting) {
+          retryWhenLoadedRef.current = true
+          return
+        }
+        setError(verdict.text)
       })
     return () => {
       cancelled = true
     }
-  }, [mount.id, refPath])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mount.id, refPath, building, reloadNonce])
 
+  if (building) {
+    return (
+      <p className="muted" style={{ marginLeft: depth * 18, fontSize: 13 }}>
+        「{mount.displayName}」还在加载中，加载好后会自动显示文件夹…
+      </p>
+    )
+  }
   if (error) return <div className="error-box" style={{ marginLeft: depth * 18 }}>{error}</div>
   if (dirs === null) {
     return (
@@ -2399,6 +2441,8 @@ function FolderPicker({
             {expanded.has(path) && (
               <FolderPicker
                 mount={mount}
+                mountsLoading={mountsLoading}
+                pendingMountIds={pendingMountIds}
                 refPath={dir.ref}
                 depth={depth + 1}
                 picked={picked}

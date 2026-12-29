@@ -835,6 +835,25 @@ var migrations = []string{
 		created_at TEXT NOT NULL DEFAULT '',
 		PRIMARY KEY (domain_id, parent_id)
 	)`,
+	// v86 (挂载审计 4-6): the weekly calibration clock gets
+	// its own stamp (last_calibrated_at) so a small
+	// change-driven round completing no longer resets it;
+	// full_round marks a baseline/calibration/scan sweep —
+	// only its completion stamps last_completed_at /
+	// last_calibrated_at. failed_dirs counts folders parked
+	// this round. fp_dir_cache.stale_gen increments on every
+	// stale mark so a refresh that listed before the mark
+	// cannot clear it with its older snapshot.
+	// fp_prefetch_jobs.fail_count/failed_at park a poison
+	// folder (no permission / huge) after bounded retries
+	// instead of starving the whole drive; it is retried
+	// after a cooldown, not in a hot loop.
+	`ALTER TABLE fp_prefetch_state ADD COLUMN last_calibrated_at TEXT NOT NULL DEFAULT '';
+	ALTER TABLE fp_prefetch_state ADD COLUMN full_round INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE fp_prefetch_state ADD COLUMN failed_dirs INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE fp_dir_cache ADD COLUMN stale_gen INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE fp_prefetch_jobs ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE fp_prefetch_jobs ADD COLUMN failed_at TEXT NOT NULL DEFAULT ''`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

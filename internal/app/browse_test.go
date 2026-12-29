@@ -81,7 +81,13 @@ func TestHumanCloudError(t *testing.T) {
 		// Windows disk-full wording is the same signal as the
 		// Linux one, not a quota failure.
 		{`write C:\data\x.bin: There is not enough space on the disk`, "本地磁盘空间不足"},
-		{"storage: quota exceeded: insufficient_storage", "网盘空间不足"},
+		{"storage: quota exceeded: insufficient_storage", "网盘空间已满"},
+		// OneDrive/Graph quota refusal (2026-12-29 图床 507):
+		// bare 507 and the Graph code both read as full, but
+		// 507 inside a filename does not.
+		{"storage: onedrive.Mkdir: http: server error 507 (quotaLimitReached)", "网盘空间已满"},
+		{"storage: onedrive.Upload: http: server error 507", "网盘空间已满"},
+		{"storage: drive.Stat: open /files/507plan.pdf: unexpected EOF", "失败，请重试"},
 		{"409 nameAlreadyExists", "已经有同名文件"},
 		// HTTP codes inside filenames must not misfire: 401k.pdf
 		// is a file, not an auth failure; 1401 is not 401.

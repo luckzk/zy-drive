@@ -122,6 +122,42 @@ final class DescriptorTests: XCTestCase {
         }
     }
 
+    // 审计项 7：关最后一个挂载写的 "domains":null 必须解码
+    // 为空列表，且新副本胜出——不能回退组容器旧副本继续
+    // 服务已关的挂载。
+    func testNullDomainsDecodesEmptyAndNewestWins() throws {
+        let stale = try writeTemp(validJSON) // 含 d1，无 writtenAt
+        let fresh = try writeTemp("""
+        {"protocol":1,"port":60001,"writtenAt":1766534400000000000,
+         "stagingDir":"/tmp","domains":null}
+        """)
+        let descriptor = try DescriptorLoader.load(from: [stale, fresh])
+        XCTAssertEqual(descriptor.port, 60001)
+        XCTAssertTrue(descriptor.domains.isEmpty)
+        XCTAssertThrowsError(
+            try DescriptorLoader.load(domainId: "d1", from: [stale, fresh])
+        ) { error in
+            XCTAssertEqual((error as? FPError)?.code, .daemonOffline)
+        }
+    }
+
+    // 新副本损坏（writtenAt 更新但解码失败）同样不回退旧副本。
+    func testCorruptNewestCopyDoesNotFallBack() throws {
+        let stale = try writeTemp(validJSON)
+        let corrupt = try writeTemp(
+            #"{"protocol":1,"port":"bad","writtenAt":1766534400000000000,"stagingDir":"/tmp","domains":[]}"#)
+        XCTAssertThrowsError(
+            try DescriptorLoader.load(from: [stale, corrupt])
+        ) { error in
+            XCTAssertEqual((error as? FPError)?.code, .daemonOffline)
+        }
+        XCTAssertThrowsError(
+            try DescriptorLoader.load(from: [corrupt, stale])
+        ) { error in
+            XCTAssertEqual((error as? FPError)?.code, .daemonOffline)
+        }
+    }
+
     func testEmptyTokenRejected() throws {
         let json = """
         {"protocol":1,"port":1234,"stagingDir":"/tmp",

@@ -9,7 +9,10 @@ package coreserver
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,6 +169,7 @@ func (s *Server) broadcast(ev sseEvent) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/identity", s.handleIdentity)
 	mux.Handle("/api/rpc", s.auth(http.HandlerFunc(s.handleRPC)))
 	mux.Handle("/api/events", s.auth(http.HandlerFunc(s.handleEvents)))
 	mux.Handle("/api/menu-status", s.auth(http.HandlerFunc(s.handleMenuStatus)))
@@ -209,6 +213,35 @@ func (s *Server) auth(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// handleIdentity proves this process holds the shell's
+// per-launch token without the token ever being sent:
+// GET /api/identity?nonce=X -> {"proof": hex(HMAC-SHA256(
+// token, "zydrive-core-identity:"+X))}. The shell verifies
+// it before loading/reloading the page or injecting the
+// bridge, so a local process that squats the fixed port
+// (18765) during a core-crash gap cannot impersonate the
+// core — it does not know the token, which rotates on
+// every core start (audit item 9). Unauthenticated by
+// design: the proof is the authentication, and sending
+// the bearer token to an unverified source is exactly
+// what this avoids.
+func (s *Server) handleIdentity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nonce := r.URL.Query().Get("nonce")
+	if s.token == "" || len(nonce) < 16 || len(nonce) > 128 {
+		http.Error(w, "identity unavailable", http.StatusNotFound)
+		return
+	}
+	mac := hmac.New(sha256.New, []byte(s.token))
+	mac.Write([]byte("zydrive-core-identity:" + nonce))
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"ok":true,"version":%q,"core":"zydrive-core","proof":%q}`,
+		version.AppVersion, hex.EncodeToString(mac.Sum(nil)))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -275,16 +308,22 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	result, err := callMethod(r.Context(), fn, req.Args)
-	if name == "ConfirmExit" && err == nil && len(req.Args) == 1 {
-		// The shell's quit flow waits on the page dialog's
-		// decision: quit=true also stops the core via the quit
-		// hook, quit=false must release the shell's wait.
+	if name == "ConfirmExit" && len(req.Args) == 1 {
+		// Broadcast the decision BEFORE calling the method:
+		// ConfirmExit(true) fires the quit hook, which cancels
+		// the core context and closes SSE — broadcasting after
+		// raced that teardown and lost, so the shell never
+		// learned of the quit, treated the core's clean exit
+		// as a crash and relaunched the old version while the
+		// update installer waited for the app to disappear
+		// (2026-12-29 一键更新没换上). quit=false must release
+		// the shell's wait the same way.
 		var quit bool
 		if json.Unmarshal(req.Args[0], &quit) == nil {
 			s.broadcast(sseEvent{name: "shell:exit-decision", data: map[string]any{"quit": quit}})
 		}
 	}
+	result, err := callMethod(r.Context(), fn, req.Args)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		// Argument decode/arity is a protocol error (400);
