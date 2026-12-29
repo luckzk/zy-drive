@@ -364,6 +364,7 @@ func (a *App) fpRuntime() (*fpRuntime, error) {
 		SignalEnumerator: func(domainID string) {
 			a.fpSignalEnumerator(rt, domainID)
 		},
+		VaultPaths: a.fpVaultPaths,
 	})
 	if err := rt.server.Start(); err != nil {
 		return nil, err
@@ -1678,6 +1679,7 @@ func (a *App) ResetFPData(ctx context.Context) error {
 			failed = append(failed, "「"+name+"」")
 			continue
 		}
+		removeContentCacheForDomain(d.DomainID)
 		if err := a.DB.DeleteFPDataForMount(d.MountID); err != nil {
 			log.Printf("fp: reset delete data mount=%s: %v", d.MountID, err)
 			failed = append(failed, "「"+name+"」")
@@ -1990,6 +1992,8 @@ func (a *App) fpOnMountRemoved(mountID string) {
 		rt.feed.Stop(mountID)
 	}
 	_ = a.runFPHelper(context.Background(), "remove", "--domain-id", dom.DomainID)
+	// The drive's cached content copies go with it.
+	removeContentCacheForDomain(dom.DomainID)
 	_ = a.DB.DeleteFPDataForMount(mountID)
 	_ = a.fpAfterDomainChange(rt)
 }

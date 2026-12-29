@@ -18,6 +18,7 @@ import type { ExternalPlayer, GalleryItem, GallerySource, GalleryThumbResult, Mo
 import { events } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import { formatDurationSecs, formatSize, formatTime, providerLabel } from '../lib/format'
+import { mapLimit } from '../lib/parallel'
 import {
   appendGalleryPage,
   applyGalleryPage,
@@ -750,9 +751,9 @@ export default function GalleryPage({
     setPendingSources(new Set(pendingSourceEnabled.current.keys()))
     setSources((prev) => (prev ?? []).map((r) => ({ ...r, enabled: true })))
     try {
-      for (const s of off) {
-        await api.setGallerySourceEnabled(s.id, true)
-      }
+      const settled = await mapLimit(off, 4, (src) => api.setGallerySourceEnabled(src.id, true))
+      const failed = settled.find((r) => r.status === 'rejected')
+      if (failed && failed.status === 'rejected') throw failed.reason
     } catch (e) {
       onToast(`开启全部来源时失败：${friendlyError(e)}`, 'error')
     } finally {
@@ -875,18 +876,25 @@ export default function GalleryPage({
       const skipped: string[] = []
       const failures: string[] = []
       const doneTargets: GalleryItem[] = []
-      for (const [mountId, group] of groupByMount(targets)) {
-        try {
-          const res = await api.batchDownload(mountId, group.map((t) => t.ref), dir)
-          queued += res?.transfers?.length ?? 0
-          for (const sk of res?.skipped ?? []) skipped.push(skippedLabel(group, sk))
-          // Only files that actually queued lose their
-          // check; skipped ones stay checked for a retry.
-          doneTargets.push(...batchSucceeded(group, (res?.transfers ?? []).map((t) => t?.srcRef)))
-        } catch (e) {
-          failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
+      // Cross-drive groups run bounded-parallel (one call
+      // per drive already batches its files); aggregation
+      // stays in group order.
+      const groups = groupByMount(targets)
+      const settled = await mapLimit(groups, 3, ([mountId, group]) =>
+        api.batchDownload(mountId, group.map((t) => t.ref), dir))
+      settled.forEach((r, gi) => {
+        const [mountId, group] = groups[gi]
+        if (r.status === 'rejected') {
+          failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(r.reason)}`)
+          return
         }
-      }
+        const res = r.value
+        queued += res?.transfers?.length ?? 0
+        for (const sk of res?.skipped ?? []) skipped.push(skippedLabel(group, sk))
+        // Only files that actually queued lose their
+        // check; skipped ones stay checked for a retry.
+        doneTargets.push(...batchSucceeded(group, (res?.transfers ?? []).map((t) => t?.srcRef)))
+      })
       if (queued > 0) {
         onToast(
           `已把 ${queued} 个文件加入下载队列，进度见右下角传输胶囊${skipped.length ? `；${skipped.length} 个没下：${skipped.join('、')}` : ''}${failures.length ? `；失败：${failures.join('；')}` : ''}。`,
@@ -919,14 +927,24 @@ export default function GalleryPage({
     setBusy(true)
     const deleted: GalleryItem[] = []
     const failures: string[] = []
-    for (const [mountId, group] of groupByMount(targets)) {
-      try {
-        await api.deleteNodes(mountId, group.map((t) => t.ref))
-        deleted.push(...group)
-      } catch (e) {
-        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
+    const groups = groupByMount(targets)
+    const settled = await mapLimit(groups, 3, ([mountId, group]) =>
+      api.deleteNodes(mountId, group.map((t) => t.ref)))
+    settled.forEach((r, gi) => {
+      const [mountId, group] = groups[gi]
+      if (r.status === 'rejected') {
+        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(r.reason)}`)
+      } else {
+        // Per-item failures inside a fulfilled call: only
+        // refs the backend reports done leave the stream.
+        const failedRefs = new Set((r.value?.failed ?? []).map((f) => f.path))
+        const gone = group.filter((t) => !failedRefs.has(t.ref))
+        deleted.push(...gone)
+        for (const f of r.value?.failed ?? []) {
+          failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${f.reason}`)
+        }
       }
-    }
+    })
     setBusy(false)
     setDeleteTargets(null)
     if (deleted.length > 0) {
@@ -988,16 +1006,20 @@ export default function GalleryPage({
     const skipped: string[] = []
     const failures: string[] = []
     const doneTargets: GalleryItem[] = []
-    for (const [mountId, group] of groupByMount(targets)) {
-      try {
-        const res = await api.batchCopy(mountId, group.map((t) => t.ref), dst.id, targetRef)
-        queued += res?.transfers?.length ?? 0
-        for (const sk of res?.skipped ?? []) skipped.push(skippedLabel(group, sk))
-        doneTargets.push(...batchSucceeded(group, (res?.transfers ?? []).map((t) => t?.srcRef)))
-      } catch (e) {
-        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
+    const groups = groupByMount(targets)
+    const settled = await mapLimit(groups, 3, ([mountId, group]) =>
+      api.batchCopy(mountId, group.map((t) => t.ref), dst.id, targetRef))
+    settled.forEach((r, gi) => {
+      const [mountId, group] = groups[gi]
+      if (r.status === 'rejected') {
+        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(r.reason)}`)
+        return
       }
-    }
+      const res = r.value
+      queued += res?.transfers?.length ?? 0
+      for (const sk of res?.skipped ?? []) skipped.push(skippedLabel(group, sk))
+      doneTargets.push(...batchSucceeded(group, (res?.transfers ?? []).map((t) => t?.srcRef)))
+    })
     setBusy(false)
     if (queued > 0) {
       onToast(
@@ -1028,22 +1050,26 @@ export default function GalleryPage({
     const failedItems: string[] = []
     const failures: string[] = []
     const moved: GalleryItem[] = []
-    for (const [mountId, group] of groupByMount(targets)) {
-      try {
-        const res = await api.moveNodes(mountId, group.map((t) => t.ref), dst.id, targetRef)
-        done += res?.done?.length ?? 0
-        queued += res?.transfers?.length ?? 0
-        for (const sk of res?.failed ?? []) failedItems.push(skippedLabel(group, sk))
-        // Done (same-drive) + queued (cross-drive) refs are
-        // the successes; res.failed keeps its check.
-        moved.push(...batchSucceeded(group, [
-          ...(res?.done ?? []),
-          ...(res?.transfers ?? []).map((t) => t?.srcRef),
-        ]))
-      } catch (e) {
-        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(e)}`)
+    const groups = groupByMount(targets)
+    const settled = await mapLimit(groups, 3, ([mountId, group]) =>
+      api.moveNodes(mountId, group.map((t) => t.ref), dst.id, targetRef))
+    settled.forEach((r, gi) => {
+      const [mountId, group] = groups[gi]
+      if (r.status === 'rejected') {
+        failures.push(`「${mountOf(mountId)?.displayName ?? '这个网盘'}」：${friendlyError(r.reason)}`)
+        return
       }
-    }
+      const res = r.value
+      done += res?.done?.length ?? 0
+      queued += res?.transfers?.length ?? 0
+      for (const sk of res?.failed ?? []) failedItems.push(skippedLabel(group, sk))
+      // Done (same-drive) + queued (cross-drive) refs are
+      // the successes; res.failed keeps its check.
+      moved.push(...batchSucceeded(group, [
+        ...(res?.done ?? []),
+        ...(res?.transfers ?? []).map((t) => t?.srcRef),
+      ]))
+    })
     setBusy(false)
     if (moved.length > 0) {
       onToast(

@@ -442,7 +442,7 @@ func (a *App) consumeDesktopUpdateResult() {
 		log.Printf("desktop update: unreadable last-result %s: %v", path, err)
 		return
 	}
-	log.Printf("desktop update: last install result ok=%v version=%s: %s", res.OK, res.Version, res.Message)
+	log.Printf("desktop update: first open after install, last install result ok=%v version=%s: %s", res.OK, res.Version, res.Message)
 	a.desktopUpdateMu.Lock()
 	a.desktopUpdate.lastResult = &res
 	a.desktopUpdateMu.Unlock()
@@ -1417,6 +1417,7 @@ rollback "新版打开后没能正常启动"
 // bundle); a launch failure releases the guard so the user
 // can retry.
 func (a *App) InstallDesktopUpdate(ctx context.Context) error {
+	log.Printf("desktop update: install requested (restart-and-update confirmed)")
 	// Claim the one-shot guard atomically with the staged check.
 	a.desktopUpdateMu.Lock()
 	if a.desktopUpdate.installing {

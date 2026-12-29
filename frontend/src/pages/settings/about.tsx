@@ -15,6 +15,7 @@ import {
   clampPercent,
   formatPublishedAt,
   hasRunningWork,
+  installOverlayText,
   isUpdateActive,
   truncateNotes,
   updatePhaseLabel,
@@ -60,6 +61,9 @@ export function AboutSection({
   const [starting, setStarting] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [installing, setInstalling] = useState(false)
+  // 确认重启更新后全屏状态：明确自动退出→换包→自动重开，
+  // 不许只按钮转圈、窗口像刷新了一下（2026-12-29 用户反馈）。
+  const [exitingForUpdate, setExitingForUpdate] = useState(false)
   // 同步守卫：setState 是异步的，连点两下在同一帧内都可能
   // 读到旧的 installing=false；ref 立刻生效，后端另有一
   // 次性守卫兜底。
@@ -196,12 +200,45 @@ export function AboutSection({
   const doInstall = async () => {
     if (installingRef.current) return
     setInstallingBoth(true)
+    setExitingForUpdate(true)
+    let scriptLaunched = false
     try {
+      // 先让全屏状态真画出来再启动脚本/退出，免得用户只
+      // 看到页面一闪像刷新。脚本等进程退出上限 120 秒，
+      // 这点等待不影响换包。
+      await new Promise((r) => window.setTimeout(r, 400))
       await api.installDesktopUpdate()
-      onToast?.('正在重启更新…')
-      // 后端脚本等本进程退出后替换并拉起新版；这里立刻真退出。
+      scriptLaunched = true
+      // 后端脚本等本进程退出后替换并拉起新版；这里立刻真退出，
+      // 壳收到退出决策先藏窗口，核心干净退出后整 App 终止。
+      // 15 秒后还活着判定没能自动退出：撤全屏状态并给手动
+      // 退出出路（脚本等 120 秒，手动退出仍能接上换包）。
+      window.setTimeout(() => {
+        setExitingForUpdate(false)
+        setInstallingBoth(false)
+        onToast?.('没能自动退出，请完全退出 ZyDrive，更新会接着自动完成', 'error')
+        // 脚本等退出上限 120 秒：用户没手动退出时它会放弃
+        // 并写结论，轮询把失败原因带回界面，不静默。
+        let tries = 0
+        const iv = window.setInterval(() => {
+          tries += 1
+          void refreshStatus().then((st) => {
+            const r = (st as DesktopUpdateStatusLike | null)?.lastResult
+            if (r) {
+              window.clearInterval(iv)
+              onToast?.(updateResultText(r), r.ok ? 'ok' : 'error')
+            } else if (tries >= 30) window.clearInterval(iv)
+          })
+        }, 5000)
+      }, 15000)
       await api.confirmExit(true)
     } catch (e) {
+      if (scriptLaunched) {
+        // confirmExit 连接随核心退出断开不等于没退出；
+        // 全屏状态留给 watchdog 兜底，不误撤成像刷新。
+        return
+      }
+      setExitingForUpdate(false)
       onToast?.(friendlyError(e), 'error')
       setInstallingBoth(false)
     }
@@ -429,6 +466,27 @@ export function AboutSection({
         }}
         onStay={() => setExitSummary(null)}
       />
+    )}
+    {exitingForUpdate && (
+      <div
+        role="alertdialog"
+        aria-live="assertive"
+        aria-label={installOverlayText(status?.version).title}
+        style={{
+          position: 'fixed', inset: 0, zIndex: 9999,
+          display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+          gap: 14, textAlign: 'center', padding: 24,
+          background: 'var(--bg, #fff)', color: 'var(--text, inherit)',
+        }}
+      >
+        <span aria-hidden="true" style={{
+          width: 36, height: 36, borderRadius: '50%',
+          border: '3px solid var(--border)', borderTopColor: 'currentColor',
+          animation: 'spin 0.8s linear infinite',
+        }} />
+        <div style={{ fontSize: 18, fontWeight: 600 }}>{installOverlayText(status?.version).title}</div>
+        <div className="muted" style={{ fontSize: 14 }}>{installOverlayText(status?.version).detail}</div>
+      </div>
     )}
     </section>
   )

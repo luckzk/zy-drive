@@ -73,6 +73,12 @@ type Deps struct {
 	// SignalEnumerator, when set, asks the system to
 	// re-enumerate a domain (debounced by the caller).
 	SignalEnumerator func(domainID string)
+	// VaultPaths returns the registered vault folder refs
+	// on one mount; content under them never enters the
+	// plaintext content cache (contentcache.go). Nil means
+	// no vaults known (tests) — the vault header file name
+	// is still excluded unconditionally.
+	VaultPaths func(mountID string) []string
 }
 
 // Server is the fpapi HTTP server (loopback only).
@@ -97,11 +103,16 @@ type Server struct {
 	uploadLocks map[string]*uploadLockEntry
 
 	// Directory-metadata cache + prefetch (dircache.go,
-	// prefetch.go).
-	prefetch   *prefetcher
-	cacheStat  cacheStats
-	refreshMu  sync.Mutex
-	refreshing map[string]chan struct{}
+	// prefetch.go) and the content cache + small-file
+	// prefetch (contentcache.go).
+	prefetch *prefetcher
+	content  *contentCache
+	// userDownloads counts in-flight user materialisations;
+	// content prefetch yields while it is non-zero.
+	userDownloads atomic.Int32
+	cacheStat     cacheStats
+	refreshMu     sync.Mutex
+	refreshing    map[string]chan struct{}
 
 	// Change generations (audit item 5): dirGen bumps when
 	// a change touches a known folder, domainGen when a
@@ -122,8 +133,10 @@ type domainSems struct {
 }
 
 func New(deps Deps) *Server {
-	return &Server{deps: deps, ops: fileops.New(deps.ProviderFor),
+	s := &Server{deps: deps, ops: fileops.New(deps.ProviderFor),
 		uploadLocks: map[string]*uploadLockEntry{}}
+	s.content = newContentCache(s)
+	return s
 }
 
 type uploadLockEntry struct {
@@ -158,6 +171,7 @@ func (s *Server) Start() error {
 	}
 	s.prefetch = newPrefetcher(s)
 	s.prefetch.start()
+	s.content.start()
 	// A dead delta cursor means changes were missed: one
 	// full calibration round, then channel maintenance
 	// resumes on the re-baselined cursor.
@@ -177,6 +191,9 @@ func (s *Server) Port() int {
 
 // Close stops the server and cancels running tasks.
 func (s *Server) Close() {
+	if s.content != nil {
+		s.content.stop()
+	}
 	if s.prefetch != nil {
 		s.prefetch.stop()
 	}
@@ -594,6 +611,14 @@ func (s *Server) ensureItem(dom *cache.FPDomain, node domain.Node, parentID, par
 		it.BaseVersion = existing.BaseVersion
 		it.BaseHash = existing.BaseHash
 		it.KnownScope = existing.KnownScope
+		// A listing that proves the cloud version moved
+		// invalidates any cached copy at once, even before
+		// the change feed names it (contentcache.go).
+		if (existing.Version != "" && it.Version != "" && existing.Version != it.Version) ||
+			(existing.Hash != "" && it.Hash != "" && !strings.EqualFold(existing.Hash, it.Hash)) ||
+			(existing.Size > 0 && it.Size > 0 && existing.Size != it.Size) {
+			s.dropContentCacheEntry(dom.DomainID, existing.ItemID)
+		}
 	} else {
 		it.ItemID = newID()
 	}
@@ -693,11 +718,13 @@ func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	normParent := cache.NormalizeFPParentID(rc.domain.DomainID, parentID)
 	var items []Item
+	var enumKids []*cache.FPItem
 	cached := false
 	if row, _ := s.deps.DB.FPDirCacheGet(rc.domain.DomainID, normParent); row != nil {
 		kids, err := s.deps.DB.FPChildren(rc.domain.DomainID, normParent)
 		if err == nil {
 			cached = true
+			enumKids = kids
 			items = childrenDTOs(kids)
 			if row.Stale || time.Since(row.CachedAt) >= DirCacheTTL {
 				// The user is looking at this folder: its
@@ -717,6 +744,7 @@ func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *h
 		if err != nil {
 			return mapProviderError(err, rc.mount.DisplayName)
 		}
+		enumKids = kids
 		items = childrenDTOs(kids)
 		s.logEnum(rc.domain, normParent, "miss", len(items), time.Since(started))
 		s.enqueueChildren(rc.domain, normParent, kids, prioChildren,
@@ -737,6 +765,12 @@ func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	if offset > len(items) {
 		offset = len(items)
+	}
+	if offset == 0 && enumKids != nil {
+		// The user opened this folder: warm its small files
+		// in the background (contentcache.go). First page
+		// only — later pages are the same folder.
+		s.enqueueContentPrefetch(rc.domain, enumKids)
 	}
 	s.writeJSON(w, map[string]any{
 		"items": items[offset:end], "nextPageToken": next, "cached": cached,
@@ -1275,6 +1309,30 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 			time.Since(running.UpdatedAt).Round(time.Second))
 		s.failTask(running, &apiError{"internal", 500, "操作中断，请重试", true, 0})
 	}
+	// Content-cache hit: a provably-current local copy
+	// exists (prefetched or materialised earlier), so no
+	// provider call and no download slot — copy it into
+	// staging as the task's .done. The copy runs in the
+	// task goroutine so a large cached file does not block
+	// the HTTP reply; small files are done by first poll.
+	if binPath, meta, ok := s.contentCacheLookup(rc.domain, it); ok {
+		task := &cache.FPStagingTask{
+			TaskID: newID(), DomainID: rc.domain.DomainID, ItemID: it.ItemID,
+			Direction: "download", BytesTotal: meta.Bytes, IdempotencyKey: idem,
+		}
+		task.StagingPath = filepath.Join("staging", rc.domain.DomainID, task.TaskID+".done")
+		if err := s.deps.DB.InsertFPStagingTask(task); err != nil {
+			return errInternal
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		s.tasks.Store(task.TaskID, cancel)
+		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=cache-hit bytes=%d",
+			rc.mount.DisplayName, rc.mount.Provider, it.Size,
+			shortTaskID(task.TaskID), meta.Bytes)
+		go s.runCacheHitDownload(ctx, rc, it, task, binPath, meta)
+		s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: meta.Bytes})
+		return nil
+	}
 	// Disk precheck (plan §4.3).
 	if it.Size > 0 {
 		if free := freeDiskSpace(s.deps.StagingRoot); free >= 0 &&
@@ -1301,12 +1359,61 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 	s.tasks.Store(task.TaskID, cancel)
 	log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=start",
 		rc.mount.DisplayName, rc.mount.Provider, it.Size, shortTaskID(task.TaskID))
+	s.userDownloads.Add(1)
 	go func() {
 		defer release()
+		defer s.userDownloads.Add(-1)
 		s.runDownload(ctx, rc, it, task)
 	}()
 	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: it.Size})
 	return nil
+}
+
+// runCacheHitDownload copies a cached file into staging
+// as the download task's .done and stamps the item row
+// exactly like a network materialisation (base version =
+// the cached fingerprint, which lookup just proved equals
+// the current cloud version).
+func (s *Server) runCacheHitDownload(ctx context.Context, rc *requestCtx, it *cache.FPItem, task *cache.FPStagingTask, binPath string, meta *contentMeta) {
+	defer s.tasks.Delete(task.TaskID)
+	dir := filepath.Join(s.deps.StagingRoot, "staging", rc.domain.DomainID)
+	_ = os.MkdirAll(dir, 0o700)
+	partPath := filepath.Join(dir, task.TaskID+".part")
+	donePath := filepath.Join(dir, task.TaskID+".done")
+	src, err := os.Open(binPath)
+	if err != nil {
+		s.failTask(task, &apiError{"internal", 500, "本地缓存已失效，请重试", true, 0})
+		return
+	}
+	dst, err := os.OpenFile(partPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = src.Close()
+		s.failTask(task, errInternal)
+		return
+	}
+	_, copyErr := io.Copy(dst, src)
+	_ = src.Close()
+	_ = dst.Close()
+	if copyErr != nil || ctx.Err() != nil {
+		_ = os.Remove(partPath)
+		s.failTask(task, &apiError{"internal", 500, "本地缓存读取失败，请重试", true, 0})
+		return
+	}
+	if err := os.Rename(partPath, donePath); err != nil {
+		_ = os.Remove(partPath)
+		s.failTask(task, errInternal)
+		return
+	}
+	// LRU touch: this entry was just used.
+	now := time.Now()
+	_ = os.Chtimes(binPath, now, now)
+	it.BaseVersion = meta.Version
+	it.BaseHash = meta.Hash
+	it.KnownScope = "materialized"
+	_ = s.deps.DB.UpsertFPItem(it)
+	task.BytesDone, task.BytesTotal = meta.Bytes, meta.Bytes
+	task.State = "done"
+	_ = s.deps.DB.UpdateFPStagingTask(task)
 }
 
 // shortTaskID keeps fetch logs correlatable without
@@ -1335,14 +1442,22 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 		s.failTask(task, errInternal)
 		return
 	}
-	node, err := s.ops.Download(ctx, rc.domain.MountID, it.Ref, f,
+	// Progress rows are throttled: the extension polls at
+	// most every 50ms→2s and Finder progress does not need
+	// a DB write per 256KiB chunk. The final state write
+	// below is unconditional.
+	var lastProgressWrite time.Time
+	node, timing, err := s.ops.Download(ctx, rc.domain.MountID, it.Ref, f,
 		func(done, total int64) {
 			watch.touch()
 			task.BytesDone = done
 			if total > 0 {
 				task.BytesTotal = total
 			}
-			_ = s.deps.DB.UpdateFPStagingTask(task)
+			if time.Since(lastProgressWrite) >= 250*time.Millisecond {
+				lastProgressWrite = time.Now()
+				_ = s.deps.DB.UpdateFPStagingTask(task)
+			}
 		})
 	_ = f.Close()
 	if err != nil {
@@ -1352,10 +1467,12 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 			aerr = &apiError{"internal", 500,
 				"下载长时间无进展，已中断，请重试", true, 0}
 		}
-		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=%s stalled=%v bytes=%d dur=%s",
+		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=failed code=%s stalled=%v bytes=%d stat=%s open=%s firstByte=%s dur=%s",
 			rc.mount.DisplayName, rc.mount.Provider, it.Size,
 			shortTaskID(task.TaskID), aerr.code, watch.stalled.Load(),
-			task.BytesDone, time.Since(started).Round(time.Millisecond))
+			task.BytesDone, timing.Stat.Round(time.Millisecond),
+			timing.Open.Round(time.Millisecond), timing.FirstByte.Round(time.Millisecond),
+			time.Since(started).Round(time.Millisecond))
 		s.failTask(task, aerr)
 		return
 	}
@@ -1405,9 +1522,25 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 	}
 	task.State = "done"
 	_ = s.deps.DB.UpdateFPStagingTask(task)
-	log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=done bytes=%d dur=%s",
+	// Keep the materialised copy in the content cache so
+	// the next open is a hit. Small copies store inline;
+	// large ones copy in the background (the .done file
+	// lives at least until the ack-delayed delete).
+	if task.BytesDone <= contentStoreSyncMaxBytes {
+		s.storeContentCopy(rc.domain, it, node, donePath)
+	} else {
+		go s.storeContentCopy(rc.domain, it, node, donePath)
+	}
+	// Segment timing (stat/open/firstByte): small files are
+	// all latency — this line says whether the wait was the
+	// metadata round-trip, the download-address/connect
+	// phase, or the body. System materialisation after
+	// done is outside our clock.
+	log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=done bytes=%d stat=%s open=%s firstByte=%s dur=%s",
 		rc.mount.DisplayName, rc.mount.Provider, it.Size,
 		shortTaskID(task.TaskID), task.BytesDone,
+		timing.Stat.Round(time.Millisecond), timing.Open.Round(time.Millisecond),
+		timing.FirstByte.Round(time.Millisecond),
 		time.Since(started).Round(time.Millisecond))
 }
 
@@ -1719,6 +1852,19 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 		_ = s.deps.DB.UpsertFPItem(stored)
 		task.ItemID = stored.ItemID
 	}
+	// The just-saved bytes are the current cloud version:
+	// keep them in the content cache so re-opening the file
+	// does not re-download what the user just wrote. Copy,
+	// never link — upload staging may share an inode with
+	// the user's editable materialised copy. Large saves
+	// skip the synchronous copy rather than delay the
+	// completion Finder waits on.
+	if task.ItemID != "" && body.Size <= contentStoreSyncMaxBytes &&
+		(!res.Skipped || !tombstoned) {
+		if stored, err := s.deps.DB.FPItemByID(rc.domain.DomainID, task.ItemID); err == nil && stored != nil {
+			s.storeContentCopy(rc.domain, stored, node, abs)
+		}
+	}
 	task.State = "done"
 	task.Skipped = res.Skipped
 	task.BytesDone = body.Size
@@ -2010,6 +2156,7 @@ func (s *Server) handleDelete(ctx context.Context, w http.ResponseWriter, r *htt
 	}
 	it.Deleted = true
 	_ = s.deps.DB.UpsertFPItem(it)
+	s.dropContentCacheEntry(rc.domain.DomainID, it.ItemID)
 	if s.deps.Feed != nil {
 		node := domain.Node{Ref: it.Ref, StableID: it.StableID, Name: it.Name,
 			Extra: map[string]string{"removed": "true"}}

@@ -91,7 +91,18 @@ type Transfer struct {
 	// executor says so in human words. Symmetric-passphrase
 	// decrypts leave this empty: that passphrase lives only in
 	// process memory, never in this record.
-	GPGKeyID  string    `json:"gpgKeyId,omitempty"`
+	GPGKeyID string `json:"gpgKeyId,omitempty"`
+	// Instant marks an upload that never moved bytes: the
+	// destination already held a file at the target path with
+	// the same size and a matching content hash, so the
+	// executor skipped the transfer (秒传). It completes like
+	// a normal upload, but the dock counts it separately
+	// (已上传 vs 秒传） and the daily-stats ledger never counts
+	// its bytes — nothing crossed the wire. Persisted
+	// (transfers.instant, migration v87) so the finished row
+	// keeps saying 秒传 after a restart. Cleared on Requeue:
+	// a retry re-checks and may really upload.
+	Instant   bool      `json:"instant,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
 }

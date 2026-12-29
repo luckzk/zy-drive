@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Settings cache 节（2026-12-17 从 Settings.tsx 拆出，纯机械搬移：
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
-import type { GalleryThumbCacheInfo, PreviewCacheInfo, Settings } from '../../mygo'
+import type { ContentCacheInfo, GalleryThumbCacheInfo, PreviewCacheInfo, Settings } from '../../mygo'
 import { formatSize } from '../../lib/format'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import Segmented from '../../components/Segmented'
@@ -21,6 +21,10 @@ export function CacheSection({
   clearGalleryThumb,
   clearingGalleryThumb,
   loadGalleryThumbInfo,
+  contentCacheInfo,
+  clearContentCache,
+  clearingContentCache,
+  loadContentCacheInfo,
 }: {
   cacheError: string | null
   cacheInfo: PreviewCacheInfo | null
@@ -35,6 +39,10 @@ export function CacheSection({
   clearGalleryThumb: () => Promise<void>
   clearingGalleryThumb: boolean
   loadGalleryThumbInfo: () => Promise<void>
+  contentCacheInfo: ContentCacheInfo | null
+  clearContentCache: () => Promise<void>
+  clearingContentCache: boolean
+  loadContentCacheInfo: () => Promise<void>
 }) {
   return (
     <section className="settings-card">
@@ -123,6 +131,73 @@ export function CacheSection({
         <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
           <button className="btn" disabled={clearingGalleryThumb} onClick={() => void clearGalleryThumb()}>
             {clearingGalleryThumb ? '清理中…' : '清理画廊缩略图缓存'}
+          </button>
+        </div>
+        <Row
+          title="挂载内容缓存占用"
+          desc={
+            contentCacheInfo
+              ? `${formatSize(contentCacheInfo.sizeBytes)}（${contentCacheInfo.fileCount} 个文件），上限 ${contentCacheInfo.limitMB >= 1024 ? `${contentCacheInfo.limitMB / 1024} GB` : `${contentCacheInfo.limitMB} MB`}。Finder 挂载里打开过、或预取过的小文件副本缓存在本机，再次打开直接用本地副本；云端文件改了缓存会自动失效，不会打开旧版本。保险库内容不进这个缓存。`
+              : '挂载内容缓存信息暂不可用（后端没返回）。'
+          }
+        />
+        {contentCacheInfo?.drives?.map((d) => (
+          <Row
+            key={d.name}
+            title={`挂载缓存 · ${d.name}`}
+            desc={`${formatSize(d.sizeBytes)}（${d.fileCount} 个文件）`}
+          />
+        ))}
+        <Row
+          title="打开挂载文件夹时预取小文件"
+          desc="在 Finder 里打开一个挂载文件夹时，后台把里面的小文件先下载到本地缓存，点开即是本地副本。只预取你打开的那个文件夹（单文件夹最多 32 MB / 200 个文件），不整盘下载；用电池时暂停，你正在下载文件时它让路。"
+          control={
+            <Switch
+              checked={saved.contentPrefetchEnabled ?? true}
+              onChange={(next) => void saveFields({ contentPrefetchEnabled: next })}
+              label="打开挂载文件夹时预取小文件"
+            />
+          }
+        />
+        <Row
+          title="预取文件大小上限"
+          desc="只预取不超过这个大小的文件；更大的文件打开时再下载，下载过的副本仍会进缓存。"
+          control={
+            <Segmented
+              ariaLabel="预取文件大小上限"
+              value={String(saved.contentPrefetchThresholdKB || 1024)}
+              onChange={(v) => void saveFields({ contentPrefetchThresholdKB: Number(v) })}
+              options={[
+                { value: '256', label: '256 KB' },
+                { value: '512', label: '512 KB' },
+                { value: '1024', label: '1 MB' },
+                { value: '2048', label: '2 MB' },
+                { value: '5120', label: '5 MB' },
+              ]}
+            />
+          }
+        />
+        <Row
+          title="挂载内容缓存上限"
+          desc="超上限时按最后打开时间淘汰最久没用的副本；改小上限保存后立即裁剪。清理只清本地副本，云端原件不动。"
+          control={
+            <Segmented
+              ariaLabel="挂载内容缓存上限"
+              value={String(saved.contentCacheLimitMB || 1024)}
+              onChange={(v) => void saveFields({ contentCacheLimitMB: Number(v) }).then((ok) => { if (ok) void loadContentCacheInfo() })}
+              options={[
+                { value: '256', label: '256 MB' },
+                { value: '512', label: '512 MB' },
+                { value: '1024', label: '1 GB' },
+                { value: '2048', label: '2 GB' },
+                { value: '5120', label: '5 GB' },
+              ]}
+            />
+          }
+        />
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+          <button className="btn" disabled={clearingContentCache} onClick={() => void clearContentCache()}>
+            {clearingContentCache ? '清理中…' : '清理挂载内容缓存'}
           </button>
         </div>
         {cacheError && <div className="error-box">{cacheError}</div>}

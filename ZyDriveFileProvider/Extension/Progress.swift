@@ -4,7 +4,7 @@
 //
 //  长任务轮询 → NSProgress 报告（计划 §2.4/§5）：download/upload
 //  的 POST 立即返回 taskId，扩展轮询 GET tasks/{taskId}
-//  （500ms 起、退避到 2s），把 bytesDone/bytesTotal 写进系统
+//  （50ms 起、退避到 2s），把 bytesDone/bytesTotal 写进系统
 //  给的 Progress，Finder 显示下载/上传进度。
 //
 //  取消：Progress.cancellationHandler 由 Extension.swift 接到
@@ -18,9 +18,12 @@ import Foundation
 
 public enum TaskProgress {
 
-    /// 轮询间隔序列：500ms 起翻倍封顶 2s（计划 §2.4）。
+    /// 轮询间隔序列：50ms 起翻倍封顶 2s。小文件 daemon
+    /// 几百毫秒就下完，500ms 起步等于给每次打开垫半秒
+    /// 地板（2026-12-29 真机「首次连接慢」）；50/100/200/
+    /// 400/800ms 后封顶 2s，大文件轮询量与原来同量级。
     static func pollInterval(step: Int) -> TimeInterval {
-        min(0.5 * pow(2.0, Double(step)), 2.0)
+        min(0.05 * pow(2.0, Double(step)), 2.0)
     }
 
     /// 轮询任务直到终态。done 返回最终 TaskInfo；

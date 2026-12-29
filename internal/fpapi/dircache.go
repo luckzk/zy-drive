@@ -220,6 +220,11 @@ func (s *Server) InvalidateForChanges(mountID string, entries []cache.ChangeEntr
 	if err != nil || dom == nil {
 		return
 	}
+	// Remote changes drop cached content copies at once:
+	// the fingerprint check would catch it on next open,
+	// but a copy known-stale should not sit in the cache
+	// (or count against its limit) meanwhile.
+	s.invalidateContentForChanges(dom, entries)
 	parents := map[string]bool{}
 	for _, e := range entries {
 		// Local FP operations (our own save/mkdir/rename,

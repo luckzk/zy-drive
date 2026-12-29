@@ -11,13 +11,16 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	stdsync "sync"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/fileops"
 	"github.com/luckzk/zy-drive/internal/storage"
 	"github.com/luckzk/zy-drive/internal/sync"
 	"github.com/luckzk/zy-drive/internal/transfer"
@@ -340,45 +343,109 @@ func queueSkippedReason(tag, ref string, err error) string {
 // that cannot be read is skipped with a reason instead of failing
 // the whole batch. what/kind name the action and provider for the
 // human reason (see skippedReason); tag is the log prefix.
+//
+// Stat/List calls fan out bounded-parallel (4 wide, one mount):
+// expanding a big folder selection used to list subfolders one
+// round-trip at a time before a single transfer was queued.
+// Results keep the old depth-first order via an index-path key
+// per node, so queue order and same-name dedupe are unchanged.
+const expandBatchConcurrency = 4
+
 func (a *App) expandBatchRefs(ctx context.Context, src storage.Provider, refs []string, what string, kind domain.ProviderKind, tag string) ([]batchEntry, []UploadSkipped) {
-	var entries []batchEntry
-	var skipped []UploadSkipped
-	for _, ref := range refs {
+	type keyedEntry struct {
+		key   []int
+		entry batchEntry
+	}
+	type keyedSkip struct {
+		key  []int
+		skip UploadSkipped
+	}
+	var mu stdsync.Mutex
+	var keyed []keyedEntry
+	var keyedSkips []keyedSkip
+	addEntry := func(key []int, e batchEntry) {
+		mu.Lock()
+		keyed = append(keyed, keyedEntry{key, e})
+		mu.Unlock()
+	}
+	addSkip := func(key []int, sk UploadSkipped) {
+		mu.Lock()
+		keyedSkips = append(keyedSkips, keyedSkip{key, sk})
+		mu.Unlock()
+	}
+	sem := make(chan struct{}, expandBatchConcurrency)
+	var wg stdsync.WaitGroup
+	// walk lists one folder; subfolders recurse in parallel
+	// under the shared semaphore (held only around the List
+	// call itself, never while waiting on children — holding
+	// it across the recursion would deadlock at depth > cap).
+	var walk func(dir domain.Node, prefix string, key []int)
+	walk = func(dir domain.Node, prefix string, key []int) {
+		defer wg.Done()
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			addSkip(key, UploadSkipped{Path: dir.Ref, Reason: skippedReason(tag, "打开这个文件夹", kind, dir.Ref, ctx.Err())})
+			return
+		}
+		children, err := src.List(ctx, dir.Ref)
+		<-sem
+		if err != nil {
+			addSkip(key, UploadSkipped{Path: dir.Ref, Reason: skippedReason(tag, "打开这个文件夹", kind, dir.Ref, err)})
+			return
+		}
+		for i, ch := range children {
+			rel := ch.Name
+			if prefix != "" {
+				rel = prefix + "/" + ch.Name
+			}
+			childKey := append(append([]int{}, key...), i)
+			if ch.IsDir {
+				wg.Add(1)
+				go walk(ch, rel, childKey)
+				continue
+			}
+			addEntry(childKey, batchEntry{srcRef: ch.Ref, rel: rel, size: ch.Size, name: ch.Name})
+		}
+	}
+	parallelDo(ctx, len(refs), expandBatchConcurrency, func(i int) {
+		ref := refs[i]
 		node, err := src.Stat(ctx, ref)
 		if err != nil {
-			skipped = append(skipped, UploadSkipped{Path: ref, Reason: skippedReason(tag, what, kind, ref, err)})
-			continue
+			addSkip([]int{i}, UploadSkipped{Path: ref, Reason: skippedReason(tag, what, kind, ref, err)})
+			return
 		}
 		if !node.IsDir {
-			entries = append(entries, batchEntry{srcRef: node.Ref, rel: node.Name, size: node.Size, name: node.Name})
-			continue
+			addEntry([]int{i}, batchEntry{srcRef: node.Ref, rel: node.Name, size: node.Size, name: node.Name})
+			return
 		}
 		prefix := node.Name
 		if ref == "" || ref == "/" {
 			prefix = ""
 		}
-		a.expandBatchDir(ctx, src, node, prefix, &entries, &skipped, kind, tag)
+		wg.Add(1)
+		go walk(node, prefix, []int{i})
+	})
+	wg.Wait()
+	lessKey := func(a, b []int) bool {
+		for i := 0; i < len(a) && i < len(b); i++ {
+			if a[i] != b[i] {
+				return a[i] < b[i]
+			}
+		}
+		return len(a) < len(b)
+	}
+	sort.Slice(keyed, func(i, j int) bool { return lessKey(keyed[i].key, keyed[j].key) })
+	sort.Slice(keyedSkips, func(i, j int) bool { return lessKey(keyedSkips[i].key, keyedSkips[j].key) })
+	entries := make([]batchEntry, 0, len(keyed))
+	for _, k := range keyed {
+		entries = append(entries, k.entry)
+	}
+	var skipped []UploadSkipped
+	for _, k := range keyedSkips {
+		skipped = append(skipped, k.skip)
 	}
 	return entries, skipped
-}
-
-func (a *App) expandBatchDir(ctx context.Context, src storage.Provider, dir domain.Node, prefix string, entries *[]batchEntry, skipped *[]UploadSkipped, kind domain.ProviderKind, tag string) {
-	children, err := src.List(ctx, dir.Ref)
-	if err != nil {
-		*skipped = append(*skipped, UploadSkipped{Path: dir.Ref, Reason: skippedReason(tag, "打开这个文件夹", kind, dir.Ref, err)})
-		return
-	}
-	for _, ch := range children {
-		rel := ch.Name
-		if prefix != "" {
-			rel = prefix + "/" + ch.Name
-		}
-		if ch.IsDir {
-			a.expandBatchDir(ctx, src, ch, rel, entries, skipped, kind, tag)
-			continue
-		}
-		*entries = append(*entries, batchEntry{srcRef: ch.Ref, rel: rel, size: ch.Size, name: ch.Name})
-	}
 }
 
 // TransferQueue exposes the queue for the UI (list, pause, cancel).
@@ -538,6 +605,14 @@ func (a *App) expandDrop(ctx context.Context, m *domain.Mount, dirRef, p string,
 	if err != nil {
 		return // UploadFiles already proved the provider loads; unreachable.
 	}
+	// Empty directories are created bounded-parallel (4 wide,
+	// same mount): a tree of empty folders used to pay one
+	// serial Mkdir round-trip each before UploadFiles even
+	// returned. Results land in indexed slots, so Skipped
+	// order is the sorted directory order, not completion
+	// order; one failure stays its own.
+	type emptyDir struct{ relSlash, targetRef string }
+	var empties []emptyDir
 	for relSlash, hasFile := range dirs {
 		if hasFile {
 			continue
@@ -554,10 +629,17 @@ func (a *App) expandDrop(ctx context.Context, m *domain.Mount, dirRef, p string,
 		if relSlash != "." {
 			target = base + "/" + relSlash
 		}
-		targetRef := joinRef(dirRef, target)
-		if err := dst.Mkdir(ctx, targetRef); err != nil {
-			log.Printf("transfer: upload mkdir mount=%s ref=%s: %v", m.ID, logRef(m.ID, targetRef), err)
-			res.Skipped = append(res.Skipped, UploadSkipped{Path: filepath.Join(p, filepath.FromSlash(relSlash)), Reason: humanCloudError("新建文件夹", m.Provider, err)})
+		empties = append(empties, emptyDir{relSlash, joinRef(dirRef, target)})
+	}
+	sort.Slice(empties, func(i, j int) bool { return empties[i].relSlash < empties[j].relSlash })
+	mkdirErrs := make([]error, len(empties))
+	parallelDo(ctx, len(empties), expandBatchConcurrency, func(i int) {
+		mkdirErrs[i] = dst.Mkdir(ctx, empties[i].targetRef)
+	})
+	for i, e := range empties {
+		if mkdirErrs[i] != nil {
+			log.Printf("transfer: upload mkdir mount=%s ref=%s: %v", m.ID, logRef(m.ID, e.targetRef), mkdirErrs[i])
+			res.Skipped = append(res.Skipped, UploadSkipped{Path: filepath.Join(p, filepath.FromSlash(e.relSlash)), Reason: humanCloudError("新建文件夹", m.Provider, mkdirErrs[i])})
 		}
 	}
 }
@@ -858,6 +940,21 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
+	// 秒传： the destination already holds the same content
+	// at the target path (same size, matching content hash)
+	// — complete without moving bytes, counted separately
+	// (Transfer.Instant) so the capsule can say 秒传 instead
+	// of 已上传. Anything short of proof falls through to
+	// the normal upload below, byte for byte as before.
+	if a.instantUploadHit(ctx, dst, t) {
+		t.Instant = true
+		if a.Queue != nil {
+			a.Queue.RecordInstant(t.ID)
+		}
+		report(t.Size, 0)
+		a.recordRecentForPath(ctx, t.DstMount, t.DstRef, string(cache.RecentUpload))
+		return nil
+	}
 	if node, serr := src.Stat(ctx, t.SrcRef); serr == nil {
 		ctx = storage.WithUploadModTime(ctx, node.ModTime)
 	}
@@ -872,7 +969,7 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 	// (Dropbox/Drive treat "already exists" as success); a real
 	// failure surfaces from Upload itself, so errors are ignored here.
 	if parent := path.Dir(t.DstRef); parent != "" && parent != "." && parent != "/" {
-		_ = dst.Mkdir(ctx, parent)
+		a.ensureUploadParent(ctx, dst, t.DstMount, parent)
 	}
 	// Resumable path (Drime, v0.9.1): the source is a local file,
 	// so it is seekable, and the destination can continue a
@@ -915,6 +1012,119 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 	report(t.Size, 0)
 	a.recordRecentForPath(ctx, t.DstMount, t.DstRef, string(cache.RecentUpload))
 	return nil
+}
+
+// instantHashKinds are the destination hash kinds HashFile can
+// reproduce locally, so equality is proof of same content:
+// OneDrive/Box sha1, Google Drive/天翼 md5, Drime sha256 (or
+// md5), Dropbox content_hash. Everything else — S3/R2 ETag
+// (an MD5 only for some upload shapes, an opaque token for
+// others), pCloud/MEGA/local (no content hash in listings) —
+// never 秒传s: no proof, no skip, the file really uploads.
+var instantHashKinds = map[string]bool{
+	"sha1": true, "md5": true, "sha256": true, "content_hash": true,
+}
+
+// instantUploadHit reports whether the destination already
+// holds this exact content at t.DstRef. Proof requires all
+// of: a file (not a folder) at the target, size equal to both
+// the queued size and the local file's current size, a
+// reproducible hash kind, and the local hash equal to the
+// destination's. The local file is hashed only after the size
+// matches, so the common "not there / different file" paths
+// cost one Stat and no local read; a same-size different-
+// content file pays one local hash and then uploads normally
+// (the existing same-name behaviour — driver overwrite /
+// duplicate — is untouched; 秒传 never skips or replaces a
+// file it cannot prove identical).
+//
+// Every failure to prove — Stat error (including 429 after
+// the driver's own backoff), unreadable local file, file
+// changed under us — returns false and the normal upload
+// surfaces whatever the real error is. Vault mounts never
+// hit: the stored bytes are ciphertext, their hash proves
+// nothing about the plaintext.
+func (a *App) instantUploadHit(ctx context.Context, dst storage.Provider, t *domain.Transfer) bool {
+	if t.SrcMount != domain.LocalMountID || isVaultMountID(t.DstMount) {
+		return false
+	}
+	node, err := dst.Stat(ctx, t.DstRef)
+	if err != nil {
+		if !fileops.IsNotFound(err) {
+			log.Printf("transfer: upload instant-check mount=%s ref=%s: %v (uploading normally)", t.DstMount, logRef(t.DstMount, t.DstRef), err)
+		}
+		return false
+	}
+	if node.IsDir || node.Size != t.Size || node.Hash == "" || !instantHashKinds[strings.ToLower(node.HashKind)] {
+		return false
+	}
+	before, err := os.Stat(t.SrcRef)
+	if err != nil || before.IsDir() || before.Size() != t.Size {
+		return false
+	}
+	localHash, err := fileops.HashFile(t.SrcRef, node.HashKind)
+	if err != nil {
+		log.Printf("transfer: upload instant-hash mount=%s ref=%s: %v (uploading normally)", t.DstMount, logRef(t.DstMount, t.DstRef), err)
+		return false
+	}
+	// The file must not have changed while hashing: a same-size
+	// edit mid-hash would otherwise let the old content's hash
+	// vouch for the new file.
+	after, err := os.Stat(t.SrcRef)
+	if err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		return false
+	}
+	if !strings.EqualFold(localHash, node.Hash) {
+		return false
+	}
+	log.Printf("transfer: upload instant hit （秒传） mount=%s ref=%s size=%d hash=%s", t.DstMount, logRef(t.DstMount, t.DstRef), t.Size, node.HashKind)
+	return true
+}
+
+// uploadParentCall is one in-flight shared Mkdir (see
+// ensureUploadParent). err is written by the leader before
+// done closes, so waiters may read it after <-done.
+type uploadParentCall struct {
+	done chan struct{}
+	err  error
+}
+
+// ensureUploadParent creates parent on dst, sharing one
+// in-flight Mkdir between concurrent uploads into the same
+// folder. Best-effort like the Mkdir it replaces: errors are
+// swallowed here and surface from Upload itself — except a
+// waiter whose leader failed retries as the new leader, so a
+// cancelled sibling cannot take the folder creation down
+// with it. Nothing is cached past completion.
+func (a *App) ensureUploadParent(ctx context.Context, dst storage.Provider, mountID, parent string) {
+	key := mountID + "\x00" + parent
+	for {
+		a.uploadParentMu.Lock()
+		if a.uploadParentInflight == nil {
+			a.uploadParentInflight = map[string]*uploadParentCall{}
+		}
+		if call, ok := a.uploadParentInflight[key]; ok {
+			a.uploadParentMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err == nil {
+					return
+				}
+				continue // leader failed: try as leader
+			case <-ctx.Done():
+				return
+			}
+		}
+		call := &uploadParentCall{done: make(chan struct{})}
+		a.uploadParentInflight[key] = call
+		a.uploadParentMu.Unlock()
+		call.err = dst.Mkdir(ctx, parent)
+		a.uploadParentMu.Lock()
+		delete(a.uploadParentInflight, key)
+		a.uploadParentMu.Unlock()
+		close(call.done)
+		return
+	}
 }
 
 func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(done, speedBps int64)) error {

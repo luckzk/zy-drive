@@ -956,7 +956,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if self.quitting || status == 0 {
                 self.quitting = true
                 self.quitWaitingDecision = false
-                shellLog("core stopped for quit; terminating shell")
+                // Window disappears first: update flow must read
+                // as auto-exit -> swap -> auto-relaunch, not a
+                // page refresh in a lingering window.
+                self.window.orderOut(nil)
+                shellLog("core stopped for quit status=\(status); window hidden, terminating shell")
                 NSApp.terminate(nil)
                 return
             }
@@ -3055,6 +3059,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         shellLog("exit decision quit=\(quit)")
         if quit {
             quitting = true
+            // Hide immediately on decision, before core exit
+            // completes: user sees the app auto-exit (update
+            // installer then swaps and relaunches), not a
+            // frozen/refreshing page.
+            window.orderOut(nil)
+            shellLog("exit decision: window hidden, waiting core exit")
             // ConfirmExit(true) already triggered the core quit
             // hook; core exit terminates the shell. Safety net:
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
@@ -3213,6 +3223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shellLog("shell terminating quitting=\(quitting)")
         menuPollTimer?.invalidate()
         if let ref = hotKeyRef { UnregisterEventHotKey(ref); hotKeyRef = nil }
         if let ref = hotKeyHandlerRef { RemoveEventHandler(ref); hotKeyHandlerRef = nil }

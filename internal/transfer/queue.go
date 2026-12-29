@@ -8,6 +8,7 @@ package transfer
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -94,6 +95,10 @@ func (q *Queue) Requeue(id string) (*domain.Transfer, error) {
 	}
 	t.Status = domain.TransferQueued
 	t.Error = ""
+	// A retry re-checks the destination: last attempt's
+	// 秒传 verdict must not ride along (the file may have
+	// been deleted or changed on the target since).
+	t.Instant = false
 	t.Retries++
 	t.UpdatedAt = Now()
 	if err := q.persistLocked(t); err != nil {
@@ -115,7 +120,13 @@ func (q *Queue) Get(id string) (*domain.Transfer, bool) {
 	return &cp, true
 }
 
-// List returns copies of all queued/running transfers.
+// List returns copies of all transfers in enqueue order
+// (CreatedAt, then ID as the tiebreak — IDs embed a nanosecond
+// timestamp, so same-instant enqueues keep their order). The
+// worker's scheduling and the dock both read this order; map
+// iteration order used to make "next queued" effectively
+// random, which starved nothing deterministically and helped
+// nothing either.
 func (q *Queue) List() []*domain.Transfer {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -124,7 +135,29 @@ func (q *Queue) List() []*domain.Transfer {
 		cp := *t
 		out = append(out, &cp)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
+}
+
+// RecordInstant marks a transfer as 秒传 (destination already
+// held the same content; no bytes moved) and persists it, so
+// the finished row and the capsule counts survive a restart.
+// Unknown IDs are a silent no-op, like RecordProgress.
+func (q *Queue) RecordInstant(id string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	t, ok := q.items[id]
+	if !ok || t.Instant {
+		return
+	}
+	t.Instant = true
+	t.UpdatedAt = Now()
+	_ = q.persistLocked(t)
 }
 
 // SetStatus transitions a transfer and persists the new state.

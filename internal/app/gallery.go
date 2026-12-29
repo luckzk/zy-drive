@@ -136,7 +136,18 @@ type galleryScanState struct {
 	mu        sync.Mutex
 	running   map[string]*galleryScanRun
 	cancelled map[string]bool
+	// Bounded scan parallelism (2026-12-29): every enabled
+	// source used to scan at once — ten sources on three
+	// drives meant ten concurrent tree walks hammering the
+	// same accounts. At most galleryScanConcurrency sources
+	// scan at once and never two on the same mount; the
+	// rest queue inside their goroutine (the card already
+	// reads 扫描中, which queueing honestly is).
+	sem       chan struct{}
+	mountSems map[string]chan struct{}
 }
+
+const galleryScanConcurrency = 3
 
 type galleryScanRun struct {
 	mode   string // "delta" | "full" | "" (undecided)
@@ -150,6 +161,8 @@ func (a *App) galleryScans() *galleryScanState {
 		a.galleryScan = &galleryScanState{
 			running:   map[string]*galleryScanRun{},
 			cancelled: map[string]bool{},
+			sem:       make(chan struct{}, galleryScanConcurrency),
+			mountSems: map[string]chan struct{}{},
 		}
 	}
 	return a.galleryScan
@@ -611,6 +624,28 @@ func (a *App) startGalleryScanMode(src cache.GallerySource, quiet bool) bool {
 	}
 	go func() {
 		defer scans.done(src.ID)
+		// Mount slot before the global slot: sources queued
+		// behind a same-mount sibling must not eat the
+		// parallel slots other mounts could use.
+		scans.mu.Lock()
+		mountSem := scans.mountSems[src.MountID]
+		if mountSem == nil {
+			mountSem = make(chan struct{}, 1)
+			scans.mountSems[src.MountID] = mountSem
+		}
+		scans.mu.Unlock()
+		select {
+		case mountSem <- struct{}{}:
+			defer func() { <-mountSem }()
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case scans.sem <- struct{}{}:
+			defer func() { <-scans.sem }()
+		case <-ctx.Done():
+			return
+		}
 		a.runGalleryScanMode(ctx, src, quiet)
 	}()
 	return true
@@ -863,86 +898,106 @@ func (a *App) runGalleryFullScan(ctx context.Context, src cache.GallerySource, q
 	// never prunes photos that still exist.
 	failedDirs := 0
 	firstFailedDir := ""
+	// Level-parallel walk: one BFS level's List calls fan
+	// out at the user's scan-parallel setting (Settings →
+	// 同步默认 扫描并行， default 1 — the same 429 trade-off
+	// the sync scan already exposes), then results apply in
+	// queue order so fingerprints, changed-dir order and
+	// failure naming stay deterministic.
+	listConcurrency := 1
+	if st, err := a.GetSettings(); err == nil && st.SyncScanConcurrency > 1 {
+		listConcurrency = st.SyncScanConcurrency
+	}
 	for len(queue) > 0 {
 		if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
 			return // removed mid-scan: stop listing at once
 		}
-		dir := queue[0]
-		queue = queue[1:]
-		nodes, err := h.Provider.List(ctx, dir.ref)
-		if err != nil {
-			if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
-				return
+		level := queue
+		queue = nil
+		type listResult struct {
+			nodes []domain.Node
+			err   error
+		}
+		results := make([]listResult, len(level))
+		parallelDo(ctx, len(level), listConcurrency, func(i int) {
+			results[i].nodes, results[i].err = h.Provider.List(ctx, level[i].ref)
+		})
+		for i, dir := range level {
+			nodes, err := results[i].nodes, results[i].err
+			if err != nil {
+				if ctx.Err() != nil || a.galleryScans().isCancelled(src.ID) {
+					return
+				}
+				if dir.ref == src.Ref && visited == 0 {
+					// The source root itself is unreadable:
+					// that IS a scan failure.
+					fail(err)
+					return
+				}
+				failedDirs++
+				if firstFailedDir == "" {
+					firstFailedDir = strings.Trim(dir.path, "/")
+				}
+				log.Printf("gallery: scan %s skip dir %s: %v", src.ID, dir.path, err)
+				seenDirs[dir.ref] = dir.path
+				if old, ok := oldFP[dir.ref]; ok {
+					res.Fingerprints[dir.ref] = old
+					res.DirPaths[dir.ref] = dir.path
+				}
+				continue
 			}
-			if dir.ref == src.Ref && visited == 0 {
-				// The source root itself is unreadable:
-				// that IS a scan failure.
-				fail(err)
-				return
-			}
-			failedDirs++
-			if firstFailedDir == "" {
-				firstFailedDir = strings.Trim(dir.path, "/")
-			}
-			log.Printf("gallery: scan %s skip dir %s: %v", src.ID, dir.path, err)
+			visited++
 			seenDirs[dir.ref] = dir.path
-			if old, ok := oldFP[dir.ref]; ok {
-				res.Fingerprints[dir.ref] = old
-				res.DirPaths[dir.ref] = dir.path
+			if newRoot != "" {
+				// Children may still carry the pre-rename prefix
+				// (provider display-path cache): move them under
+				// the new root before fingerprinting, so their
+				// folders rewrite with fresh item paths instead
+				// of keeping the old ones beside a renamed source.
+				for j := range nodes {
+					nodes[j].Path = rewriteRoot(nodes[j].Path)
+				}
 			}
-			continue
-		}
-		visited++
-		seenDirs[dir.ref] = dir.path
-		if newRoot != "" {
-			// Children may still carry the pre-rename prefix
-			// (provider display-path cache): move them under
-			// the new root before fingerprinting, so their
-			// folders rewrite with fresh item paths instead
-			// of keeping the old ones beside a renamed source.
-			for i := range nodes {
-				nodes[i].Path = rewriteRoot(nodes[i].Path)
-			}
-		}
-		fp := galleryDirFingerprint(nodes)
-		res.Fingerprints[dir.ref] = fp
-		res.DirPaths[dir.ref] = dir.path
-		changed := oldFP[dir.ref] != fp
-		var items []cache.GalleryItem
-		for _, n := range nodes {
-			if n.IsDir {
-				queue = append(queue, dirTask{
-					ref:  n.Ref,
-					path: strings.TrimSuffix(galleryDisplayPath(n.Path), "/") + "/",
+			fp := galleryDirFingerprint(nodes)
+			res.Fingerprints[dir.ref] = fp
+			res.DirPaths[dir.ref] = dir.path
+			changed := oldFP[dir.ref] != fp
+			var items []cache.GalleryItem
+			for _, n := range nodes {
+				if n.IsDir {
+					queue = append(queue, dirTask{
+						ref:  n.Ref,
+						path: strings.TrimSuffix(galleryDisplayPath(n.Path), "/") + "/",
+					})
+					continue
+				}
+				if !changed {
+					continue
+				}
+				kind := galleryMediaKind(n.Name)
+				if kind == "" {
+					continue
+				}
+				items = append(items, cache.GalleryItem{
+					SourceID: src.ID, MountID: src.MountID, Ref: n.Ref,
+					Path: galleryDisplayPath(n.Path), Name: n.Name,
+					Kind: kind, Size: n.Size, StableID: n.StableID,
+					ModTime: n.ModTime, ThumbURL: n.ThumbURL,
+					Width: n.Width, Height: n.Height,
+					DurationSec: n.DurationSec,
 				})
-				continue
 			}
-			if !changed {
-				continue
+			if changed {
+				res.ChangedDirs[dir.ref] = items
+				res.ChangedDirPaths = append(res.ChangedDirPaths, dir.path)
 			}
-			kind := galleryMediaKind(n.Name)
-			if kind == "" {
-				continue
+			if visited%50 == 0 && !quiet && a.galleryScanAlive(src) {
+				a.Events().Publish(Event{
+					Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
+					MountID: src.MountID,
+					Message: fmt.Sprintf("正在全量扫描画廊来源「%s」，已看 %d 个文件夹…", label, visited),
+				})
 			}
-			items = append(items, cache.GalleryItem{
-				SourceID: src.ID, MountID: src.MountID, Ref: n.Ref,
-				Path: galleryDisplayPath(n.Path), Name: n.Name,
-				Kind: kind, Size: n.Size, StableID: n.StableID,
-				ModTime: n.ModTime, ThumbURL: n.ThumbURL,
-				Width: n.Width, Height: n.Height,
-				DurationSec: n.DurationSec,
-			})
-		}
-		if changed {
-			res.ChangedDirs[dir.ref] = items
-			res.ChangedDirPaths = append(res.ChangedDirPaths, dir.path)
-		}
-		if visited%50 == 0 && !quiet && a.galleryScanAlive(src) {
-			a.Events().Publish(Event{
-				Type: EventGalleryScanProgress, JobID: "gallery:" + src.ID,
-				MountID: src.MountID,
-				Message: fmt.Sprintf("正在全量扫描画廊来源「%s」，已看 %d 个文件夹…", label, visited),
-			})
 		}
 	}
 	// Folders indexed before but not seen now have vanished

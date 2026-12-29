@@ -49,6 +49,7 @@ import {
   type CachedListing,
 } from '../lib/firstScreenCache'
 import UploadTargetDialog from './UploadTargetDialog'
+import type { TransferFeedbackEvent } from '../lib/transferFeedback'
 import GPGDecryptDialog from './GPGDecryptDialog'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { IconUpload } from './icons'
@@ -73,6 +74,7 @@ export default function FileBrowser({
   onMountsChanged,
   onReauth,
   reauthNonce,
+  onUploadFeedback,
 }: {
   mount: Mount
   // 首屏缓存：这个盘还没被本次刷新确认（后台还在建）。确认
@@ -109,6 +111,9 @@ export default function FileBrowser({
   // 拉当前目录——同 id/rootRef 时 load 的依赖不变，不靠它
   // 就不会刷新，换账号后旧列表还留在屏上可操作。
   reauthNonce?: number
+  // 上传乐观反馈（App 胶囊）：确认瞬间 start、终态 settled，
+  // 小文件不等轮询胶囊就有反应（lib/transferFeedback）。
+  onUploadFeedback?: (ev: TransferFeedbackEvent) => void
 }) {
   const nodeKey = (n: Node) => n.ref || n.path
   // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
@@ -1669,11 +1674,15 @@ export default function FileBrowser({
     dragEvent('navigate')
   }, [mount.id, ref, dragEvent])
 
+  // 在途上传的乐观反馈对账函数：切盘卸载/新一批顶掉旧
+  // 轮询时先对账清计数，胶囊不能永远停在「正在上传」。
+  const uploadSettleRef = useRef<(() => void) | null>(null)
   // Unmount 时清掉两个轮询计时器（上传、跨盘移动收尾）。
   useEffect(
     () => () => {
       if (pollTimer.current) clearTimeout(pollTimer.current)
       if (movePollTimer.current) clearTimeout(movePollTimer.current)
+      uploadSettleRef.current?.()
     },
     [],
   )
@@ -1699,6 +1708,31 @@ export default function FileBrowser({
   const handleUpload = useCallback(
     async (paths: string[], targetRef?: string, opts?: { folders?: boolean }) => {
       if (paths.length === 0) return
+      // 乐观反馈：确认瞬间胶囊先显示「正在上传 N 个文件」，
+      // 不等入队返回/轮询；每条出口都 settled 对账。
+      // 上一批还在看时新一批进来：旧轮询会被下面清掉，
+      // 先把旧批对账（真实进度仍在胶囊/队列里），防计数卡死。
+      uploadSettleRef.current?.()
+      onUploadFeedback?.({ type: 'start', count: paths.length })
+      let settleDone = false
+      // 乐观计数先按拖入项数，入队返回后 adjust 到展开的
+      // 文件数（文件夹一个变多个、跳过变少）；settled 用
+      // 对账后的数清 pending，成功/秒传/失败按文件数报。
+      let pendingCount = paths.length
+      const settled = (ok: number, instant = 0, failed = 0) => {
+        if (settleDone) return
+        settleDone = true
+        uploadSettleRef.current = null
+        onUploadFeedback?.({
+          type: 'settled',
+          count: pendingCount,
+          ok,
+          instant,
+          failed,
+          now: Date.now(),
+        })
+      }
+      uploadSettleRef.current = () => settled(0)
       const dest = targetRef ?? ref
       setLastTargetRef(dest)
       if (pollTimer.current) clearTimeout(pollTimer.current)
@@ -1709,19 +1743,30 @@ export default function FileBrowser({
       try {
         res = await api.uploadFiles(mount.id, dest, paths)
       } catch (e) {
+        settled(0)
         setUploadError(friendlyError(e))
+        onToast?.(friendlyError(e), 'error')
         return
       }
       if (res.skipped.length > 0) setSkipped(res.skipped)
+      if (res.transfers.length !== pendingCount) {
+        onUploadFeedback?.({ type: 'adjust', from: pendingCount, to: res.transfers.length })
+        pendingCount = res.transfers.length
+      }
       const ids = new Set(res.transfers.map((t) => t.id))
       if (ids.size === 0) {
+        settled(0)
         return
       }
       // v0.52.0: 上传开始走右上角 Toast（通知类消息一律 Toast），
       // 不再用行内 notice-box 把列表往下顶；文件与文件夹两路文
       // 案统一，被默认排除规则跳过的只报数量，不逐条列出。
-      const excludedNote = res.excluded > 0 ? `，跳过了 ${res.excluded} 个（默认排除规则）` : ''
-      onToast?.(`已把 ${paths.length} 个${opts?.folders ? '文件夹' : '文件'}加入上传队列${excludedNote}。`)
+      // 入队成功不再 Toast：胶囊已乐观显示进行中、完成转
+      // 成功态，两处一起吵反而跟不上手；只有被排除规则跳
+      // 过的要单独说清（胶囊计数对不上时用户知道为什么）。
+      if (res.excluded > 0) {
+        onToast?.(`跳过了 ${res.excluded} 个${opts?.folders ? '文件夹' : '文件'}（默认排除规则），其余正在上传。`)
+      }
       const started = Date.now()
       const tick = async () => {
         let all: Transfer[]
@@ -1739,9 +1784,15 @@ export default function FileBrowser({
         )
         const failed = mine.filter((t) => t.status === 'failed')
         if (mine.length > 0 && terminal.length >= mine.length) {
+          const completed = mine.filter((t) => t.status === 'completed')
+          // 秒传（目标已有相同文件）与真上传分开计数，
+          // 失败也进完成汇总，胶囊三者分开报。
+          const instant = completed.filter((t) => t.instant).length
+          settled(completed.length, instant, failed.length)
           if (failed.length > 0) {
             setFailedPaths(failed.map((t) => t.srcRef))
             setUploadError(`${failed.length} 个文件上传失败，可以只重试失败的文件。`)
+            onToast?.(`${failed.length} 个文件上传失败，可以只重试失败的文件。`, 'error')
           }
           void load(true)
           return
@@ -1749,14 +1800,17 @@ export default function FileBrowser({
         if (Date.now() - started > 30 * 60 * 1000) {
           // Give up watching (very large batch); the dock still
           // shows the transfers, and the user can refresh manually.
+          settled(0)
           void load(true)
           return
         }
-        pollTimer.current = setTimeout(() => void tick(), 2000)
+        pollTimer.current = setTimeout(() => void tick(), 500)
       }
-      pollTimer.current = setTimeout(() => void tick(), 2000)
+      // 立刻查一次：小文件可能入队返回时已经传完，别先睡
+      // 2 秒才发现（列表刷新与胶囊成功态都等它）。
+      void tick()
     },
-    [mount.id, ref, load, onToast],
+    [mount.id, ref, load, onToast, onUploadFeedback],
   )
 
   // 上传文件（v0.15.0）：原生文件选择器（mygo.Dialog.Open，

@@ -320,6 +320,7 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		// the shell's wait the same way.
 		var quit bool
 		if json.Unmarshal(req.Args[0], &quit) == nil {
+			log.Printf("desktop update/exit: broadcasting shell:exit-decision quit=%v", quit)
 			s.broadcast(sseEvent{name: "shell:exit-decision", data: map[string]any{"quit": quit}})
 		}
 	}

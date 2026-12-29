@@ -78,6 +78,16 @@ type Settings struct {
 	// 256 / 512 / 1024 / 2048, default 1024. Stored as
 	// "gallery.thumb_cache_limit_mb".
 	GalleryThumbCacheLimitMB int `json:"galleryThumbCacheLimitMB"`
+	// Mount content cache + small-file prefetch (Settings →
+	// 缓存， 2026-12-29): opening a mounted folder warms its
+	// small files into a local cache so first open is
+	// instant; materialised copies stay cached under an LRU
+	// cap. Stored as fp.content_* keys, read directly by
+	// the fpapi daemon (helper included) — see
+	// internal/fpapi/contentcache.go.
+	ContentPrefetchEnabled     bool `json:"contentPrefetchEnabled"`
+	ContentPrefetchThresholdKB int  `json:"contentPrefetchThresholdKB"` // 256/512/1024/2048/5120, default 1024
+	ContentCacheLimitMB        int  `json:"contentCacheLimitMB"`        // 256/512/1024/2048/5120, default 1024
 	// GalleryShowVideos is the gallery toolbar's 展示视频
 	// switch: off leaves only photos in the stream (counts
 	// follow). Default on. Stored as "gallery.show_videos".
@@ -133,31 +143,34 @@ type Settings struct {
 // DefaultSettings is what a fresh install (or a missing key) gets.
 func DefaultSettings() Settings {
 	return Settings{
-		Theme:                    "light",
-		Language:                 "zh",
-		DownloadDir:              "",
-		SyncCompare:              domain.CompareSizeTime,
-		SyncConcurrency:          4,
-		SyncSpeedLimitKBps:       0,
-		SyncConflict:             "keep-both",
-		SyncDeleteDefault:        false,
-		SyncDeleteGateMaxCount:   sync.DefaultDeleteGateMaxCount,
-		SyncDeleteGateMaxPercent: sync.DefaultDeleteGateMaxPercent,
-		SyncScanConcurrency:      1,
-		ProxyMode:                string(netproxy.ModeSystem),
-		ProxyHTTP:                "",
-		ProxySOCKS5:              "",
-		PreviewCacheLimitMB:      previewCacheLimitDefaultMB,
-		PreviewCacheClearOnExit:  false,
-		GalleryThumbCacheLimitMB: galleryThumbDefaultLimitMB,
-		GalleryShowVideos:        true,
-		SearchCrossMountLive:     true,
-		MpvPath:                  "",
-		PlayerBuiltinOSC:         false,
-		PlayerReplayGain:         "track",
-		DefaultPlayer:            "",
-		ImageHostMountID:         "",
-		ImageHostFolders:         map[string]string{},
+		Theme:                      "light",
+		Language:                   "zh",
+		DownloadDir:                "",
+		SyncCompare:                domain.CompareSizeTime,
+		SyncConcurrency:            4,
+		SyncSpeedLimitKBps:         0,
+		SyncConflict:               "keep-both",
+		SyncDeleteDefault:          false,
+		SyncDeleteGateMaxCount:     sync.DefaultDeleteGateMaxCount,
+		SyncDeleteGateMaxPercent:   sync.DefaultDeleteGateMaxPercent,
+		SyncScanConcurrency:        1,
+		ProxyMode:                  string(netproxy.ModeSystem),
+		ProxyHTTP:                  "",
+		ProxySOCKS5:                "",
+		PreviewCacheLimitMB:        previewCacheLimitDefaultMB,
+		PreviewCacheClearOnExit:    false,
+		GalleryThumbCacheLimitMB:   galleryThumbDefaultLimitMB,
+		ContentPrefetchEnabled:     true,
+		ContentPrefetchThresholdKB: 1024,
+		ContentCacheLimitMB:        1024,
+		GalleryShowVideos:          true,
+		SearchCrossMountLive:       true,
+		MpvPath:                    "",
+		PlayerBuiltinOSC:           false,
+		PlayerReplayGain:           "track",
+		DefaultPlayer:              "",
+		ImageHostMountID:           "",
+		ImageHostFolders:           map[string]string{},
 	}
 }
 
@@ -254,6 +267,25 @@ func (a *App) GetSettings() (Settings, error) {
 			switch n {
 			case 256, 512, 1024, 2048:
 				s.GalleryThumbCacheLimitMB = n
+			}
+		}
+	}
+	if v, ok := a.getSetting("fp.content_prefetch_enabled"); ok {
+		s.ContentPrefetchEnabled = v == "1"
+	}
+	if v, ok := a.getSetting("fp.content_prefetch_threshold_kb"); ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			switch n {
+			case 256, 512, 1024, 2048, 5120:
+				s.ContentPrefetchThresholdKB = n
+			}
+		}
+	}
+	if v, ok := a.getSetting("fp.content_cache_limit_mb"); ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			switch n {
+			case 256, 512, 1024, 2048, 5120:
+				s.ContentCacheLimitMB = n
 			}
 		}
 	}
@@ -364,6 +396,29 @@ func (a *App) SaveSettings(s Settings) error {
 	default:
 		return fmt.Errorf("app: 画廊缩略图缓存上限只能是 256 MB、512 MB、1 GB 或 2 GB")
 	}
+	if s.ContentPrefetchThresholdKB == 0 && s.ContentCacheLimitMB == 0 {
+		// Old client predating these fields: keep stored
+		// values instead of resetting the switch to off.
+		if stored, err := a.GetSettings(); err == nil {
+			s.ContentPrefetchEnabled = stored.ContentPrefetchEnabled
+			s.ContentPrefetchThresholdKB = stored.ContentPrefetchThresholdKB
+			s.ContentCacheLimitMB = stored.ContentCacheLimitMB
+		} else {
+			s.ContentPrefetchEnabled = true
+			s.ContentPrefetchThresholdKB = 1024
+			s.ContentCacheLimitMB = 1024
+		}
+	}
+	switch s.ContentPrefetchThresholdKB {
+	case 256, 512, 1024, 2048, 5120:
+	default:
+		return fmt.Errorf("app: 小文件预取阈值只能是 256 KB、512 KB、1 MB、2 MB 或 5 MB")
+	}
+	switch s.ContentCacheLimitMB {
+	case 256, 512, 1024, 2048, 5120:
+	default:
+		return fmt.Errorf("app: 挂载内容缓存上限只能是 256 MB、512 MB、1 GB、2 GB 或 5 GB")
+	}
 	switch s.PreviewCacheLimitMB {
 	case 0:
 		// An empty value (old clients, hand-built structs) is the
@@ -454,6 +509,14 @@ func (a *App) SaveSettings(s Settings) error {
 		"proxy.socks5":                 s.ProxySOCKS5,
 		"preview.cache_limit_mb":       strconv.Itoa(s.PreviewCacheLimitMB),
 		"gallery.thumb_cache_limit_mb": strconv.Itoa(s.GalleryThumbCacheLimitMB),
+		"fp.content_prefetch_enabled": func() string {
+			if s.ContentPrefetchEnabled {
+				return "1"
+			}
+			return "0"
+		}(),
+		"fp.content_prefetch_threshold_kb": strconv.Itoa(s.ContentPrefetchThresholdKB),
+		"fp.content_cache_limit_mb":        strconv.Itoa(s.ContentCacheLimitMB),
 		"gallery.show_videos": func() string {
 			if s.GalleryShowVideos {
 				return "1"
@@ -511,6 +574,9 @@ func (a *App) SaveSettings(s Settings) error {
 	if svc, err := a.galleryThumbs(); err == nil {
 		svc.trim(int64(s.GalleryThumbCacheLimitMB) << 20)
 	}
+	// Shrinking the mount content cache trims it now, not
+	// at the next store.
+	a.trimContentCache(s.ContentCacheLimitMB)
 	// The menu aggregate embeds settings (图床 target): a
 	// save must show on the next menu pull, not after the
 	// cache TTL.
@@ -725,6 +791,7 @@ func (a *App) SetQuitHook(quit func()) {
 // its own interception. Without a hook (dev shell, tests) a true
 // decision only sets the flag and does nothing.
 func (a *App) ConfirmExit(quit bool) {
+	log.Printf("exit: ConfirmExit quit=%v", quit)
 	if !quit {
 		return
 	}

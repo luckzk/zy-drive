@@ -282,6 +282,15 @@ type App struct {
 	// total 4 MB/s). Created once by ApplyTransferSettings and
 	// re-rated live on every settings save.
 	transferLimiter *transfer.Limiter
+	// uploadParentMu guards uploadParentInflight: concurrent
+	// uploads into the same not-yet-existing folder share one
+	// Mkdir instead of one round-trip per file (a dropped
+	// folder of small files used to pay a Mkdir each). Only
+	// in-flight calls are shared — nothing is cached after
+	// completion, so a folder deleted between batches is
+	// recreated by the next batch as before.
+	uploadParentMu       sync.Mutex
+	uploadParentInflight map[string]*uploadParentCall
 	// searchIndexEnabled gates the local search index population
 	// from sync scans (v0.21.0, §21): only the desktop sets it
 	// (cmd/desktop/main.go) — the Agent runs the same PreviewJob

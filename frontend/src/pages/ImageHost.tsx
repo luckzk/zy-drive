@@ -30,6 +30,7 @@ import {
   type ImageHostTarget,
 } from '../lib/imageHostTarget'
 import { formatSize, formatTime, providerLabel } from '../lib/format'
+import { mapLimit } from '../lib/parallel'
 import { useClosing } from '../components/motion'
 import { BrandLogo } from '../components/icons'
 import SearchableSelect from '../components/SearchableSelect'
@@ -489,29 +490,31 @@ export default function ImageHostPage({
         onToast('这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址。', 'error')
         return
       }
-      for (const f of images) {
+      // Cards first, in pick order, then bounded-parallel
+      // uploads (3 wide on the one target drive): a paste
+      // of ten images used to upload strictly one by one.
+      type Pending = { id: number; f: File; name: string }
+      const pending: Pending[] = []
+      const cards = images.map((f) => {
         const id = ++nextId.current
         const name = f.name || 'pasted-image.png'
         if (f.size > IMAGE_HOST_MAX_BYTES) {
           // Refused by size before any read/encode: the
           // card names the file, its size and the limit.
-          setItems((prev) => [
-            {
-              id,
-              name,
-              size: f.size,
-              thumb: URL.createObjectURL(f),
-              status: 'error',
-              error: `图片超过 50 MB（这张 ${formatSize(f.size)}），图床暂不支持这么大的图，请压缩或换一张小一点的。`,
-            },
-            ...prev,
-          ])
-          continue
+          return {
+            id,
+            name,
+            size: f.size,
+            thumb: URL.createObjectURL(f),
+            status: 'error' as const,
+            error: `图片超过 50 MB（这张 ${formatSize(f.size)}），图床暂不支持这么大的图，请压缩或换一张小一点的。`,
+          }
         }
-        setItems((prev) => [
-          { id, name, size: f.size, thumb: URL.createObjectURL(f), status: 'uploading' },
-          ...prev,
-        ])
+        pending.push({ id, f, name })
+        return { id, name, size: f.size, thumb: URL.createObjectURL(f), status: 'uploading' as const }
+      })
+      setItems((prev) => [...cards, ...prev])
+      await mapLimit(pending, 3, async ({ id, f, name }) => {
         // 编码（fileToBase64）阶段后端计数还是 0，先报给
         // App，退出汇总能算上这段间隙；finally 里减回，
         // 切页卸载后闭包仍会减，不留假计数。
@@ -526,7 +529,6 @@ export default function ImageHostPage({
                 : it,
             ),
           )
-          void loadRecords()
         } catch (e) {
           setItems((prev) =>
             prev.map((it) => (it.id === id ? { ...it, status: 'error', error: friendlyError(e) } : it)),
@@ -534,7 +536,8 @@ export default function ImageHostPage({
         } finally {
           onUploadInFlightChange?.(-1)
         }
-      }
+      })
+      if (pending.length > 0) void loadRecords()
     },
     [target, folder, onToast, loadRecords, targetNeedsPublicDomain, targetDomainPending, targetExpired, effectiveExpireDays, resolution.status, onUploadInFlightChange],
   )

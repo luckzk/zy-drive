@@ -8,6 +8,8 @@ import {
   formatEta,
   formatPublishedAt,
   hasRunningWork,
+  installOverlayText,
+  nextInstallStage,
   isUpdateActive,
   truncateNotes,
   updatePhaseLabel,
@@ -152,4 +154,22 @@ test('上次安装结论文案：脚本 message 优先，缺失兜底', () => {
   assert.match(updateResultText({ ok: false }), /已恢复旧版/)
   assert.equal(updateResultText(null), '')
   assert.equal(updateResultText(undefined), '')
+})
+
+test('安装全屏状态文案说清自动退出与自动重开', () => {
+  assert.deepEqual(installOverlayText('v0.74.0'), {
+    title: '正在退出并更新到 v0.74.0',
+    detail: 'ZyDrive 会自动退出、替换为新版，然后自动重新打开。',
+  })
+  assert.equal(installOverlayText('').title, '正在退出并更新')
+})
+
+test('安装状态机：确认后进 exiting 防连点，失败才回 idle', () => {
+  assert.equal(nextInstallStage('idle', 'click'), 'checking')
+  assert.equal(nextInstallStage('checking', 'click'), 'checking')
+  assert.equal(nextInstallStage('checking', 'confirm'), 'exiting')
+  assert.equal(nextInstallStage('exiting', 'click'), 'exiting')
+  assert.equal(nextInstallStage('exiting', 'cancel'), 'exiting')
+  assert.equal(nextInstallStage('exiting', 'fail'), 'idle')
+  assert.equal(nextInstallStage('checking', 'cancel'), 'idle')
 })

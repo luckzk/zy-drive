@@ -143,3 +143,24 @@ export function hasRunningWork(s: ExitSummaryLike | null | undefined): boolean {
     (s.imageHostUploads ?? 0) > 0
   )
 }
+
+// 点「重启并更新」确认后的全屏状态文案：明确说清自动退出、
+// 换包、自动重新打开，不许只像刷新页面。版本缺失不编。
+export function installOverlayText(version?: string | null): { title: string; detail: string } {
+  const v = (version ?? '').trim()
+  return {
+    title: v ? `正在退出并更新到 ${v}` : '正在退出并更新',
+    detail: 'ZyDrive 会自动退出、替换为新版，然后自动重新打开。',
+  }
+}
+
+// 安装状态机：idle -> checking（读退出汇总/警告弹窗）->
+// exiting（全屏状态，防连点）-> idle（仅失败回退；成功时
+// 进程退出，不回 idle）。checking 取消回 idle。
+export type InstallStage = 'idle' | 'checking' | 'exiting'
+export function nextInstallStage(stage: InstallStage, ev: 'click' | 'confirm' | 'cancel' | 'fail'): InstallStage {
+  if (ev === 'click') return stage === 'idle' ? 'checking' : stage
+  if (ev === 'confirm') return stage === 'checking' || stage === 'idle' ? 'exiting' : stage
+  if (ev === 'cancel') return stage === 'checking' ? 'idle' : stage
+  return stage === 'exiting' || stage === 'checking' ? 'idle' : stage
+}

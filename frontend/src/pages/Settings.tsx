@@ -429,6 +429,29 @@ export default function SettingsPage({
   // 画廊缩略图缓存（本机生成/Box 原生字节的落盘缓存）。
   const [galleryThumbInfo, setGalleryThumbInfo] = useState<import('../mygo').GalleryThumbCacheInfo | null>(null)
   const [clearingGalleryThumb, setClearingGalleryThumb] = useState(false)
+  // 挂载内容缓存（小文件预取 + 物化副本 LRU）。
+  const [contentCacheInfo, setContentCacheInfo] = useState<import('../mygo').ContentCacheInfo | null>(null)
+  const [clearingContentCache, setClearingContentCache] = useState(false)
+  const loadContentCacheInfo = useCallback(async () => {
+    try {
+      setContentCacheInfo(await api.contentCacheInfo())
+    } catch {
+      setContentCacheInfo(null)
+    }
+  }, [])
+  const clearContentCache = async () => {
+    setClearingContentCache(true)
+    setCacheError(null)
+    try {
+      await api.clearContentCache()
+      onToast?.('已清理挂载内容缓存，云端原件不动，下次打开文件会重新下载。')
+      await loadContentCacheInfo()
+    } catch (e) {
+      setCacheError(friendlyError(e))
+    } finally {
+      setClearingContentCache(false)
+    }
+  }
   const loadGalleryThumbInfo = useCallback(async () => {
     try {
       setGalleryThumbInfo(await api.galleryThumbCacheInfo())
@@ -694,6 +717,7 @@ export default function SettingsPage({
     void loadSystemProxy()
     void loadCacheInfo()
     void loadGalleryThumbInfo()
+    void loadContentCacheInfo()
     void loadProxies()
     void api
       .getVersions()
@@ -711,7 +735,7 @@ export default function SettingsPage({
         setOpenAtLogin(null)
         setLoginNote(friendlyError(e))
       })
-  }, [loadSettings, loadMounts, loadSystemProxy, loadCacheInfo, loadGalleryThumbInfo, loadProxies])
+  }, [loadSettings, loadMounts, loadSystemProxy, loadCacheInfo, loadGalleryThumbInfo, loadContentCacheInfo, loadProxies])
 
   // v0.54.0: 字段校验（原 saveDraft 里的同一套规则，改成纯函数，
   // 供 saveFields 在保存前调用）。返回人话原因，null = 合法。
@@ -1681,6 +1705,10 @@ export default function SettingsPage({
           clearGalleryThumb={clearGalleryThumb}
           clearingGalleryThumb={clearingGalleryThumb}
           loadGalleryThumbInfo={loadGalleryThumbInfo}
+          contentCacheInfo={contentCacheInfo}
+          clearContentCache={clearContentCache}
+          clearingContentCache={clearingContentCache}
+          loadContentCacheInfo={loadContentCacheInfo}
         />
       </div>
 

@@ -854,6 +854,12 @@ var migrations = []string{
 	ALTER TABLE fp_dir_cache ADD COLUMN stale_gen INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE fp_prefetch_jobs ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE fp_prefetch_jobs ADD COLUMN failed_at TEXT NOT NULL DEFAULT ''`,
+	// v87 （上传秒传）: transfers.instant marks an upload the
+	// executor skipped because the destination already held
+	// the same content (same size + matching hash) at the
+	// target path — see domain.Transfer.Instant. Old rows
+	// keep 0 (really transferred / unknown).
+	`ALTER TABLE transfers ADD COLUMN instant INTEGER NOT NULL DEFAULT 0`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

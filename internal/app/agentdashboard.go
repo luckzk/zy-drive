@@ -36,15 +36,21 @@ type AgentCard struct {
 }
 
 // AgentDashboardCards probes every configured Agent.
+// Agents probe bounded-parallel (4 wide; one slow Agent no
+// longer delays every later card); per Agent, health then
+// system stays serial — system only runs on a reachable
+// Agent. Card order follows ListAgents.
 func (a *App) AgentDashboardCards(ctx context.Context) []AgentCard {
-	cards := []AgentCard{}
-	for _, ag := range a.ListAgents() {
+	agents := a.ListAgents()
+	cards := make([]AgentCard, len(agents))
+	parallelDo(ctx, len(agents), 4, func(i int) {
+		ag := agents[i]
 		card := AgentCard{Agent: ag}
+		defer func() { cards[i] = card }()
 		token, err := a.AgentToken(ag.ID)
 		if err != nil {
 			card.Error = "令牌读不出来，请在设置里重新填写"
-			cards = append(cards, card)
-			continue
+			return
 		}
 		c := agentapi.NewClient(agentBaseURL(ag), token)
 		start := time.Now()
@@ -52,8 +58,7 @@ func (a *App) AgentDashboardCards(ctx context.Context) []AgentCard {
 		card.LatencyMs = time.Since(start).Milliseconds()
 		if err != nil {
 			card.Error = humanAgentError(ag, err)
-			cards = append(cards, card)
-			continue
+			return
 		}
 		card.Online = h.Online
 		card.Version = h.AgentVersion
@@ -68,8 +73,7 @@ func (a *App) AgentDashboardCards(ctx context.Context) []AgentCard {
 		} else {
 			card.Error = humanAgentError(ag, err)
 		}
-		cards = append(cards, card)
-	}
+	})
 	return cards
 }
 

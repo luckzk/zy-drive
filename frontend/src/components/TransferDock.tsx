@@ -8,9 +8,14 @@ import type { Mount, Transfer, TransferStats } from '../mygo'
 import { api, friendlyError, friendlyErrorOrNull } from '../api/client'
 import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib/format'
 import { staggerStyle, useClosing } from './motion'
+import {
+  transferCapsuleLabel,
+  transferFeedbackIdle,
+  type TransferFeedback,
+} from '../lib/transferFeedback'
 import { IconClose, IconRefresh } from './icons'
 
-export default function TransferDock({ transfers, mounts, onRetry, onToast, onGoToSyncJobs, openNonce }: { transfers: Transfer[]; mounts?: Mount[]; onRetry?: () => void; onToast?: (message: string) => void; onGoToSyncJobs?: () => void; openNonce?: number }) {
+export default function TransferDock({ transfers, feedback, mounts, onRetry, onToast, onGoToSyncJobs, openNonce }: { transfers: Transfer[]; feedback?: TransferFeedback; mounts?: Mount[]; onRetry?: () => void; onToast?: (message: string) => void; onGoToSyncJobs?: () => void; openNonce?: number }) {
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<'queue' | 'recent'>('queue')
   const [unread, setUnread] = useState(false)
@@ -292,7 +297,7 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
                   <div key={t.id} className="transfer-row stagger-item" style={staggerStyle(i)}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {kindLabel(t)} · {t.displayName || t.srcRef}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
+                        {kindLabel(t)} · {t.displayName || t.srcRef}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}{t.instant && <span className="badge" style={{ marginLeft: 6 }}>秒传</span>}
                       </span>
                       <span className="muted" style={{ whiteSpace: 'nowrap' }}>
                         {transferStatusLabel(t.status)} · {formatTime(t.updatedAt)}
@@ -300,6 +305,7 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
                     </div>
                     <div className="muted" style={{ fontSize: 12 }}>
                       {formatSize(t.size)}
+                      {t.instant && <> · 目标已有相同文件，未重复传输</>}
                       {(t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted') && t.retries > 0 && (
                         <> · 第 {t.retries} 次重试</>
                       )}
@@ -353,11 +359,13 @@ export default function TransferDock({ transfers, mounts, onRetry, onToast, onGo
           <IconRefresh />
         </span>
         <span>
-          {running.length > 0
-            ? `传输中 ${running.length} · ${totalPct}%`
-            : failedOnly.length > 0
-              ? `传输 · ${failedOnly.length} 个失败`
-              : '传输'}
+          {transferCapsuleLabel(
+            feedback ?? transferFeedbackIdle,
+            running.length,
+            totalPct,
+            failedOnly.length,
+            Date.now(),
+          )}
         </span>
       </button>
     </>

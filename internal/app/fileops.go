@@ -37,11 +37,47 @@ func newFileOpResult() *FileOpResult {
 	return &FileOpResult{Done: []string{}, Failed: []UploadSkipped{}, Transfers: []*domain.Transfer{}}
 }
 
-// DeleteNodes deletes each ref on a mount, one by one. A ref that
-// fails only fails itself: the rest still run, and the failure
-// carries its reason. Whether the provider moves the node to trash
-// or deletes it permanently is the provider's Caps.DeleteToTrash —
-// the UI says which before asking.
+// batchOpConcurrency bounds parallel per-item provider
+// calls in one batch (delete / same-mount move). Four
+// wide on one account: metadata calls, well inside what
+// the transfer engine already does to the same mount;
+// results stay in selection order and one failure fails
+// only itself.
+const batchOpConcurrency = 4
+
+// containedRefs marks refs that sit under another ref in
+// the same batch (folder + its child both selected). Only
+// the outermost ref is operated on; contained refs report
+// the outermost outcome instead of racing it (a parallel
+// child delete after its parent landed would fail
+// not-found for a file that is in fact gone).
+func containedRefs(refs []string) map[int]int {
+	out := map[int]int{} // contained index -> outermost index
+	for i, ref := range refs {
+		best := -1
+		for j, other := range refs {
+			if i == j || other == "" {
+				continue
+			}
+			if strings.HasPrefix(ref, strings.TrimSuffix(other, "/")+"/") {
+				if best < 0 || len(other) < len(refs[best]) {
+					best = j
+				}
+			}
+		}
+		if best >= 0 {
+			out[i] = best
+		}
+	}
+	return out
+}
+
+// DeleteNodes deletes each ref on a mount, bounded-parallel.
+// A ref that fails only fails itself: the rest still run, and
+// the failure carries its reason. Whether the provider moves
+// the node to trash or deletes it permanently is the
+// provider's Caps.DeleteToTrash — the UI says which before
+// asking.
 func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*FileOpResult, error) {
 	if len(refs) == 0 {
 		return nil, fmt.Errorf("app: 请先选要删除的文件或文件夹")
@@ -53,12 +89,17 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 	if !p.Caps().CanDelete {
 		return nil, fmt.Errorf("app: 这个网盘不支持删除")
 	}
-	res := newFileOpResult()
-	for _, ref := range refs {
+	contained := containedRefs(refs)
+	errs := make([]error, len(refs))
+	parallelDo(ctx, len(refs), batchOpConcurrency, func(i int) {
+		if _, skip := contained[i]; skip {
+			return
+		}
+		ref := refs[i]
 		if err := p.Delete(ctx, ref); err != nil {
 			log.Printf("delete: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
-			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("删除", providerKindOf(a, mountID), err)})
-			continue
+			errs[i] = err
+			return
 		}
 		// S8: drop the deleted node (and, for a folder, its
 		// indexed children) from the local search index at once
@@ -70,7 +111,18 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 				log.Printf("delete: mount=%s ref=%s: clear search index: %v", mountID, logRef(mountID, ref), err)
 			}
 		}
-		res.Done = append(res.Done, ref)
+	})
+	res := newFileOpResult()
+	for i, ref := range refs {
+		root := i
+		if r, ok := contained[i]; ok {
+			root = r
+		}
+		if errs[root] != nil {
+			res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("删除", providerKindOf(a, mountID), errs[root])})
+		} else {
+			res.Done = append(res.Done, ref)
+		}
 	}
 	return res, nil
 }
@@ -157,37 +209,77 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 		if !src.Caps().CanRename {
 			return nil, fmt.Errorf("app: 这个网盘不支持移动")
 		}
-		res := newFileOpResult()
-		for _, ref := range refs {
-			node, err := src.Stat(ctx, ref)
-			if err != nil {
-				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: skippedReason("move", "移动", providerKindOf(a, srcMount), ref, err)})
+		// Stats fan out first (independent), then renames
+		// bounded-parallel. Same-name targets are deduped
+		// deterministically (first wins) instead of racing
+		// two renames onto one destination; refs contained
+		// in a selected folder ride along with it.
+		contained := containedRefs(refs)
+		nodes := make([]domain.Node, len(refs))
+		statErrs := make([]error, len(refs))
+		parallelDo(ctx, len(refs), batchOpConcurrency, func(i int) {
+			if _, skip := contained[i]; skip {
+				return
+			}
+			nodes[i], statErrs[i] = src.Stat(ctx, refs[i])
+		})
+		type outcome struct {
+			failed *UploadSkipped
+		}
+		outcomes := make([]outcome, len(refs))
+		usedDst := map[string]bool{}
+		var runnable []int
+		for i, ref := range refs {
+			if _, skip := contained[i]; skip {
 				continue
 			}
-			dst := joinRef(dstRef, node.Name)
+			if statErrs[i] != nil {
+				outcomes[i].failed = &UploadSkipped{Path: ref, Reason: skippedReason("move", "移动", providerKindOf(a, srcMount), ref, statErrs[i])}
+				continue
+			}
+			dst := joinRef(dstRef, nodes[i].Name)
 			if dst == ref {
-				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: "已经在这个文件夹里了"})
+				outcomes[i].failed = &UploadSkipped{Path: ref, Reason: "已经在这个文件夹里了"}
 				continue
 			}
-			if node.IsDir && strings.HasPrefix(dst, ref+"/") {
-				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: "不能把文件夹移到自己里面"})
+			if nodes[i].IsDir && strings.HasPrefix(dst, ref+"/") {
+				outcomes[i].failed = &UploadSkipped{Path: ref, Reason: "不能把文件夹移到自己里面"}
 				continue
 			}
+			if usedDst[dst] {
+				outcomes[i].failed = &UploadSkipped{Path: ref, Reason: "这次批量里已有同名目标，会互相覆盖，已跳过"}
+				continue
+			}
+			usedDst[dst] = true
+			runnable = append(runnable, i)
+		}
+		parallelDo(ctx, len(runnable), batchOpConcurrency, func(k int) {
+			i := runnable[k]
+			ref := refs[i]
+			dst := joinRef(dstRef, nodes[i].Name)
 			if err := src.Rename(ctx, ref, dst); err != nil {
 				log.Printf("move: mount=%s src=%s dst=%s: %v", srcMount, logRef(srcMount, ref), logRef(dstMount, dst), err)
-				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: humanCloudError("移动", providerKindOf(a, srcMount), err)})
-				continue
+				outcomes[i].failed = &UploadSkipped{Path: ref, Reason: humanCloudError("移动", providerKindOf(a, srcMount), err)}
+				return
 			}
-			// S8: the old path must stop matching local search
-			// at once (the new path is indexed when its parent
-			// is next listed). Best-effort: the move itself
-			// already succeeded.
 			if a.DB != nil {
 				if err := a.DB.DeleteIndexedNode(srcMount, ref); err != nil {
 					log.Printf("move: mount=%s src=%s: clear search index: %v", srcMount, logRef(srcMount, ref), err)
 				}
 			}
-			res.Done = append(res.Done, ref)
+		})
+		res := newFileOpResult()
+		for i, ref := range refs {
+			root := i
+			if r, ok := contained[i]; ok {
+				root = r
+			}
+			if f := outcomes[root].failed; f != nil {
+				reason := f.Reason
+				res.Failed = append(res.Failed, UploadSkipped{Path: ref, Reason: reason})
+			} else {
+				res.Done = append(res.Done, ref)
+			}
 		}
 		return res, nil
 	}

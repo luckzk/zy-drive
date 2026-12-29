@@ -305,14 +305,25 @@ func (a *App) infusePlayURL(ctx context.Context, mountID, ref, dirRef, name, str
 	b.WriteString(url.QueryEscape(streamURL))
 	b.WriteString("&filename=")
 	b.WriteString(url.QueryEscape(name))
-	subURL, subTok := a.infuseSubtitleURL(ctx, mountID, dirRef, name)
+	// Subtitle lookup (a directory listing) and the resume
+	// position are independent: fetch both at once instead
+	// of serially delaying the launch.
+	type subResult struct{ url, tok string }
+	subCh := make(chan subResult, 1)
+	go func() {
+		u, tok := a.infuseSubtitleURL(ctx, mountID, dirRef, name)
+		subCh <- subResult{u, tok}
+	}()
+	info, infoErr := a.player().ResumeInfo(ctx, mountID, ref)
+	sub := <-subCh
+	subURL, subTok := sub.url, sub.tok
 	if subURL != "" {
 		b.WriteString("&sub=")
 		b.WriteString(url.QueryEscape(subURL))
 	}
 	// Infuse documents position as integer seconds; a float
 	// may be ignored (plays from the start).
-	if info, err := a.player().ResumeInfo(ctx, mountID, ref); err == nil && info != nil && info.Position >= 1 {
+	if infoErr == nil && info != nil && info.Position >= 1 {
 		b.WriteString("&position=")
 		b.WriteString(strconv.FormatInt(int64(info.Position), 10))
 	}
@@ -377,13 +388,24 @@ func prewarmExternal(h MountHandle, ref string, size int64) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(storage.WithExternalPlayback(context.Background()), 60*time.Second)
 	defer cancel()
-	for _, offset := range []int64{0, size - 1} {
-		rc, err := rr.OpenReadRange(ctx, ref, offset, 1)
+	// Head and tail probes are independent ranged reads:
+	// run both at once (serially they doubled the wait
+	// before the player even started).
+	offsets := []int64{0, size - 1}
+	errs := make([]error, len(offsets))
+	parallelDo(ctx, len(offsets), len(offsets), func(i int) {
+		rc, err := rr.OpenReadRange(ctx, ref, offsets[i], 1)
 		if err != nil {
-			log.Printf("[ext-play] prewarm offset=%d failed after %s: %v", offset, time.Since(started).Round(time.Millisecond), err)
+			errs[i] = err
 			return
 		}
 		_ = rc.Close()
+	})
+	for i, err := range errs {
+		if err != nil {
+			log.Printf("[ext-play] prewarm offset=%d failed after %s: %v", offsets[i], time.Since(started).Round(time.Millisecond), err)
+			return
+		}
 	}
 	log.Printf("[ext-play] prewarm done in %s", time.Since(started).Round(time.Millisecond))
 }

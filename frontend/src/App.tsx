@@ -24,6 +24,7 @@ import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
+import { updateResultText } from './lib/desktopUpdate'
 import {
   isQuotaAuthExpiredError,
   loadFirstScreenCache,
@@ -38,6 +39,13 @@ import {
 } from './lib/firstScreenCache'
 import { decideMountSelection } from './lib/mountRestore'
 import { parseMenuAction } from './lib/menuAction'
+import {
+  successHoldMs,
+  transferFeedbackIdle,
+  transferFeedbackReduce,
+  type TransferFeedback,
+  type TransferFeedbackEvent,
+} from './lib/transferFeedback'
 import { Skeleton } from './components/motion'
 import Sidebar, { type Page } from './components/Sidebar'
 import FileBrowser, { type SearchTarget } from './components/FileBrowser'
@@ -156,6 +164,10 @@ export default function App() {
   const [agents, setAgents] = useState<Agent[]>([])
   const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(() => firstScreenCache?.agentStatus ?? null)
   const [transfers, setTransfers] = useState<Transfer[]>([])
+  // 上传乐观反馈（lib/transferFeedback）：确认瞬间胶囊先动，
+  // 不等 5 秒轮询；完成成功态停留 successHoldMs 再收起。
+  const [transferFeedback, setTransferFeedback] = useState<TransferFeedback>(transferFeedbackIdle)
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // 已保存同步任务数（v0.15.0）：导航“同步任务”旁的角标
   // （Demo v8 .cnt）。只在 browse 页加载 + 回到 browse 页时
   // 重数——任务在同步页里增删，App 靠页面切换感知变化。
@@ -272,6 +284,20 @@ export default function App() {
       // No event source outside the desktop window.
     }
     return () => off?.()
+  }, [pushToast])
+  // 更新后首开：上次安装结论右上角明说（成功「已更新到 X」/
+  // 失败原因+出路），不要求用户自己去设置→关于看横幅；
+  // 后端读结果文件即删，只报这一次，关于页横幅仍可关闭。
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      try {
+        const st = await api.desktopUpdateStatus()
+        const r = (st as { lastResult?: { ok: boolean; version?: string; message?: string } | null })?.lastResult
+        if (alive && r) pushToast(updateResultText(r), r.ok ? 'ok' : 'error')
+      } catch { /* 旧后端无此接口就不打扰 */ }
+    })()
+    return () => { alive = false }
   }, [pushToast])
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -693,6 +719,19 @@ export default function App() {
     }
   }, [])
 
+  const onUploadFeedback = useCallback((ev: TransferFeedbackEvent) => {
+    setTransferFeedback((s) => transferFeedbackReduce(s, ev))
+    if (ev.type === 'settled' && ev.ok > 0) {
+      if (feedbackTimer.current) clearTimeout(feedbackTimer.current)
+      feedbackTimer.current = setTimeout(
+        () => setTransferFeedback((s) => transferFeedbackReduce(s, { type: 'tick', now: Date.now() })),
+        successHoldMs + 50,
+      )
+    }
+    // 入队/完成都立刻拉一次真实队列，胶囊尽快切到真实进度。
+    void loadTransfers()
+  }, [])
+
   const loadSyncJobCount = useCallback(async () => {
     try {
       const n = (await api.listSyncJobs()).length
@@ -940,11 +979,16 @@ export default function App() {
     return () => clearInterval(t)
   }, [page, loadSyncJobCount])
 
-  // Poll the transfer queue while the app is open.
+  // Poll the transfer queue while the app is open. 有传输在跑
+  // 或乐观反馈未落定时 1 秒一拉（小文件别等 5 秒才在胶囊
+  // 上出现/完成），空闲 5 秒。
+  const transfersActive =
+    transferFeedback.pending > 0 ||
+    transfers.some((t) => t.status === 'running' || t.status === 'queued')
   useEffect(() => {
-    const t = setInterval(() => void loadTransfers(), 5000)
+    const t = setInterval(() => void loadTransfers(), transfersActive ? 1000 : 5000)
     return () => clearInterval(t)
-  }, [loadTransfers])
+  }, [loadTransfers, transfersActive])
 
   // Refresh quotas every 5 minutes (and on manual refresh from the
   // browse header, plus once when the mounts poll finishes loading
@@ -1472,6 +1516,7 @@ export default function App() {
                     onSwitchMount={selectMount}
                     onMountsChanged={() => void loadMounts()}
                     onReauth={openReauth}
+                    onUploadFeedback={onUploadFeedback}
                     reauthNonce={reauthRefresh?.mountId === browseMount.id ? reauthRefresh.nonce : 0}
                   />
                 ) : null}
@@ -1582,7 +1627,7 @@ export default function App() {
         </main>
       </div>
 
-      <TransferDock transfers={transfers} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} onGoToSyncJobs={() => navigate('sync')} openNonce={transferOpenNonce} />
+      <TransferDock transfers={transfers} feedback={transferFeedback} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} onGoToSyncJobs={() => navigate('sync')} openNonce={transferOpenNonce} />
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
 

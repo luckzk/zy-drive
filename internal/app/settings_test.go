@@ -44,6 +44,10 @@ func TestSettingsRoundTripAcrossRestart(t *testing.T) {
 		// Gallery thumb cache (v0.73.27): non-default, so the
 		// round-trip covers the new key too.
 		GalleryThumbCacheLimitMB: 256,
+		// Mount content cache (2026-12-29): non-default,
+		// so the round-trip covers the fp.content_* keys.
+		ContentPrefetchEnabled: false, ContentPrefetchThresholdKB: 512,
+		ContentCacheLimitMB: 2048,
 		// Delete safety (v0.20.0): non-default values, so the
 		// round-trip covers the new keys too.
 		SyncDeleteDefault:        true,

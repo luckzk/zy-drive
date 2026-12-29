@@ -64,21 +64,59 @@ func (s *Service) Stat(ctx context.Context, mountID, ref string) (domain.Node, e
 	return p.Stat(ctx, ref)
 }
 
+// DownloadTiming is the per-segment latency of one
+// Download, for [fp-fetch] diagnosis: small files are all
+// latency, and the segments say whose — Stat (metadata
+// round-trip), Open (download-address fetch + connect +
+// response headers), FirstByte (open → first body byte).
+type DownloadTiming struct {
+	Stat      time.Duration
+	Open      time.Duration
+	FirstByte time.Duration // from Download start; 0 = no byte read
+	Total     time.Duration
+}
+
 // Download streams ref into w, reporting progress. The
 // caller owns w (staging file); bytes never pass through
 // the extension process (architecture §2.3).
-func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer, progress func(done, total int64)) (domain.Node, error) {
+//
+// Stat and OpenRead run in parallel: serially they were two
+// cloud round-trips before the first byte (OneDrive: Graph
+// item + downloadUrl item + content GET; Drive: getFile
+// twice over), which is the whole wait for a small file
+// (2026-12-29 user report). The node is only needed at the
+// end (base version/hash, empty-body guard), so bytes flow
+// while Stat is still in flight. A Stat failure still fails
+// the download — the caller discards the staging file —
+// exactly as the serial version behaved.
+func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer, progress func(done, total int64)) (node domain.Node, timing DownloadTiming, err error) {
+	started := time.Now()
+	defer func() { timing.Total = time.Since(started) }()
 	p, err := s.provider(mountID)
 	if err != nil {
-		return domain.Node{}, err
+		return domain.Node{}, timing, err
 	}
-	node, err := p.Stat(ctx, ref)
-	if err != nil {
-		return domain.Node{}, err
+	type statResult struct {
+		node domain.Node
+		err  error
+		dur  time.Duration
 	}
+	statCh := make(chan statResult, 1)
+	go func() {
+		t0 := time.Now()
+		node, err := p.Stat(ctx, ref)
+		statCh <- statResult{node, err, time.Since(t0)}
+	}()
+	openStart := time.Now()
 	rc, err := p.OpenRead(ctx, ref)
+	timing.Open = time.Since(openStart)
 	if err != nil {
-		return domain.Node{}, err
+		// Drain Stat so its goroutine never outlives the call
+		// writing into a channel nobody reads (buffered, but
+		// the timing is worth logging on failure too).
+		sr := <-statCh
+		timing.Stat = sr.dur
+		return domain.Node{}, timing, err
 	}
 	defer func() { _ = rc.Close() }()
 	var r io.Reader = rc
@@ -86,15 +124,24 @@ func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer
 		r = s.Limiter(r)
 	}
 	var done int64
+	statDone := false
 	buf := make([]byte, 256*1024)
 	for {
 		n, rerr := r.Read(buf)
 		if n > 0 {
+			if timing.FirstByte == 0 {
+				timing.FirstByte = time.Since(started)
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return node, werr
+				sr := <-statCh
+				timing.Stat = sr.dur
+				return sr.node, timing, werr
 			}
 			done += int64(n)
 			if progress != nil {
+				// Total is 0 until Stat lands; the caller's
+				// task row already carries the enumerated
+				// size, so progress stays honest.
 				progress(done, node.Size)
 			}
 		}
@@ -102,10 +149,32 @@ func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer
 			break
 		}
 		if rerr != nil {
-			return node, rerr
+			sr := <-statCh
+			timing.Stat = sr.dur
+			return sr.node, timing, rerr
+		}
+		if !statDone {
+			select {
+			case sr := <-statCh:
+				statDone = true
+				timing.Stat = sr.dur
+				if sr.err != nil {
+					return domain.Node{}, timing, sr.err
+				}
+				node = sr.node
+			default:
+			}
 		}
 	}
-	return node, nil
+	if !statDone {
+		sr := <-statCh
+		timing.Stat = sr.dur
+		if sr.err != nil {
+			return domain.Node{}, timing, sr.err
+		}
+		node = sr.node
+	}
+	return node, timing, nil
 }
 
 // UploadOpts carries the conflict-rule inputs captured at
@@ -512,8 +581,9 @@ func (s *Service) Delete(ctx context.Context, mountID, ref string) error {
 	return p.Delete(ctx, ref)
 }
 
-// HashFile computes a trusted content hash: sha1/md5 (the
-// kinds OneDrive/Google Drive report) and Dropbox's
+// HashFile computes a trusted content hash: sha1/md5/sha256
+// (the kinds OneDrive/Google Drive/Box/天翼/Drime report)
+// and Dropbox's
 // content_hash (sha256 of the concatenated per-4MiB-block
 // sha256 digests). Other kinds return an error so callers
 // skip hash logic instead of comparing incomparable values.
@@ -527,6 +597,8 @@ func HashFile(localPath, kind string) (string, error) {
 		h = sha1.New()
 	case "md5":
 		h = md5.New()
+	case "sha256":
+		h = sha256.New()
 	default:
 		return "", fmt.Errorf("fileops: unsupported hash kind %q", kind)
 	}

@@ -1524,3 +1524,15 @@ func (s *DesktopService) GalleryThumbCacheInfo() (*GalleryThumbCacheInfo, error)
 func (s *DesktopService) ClearGalleryThumbCache() (*GalleryThumbCacheInfo, error) {
 	return s.app.ClearGalleryThumbCache()
 }
+
+// ContentCacheInfo reports the mount content cache for
+// Settings → 缓存.
+func (s *DesktopService) ContentCacheInfo() (*ContentCacheInfo, error) {
+	return s.app.ContentCacheInfo()
+}
+
+// ClearContentCache wipes cached mount copies; cloud
+// originals are untouched.
+func (s *DesktopService) ClearContentCache() (*ContentCacheInfo, error) {
+	return s.app.ClearContentCache()
+}

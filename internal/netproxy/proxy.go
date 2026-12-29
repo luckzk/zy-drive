@@ -354,6 +354,14 @@ func proxyFuncFor(cfg Config, req *http.Request) (*url.URL, error) {
 // transport, a fixed config for TransportFor.
 func buildTransport(getCfg func() Config, forceIPv4 bool) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	// Keep cloud connections warm between small operations:
+	// the default 90s idle timeout means opening a mounted
+	// file a few minutes after the last one redoes TCP+TLS
+	// (through the proxy, when configured) before the first
+	// byte — the 「首次连接慢」 feel. 10 minutes of idle
+	// keepalive costs a few sockets per host.
+	t.IdleConnTimeout = 10 * time.Minute
+	t.MaxIdleConnsPerHost = 4
 	t.Proxy = func(req *http.Request) (*url.URL, error) { return proxyFuncFor(getCfg(), req) }
 	t.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		return dialContextFor(getCfg(), forceIPv4, nil, ctx, network, address)

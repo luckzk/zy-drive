@@ -506,6 +506,30 @@ export interface ConflictDetail {
 }
 
 /**
+ * ContentCacheDrive is one drive's cache usage. Name is
+ * the mount display name; a domain whose mount is gone
+ * reads as a removed-drive leftover instead of vanishing
+ * from the accounting.
+ */
+export interface ContentCacheDrive {
+  name: string;
+  sizeBytes: number;
+  fileCount: number;
+}
+
+/**
+ * ContentCacheInfo mirrors PreviewCacheInfo for Settings,
+ * plus the per-drive breakdown (cache is stored one
+ * directory per FP domain).
+ */
+export interface ContentCacheInfo {
+  sizeBytes: number;
+  fileCount: number;
+  limitMB: number;
+  drives?: ContentCacheDrive[];
+}
+
+/**
  * CreateVaultInput creates a vault folder under ParentPath on a
  * mount. FolderName is the (plaintext, visible on the cloud)
  * folder name and doubles as the vault's display name.
@@ -736,6 +760,13 @@ export interface FPDomainStatus {
   cachePendingDirs: number;
   cacheComplete: boolean;
   cacheWarning?: string;
+  /**
+   * Round progress (2026-12-29): uncached = this round
+   * has not acquired them yet (completion looks here
+   * only); refresh = cached but owed a re-check. Mode is
+   * push / incremental / scan; PauseReason is battery /
+   * rate_limit / backoff while acquisition is paused.
+   */
   cacheUncachedDirs: number;
   cacheRefreshDirs: number;
   cacheRound: number;
@@ -747,6 +778,23 @@ export interface FPDomainStatus {
   cachePauseReason?: string;
   cachePauseUntil?: string;
   cacheLastDoneAt?: string;
+  /**
+   * CacheFailedDirs: folders parked after bounded retries
+   * (no permission / huge) — the round completed without
+   * them and they retry after a cooldown. Reported so a
+   * "complete" cache never silently hides them.
+   */
+  cacheFailedDirs?: number;
+  /**
+   * CacheLastCalibratedAt: last full calibration/baseline
+   * completion (the weekly clock), separate from small
+   * change-driven rounds.
+   */
+  cacheLastCalibratedAt?: string;
+  /**
+   * FeedCursorOK: the delta/longpoll cursor is
+   * established (channel maintenance carrying the cache).
+   */
   feedCursorOk: boolean;
   /**
    * LocalCopiesExist is verified against the actual
@@ -2406,6 +2454,20 @@ export interface Settings {
    */
   galleryThumbCacheLimitMB: number;
   /**
+   * Mount content cache + small-file prefetch (Settings →
+   * 缓存， 2026-12-29): opening a mounted folder warms its
+   * small files into a local cache so first open is
+   * instant; materialised copies stay cached under an LRU
+   * cap. Stored as fp.content_* keys, read directly by
+   * the fpapi daemon (helper included) — see
+   * internal/fpapi/contentcache.go.
+   */
+  contentPrefetchEnabled: boolean;
+  /** 256/512/1024/2048/5120, default 1024 */
+  contentPrefetchThresholdKB: number;
+  /** 256/512/1024/2048/5120, default 1024 */
+  contentCacheLimitMB: number;
+  /**
    * GalleryShowVideos is the gallery toolbar's 展示视频
    * switch: off leaves only photos in the stream (counts
    * follow). Default on. Stored as "gallery.show_videos".
@@ -2787,6 +2849,19 @@ export interface Transfer {
    * process memory, never in this record.
    */
   gpgKeyId?: string;
+  /**
+   * Instant marks an upload that never moved bytes: the
+   * destination already held a file at the target path with
+   * the same size and a matching content hash, so the
+   * executor skipped the transfer (秒传). It completes like
+   * a normal upload, but the dock counts it separately
+   * (已上传 vs 秒传） and the daily-stats ledger never counts
+   * its bytes — nothing crossed the wire. Persisted
+   * (transfers.instant, migration v87) so the finished row
+   * keeps saying 秒传 after a restart. Cleared on Requeue:
+   * a retry re-checks and may really upload.
+   */
+  instant?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -3123,6 +3198,11 @@ export const DesktopService = {
    */
   cleanupInvalidRecents: bind<[], number>("DesktopService.CleanupInvalidRecents", () => []),
   /**
+   * ClearContentCache wipes cached mount copies; cloud
+   * originals are untouched.
+   */
+  clearContentCache: bind<[], ContentCacheInfo | null>("DesktopService.ClearContentCache", () => []),
+  /**
    * ClearFPCache drops one mount's cached directory
    * listings (metadata only, local copies stay).
    */
@@ -3150,6 +3230,11 @@ export const DesktopService = {
    * OnBeforeQuit again.
    */
   confirmExit: bind<[boolean], void>("DesktopService.ConfirmExit", (quit: boolean) => [quit]),
+  /**
+   * ContentCacheInfo reports the mount content cache for
+   * Settings → 缓存.
+   */
+  contentCacheInfo: bind<[], ContentCacheInfo | null>("DesktopService.ContentCacheInfo", () => []),
   /**
    * ControlSyncJob applies a panel control action to a running
    * sync task (v0.72.37): "pause" / "resume" / "cancel".
@@ -3527,6 +3612,8 @@ export const DesktopService = {
    * the containing directory (Infuse sidecar-subtitle lookup).
    */
   openInExternalPlayer: bind<[string, string, string, string], string>("DesktopService.OpenInExternalPlayer", (mountID: string, ref: string, dirRef: string, playerID: string) => [mountID, ref, dirRef, playerID]),
+  /** OpenLogFolder opens the app log folder (Settings → 挂载). */
+  openLogFolder: bind<[], void>("DesktopService.OpenLogFolder", () => []),
   /**
    * OpenWithApp starts the async download-to-preview-cache and
    * opens the copy with the chosen app when ready (appPath "" =
@@ -3808,8 +3895,6 @@ export const DesktopService = {
    * files are never re-done (batch-level resume, V0.9.0).
    */
   retryTransfer: bind<[string], Transfer | null>("DesktopService.RetryTransfer", (id: string) => [id]),
-  /** OpenLogFolder opens the app log folder (Settings → 挂载). */
-  openLogFolder: bind<[], void>("DesktopService.OpenLogFolder", () => []),
   /** RevealFPDomainInFinder opens the mount's Finder location. */
   revealFPDomainInFinder: bind<[string], void>("DesktopService.RevealFPDomainInFinder", (mountID: string) => [mountID]),
   /**
