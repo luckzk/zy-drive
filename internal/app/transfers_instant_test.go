@@ -294,14 +294,15 @@ func TestEnsureUploadParentSingleflight(t *testing.T) {
 	fake.mu.Lock()
 	mkdirCount := fake.mkdirs
 	fake.mu.Unlock()
-	if mkdirCount != 1 {
-		t.Fatalf("Mkdir called %d times for 6 concurrent same-parent uploads, want 1", mkdirCount)
+	// One shared chain for all six: photos + photos/2026.
+	if mkdirCount != 2 {
+		t.Fatalf("Mkdir called %d times for 6 concurrent same-parent uploads, want 2 (one shared parent chain)", mkdirCount)
 	}
 	// A later batch re-creates (nothing cached past completion).
 	a.ensureUploadParent(context.Background(), fake, "m1", "photos/2026")
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if fake.mkdirs != 2 {
-		t.Fatalf("Mkdir after completion = %d, want 2 (no stale cache)", fake.mkdirs)
+	if fake.mkdirs != 4 {
+		t.Fatalf("Mkdir after completion = %d, want 4 (chain re-created, no stale cache)", fake.mkdirs)
 	}
 }

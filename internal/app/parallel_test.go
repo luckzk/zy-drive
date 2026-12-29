@@ -58,6 +58,130 @@ func TestParallelDoCancelledStillRecords(t *testing.T) {
 	}
 }
 
+// A panicking item must not crash the process (fn runs on a
+// worker goroutine, outside the RPC recover): the panic is
+// recovered, returned in that item's slot, and the remaining
+// items still run — including on the same worker.
+func TestParallelDoPanicRecoveredPerItem(t *testing.T) {
+	done := make([]bool, 5)
+	panicErrs := parallelDo(context.Background(), 5, 1, func(i int) {
+		if i == 2 {
+			panic("boom")
+		}
+		done[i] = true
+	})
+	if len(panicErrs) != 5 {
+		t.Fatalf("panicErrs len = %d, want 5", len(panicErrs))
+	}
+	for i := range done {
+		if i == 2 {
+			if panicErrs[i] == nil {
+				t.Fatal("panicking item returned no error")
+			}
+			continue
+		}
+		if !done[i] {
+			t.Fatalf("item %d did not run after panic", i)
+		}
+		if panicErrs[i] != nil {
+			t.Fatalf("item %d panicErr = %v, want nil", i, panicErrs[i])
+		}
+	}
+}
+
+// expandProbeProvider tracks combined Stat+List concurrency
+// (and can panic on chosen refs) for the expand tests.
+type expandProbeProvider struct {
+	fakeBaseProvider
+	cur, peak   atomic.Int32
+	panicStatOn string
+	panicListOn string
+}
+
+func (p *expandProbeProvider) enter() func() {
+	c := p.cur.Add(1)
+	for {
+		peak := p.peak.Load()
+		if c <= peak || p.peak.CompareAndSwap(peak, c) {
+			break
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	return func() { p.cur.Add(-1) }
+}
+
+func (p *expandProbeProvider) Stat(_ context.Context, ref string) (domain.Node, error) {
+	defer p.enter()()
+	if ref == p.panicStatOn {
+		panic("stat boom")
+	}
+	return domain.Node{Path: ref, Ref: ref, Name: ref, IsDir: true}, nil
+}
+
+func (p *expandProbeProvider) List(_ context.Context, ref string) ([]domain.Node, error) {
+	defer p.enter()()
+	if ref == p.panicListOn {
+		panic("list boom")
+	}
+	return p.list[ref], nil
+}
+
+func expandProbeTree(p *expandProbeProvider, tops int) []string {
+	p.list = map[string][]domain.Node{}
+	var refs []string
+	for i := 0; i < tops; i++ {
+		top := fmt.Sprintf("d%d", i)
+		refs = append(refs, top)
+		p.list[top] = []domain.Node{
+			{Ref: top + "/sub", Name: "sub", IsDir: true},
+			{Ref: top + "/a.txt", Name: "a.txt"},
+		}
+		p.list[top+"/sub"] = []domain.Node{{Ref: top + "/sub/b.txt", Name: "b.txt"}}
+	}
+	return refs
+}
+
+// Stat and List share one cap: the declared expand width is
+// the real provider width, not Stat-width + List-width.
+func TestExpandBatchRefsConcurrencyCap(t *testing.T) {
+	p := &expandProbeProvider{}
+	refs := expandProbeTree(p, 8)
+	entries, skipped := (&App{}).expandBatchRefs(context.Background(), p, refs, "下载", domain.ProviderLocal, "test")
+	if len(skipped) != 0 {
+		t.Fatalf("skipped = %+v, want none", skipped)
+	}
+	if len(entries) != 16 {
+		t.Fatalf("entries = %d, want 16", len(entries))
+	}
+	if p.peak.Load() > expandBatchConcurrency {
+		t.Fatalf("peak Stat+List concurrency %d > declared %d", p.peak.Load(), expandBatchConcurrency)
+	}
+	if p.peak.Load() < 2 {
+		t.Fatalf("peak concurrency %d: not actually parallel", p.peak.Load())
+	}
+}
+
+// A panicking Stat or List skips only its own ref/folder.
+func TestExpandBatchRefsPanicSkips(t *testing.T) {
+	p := &expandProbeProvider{panicStatOn: "d1", panicListOn: "d2/sub"}
+	refs := expandProbeTree(p, 4)
+	entries, skipped := (&App{}).expandBatchRefs(context.Background(), p, refs, "下载", domain.ProviderLocal, "test")
+	// d0: 2, d1: Stat panic 0, d2: a.txt only, d3: 2.
+	if len(entries) != 5 {
+		t.Fatalf("entries = %d (%+v), want 5", len(entries), entries)
+	}
+	if len(skipped) != 2 {
+		t.Fatalf("skipped = %+v, want d1 and d2/sub", skipped)
+	}
+	paths := map[string]bool{}
+	for _, s := range skipped {
+		paths[s.Path] = true
+	}
+	if !paths["d1"] || !paths["d2/sub"] {
+		t.Fatalf("skipped paths = %v, want d1 and d2/sub", paths)
+	}
+}
+
 func TestContainedRefs(t *testing.T) {
 	refs := []string{"a", "a/b.txt", "a/b/c.txt", "ab.txt", "x"}
 	got := containedRefs(refs)

@@ -393,7 +393,7 @@ func prewarmExternal(h MountHandle, ref string, size int64) {
 	// before the player even started).
 	offsets := []int64{0, size - 1}
 	errs := make([]error, len(offsets))
-	parallelDo(ctx, len(offsets), len(offsets), func(i int) {
+	panicErrs := parallelDo(ctx, len(offsets), len(offsets), func(i int) {
 		rc, err := rr.OpenReadRange(ctx, ref, offsets[i], 1)
 		if err != nil {
 			errs[i] = err
@@ -401,6 +401,11 @@ func prewarmExternal(h MountHandle, ref string, size int64) {
 		}
 		_ = rc.Close()
 	})
+	for i, err := range panicErrs {
+		if err != nil && errs[i] == nil {
+			errs[i] = err
+		}
+	}
 	for i, err := range errs {
 		if err != nil {
 			log.Printf("[ext-play] prewarm offset=%d failed after %s: %v", offsets[i], time.Since(started).Round(time.Millisecond), err)

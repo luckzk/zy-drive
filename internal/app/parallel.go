@@ -14,6 +14,9 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"log"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 )
@@ -24,9 +27,18 @@ import (
 // record the cancellation per item — provider calls then
 // fail fast on the dead context instead of the item
 // silently vanishing.
-func parallelDo(ctx context.Context, n, limit int, fn func(i int)) {
+//
+// A panic in fn is recovered per item and returned in the
+// matching slot of the result (nil for items that did not
+// panic): fn runs on a worker goroutine, so an unrecovered
+// panic would escape the RPC layer's recover and crash the
+// whole core. Callers that collect per-item errors in
+// indexed slots MUST merge a non-nil slot into their own
+// error slot — the panicking fn may never have written it,
+// and an untouched slot otherwise reads as success.
+func parallelDo(ctx context.Context, n, limit int, fn func(i int)) []error {
 	if n <= 0 {
-		return
+		return nil
 	}
 	if limit < 1 {
 		limit = 1
@@ -34,6 +46,7 @@ func parallelDo(ctx context.Context, n, limit int, fn func(i int)) {
 	if limit > n {
 		limit = n
 	}
+	panicErrs := make([]error, n)
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < limit; w++ {
@@ -45,9 +58,18 @@ func parallelDo(ctx context.Context, n, limit int, fn func(i int)) {
 				if i >= n {
 					return
 				}
-				fn(i)
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							panicErrs[i] = fmt.Errorf("parallel item %d panicked: %v", i, r)
+							log.Printf("parallel: item %d panicked: %v\n%s", i, r, debug.Stack())
+						}
+					}()
+					fn(i)
+				}()
 			}
 		}()
 	}
 	wg.Wait()
+	return panicErrs
 }

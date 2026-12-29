@@ -18,10 +18,12 @@ export function CacheSection({
   saved,
   settingsLoading,
   galleryThumbInfo,
+  galleryThumbLoading,
   clearGalleryThumb,
   clearingGalleryThumb,
   loadGalleryThumbInfo,
   contentCacheInfo,
+  contentCacheLoading,
   clearContentCache,
   clearingContentCache,
   loadContentCacheInfo,
@@ -36,10 +38,12 @@ export function CacheSection({
   saved: Settings | null
   settingsLoading: boolean
   galleryThumbInfo: GalleryThumbCacheInfo | null
+  galleryThumbLoading: boolean
   clearGalleryThumb: () => Promise<void>
   clearingGalleryThumb: boolean
   loadGalleryThumbInfo: () => Promise<void>
   contentCacheInfo: ContentCacheInfo | null
+  contentCacheLoading: boolean
   clearContentCache: () => Promise<void>
   clearingContentCache: boolean
   loadContentCacheInfo: () => Promise<void>
@@ -99,9 +103,11 @@ export function CacheSection({
         <Row
           title="画廊缩略图缓存占用"
           desc={
-            galleryThumbInfo
-              ? `${formatSize(galleryThumbInfo.sizeBytes)}（${galleryThumbInfo.fileCount} 张），上限 ${galleryThumbInfo.limitMB >= 1024 ? `${galleryThumbInfo.limitMB / 1024} GB` : `${galleryThumbInfo.limitMB} MB`}。各网盘的缩略图（原生接口拿到的和本机生成的）都缓存在系统缓存目录里，系统可能清理它，删了打开画廊会自动重新生成，不丢云端数据。`
-              : '画廊缩略图缓存信息暂不可用（后端没返回）。'
+            galleryThumbLoading && !galleryThumbInfo
+              ? '正在读取缓存大小…'
+              : galleryThumbInfo
+                ? `${formatSize(galleryThumbInfo.sizeBytes)}（${galleryThumbInfo.fileCount} 张），上限 ${galleryThumbInfo.limitMB >= 1024 ? `${galleryThumbInfo.limitMB / 1024} GB` : `${galleryThumbInfo.limitMB} MB`}。各网盘的缩略图（原生接口拿到的和本机生成的）都缓存在系统缓存目录里，系统可能清理它，删了打开画廊会自动重新生成，不丢云端数据。`
+                : '画廊缩略图缓存信息暂不可用（后端没返回）。'
           }
         />
         {galleryThumbInfo?.sources?.map((src) => (
@@ -136,18 +142,24 @@ export function CacheSection({
         <Row
           title="挂载内容缓存占用"
           desc={
-            contentCacheInfo
-              ? `${formatSize(contentCacheInfo.sizeBytes)}（${contentCacheInfo.fileCount} 个文件），上限 ${contentCacheInfo.limitMB >= 1024 ? `${contentCacheInfo.limitMB / 1024} GB` : `${contentCacheInfo.limitMB} MB`}。Finder 挂载里打开过、或预取过的小文件副本缓存在本机，再次打开直接用本地副本；云端文件改了缓存会自动失效，不会打开旧版本。保险库内容不进这个缓存。`
-              : '挂载内容缓存信息暂不可用（后端没返回）。'
+            contentCacheLoading && !contentCacheInfo
+              ? '正在读取缓存大小…'
+              : contentCacheInfo
+                ? `${formatSize(contentCacheInfo.sizeBytes)}（${contentCacheInfo.fileCount} 个文件），上限 ${contentCacheInfo.limitMB >= 1024 ? `${contentCacheInfo.limitMB / 1024} GB` : `${contentCacheInfo.limitMB} MB`}。Finder 挂载里打开过、或预取过的小文件副本缓存在本机，再次打开直接用本地副本；云端文件改了缓存会自动失效，不会打开旧版本。保险库内容不进这个缓存。`
+                : '挂载内容缓存信息暂不可用（后端没返回）。'
           }
         />
-        {contentCacheInfo?.drives?.map((d) => (
-          <Row
-            key={d.name}
-            title={`挂载缓存 · ${d.name}`}
-            desc={`${formatSize(d.sizeBytes)}（${d.fileCount} 个文件）`}
-          />
-        ))}
+        {contentCacheInfo?.drives?.map((d, i, all) => {
+          const dup = all.filter((x) => x.name === d.name).length > 1
+          const nth = all.slice(0, i + 1).filter((x) => x.name === d.name).length
+          return (
+            <Row
+              key={`${d.name}#${i}`}
+              title={`挂载缓存 · ${d.name}${dup ? `（第 ${nth} 个同名盘）` : ''}`}
+              desc={`${formatSize(d.sizeBytes)}（${d.fileCount} 个文件）`}
+            />
+          )
+        })}
         <Row
           title="打开挂载文件夹时预取小文件"
           desc="在 Finder 里打开一个挂载文件夹时，后台把里面的小文件先下载到本地缓存，点开即是本地副本。只预取你打开的那个文件夹（单文件夹最多 32 MB / 200 个文件），不整盘下载；用电池时暂停，你正在下载文件时它让路。"

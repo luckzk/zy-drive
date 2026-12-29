@@ -76,6 +76,15 @@ type DownloadTiming struct {
 	Total     time.Duration
 }
 
+// ErrVersionMismatch reports that the downloaded bytes
+// could not be proven to be the same version as the Stat
+// node returned alongside them (the cloud copy changed
+// while Stat and OpenRead raced), even after one
+// re-download. Callers must discard the staging file and
+// must not record the node's version/hash as the
+// materialisation base for those bytes.
+var ErrVersionMismatch = errors.New("fileops: 文件在下载期间被云端修改，下载到的内容与版本信息对不上，请重试")
+
 // Download streams ref into w, reporting progress. The
 // caller owns w (staging file); bytes never pass through
 // the extension process (architecture §2.3).
@@ -89,6 +98,21 @@ type DownloadTiming struct {
 // while Stat is still in flight. A Stat failure still fails
 // the download — the caller discards the staging file —
 // exactly as the serial version behaved.
+//
+// Parallel Stat/OpenRead can straddle a cloud edit: Stat
+// names version N+1 while OpenRead still serves version N
+// (or the reverse). Recording N+1 as the base for N's bytes
+// would serve the stale copy from the content cache under
+// the new fingerprint and let a later save hash-skip /
+// conditional-write against a version the user never saw.
+// So the bytes are verified against the node before
+// success: by content hash when the provider reports a
+// verifiable one, otherwise by a second Stat bracketing
+// the read (any comparable field that moved means the read
+// may have straddled the edit). A mismatch discards the
+// bytes and re-downloads once; a second mismatch fails
+// with ErrVersionMismatch instead of handing back
+// unverified bytes with a fingerprint.
 func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer, progress func(done, total int64)) (node domain.Node, timing DownloadTiming, err error) {
 	started := time.Now()
 	defer func() { timing.Total = time.Since(started) }()
@@ -96,6 +120,30 @@ func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer
 	if err != nil {
 		return domain.Node{}, timing, err
 	}
+	for attempt := 0; ; attempt++ {
+		var done int64
+		node, done, err = s.downloadOnce(ctx, p, ref, w, progress, started, &timing)
+		if err != nil {
+			return node, timing, err
+		}
+		mismatch, verr := verifyDownloaded(ctx, p, ref, w, node, done)
+		if verr != nil {
+			return domain.Node{}, timing, verr
+		}
+		if !mismatch {
+			return node, timing, nil
+		}
+		if attempt >= 1 || !resetDownloadWriter(w) {
+			return domain.Node{}, timing, ErrVersionMismatch
+		}
+		// Bytes discarded; progress restarts from zero on
+		// the re-download, which the caller's task row
+		// reflects honestly.
+	}
+}
+
+// downloadOnce is one parallel Stat+OpenRead pass.
+func (s *Service) downloadOnce(ctx context.Context, p storage.Provider, ref string, w io.Writer, progress func(done, total int64), started time.Time, timing *DownloadTiming) (node domain.Node, done int64, err error) {
 	type statResult struct {
 		node domain.Node
 		err  error
@@ -104,27 +152,37 @@ func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer
 	statCh := make(chan statResult, 1)
 	go func() {
 		t0 := time.Now()
-		node, err := p.Stat(ctx, ref)
-		statCh <- statResult{node, err, time.Since(t0)}
+		n, serr := p.Stat(ctx, ref)
+		statCh <- statResult{n, serr, time.Since(t0)}
 	}()
+	statDone := false
+	// drainStat collects the Stat verdict exactly once;
+	// error paths after it already landed must not block
+	// waiting for a second result that never comes.
+	drainStat := func() statResult {
+		if statDone {
+			return statResult{node: node, dur: timing.Stat}
+		}
+		sr := <-statCh
+		statDone = true
+		timing.Stat = sr.dur
+		if sr.err == nil {
+			node = sr.node
+		}
+		return sr
+	}
 	openStart := time.Now()
 	rc, err := p.OpenRead(ctx, ref)
 	timing.Open = time.Since(openStart)
 	if err != nil {
-		// Drain Stat so its goroutine never outlives the call
-		// writing into a channel nobody reads (buffered, but
-		// the timing is worth logging on failure too).
-		sr := <-statCh
-		timing.Stat = sr.dur
-		return domain.Node{}, timing, err
+		drainStat()
+		return domain.Node{}, 0, err
 	}
 	defer func() { _ = rc.Close() }()
 	var r io.Reader = rc
 	if s.Limiter != nil {
 		r = s.Limiter(r)
 	}
-	var done int64
-	statDone := false
 	buf := make([]byte, 256*1024)
 	for {
 		n, rerr := r.Read(buf)
@@ -133,9 +191,8 @@ func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer
 				timing.FirstByte = time.Since(started)
 			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				sr := <-statCh
-				timing.Stat = sr.dur
-				return sr.node, timing, werr
+				drainStat()
+				return node, done, werr
 			}
 			done += int64(n)
 			if progress != nil {
@@ -149,9 +206,8 @@ func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer
 			break
 		}
 		if rerr != nil {
-			sr := <-statCh
-			timing.Stat = sr.dur
-			return sr.node, timing, rerr
+			drainStat()
+			return node, done, rerr
 		}
 		if !statDone {
 			select {
@@ -159,22 +215,128 @@ func (s *Service) Download(ctx context.Context, mountID, ref string, w io.Writer
 				statDone = true
 				timing.Stat = sr.dur
 				if sr.err != nil {
-					return domain.Node{}, timing, sr.err
+					return domain.Node{}, done, sr.err
 				}
 				node = sr.node
 			default:
 			}
 		}
 	}
-	if !statDone {
-		sr := <-statCh
-		timing.Stat = sr.dur
-		if sr.err != nil {
-			return domain.Node{}, timing, sr.err
-		}
-		node = sr.node
+	if sr := drainStat(); sr.err != nil {
+		return domain.Node{}, done, sr.err
 	}
-	return node, timing, nil
+	return node, done, nil
+}
+
+// resetDownloadWriter truncates w for a re-download.
+// Staging files (*os.File) and bytes.Buffer qualify; a
+// writer that cannot be reset makes a mismatch fatal
+// rather than appending the second copy to the first.
+func resetDownloadWriter(w io.Writer) bool {
+	if tw, ok := w.(interface {
+		Truncate(int64) error
+		Seek(int64, int) (int64, error)
+	}); ok {
+		if err := tw.Truncate(0); err != nil {
+			return false
+		}
+		_, err := tw.Seek(0, io.SeekStart)
+		return err == nil
+	}
+	if rw, ok := w.(interface{ Reset() }); ok {
+		rw.Reset()
+		return true
+	}
+	return false
+}
+
+// verifyDownloaded proves the bytes in w are node's
+// version. mismatch=true means they provably are not (or
+// may not be); a non-nil error means verification itself
+// failed and the bytes are unverified either way.
+func verifyDownloaded(ctx context.Context, p storage.Provider, ref string, w io.Writer, node domain.Node, done int64) (mismatch bool, err error) {
+	native := strings.HasPrefix(node.Mime, "application/vnd.google-apps.") &&
+		node.Mime != "application/vnd.google-apps.folder"
+	if !native && node.Size > 0 && done != node.Size {
+		// Truncated body or a version change mid-read:
+		// either way the bytes are not node's version.
+		// (Native exports legitimately differ in size.)
+		return true, nil
+	}
+	if !native {
+		if kind, ok := verifiableHashKind(node.Hash, node.HashKind); ok {
+			if sum, herr := hashDownloaded(w, done, kind); herr == nil {
+				return !strings.EqualFold(sum, node.Hash), nil
+			}
+			// Writer cannot be read back: fall through to
+			// the bracketing Stat.
+		}
+	}
+	// No verifiable content hash (version-only providers,
+	// native exports, S3 multipart ETags): bracket the
+	// read with a second Stat. If every comparable field
+	// still agrees with the first Stat, the read did not
+	// straddle an edit those fields can see.
+	after, serr := p.Stat(ctx, ref)
+	if serr != nil {
+		return false, serr
+	}
+	if node.Version != "" && after.Version != "" && node.Version != after.Version {
+		return true, nil
+	}
+	if node.Hash != "" && after.Hash != "" && !strings.EqualFold(node.Hash, after.Hash) {
+		return true, nil
+	}
+	if !native && node.Size >= 0 && after.Size >= 0 && node.Size != after.Size {
+		return true, nil
+	}
+	if !node.ModTime.IsZero() && !after.ModTime.IsZero() &&
+		!node.ModTime.Equal(after.ModTime) {
+		return true, nil
+	}
+	return false, nil
+}
+
+// verifiableHashKind maps a provider hash to an algorithm
+// HashFile can recompute, but only when the value has the
+// exact hex shape that algorithm produces — a hash in any
+// other shape (base64, truncated, a mock's placeholder)
+// is not evidence about the bytes and must not fail an
+// otherwise good download. A single-part S3 ETag is the
+// object's MD5; multipart ETags carry a "-N" suffix and
+// are not verifiable this way.
+func verifiableHashKind(hash, kind string) (string, bool) {
+	kind = strings.ToLower(kind)
+	if kind == "etag" {
+		kind = "md5"
+	}
+	want := map[string]int{"md5": 32, "sha1": 40, "sha256": 64, "content_hash": 64}[kind]
+	if want == 0 || len(hash) != want {
+		return "", false
+	}
+	for _, c := range hash {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return "", false
+		}
+	}
+	return kind, true
+}
+
+// hashDownloaded recomputes kind over the first done bytes
+// written to w, when w can be read back (staging file via
+// ReaderAt, in-memory buffer via Bytes).
+func hashDownloaded(w io.Writer, done int64, kind string) (string, error) {
+	if ra, ok := w.(io.ReaderAt); ok {
+		return hashReader(io.NewSectionReader(ra, 0, done), kind)
+	}
+	if bw, ok := w.(interface{ Bytes() []byte }); ok {
+		b := bw.Bytes()
+		if int64(len(b)) > done {
+			b = b[:done]
+		}
+		return hashReader(strings.NewReader(string(b)), kind)
+	}
+	return "", fmt.Errorf("fileops: download writer cannot be read back for hash verification")
 }
 
 // UploadOpts carries the conflict-rule inputs captured at
@@ -210,6 +372,15 @@ type UploadResult struct {
 	Node domain.Node
 	// Skipped: content hash matched BaseHash, nothing sent.
 	Skipped bool
+	// RemoteChanged is set on a hash-skip when the remote
+	// no longer matches the base the local bytes belong
+	// to: nothing was uploaded (the local copy is
+	// unchanged, so overwriting would destroy the newer
+	// cloud version), but Node describes that newer cloud
+	// version, NOT the local bytes. Callers must not
+	// advance the materialisation base to Node or store
+	// the local bytes in a cache under Node's fingerprint.
+	RemoteChanged bool
 	// ConflictCopy: the remote had changed; the local version
 	// was uploaded under a conflict-copy name instead of
 	// overwriting. Node is the conflict copy.
@@ -265,7 +436,11 @@ func (s *Service) UploadFile(ctx context.Context, mountID, ref, localPath string
 				// conflict-copies rather than resurrecting.
 				goto upload
 			}
-			return UploadResult{Node: node, Skipped: true}, nil
+			changed := (opts.BaseVersion != "" && node.Version != "" &&
+				node.Version != opts.BaseVersion) ||
+				(node.Hash != "" && !strings.EqualFold(node.Hash, opts.BaseHash)) ||
+				(node.Size > 0 && size > 0 && node.Size != size)
+			return UploadResult{Node: node, Skipped: true, RemoteChanged: changed}, nil
 		}
 	}
 
@@ -588,8 +763,19 @@ func (s *Service) Delete(ctx context.Context, mountID, ref string) error {
 // sha256 digests). Other kinds return an error so callers
 // skip hash logic instead of comparing incomparable values.
 func HashFile(localPath, kind string) (string, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	return hashReader(f, kind)
+}
+
+// hashReader is HashFile over an already-open stream
+// (download verification reads the staging file back).
+func hashReader(r io.Reader, kind string) (string, error) {
 	if strings.EqualFold(kind, "content_hash") {
-		return dropboxContentHash(localPath)
+		return dropboxContentHashReader(r)
 	}
 	var h hash.Hash
 	switch strings.ToLower(kind) {
@@ -602,12 +788,7 @@ func HashFile(localPath, kind string) (string, error) {
 	default:
 		return "", fmt.Errorf("fileops: unsupported hash kind %q", kind)
 	}
-	f, err := os.Open(localPath)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -695,16 +876,7 @@ func ValidatePathLen(caps domain.Caps, displayPath string) error {
 	return nil
 }
 
-// dropboxContentHash is Dropbox's documented content_hash:
-// split into 4 MiB blocks, sha256 each block, sha256 the
-// concatenated binary digests, hex-encode. Empty file =
-// sha256 of empty input.
-func dropboxContentHash(localPath string) (string, error) {
-	f, err := os.Open(localPath)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
+func dropboxContentHashReader(f io.Reader) (string, error) {
 	outer := sha256.New()
 	buf := make([]byte, 4<<20)
 	for {

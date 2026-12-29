@@ -49,7 +49,11 @@ import {
   type CachedListing,
 } from '../lib/firstScreenCache'
 import UploadTargetDialog from './UploadTargetDialog'
-import type { TransferFeedbackEvent } from '../lib/transferFeedback'
+import {
+  isTransferFailure,
+  isTransferTerminal,
+  type TransferFeedbackEvent,
+} from '../lib/transferFeedback'
 import GPGDecryptDialog from './GPGDecryptDialog'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { IconUpload } from './icons'
@@ -1135,7 +1139,10 @@ export default function FileBrowser({
         return
       }
       const mine = all.filter((t) => ids.has(t.id))
-      const terminal = mine.filter((t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')
+      // interrupted 也是终态：漏认会让移动收尾轮询卡满 30
+      // 分钟，且中断的文件在 failedRefs 里（非 completed），
+      // 它所在的文件夹不会被误删。
+      const terminal = mine.filter((t) => isTransferTerminal(t.status))
       const missing = [...ids].filter((id) => !mine.some((t) => t.id === id))
       if (terminal.length + missing.length < ids.size) {
         if (Date.now() - started > 30 * 60 * 1000) {
@@ -1779,20 +1786,27 @@ export default function FileBrowser({
           return
         }
         const mine = all.filter((t) => ids.has(t.id))
-        const terminal = mine.filter(
-          (t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled',
-        )
-        const failed = mine.filter((t) => t.status === 'failed')
+        // interrupted 认终态并计失败：漏认时已中断的文件被
+        // 当还在传，胶囊假报「正在上传」直到 30 分钟超时。
+        const terminal = mine.filter((t) => isTransferTerminal(t.status))
+        const failed = mine.filter((t) => isTransferFailure(t.status))
         if (mine.length > 0 && terminal.length >= mine.length) {
           const completed = mine.filter((t) => t.status === 'completed')
           // 秒传（目标已有相同文件）与真上传分开计数，
-          // 失败也进完成汇总，胶囊三者分开报。
+          // 失败（含中断）也进完成汇总，胶囊三者分开报。
           const instant = completed.filter((t) => t.instant).length
           settled(completed.length, instant, failed.length)
           if (failed.length > 0) {
+            const interrupted = failed.filter((t) => t.status === 'interrupted').length
+            const msg =
+              interrupted === failed.length
+                ? `${interrupted} 个文件上传被中断（还没传完），可以只重试这些文件。`
+                : interrupted > 0
+                  ? `${failed.length} 个文件上传失败（其中 ${interrupted} 个被中断、还没传完），可以只重试失败的文件。`
+                  : `${failed.length} 个文件上传失败，可以只重试失败的文件。`
             setFailedPaths(failed.map((t) => t.srcRef))
-            setUploadError(`${failed.length} 个文件上传失败，可以只重试失败的文件。`)
-            onToast?.(`${failed.length} 个文件上传失败，可以只重试失败的文件。`, 'error')
+            setUploadError(msg)
+            onToast?.(msg, 'error')
           }
           void load(true)
           return

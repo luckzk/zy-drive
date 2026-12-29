@@ -619,6 +619,15 @@ func (s *Server) ensureItem(dom *cache.FPDomain, node domain.Node, parentID, par
 			(existing.Size > 0 && it.Size > 0 && existing.Size != it.Size) {
 			s.dropContentCacheEntry(dom.DomainID, existing.ItemID)
 		}
+		// A listing that finds the item at a new ref/parent
+		// may have found it moved into a vault: drop any
+		// plaintext copy now instead of at next hit. (Only
+		// on a move — checking every enumerated item would
+		// put a vault-list query on the listing path.)
+		if !it.IsDir && (existing.Ref != it.Ref || existing.ParentID != parentID) &&
+			s.vaultExcluded(dom, it) {
+			s.dropContentCacheEntry(dom.DomainID, existing.ItemID)
+		}
 	} else {
 		it.ItemID = newID()
 	}
@@ -1315,13 +1324,14 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 	// staging as the task's .done. The copy runs in the
 	// task goroutine so a large cached file does not block
 	// the HTTP reply; small files are done by first poll.
-	if binPath, meta, ok := s.contentCacheLookup(rc.domain, it); ok {
+	if src, meta, ok := s.contentCacheLookupOpen(rc.domain, it); ok {
 		task := &cache.FPStagingTask{
 			TaskID: newID(), DomainID: rc.domain.DomainID, ItemID: it.ItemID,
 			Direction: "download", BytesTotal: meta.Bytes, IdempotencyKey: idem,
 		}
 		task.StagingPath = filepath.Join("staging", rc.domain.DomainID, task.TaskID+".done")
 		if err := s.deps.DB.InsertFPStagingTask(task); err != nil {
+			_ = src.Close()
 			return errInternal
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1329,7 +1339,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 		log.Printf("[fp-fetch] mount=%q kind=%s size=%d task=%s result=cache-hit bytes=%d",
 			rc.mount.DisplayName, rc.mount.Provider, it.Size,
 			shortTaskID(task.TaskID), meta.Bytes)
-		go s.runCacheHitDownload(ctx, rc, it, task, binPath, meta)
+		go s.runCacheHitDownload(ctx, rc, it, task, src, meta)
 		s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: meta.Bytes})
 		return nil
 	}
@@ -1373,30 +1383,50 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, rc *requ
 // as the download task's .done and stamps the item row
 // exactly like a network materialisation (base version =
 // the cached fingerprint, which lookup just proved equals
-// the current cloud version).
-func (s *Server) runCacheHitDownload(ctx context.Context, rc *requestCtx, it *cache.FPItem, task *cache.FPStagingTask, binPath string, meta *contentMeta) {
+// the current cloud version). src was opened under the
+// entry lock at lookup time, so the bytes copied are the
+// bytes the fingerprint describes even if a store / drop
+// lands during the copy. If the row moved to another
+// version in the meantime, the copy is refused (retry
+// re-downloads the new version) rather than materialising
+// a version the row no longer names.
+func (s *Server) runCacheHitDownload(ctx context.Context, rc *requestCtx, it *cache.FPItem, task *cache.FPStagingTask, src *os.File, meta *contentMeta) {
 	defer s.tasks.Delete(task.TaskID)
+	defer func() { _ = src.Close() }()
+	stillCurrent := func() (*cache.FPItem, bool) {
+		fresh, err := s.deps.DB.FPItemByID(rc.domain.DomainID, it.ItemID)
+		if err != nil || fresh == nil || fresh.Deleted {
+			return nil, false
+		}
+		return fresh, meta.fingerprintMatches(fresh) &&
+			!s.vaultExcluded(rc.domain, fresh)
+	}
+	if _, ok := stillCurrent(); !ok {
+		s.dropContentCacheEntry(rc.domain.DomainID, it.ItemID)
+		s.failTask(task, &apiError{"internal", 500, "本地缓存已失效，请重试", true, 0})
+		return
+	}
 	dir := filepath.Join(s.deps.StagingRoot, "staging", rc.domain.DomainID)
 	_ = os.MkdirAll(dir, 0o700)
 	partPath := filepath.Join(dir, task.TaskID+".part")
 	donePath := filepath.Join(dir, task.TaskID+".done")
-	src, err := os.Open(binPath)
-	if err != nil {
-		s.failTask(task, &apiError{"internal", 500, "本地缓存已失效，请重试", true, 0})
-		return
-	}
 	dst, err := os.OpenFile(partPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		_ = src.Close()
 		s.failTask(task, errInternal)
 		return
 	}
 	_, copyErr := io.Copy(dst, src)
-	_ = src.Close()
 	_ = dst.Close()
 	if copyErr != nil || ctx.Err() != nil {
 		_ = os.Remove(partPath)
 		s.failTask(task, &apiError{"internal", 500, "本地缓存读取失败，请重试", true, 0})
+		return
+	}
+	fresh, ok := stillCurrent()
+	if !ok {
+		_ = os.Remove(partPath)
+		s.dropContentCacheEntry(rc.domain.DomainID, it.ItemID)
+		s.failTask(task, &apiError{"internal", 500, "本地缓存已失效，请重试", true, 0})
 		return
 	}
 	if err := os.Rename(partPath, donePath); err != nil {
@@ -1406,11 +1436,11 @@ func (s *Server) runCacheHitDownload(ctx context.Context, rc *requestCtx, it *ca
 	}
 	// LRU touch: this entry was just used.
 	now := time.Now()
-	_ = os.Chtimes(binPath, now, now)
-	it.BaseVersion = meta.Version
-	it.BaseHash = meta.Hash
-	it.KnownScope = "materialized"
-	_ = s.deps.DB.UpsertFPItem(it)
+	_ = os.Chtimes(src.Name(), now, now)
+	fresh.BaseVersion = meta.Version
+	fresh.BaseHash = meta.Hash
+	fresh.KnownScope = "materialized"
+	_ = s.deps.DB.UpsertFPItem(fresh)
 	task.BytesDone, task.BytesTotal = meta.Bytes, meta.Bytes
 	task.State = "done"
 	_ = s.deps.DB.UpdateFPStagingTask(task)
@@ -1428,6 +1458,12 @@ func shortTaskID(id string) string {
 func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPItem, task *cache.FPStagingTask) {
 	defer s.tasks.Delete(task.TaskID)
 	started := time.Now()
+	// Invalidation generation + row fingerprint at start:
+	// a change landing mid-download must not be overwritten
+	// by this materialisation or resurrected into the
+	// content cache (contentcache.go).
+	gen := s.contentGeneration(rc.domain.DomainID, it.ItemID)
+	enumerated := *it
 	ctx, watch, stop := watchStall(ctx, fpFetchStallAfter)
 	defer stop()
 	dir := filepath.Join(s.deps.StagingRoot, "staging", rc.domain.DomainID)
@@ -1508,15 +1544,33 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 	}
 	// Materialisation point: base_version/base_hash update
 	// here (plan §3.2), known_scope becomes materialized.
-	it.BaseVersion = node.Version
-	it.BaseHash = node.Hash
-	it.Version = node.Version
-	it.Hash, it.HashKind = node.Hash, node.HashKind
-	if node.Size >= 0 {
-		it.Size = node.Size
+	// fileops.Download proved the bytes are node's
+	// version, so the base is node's fingerprint. But if
+	// the row moved to a newer version while downloading
+	// (change feed), its current-version fields stay —
+	// regressing them to node would make these older bytes
+	// look current and serve them from cache next open.
+	row := it
+	if fresh, ferr := s.deps.DB.FPItemByID(rc.domain.DomainID, it.ItemID); ferr == nil && fresh != nil {
+		row = fresh
 	}
-	it.KnownScope = "materialized"
-	_ = s.deps.DB.UpsertFPItem(it)
+	rowMoved := itemFingerprintMoved(&enumerated, row) &&
+		fingerprintConflicts(row, node)
+	row.BaseVersion = node.Version
+	row.BaseHash = node.Hash
+	if !rowMoved {
+		row.Version = node.Version
+		row.Hash, row.HashKind = node.Hash, node.HashKind
+		if node.Size >= 0 {
+			row.Size = node.Size
+		}
+		if !node.ModTime.IsZero() {
+			row.ModTime = node.ModTime.UTC().Format(time.RFC3339)
+		}
+	}
+	row.KnownScope = "materialized"
+	_ = s.deps.DB.UpsertFPItem(row)
+	it = row
 	if st, err := os.Stat(donePath); err == nil {
 		task.BytesDone, task.BytesTotal = st.Size(), st.Size()
 	}
@@ -1527,9 +1581,9 @@ func (s *Server) runDownload(ctx context.Context, rc *requestCtx, it *cache.FPIt
 	// large ones copy in the background (the .done file
 	// lives at least until the ack-delayed delete).
 	if task.BytesDone <= contentStoreSyncMaxBytes {
-		s.storeContentCopy(rc.domain, it, node, donePath)
+		s.storeContentCopyGen(rc.domain, it, node, donePath, gen, true)
 	} else {
-		go s.storeContentCopy(rc.domain, it, node, donePath)
+		go s.storeContentCopyGen(rc.domain, it, node, donePath, gen, true)
 	}
 	// Segment timing (stat/open/firstByte): small files are
 	// all latency — this line says whether the wait was the
@@ -1786,6 +1840,11 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 			opts.PreserveModTime = t
 		}
 	}
+	var gen uint64
+	genCheck := it != nil
+	if it != nil {
+		gen = s.contentGeneration(rc.domain.DomainID, it.ItemID)
+	}
 	res, err := s.ops.UploadFile(ctx, rc.domain.MountID, ref, abs, body.Size, opts)
 	if err != nil {
 		aerr := mapProviderError(err, rc.mount.DisplayName)
@@ -1845,6 +1904,25 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 		// stands. ensureItem would resurrect the row (and
 		// Finder would show the deleted file again).
 		task.ItemID = it.ItemID
+	} else if res.Skipped && res.RemoteChanged && it != nil {
+		// Hash-skip against a cloud version that moved on:
+		// the local bytes are the OLD version and nothing
+		// was uploaded. The row's current-version fields
+		// follow the cloud, but the base stays where the
+		// local copy belongs — advancing it to node (the
+		// old ensureItem path) would let the next save
+		// overwrite the newer cloud version with these old
+		// bytes, and storing them under node's fingerprint
+		// would serve them as current from the cache.
+		it.Size, it.Hash, it.HashKind = node.Size, node.Hash, node.HashKind
+		it.Version = node.Version
+		if !node.ModTime.IsZero() {
+			it.ModTime = node.ModTime.UTC().Format(time.RFC3339)
+		}
+		it.Deleted = false
+		_ = s.deps.DB.UpsertFPItem(it)
+		task.ItemID = it.ItemID
+		s.dropContentCacheEntry(rc.domain.DomainID, it.ItemID)
 	} else if stored, err := s.ensureItem(rc.domain, node, parentID, parentRef); err == nil {
 		stored.BaseVersion = node.Version
 		stored.BaseHash = node.Hash
@@ -1859,10 +1937,15 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 	// the user's editable materialised copy. Large saves
 	// skip the synchronous copy rather than delay the
 	// completion Finder waits on.
+	// A hash-skip whose remote moved on stores nothing:
+	// the staged bytes are the old version, node is the
+	// new one (see above). Every other path's bytes are
+	// node's version — uploaded just now, or hash-proven
+	// identical to it.
 	if task.ItemID != "" && body.Size <= contentStoreSyncMaxBytes &&
-		(!res.Skipped || !tombstoned) {
+		!res.RemoteChanged && (!res.Skipped || !tombstoned) {
 		if stored, err := s.deps.DB.FPItemByID(rc.domain.DomainID, task.ItemID); err == nil && stored != nil {
-			s.storeContentCopy(rc.domain, stored, node, abs)
+			s.storeContentCopyGen(rc.domain, stored, node, abs, gen, genCheck && stored.ItemID == it.ItemID)
 		}
 	}
 	task.State = "done"
@@ -1999,6 +2082,11 @@ func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *htt
 	if fresh, ferr := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID); ferr == nil && fresh != nil && !fresh.Deleted {
 		it = fresh
 	}
+	// Vault membership before the move: renaming the vault
+	// folder itself (or moving a file out) makes the
+	// registered path stop matching, so the post-move
+	// check alone would miss the plaintext copies.
+	wasVault := s.vaultExcluded(rc.domain, it)
 	newName := body.NewName
 	if newName == "" {
 		newName = it.Name
@@ -2096,6 +2184,14 @@ func (s *Server) handleRename(ctx context.Context, w http.ResponseWriter, r *htt
 		}
 	}
 	_ = s.deps.DB.UpsertFPItem(it)
+	// Moved into (or out of, or renamed) a vault: plaintext
+	// copies go now, not at next hit. Otherwise keep the
+	// sidecars' refs current for desktop invalidation.
+	s.dropContentForVaultMove(rc.domain, it, wasVault)
+	if !wasVault && !s.vaultExcluded(rc.domain, it) {
+		s.refreshContentMetaRefs(rc.domain,
+			append([]*cache.FPItem{it}, s.contentDescendants(rc.domain, it)...))
+	}
 	if s.deps.Feed != nil {
 		node := domain.Node{Ref: it.Ref, StableID: it.StableID, Name: newName,
 			IsDir: it.IsDir, Size: it.Size, Hash: it.Hash, HashKind: it.HashKind,
@@ -2156,7 +2252,7 @@ func (s *Server) handleDelete(ctx context.Context, w http.ResponseWriter, r *htt
 	}
 	it.Deleted = true
 	_ = s.deps.DB.UpsertFPItem(it)
-	s.dropContentCacheEntry(rc.domain.DomainID, it.ItemID)
+	s.dropContentTree(rc.domain, it)
 	if s.deps.Feed != nil {
 		node := domain.Node{Ref: it.Ref, StableID: it.StableID, Name: it.Name,
 			Extra: map[string]string{"removed": "true"}}

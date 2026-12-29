@@ -91,7 +91,7 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 	}
 	contained := containedRefs(refs)
 	errs := make([]error, len(refs))
-	parallelDo(ctx, len(refs), batchOpConcurrency, func(i int) {
+	panicErrs := parallelDo(ctx, len(refs), batchOpConcurrency, func(i int) {
 		if _, skip := contained[i]; skip {
 			return
 		}
@@ -112,6 +112,11 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 			}
 		}
 	})
+	for i, err := range panicErrs {
+		if err != nil && errs[i] == nil {
+			errs[i] = err
+		}
+	}
 	res := newFileOpResult()
 	for i, ref := range refs {
 		root := i
@@ -124,6 +129,7 @@ func (a *App) DeleteNodes(ctx context.Context, mountID string, refs []string) (*
 			res.Done = append(res.Done, ref)
 		}
 	}
+	a.invalidateContentCache(mountID, res.Done...)
 	return res, nil
 }
 
@@ -174,6 +180,7 @@ func (a *App) RenameNode(ctx context.Context, mountID, srcRef, newName string) (
 	}
 	// v0.32.0 recents: a rename is a user touch. Best-effort:
 	// the rename itself already succeeded.
+	a.invalidateContentCache(mountID, srcRef, dst)
 	a.recordRecentForPath(ctx, mountID, dst, string(cache.RecentRename))
 	return dst, nil
 }
@@ -217,12 +224,17 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 		contained := containedRefs(refs)
 		nodes := make([]domain.Node, len(refs))
 		statErrs := make([]error, len(refs))
-		parallelDo(ctx, len(refs), batchOpConcurrency, func(i int) {
+		statPanics := parallelDo(ctx, len(refs), batchOpConcurrency, func(i int) {
 			if _, skip := contained[i]; skip {
 				return
 			}
 			nodes[i], statErrs[i] = src.Stat(ctx, refs[i])
 		})
+		for i, err := range statPanics {
+			if err != nil && statErrs[i] == nil {
+				statErrs[i] = err
+			}
+		}
 		type outcome struct {
 			failed *UploadSkipped
 		}
@@ -253,7 +265,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 			usedDst[dst] = true
 			runnable = append(runnable, i)
 		}
-		parallelDo(ctx, len(runnable), batchOpConcurrency, func(k int) {
+		renamePanics := parallelDo(ctx, len(runnable), batchOpConcurrency, func(k int) {
 			i := runnable[k]
 			ref := refs[i]
 			dst := joinRef(dstRef, nodes[i].Name)
@@ -268,6 +280,14 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 				}
 			}
 		})
+		for k, err := range renamePanics {
+			if err != nil {
+				i := runnable[k]
+				if outcomes[i].failed == nil {
+					outcomes[i].failed = &UploadSkipped{Path: refs[i], Reason: humanCloudError("移动", providerKindOf(a, srcMount), err)}
+				}
+			}
+		}
 		res := newFileOpResult()
 		for i, ref := range refs {
 			root := i
@@ -281,6 +301,7 @@ func (a *App) MoveNodes(ctx context.Context, srcMount string, refs []string, dst
 				res.Done = append(res.Done, ref)
 			}
 		}
+		a.invalidateContentCache(srcMount, append(append([]string{}, res.Done...), dstRef)...)
 		return res, nil
 	}
 	// Cross-mount: copy first, then delete only what copied.

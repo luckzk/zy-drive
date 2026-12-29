@@ -24,6 +24,25 @@ export interface TransferFeedback {
   successUntil: number
 }
 
+// 传输终态：completed/failed/cancelled/interrupted 都不会
+// 再自己动了。interrupted（进程重启/被打断后标记）必须认
+// 终态——漏了它，上传轮询会把已中断的文件当还在传，胶囊
+// 「正在上传」假报到 30 分钟超时才收。
+export function isTransferTerminal(status: string): boolean {
+  return (
+    status === 'completed' ||
+    status === 'failed' ||
+    status === 'cancelled' ||
+    status === 'interrupted'
+  )
+}
+
+// 计失败的终态：failed + interrupted。用户自己取消的
+// cancelled 不算失败（不亮红点、不进失败汇总）。
+export function isTransferFailure(status: string): boolean {
+  return status === 'failed' || status === 'interrupted'
+}
+
 export const transferFeedbackIdle: TransferFeedback = {
   pending: 0,
   successCount: 0,

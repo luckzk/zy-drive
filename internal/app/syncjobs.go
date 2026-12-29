@@ -524,6 +524,12 @@ func (a *App) runJob(ctx context.Context, job *domain.SyncJob, plan *sync.Plan, 
 	}
 	a.runningMu.Unlock()
 	run, err := runner.ExecuteWithPolicy(ctx, plan, a.DeletePolicyFor(job), src, dst, job.SrcMount, job.DstMount)
+	// Desktop sync writes may have changed either cloud side;
+	// drop mount content copies rather than serve pre-sync bytes.
+	a.invalidateContentCacheMount(job.DstMount)
+	if job.SrcMount != job.DstMount {
+		a.invalidateContentCacheMount(job.SrcMount)
+	}
 	switch {
 	case err == nil:
 		// plan is what really ran (gate-stripped copy included);

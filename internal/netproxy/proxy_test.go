@@ -362,6 +362,104 @@ func TestRequestGoesThroughSocks5(t *testing.T) {
 	}
 }
 
+// Switching the SOCKS5 proxy must not reuse a kept-alive
+// connection dialled through the previous one: the second
+// request has to handshake with the new proxy.
+func TestSocks5SwitchDoesNotReuseIdleConn(t *testing.T) {
+	restoreConfig(t)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "socks-ok")
+	}))
+	defer endpoint.Close()
+	epURL, _ := url.Parse(endpoint.URL)
+
+	stubA := newSocks5Stub(t)
+	stubA.forwardAddr = epURL.Host
+	stubB := newSocks5Stub(t)
+	stubB.forwardAddr = epURL.Host
+
+	setProxyEnv(t, "", "", "")
+	client := NewClient(10)
+	get := func() {
+		t.Helper()
+		resp, err := client.Get(nonLoopbackTarget + "/")
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(body) != "socks-ok" {
+			t.Fatalf("body = %q, want socks-ok", body)
+		}
+	}
+
+	_ = Configure(Config{Mode: ModeManual, SOCKS5: stubA.addr()})
+	get()
+	get() // keep-alive reuse through A is fine while A is current
+	if got := stubA.connectTargets(); len(got) != 1 {
+		t.Fatalf("proxy A CONNECTs = %v, want exactly 1 (second request reuses idle)", got)
+	}
+
+	_ = Configure(Config{Mode: ModeManual, SOCKS5: stubB.addr()})
+	get()
+	if got := stubB.connectTargets(); len(got) != 1 {
+		t.Fatalf("proxy B CONNECTs = %v, want 1: request after switch must dial through B", got)
+	}
+	if got := stubA.connectTargets(); len(got) != 1 {
+		t.Fatalf("proxy A CONNECTs = %v, want still 1 after switch to B", got)
+	}
+
+	// Switching back must dial through A again, not reuse B's
+	// idle connection (nor A's pre-switch one).
+	_ = Configure(Config{Mode: ModeManual, SOCKS5: stubA.addr()})
+	get()
+	if got := stubA.connectTargets(); len(got) != 2 {
+		t.Fatalf("proxy A CONNECTs = %v, want 2 after switching back", got)
+	}
+	if got := stubB.connectTargets(); len(got) != 1 {
+		t.Fatalf("proxy B CONNECTs = %v, want still 1", got)
+	}
+}
+
+// A system SOCKS5-only proxy must be handshaken exactly once:
+// reporting it via Proxy AND dialling through it in
+// DialContext would double-proxy (CONNECT to the proxy itself).
+func TestSystemSocks5SingleHandshake(t *testing.T) {
+	restoreConfig(t)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "socks-ok")
+	}))
+	defer endpoint.Close()
+	epURL, _ := url.Parse(endpoint.URL)
+	stub := newSocks5Stub(t)
+	stub.forwardAddr = epURL.Host
+
+	sysMu.Lock()
+	old := sysCache
+	sysCache = &SystemProxy{Detected: true, SOCKS5: "socks5://" + stub.addr()}
+	sysMu.Unlock()
+	t.Cleanup(func() {
+		sysMu.Lock()
+		sysCache = old
+		sysMu.Unlock()
+	})
+
+	setProxyEnv(t, "", "", "")
+	_ = Configure(Config{Mode: ModeSystem})
+	resp, err := NewClient(10).Get(nonLoopbackTarget + "/")
+	if err != nil {
+		t.Fatalf("request through system SOCKS5: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "socks-ok" {
+		t.Fatalf("body = %q, want socks-ok", body)
+	}
+	if targets := stub.connectTargets(); len(targets) != 1 || targets[0] != "192.0.2.10:18080" {
+		t.Fatalf("SOCKS CONNECT targets %v, want exactly [192.0.2.10:18080]", targets)
+	}
+}
+
 func TestClassifyError(t *testing.T) {
 	restoreConfig(t)
 	setProxyEnv(t, "http://127.0.0.1:17890", "http://127.0.0.1:17890", "")

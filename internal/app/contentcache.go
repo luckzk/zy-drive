@@ -123,3 +123,31 @@ func (a *App) fpVaultPaths(mountID string) []string {
 	}
 	return out
 }
+
+// invalidateContentCache drops cached mount copies after a
+// desktop-side write, so Finder never opens the pre-write
+// bytes while waiting for the change feed. Embedded runtime
+// gets generation bump; helper-owned cache files are removed
+// from every staging candidate.
+func (a *App) invalidateContentCache(mountID string, refs ...string) {
+	if a == nil || mountID == "" || len(refs) == 0 {
+		return
+	}
+	a.fpMu.Lock()
+	rt := a.fp
+	a.fpMu.Unlock()
+	if rt != nil && rt.server != nil {
+		rt.server.InvalidateContentForDesktopChange(mountID, refs, nil)
+	}
+	for _, root := range fpStagingCandidates() {
+		fpapi.DropContentCacheForRefs(root, mountID, refs, nil)
+	}
+}
+func (a *App) invalidateContentCacheMount(mountID string) {
+	if a == nil || mountID == "" {
+		return
+	}
+	for _, root := range fpStagingCandidates() {
+		fpapi.DropContentCacheForMount(root, mountID)
+	}
+}

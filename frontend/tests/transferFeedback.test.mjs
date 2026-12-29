@@ -4,6 +4,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  isTransferFailure,
+  isTransferTerminal,
   successHoldMs,
   transferCapsuleLabel,
   transferFeedbackIdle,
@@ -125,4 +127,17 @@ test('跳过/排除 adjust 变少不卡 pending', () => {
   ])
   assert.equal(s.pending, 0)
   assert.equal(transferCapsuleLabel(s, 0, 0, 0, 1000), '已上传 2 个 ✓')
+})
+
+test('interrupted 认终态并计失败，cancelled 是终态但不算失败', () => {
+  for (const st of ['completed', 'failed', 'cancelled', 'interrupted']) {
+    assert.equal(isTransferTerminal(st), true, st)
+  }
+  for (const st of ['queued', 'running', 'paused']) {
+    assert.equal(isTransferTerminal(st), false, st)
+  }
+  assert.equal(isTransferFailure('failed'), true)
+  assert.equal(isTransferFailure('interrupted'), true)
+  assert.equal(isTransferFailure('cancelled'), false)
+  assert.equal(isTransferFailure('completed'), false)
 })

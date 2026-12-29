@@ -14,6 +14,7 @@ import {
   truncateNotes,
   updatePhaseLabel,
   updateProgressText,
+  updateResultKey,
   updateResultText,
 } from '../src/lib/desktopUpdate.ts'
 
@@ -172,4 +173,13 @@ test('安装状态机：确认后进 exiting 防连点，失败才回 idle', () 
   assert.equal(nextInstallStage('exiting', 'cancel'), 'exiting')
   assert.equal(nextInstallStage('exiting', 'fail'), 'idle')
   assert.equal(nextInstallStage('checking', 'cancel'), 'idle')
+})
+
+test('updateResultKey：同一结论同键，新结论（同版本同文案）异键', () => {
+  const r = { ok: false, version: '0.73.49', message: '没装上', time: '2026-12-29T10:00:00+0800' }
+  assert.equal(updateResultKey(r), updateResultKey({ ...r }))
+  assert.notEqual(updateResultKey(r), updateResultKey({ ...r, time: '2026-12-29T11:00:00+0800' }))
+  assert.notEqual(updateResultKey(r), updateResultKey({ ...r, ok: true }))
+  assert.equal(updateResultKey(null), '')
+  assert.equal(updateResultKey(undefined), '')
 })

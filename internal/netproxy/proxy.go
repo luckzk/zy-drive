@@ -43,7 +43,6 @@ import (
 	"time"
 
 	"golang.org/x/net/http/httpproxy"
-	"golang.org/x/net/proxy"
 )
 
 // Mode selects where the proxy comes from.
@@ -156,12 +155,42 @@ var (
 	// Per-config transports (TransportFor) are built by the same
 	// buildTransport with a fixed config instead.
 	sharedTransport = buildTransport(Current, false)
+
+	// sharedForceIPv4Transport is the IPv4-pinned twin of
+	// sharedTransport (TransportOrSharedForceIPv4 zero config).
+	// It is a singleton for the same reason: a fresh transport
+	// per call would each keep its own idle pool that Configure
+	// cannot close on a proxy switch, so a kept-alive connection
+	// dialled through the old proxy could be reused under the
+	// new config.
+	sharedForceIPv4Transport = buildTransport(Current, true)
 )
+
+// closeLiveIdleConns drops every idle connection on the two
+// transports that follow Configure live. A proxy switch must
+// not let the next request reuse a kept-alive connection that
+// was dialled through the previous proxy (or direct): the
+// pool key only distinguishes proxies the Proxy func reports,
+// and a connection checked out before the switch returns to
+// the pool after it. Closing idle conns at switch time plus
+// reporting SOCKS5 through the Proxy func (see proxyFuncFor,
+// so the pool key carries the SOCKS5 address too) makes new
+// requests dial through the new proxy. In-flight requests are
+// untouched — CloseIdleConnections only closes idle conns.
+// Fixed per-mount transports (TransportFor) deliberately keep
+// their config and pool until the mount is rebuilt.
+func closeLiveIdleConns() {
+	sharedTransport.CloseIdleConnections()
+	sharedForceIPv4Transport.CloseIdleConnections()
+}
 
 // Configure replaces the proxy config; it takes effect immediately
 // for all clients built on Transport() — no restart. An invalid
 // config keeps the previous one and returns the error, so a typo
-// never kills networking.
+// never kills networking. A changed config also closes idle
+// connections on the live transports (see closeLiveIdleConns):
+// without that, keep-alive reuse would silently keep sending
+// new requests through the previous proxy.
 func Configure(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -172,8 +201,12 @@ func Configure(cfg Config) error {
 		cfg.HTTP, cfg.SOCKS5 = httpAddr, socksAddr
 	}
 	mu.Lock()
+	changed := current != cfg
 	current = cfg
 	mu.Unlock()
+	if changed {
+		closeLiveIdleConns()
+	}
 	return nil
 }
 
@@ -241,11 +274,12 @@ func TransportOrShared(cfg Config) http.RoundTripper {
 // direct dial to a non-loopback hostname/IPv4 literal becomes
 // tcp4. Unlike TransportOrShared the zero-config case cannot
 // return the shared transport (that one is not IPv4-pinned), so
-// it builds a dedicated transport that still reads Current() per
-// request and follows Configure live.
+// it returns the shared IPv4-pinned transport, which still
+// reads Current() per request, follows Configure live, and has
+// its idle pool closed on a proxy switch like the shared one.
 func TransportOrSharedForceIPv4(cfg Config) http.RoundTripper {
 	if cfg == (Config{}) {
-		return buildTransport(Current, true)
+		return sharedForceIPv4Transport
 	}
 	return buildTransport(func() Config { return cfg }, true)
 }
@@ -286,9 +320,9 @@ func resolve(cfg Config, target *url.URL) resolved {
 				return resolved{proxy: u, via: "manual"}
 			}
 		}
-		// SOCKS5 alone is handled by the transport's DialContext,
-		// not by the Proxy func — but resolve still reports it so
-		// diagnostics can say "via SOCKS5".
+		// SOCKS5 (alone, or for a non-http(s) scheme) is reported
+		// as a socks5:// proxy URL; net/http dials it natively
+		// (see proxyFuncFor for why it must go through Proxy).
 		if cfg.SOCKS5 != "" {
 			if u, err := url.Parse(cfg.SOCKS5); err == nil {
 				return resolved{proxy: u, via: "manual"}
@@ -328,13 +362,19 @@ func resolve(cfg Config, target *url.URL) resolved {
 // The shared transport passes Current() on every request, so
 // Configure applies immediately; a TransportFor transport passes
 // its fixed config instead.
+//
+// SOCKS5 is reported here as a socks5:// URL, which net/http
+// dials natively (target hostname handed to the proxy
+// unresolved). It used to be routed inside DialContext with a
+// nil Proxy instead — but then the transport's idle-pool key
+// carried no proxy at all, so after a proxy switch a kept-alive
+// connection dialled through the old SOCKS5 (or direct) was
+// reused under the new config, silently bypassing it. With the
+// socks5:// URL in the pool key, a switch to a different proxy
+// (or to/from direct) can never reuse the old connection; this
+// also covers transports cloned from the shared one, whose
+// pools Configure cannot close directly.
 func proxyFuncFor(cfg Config, req *http.Request) (*url.URL, error) {
-	if cfg.Mode == ModeManual && cfg.SOCKS5 != "" && cfg.HTTP == "" {
-		// SOCKS5-only: the DialContext routes everything, so the
-		// Proxy func must stay nil (a socks5:// URL here would make
-		// the transport try an HTTP proxy).
-		return nil, nil
-	}
 	r := resolve(cfg, req.URL)
 	if r.proxy == nil {
 		return nil, nil
@@ -381,59 +421,26 @@ func (f dialFunc) dial(ctx context.Context, network, address string) (net.Conn, 
 	return d.DialContext(ctx, network, address)
 }
 
-// Dial satisfies proxy.Dialer so an injected dialFunc can stand in
-// for proxy.Direct as the SOCKS5 forward dialer in tests.
-func (f dialFunc) Dial(network, address string) (net.Conn, error) {
-	return f.dial(context.Background(), network, address)
-}
-
-// DialContext satisfies proxy.ContextDialer.
-func (f dialFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return f.dial(ctx, network, address)
-}
-
-// dialContextFor routes dials through SOCKS5 when the given
-// config asks for it — and only then: when an HTTP(S) proxy is set,
-// the HTTP proxy handles http/https (macOS semantics) and the dial
-// to the proxy host itself must be direct. Loopback targets are
-// always dialled direct (OAuth listener, Agent API).
+// dialContextFor dials whatever address the transport hands it:
+// the target itself for a direct connection, or the proxy's own
+// host:port when the Proxy func reported an HTTP or SOCKS5 proxy
+// (net/http then speaks CONNECT / the SOCKS5 handshake over the
+// returned conn, handing the target hostname to the proxy).
+// Loopback targets are always dialled direct (OAuth listener,
+// Agent API; resolve never proxies them).
 //
 // forceIPv4 (cloud189, see TransportOrSharedForceIPv4) rewrites a
 // direct "tcp" dial to "tcp4", with three exemptions, each of
 // which would break or defeat proxying if forced: loopback (a
 // local proxy on ::1), the proxy's own host:port (the dial the
-// transport makes to reach an HTTP proxy — the target hostname
-// travels inside CONNECT and resolves at the proxy), and IPv6
-// literals (tcp4 cannot dial them at all). The SOCKS5 path never
-// forces: the forward dial to the proxy keeps "tcp" and the
-// target hostname is handed to the proxy unresolved.
+// transport makes to reach an HTTP/SOCKS5 proxy — the target
+// hostname travels inside CONNECT / the SOCKS5 request and
+// resolves at the proxy), and IPv6 literals (tcp4 cannot dial
+// them at all).
 func dialContextFor(cfg Config, forceIPv4 bool, dial dialFunc, ctx context.Context, network, address string) (net.Conn, error) {
 	host, _, splitErr := net.SplitHostPort(address)
 	if splitErr == nil && isLoopback(host) {
 		return dial.dial(ctx, network, address)
-	}
-	addr := ""
-	switch cfg.Mode {
-	case ModeManual:
-		if cfg.HTTP == "" {
-			addr = cfg.SOCKS5
-		}
-	case ModeSystem:
-		if sys := detectSystem(); sys.Detected && sys.HTTP == "" && sys.HTTPS == "" {
-			addr = sys.SOCKS5
-		}
-	}
-	if addr != "" {
-		if u, err := url.Parse(addr); err == nil {
-			if dialer, err := proxy.SOCKS5("tcp", u.Host, nil, dial); err == nil {
-				if cd, ok := dialer.(proxy.ContextDialer); ok {
-					return cd.DialContext(ctx, network, address)
-				}
-				return dialer.Dial(network, address)
-			}
-		}
-		// Unparseable SOCKS5 config: fall through to a direct
-		// dial, as before.
 	}
 	if forceIPv4 && network == "tcp" && splitErr == nil && !isProxyAddress(cfg, address) {
 		if ip := net.ParseIP(host); ip == nil || ip.To4() != nil {
@@ -443,8 +450,8 @@ func dialContextFor(cfg Config, forceIPv4 bool, dial dialFunc, ctx context.Conte
 	return dial.dial(ctx, network, address)
 }
 
-// isProxyAddress reports whether address is one of the HTTP(S)
-// proxy endpoints this config could send the transport to. The
+// isProxyAddress reports whether address is one of the proxy
+// endpoints this config could send the transport to. The
 // transport dials the proxy host itself, and that dial must not
 // be IPv4-pinned (see dialContextFor). Candidates cover manual,
 // system and env proxies; exempting a candidate that turns out
@@ -475,10 +482,12 @@ func proxyCandidates(cfg Config) []string {
 	switch cfg.Mode {
 	case ModeManual:
 		add(cfg.HTTP)
+		add(cfg.SOCKS5)
 	case ModeSystem:
 		if sys := detectSystem(); sys.Detected {
 			add(sys.HTTP)
 			add(sys.HTTPS)
+			add(sys.SOCKS5)
 		}
 		env := httpproxy.FromEnvironment()
 		add(env.HTTPProxy)
@@ -499,10 +508,14 @@ func detectSystem() *SystemProxy {
 
 // RefreshSystem clears the detection cache so the next request
 // re-runs scutil (used after the user changes the system proxy).
+// Idle connections are closed too: the system proxy may now be
+// a different one (or gone), and kept-alive connections dialled
+// through the old one must not serve new requests.
 func RefreshSystem() {
 	sysMu.Lock()
 	sysCache = nil
 	sysMu.Unlock()
+	closeLiveIdleConns()
 }
 
 // DetectSystem exposes the OS detection for the Settings page.

@@ -106,6 +106,16 @@ export function updateResultText(
   return '上次更新没装上，已恢复旧版，可以稍后重新下载更新。'
 }
 
+// 安装结论的身份键：同一次结论在状态轮询/页面重载里反复
+// 出现时靠它认出「已经报过这条」，新结论（哪怕同版本、
+// 同文案）时间不同就是另一条。无结果给空串。
+export function updateResultKey(
+  result?: DesktopUpdateResultLike | null,
+): string {
+  if (!result) return ''
+  return `${result.time ?? ''}|${result.version ?? ''}|${result.ok ? 'ok' : 'fail'}|${result.message ?? ''}`
+}
+
 // GitHub 发布时间（ISO）→ 本地时间文案；拿不到/解析不了给
 // 空串，调用方就不显示这一段，不显示「—」占位。
 export function formatPublishedAt(iso?: string | null): string {

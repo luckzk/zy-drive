@@ -919,9 +919,14 @@ func (a *App) runGalleryFullScan(ctx context.Context, src cache.GallerySource, q
 			err   error
 		}
 		results := make([]listResult, len(level))
-		parallelDo(ctx, len(level), listConcurrency, func(i int) {
+		listPanics := parallelDo(ctx, len(level), listConcurrency, func(i int) {
 			results[i].nodes, results[i].err = h.Provider.List(ctx, level[i].ref)
 		})
+		for i, err := range listPanics {
+			if err != nil && results[i].err == nil {
+				results[i].err = err
+			}
+		}
 		for i, dir := range level {
 			nodes, err := results[i].nodes, results[i].err
 			if err != nil {

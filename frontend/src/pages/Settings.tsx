@@ -428,15 +428,22 @@ export default function SettingsPage({
   const [clearingCache, setClearingCache] = useState(false)
   // 画廊缩略图缓存（本机生成/Box 原生字节的落盘缓存）。
   const [galleryThumbInfo, setGalleryThumbInfo] = useState<import('../mygo').GalleryThumbCacheInfo | null>(null)
+  const [galleryThumbLoading, setGalleryThumbLoading] = useState(true)
   const [clearingGalleryThumb, setClearingGalleryThumb] = useState(false)
   // 挂载内容缓存（小文件预取 + 物化副本 LRU）。
   const [contentCacheInfo, setContentCacheInfo] = useState<import('../mygo').ContentCacheInfo | null>(null)
+  const [contentCacheLoading, setContentCacheLoading] = useState(true)
   const [clearingContentCache, setClearingContentCache] = useState(false)
+  // 加载中与加载失败分开：null + loading 是「正在读取」，
+  // 不能假报「暂不可用（后端没返回）」。
   const loadContentCacheInfo = useCallback(async () => {
+    setContentCacheLoading(true)
     try {
       setContentCacheInfo(await api.contentCacheInfo())
     } catch {
       setContentCacheInfo(null)
+    } finally {
+      setContentCacheLoading(false)
     }
   }, [])
   const clearContentCache = async () => {
@@ -453,10 +460,13 @@ export default function SettingsPage({
     }
   }
   const loadGalleryThumbInfo = useCallback(async () => {
+    setGalleryThumbLoading(true)
     try {
       setGalleryThumbInfo(await api.galleryThumbCacheInfo())
     } catch {
       setGalleryThumbInfo(null)
+    } finally {
+      setGalleryThumbLoading(false)
     }
   }, [])
   const clearGalleryThumb = async () => {
@@ -1702,10 +1712,12 @@ export default function SettingsPage({
           saved={saved}
           settingsLoading={settingsLoading}
           galleryThumbInfo={galleryThumbInfo}
+          galleryThumbLoading={galleryThumbLoading}
           clearGalleryThumb={clearGalleryThumb}
           clearingGalleryThumb={clearingGalleryThumb}
           loadGalleryThumbInfo={loadGalleryThumbInfo}
           contentCacheInfo={contentCacheInfo}
+          contentCacheLoading={contentCacheLoading}
           clearContentCache={clearContentCache}
           clearingContentCache={clearingContentCache}
           loadContentCacheInfo={loadContentCacheInfo}

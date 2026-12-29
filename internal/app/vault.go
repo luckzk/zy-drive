@@ -315,6 +315,7 @@ func (a *App) CreateVault(ctx context.Context, in CreateVaultInput) (*CreateVaul
 	if err != nil {
 		return nil, err
 	}
+	a.invalidateContentCache(in.MountID, target)
 	a.setVaultUnlocked(row.ID, masterKey, rootDirID)
 	return &CreateVaultResult{Vault: a.vaultInfo(row), RecoveryCode: recoveryCode}, nil
 }
@@ -351,6 +352,7 @@ func (a *App) AddExistingVault(ctx context.Context, in AddExistingVaultInput) (*
 	if err != nil {
 		return nil, err
 	}
+	a.invalidateContentCache(in.MountID, path)
 	return a.vaultInfo(row), nil
 }
 

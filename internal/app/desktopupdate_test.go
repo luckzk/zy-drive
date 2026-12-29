@@ -920,3 +920,40 @@ func TestDesktopUpdateLastResultConsumed(t *testing.T) {
 		t.Fatalf("corrupt result file not dropped, stat err=%v", err)
 	}
 }
+
+// Launching an install clears the previous attempt's verdict
+// (cached copy + unconsumed result file) before the script
+// starts, so the exit watchdog polling for THIS attempt's
+// result can never re-report the old one as this attempt's.
+func TestInstallDesktopUpdateClearsPreviousResult(t *testing.T) {
+	fakeInstalledEnv(t)
+	app := &App{configDir: t.TempDir()}
+	stagedDir := filepath.Join(app.configDir, "updates", "99.0.0")
+	stagedApp := filepath.Join(stagedDir, "extracted", "ZyDrive.app")
+	if err := os.MkdirAll(stagedApp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resultPath := filepath.Join(app.configDir, "updates", "last-result.json")
+	if err := os.WriteFile(resultPath,
+		[]byte(`{"ok":false,"version":"98.0.0","message":"上次没装上","time":"2026-12-28T22:00:00+0800"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.desktopUpdate = desktopUpdateState{
+		status:        DesktopUpdateStatus{Phase: desktopUpdatePhaseStaged, Version: "99.0.0"},
+		stagedDir:     stagedDir,
+		stagedAppPath: stagedApp,
+		lastResult:    &DesktopUpdateResult{OK: false, Version: "98.0.0", Message: "上次没装上"},
+	}
+	oldLaunch := launchUpdateScriptFn
+	launchUpdateScriptFn = func(p string) error { return nil }
+	t.Cleanup(func() { launchUpdateScriptFn = oldLaunch })
+	if err := app.InstallDesktopUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := app.DesktopUpdateStatus(); st.LastResult != nil {
+		t.Fatalf("previous lastResult survived install launch: %+v", st.LastResult)
+	}
+	if _, err := os.Stat(resultPath); !os.IsNotExist(err) {
+		t.Fatalf("previous result file not removed, stat err=%v", err)
+	}
+}

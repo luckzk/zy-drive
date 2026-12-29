@@ -2,10 +2,12 @@
 package netproxy
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -59,6 +61,10 @@ func TestForceIPv4DirectDial(t *testing.T) {
 			Config{Mode: ModeManual, HTTP: "http://proxy.example.com:7890"}, true, "tcp", "proxy.example.com:7890", "tcp"},
 		{"manual HTTP proxy set, other host pinned",
 			Config{Mode: ModeManual, HTTP: "http://127.0.0.1:7890"}, true, "tcp", "upload.cloud.189.cn:443", "tcp4"},
+		{"manual SOCKS5 proxy dial exempt",
+			Config{Mode: ModeManual, SOCKS5: "socks5://proxy.example.com:1080"}, true, "tcp", "proxy.example.com:1080", "tcp"},
+		{"manual SOCKS5 proxy set, other host pinned",
+			Config{Mode: ModeManual, SOCKS5: "socks5://proxy.example.com:1080"}, true, "tcp", "upload.cloud.189.cn:443", "tcp4"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,10 +121,11 @@ func TestForceIPv4EnvProxyExempt(t *testing.T) {
 }
 
 // TestForceIPv4SocksHandsHostnameToProxy runs a minimal fake
-// SOCKS5 server: with forceIPv4 on, the forward dial to the proxy
-// must stay "tcp" and the CONNECT request must carry the target
-// hostname unresolved (resolution is the proxy's job), never a
-// locally resolved IP and never a tcp4-pinned forward dial.
+// SOCKS5 server behind a forceIPv4 transport: the SOCKS5
+// CONNECT request must carry the target hostname unresolved
+// (resolution is the proxy's job), never a locally resolved IP.
+// The dial to the proxy itself staying unpinned is covered by
+// the proxy-address exemptions in TestForceIPv4DirectDial.
 func TestForceIPv4SocksHandsHostnameToProxy(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -173,30 +180,33 @@ func TestForceIPv4SocksHandsHostnameToProxy(t *testing.T) {
 		portBuf := make([]byte, 2)
 		io.ReadFull(conn, portBuf)
 		reqCh <- socksReq{atyp: req[3], host: host, port: binary.BigEndian.Uint16(portBuf)}
-		// Success reply with a dummy bound address.
+		// Success reply with a dummy bound address, then a canned
+		// HTTP response so the client request completes. Drain
+		// the request first and keep the conn open until the
+		// client closes it: closing with unread request bytes
+		// queued RSTs the connection and can discard the reply.
 		conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
-		io.Copy(io.Discard, conn)
+		br := bufio.NewReader(conn)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil || line == "\r\n" {
+				break
+			}
+		}
+		io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+		io.Copy(io.Discard, br)
 	}()
 
-	// The forward dial goes through the recorder, which really
-	// dials the fake proxy but logs the network it was asked for.
-	rec := &recorder{}
-	forward := func(ctx context.Context, network, address string) (net.Conn, error) {
-		rec.mu.Lock()
-		rec.calls = append(rec.calls, [2]string{network, address})
-		rec.mu.Unlock()
-		var d net.Dialer
-		return d.DialContext(ctx, network, address)
-	}
 	cfg := Config{Mode: ModeManual, SOCKS5: "socks5://" + ln.Addr().String()}
-	conn, err := dialContextFor(cfg, true, forward, context.Background(), "tcp", "upload.cloud.189.cn:443")
+	client := &http.Client{Transport: buildTransport(func() Config { return cfg }, true), Timeout: 10 * time.Second}
+	resp, err := client.Get("http://upload.cloud.189.cn:443/")
 	if err != nil {
-		t.Fatalf("dialContextFor via SOCKS5: %v", err)
+		t.Fatalf("request via SOCKS5: %v", err)
 	}
-	defer conn.Close()
-
-	if got := rec.last(t); got != [2]string{"tcp", ln.Addr().String()} {
-		t.Fatalf("forward dial = %v, want tcp to the proxy (not tcp4-pinned)", got)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "ok" {
+		t.Fatalf("body = %q, want ok", body)
 	}
 	select {
 	case req := <-reqCh:
@@ -210,10 +220,14 @@ func TestForceIPv4SocksHandsHostnameToProxy(t *testing.T) {
 
 // TestTransportOrSharedForceIPv4Shape: zero config must not hand
 // back the shared (unpinned) transport, and a per-mount config
-// gets its own transport too.
+// gets its own transport too. Zero config is a singleton so
+// Configure can close its idle pool on a proxy switch.
 func TestTransportOrSharedForceIPv4Shape(t *testing.T) {
 	if TransportOrSharedForceIPv4(Config{}) == Transport() {
 		t.Fatal("zero config must not return the shared unpinned transport")
+	}
+	if TransportOrSharedForceIPv4(Config{}) != TransportOrSharedForceIPv4(Config{}) {
+		t.Fatal("zero config must return the shared IPv4-pinned transport")
 	}
 	manual := Config{Mode: ModeManual, HTTP: "http://127.0.0.1:7890"}
 	if TransportOrSharedForceIPv4(manual) == Transport() {

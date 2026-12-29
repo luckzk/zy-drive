@@ -43,7 +43,7 @@ type AgentCard struct {
 func (a *App) AgentDashboardCards(ctx context.Context) []AgentCard {
 	agents := a.ListAgents()
 	cards := make([]AgentCard, len(agents))
-	parallelDo(ctx, len(agents), 4, func(i int) {
+	panicErrs := parallelDo(ctx, len(agents), 4, func(i int) {
 		ag := agents[i]
 		card := AgentCard{Agent: ag}
 		defer func() { cards[i] = card }()
@@ -74,6 +74,11 @@ func (a *App) AgentDashboardCards(ctx context.Context) []AgentCard {
 			card.Error = humanAgentError(ag, err)
 		}
 	})
+	for i, err := range panicErrs {
+		if err != nil && cards[i].Error == "" {
+			cards[i].Error = "状态读取失败，请重试"
+		}
+	}
 	return cards
 }
 

@@ -24,7 +24,7 @@ import { event as mygoEvent } from 'mygo-runtime'
 import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
-import { updateResultText } from './lib/desktopUpdate'
+import { updateResultKey, updateResultText } from './lib/desktopUpdate'
 import {
   isQuotaAuthExpiredError,
   loadFirstScreenCache,
@@ -287,14 +287,23 @@ export default function App() {
   }, [pushToast])
   // 更新后首开：上次安装结论右上角明说（成功「已更新到 X」/
   // 失败原因+出路），不要求用户自己去设置→关于看横幅；
-  // 后端读结果文件即删，只报这一次，关于页横幅仍可关闭。
+  // 后端读结果文件即删、结论缓存整个会话，页面重载会再
+  // 挂载到这里——用 sessionStorage 记已报过的结论身份，
+  // 同一条只报一次（重载不重报，真正重启 App 是新会话
+  // 且后端已无缓存，也不会再报），关于页横幅仍可关闭。
   useEffect(() => {
     let alive = true
     void (async () => {
       try {
         const st = await api.desktopUpdateStatus()
-        const r = (st as { lastResult?: { ok: boolean; version?: string; message?: string } | null })?.lastResult
-        if (alive && r) pushToast(updateResultText(r), r.ok ? 'ok' : 'error')
+        const r = (st as { lastResult?: { ok: boolean; version?: string; message?: string; time?: string } | null })?.lastResult
+        if (!alive || !r) return
+        const key = updateResultKey(r)
+        try {
+          if (window.sessionStorage.getItem('zy-update-result-toast') === key) return
+          window.sessionStorage.setItem('zy-update-result-toast', key)
+        } catch { /* sessionStorage 不可用就照常报，不吞结论 */ }
+        pushToast(updateResultText(r), r.ok ? 'ok' : 'error')
       } catch { /* 旧后端无此接口就不打扰 */ }
     })()
     return () => { alive = false }

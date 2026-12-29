@@ -420,19 +420,6 @@ export default function ImageHostPage({
     setPickingFolder(false)
   }
 
-  // Menu-bar history request: scroll once the page has painted,
-  // then consume. Leaving within the delay keeps the request
-  // for the next entry instead of scrolling a gone page.
-  const recordsTitleRef = useRef<HTMLHeadingElement>(null)
-  useEffect(() => {
-    if (!focusRecordsNonce) return
-    const timer = window.setTimeout(() => {
-      recordsTitleRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      onFocusRecordsConsumed?.()
-    }, 60)
-    return () => window.clearTimeout(timer)
-  }, [focusRecordsNonce, onFocusRecordsConsumed])
-
   const loadRecords = useCallback(async () => {
     try {
       setRecords(await api.listImageHostRecords())
@@ -445,6 +432,27 @@ export default function ImageHostPage({
 
   useEffect(() => {
     void loadRecords()
+  }, [loadRecords])
+
+  // 历史刷新时机：进页拉一次之外，菜单栏「历史记录」跳过来
+  // 时先重拉再滚动（⌃⌥U 在别处传的图这时才进历史，不能
+  // 滚到一份旧列表）；窗口重新聚焦也重拉（切去别的 App
+  // 传完图切回来同理）。
+  const recordsTitleRef = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (!focusRecordsNonce) return
+    void loadRecords()
+    const timer = window.setTimeout(() => {
+      recordsTitleRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      onFocusRecordsConsumed?.()
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [focusRecordsNonce, onFocusRecordsConsumed, loadRecords])
+
+  useEffect(() => {
+    const onFocus = () => void loadRecords()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [loadRecords])
 
   const upload = useCallback(
@@ -529,6 +537,7 @@ export default function ImageHostPage({
                 : it,
             ),
           )
+          void loadRecords()
         } catch (e) {
           setItems((prev) =>
             prev.map((it) => (it.id === id ? { ...it, status: 'error', error: friendlyError(e) } : it)),

@@ -37,13 +37,21 @@ func TestTransportForIsolation(t *testing.T) {
 		t.Fatalf("TransportFor(manual).Proxy: (%v, %v), want a proxy URL for 127.0.0.1:18080", u, err)
 	}
 
-	// SOCKS5-only: resolve still reports it, but the transport's
-	// Proxy func must stay nil — the DialContext routes it.
+	// SOCKS5-only: the transport's Proxy func reports the
+	// socks5:// URL so net/http dials it natively and the
+	// idle-pool key carries the proxy address (a nil Proxy
+	// would let keep-alive reuse bypass a later proxy switch).
 	if addr, via := ProxyForURLWith(socks, target); addr != "127.0.0.1:1080" || via != "manual" {
 		t.Fatalf("ProxyForURLWith(socks5): (%q, %q), want (\"127.0.0.1:1080\", \"manual\")", addr, via)
 	}
+	if u, err := TransportFor(socks).Proxy(req); err != nil || u == nil || u.Scheme != "socks5" || u.Host != "127.0.0.1:1080" {
+		t.Fatalf("TransportFor(socks5).Proxy: (%v, %v), want socks5://127.0.0.1:1080", u, err)
+	}
+	// NO_PROXY still bypasses a manual SOCKS5 proxy.
+	t.Setenv("NO_PROXY", "example.com")
+	t.Setenv("no_proxy", "example.com")
 	if u, err := TransportFor(socks).Proxy(req); err != nil || u != nil {
-		t.Fatalf("TransportFor(socks5).Proxy: (%v, %v), want (nil, nil)", u, err)
+		t.Fatalf("TransportFor(socks5).Proxy with NO_PROXY: (%v, %v), want (nil, nil)", u, err)
 	}
 
 	// Loopback targets are never proxied, even under a manual config.

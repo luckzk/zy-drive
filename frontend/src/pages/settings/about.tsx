@@ -20,6 +20,7 @@ import {
   truncateNotes,
   updatePhaseLabel,
   updateProgressText,
+  updateResultKey,
   updateResultText,
   type DesktopUpdateStatusLike,
 } from '../../lib/desktopUpdate'
@@ -201,6 +202,12 @@ export function AboutSection({
     if (installingRef.current) return
     setInstallingBoth(true)
     setExitingForUpdate(true)
+    // 本次安装前的结论身份：watchdog 只报与它不同的新结论，
+    // 上次的结论还留在状态里时绝不冒充本次结果再报一遍
+    // （后端启动脚本前也会清旧结论，这里是第二道）。
+    const baselineResultKey = updateResultKey(
+      (status as DesktopUpdateStatusLike | null)?.lastResult,
+    )
     let scriptLaunched = false
     try {
       // 先让全屏状态真画出来再启动脚本/退出，免得用户只
@@ -224,7 +231,7 @@ export function AboutSection({
           tries += 1
           void refreshStatus().then((st) => {
             const r = (st as DesktopUpdateStatusLike | null)?.lastResult
-            if (r) {
+            if (r && updateResultKey(r) !== baselineResultKey) {
               window.clearInterval(iv)
               onToast?.(updateResultText(r), r.ok ? 'ok' : 'error')
             } else if (tries >= 30) window.clearInterval(iv)
@@ -279,9 +286,7 @@ export function AboutSection({
   // 生成绑定的 phase 是 string，lib 的 Like 是联合类型，统一 cast。
   const statusLike = status as DesktopUpdateStatusLike | null
   const lastResult = statusLike?.lastResult ?? null
-  const lastResultKey = lastResult
-    ? `${lastResult.time ?? ''}|${lastResult.version ?? ''}|${lastResult.message ?? ''}`
-    : null
+  const lastResultKey = lastResult ? updateResultKey(lastResult) : null
   const showLastResult =
     lastResult !== null && lastResultKey !== dismissedResultKey && !active && !staged
   const published = check?.hasUpdate ? formatPublishedAt(check.publishedAt) : ''

@@ -9,6 +9,7 @@ import { api, friendlyError, friendlyErrorOrNull } from '../api/client'
 import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib/format'
 import { staggerStyle, useClosing } from './motion'
 import {
+  isTransferFailure,
   transferCapsuleLabel,
   transferFeedbackIdle,
   type TransferFeedback,
@@ -170,8 +171,9 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
   const finished = transfers.filter((t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
   const failed = finished.filter((t) => t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
   // v0.53.0：胶囊与轻提示只认真正的失败——用户自己取消的
-  // 不算失败，不亮红点、不弹 dock-peek。
-  const failedOnly = finished.filter((t) => t.status === 'failed')
+  // 不算失败，不亮红点、不弹 dock-peek。interrupted（被
+  // 打断、没传完）是真失败，要亮红点并计入失败数。
+  const failedOnly = finished.filter((t) => isTransferFailure(t.status))
   const doneCount = finished.length
 
   // 总进度（v0.53.0）：胶囊上显示全部进行中任务的合计进度。

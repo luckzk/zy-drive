@@ -1461,6 +1461,16 @@ func (a *App) InstallDesktopUpdate(ctx context.Context) error {
 		log.Printf("desktop update: write script %s: %v", scriptPath, err)
 		return fmt.Errorf("生成安装脚本失败，已中止更新")
 	}
+	// Clear the PREVIOUS install's verdict (cached copy + any
+	// unconsumed result file) before launching: from here on,
+	// a lastResult in the status can only be THIS attempt's.
+	// Without this, the frontend's exit watchdog polling for
+	// this attempt's verdict finds the old one still cached
+	// and re-reports it as if this install had just failed.
+	a.desktopUpdateMu.Lock()
+	a.desktopUpdate.lastResult = nil
+	a.desktopUpdateMu.Unlock()
+	_ = os.Remove(resultPath)
 	if err := launchUpdateScriptFn(scriptPath); err != nil {
 		releaseGuard()
 		log.Printf("desktop update: launch script %s: %v", scriptPath, err)
