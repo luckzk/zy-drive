@@ -3,6 +3,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -285,7 +287,7 @@ func TestFPSyncDomainNamesKeepsOffName(t *testing.T) {
 func TestFPLocalCopyFolderMatchesSuffixedPreserved(t *testing.T) {
 	cases := map[string]bool{
 		"ZyDrive-工作":                                true,
-		"ZyDrive-工作 (2026-12-24 13/08)":             true,
+		"ZyDrive-工作 (2026-12-24 13:08)":             true,
 		"ZyDrive-工作（OneDrive） (2026-12-24 13/08)":   true,
 		"ZyDrive-工作（OneDrive） 2 (2026-12-24 13/08)": true,
 		// Active suffixed root may be a sibling still on.
@@ -326,5 +328,155 @@ func TestFPSignalTriesShellHookFirst(t *testing.T) {
 		if err := a.runFPHelper(context.Background(), "signal", "--domain-id", "d1"); err == nil {
 			t.Fatal("hook signal failure must surface off-darwin")
 		}
+	}
+}
+
+// 删本地副本 backend guard (2026-12-29): the frontend's
+// two-step confirm is generic; the backend refuses when it
+// can actually see an unuploaded edit, and deletes clean
+// copies exactly as before.
+func TestDeleteFPLocalCopiesGuardsUnuploadedEdits(t *testing.T) {
+	setup := func(t *testing.T) (*App, string, *cache.FPDomain, string) {
+		t.Helper()
+		a := fpHelperTestApp(t)
+		dom := &cache.FPDomain{DomainID: "dom-1", MountID: "mnt-1",
+			DisplayName: "工作", State: "off", Token: "tok"}
+		if err := a.DB.UpsertFPDomain(dom); err != nil {
+			t.Fatal(err)
+		}
+		cloud := t.TempDir()
+		root := filepath.Join(cloud, "ZyDrive-工作 (2026-12-24 13:08)")
+		if err := os.MkdirAll(filepath.Join(root, "资料"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return a, cloud, dom, root
+	}
+	seedItem := func(t *testing.T, a *App, content string) {
+		t.Helper()
+		sum := sha1.Sum([]byte(content))
+		for _, it := range []*cache.FPItem{
+			{DomainID: "dom-1", ItemID: "dir-1", Name: "资料", IsDir: true, Ref: "dir-1"},
+			{DomainID: "dom-1", ItemID: "f-1", ParentID: "dir-1", Name: "笔记.txt",
+				Ref: "f-1", Size: int64(len(content)), KnownScope: "materialized",
+				BaseHash: hex.EncodeToString(sum[:]), HashKind: "sha1",
+				ModTime: "2026-12-20T00:00:00Z"},
+		} {
+			if err := a.DB.UpsertFPItem(it); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Clean copy (content matches the recorded base hash):
+	// deletes as before.
+	a, cloud, dom, root := setup(t)
+	seedItem(t, a, "cloud version")
+	if err := os.WriteFile(filepath.Join(root, "资料", "笔记.txt"),
+		[]byte("cloud version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deleteFPLocalCopiesFrom(cloud, dom); err != nil {
+		t.Fatalf("clean copy delete refused: %v", err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatal("clean copy not removed")
+	}
+
+	// Edited copy (hash differs from base): refused, file
+	// kept, message names the file and the remedy — no IDs.
+	a, cloud, dom, root = setup(t)
+	seedItem(t, a, "cloud version")
+	edited := filepath.Join(root, "资料", "笔记.txt")
+	if err := os.WriteFile(edited, []byte("local edit never uploaded"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := a.deleteFPLocalCopiesFrom(cloud, dom)
+	if err == nil || !strings.Contains(err.Error(), "笔记.txt") ||
+		!strings.Contains(err.Error(), "重新开启") ||
+		strings.Contains(err.Error(), "dom-1") {
+		t.Fatalf("edited copy delete = %v, want human refusal naming the file", err)
+	}
+	if _, serr := os.Stat(edited); serr != nil {
+		t.Fatal("edited copy was deleted despite refusal")
+	}
+
+	// Materialised file the item table cannot account for
+	// (new local file / preserved across a reset): refused.
+	a, cloud, dom, root = setup(t)
+	if err := os.WriteFile(filepath.Join(root, "新文件.txt"),
+		[]byte("brand new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deleteFPLocalCopiesFrom(cloud, dom); err == nil ||
+		!strings.Contains(err.Error(), "新文件.txt") {
+		t.Fatalf("unknown file delete = %v, want refusal", err)
+	}
+
+	// Failed upload task with no later success: refused
+	// even though the file content matches the base.
+	a, cloud, dom, root = setup(t)
+	seedItem(t, a, "cloud version")
+	if err := os.WriteFile(filepath.Join(root, "资料", "笔记.txt"),
+		[]byte("cloud version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DB.InsertFPStagingTask(&cache.FPStagingTask{
+		TaskID: "task-1", DomainID: "dom-1", ItemID: "f-1",
+		Direction: "upload", State: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deleteFPLocalCopiesFrom(cloud, dom); err == nil ||
+		!strings.Contains(err.Error(), "没传完或上传失败") {
+		t.Fatalf("failed-upload delete = %v, want refusal", err)
+	}
+	// A later successful upload of the same item clears it.
+	if err := a.DB.InsertFPStagingTask(&cache.FPStagingTask{
+		TaskID: "task-2", DomainID: "dom-1", ItemID: "f-1",
+		Direction: "upload", State: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deleteFPLocalCopiesFrom(cloud, dom); err != nil {
+		t.Fatalf("delete after successful re-upload refused: %v", err)
+	}
+}
+
+// Descriptor writes are on-demand (2026-12-29): a
+// successful extension-container write must not touch the
+// group container at all (touching it raises the macOS
+// permission prompt); the group copy is fallback only.
+func TestFPWriteDescriptorCopiesGroupOnlyOnFallback(t *testing.T) {
+	home := t.TempDir()
+	cands := fpStagingCandidatesDarwin(home)
+	if err := writeFPDescriptorCopies(cands, []byte(`{"protocol":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	docs := filepath.Join(cands[0], "Documents", "descriptor.json")
+	if _, err := os.Stat(docs); err != nil {
+		t.Fatalf("extension Documents descriptor missing: %v", err)
+	}
+	if _, err := os.Stat(cands[1]); !os.IsNotExist(err) {
+		t.Fatalf("group container touched despite extension write success: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cands[0], "descriptor.json")); !os.IsNotExist(err) {
+		t.Fatal("non-readable extension-root copy written")
+	}
+
+	// Extension container blocked: group container root
+	// gets the fallback copy.
+	home2 := t.TempDir()
+	cands2 := fpStagingCandidatesDarwin(home2)
+	extParent := filepath.Join(home2, "Library", "Containers")
+	if err := os.MkdirAll(extParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extParent, fpExtensionID),
+		[]byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFPDescriptorCopies(cands2, []byte(`{"protocol":1}`)); err != nil {
+		t.Fatalf("group fallback write: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cands2[1], "descriptor.json")); err != nil {
+		t.Fatalf("group fallback descriptor missing: %v", err)
 	}
 }

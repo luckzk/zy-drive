@@ -102,22 +102,6 @@ type Server struct {
 	cacheStat  cacheStats
 	refreshMu  sync.Mutex
 	refreshing map[string]chan struct{}
-	activityMu sync.Mutex
-	activityAt time.Time
-}
-
-// touchActivity records Finder enumeration activity; the
-// prefetch power policy reads it for deep idle.
-func (s *Server) touchActivity() {
-	s.activityMu.Lock()
-	s.activityAt = time.Now()
-	s.activityMu.Unlock()
-}
-
-func (s *Server) lastActivity() time.Time {
-	s.activityMu.Lock()
-	defer s.activityMu.Unlock()
-	return s.activityAt
 }
 
 type domainSems struct {
@@ -159,11 +143,14 @@ func (s *Server) Start() error {
 	if s.deps.Feed != nil && s.deps.Feed.OnEntries == nil {
 		s.deps.Feed.OnEntries = s.InvalidateForChanges
 	}
-	// Startup counts as activity so the initial BFS warm-up
-	// gets its window before deep idle pauses it.
-	s.touchActivity()
 	s.prefetch = newPrefetcher(s)
 	s.prefetch.start()
+	// A dead delta cursor means changes were missed: one
+	// full calibration round, then channel maintenance
+	// resumes on the re-baselined cursor.
+	if s.deps.Feed != nil && s.deps.Feed.OnCursorInvalid == nil {
+		s.deps.Feed.OnCursorInvalid = s.prefetch.calibrate
+	}
 	return nil
 }
 
@@ -676,7 +663,6 @@ func (s *Server) resolveParent(rc *requestCtx, parentID string) (ref string, ite
 // for prefetch, warming the next level.
 func (s *Server) handleChildren(ctx context.Context, w http.ResponseWriter, r *http.Request, rc *requestCtx) *apiError {
 	started := time.Now()
-	s.touchActivity()
 	parentID := r.URL.Query().Get("parentId")
 	pageToken := r.URL.Query().Get("pageToken")
 	parentRef, parentItem, aerr := s.resolveParent(rc, parentID)
@@ -1460,12 +1446,21 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 
 	var it *cache.FPItem
 	var ref, parentID, parentRef, name string
+	// tombstoned: the cloud copy was deleted and the row is
+	// already a tombstone, but a materialised local edit is
+	// being saved. Refusing with not_found stranded that
+	// edit in the editor (the system retries the same save
+	// forever); the established rule is to preserve it as a
+	// conflict copy (fileops ForceConflictCopy). A deleted
+	// folder has nothing to preserve.
+	tombstoned := false
 	if body.ID != "" {
 		var err error
 		it, err = s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID)
-		if err != nil || it == nil || it.Deleted {
+		if err != nil || it == nil || (it.Deleted && it.IsDir) {
 			return errNotFound
 		}
+		tombstoned = it.Deleted
 		if isNativeMime(it.Mime) {
 			return &apiError{"read_only_native", 403,
 				"这是 Google 原生文档，只能查看；如需编辑请在浏览器中打开", false, 0}
@@ -1528,7 +1523,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, rc *reques
 		rc.mount.DisplayName, rc.mount.Provider, body.Size, shortTaskID(task.TaskID))
 	go func() {
 		defer release()
-		s.runUpload(ctx, rc, it, ref, parentID, parentRef, name, abs, body, task)
+		s.runUpload(ctx, rc, it, ref, parentID, parentRef, name, abs, body, task, tombstoned)
 	}()
 	s.writeJSON(w, taskDTO{TaskID: task.TaskID, State: "running", BytesTotal: body.Size})
 	return nil
@@ -1598,7 +1593,8 @@ func effectiveBaseVersion(it *cache.FPItem, echoed string) string {
 }
 
 func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem,
-	ref, parentID, parentRef, name, abs string, body uploadBody, task *cache.FPStagingTask) {
+	ref, parentID, parentRef, name, abs string, body uploadBody, task *cache.FPStagingTask,
+	tombstoned bool) {
 	defer s.tasks.Delete(task.TaskID)
 	defer func() { _ = os.Remove(abs) }()
 	unlock := s.lockUpload(uploadLockKey(rc.domain.DomainID, it, ref))
@@ -1615,6 +1611,12 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 		if fresh, err := s.deps.DB.FPItemByID(rc.domain.DomainID, it.ItemID); err == nil && fresh != nil {
 			it = fresh
 			ref, parentID, parentRef, name = joinRef(it.ParentRef, it.Name), it.ParentID, it.ParentRef, it.Name
+			// Deleted (cloud or Finder) while this save was
+			// queued behind another: same preservation rule
+			// as a tombstone seen at the door.
+			if fresh.Deleted {
+				tombstoned = true
+			}
 		}
 	}
 	started := time.Now()
@@ -1632,6 +1634,7 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 		opts.BaseHash = it.BaseHash
 		opts.HashKind = it.HashKind
 	}
+	opts.ForceConflictCopy = tombstoned
 	if body.Mtime != "" {
 		if t, err := time.Parse(time.RFC3339, body.Mtime); err == nil {
 			opts.PreserveModTime = t
@@ -1690,6 +1693,11 @@ func (s *Server) runUpload(ctx context.Context, rc *requestCtx, it *cache.FPItem
 			it.ModTime = node.ModTime.UTC().Format(time.RFC3339)
 		}
 		_ = s.deps.DB.UpsertFPItem(it)
+		task.ItemID = it.ItemID
+	} else if res.Skipped && tombstoned {
+		// Unchanged content against a tombstone: the delete
+		// stands. ensureItem would resurrect the row (and
+		// Finder would show the deleted file again).
 		task.ItemID = it.ItemID
 	} else if stored, err := s.ensureItem(rc.domain, node, parentID, parentRef); err == nil {
 		stored.BaseVersion = node.Version
@@ -1956,6 +1964,20 @@ func (s *Server) handleDelete(ctx context.Context, w http.ResponseWriter, r *htt
 	if it.Deleted {
 		s.writeJSON(w, map[string]any{"ok": true}) // result-idempotent
 		return nil
+	}
+	// Same lock as uploads/renames of this item: deleting
+	// while a save is in flight let the upload land after
+	// the delete and resurrect the file the user just
+	// removed (or conflict-copy it back into view). Queue
+	// behind the save, then delete what it actually wrote.
+	unlock := s.lockUpload(uploadLockKey(rc.domain.DomainID, it, ""))
+	defer unlock()
+	if fresh, ferr := s.deps.DB.FPItemByID(rc.domain.DomainID, body.ID); ferr == nil && fresh != nil {
+		it = fresh
+		if it.Deleted {
+			s.writeJSON(w, map[string]any{"ok": true}) // result-idempotent
+			return nil
+		}
 	}
 	// Heal a no-stable-ID row before tombstoning it, or a
 	// trash restore reappearing with its stable ID mints a

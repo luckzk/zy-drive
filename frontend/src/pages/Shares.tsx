@@ -158,7 +158,7 @@ export default function SharesPage({
       {/* v0.53.0：mounts 还在加载时先渲染骨架——App 启动时
           mounts 初始是 []，旧顺序会先闪一下“还没有支持列出
           分享的网盘”的错误空态。 */}
-      {mountsLoading ? (
+      {mountsLoading && supported.length === 0 ? (
         <div style={{ display: 'grid', gap: 8 }}>
           {[0, 1, 2, 3].map((i) => (
             <Skeleton key={i} height={36} />

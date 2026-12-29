@@ -84,6 +84,7 @@ export function KeyProviderForm({
   proxyRef,
   setProxyRef,
   proxies,
+  configPending = false,
 }: {
   provider: ProviderKind | null
   step: 1 | 2 | 3
@@ -159,6 +160,9 @@ export function KeyProviderForm({
   proxyRef: string
   setProxyRef: Dispatch<SetStateAction<string>>
   proxies: ProxyEntry[]
+  // 重授权现有设置（代理/公开域名/Cloudflare 账号）还没读
+  // 到：这三项与保存/测试禁用，免得空值清掉原配置。
+  configPending?: boolean
 }) {
   return (
           <>
@@ -173,7 +177,7 @@ export function KeyProviderForm({
               <label>分组（可选）</label>
               <input className="input" placeholder="例如：工作、个人，留空为“未分组”" value={group} onChange={(e) => setGroup(e.target.value)} />
             </div>
-            <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
+            <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} disabled={configPending} />
             {provider === 's3' && (
               <>
                 <div className="field">
@@ -284,6 +288,7 @@ export function KeyProviderForm({
                     autoComplete="off"
                     placeholder="例如 img.example.com 或 pub-xxxx.r2.dev"
                     value={publicDomain}
+                    disabled={configPending}
                     onChange={(e) => setPublicDomain(e.target.value)}
                   />
                   <div className="hint">
@@ -297,6 +302,7 @@ export function KeyProviderForm({
                     autoComplete="off"
                     placeholder="只对 Cloudflare R2 有效；清空 = 关闭监控"
                     value={cfAccountId}
+                    disabled={configPending}
                     onChange={(e) => setCfAccountId(e.target.value)}
                   />
                 </div>
@@ -518,11 +524,11 @@ export function KeyProviderForm({
               <button className="btn" disabled={saving || testState === 'testing'} onClick={requestClose}>
                 取消
               </button>
-              <button className="btn" disabled={saving || testState === 'testing'} onClick={() => void testConnection()}>
+              <button className="btn" disabled={saving || testState === 'testing' || configPending} onClick={() => void testConnection()}>
                 {testState === 'testing' ? '测试中…' : '测试连接'}
               </button>
-              <button className="btn-primary" disabled={saving || testState === 'testing'} onClick={() => void saveKeyMount()}>
-                {saving ? '保存中…' : '保存'}
+              <button className="btn-primary" disabled={saving || testState === 'testing' || configPending} onClick={() => void saveKeyMount()}>
+                {saving ? '保存中…' : configPending ? '读取设置中…' : '保存'}
               </button>
             </div>
           </>

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/version"
@@ -136,5 +137,85 @@ func TestFPHelperDisabledNeverEnsures(t *testing.T) {
 	fakeHelper(t, a, version.AppVersion)
 	if a.ensureFPHelper() {
 		t.Fatal("disabled switch must not adopt helper")
+	}
+}
+
+// Helper lifecycle (2026-12-29): runs only while a mount
+// is on; last mount off → exit after grace once no
+// transfer is in flight, never mid-save.
+func TestFPHelperIdleExitDecision(t *testing.T) {
+	a := fpHelperTestApp(t)
+	now := time.Now()
+	// No domains: first sighting starts the idle clock.
+	exit, since, waiting := a.fpHelperShouldExit(now, time.Time{})
+	if exit || since.IsZero() || waiting != 0 {
+		t.Fatalf("first idle sighting = exit=%v since=%v waiting=%d", exit, since, waiting)
+	}
+	// Inside grace: stay.
+	if exit, _, _ := a.fpHelperShouldExit(now.Add(fpHelperIdleGrace/2), since); exit {
+		t.Fatal("exited inside grace")
+	}
+	// Past grace, nothing in flight: exit.
+	if exit, _, _ := a.fpHelperShouldExit(now.Add(fpHelperIdleGrace+time.Second), since); !exit {
+		t.Fatal("did not exit past grace with no mount on")
+	}
+	// In-flight transfer holds the exit open.
+	if err := a.DB.InsertFPStagingTask(&cache.FPStagingTask{
+		TaskID: "t-run", DomainID: "dom-1", ItemID: "f-1",
+		Direction: "upload", State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	exit, _, waiting = a.fpHelperShouldExit(now.Add(fpHelperIdleGrace+time.Second), since)
+	if exit || waiting != 1 {
+		t.Fatalf("in-flight transfer: exit=%v waiting=%d, want held open", exit, waiting)
+	}
+	// A mount on clears the idle clock and stays.
+	if err := a.DB.UpsertFPDomain(&cache.FPDomain{DomainID: "dom-1",
+		MountID: "mnt-1", DisplayName: "工作", State: "on", Token: "tok"}); err != nil {
+		t.Fatal(err)
+	}
+	exit, since, _ = a.fpHelperShouldExit(now.Add(time.Hour), since)
+	if exit || !since.IsZero() {
+		t.Fatalf("mount on: exit=%v since=%v, want stay + clock cleared", exit, since)
+	}
+	// Reload with everything off and no runtime: no-op,
+	// no panic (feeds/descriptor handled when a runtime
+	// exists).
+	if err := a.DB.UpsertFPDomain(&cache.FPDomain{DomainID: "dom-1",
+		MountID: "mnt-1", DisplayName: "工作", State: "off", Token: "tok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ReloadFPDomains(); err != nil {
+		t.Fatalf("all-off reload: %v", err)
+	}
+	// Live helper with no mount on says it is exiting, not
+	// that mounts are usable.
+	fakeHelper(t, a, version.AppVersion)
+	st := a.GetFPHelperStatus()
+	if !st.Running || !strings.Contains(st.StateText, "自动退出") {
+		t.Fatalf("idle live status = %+v", st)
+	}
+}
+
+// The daemon loop itself exits when started with no mount
+// on (login-item RunAtLoad with mounts off must not leave
+// a resident process behind).
+func TestRunFPHelperExitsWithNoMountOn(t *testing.T) {
+	a := fpHelperTestApp(t)
+	oldCheck, oldGrace := fpHelperCheckInterval, fpHelperIdleGrace
+	fpHelperCheckInterval, fpHelperIdleGrace = 10*time.Millisecond, 30*time.Millisecond
+	defer func() { fpHelperCheckInterval, fpHelperIdleGrace = oldCheck, oldGrace }()
+	done := make(chan error, 1)
+	go func() { done <- a.RunFPHelper(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunFPHelper: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("helper did not idle-exit with no mount on")
+	}
+	if _, err := os.Stat(a.fpHelperStatePath()); !os.IsNotExist(err) {
+		t.Fatal("state file left behind after idle exit")
 	}
 }

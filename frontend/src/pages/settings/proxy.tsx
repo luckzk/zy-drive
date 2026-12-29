@@ -8,6 +8,7 @@ import { Skeleton, staggerStyle } from '../../components/motion'
 import { BrandLogo, IconPencil, IconRefresh, IconTrash } from '../../components/icons'
 import { SectionHead, Row, type QuickAddCandidate } from './shared'
 import ZySelect from '../../components/ZySelect'
+import { mountListView, mountProxyNotice } from '../../lib/mountList'
 
 export function ProxySection({
   changeMountProxy,
@@ -21,6 +22,7 @@ export function ProxySection({
   mounts,
   mountsError,
   mountsLoading,
+  mountsFresh = true,
   onAddMount,
   openProxyTestDialog,
   proxies,
@@ -49,6 +51,7 @@ export function ProxySection({
   mounts: Mount[]
   mountsError: string | null
   mountsLoading: boolean
+  mountsFresh?: boolean
   onAddMount: () => void
   openProxyTestDialog: (proxyRef: string, title: string) => void
   proxies: ProxyEntry[]
@@ -66,6 +69,10 @@ export function ProxySection({
   startAddProxy: () => void
   startEditProxy: (p: ProxyEntry) => void
 }) {
+  const view = mountListView(mounts.length, mountsLoading, mountsError)
+  // 防误改：种子行 proxyRef 恒为空（不进缓存），新鲜数据到
+  // 达前/刷新失败时下拉禁用，见 mountProxyNotice。
+  const proxyNotice = mountProxyNotice(mountsFresh, mountsLoading, mountsError)
   return (
     <section className="settings-card">
     <SectionHead section="proxy" title="代理" desc="代理列表 + 每个网盘走哪个代理：跟随全局、直连，或单独指一个已保存的代理。改完立即生效，不用重启；全局代理模式与手动地址在网络里。" />
@@ -153,7 +160,7 @@ export function ProxySection({
         新增代理
       </button>
     </Row>
-    {mountsLoading ? (
+    {view.kind === 'skeleton' ? (
       <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载网盘">
         {[0, 1].map((i) => (
           <div key={i} className="agent-row">
@@ -166,7 +173,7 @@ export function ProxySection({
           </div>
         ))}
       </div>
-    ) : mountsError ? (
+    ) : view.kind === 'error' ? (
       <div className="error-box">
         {mountsError}
         <div style={{ marginTop: 8 }}>
@@ -175,7 +182,7 @@ export function ProxySection({
           </button>
         </div>
       </div>
-    ) : mounts.length === 0 ? (
+    ) : view.kind === 'empty' ? (
       <>
         <p className="muted" style={{ margin: '0 0 12px' }}>还没有网盘：先添加网盘，这里才会列出每盘的代理选择。</p>
         <button className="btn-primary" onClick={onAddMount}>
@@ -184,6 +191,18 @@ export function ProxySection({
       </>
     ) : (
       <>
+        {proxyNotice.text && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', margin: '0 0 8px' }}>
+            <span className="muted" style={{ fontSize: 13 }}>
+              {proxyNotice.text}
+            </span>
+            {proxyNotice.retry && (
+              <button className="btn btn-sm" style={{ width: 'fit-content' }} onClick={() => void loadMounts()}>
+                {t(lang, 'retry')}
+              </button>
+            )}
+          </div>
+        )}
         {mounts.map((m) => (
           <div key={m.id} className="agent-row">
             <div className="agent-main">
@@ -203,7 +222,7 @@ export function ProxySection({
                   id={`mount-proxy-${m.id}`}
                   ariaLabel={`${m.displayName} 的代理`}
                   style={{ minWidth: 140, maxWidth: 220 }}
-                  disabled={mountProxyBusy[m.id]}
+                  disabled={mountProxyBusy[m.id] || proxyNotice.disabled}
                   value={mountProxyDraft[m.id] ?? proxySelectValue(m)}
                   onChange={(v) => void changeMountProxy(m, v)}
                   options={[
@@ -221,7 +240,13 @@ export function ProxySection({
               {/* v0.54.0：每盘实际生效值（跟随全局时把全局当前
                   值展开，不用再去网络节对照）。 */}
               <div className="agent-meta" style={{ marginTop: 4 }}>
-                {effectiveProxyLabel(m)}
+                {/* 新鲜数据到达前种子 proxyRef 是假的「跟随全
+                    局」，实际生效值只能说还没读到，不编。 */}
+                {mountsFresh
+                  ? effectiveProxyLabel(m)
+                  : mountsError
+                    ? '实际生效：还没读到这个网盘现在的代理，刷新成功后显示'
+                    : '实际生效：正在读取这个网盘现在的代理…'}
               </div>
               {mountProxyMsg[m.id] && (
                 <div style={{ fontSize: 13, marginTop: 4, color: 'var(--danger)' }}>

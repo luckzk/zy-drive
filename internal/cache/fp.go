@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/logredact"
@@ -199,6 +200,8 @@ func (db *DB) DeleteFPDataForMount(mountID string) error {
 	}{
 		{`DELETE FROM fp_staging WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
 		{`DELETE FROM fp_dir_cache WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
+		{`DELETE FROM fp_prefetch_jobs WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
+		{`DELETE FROM fp_prefetch_state WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
 		{`DELETE FROM fp_items WHERE domain_id IN (SELECT domain_id FROM fp_domains WHERE mount_id = ?)`, mountID},
 		{`DELETE FROM fp_domains WHERE mount_id = ?`, mountID},
 		{`DELETE FROM change_log WHERE mount_id = ?`, mountID},
@@ -345,6 +348,16 @@ func (db *DB) FPKnownItems(domainID string) ([]*FPItem, error) {
 		 WHERE domain_id = ? AND deleted = 0 ORDER BY parent_id, name`, domainID)
 }
 
+// FPAllItems is FPKnownItems plus tombstones: local-copy
+// inspection must still recognise a materialised file
+// whose cloud copy was deleted (its local edit is exactly
+// what must not be thrown away).
+func (db *DB) FPAllItems(domainID string) ([]*FPItem, error) {
+	return db.queryFPItems(
+		`SELECT `+fpItemCols+` FROM fp_items
+		 WHERE domain_id = ? ORDER BY parent_id, name`, domainID)
+}
+
 func (db *DB) queryFPItems(q string, args ...any) ([]*FPItem, error) {
 	rows, err := db.SQL.Query(q, args...)
 	if err != nil {
@@ -369,6 +382,28 @@ func (db *DB) queryFPItems(q string, args ...any) ([]*FPItem, error) {
 // the new tail seq. Seq assignment is MAX(seq)+1 inside the
 // write transaction (plan §3.1).
 func (db *DB) AppendChanges(mountID string, entries []ChangeEntry) (int64, error) {
+	// Read-then-write transaction: a concurrent writer
+	// (prefetch progress, another mount's round) committing
+	// between the MAX(seq) read and the insert surfaces as
+	// SQLITE_BUSY_SNAPSHOT, which busy_timeout does not
+	// retry. Retry the whole append a few times instead of
+	// dropping change entries.
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		seq, err := db.appendChangesOnce(mountID, entries)
+		if err == nil {
+			return seq, nil
+		}
+		lastErr = err
+		if !strings.Contains(err.Error(), "database is locked") {
+			return 0, err
+		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
+	return 0, lastErr
+}
+
+func (db *DB) appendChangesOnce(mountID string, entries []ChangeEntry) (int64, error) {
 	tx, err := db.SQL.Begin()
 	if err != nil {
 		return 0, err
@@ -662,6 +697,44 @@ func (db *DB) CountFPRunningUploads() (int, error) {
 	return n, nil
 }
 
+// FPUnfinishedUploads counts upload tasks for a domain
+// whose edit may not have reached the cloud: still running,
+// or failed with no later successful upload of the same
+// item. 删本地副本 consults it before removing the local
+// copy that holds those edits. A failed row superseded by
+// a later done row is history, not an unuploaded edit.
+// CountFPRunningTransfers counts mount uploads and
+// downloads in flight right now. The resident helper
+// waits for zero before idle-exiting after the last mount
+// is switched off, so it never kills a transfer mid-save.
+func (db *DB) CountFPRunningTransfers() (int, error) {
+	var n int
+	err := db.SQL.QueryRow(`SELECT COUNT(*) FROM fp_staging
+		WHERE state = 'running'`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("cache: count fp running transfers: %w", err)
+	}
+	return n, nil
+}
+
+func (db *DB) FPUnfinishedUploads(domainID string) (int, error) {
+	var n int
+	err := db.SQL.QueryRow(`SELECT COUNT(*) FROM fp_staging t
+		WHERE t.domain_id = ? AND t.direction = 'upload'
+		  AND (t.state = 'running'
+		    OR (t.state = 'failed' AND NOT EXISTS (
+		      SELECT 1 FROM fp_staging d
+		      WHERE d.domain_id = t.domain_id
+		        AND d.direction = 'upload' AND d.state = 'done'
+		        AND d.item_id = t.item_id AND d.item_id <> ''
+		        AND d.updated_at >= t.updated_at)))`,
+		domainID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("cache: count unfinished fp uploads: %w", err)
+	}
+	return n, nil
+}
+
 func (db *DB) UpdateFPStagingTask(t *FPStagingTask) error {
 	// item_id must be written too: a brand-new file's upload
 	// task is inserted without one and only learns the
@@ -803,6 +876,49 @@ func (db *DB) FPDirCacheMarkStaleByParentRef(domainID, parentRef string) error {
 	return nil
 }
 
+// FPDirCacheMarkAllStale flags every cached folder of a
+// domain for refresh, returning how many. Used when the
+// delta cursor dies and the feed re-baselines: changes in
+// the gap are unknowable, so no cached listing may keep
+// claiming freshness — the calibration round re-lists the
+// whole tree (listings stay served stale-first meanwhile).
+func (db *DB) FPDirCacheMarkAllStale(domainID string) (int, error) {
+	res, err := db.SQL.Exec(`UPDATE fp_dir_cache SET stale = 1
+		WHERE domain_id = ? AND stale = 0`, domainID)
+	if err != nil {
+		return 0, fmt.Errorf("cache: mark all fp dir cache stale: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// FPDirCacheSetItemCount updates a cached folder's item
+// count in place without touching freshness: a local
+// create/delete already updated the item rows the listing
+// is served from, so only the count is owed.
+func (db *DB) FPDirCacheSetItemCount(domainID, parentID string, count int) error {
+	_, err := db.SQL.Exec(`UPDATE fp_dir_cache SET item_count = ?
+		WHERE domain_id = ? AND parent_id = ?`,
+		count, domainID, NormalizeFPParentID(domainID, parentID))
+	if err != nil {
+		return fmt.Errorf("cache: set fp dir cache item count: %w", err)
+	}
+	return nil
+}
+
+// FPDirCacheUpdateParentRef rewrites a cached folder's
+// stored ref after a local rename/move, without marking
+// the listing stale: its children did not change.
+func (db *DB) FPDirCacheUpdateParentRef(domainID, parentID, parentRef string) error {
+	_, err := db.SQL.Exec(`UPDATE fp_dir_cache SET parent_ref = ?
+		WHERE domain_id = ? AND parent_id = ?`,
+		parentRef, domainID, NormalizeFPParentID(domainID, parentID))
+	if err != nil {
+		return fmt.Errorf("cache: update fp dir cache parent ref: %w", err)
+	}
+	return nil
+}
+
 // FPDirCacheList returns every cached folder of a domain,
 // shallowest (root) first — the prefetch frontier source.
 func (db *DB) FPDirCacheList(domainID string) ([]*FPDirCache, error) {
@@ -933,6 +1049,15 @@ func (db *DB) ClearFPDirCache(domainID string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM fp_dir_cache WHERE domain_id = ?`, domainID); err != nil {
+		return fmt.Errorf("cache: clear fp dir cache: %w", err)
+	}
+	// Clearing the cache restarts acquisition from scratch:
+	// the old round's queue/progress would claim folders are
+	// done that no longer have listings.
+	if _, err := tx.Exec(`DELETE FROM fp_prefetch_jobs WHERE domain_id = ?`, domainID); err != nil {
+		return fmt.Errorf("cache: clear fp dir cache: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM fp_prefetch_state WHERE domain_id = ?`, domainID); err != nil {
 		return fmt.Errorf("cache: clear fp dir cache: %w", err)
 	}
 	for _, it := range items {

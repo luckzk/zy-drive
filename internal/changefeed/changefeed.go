@@ -188,6 +188,11 @@ type Feed struct {
 	// RecordLocal alike) — the directory-cache invalidation
 	// hook. Called synchronously; keep it cheap.
 	OnEntries func(mountID string, entries []cache.ChangeEntry)
+	// OnCursorInvalid, when set, is called when a delta
+	// cursor dies and is cleared for re-baselining — the
+	// directory cache uses it to run one full calibration
+	// round, since changes in the gap are unknowable.
+	OnCursorInvalid func(mountID string)
 
 	statsOnce sync.Once
 	statsBook *statsBook
@@ -788,6 +793,9 @@ func (f *Feed) noteRoundError(mountID, cursor string, err error) {
 			if tail, terr := f.DB.ChangeLogTail(mountID); terr == nil {
 				f.OnChanges(mountID, tail)
 			}
+		}
+		if f.OnCursorInvalid != nil {
+			f.OnCursorInvalid(mountID)
 		}
 		return
 	}

@@ -486,6 +486,7 @@ export const api = {
   setFPHelperEnabled: (enabled: boolean) => DesktopService.setFPHelperEnabled(enabled),
   clearFPCache: (mountID: string) => DesktopService.clearFPCache(mountID),
   resetFPData: () => DesktopService.resetFPData(),
+  openLogFolder: () => DesktopService.openLogFolder(),
   revealFPDomainInFinder: (mountID: string) => DesktopService.revealFPDomainInFinder(mountID),
   deleteFPLocalCopies: (mountID: string) => DesktopService.deleteFPLocalCopies(mountID),
   // Pro 激活（v0.73.5）：公开构建 licenseStatus 返回

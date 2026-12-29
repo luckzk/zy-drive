@@ -2,11 +2,14 @@
 package sync
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/storage"
 )
 
 // Conflict is a path both sides changed since the last sync.
@@ -23,8 +26,8 @@ import (
 //     offered as a batch shortcut — and only as an explicit choice
 //     the user picks in the preview, never a silent automatic.
 //   - The losing side's copy is always preserved under
-//     "name (conflict copy from <side> <date>).ext"; nothing is
-//     quietly deleted.
+//     "name (conflict copy from <side> <date> <time>).ext";
+//     nothing is quietly deleted.
 type Conflict struct {
 	Path     string
 	SrcMod   time.Time
@@ -46,11 +49,24 @@ func ResolveConflict(path, losingSide string, losingMod time.Time) Conflict {
 }
 
 // ConflictCopyName builds the preserved name for the losing copy:
-// "name (conflict copy from <side> <date>).ext", e.g.
-// "notes (conflict copy from left 2026-11-28).md". <side> is
-// "left"/"right" (or a mount name); <date> is the losing copy's
-// modification date (today when unknown).
+// "name (conflict copy from <side> <date> <time>).ext", e.g.
+// "notes (conflict copy from left 2026-11-28 09-30-05).md".
+// <side> is "left"/"right" (or a mount name); the timestamp is
+// the losing copy's modification time (now when unknown). The
+// time-of-day is load-bearing: a date-only name made a second
+// same-day conflict overwrite the first preserved copy — the
+// exact silent loss the conflict rule exists to prevent.
 func ConflictCopyName(path, side string, mod time.Time) string {
+	return ConflictCopyNameN(path, side, mod, 1)
+}
+
+// ConflictCopyNameN is ConflictCopyName with a sequence number
+// for the case even the timestamped name is taken (two
+// conflicts inside the same second, or a retry): n>=2 appends
+// " <n>" inside the parentheses. Callers that write the copy
+// must pick n by checking existence (freeConflictCopyName),
+// never by assuming the first name is free.
+func ConflictCopyNameN(path, side string, mod time.Time, n int) string {
 	ext := ""
 	base := path
 	if i := strings.LastIndex(path, "."); i > strings.LastIndex(path, "/") {
@@ -59,8 +75,48 @@ func ConflictCopyName(path, side string, mod time.Time) string {
 	if mod.IsZero() {
 		mod = time.Now()
 	}
-	return fmt.Sprintf("%s (conflict copy from %s %s)%s",
-		base, side, mod.Format("2006-01-02"), ext)
+	seq := ""
+	if n >= 2 {
+		seq = fmt.Sprintf(" %d", n)
+	}
+	return fmt.Sprintf("%s (conflict copy from %s %s%s)%s",
+		base, side, mod.Format("2006-01-02 15-04-05"), seq, ext)
+}
+
+// freeConflictCopyName returns the first conflict-copy name
+// that does not exist on dst yet, incrementing the sequence
+// number past taken names. A Stat failure that is not a
+// provable not-found aborts: writing anyway could overwrite
+// an earlier preserved copy, which is worse than failing the
+// item for a retry.
+func freeConflictCopyName(ctx context.Context, dst storage.Provider, path, side string, mod time.Time) (string, error) {
+	for n := 1; n <= 1000; n++ {
+		name := ConflictCopyNameN(path, side, mod, n)
+		if _, err := dst.Stat(ctx, name); err == nil {
+			continue // taken; next sequence number
+		} else if isConflictNameFree(err) {
+			return name, nil
+		} else {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("冲突副本太多，找不到没被占用的名字，请先清理旧的冲突副本后重试")
+}
+
+// isConflictNameFree classifies a Stat error as provably
+// absent (mirrors fileops.IsNotFound; kept local so the sync
+// engine does not import the FP file-operations layer).
+func isConflictNameFree(err error) bool {
+	if errors.Is(err, storage.ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "404") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "notfound") ||
+		strings.Contains(msg, "not_found") ||
+		strings.Contains(msg, "no such") ||
+		strings.Contains(msg, "itemnotfound")
 }
 
 // BuildBidirectionalPlan merges two change lists (source-vs-baseline and

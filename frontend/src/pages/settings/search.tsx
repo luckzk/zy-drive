@@ -5,6 +5,7 @@ import type { Mount, Settings } from '../../mygo'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import { BrandLogo } from '../../components/icons'
 import { SectionHead, Switch, Row } from './shared'
+import { mountListView } from '../../lib/mountList'
 
 export function SearchSection({
   changeMountSearchLive,
@@ -31,6 +32,7 @@ export function SearchSection({
   searchLive: boolean
   settingsLoading: boolean
 }) {
+  const view = mountListView(mounts.length, mountsLoading, mountsError)
   return (
     <section className="settings-card">
     <SectionHead section="search" title="跨盘实时搜索" desc="打开时，命令面板一次搜全部网盘：先问各家实时搜索，问不到的用本地文件名索引补。只搜文件名，不搜文件内容。" />
@@ -54,14 +56,14 @@ export function SearchSection({
             <p className="muted" style={{ margin: '0 0 4px' }}>
               已关：现在只搜本地索引。打开总开关后，可以再按网盘单独开关。
             </p>
-          ) : mountsLoading ? (
+          ) : view.kind === 'skeleton' ? (
             <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载网盘列表">
               <Skeleton height={36} width="80%" />
               <Skeleton height={36} width="60%" />
             </div>
-          ) : mountsError ? (
+          ) : view.kind === 'error' ? (
             <div className="error-box">{mountsError}</div>
-          ) : mounts.length === 0 ? (
+          ) : view.kind === 'empty' ? (
             <>
               <p className="muted" style={{ margin: '0 0 12px' }}>还没有网盘：先添加网盘，这里才会列出能实时搜索的云盘。</p>
               <button className="btn-primary" onClick={onAddMount}>
@@ -70,7 +72,7 @@ export function SearchSection({
             </>
           ) : (
             <>
-              <p className="muted" style={{ margin: '0 0 8px' }}>支持实时搜索的云盘：</p>
+              <p className="muted" style={{ margin: '0 0 8px' }}>支持实时搜索的云盘：{view.staleError ? `（列表刷新失败，先显示上次的）` : view.updating ? '（更新中…）' : ''}</p>
               {mounts.map((m) => {
                 const indexOnly = m.provider === 's3' || m.provider === 'local' || m.provider === 'mega'
                 return (

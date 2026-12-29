@@ -15,6 +15,12 @@
 // 先例（分组折叠、视图、排序、图床目标镜像），且缓存只服务
 // 首屏渲染，真相永远以核心刷新结果为准。
 //
+// 前提：页面源必须跨启动稳定。核心默认绑固定回环端口
+// （cmd/core/listen.go preferredAddr），源不变 localStorage
+// 才读得回；随机端口时代每次启动都是新源，这份缓存（含配
+// 额）从没命中过——卡片靠 SQLite 摘要出现，容量却要等探
+// 针。固定端口被占用回退随机时，那一次启动缓存未命中。
+//
 // 安全：白名单字段逐个挑，绝不整对象落盘——Mount 的
 // accountId（凭证引用）、cloudflareAccountId、publicDomain
 // 不进缓存；Node 的 thumbUrl/webUrl（短时效签名链接）、
@@ -72,6 +78,12 @@ export function sanitizeMount(m: Mount): Mount {
     rootRef: m.rootRef,
     rootLabel: m.rootLabel,
     workspaceLabel: m.workspaceLabel,
+    workspaceId: m.workspaceId,
+    // Drime 账号标识是非敏感的账号 id（mygo 注释明说
+    // non-secret）：不进缓存的话添加向导的「已添加」种子标
+    // 记永远对不上账号、第一帧不生效。凭证引用 accountId
+    // 仍剥掉，两者不是一回事。
+    drimeAccountId: m.drimeAccountId,
     familyCloud: m.familyCloud,
     familySourceMountId: m.familySourceMountId,
     endpointHost: m.endpointHost,
@@ -260,11 +272,20 @@ export function saveFirstScreenCache(
   if (!storage) return
   try {
     const prev = loadFirstScreenCache(storage)
+    // 只带 quotas 的空 patch 不许抹掉已有配额：启动早期
+    // loadQuotas 可能在网盘还没建完时拿到空结果，此时内存里
+    // 的配额表是空的，照写就把上次缓存的容量全清了，下次打
+    // 开又是有盘没容量。删盘清理的 patch 同时带 mounts，走
+    // 正常替换不受影响。
+    const quotasPatch =
+      patch.quotas && Object.keys(patch.quotas).length === 0 && !patch.mounts
+        ? undefined
+        : patch.quotas
     const next: FirstScreenCache = {
       version: FIRST_SCREEN_CACHE_VERSION,
       savedAt: patch.savedAt ?? prev?.savedAt ?? Date.now(),
       mounts: patch.mounts ?? prev?.mounts ?? [],
-      quotas: patch.quotas ?? prev?.quotas ?? {},
+      quotas: quotasPatch ?? prev?.quotas ?? {},
       activeMountId: patch.activeMountId !== undefined ? patch.activeMountId : (prev?.activeMountId ?? null),
       agentStatus: patch.agentStatus !== undefined ? patch.agentStatus : (prev?.agentStatus ?? null),
       syncJobCount: patch.syncJobCount ?? prev?.syncJobCount ?? 0,
@@ -272,9 +293,19 @@ export function saveFirstScreenCache(
       lang: patch.lang ?? prev?.lang ?? 'zh',
       listing: patch.listing !== undefined ? patch.listing : (prev?.listing ?? null),
     }
-    storage.setItem(FIRST_SCREEN_CACHE_KEY, JSON.stringify(next))
+    try {
+      storage.setItem(FIRST_SCREEN_CACHE_KEY, JSON.stringify(next))
+    } catch {
+      // 多半是 listing 把 localStorage 撑满了：丢掉列表重试，
+      // 网盘卡片+配额（首屏最要紧的）必须保住，不能整包陪葬。
+      try {
+        storage.setItem(FIRST_SCREEN_CACHE_KEY, JSON.stringify({ ...next, listing: null }))
+      } catch {
+        // 还写不进去就下次启动走无缓存路径，不打扰用户。
+      }
+    }
   } catch {
-    // 写不进去就下次启动走无缓存路径，不打扰用户。
+    // 读旧缓存失败等异常：不打扰用户。
   }
 }
 
@@ -329,7 +360,15 @@ export function mergeQuotas(
 ): Record<string, MountQuota> {
   const next = { ...current }
   for (const q of fresh) {
-    if (q.error && !isQuotaAuthExpiredError(q.error) && next[q.mountId] && !next[q.mountId].error) continue
+    if (!q || !q.mountId) continue
+    const old = next[q.mountId]
+    if (q.error && !isQuotaAuthExpiredError(q.error) && old && !old.error) continue
+    // 「查到了但没数字」（used/total 都是 0、非不限量、无错
+    // 误）不许盖掉缓存里的真实容量：那是未知，不是清零。
+    // 确认不限量（unlimited）是真结论，照常覆盖。
+    const freshUnknown = !q.error && !q.unlimited && q.used === 0 && q.total === 0
+    const oldReal = old && !old.error && (old.unlimited || old.used > 0 || old.total > 0)
+    if (freshUnknown && oldReal) continue
     next[q.mountId] = q
   }
   return next

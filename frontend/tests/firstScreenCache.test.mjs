@@ -206,3 +206,77 @@ test('删盘清缓存残留：配额/列表/active 一并清，别的盘不动',
   assert.equal(kept.activeMountId, 'a')
   assert.equal(kept.listing.mountId, 'a')
 })
+
+test('不限量盘配额进缓存：读回仍是不限量，不和未知混淆', () => {
+  const s = fakeStorage()
+  saveFirstScreenCache(
+    {
+      savedAt: 1000,
+      mounts: [mount('s3')],
+      quotas: { s3: { mountId: 's3', used: 0, total: 0, unlimited: true, isLocalDisk: false } },
+    },
+    s,
+  )
+  const got = loadFirstScreenCache(s)
+  assert.equal(got.quotas.s3.unlimited, true)
+})
+
+test('空配额 patch 不抹已有缓存容量（启动早期空结果）', () => {
+  const s = fakeStorage()
+  saveFirstScreenCache(
+    { savedAt: 1, mounts: [mount('a')], quotas: { a: { mountId: 'a', used: 5, total: 10, unlimited: false, isLocalDisk: false } } },
+    s,
+  )
+  saveFirstScreenCache({ quotas: {} }, s)
+  assert.equal(loadFirstScreenCache(s).quotas.a.used, 5)
+  // 删盘清理同时带 mounts：空配额照常替换。
+  saveFirstScreenCache({ mounts: [], quotas: {} }, s)
+  assert.deepEqual(loadFirstScreenCache(s).quotas, {})
+})
+
+test('刷新拿到没数字的结果不盖缓存容量，不限量结论照常覆盖', () => {
+  const current = { a: { mountId: 'a', used: 5, total: 10, unlimited: false, isLocalDisk: false } }
+  const unknown = mergeQuotas(current, [
+    { mountId: 'a', used: 0, total: 0, unlimited: false, isLocalDisk: false },
+  ])
+  assert.equal(unknown.a.used, 5)
+  const unlimited = mergeQuotas(current, [
+    { mountId: 'a', used: 0, total: 0, unlimited: true, isLocalDisk: false },
+  ])
+  assert.equal(unlimited.a.unlimited, true)
+})
+
+test('缓存写满时丢列表重试，网盘与配额保住', () => {
+  const map = new Map()
+  const s = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => {
+      if (v.includes('"listing":{')) throw new Error('QuotaExceededError')
+      map.set(k, v)
+    },
+    removeItem: (k) => map.delete(k),
+  }
+  saveFirstScreenCache(
+    {
+      savedAt: 1,
+      mounts: [mount('a')],
+      quotas: { a: { mountId: 'a', used: 5, total: 10, unlimited: false, isLocalDisk: false } },
+      listing: makeCachedListing('a', '', [], [{ ref: '/x', path: '/x', name: 'x', isDir: false, size: 1, modTime: '' }], 1),
+    },
+    s,
+  )
+  const got = loadFirstScreenCache(s)
+  assert.equal(got.mounts.length, 1)
+  assert.equal(got.quotas.a.used, 5)
+  assert.equal(got.listing, null)
+})
+
+test('Drime 账号标识进缓存：已添加种子标记能对上账号，凭证引用仍剥掉', () => {
+  const m = sanitizeMount(
+    mount('d', { provider: 'drime', workspaceId: '0', drimeAccountId: 'drime-user-1' }),
+  )
+  assert.equal(m.drimeAccountId, 'drime-user-1')
+  assert.equal(m.workspaceId, '0')
+  assert.equal(m.accountId, '')
+  assert.equal(m.proxyRef, '')
+})

@@ -18,16 +18,56 @@ func modChange(path string, size int64, mod time.Time) Change {
 }
 
 // TestConflictCopyNameFormat: the preserved name is
-// "name (conflict copy from <side> <date>).ext".
+// "name (conflict copy from <side> <date> <time>).ext" —
+// the time-of-day keeps a second same-day conflict from
+// overwriting the first preserved copy, and the sequence
+// number covers same-second collisions.
 func TestConflictCopyNameFormat(t *testing.T) {
-	got := ConflictCopyName("/docs/notes.md", "left", time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC))
-	want := "/docs/notes (conflict copy from left 2026-11-28).md"
+	got := ConflictCopyName("/docs/notes.md", "left", time.Date(2026, 11, 28, 9, 30, 5, 0, time.UTC))
+	want := "/docs/notes (conflict copy from left 2026-11-28 09-30-05).md"
 	if got != want {
 		t.Fatalf("ConflictCopyName = %q, want %q", got, want)
 	}
 	got = ConflictCopyName("/README", "right", time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
-	if got != "/README (conflict copy from right 2026-01-02)" {
+	if got != "/README (conflict copy from right 2026-01-02 00-00-00)" {
 		t.Fatalf("extensionless name = %q", got)
+	}
+	got = ConflictCopyNameN("/docs/notes.md", "left", time.Date(2026, 11, 28, 9, 30, 5, 0, time.UTC), 2)
+	if got != "/docs/notes (conflict copy from left 2026-11-28 09-30-05 2).md" {
+		t.Fatalf("sequenced name = %q", got)
+	}
+}
+
+// TestExecuteConflictKeepBothSecondCopyNotOverwritten: an
+// earlier conflict copy already sitting under the
+// timestamped name must survive; the new copy takes the
+// next sequence number instead of overwriting it.
+func TestExecuteConflictKeepBothSecondCopyNotOverwritten(t *testing.T) {
+	srcMod := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	dstMod := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	first := "/a (conflict copy from left 2026-11-28 10-00-00).txt"
+	src := newMockProvider(map[string][]byte{"/a.txt": []byte("left-v2")}, 0)
+	dst := newMockProvider(map[string][]byte{
+		"/a.txt": []byte("right"),
+		first:    []byte("left-v1-preserved"),
+	}, 0)
+	plan := BuildBidirectionalPlanWithLocal("j1",
+		[]Change{modChange("/a.txt", 7, srcMod)},
+		[]Change{modChange("/a.txt", 5, dstMod)}, true)
+	r := NewRunner(nil, 2, nil)
+	run, err := r.Execute(context.Background(), plan, src, dst, "src", "dst")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if run.Status != domain.RunCompleted {
+		t.Fatalf("run status = %v, want completed", run.Status)
+	}
+	if got := string(dst.files[first]); got != "left-v1-preserved" {
+		t.Fatalf("first conflict copy overwritten: %q", got)
+	}
+	second := "/a (conflict copy from left 2026-11-28 10-00-00 2).txt"
+	if got := string(dst.files[second]); got != "left-v2" {
+		t.Fatalf("second conflict copy %q = %q, want left-v2 (files: %v)", second, got, dst.files)
 	}
 }
 
@@ -114,7 +154,7 @@ func TestExecuteConflictKeepBothDefault(t *testing.T) {
 	if got := string(dst.files["/a.txt"]); got != "right-older" {
 		t.Fatalf("target original = %q, want right-older untouched", got)
 	}
-	copyName := "/a (conflict copy from left 2026-11-28).txt"
+	copyName := "/a (conflict copy from left 2026-11-28 10-00-00).txt"
 	if got := string(dst.files[copyName]); got != "left-newer" {
 		t.Fatalf("conflict copy %q = %q, want left-newer (files: %v)", copyName, got, dst.files)
 	}

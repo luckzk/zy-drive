@@ -8,6 +8,7 @@ import { Skeleton, staggerStyle } from '../../components/motion'
 import QuotaBar from '../../components/QuotaBar'
 import { BrandLogo, IconPencil, IconRefresh, IconRotate, IconTrash } from '../../components/icons'
 import { SectionHead } from './shared'
+import { mountListView } from '../../lib/mountList'
 
 export function DrivesSection({
   deletingMountId,
@@ -54,10 +55,11 @@ export function DrivesSection({
   testMountMsg: Record<string, { ok: boolean; text: string }>
   testingMountId: string | null
 }) {
+  const view = mountListView(mounts.length, mountsLoading, mountsError)
   return (
     <section className="settings-card">
     <SectionHead section="drives" title={t(lang, 'drives')} desc="已添加的网盘：查看状态、更新凭证、重新测试未验证的，或移除。" />
-    {mountsLoading ? (
+    {view.kind === 'skeleton' ? (
       <div style={{ display: 'grid', gap: 8 }} aria-label="正在加载网盘">
         {[0, 1].map((i) => (
           <div key={i} className="agent-row">
@@ -70,7 +72,7 @@ export function DrivesSection({
           </div>
         ))}
       </div>
-    ) : mountsError ? (
+    ) : view.kind === 'error' ? (
       <div className="error-box">
         {mountsError}
         <div style={{ marginTop: 8 }}>
@@ -79,7 +81,7 @@ export function DrivesSection({
           </button>
         </div>
       </div>
-    ) : mounts.length === 0 ? (
+    ) : view.kind === 'empty' ? (
       <div className="empty">
         <h2>还没有添加网盘</h2>
         <p>添加一个网盘后，就能在这里浏览、更新凭证或移除它。</p>
@@ -88,7 +90,13 @@ export function DrivesSection({
         </button>
       </div>
     ) : (
-      mounts.map((m, i) => (
+      <>
+      {(view.updating || view.staleError) && (
+        <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>
+          {view.staleError ? `网盘列表刷新失败，先显示上次的：${mountsError}` : '网盘列表更新中…'}
+        </p>
+      )}
+      {mounts.map((m, i) => (
         <div key={m.id} className="agent-row stagger-item" style={staggerStyle(i)}>
           <div className="agent-main">
             <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -200,7 +208,8 @@ export function DrivesSection({
             </button>
           )}
         </div>
-      ))
+      ))}
+      </>
     )}
     {mounts.length > 0 && (
       <p className="muted" style={{ fontSize: 13, margin: '12px 0 0' }}>

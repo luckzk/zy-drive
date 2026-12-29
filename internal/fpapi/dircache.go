@@ -15,10 +15,13 @@ package fpapi
 // contents are never pre-downloaded — materialisation
 // stays on demand / user-pinned.
 //
-// Invalidation is precise where possible: change-feed
-// entries (remote delta rounds and local FP operations via
-// RecordLocal) mark the touched parent folders stale. The
-// TTL is the backstop for anything the feed cannot name.
+// Invalidation is precise where possible: remote
+// change-feed entries mark the touched parent folders
+// stale; local FP operations (RecordLocal, origin "fp")
+// do not — their item rows are already current and the
+// result was handed back to Finder, so a parent re-List
+// would be pure waste. The TTL is the backstop for
+// anything the feed cannot name.
 
 import (
 	"context"
@@ -31,10 +34,15 @@ import (
 )
 
 // DirCacheTTL bounds how long a cached listing is served
-// without a background refresh. Change-feed invalidation
-// normally beats it; the TTL only covers changes the feed
-// could not attribute to a folder.
-var DirCacheTTL = 10 * time.Minute
+// without a background refresh. The change channel
+// (longpoll / delta cursor) is the maintenance path and
+// normally beats it by far; the TTL only covers changes
+// the feed could not attribute to a folder, and drives
+// the timed re-check rounds of scan-mode drives. One hour
+// (2026-12-29): at 10 minutes a few-thousand-folder drive
+// expired faster than refresh could run, so the queue
+// never drained and progress never completed.
+var DirCacheTTL = time.Hour
 
 // cacheStats counts enumeration outcomes for the periodic
 // [fp-cache] summary (hit rate is the number the user
@@ -143,12 +151,16 @@ func childrenDTOs(items []*cache.FPItem) []Item {
 	return out
 }
 
-// InvalidateForChanges marks cached folders touched by a
-// change batch stale (wired to changefeed.Feed.OnEntries:
-// remote delta rounds and local FP operations alike) and
-// queues their refresh at background priority so the cache
-// stays warm even while Finder is closed. The listing
-// itself is kept — enumeration serves it stale-first.
+// InvalidateForChanges maintains the directory cache from
+// a change batch (wired to changefeed.Feed.OnEntries:
+// remote longpoll/delta rounds and local FP operations
+// alike) — this is the maintenance path for
+// channel drives, not a timed scan: touched parents are
+// marked stale and queued for refresh, new known folders
+// enter the frontier, deletions tombstone and drop their
+// listing, renames update the known row at once. The
+// listing itself is kept — enumeration serves it
+// stale-first.
 func (s *Server) InvalidateForChanges(mountID string, entries []cache.ChangeEntry) {
 	if len(entries) == 0 {
 		return
@@ -159,32 +171,92 @@ func (s *Server) InvalidateForChanges(mountID string, entries []cache.ChangeEntr
 	}
 	parents := map[string]bool{}
 	for _, e := range entries {
-		// Parent named by ref/display path. The unknown
-		// sentinel names no folder — the known item's parent
-		// below is the precise invalidation.
-		if e.ParentRef != cache.ParentRefUnknown {
+		// Local FP operations (our own save/mkdir/rename,
+		// recorded via RecordLocal) already updated
+		// the item rows the cached parent listing is served
+		// from, and the result item was handed back to
+		// Finder — marking the parent stale here only bought
+		// a redundant provider List of that folder after
+		// every save. Local entries maintain counts/refs in
+		// place below and never queue a parent refresh.
+		local := e.Origin == "fp"
+		if !local && e.ParentRef != cache.ParentRefUnknown {
 			_ = s.deps.DB.FPDirCacheMarkStaleByParentRef(dom.DomainID, e.ParentRef)
 			if e.ParentRef == "" {
 				parents[""] = true
 			}
 		}
-		// Parent of the known item row, when we have one.
 		it, _ := s.deps.DB.FPItemByStableIDAny(dom.DomainID, e.StableID)
 		if it == nil {
 			it, _ = s.deps.DB.FPItemByRefAny(dom.DomainID, e.Ref)
 		}
-		if it != nil {
-			parents[cache.NormalizeFPParentID(dom.DomainID, it.ParentID)] = true
+		if it == nil {
+			// New item the cache has never seen: its parent
+			// listing refresh (queued via the stale mark
+			// above when the parent is named) discovers it,
+			// and a new folder then enters the frontier
+			// through enqueueChildren.
+			continue
+		}
+		parentID := cache.NormalizeFPParentID(dom.DomainID, it.ParentID)
+		if !local || e.Kind == "delete" {
+			// Local delete is the exception: a trash restore
+			// reappears at the same path and must resurrect
+			// this surrogate ID, and the parent refresh is
+			// the heal path when the feed missed the restore
+			// (deletes are user-paced, unlike saves).
+			parents[parentID] = true
+		}
+		switch e.Kind {
+		case "delete":
+			// Gone: tombstone the item and drop its cached
+			// listing + queued fetch, so neither Finder nor
+			// the round keeps chasing it.
+			if !it.Deleted {
+				it.Deleted = true
+				_ = s.deps.DB.UpsertFPItem(it)
+			}
 			if it.IsDir {
-				// The folder itself moved/renamed: its own
-				// cached listing's parent_ref is stale too.
-				parents[it.ItemID] = true
+				_ = s.deps.DB.FPDirCacheDelete(dom.DomainID, it.ItemID)
+				_ = s.deps.DB.FPPrefetchJobDelete(dom.DomainID, it.ItemID)
+				delete(parents, it.ItemID)
+			}
+		default:
+			// Rename / move / content change: keep the known
+			// row's name current immediately (the parent
+			// refresh below reconciles the rest), and queue
+			// a known-but-uncached folder into the frontier.
+			if e.Name != "" && e.Name != it.Name && !it.Deleted {
+				it.Name = e.Name
+				_ = s.deps.DB.UpsertFPItem(it)
+			}
+			if it.IsDir && !it.Deleted {
+				if local {
+					// Children unchanged by a rename/move:
+					// only the folder's own stored ref moves.
+					_ = s.deps.DB.FPDirCacheUpdateParentRef(dom.DomainID, it.ItemID, it.Ref)
+				} else {
+					parents[it.ItemID] = true
+				}
+				if row, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, it.ItemID); row == nil && s.prefetch != nil {
+					s.prefetch.enqueueKind(dom, it.ItemID, prioFrontier, s.depthOf(dom.DomainID, it.ItemID), kindFrontier)
+				}
+			}
+		}
+		if local {
+			// The parent listing itself is already current
+			// (served from item rows); only its stored item
+			// count can lag a local create/delete/move.
+			if kids, err := s.deps.DB.FPChildren(dom.DomainID, parentID); err == nil {
+				_ = s.deps.DB.FPDirCacheSetItemCount(dom.DomainID, parentID, len(kids))
 			}
 		}
 	}
 	for pid := range parents {
 		_ = s.deps.DB.FPDirCacheMarkStale(dom.DomainID, pid)
-		s.enqueuePrefetch(dom, pid, prioBackground, -1)
+		if s.prefetch != nil {
+			s.prefetch.enqueueKind(dom, pid, prioRefresh, -1, kindRefresh)
+		}
 	}
 }
 

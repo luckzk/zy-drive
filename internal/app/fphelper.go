@@ -341,12 +341,48 @@ func (a *App) ensureFPHelper() bool {
 
 // reloadFPHelper asks the helper to re-sync feeds and the
 // descriptor after a domain change made by the desktop.
+// If the helper is gone (it idle-exits when the last mount
+// is switched off, and a re-enable can race that exit) but
+// a mount is on, it is restarted once and the reload
+// retried — the desktop must never sit in external mode
+// pointing at a dead helper, and ensureFPHelper's probe
+// keeps this from ever double-running.
 func (a *App) reloadFPHelper() {
-	if st := a.probeFPHelper(); st != nil {
-		if _, err := fpHelperControl(st, http.MethodPost, "/reload", 10*time.Second); err != nil {
+	st := a.probeFPHelper()
+	if st != nil {
+		if _, err := fpHelperControl(st, http.MethodPost, "/reload", 10*time.Second); err == nil {
+			return
+		} else {
 			log.Printf("fp-helper: reload: %v", err)
 		}
 	}
+	if !a.fpAnyDomainOn() {
+		return // nothing to serve; the helper may stay down
+	}
+	if a.ensureFPHelper() {
+		if st := a.probeFPHelper(); st != nil {
+			if _, err := fpHelperControl(st, http.MethodPost, "/reload", 10*time.Second); err != nil {
+				log.Printf("fp-helper: reload after restart: %v", err)
+			}
+		}
+	}
+}
+
+// fpAnyDomainOn reports whether any FP domain is not off.
+func (a *App) fpAnyDomainOn() bool {
+	if a.DB == nil {
+		return false
+	}
+	domains, err := a.DB.ListFPDomains()
+	if err != nil {
+		return false
+	}
+	for _, d := range domains {
+		if d.State != "off" {
+			return true
+		}
+	}
+	return false
 }
 
 // stopFPHelper stops the daemon and removes the LaunchAgent
@@ -406,6 +442,12 @@ func (a *App) GetFPHelperStatus() FPHelperStatus {
 		st.Installed = true
 		st.Version = live.Version
 		st.Mode, st.StateText = fpHelperLiveModeText(live.Version)
+		if !anyOn {
+			// Still up but serving nothing: it idle-exits
+			// once in-flight transfers finish. Say so
+			// instead of implying mounts are live.
+			st.StateText = "运行中 · 没有网盘开启 Finder 挂载，传输结束后自动退出"
+		}
 		return st
 	}
 	switch {
@@ -518,10 +560,15 @@ func (a *App) RunFPHelper(ctx context.Context) error {
 			"ok": true, "version": version.AppVersion, "pid": os.Getpid(), "fpPort": fpPort,
 		})
 	}))
+	checkNow := make(chan struct{}, 1)
 	mux.HandleFunc("/reload", auth(func(w http.ResponseWriter, r *http.Request) {
 		if err := a.ReloadFPDomains(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		select {
+		case checkNow <- struct{}{}:
+		default:
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	}))
@@ -555,28 +602,65 @@ func (a *App) RunFPHelper(ctx context.Context) error {
 	}
 	log.Printf("fp-helper: up (pid %d, version %s, fpapi port %d)", st.PID, st.Version, fpPort)
 
-	// Self-heal: periodic reload picks up domain/mount
-	// changes even if a desktop notification was missed,
-	// and exits when the switch was turned off elsewhere.
-	tick := time.NewTicker(5 * time.Minute)
-	defer tick.Stop()
-	select {
-	case <-ctx.Done():
-	case <-shutdown:
-	case <-tick.C:
-		// fallthrough handled below by loop
-		for {
+	// Lifecycle: the helper runs only while a mount is on
+	// (Settings wording). Turning the last mount off stops
+	// the feeds via ReloadFPDomains; the process then exits
+	// after a short grace (absorbing an off→on toggle)
+	// once no transfer is in flight — never mid-save. A
+	// periodic reload still self-heals missed desktop
+	// notifications, and the switch being turned off
+	// elsewhere exits as before. Clean exit + launchd
+	// KeepAlive(SuccessfulExit=false) means it stays down
+	// until the next mount is enabled or next login.
+	check := time.NewTicker(fpHelperCheckInterval)
+	defer check.Stop()
+	reloadTick := time.NewTicker(5 * time.Minute)
+	defer reloadTick.Stop()
+	var idleSince time.Time
+	waitingLogged := false
+	evaluate := func() bool {
+		exit, since, waiting := a.fpHelperShouldExit(time.Now(), idleSince)
+		if since.IsZero() {
+			waitingLogged = false
+		} else if idleSince.IsZero() {
+			log.Printf("fp-helper: no mount on, exiting after in-flight transfers finish")
+		}
+		idleSince = since
+		if waiting > 0 && !waitingLogged {
+			log.Printf("fp-helper: %d transfer(s) still in flight, waiting before exit", waiting)
+			waitingLogged = true
+		}
+		if exit {
 			if !a.fpHelperEnabled() {
 				log.Printf("fp-helper: switch off, exiting")
-				goto done
+			} else {
+				log.Printf("fp-helper: no mount on, exiting")
 			}
+		}
+		return exit
+	}
+	if evaluate() {
+		goto done
+	}
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			break loop
+		case <-shutdown:
+			break loop
+		case <-checkNow:
+			if evaluate() {
+				break loop
+			}
+		case <-check.C:
+			if evaluate() {
+				break loop
+			}
+		case <-reloadTick.C:
 			_ = a.ReloadFPDomains()
-			select {
-			case <-ctx.Done():
-				goto done
-			case <-shutdown:
-				goto done
-			case <-tick.C:
+			if evaluate() {
+				break loop
 			}
 		}
 	}
@@ -590,6 +674,39 @@ done:
 		}
 	}
 	return nil
+}
+
+// fpHelperCheckInterval / fpHelperIdleGrace pace the
+// helper's idle exit (vars so tests can shrink them).
+var (
+	fpHelperCheckInterval = 5 * time.Second
+	fpHelperIdleGrace     = 10 * time.Second
+)
+
+// fpHelperShouldExit decides the helper's idle exit:
+// switch off → exit; any mount on → stay (idle clock
+// cleared); all mounts off → exit once the grace has
+// passed and no transfer is in flight. waiting reports
+// the in-flight count holding the exit open.
+func (a *App) fpHelperShouldExit(now, idleSince time.Time) (exit bool, since time.Time, waiting int) {
+	if !a.fpHelperEnabled() {
+		return true, idleSince, 0
+	}
+	if a.fpAnyDomainOn() {
+		return false, time.Time{}, 0
+	}
+	if idleSince.IsZero() {
+		return false, now, 0
+	}
+	if now.Sub(idleSince) < fpHelperIdleGrace {
+		return false, idleSince, 0
+	}
+	if a.DB != nil {
+		if n, err := a.DB.CountFPRunningTransfers(); err == nil && n > 0 {
+			return false, idleSince, n
+		}
+	}
+	return true, idleSince, 0
 }
 
 // ReloadFPDomains re-syncs the running backend with the DB:
@@ -608,6 +725,21 @@ func (a *App) ReloadFPDomains() error {
 		}
 	}
 	if !anyOn {
+		// Last mount switched off: stop every discoverer
+		// (the old early return left the final mount's
+		// change-feed polling running in the helper
+		// forever) and rewrite the descriptor with no
+		// domains. The helper process itself idle-exits
+		// from RunFPHelper once transfers drain.
+		a.fpMu.Lock()
+		rt := a.fp
+		a.fpMu.Unlock()
+		if rt != nil {
+			rt.feed.StopAll()
+			if err := a.writeFPDescriptor(rt); err != nil {
+				log.Printf("fp: write descriptor: %v", err)
+			}
+		}
 		return nil
 	}
 	// Mounts may have been added/re-authorised since start.

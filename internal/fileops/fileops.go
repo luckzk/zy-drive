@@ -126,6 +126,14 @@ type UploadOpts struct {
 	// Progress reports uploaded bytes (best effort: drivers
 	// without progress hooks report completion only).
 	Progress func(done, total int64)
+	// ForceConflictCopy: the item row is already tombstoned
+	// (the cloud copy was deleted and the change feed has
+	// told Finder) but a local edit is being saved. The
+	// edit must be preserved as a conflict copy, never
+	// resurrected under the original name and never refused
+	// as not-found. Content provably unchanged vs BaseHash
+	// still skips: an untouched copy lets the delete stand.
+	ForceConflictCopy bool
 }
 
 // UploadResult is the outcome of an upload.
@@ -177,6 +185,12 @@ func (s *Service) UploadFile(ctx context.Context, mountID, ref, localPath string
 					// audit). Fail retryable instead.
 					return UploadResult{}, serr
 				}
+				if opts.ForceConflictCopy {
+					// Tombstoned remotely and the local
+					// content is provably unchanged: no
+					// edit to preserve, the delete stands.
+					return UploadResult{Skipped: true}, nil
+				}
 				// Remote vanished but content unchanged:
 				// fall through; the base comparison below
 				// conflict-copies rather than resurrecting.
@@ -187,6 +201,14 @@ func (s *Service) UploadFile(ctx context.Context, mountID, ref, localPath string
 	}
 
 upload:
+	if opts.ForceConflictCopy {
+		// Content changed (or cannot be proven unchanged):
+		// preserve it as a conflict copy whatever the remote
+		// holds now — gone, restored, or recreated. A plain
+		// or conditional write would resurrect the original
+		// name over the delete the user already saw.
+		return s.uploadConflictCopy(ctx, p, ref, localPath, size, opts)
+	}
 	open := func() (*os.File, error) { return os.Open(localPath) }
 
 	// 2. Conditional write.
@@ -405,11 +427,31 @@ func (s *Service) uploadPlain(ctx context.Context, p storage.Provider, ref, loca
 }
 
 // uploadConflictCopy uploads under "name (conflict copy from
-// this Mac <date>).ext" — the same format as
-// internal/sync.ConflictCopyName so Finder and sync
-// copies read identically.
+// this Mac <date> <time>).ext" — the same format as
+// internal/sync.ConflictCopyName so Finder and sync copies
+// read identically. The name is existence-checked and
+// sequence-numbered past taken names: a date-only name (the
+// old format) made a second same-day conflict overwrite the
+// first preserved copy. A Stat failure that is not a
+// provable not-found aborts the save for retry instead of
+// risking that overwrite.
 func (s *Service) uploadConflictCopy(ctx context.Context, p storage.Provider, ref, localPath string, size int64, opts UploadOpts) (UploadResult, error) {
-	copyRef := ConflictCopyRef(ref, time.Now())
+	now := time.Now()
+	var copyRef string
+	for n := 1; n <= 1000; n++ {
+		cand := ConflictCopyRefN(ref, now, n)
+		if _, err := p.Stat(ctx, cand); err == nil {
+			continue // taken; next sequence number
+		} else if IsNotFound(err) {
+			copyRef = cand
+			break
+		} else {
+			return UploadResult{}, err
+		}
+	}
+	if copyRef == "" {
+		return UploadResult{}, fmt.Errorf("冲突副本太多，找不到没被占用的名字，请先清理旧的冲突副本后重试")
+	}
 	node, err := s.uploadPlain(ctx, p, copyRef, localPath, size, opts)
 	if err != nil {
 		return UploadResult{}, err
@@ -419,13 +461,24 @@ func (s *Service) uploadConflictCopy(ctx context.Context, p storage.Provider, re
 
 // ConflictCopyRef mirrors sync.ConflictCopyName for a ref.
 func ConflictCopyRef(ref string, mod time.Time) string {
+	return ConflictCopyRefN(ref, mod, 1)
+}
+
+// ConflictCopyRefN is ConflictCopyRef with a sequence number
+// (n>=2 appends " <n>" inside the parentheses) for when even
+// the timestamped name is taken.
+func ConflictCopyRefN(ref string, mod time.Time, n int) string {
 	dir, base := path.Split(strings.Trim(ref, "/"))
 	ext := ""
 	if i := strings.LastIndex(base, "."); i > 0 {
 		ext, base = base[i:], base[:i]
 	}
-	name := fmt.Sprintf("%s (conflict copy from this Mac %s)%s",
-		base, mod.Format("2006-01-02"), ext)
+	seq := ""
+	if n >= 2 {
+		seq = fmt.Sprintf(" %d", n)
+	}
+	name := fmt.Sprintf("%s (conflict copy from this Mac %s%s)%s",
+		base, mod.Format("2006-01-02 15-04-05"), seq, ext)
 	if dir == "" {
 		return name
 	}

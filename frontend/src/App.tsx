@@ -183,7 +183,7 @@ export default function App() {
   const [loading, setLoading] = useState(() => !firstScreenCache || firstScreenCache.mounts.length === 0)
   // v0.18.0: async startup mount load — true while the backend
   // is still building mounts (the window is already open).
-  const [mountsLoading, setMountsLoading] = useState(false)
+  const [mountsLoading, setMountsLoading] = useState(true) // 启动即加载中，轮询确认建完才熄；初始 false 会让分享/图床等先闪假空态
   // v0.40.0: saved-mount summaries for the sidebar loading
   // skeletons — one cheap SQLite read at startup. Null until the
   // fetch resolves (or fails: then no skeletons, today's
@@ -1526,12 +1526,12 @@ export default function App() {
             )}
             {page === 'gallery' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <GalleryPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
+                <GalleryPage mounts={mounts} mountsLoading={mountsLoading} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'imagehost' && (
               <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                <ImageHostPage mounts={mounts} mountsLoading={mountsLoading} onToast={pushToast} onReauth={openReauth} onUploadInFlightChange={handleImageHostInFlight} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
+                <ImageHostPage mounts={mounts} mountsLoading={mountsLoading} pendingMountIds={pendingMountIds} onToast={pushToast} onReauth={openReauth} onUploadInFlightChange={handleImageHostInFlight} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
               </div>
             )}
             {page === 'settings' && (
@@ -1540,6 +1540,8 @@ export default function App() {
                   lang={lang}
                   theme={theme}
                   quotas={quotas}
+                  seedMounts={mounts}
+                  seedComplete={!mountsLoading}
                   onThemeChange={changeTheme}
                   onLanguageChange={changeLanguage}
                   onReauth={openReauth}
@@ -1592,6 +1594,7 @@ export default function App() {
           initialName={reauthMount?.displayName}
           initialGroup={reauthMount?.group ?? ''}
           reauthMount={reauthMount ?? undefined}
+          seedMounts={mounts}
           onClose={() => {
             setShowAddMount(false)
             setReauthMount(null)

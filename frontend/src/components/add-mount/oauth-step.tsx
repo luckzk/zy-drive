@@ -49,6 +49,7 @@ export function OAuthStep({
   proxyRef,
   setProxyRef,
   proxies,
+  configPending = false,
   accessToken,
   refreshToken,
   setCode,
@@ -106,6 +107,7 @@ export function OAuthStep({
   proxyRef: string
   setProxyRef: Dispatch<SetStateAction<string>>
   proxies: ProxyEntry[]
+  configPending?: boolean
   accessToken: string
   refreshToken: string
   setCode: Dispatch<SetStateAction<string>>
@@ -132,7 +134,7 @@ export function OAuthStep({
               <label>分组（可选）</label>
               <input className="input" placeholder="例如：工作、个人，留空为“未分组”" value={group} onChange={(e) => setGroup(e.target.value)} />
             </div>
-            <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
+            <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} disabled={configPending} />
             {/* (B) 授权方式二选一：两个并排的选项卡片，与第 1 步
                 大图标网格的选中态一致（品牌绿边框 + 淡绿底 +
                 勾选标记），没有三角折叠。默认官方应用；没有配
@@ -285,6 +287,7 @@ export function ConfirmStep({
   chosen,
   requestClose,
   testAndSave,
+  configPending = false,
 }: {
   provider: ProviderKind | null
   step: 1 | 2 | 3
@@ -296,6 +299,7 @@ export function ConfirmStep({
   chosen: ProviderOption
   requestClose: () => void
   testAndSave: () => Promise<void>
+  configPending?: boolean
 }) {
   return (
           <>
@@ -319,7 +323,7 @@ export function ConfirmStep({
               <>
                 <div className="error-box">{error}</div>
                 <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-                  <button className="btn-primary" disabled={testing} onClick={() => void testAndSave()}>
+                  <button className="btn-primary" disabled={testing || configPending} onClick={() => void testAndSave()}>
                     重试保存
                   </button>
                   <button className="btn" disabled={testing} onClick={() => setStep(2)}>
@@ -337,7 +341,7 @@ export function ConfirmStep({
                 取消
               </button>
               {!error && (
-                <button className="btn-primary" disabled={testing} onClick={() => void testAndSave()}>
+                <button className="btn-primary" disabled={testing || configPending} onClick={() => void testAndSave()}>
                   {testing ? '保存中…' : '保存'}
                 </button>
               )}

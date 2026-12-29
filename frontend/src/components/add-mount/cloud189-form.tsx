@@ -50,6 +50,7 @@ export function Cloud189Form({
   proxyRef,
   setProxyRef,
   proxies,
+  configPending = false,
 }: {
   provider: ProviderKind | null
   step: 1 | 2 | 3
@@ -93,6 +94,7 @@ export function Cloud189Form({
   proxyRef: string
   setProxyRef: Dispatch<SetStateAction<string>>
   proxies: ProxyEntry[]
+  configPending?: boolean
 }) {
   return (
           <>
@@ -105,7 +107,7 @@ export function Cloud189Form({
                 <label>分组（可选）</label>
                 <input className="input" placeholder="例如：工作、个人，留空为“未分组”" value={group} onChange={(e) => setGroup(e.target.value)} />
               </div>
-              <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
+              <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} disabled={configPending} />
               {/* 扫码为主、密码为备用：与 OAuth 的两卡片选择同一思路，页签用仓库的 Segmented。 */}
               <div className="field">
                 <Segmented
@@ -236,8 +238,8 @@ export function Cloud189Form({
               </button>
               {/* 189 第 2 步就是保存页：登录成功后直接保存（探针在
                   同一个后端调用里跑，见 saveCloud189Mount）。 */}
-              <button className="btn-primary" disabled={!canGoStep3 || testing} onClick={() => void saveCloud189Mount()}>
-                {testing ? '保存中…' : '保存'}
+              <button className="btn-primary" disabled={!canGoStep3 || testing || configPending} onClick={() => void saveCloud189Mount()}>
+                {testing ? '保存中…' : configPending ? '读取设置中…' : '保存'}
               </button>
             </div>
           </>

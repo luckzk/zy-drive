@@ -9,8 +9,11 @@ package app
 // Signing reality (architecture §8.3): without a paid Apple
 // account the App Group / shared Keychain may be
 // unavailable, so the descriptor (which carries the
-// loopback token) is written to every candidate location
-// the extension checks, each 0600:
+// loopback token) is written 0600 to the first candidate
+// location the extension checks that accepts it — the
+// group container is touched only when the extension
+// container write fails, because touching it raises the
+// macOS group-container permission prompt:
 //   1. ~/Library/Containers/com.luckzk.zy-drive.fileprovider/Data/
 //      (extension's own sandbox container; staging root and
 //      descriptor Documents/ copy — v0.73.18, the group
@@ -30,6 +33,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
@@ -44,6 +48,7 @@ import (
 	"github.com/luckzk/zy-drive/internal/cache"
 	"github.com/luckzk/zy-drive/internal/changefeed"
 	"github.com/luckzk/zy-drive/internal/domain"
+	"github.com/luckzk/zy-drive/internal/fileops"
 	"github.com/luckzk/zy-drive/internal/fpapi"
 	"github.com/luckzk/zy-drive/internal/version"
 )
@@ -87,6 +92,25 @@ type FPDomainStatus struct {
 	CachePendingDirs int    `json:"cachePendingDirs"`
 	CacheComplete    bool   `json:"cacheComplete"`
 	CacheWarning     string `json:"cacheWarning,omitempty"`
+	// Round progress (2026-12-29): uncached = this round
+	// has not acquired them yet (completion looks here
+	// only); refresh = cached but owed a re-check. Mode is
+	// push / incremental / scan; PauseReason is battery /
+	// rate_limit / backoff while acquisition is paused.
+	CacheUncachedDirs int    `json:"cacheUncachedDirs"`
+	CacheRefreshDirs  int    `json:"cacheRefreshDirs"`
+	CacheRound        int    `json:"cacheRound"`
+	CacheRoundActive  bool   `json:"cacheRoundActive"`
+	CacheRoundDone    int    `json:"cacheRoundDone"`
+	CacheRoundTotal   int    `json:"cacheRoundTotal"`
+	CacheCalibrating  bool   `json:"cacheCalibrating"`
+	CacheMode         string `json:"cacheMode,omitempty"`
+	CachePauseReason  string `json:"cachePauseReason,omitempty"`
+	CachePauseUntil   string `json:"cachePauseUntil,omitempty"`
+	CacheLastDoneAt   string `json:"cacheLastDoneAt,omitempty"`
+	// FeedCursorOK: the delta/longpoll cursor is
+	// established (channel maintenance carrying the cache).
+	FeedCursorOK bool `json:"feedCursorOk"`
 	// LocalCopiesExist is verified against the actual
 	// ~/Library/CloudStorage entries (incl. timestamped
 	// preserved variants) so the Settings page only shows
@@ -230,6 +254,16 @@ func fpSweepOldStagingRoots(cands []string, keepRoot string, cutoff time.Time) i
 	removed := 0
 	for _, cand := range cands {
 		if cand == keepRoot {
+			continue
+		}
+		// Never touch the group container just to sweep
+		// orphans when the extension container is the live
+		// root: merely listing it raises the macOS
+		// group-container permission prompt on every start.
+		// Orphaned staging files there are day-old .done/
+		// .part leftovers, bounded and inert.
+		if fpStagingRootKind(keepRoot) == "extension-container" &&
+			fpStagingRootKind(cand) == "group-container" {
 			continue
 		}
 		base := filepath.Join(cand, "staging")
@@ -774,46 +808,52 @@ func (a *App) writeFPDescriptor(rt *fpRuntime) error {
 	return writeFPDescriptorCopies(fpStagingCandidates(), raw)
 }
 
-// writeFPDescriptorCopies writes the descriptor to every
-// candidate (root and Documents/ under it). Success means
-// at least one location the extension actually reads got
-// the fresh copy: the extension container's Documents/ or
-// the group container root (DescriptorLoader.candidateURLs).
-// The old code returned the last error seen even when a
-// readable copy landed, so a TCC-denied group container
-// logged "write descriptor" forever while everything
-// worked — and, worse, nobody could tell from the log
-// whether any readable copy was fresh.
+// writeFPDescriptorCopies writes the descriptor to the
+// first location the extension actually reads that accepts
+// it (DescriptorLoader.candidateURLs: the extension
+// container's Documents/, then the group container root),
+// and stops there. The group container is written only
+// when the extension-container write fails: merely
+// touching it raises the macOS group-container permission
+// prompt, and the extension picks the newest copy by
+// writtenAt, so a stale group copy never shadows the fresh
+// extension-container one. Non-readable copies (extension
+// root, group Documents/) are no longer written at all.
 func writeFPDescriptorCopies(cands []string, raw []byte) error {
-	readableOK := false
-	var lastErr error
+	// Extension/dev candidates first, group container last,
+	// whatever order the caller passed.
+	ordered := make([]string, 0, len(cands))
 	for _, cand := range cands {
-		for _, dir := range []string{cand, filepath.Join(cand, "Documents")} {
-			readable := dir == filepath.Join(cand, "Documents") &&
-				strings.Contains(cand, filepath.Join("Containers", fpExtensionID)) ||
-				dir == cand && strings.Contains(cand, "Group Containers") ||
-				!strings.Contains(cand, "Containers") // dev config-dir root
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				lastErr = err
-				continue
-			}
-			path := filepath.Join(dir, "descriptor.json")
-			tmp := path + ".tmp"
-			if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-				lastErr = err
-				continue
-			}
-			if err := os.Rename(tmp, path); err != nil {
-				lastErr = err
-				continue
-			}
-			if readable {
-				readableOK = true
-			}
+		if fpStagingRootKind(cand) != "group-container" {
+			ordered = append(ordered, cand)
 		}
 	}
-	if readableOK {
-		return nil
+	for _, cand := range cands {
+		if fpStagingRootKind(cand) == "group-container" {
+			ordered = append(ordered, cand)
+		}
+	}
+	var lastErr error
+	for _, cand := range ordered {
+		dir := cand
+		if fpStagingRootKind(cand) == "extension-container" {
+			dir = filepath.Join(cand, "Documents")
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			lastErr = err
+			continue
+		}
+		path := filepath.Join(dir, "descriptor.json")
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			lastErr = err
+			continue
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil // fresh readable copy landed; stop here
 	}
 	if lastErr != nil {
 		return fmt.Errorf("descriptor 写不到扩展能读的位置：%w", lastErr)
@@ -1261,6 +1301,23 @@ func fpSupportedKind(kind domain.ProviderKind) bool {
 	return false
 }
 
+// fpCacheModeForKind names a drive's directory-cache
+// maintenance channel before the prefetcher has written
+// its mode row: Dropbox longpolls (push), OneDrive and
+// Google Drive query a delta cursor (incremental; their
+// webhook/watch subscriptions need a public callback a
+// desktop app does not have), anything else would be a
+// timed scan.
+func fpCacheModeForKind(kind domain.ProviderKind) string {
+	switch kind {
+	case domain.ProviderDropbox:
+		return "push"
+	case domain.ProviderOneDrive, domain.ProviderDrive:
+		return "incremental"
+	}
+	return "scan"
+}
+
 // GetFPStatus returns every mount's FP status for the
 // Settings page, deriving auth_expired / on_readonly live.
 // The row set comes from the persisted mounts in SQLite
@@ -1376,10 +1433,37 @@ func (a *App) getFPStatus(ctx context.Context, light bool) []FPDomainStatus {
 						st.CacheItems = stats.Items
 						st.CacheBytes = stats.Bytes
 					}
-					if pending, err := a.DB.FPDirCachePendingDirs(dom.DomainID,
+					if split, err := a.DB.FPDirCachePendingSplit(dom.DomainID,
 						time.Now().Add(-fpapi.DirCacheTTL)); err == nil {
-						st.CachePendingDirs = pending
-						st.CacheComplete = st.CacheDirs > 0 && pending == 0
+						st.CacheUncachedDirs = split.Uncached
+						st.CacheRefreshDirs = split.Refresh
+						st.CachePendingDirs = split.Uncached + split.Refresh
+						// 全部目录已缓存只看未缓存：已缓存待刷新
+						// 不再让大盘永远显示没获取完。
+						st.CacheComplete = st.CacheDirs > 0 && split.Uncached == 0
+					}
+					if pst, err := a.DB.FPPrefetchStateGet(dom.DomainID); err == nil && pst != nil {
+						st.CacheRound = pst.Round
+						st.CacheRoundActive = pst.Active
+						st.CacheRoundDone = pst.DoneDirs
+						st.CacheRoundTotal = pst.DoneDirs + st.CacheUncachedDirs + st.CacheRefreshDirs
+						st.CacheCalibrating = pst.Calibrating
+						st.CacheMode = pst.Mode
+						st.CachePauseReason = pst.PauseReason
+						if !pst.PauseUntil.IsZero() && time.Now().Before(pst.PauseUntil) {
+							st.CachePauseUntil = pst.PauseUntil.Format(time.RFC3339)
+						} else if pst.PauseReason != "battery" {
+							st.CachePauseReason = ""
+						}
+						if !pst.LastCompletedAt.IsZero() {
+							st.CacheLastDoneAt = pst.LastCompletedAt.Format(time.RFC3339)
+						}
+					}
+					if st.CacheMode == "" {
+						st.CacheMode = fpCacheModeForKind(m.Provider)
+					}
+					if fi, err := a.DB.FeedStateInfo(m.ID); err == nil {
+						st.FeedCursorOK = fi.HasCursor
 					}
 				}
 				if strings.HasPrefix(dom.LastError, "目录预取异常") {
@@ -1623,9 +1707,35 @@ func (a *App) RevealFPDomainInFinder(mountID string) error {
 	return exec.Command("open", dir).Run()
 }
 
+// OpenLogFolder opens the app log folder in the system file
+// manager so users can self-check mount/prefetch logs
+// (2026-12-29 audit: settings had no log entry at all).
+func (a *App) OpenLogFolder() error {
+	dir := filepath.Join(a.configDir, "logs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("日志文件夹打不开，请稍后重试")
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.Command("open", dir).Run()
+	case "windows":
+		return exec.Command("explorer", dir).Start()
+	default:
+		return exec.Command("xdg-open", dir).Run()
+	}
+}
+
 // DeleteFPLocalCopies removes the domain's downloaded local
 // copies under ~/Library/CloudStorage (user-invoked from
 // Settings; cloud files are untouched).
+//
+// The Settings page already asks twice ("里面可能有没传到
+// 云端的修改，删了找不回" → 确认删除), but that warning is
+// generic. The backend checks for actual unuploaded edits
+// first and refuses with the specific files when it finds
+// any: a confirmed click must not silently throw away the
+// only copy of an edit that never reached the cloud. Clean
+// copies delete exactly as before.
 func (a *App) DeleteFPLocalCopies(mountID string) error {
 	if runtime.GOOS != "darwin" {
 		return fmt.Errorf("挂载只在 macOS 上可用")
@@ -1639,6 +1749,12 @@ func (a *App) DeleteFPLocalCopies(mountID string) error {
 	}
 	home, _ := os.UserHomeDir()
 	dir := filepath.Join(home, "Library", "CloudStorage")
+	return a.deleteFPLocalCopiesFrom(dir, dom)
+}
+
+// deleteFPLocalCopiesFrom is DeleteFPLocalCopies against an
+// explicit CloudStorage directory (tests).
+func (a *App) deleteFPLocalCopiesFrom(dir string, dom *cache.FPDomain) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		// Do not report "可能已经被删除" for a folder we
@@ -1646,23 +1762,177 @@ func (a *App) DeleteFPLocalCopies(mountID string) error {
 		// from here, and the remedy differs).
 		return fmt.Errorf("读不到本地副本目录（%s），请在系统设置 → 隐私与安全性里允许 ZyDrive 访问后重试：%w", dir, err)
 	}
-	removed := 0
+	var roots []string
 	for _, e := range entries {
 		if fpLocalCopyFolderMatches(e.Name(), dom.DisplayName) {
-			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
-				if removed > 0 {
-					return fmt.Errorf("已删除 %d 个本地副本文件夹，%s 删除失败：%w",
-						removed, e.Name(), err)
-				}
-				return fmt.Errorf("删除本地副本 %s 失败：%w", e.Name(), err)
-			}
-			removed++
+			roots = append(roots, filepath.Join(dir, e.Name()))
 		}
 	}
-	if removed == 0 {
+	if len(roots) == 0 {
 		return fmt.Errorf("没找到这个网盘的本地副本，可能已经被删除")
 	}
+	if dirty := a.fpUnuploadedLocalEdits(dom, roots); len(dirty) > 0 {
+		shown := dirty
+		if len(shown) > 3 {
+			shown = shown[:3]
+		}
+		more := ""
+		if len(dirty) > len(shown) {
+			more = fmt.Sprintf(" 等 %d 处", len(dirty))
+		}
+		return fmt.Errorf("「%s」的本地副本里有还没传到云端的修改（%s%s），这次没有删除，免得把修改弄丢。先重新开启这个网盘的 Finder 挂载，等它传完再删；确认不要这些修改时，也可以在 Finder 里手动删这个本地副本文件夹",
+			dom.DisplayName, strings.Join(shown, "、"), more)
+	}
+	removed := 0
+	for _, root := range roots {
+		if err := os.RemoveAll(root); err != nil {
+			if removed > 0 {
+				return fmt.Errorf("已删除 %d 个本地副本文件夹，%s 删除失败：%w",
+					removed, filepath.Base(root), err)
+			}
+			return fmt.Errorf("删除本地副本 %s 失败：%w", filepath.Base(root), err)
+		}
+		removed++
+	}
 	return nil
+}
+
+// fpUnuploadedLocalEdits lists human-readable signs of
+// local edits that have not reached the cloud, across the
+// domain's local-copy roots:
+//
+//   - upload tasks still running or failed without a later
+//     success (the daemon saw the edit, the cloud may not
+//     have it);
+//   - materialised files whose content no longer matches
+//     the hash recorded when they were downloaded / last
+//     uploaded (the edit may never have reached the daemon
+//     — app off, helper off, save queued by the system);
+//   - materialised files the item table cannot account for
+//     at all (a new local file, or a copy preserved across
+//     a reset): cleanliness cannot be proven, so it counts.
+//
+// Dataless placeholders are skipped without reading them
+// (reading would trigger a download, and a placeholder
+// holds no edit). Files whose size and mtime still match
+// the recorded remote state are not hashed — a downloaded
+// library can be gigabytes.
+func (a *App) fpUnuploadedLocalEdits(dom *cache.FPDomain, roots []string) []string {
+	var dirty []string
+	if a.DB == nil {
+		return nil
+	}
+	if n, err := a.DB.FPUnfinishedUploads(dom.DomainID); err == nil && n > 0 {
+		dirty = append(dirty, fmt.Sprintf("%d 个文件没传完或上传失败", n))
+	}
+	items, err := a.DB.FPAllItems(dom.DomainID)
+	if err != nil {
+		// Cannot verify: say so instead of deleting blind.
+		return append(dirty, "本地修改记录读不出来，没法确认是否都已上传")
+	}
+	byPath := fpItemPathsByDisplayPath(dom.DomainID, items)
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !d.Type().IsRegular() {
+				return nil
+			}
+			name := d.Name()
+			if name == ".DS_Store" || name == ".localized" ||
+				strings.HasPrefix(name, "._") {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil || fpIsDataless(info) {
+				return nil
+			}
+			rel, rerr := filepath.Rel(root, path)
+			if rerr != nil {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
+			cands := byPath[rel]
+			if len(cands) == 0 {
+				dirty = append(dirty, "「"+rel+"」")
+				return nil
+			}
+			if fpLocalFileMatchesBase(path, info, cands) {
+				return nil
+			}
+			dirty = append(dirty, "「"+rel+"」")
+			return nil
+		})
+	}
+	return dirty
+}
+
+// fpItemPathsByDisplayPath maps each known item's display
+// path (parent-chain names, slash-joined) to the item(s)
+// carrying it — same-name siblings share a path on some
+// drives, hence the slice.
+func fpItemPathsByDisplayPath(domainID string, items []*cache.FPItem) map[string][]*cache.FPItem {
+	byID := map[string]*cache.FPItem{}
+	for _, it := range items {
+		byID[it.ItemID] = it
+	}
+	out := map[string][]*cache.FPItem{}
+	for _, it := range items {
+		if it.IsDir {
+			continue
+		}
+		parts := []string{it.Name}
+		seen := map[string]bool{it.ItemID: true}
+		ok := true
+		for pid := cache.NormalizeFPParentID(domainID, it.ParentID); pid != ""; {
+			parent := byID[pid]
+			if parent == nil || seen[pid] {
+				ok = false
+				break
+			}
+			seen[pid] = true
+			parts = append([]string{parent.Name}, parts...)
+			pid = cache.NormalizeFPParentID(domainID, parent.ParentID)
+		}
+		if !ok {
+			continue
+		}
+		p := strings.Join(parts, "/")
+		out[p] = append(out[p], it)
+	}
+	return out
+}
+
+// fpLocalFileMatchesBase reports whether the local file is
+// provably the version recorded at materialisation / last
+// upload, for any same-path candidate.
+func fpLocalFileMatchesBase(path string, info os.FileInfo, cands []*cache.FPItem) bool {
+	for _, it := range cands {
+		// Untouched shape: same size, mtime not past the
+		// recorded remote mtime (materialisation stamps
+		// it). Skip hashing what is plainly untouched.
+		if it.Size == info.Size() && it.ModTime != "" {
+			if mt, err := time.Parse(time.RFC3339, it.ModTime); err == nil &&
+				!info.ModTime().After(mt.Add(2*time.Second)) {
+				return true
+			}
+		}
+		if it.BaseHash != "" && it.HashKind != "" {
+			if h, err := fileops.HashFile(path, it.HashKind); err == nil &&
+				strings.EqualFold(h, it.BaseHash) {
+				return true
+			}
+			continue
+		}
+		// No recorded hash to compare: an mtime past the
+		// recorded remote mtime is the only edit signal.
+		if it.ModTime != "" {
+			if mt, err := time.Parse(time.RFC3339, it.ModTime); err == nil &&
+				!info.ModTime().After(mt.Add(2*time.Second)) &&
+				it.Size == info.Size() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // fpOnMountRemoved cleans FP state when a mount is deleted.

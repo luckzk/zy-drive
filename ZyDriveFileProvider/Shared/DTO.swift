@@ -295,16 +295,25 @@ public struct DownloadRequest: Codable, Equatable, Sendable {
 }
 
 /// 上传暂存文件的入区方式（计划 §4.2），供 daemon 日志与 M0 统计
-/// 硬链接可用性。取值字符串待与 daemon 侧对齐后定稿。
+/// 各条路的可用性。daemon 侧只把 linkMode 当字符串收下、不校验
+/// 取值（internal/fpapi UploadRequest.LinkMode 无 switch），新值
+/// clone 不需要 daemon 改动。
+/// - clone：APFS clonefile，写时复制隔离，上传中本地副本被原地
+///   改写不影响暂存文件（首选）。
+/// - copy：整份复制，同样隔离，只是占空间/耗时（clone 不可用时）。
+/// - hardlink：与本地副本同一 inode，上传中原地改写会传出撕裂
+///   内容；仅在 clone 与 copy 都失败时兜底，且扩展会打 error
+///   日志明示降级，不静默。
 public enum FPLinkMode: String, Codable, Equatable, Sendable {
+    case clone
     case hardlink
     case copy
 }
 
 /// POST upload 请求体。新建文件传 parentId+name，改已有文件传 id。
 /// stagingRelPath 是相对描述符 stagingDir 的路径
-/// `staging/<domainId>/<uuid>.part`（扩展先把本地文件硬链接/复制到
-/// stagingDir 下该位置，见 Staging.swift）；daemon 侧必须按计划 §4.4
+/// `staging/<domainId>/<uuid>.part`（扩展先把本地文件 clone/复制/
+/// 硬链接到 stagingDir 下该位置，见 Staging.swift）；daemon 侧必须按计划 §4.4
 /// 校验路径落在暂存区内，不信任扩展传来的路径。
 public struct UploadRequest: Codable, Equatable, Sendable {
     public var id: String?

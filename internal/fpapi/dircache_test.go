@@ -233,8 +233,10 @@ func TestPrefetchPriorityAndPowerPolicy(t *testing.T) {
 	// reverse priority order.
 	p.mu.Lock()
 	p.queue = nil
+	p.index = map[string]int{}
 	p.mu.Unlock()
-	p.enqueue(dom, "bg-dir", prioBackground, 3)
+	p.enqueue(dom, "refresh-dir", prioRefresh, 0)
+	p.enqueue(dom, "frontier-dir", prioFrontier, 3)
 	p.enqueue(dom, "child-dir", prioChildren, 2)
 	p.enqueue(dom, "user-dir", prioUser, 1)
 	p.mu.Lock()
@@ -243,19 +245,38 @@ func TestPrefetchPriorityAndPowerPolicy(t *testing.T) {
 	if !ok || job.parentID != "user-dir" {
 		t.Fatalf("first pick = %+v, want user-dir", job)
 	}
-	// Deep idle: background pauses, children/user still run.
-	env.srv.activityMu.Lock()
-	env.srv.activityAt = time.Now().Add(-PrefetchDeepIdleAfter - time.Minute)
-	env.srv.activityMu.Unlock()
+	// No deep-idle pause (2026-12-29): background frontier
+	// work runs however long Finder has been untouched.
+	// One in flight per drive: clear the user job's mark.
 	p.mu.Lock()
+	delete(p.inflight, "dom-1")
 	job, ok = p.pickLocked(time.Now())
+	p.mu.Unlock()
+	if !ok || job.parentID != "child-dir" {
+		t.Fatalf("second pick = %+v, want child-dir", job)
+	}
+	p.mu.Lock()
+	delete(p.inflight, "dom-1")
+	job, ok = p.pickLocked(time.Now())
+	p.mu.Unlock()
+	if !ok || job.parentID != "frontier-dir" {
+		t.Fatalf("frontier must outrank refresh, got %+v", job)
+	}
+	// Battery: background pauses (visibly), user still runs.
+	off := false
+	onACPowerOverride = &off
+	defer func() { onACPowerOverride = nil }()
+	p.mu.Lock()
+	delete(p.inflight, "dom-1")
+	_, ok = p.pickLocked(time.Now())
 	remaining := len(p.queue)
 	p.mu.Unlock()
-	if !ok || job.parentID != "child-dir" || remaining != 1 {
-		t.Fatalf("deep-idle pick = %+v remaining=%d, want child-dir + bg queued", job, remaining)
+	if ok || remaining != 1 {
+		t.Fatalf("battery pick ok=%v remaining=%d, want refresh queued", ok, remaining)
 	}
-	// Backoff pause: background stays queued.
-	env.srv.touchActivity()
+	// Backoff pause: background stays queued on AC too.
+	on := true
+	onACPowerOverride = &on
 	p.mu.Lock()
 	p.paused["dom-1"] = time.Now().Add(time.Minute)
 	_, ok = p.pickLocked(time.Now())
@@ -295,7 +316,8 @@ func TestPrefetchWholeTreeNoCaps(t *testing.T) {
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		rows, err := env.db.FPDirCacheList("dom-1")
-		pending, perr := env.db.FPDirCachePendingDirs("dom-1", time.Now().Add(-DirCacheTTL))
+		split, perr := env.db.FPDirCachePendingSplit("dom-1", time.Now().Add(-DirCacheTTL))
+		pending := split.Uncached
 		if err == nil && perr == nil && len(rows) >= 2113 && pending == 0 {
 			break
 		}
@@ -328,7 +350,7 @@ func TestPrefetchCycleCircuitBreaker(t *testing.T) {
 	p.mu.Unlock()
 	// b's listing contains a again — a cycle.
 	env.srv.enqueueChildren(dom, "cyc-b",
-		[]*cache.FPItem{{ItemID: "cyc-a", Name: "a", IsDir: true}}, prioBackground, 2)
+		[]*cache.FPItem{{ItemID: "cyc-a", Name: "a", IsDir: true}}, prioFrontier, 2)
 	p.mu.Lock()
 	queued := len(p.queue)
 	p.mu.Unlock()

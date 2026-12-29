@@ -1355,7 +1355,8 @@ func (r *Runner) uploadSeekable(ctx context.Context, srcPath, dstPath string, si
 // nothing, and the source still held its own):
 //   - keep-both (default): the target version keeps the original
 //     name; the source version is uploaded as a conflict copy
-//     ("name (conflict copy from left <date>).ext"). Nothing is
+//     ("name (conflict copy from left <date> <time>).ext",
+//     sequence-numbered when taken). Nothing is
 //     overwritten, nothing is deleted, no timestamp decides.
 //   - keep-left: the source version overwrites the target copy
 //     under the original name (explicit user choice).
@@ -1407,7 +1408,10 @@ func (r *Runner) executeConflict(ctx context.Context, plan *Plan, item PlanItem,
 		if d != nil {
 			mod, _ = time.Parse(time.RFC3339, d.LeftModTime)
 		}
-		copyName := ConflictCopyName(item.Path, "left", mod)
+		copyName, err := freeConflictCopyName(ctx, dst, item.Path, "left", mod)
+		if err != nil {
+			return err
+		}
 		size := item.Size
 		if d != nil && d.LeftSize > 0 {
 			size = d.LeftSize

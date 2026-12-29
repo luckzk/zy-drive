@@ -4,6 +4,7 @@ package changefeed
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"path/filepath"
 	"strings"
@@ -671,5 +672,51 @@ func TestCursorInvalidRebaselines(t *testing.T) {
 	if !isCursorInvalid(errString("HTTP 410 Gone")) ||
 		isCursorInvalid(errString("connection reset")) {
 		t.Fatal("isCursorInvalid classification wrong")
+	}
+}
+
+// Cursor death: cleared for re-baseline, OnCursorInvalid
+// fires (directory-cache calibration), next round
+// re-establishes the cursor — reconnect without a scan
+// loop on a dead token.
+type cursorDeathMock struct {
+	storage.Provider
+	calls int
+}
+
+func (m *cursorDeathMock) Delta(_ context.Context, cursor string) ([]domain.Node, string, error) {
+	m.calls++
+	if cursor == "dead" {
+		return nil, "", errors.New("410 resyncRequired: delta token expired")
+	}
+	return nil, "fresh", nil
+}
+
+func TestCursorInvalidCalibratesAndRebaselines(t *testing.T) {
+	db, err := cache.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.SQL.Close() }()
+	_ = db.SetFeedState("mnt-1", "dead", "")
+	mock := &cursorDeathMock{}
+	feed := New(db, func(string) (storage.Provider, error) { return mock, nil }, nil)
+	calibrated := ""
+	feed.OnCursorInvalid = func(mountID string) { calibrated = mountID }
+	if err := feed.RoundOnce(context.Background(), "mnt-1"); err == nil {
+		t.Fatal("dead cursor round should error")
+	}
+	if calibrated != "mnt-1" {
+		t.Fatalf("OnCursorInvalid not fired: %q", calibrated)
+	}
+	if cur, _ := db.FeedCursor("mnt-1"); cur != "" {
+		t.Fatalf("cursor not cleared: %q", cur)
+	}
+	// Reconnect: next round re-baselines from empty.
+	if err := feed.RoundOnce(context.Background(), "mnt-1"); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := db.FeedCursor("mnt-1"); cur != "fresh" {
+		t.Fatalf("cursor not re-established: %q", cur)
 	}
 }

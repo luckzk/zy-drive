@@ -1175,6 +1175,11 @@ func (s *DesktopService) RevealFPDomainInFinder(mountID string) error {
 	return s.app.RevealFPDomainInFinder(mountID)
 }
 
+// OpenLogFolder opens the app log folder (Settings → 挂载).
+func (s *DesktopService) OpenLogFolder() error {
+	return s.app.OpenLogFolder()
+}
+
 // DeleteFPLocalCopies deletes downloaded local copies of a
 // disabled Finder mount (cloud untouched).
 func (s *DesktopService) DeleteFPLocalCopies(mountID string) error {

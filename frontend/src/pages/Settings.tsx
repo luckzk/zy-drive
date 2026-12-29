@@ -42,6 +42,7 @@ import { MountSection } from './settings/mount'
 import { AgentSection, AgentDialog, ExportDialog } from './settings/agent'
 import { AboutSection } from './settings/about'
 import { ProSection } from './settings/pro'
+import { fpPollDelayMs, fpShouldAutoPoll, mergeFPRows } from '../lib/mountList'
 
 export type { SettingsSection } from './settings/shared'
 
@@ -68,6 +69,8 @@ export default function SettingsPage({
   initialTab,
   onInitialTabConsumed,
   onToast,
+  seedMounts,
+  seedComplete = false,
 }: {
   lang: Lang
   theme: string
@@ -87,6 +90,14 @@ export default function SettingsPage({
   // Agent 变更后都要调 onAgentsChanged 通知 App 重拉。
   onAgentsChanged: () => void
   onToast?: (message: string, tone?: 'ok' | 'error') => void
+  // App 的网盘列表（首屏缓存种子 + 后台刷新纠正）：设置页
+  // 网盘/代理/搜索/挂载四节第一帧就用它列全，不再自拉一份
+  // 先骨架；本页仍拉一次 listMounts 拿 proxyRef 等不进缓存
+  // 的字段，到了原地替换，失败保留种子标注。
+  seedMounts?: Mount[]
+  // App 启动加载是否已结束：结束后 seedMounts 是完整集，挂
+  // 载节可据此剔除已删盘的行；加载中种子/部分集不剔除。
+  seedComplete?: boolean
   initialTab?: SettingsSection | null
   onInitialTabConsumed?: () => void
 }) {
@@ -129,8 +140,16 @@ export default function SettingsPage({
   const [mountSearchMsg, setMountSearchMsg] = useState<Record<string, string>>({})
 
   // ---- mounts ----
-  const [mounts, setMounts] = useState<Mount[]>([])
-  const [mountsLoading, setMountsLoading] = useState(true)
+  const [mounts, setMounts] = useState<Mount[]>(() => seedMounts ?? [])
+  const [mountsLoading, setMountsLoading] = useState(() => (seedMounts ?? []).length === 0)
+  // 本页 listMounts 是否已成功回来：回来前行是种子（proxyRef
+  // 等字段不在缓存里），代理下拉禁用防误改；回来后以本页为
+  // 准，App 种子后续变化不再覆盖。
+  const [mountsFresh, setMountsFresh] = useState(false)
+  const mountsFreshRef = useRef(false)
+  useEffect(() => {
+    if (!mountsFreshRef.current && seedMounts) setMounts(seedMounts)
+  }, [seedMounts])
   const [mountsError, setMountsError] = useState<string | null>(null)
   const [deletingMountId, setDeletingMountId] = useState<string | null>(null)
   const [reauthTarget, setReauthTarget] = useState<Mount | null>(null)
@@ -443,22 +462,39 @@ export default function SettingsPage({
   // 状态进页拉一次、操作后重拉；失败原因行内红字，成功走 Toast。Pro 未购时点开启后端返回
   // 升级文案，行内展示即升级引导。
   const [fpStatus, setFpStatus] = useState<FPDomainStatus[] | null>(null)
+  const [fpLoadError, setFpLoadError] = useState<string | null>(null)
+  // 连续读取失败次数：驱动退避与自动重试上限（mountList 的
+  // fpPollDelayMs / fpShouldAutoPoll），成功或手动重试清零。
+  const [fpFailStreak, setFpFailStreak] = useState(0)
   const [fpToggling, setFpToggling] = useState<Record<string, boolean>>({})
   const [fpError, setFpError] = useState<Record<string, string>>({})
   const [fpHelper, setFpHelper] = useState<import('../mygo').FPHelperStatus | null>(null)
   const [fpHelperToggling, setFpHelperToggling] = useState(false)
-  const loadFPStatus = useCallback(async () => {
+  const loadFPStatus = useCallback(async (): Promise<boolean> => {
+    let ok = false
     try {
       setFpStatus(await api.getFPStatus())
-    } catch {
-      setFpStatus(null)
+      setFpLoadError(null)
+      setFpFailStreak(0)
+      ok = true
+    } catch (e) {
+      // 失败保留上次状态（没有就用种子行），标注错误可重试，
+      // 不清成 null 闪假空态「还没有网盘」。
+      setFpLoadError(friendlyError(e))
+      setFpFailStreak((n) => n + 1)
     }
     try {
       setFpHelper(await api.getFPHelperStatus())
     } catch {
-      setFpHelper(null)
+      // helper 状态读不到就保留上次，不假显示已关闭。
     }
+    return ok
   }, [])
+  // 手动重试：失败计数清零，自动退避重新起算。
+  const retryFPStatus = useCallback(() => {
+    setFpFailStreak(0)
+    void loadFPStatus()
+  }, [loadFPStatus])
   const toggleFPHelper = async (next: boolean) => {
     if (fpHelperToggling) return
     setFpHelperToggling(true)
@@ -480,10 +516,23 @@ export default function SettingsPage({
   // 行是「加载中」，这里每 2 秒重拉直到没有加载中的行
   // （2026-12-26 用户反馈首次打开只展示 2 个盘）。
   useEffect(() => {
-    if (!fpStatus?.some((e) => e.state === 'loading')) return
+    // 目录获取轮次进行中也持续重拉，进度/暂停原因原地推进，
+    // 不用关页重开才看得到（2026-12-29）。读取失败走退避：
+    // 间隔逐次拉长、连续失败到上限停自动重试（手动「重试」
+    // 还在），不许核心没起来时每 2 秒无限撞。
+    if (fpLoadError) {
+      if (!fpShouldAutoPoll(fpFailStreak)) return
+      const t = setTimeout(() => { void loadFPStatus() }, fpPollDelayMs(fpFailStreak))
+      return () => clearTimeout(t)
+    }
+    if (
+      fpStatus &&
+      !fpStatus.some((e) => e.state === 'loading' || e.cacheRoundActive)
+    )
+      return
     const t = setInterval(() => { void loadFPStatus() }, 2000)
     return () => clearInterval(t)
-  }, [fpStatus, loadFPStatus])
+  }, [fpStatus, fpLoadError, fpFailStreak, loadFPStatus])
   const toggleFP = async (entry: FPDomainStatus, next: boolean) => {
     if (fpToggling[entry.mountId]) return
     setFpToggling((prev) => ({ ...prev, [entry.mountId]: true }))
@@ -509,8 +558,9 @@ export default function SettingsPage({
       })
     }
   }
-  const fpAction = async (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset' | 'clearCache') => {
+  const fpAction = async (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset' | 'clearCache' | 'openLogs') => {
     try {
+      if (action === 'openLogs') await api.openLogFolder()
       if (action === 'reveal') await api.revealFPDomainInFinder(mountId)
       if (action === 'deleteCopies') {
         await api.deleteFPLocalCopies(mountId)
@@ -588,10 +638,14 @@ export default function SettingsPage({
 
   const loadMounts = useCallback(async () => {
     setMountsLoading(true)
-    setMountsError(null)
     try {
       setMounts(await api.listMounts())
+      mountsFreshRef.current = true
+      setMountsFresh(true)
+      setMountsError(null)
     } catch (e) {
+      // 失败保留已有列表（种子或上次结果），错误作标注展示，
+      // 不整页换成错误框（mountListView 口径）。
       setMountsError(friendlyError(e))
     } finally {
       setMountsLoading(false)
@@ -984,6 +1038,10 @@ export default function SettingsPage({
   }
 
   const changeMountProxy = async (m: Mount, next: string) => {
+    // 防误改兜底：新鲜 listMounts 没回来前行是种子，proxyRef
+    // 恒为空，任何改选都会写掉真值（下拉本已禁用，这里再拦
+    // 一层）。新鲜后选回跟随全局（next=''）照常可操作。
+    if (!mountsFreshRef.current) return
     if (next === (m.proxyRef ?? '')) return
     setMountProxyDraft((prev) => ({ ...prev, [m.id]: next }))
     setMountProxyBusy((prev) => ({ ...prev, [m.id]: true }))
@@ -1060,8 +1118,12 @@ export default function SettingsPage({
       await api.removeMount(m.id)
       setDeletingMountId(null)
       setReauthTarget((prev) => (prev?.id === m.id ? null : prev))
+      // 挂载节立刻剔除已删行并重拉状态：只刷网盘列表的话
+      // fpStatus 里还留着已删盘，开关还能点。
+      setFpStatus((prev) => (prev ? prev.filter((e) => e.mountId !== m.id) : prev))
       await loadMounts()
       onMountsChanged()
+      void loadFPStatus()
     } catch (e) {
       setMountsError(friendlyError(e))
     }
@@ -1450,6 +1512,7 @@ export default function SettingsPage({
           mounts={mounts}
           mountsError={mountsError}
           mountsLoading={mountsLoading}
+          mountsFresh={mountsFresh}
           onAddMount={onAddMount}
           openProxyTestDialog={openProxyTestDialog}
           proxies={proxies}
@@ -1593,7 +1656,15 @@ export default function SettingsPage({
         <MountSection
           saved={saved}
           settingsLoading={settingsLoading}
-          fpStatus={fpStatus}
+          fpStatus={mergeFPRows(
+            seedComplete && seedMounts ? seedMounts : mounts,
+            fpStatus,
+            seedComplete && !!seedMounts,
+          )}
+          fpKnown={fpStatus !== null}
+          fpLoadError={fpLoadError}
+          fpAutoRetryStopped={!!fpLoadError && !fpShouldAutoPoll(fpFailStreak)}
+          onRetryFP={retryFPStatus}
           fpToggling={fpToggling}
           fpError={fpError}
           toggleFP={toggleFP}

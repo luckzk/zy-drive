@@ -106,6 +106,18 @@ export function SyncJobEditor({
     const second = mounts[1] ?? mounts[0]
     return second ? rootSel(second) : LOCAL_ROOT
   })
+  // 网盘列表晚到（无首屏缓存冷启动就打开新建）：源/目标先落
+  // 本地，列表到了且用户没动过这两栏时补默认盘；动过的不覆
+  // 盖（用户选本地就是本地）。
+  const srcTouchedRef = useRef(false)
+  const dstTouchedRef = useRef(false)
+  useEffect(() => {
+    if (initial || mounts.length === 0) return
+    if (!srcTouchedRef.current && src.mountId === 'local') setSrc(rootSel(mounts[0]))
+    const second = mounts[1] ?? mounts[0]
+    if (!dstTouchedRef.current && dst.mountId === 'local' && second) setDst(rootSel(second))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mounts])
   const [direction, setDirection] = useState<SyncJob['direction']>(initial?.direction ?? 'copy')
   const [continuous, setContinuous] = useState(initial?.continuous ?? false)
   const [noSpool, setNoSpool] = useState(initial?.noSpool ?? false)
@@ -641,9 +653,9 @@ export function SyncJobEditor({
           </div>
         </div>
         <div className="dual-panes">
-          <DualPane key={`src-${initial?.id ?? 'new'}`} label="源" value={src} onChange={setSrc} mounts={mounts} />
+          <DualPane key={`src-${initial?.id ?? 'new'}`} label="源" value={src} onChange={(v) => { srcTouchedRef.current = true; setSrc(v) }} mounts={mounts} />
           <div className="dual-arrow" aria-hidden>→</div>
-          <DualPane key={`dst-${initial?.id ?? 'new'}`} label="目标" value={dst} onChange={setDst} mounts={mounts} />
+          <DualPane key={`dst-${initial?.id ?? 'new'}`} label="目标" value={dst} onChange={(v) => { dstTouchedRef.current = true; setDst(v) }} mounts={mounts} />
         </div>
         {isBatch && (
           <p className="sync-sel-echo" style={{ fontSize: 13, margin: '10px 0 0', wordBreak: 'break-all' }}>

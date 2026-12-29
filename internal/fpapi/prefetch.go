@@ -1,31 +1,45 @@
 // SPDX-License-Identifier: MPL-2.0
 package fpapi
 
-// prefetch.go — background directory-metadata prefetch
-// (2026-12-19). After a mount is enabled the cache warms
-// breadth-first from the root so opening any folder is a
-// local read; a periodic seed pass re-queues stale /
-// TTL-expired folders and the uncached frontier, which is
-// also the loop that keeps the cache current between
-// change-feed invalidations.
+// prefetch.go — background directory-metadata acquisition
+// (2026-12-19, reworked 2026-12-29). A mounted drive's
+// whole directory tree is acquired in rounds: the first
+// round fetches every folder (frontier), later rounds
+// re-check. How a drive is maintained between rounds
+// depends on its official change channel (user policy
+// 2026-12-29: 有推送用推送，没有才自己扫):
 //
-// The whole tree is the target — no depth or count caps
-// (2026-12-21, user: fetching half the data makes no
-// sense). Pacing, power pauses and priority only change
-// speed, never completeness; progress (cached vs queued)
-// is logged and shown in Settings. The only stop is an
-// anomaly circuit breaker: a folder that is its own
-// ancestor (symlink-style cycle) is skipped with a log
-// line and a Settings warning, never silently.
+//   - push (Dropbox list_folder/longpoll): the change feed
+//     holds the longpoll; changes invalidate/queue exactly
+//     the touched folders. No timed whole-tree scan.
+//   - incremental (OneDrive delta, Google Drive
+//     changes.list): the feed queries the cursor on its
+//     interval; same change-driven maintenance. Webhook /
+//     watch subscriptions need a public callback URL a
+//     desktop app does not have, so they are not usable.
+//   - scan (no change channel): timed rounds re-check
+//     stale/TTL-expired folders. (Today every FP-mountable
+//     drive has a channel; scan is the fallback shape.)
 //
-// Priority is strict: the folder the user just opened
-// (prioUser) first, its subfolders next (prioChildren —
-// opening one level warms the next), the background BFS
-// last (prioBackground). Background work never competes
-// with the change-feed budget: it pauses while a delta
-// round is in flight, while the mount backs off (429
-// above all), on battery, and after deep idle. Only
-// metadata is fetched; file contents stay on demand.
+// Cursor loss or a weekly calibration interval falls back
+// to one full round, then channel maintenance resumes.
+//
+// Rounds are resumable: the queue and round progress
+// persist in the DB (fp_prefetch_jobs / fp_prefetch_state),
+// so quitting, a helper restart or a battery pause
+// continues where the round stopped. There is no deep-idle
+// pause (2026-12-29 user: mounted means it will be used;
+// acquisition is background timed work) — battery pause
+// stays, and every pause is written to the state row so
+// Settings shows it instead of freezing silently.
+//
+// The whole tree is the target — no depth/count caps;
+// pacing and priority only change speed. Frontier
+// (never-cached) work outranks refresh, workers run a few
+// drives in parallel (one per drive) with round-robin
+// fairness so one huge tree cannot starve the others.
+// A folder that is its own ancestor is circuit-broken with
+// a log + Settings warning. Only metadata is fetched.
 
 import (
 	"context"
@@ -38,23 +52,45 @@ import (
 	"time"
 
 	"github.com/luckzk/zy-drive/internal/cache"
+	"github.com/luckzk/zy-drive/internal/storage"
 )
 
 const (
-	prioUser       = 0 // folder the user just opened (stale refresh)
-	prioChildren   = 1 // subfolders of the opened folder
-	prioBackground = 2 // BFS warm-up / stale sweep
+	prioUser     = 0 // folder the user just opened (stale refresh)
+	prioChildren = 1 // subfolders of the opened folder
+	prioFrontier = 2 // never-cached folders (acquiring the tree)
+	prioRefresh  = 3 // cached but stale / TTL-expired re-check
 )
 
-// Prefetch pacing (vars for tests). No depth/count caps:
-// a huge drive simply takes longer, resuming from the
-// cached frontier across restarts and pauses.
+const (
+	kindFrontier = "frontier"
+	kindRefresh  = "refresh"
+)
+
+// Maintenance modes (persisted on the state row, shown in
+// Settings in human words).
+const (
+	modePush        = "push"
+	modeIncremental = "incremental"
+	modeScan        = "scan"
+)
+
+// Prefetch pacing (vars for tests). No depth/count caps.
 var (
-	PrefetchSeedInterval  = 60 * time.Second
-	PrefetchDeepIdleAfter = 30 * time.Minute
+	PrefetchSeedInterval = 60 * time.Second
 	// PrefetchPace is the minimum gap between background
-	// listing requests (one worker, sequential anyway).
+	// listing requests for the same drive.
 	PrefetchPace = 150 * time.Millisecond
+	// PrefetchWorkers is the cross-drive parallelism; each
+	// drive still runs at most one fetch at a time so a
+	// single provider account is never hammered.
+	PrefetchWorkers = 3
+	// PrefetchCalibrationInterval bounds how long a
+	// channel-maintained drive goes without one full
+	// verification round. Conservative on purpose: the
+	// channel is the maintenance path, this only catches
+	// silently-missed changes.
+	PrefetchCalibrationInterval = 7 * 24 * time.Hour
 )
 
 type prefetchJob struct {
@@ -63,6 +99,7 @@ type prefetchJob struct {
 	parentID string // normalized, "" = root
 	prio     int
 	depth    int // -1 unknown (invalidation refresh)
+	kind     string
 	seq      int64
 }
 
@@ -77,7 +114,12 @@ type prefetcher struct {
 	paused   map[string]time.Time // domainID -> pause until (backoff)
 	errCount map[string]int
 	doneDirs map[string]int // domainID -> refreshes since start (progress log)
-	lastBG   time.Time
+	inflight map[string]bool
+	served   map[string]int64 // domainID -> jobs picked (round-robin fairness)
+	lastBG   map[string]time.Time
+	modes    map[string]string // domainID -> maintenance mode (written)
+	calib    map[string]bool   // mountID -> cursor lost, calibrate next seed
+	ensured  map[string]bool   // domainID -> active round ensured this process
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -89,14 +131,24 @@ func newPrefetcher(s *Server) *prefetcher {
 	p := &prefetcher{srv: s,
 		paused: map[string]time.Time{}, errCount: map[string]int{},
 		doneDirs: map[string]int{}, index: map[string]int{},
+		inflight: map[string]bool{}, served: map[string]int64{},
+		lastBG: map[string]time.Time{}, modes: map[string]string{},
+		calib: map[string]bool{}, ensured: map[string]bool{},
 		ctx: ctx, cancel: cancel}
 	p.cond = sync.NewCond(&p.mu)
 	return p
 }
 
 func (p *prefetcher) start() {
-	p.wg.Add(2)
-	go p.worker()
+	p.loadPersisted()
+	workers := PrefetchWorkers
+	if workers < 1 {
+		workers = 1
+	}
+	p.wg.Add(workers + 1)
+	for i := 0; i < workers; i++ {
+		go p.worker()
+	}
 	go p.seeder()
 }
 
@@ -108,9 +160,73 @@ func (p *prefetcher) stop() {
 	p.wg.Wait()
 }
 
-// enqueue adds or upgrades a job. A queued job keeps the
-// better (lower) priority and the shallower known depth.
+// loadPersisted restores the queue a previous process left
+// behind — the round resumes instead of restarting.
+// Jobs for domains that are gone/off are dropped; jobs
+// whose folder is already fresh are filtered at run time.
+func (p *prefetcher) loadPersisted() {
+	jobs, err := p.srv.deps.DB.FPPrefetchJobsList()
+	if err != nil || len(jobs) == 0 {
+		return
+	}
+	domains, err := p.srv.deps.DB.ListFPDomains()
+	if err != nil {
+		return
+	}
+	byID := map[string]*cache.FPDomain{}
+	for _, d := range domains {
+		byID[d.DomainID] = d
+	}
+	restored := 0
+	for _, j := range jobs {
+		dom := byID[j.DomainID]
+		if dom == nil || dom.State == "off" {
+			_ = p.srv.deps.DB.FPPrefetchJobDelete(j.DomainID, j.ParentID)
+			continue
+		}
+		p.enqueueMemory(dom, j.ParentID, j.Prio, j.Depth, j.Kind, j.Seq)
+		restored++
+	}
+	if restored > 0 {
+		log.Printf("[fp-cache] prefetch resumed %d queued folders from persisted progress", restored)
+	}
+}
+
+// enqueue adds or upgrades a job, persisting it so a
+// restart resumes the round. Kind is inferred from
+// priority for the older call sites.
 func (p *prefetcher) enqueue(dom *cache.FPDomain, parentID string, prio, depth int) {
+	kind := kindFrontier
+	if prio == prioRefresh {
+		kind = kindRefresh
+	}
+	p.enqueueKind(dom, parentID, prio, depth, kind)
+}
+
+func (p *prefetcher) enqueueKind(dom *cache.FPDomain, parentID string, prio, depth int, kind string) {
+	parentID = cache.NormalizeFPParentID(dom.DomainID, parentID)
+	// A round must exist before progress can be recorded
+	// against it; ensuring is idempotent (cached per
+	// process, cleared when a round completes).
+	p.mu.Lock()
+	ensured := p.ensured[dom.DomainID]
+	p.mu.Unlock()
+	if !ensured {
+		if _, err := p.srv.deps.DB.FPPrefetchEnsureRound(dom.DomainID); err == nil {
+			p.mu.Lock()
+			p.ensured[dom.DomainID] = true
+			p.mu.Unlock()
+		}
+	}
+	job := p.enqueueMemory(dom, parentID, prio, depth, kind, 0)
+	_ = p.srv.deps.DB.FPPrefetchJobPut(&cache.FPPrefetchJob{
+		DomainID: dom.DomainID, ParentID: parentID,
+		Prio: job.prio, Depth: job.depth, Kind: job.kind, Seq: job.seq})
+}
+
+// enqueueMemory is the in-memory half; seq 0 assigns the
+// next sequence number. Returns the queued job as stored.
+func (p *prefetcher) enqueueMemory(dom *cache.FPDomain, parentID string, prio, depth int, kind string, seq int64) prefetchJob {
 	parentID = cache.NormalizeFPParentID(dom.DomainID, parentID)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -120,26 +236,35 @@ func (p *prefetcher) enqueue(dom *cache.FPDomain, parentID string, prio, depth i
 		if prio < p.queue[i].prio {
 			p.queue[i].prio = prio
 		}
+		if kind == kindFrontier {
+			p.queue[i].kind = kindFrontier
+		}
 		if depth >= 0 && (p.queue[i].depth < 0 || depth < p.queue[i].depth) {
 			p.queue[i].depth = depth
 		}
+		job := p.queue[i]
 		p.cond.Broadcast()
-		return
+		return job
 	}
-	p.seq++
+	if seq == 0 {
+		p.seq++
+		seq = p.seq
+	} else if seq > p.seq {
+		p.seq = seq
+	}
+	job := prefetchJob{domainID: dom.DomainID, mountID: dom.MountID,
+		parentID: parentID, prio: prio, depth: depth, kind: kind, seq: seq}
 	p.index[key] = len(p.queue)
-	p.queue = append(p.queue, prefetchJob{
-		domainID: dom.DomainID, mountID: dom.MountID,
-		parentID: parentID, prio: prio, depth: depth, seq: p.seq})
+	p.queue = append(p.queue, job)
 	p.cond.Broadcast()
+	return job
 }
 
 // enqueueChildren queues a folder's subfolders that have no
 // fresh cached listing yet (warm the next level), at any
 // depth. A subfolder that is already an ancestor of the
-// parent is a cycle (symlink-style loop): that branch is
-// circuit-broken with a log + Settings warning instead of
-// crawling forever; everything else still warms.
+// parent is a cycle: that branch is circuit-broken with a
+// log + Settings warning instead of crawling forever.
 func (s *Server) enqueueChildren(dom *cache.FPDomain, parentID string, items []*cache.FPItem, prio, depth int) {
 	ancestors := s.ancestorSet(dom.DomainID, parentID)
 	for _, it := range items {
@@ -150,17 +275,25 @@ func (s *Server) enqueueChildren(dom *cache.FPDomain, parentID string, items []*
 			s.notePrefetchCycle(dom, it)
 			continue
 		}
-		if row, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, it.ItemID); row != nil &&
-			!row.Stale && time.Since(row.CachedAt) < DirCacheTTL {
+		row, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, it.ItemID)
+		if row != nil && !row.Stale && time.Since(row.CachedAt) < DirCacheTTL {
 			continue
 		}
-		s.enqueuePrefetch(dom, it.ItemID, prio, depth+1)
+		kind := kindFrontier
+		jobPrio := prio
+		if row != nil {
+			kind = kindRefresh
+			if jobPrio == prioFrontier {
+				jobPrio = prioRefresh
+			}
+		}
+		if s.prefetch != nil {
+			s.prefetch.enqueueKind(dom, it.ItemID, jobPrio, depth+1, kind)
+		}
 	}
 }
 
 // ancestorSet returns parentID plus every folder above it.
-// A repeated ID (already-corrupt parent chain) stops the
-// walk instead of looping.
 func (s *Server) ancestorSet(domainID, parentID string) map[string]bool {
 	set := map[string]bool{}
 	for cur := cache.NormalizeFPParentID(domainID, parentID); cur != ""; {
@@ -177,10 +310,6 @@ func (s *Server) ancestorSet(domainID, parentID string) map[string]bool {
 	return set
 }
 
-// notePrefetchCycle records the anomaly where the user can
-// see it: log line + domain last_error surfaced in
-// Settings as a cache warning. Normal folders are
-// unaffected and keep warming.
 func (s *Server) notePrefetchCycle(dom *cache.FPDomain, it *cache.FPItem) {
 	msg := "目录预取异常：文件夹「" + it.Name + "」形成环路（指向自己的上级目录），已跳过该分支，其余目录照常缓存"
 	log.Printf("[fp-cache] prefetch mount=%q cycle folder=%q skipped", dom.DisplayName, it.Name)
@@ -193,26 +322,103 @@ func (s *Server) enqueuePrefetch(dom *cache.FPDomain, parentID string, prio, dep
 	}
 }
 
-// runnableLocked reports whether a job may run now under
-// the power / budget / backoff policy. User-priority jobs
-// always run (the user is looking at that folder; its
-// refresh is one listing). Background jobs yield to delta
-// rounds, mount backoff, battery and deep idle.
+// modeFor classifies a drive's change channel from the
+// live provider's interfaces (the truth), falling back to
+// Caps when the mount is not loaded yet.
+func (p *prefetcher) modeFor(dom *cache.FPDomain) string {
+	if prov, err := p.srv.deps.ProviderFor(dom.MountID); err == nil && prov != nil {
+		if _, ok := prov.(storage.DeltaWaiter); ok {
+			return modePush
+		}
+		if _, ok := prov.(storage.DeltaSource); ok {
+			return modeIncremental
+		}
+		// A wrapper can hide the delta interface; Caps is
+		// the declared truth then.
+		if prov.Caps().SupportsDelta {
+			return modeIncremental
+		}
+		return modeScan
+	}
+	if info, err := p.srv.deps.MountInfo(dom.MountID); err == nil && info.Caps.SupportsDelta {
+		return modeIncremental
+	}
+	return modeScan
+}
+
+// calibrate is the change feed's cursor-lost hook: the
+// next seed runs one full verification round for the
+// mount, then channel maintenance resumes. Every cached
+// folder is marked stale first — changes between the dead
+// cursor and the re-baselined one are unknowable, and the
+// seed's refresh set is stale-driven, so without this the
+// "calibration" round only re-listed folders that were
+// already stale or TTL-expired and the gap stayed hidden
+// in fresh-looking listings.
+func (p *prefetcher) calibrate(mountID string) {
+	if dom, err := p.srv.deps.DB.FPDomainByMount(mountID); err == nil && dom != nil {
+		if n, err := p.srv.deps.DB.FPDirCacheMarkAllStale(dom.DomainID); err == nil {
+			log.Printf("[fp-cache] prefetch mount=%q cursor invalid, marked %d cached folders stale for calibration",
+				dom.DisplayName, n)
+		} else {
+			log.Printf("[fp-cache] prefetch mount=%q cursor invalid, mark-all-stale failed: %v",
+				dom.DisplayName, err)
+		}
+	}
+	p.mu.Lock()
+	p.calib[mountID] = true
+	p.mu.Unlock()
+	go p.seed()
+}
+
+// notePause persists a pause and logs the transition (or
+// every error-driven escalation, when cause is set): a
+// frozen queue must say why in the log as in Settings —
+// battery and mount-not-loaded pauses used to be silent.
+func (p *prefetcher) notePause(dom *cache.FPDomain, reason string, until time.Time, cause error) {
+	prev, _ := p.srv.deps.DB.FPPrefetchStateGet(dom.DomainID)
+	_ = p.srv.deps.DB.FPPrefetchSetPause(dom.DomainID, reason, until)
+	if cause == nil && prev != nil && prev.PauseReason == reason {
+		return // same pause continuing; already logged
+	}
+	untilText := "until-ac"
+	if !until.IsZero() {
+		untilText = until.Format("15:04:05")
+	}
+	if cause != nil {
+		log.Printf("[fp-cache] prefetch mount=%q paused reason=%s until=%s err=%v",
+			dom.DisplayName, reason, untilText, cause)
+	} else {
+		log.Printf("[fp-cache] prefetch mount=%q paused reason=%s until=%s",
+			dom.DisplayName, reason, untilText)
+	}
+}
+
+// clearPause clears a persisted pause and logs the resume
+// with the reason it had been paused for.
+func (p *prefetcher) clearPause(dom *cache.FPDomain, why string) {
+	prev, _ := p.srv.deps.DB.FPPrefetchStateGet(dom.DomainID)
+	_ = p.srv.deps.DB.FPPrefetchSetPause(dom.DomainID, "", time.Time{})
+	if prev != nil && prev.PauseReason != "" {
+		log.Printf("[fp-cache] prefetch mount=%q resumed was=%s why=%s",
+			dom.DisplayName, prev.PauseReason, why)
+	}
+}
+
+// runnableLocked reports whether a job may run now.
+// User/children jobs always run (the user is looking at
+// that folder). Background jobs pause on battery and on
+// the drive's own backoff — never on deep idle, and never
+// on another drive's delta round.
 func (p *prefetcher) runnableLocked(job prefetchJob, now time.Time) bool {
 	if until, ok := p.paused[job.domainID]; ok && now.Before(until) {
 		return job.prio == prioUser && !p.srv.feedBackingOff(job.mountID)
 	}
-	if job.prio == prioBackground {
-		if p.srv.deps.Feed != nil && p.srv.deps.Feed.Busy() {
-			return false
-		}
+	if job.prio >= prioFrontier {
 		if p.srv.feedBackingOff(job.mountID) {
 			return false
 		}
 		if !onACPower() {
-			return false
-		}
-		if now.Sub(p.srv.lastActivity()) >= PrefetchDeepIdleAfter {
 			return false
 		}
 	}
@@ -223,17 +429,34 @@ func (s *Server) feedBackingOff(mountID string) bool {
 	return s.deps.Feed != nil && s.deps.Feed.BackingOff(mountID)
 }
 
-// pickLocked removes and returns the best runnable job:
-// priority, then shallowest depth, then FIFO. Blocked
-// background jobs stay queued without head-of-line
-// blocking user jobs behind them.
+// pickLocked removes and returns the next job: best job
+// per drive (priority, shallowest, FIFO), then the drive
+// served least so far — round-robin fairness across
+// drives, one in flight per drive.
 func (p *prefetcher) pickLocked(now time.Time) (prefetchJob, bool) {
-	best := -1
+	bestByDomain := map[string]int{}
 	for i, job := range p.queue {
-		if !p.runnableLocked(job, now) {
+		if p.inflight[job.domainID] || !p.runnableLocked(job, now) {
 			continue
 		}
-		if best < 0 || jobLess(job, p.queue[best]) {
+		if cur, ok := bestByDomain[job.domainID]; !ok || jobLess(job, p.queue[cur]) {
+			bestByDomain[job.domainID] = i
+		}
+	}
+	best := -1
+	for _, i := range bestByDomain {
+		if best < 0 {
+			best = i
+			continue
+		}
+		a, b := p.queue[i], p.queue[best]
+		if p.served[a.domainID] != p.served[b.domainID] {
+			if p.served[a.domainID] < p.served[b.domainID] {
+				best = i
+			}
+			continue
+		}
+		if jobLess(a, b) {
 			best = i
 		}
 	}
@@ -246,6 +469,8 @@ func (p *prefetcher) pickLocked(now time.Time) (prefetchJob, bool) {
 	for i := best; i < len(p.queue); i++ {
 		p.index[p.queue[i].domainID+"\x00"+p.queue[i].parentID] = i
 	}
+	p.inflight[job.domainID] = true
+	p.served[job.domainID]++
 	return job, true
 }
 
@@ -272,8 +497,6 @@ func (p *prefetcher) worker() {
 		p.mu.Lock()
 		job, ok := p.pickLocked(time.Now())
 		if !ok {
-			// Nothing runnable: wait for enqueue or re-check
-			// policy (power/feed/backoff) on a slow tick.
 			p.mu.Unlock()
 			select {
 			case <-p.ctx.Done():
@@ -290,24 +513,85 @@ func (p *prefetcher) worker() {
 	}
 }
 
+// finishJob clears the in-flight mark, optionally deletes
+// the persisted job and records round progress, then
+// checks round completion.
+func (p *prefetcher) finishJob(job prefetchJob, dom *cache.FPDomain, done bool) {
+	if done {
+		_ = p.srv.deps.DB.FPPrefetchJobDelete(job.domainID, job.parentID)
+		if dom != nil {
+			_ = p.srv.deps.DB.FPPrefetchJobDone(job.domainID)
+		}
+	}
+	p.mu.Lock()
+	delete(p.inflight, job.domainID)
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	if dom != nil {
+		p.maybeComplete(dom)
+	}
+}
+
+// maybeComplete closes the round when nothing is queued or
+// in flight for the drive and no known folder is
+// uncached. Refresh-owed folders do not block completion
+// of an acquisition round — they are the next round /
+// channel maintenance, counted separately.
+func (p *prefetcher) maybeComplete(dom *cache.FPDomain) {
+	p.mu.Lock()
+	queued := 0
+	for _, q := range p.queue {
+		if q.domainID == dom.DomainID {
+			queued++
+		}
+	}
+	inflight := p.inflight[dom.DomainID]
+	p.mu.Unlock()
+	if queued > 0 || inflight {
+		return
+	}
+	st, err := p.srv.deps.DB.FPPrefetchStateGet(dom.DomainID)
+	if err != nil || st == nil || !st.Active {
+		return
+	}
+	split, err := p.srv.deps.DB.FPDirCachePendingSplit(dom.DomainID, time.Now().Add(-DirCacheTTL))
+	if err != nil || split.Uncached > 0 {
+		return
+	}
+	// A calibration round must also drain its refresh
+	// queue — queued==0 above already guarantees that.
+	p.mu.Lock()
+	delete(p.ensured, dom.DomainID)
+	p.mu.Unlock()
+	if err := p.srv.deps.DB.FPPrefetchCompleteRound(dom.DomainID); err == nil {
+		log.Printf("[fp-cache] prefetch mount=%q round=%d complete done=%d mode=%s",
+			dom.DisplayName, st.Round, st.DoneDirs, st.Mode)
+	}
+}
+
 func (p *prefetcher) runJob(job prefetchJob) {
 	s := p.srv
 	dom, err := s.deps.DB.FPDomainByID(job.domainID)
 	if err != nil || dom == nil || dom.State == "off" {
+		_ = s.deps.DB.FPPrefetchJobDelete(job.domainID, job.parentID)
+		p.finishJob(job, nil, false)
 		return
 	}
-	// Resolve the folder ref; root and unknown folders
-	// resolve through the same path enumeration uses.
 	parentRef := ""
 	if job.parentID == "" {
 		info, err := s.deps.MountInfo(dom.MountID)
 		if err != nil {
+			// Mount not loaded yet: keep the job queued and
+			// retry after a short pause instead of dropping
+			// round progress on the floor.
+			p.requeue(job, dom, 10*time.Second, "backoff")
 			return
 		}
 		parentRef = info.RootRef
 	} else {
 		it, err := s.deps.DB.FPItemByID(dom.DomainID, job.parentID)
 		if err != nil || it == nil || it.Deleted || !it.IsDir {
+			p.finishJob(job, dom, true)
 			return
 		}
 		parentRef = it.Ref
@@ -317,23 +601,23 @@ func (p *prefetcher) runJob(job prefetchJob) {
 	if job.prio != prioUser {
 		if row, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, job.parentID); row != nil &&
 			!row.Stale && time.Since(row.CachedAt) < DirCacheTTL {
+			p.finishJob(job, dom, true)
 			return
 		}
 	}
-	// Background pacing only — no caps; a huge drive takes
-	// longer, it does not stop half-way.
-	if job.prio == prioBackground {
+	if job.prio >= prioFrontier {
 		p.mu.Lock()
-		if gap := PrefetchPace - time.Since(p.lastBG); gap > 0 {
+		if gap := PrefetchPace - time.Since(p.lastBG[job.domainID]); gap > 0 {
 			p.mu.Unlock()
 			select {
 			case <-p.ctx.Done():
+				p.finishJob(job, nil, false)
 				return
 			case <-time.After(gap):
 			}
 			p.mu.Lock()
 		}
-		p.lastBG = time.Now()
+		p.lastBG[job.domainID] = time.Now()
 		p.mu.Unlock()
 	}
 	prevRow, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, job.parentID)
@@ -342,14 +626,10 @@ func (p *prefetcher) runJob(job prefetchJob) {
 	cancel()
 	if err != nil {
 		if p.ctx.Err() != nil {
+			p.finishJob(job, nil, false)
 			return
 		}
 		if isNotFoundErr(err) && job.parentID != "" {
-			// Folder deleted/moved remotely since it was
-			// known: tombstone it and drop its listing
-			// instead of pausing the whole domain for 30s
-			// per dead folder (whole-tree prefetch would
-			// crawl and pending would never drain).
 			if it, ierr := s.deps.DB.FPItemByID(dom.DomainID, job.parentID); ierr == nil && it != nil {
 				it.Deleted = true
 				_ = s.deps.DB.UpsertFPItem(it)
@@ -357,9 +637,14 @@ func (p *prefetcher) runJob(job prefetchJob) {
 			_ = s.deps.DB.FPDirCacheDelete(dom.DomainID, job.parentID)
 			log.Printf("[fp-cache] prefetch mount=%q folder gone, tombstoned parent=%s",
 				dom.DisplayName, job.parentID)
+			p.finishJob(job, dom, true)
 			return
 		}
 		p.noteError(dom, err)
+		// The job stays queued (persisted) behind the
+		// backoff pause; the round resumes after it.
+		p.requeueMemory(job)
+		p.finishJob(job, nil, false)
 		return
 	}
 	p.mu.Lock()
@@ -368,6 +653,7 @@ func (p *prefetcher) runJob(job prefetchJob) {
 	p.doneDirs[dom.DomainID]++
 	done := p.doneDirs[dom.DomainID]
 	p.mu.Unlock()
+	p.clearPause(dom, "job-ok")
 	s.cacheStat.prefetched.Add(1)
 	if done%50 == 0 {
 		st, _ := s.deps.DB.FPDirCacheStats(dom.DomainID)
@@ -382,15 +668,11 @@ func (p *prefetcher) runJob(job prefetchJob) {
 		log.Printf("[fp-cache] prefetch mount=%q refreshed=%d cachedDirs=%d cachedItems=%d queued=%d",
 			dom.DisplayName, done, st.Dirs, st.Items, queued)
 	}
-	// Signal Finder when a previously cached listing
-	// changed under it (stale refresh, or count moved).
 	if prevRow != nil && (prevRow.Stale || prevRow.ItemCount != len(items)) &&
 		s.deps.SignalEnumerator != nil {
 		s.deps.SignalEnumerator(dom.DomainID)
 	}
-	// Expand the frontier: subfolders of a user folder are
-	// next-priority, everything deeper is background BFS.
-	childPrio := prioBackground
+	childPrio := prioFrontier
 	if job.prio == prioUser {
 		childPrio = prioChildren
 	}
@@ -398,12 +680,29 @@ func (p *prefetcher) runJob(job prefetchJob) {
 	if depth < 0 {
 		depth = s.depthOf(dom.DomainID, job.parentID)
 	}
+	// Expand the frontier before finishing so completion
+	// never fires with undiscovered subfolders outstanding.
 	s.enqueueChildren(dom, job.parentID, items, childPrio, depth)
+	p.finishJob(job, dom, true)
 }
 
-// isNotFoundErr classifies provider "folder gone" errors
-// across drivers (message-shaped; drivers wrap ErrNotFound
-// inconsistently, so match the common spellings).
+// requeue puts a job back behind a timed pause (mount not
+// loaded yet) with the pause visible in Settings.
+func (p *prefetcher) requeue(job prefetchJob, dom *cache.FPDomain, delay time.Duration, reason string) {
+	until := time.Now().Add(delay)
+	p.mu.Lock()
+	p.paused[job.domainID] = until
+	p.mu.Unlock()
+	p.notePause(dom, reason, until, nil)
+	p.requeueMemory(job)
+	p.finishJob(job, nil, false)
+}
+
+func (p *prefetcher) requeueMemory(job prefetchJob) {
+	dom := &cache.FPDomain{DomainID: job.domainID, MountID: job.mountID}
+	p.enqueueMemory(dom, job.parentID, job.prio, job.depth, job.kind, job.seq)
+}
+
 func isNotFoundErr(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "not found") ||
@@ -414,7 +713,9 @@ func isNotFoundErr(err error) bool {
 }
 
 // noteError pauses a domain's prefetch with backoff; 429
-// starts higher. The cached listings keep serving.
+// starts higher and is named rate_limit so Settings can
+// say 限流退避 instead of a generic pause. The pause is
+// persisted — visible, never a silent freeze.
 func (p *prefetcher) noteError(dom *cache.FPDomain, err error) {
 	msg := strings.ToLower(err.Error())
 	rate := strings.Contains(msg, "429") || strings.Contains(msg, "too many") ||
@@ -424,8 +725,10 @@ func (p *prefetcher) noteError(dom *cache.FPDomain, err error) {
 	n := p.errCount[dom.DomainID]
 	p.mu.Unlock()
 	base := 30 * time.Second
+	reason := "backoff"
 	if rate {
 		base = 60 * time.Second
+		reason = "rate_limit"
 	}
 	delay := base
 	for i := 1; i < n && delay < 5*time.Minute; i++ {
@@ -434,17 +737,15 @@ func (p *prefetcher) noteError(dom *cache.FPDomain, err error) {
 	if delay > 5*time.Minute {
 		delay = 5 * time.Minute
 	}
+	until := time.Now().Add(delay)
 	p.mu.Lock()
-	p.paused[dom.DomainID] = time.Now().Add(delay)
+	p.paused[dom.DomainID] = until
 	p.mu.Unlock()
-	log.Printf("[fp-cache] prefetch mount=%q paused=%s err=%v",
-		dom.DisplayName, delay.Round(time.Second), err)
+	p.notePause(dom, reason, until, err)
 }
 
 // depthOf estimates a folder's depth from known parent
-// chains (root children = 1) for BFS ordering only — it
-// never gates prefetch. Unknown ancestry or a corrupt
-// cycle counts as very deep so ordering stays sane.
+// chains (root children = 1) for BFS ordering only.
 func (s *Server) depthOf(domainID, parentID string) int {
 	if parentID == "" {
 		return 0
@@ -466,9 +767,11 @@ func (s *Server) depthOf(domainID, parentID string) int {
 	return depth
 }
 
-// seeder is the periodic loop: seed roots, stale/expired
-// folders and the uncached frontier for every enabled
-// domain, and log the cache summary.
+// seeder is the periodic loop: per enabled domain, queue
+// the frontier, change-touched (stale) folders, and —
+// only for scan-mode drives or a calibration round —
+// TTL-expired refreshes. Channel-maintained drives are
+// not whole-tree scanned on a timer.
 func (p *prefetcher) seeder() {
 	defer p.wg.Done()
 	p.seed()
@@ -499,44 +802,115 @@ func (p *prefetcher) seed() {
 		}
 		p.seedDomain(dom)
 	}
+	p.noteBatteryPause(domains)
+}
+
+// noteBatteryPause makes the battery pause visible (and
+// clears it on AC). Battery pause itself is the user's
+// standing policy; hiding it was the bug.
+func (p *prefetcher) noteBatteryPause(domains []*cache.FPDomain) {
+	onAC := onACPower()
+	for _, dom := range domains {
+		if dom.State == "off" {
+			continue
+		}
+		st, err := p.srv.deps.DB.FPPrefetchStateGet(dom.DomainID)
+		if err != nil || st == nil || !st.Active {
+			continue
+		}
+		if !onAC && st.PauseReason == "" {
+			p.notePause(dom, "battery", time.Time{}, nil)
+		}
+		if onAC && st.PauseReason == "battery" {
+			p.clearPause(dom, "ac-power")
+		}
+	}
 }
 
 func (p *prefetcher) seedDomain(dom *cache.FPDomain) {
 	s := p.srv
-	// Root first: the top level is what Finder opens.
-	if row, _ := s.deps.DB.FPDirCacheGet(dom.DomainID, ""); row == nil ||
-		row.Stale || time.Since(row.CachedAt) >= DirCacheTTL {
-		p.enqueue(dom, "", prioBackground, 0)
+	mode := p.modeFor(dom)
+	p.mu.Lock()
+	modeWritten := p.modes[dom.DomainID]
+	forceCalib := p.calib[dom.MountID]
+	if forceCalib {
+		delete(p.calib, dom.MountID)
 	}
-	// Stale / expired cached folders refresh in background.
-	if rows, err := s.deps.DB.FPDirCacheList(dom.DomainID); err == nil {
-		for _, row := range rows {
-			if row.Stale || time.Since(row.CachedAt) >= DirCacheTTL {
-				p.enqueue(dom, row.ParentID, prioBackground, -1)
-			}
-		}
+	p.mu.Unlock()
+	if modeWritten != mode {
+		_ = s.deps.DB.FPPrefetchSetMode(dom.DomainID, mode)
+		p.mu.Lock()
+		p.modes[dom.DomainID] = mode
+		p.mu.Unlock()
 	}
-	// Frontier: known folders with no cached listing
-	// (restart resume — BFS continues where it stopped).
+
+	rows, _ := s.deps.DB.FPDirCacheList(dom.DomainID)
+	cached := map[string]*cache.FPDirCache{}
+	for _, row := range rows {
+		cached[row.ParentID] = row
+	}
 	known, err := s.deps.DB.FPKnownItems(dom.DomainID)
 	if err != nil {
 		return
 	}
-	cached := map[string]bool{}
-	if rows, err := s.deps.DB.FPDirCacheList(dom.DomainID); err == nil {
-		for _, row := range rows {
-			cached[row.ParentID] = true
-		}
-	}
-	dirs := make([]*cache.FPItem, 0)
+	var frontier []*cache.FPItem
 	for _, it := range known {
-		if it.IsDir && !cached[it.ItemID] {
-			dirs = append(dirs, it)
+		if it.IsDir && cached[it.ItemID] == nil {
+			frontier = append(frontier, it)
 		}
 	}
-	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
-	for _, it := range dirs {
-		p.enqueue(dom, it.ItemID, prioBackground, s.depthOf(dom.DomainID, it.ItemID))
+	sort.Slice(frontier, func(i, j int) bool { return frontier[i].Name < frontier[j].Name })
+
+	st, _ := s.deps.DB.FPPrefetchStateGet(dom.DomainID)
+	// Calibration triggers for channel drives: cursor lost
+	// (feed hook), cursor missing while a completed round
+	// exists (lost across a restart), or the weekly check.
+	calibrating := forceCalib
+	if mode != modeScan && st != nil && !st.Active && !st.LastCompletedAt.IsZero() {
+		if time.Since(st.LastCompletedAt) >= PrefetchCalibrationInterval {
+			calibrating = true
+		}
+		if cursor, cerr := s.deps.DB.FeedCursor(dom.MountID); cerr == nil && cursor == "" && len(rows) > 0 {
+			calibrating = true
+		}
+	}
+	if st != nil && st.Active && st.Calibrating {
+		calibrating = true
+	}
+
+	// Refresh work: stale (change-touched) always; TTL-only
+	// expiry only for scan drives and calibration rounds.
+	var refresh []*cache.FPDirCache
+	for _, row := range rows {
+		ttlExpired := time.Since(row.CachedAt) >= DirCacheTTL
+		if row.Stale || (ttlExpired && (mode == modeScan || calibrating)) {
+			refresh = append(refresh, row)
+		}
+	}
+	rootRow := cached[""]
+	work := len(frontier) > 0 || len(refresh) > 0 || rootRow == nil
+	if !work {
+		p.maybeComplete(dom)
+		return
+	}
+	if _, err := s.deps.DB.FPPrefetchEnsureRound(dom.DomainID); err != nil {
+		return
+	}
+	if calibrating && mode != modeScan {
+		_ = s.deps.DB.FPPrefetchMarkCalibrating(dom.DomainID)
+	}
+	if rootRow == nil {
+		p.enqueueKind(dom, "", prioFrontier, 0, kindFrontier)
+	}
+	for _, it := range frontier {
+		p.enqueueKind(dom, it.ItemID, prioFrontier, s.depthOf(dom.DomainID, it.ItemID), kindFrontier)
+	}
+	for _, row := range refresh {
+		depth := -1
+		if row.ParentID == "" {
+			depth = 0
+		}
+		p.enqueueKind(dom, row.ParentID, prioRefresh, depth, kindRefresh)
 	}
 }
 
@@ -544,8 +918,27 @@ func (p *prefetcher) logSummary() {
 	st := &p.srv.cacheStat
 	hits, stale, misses := st.hits.Load(), st.staleHits.Load(), st.misses.Load()
 	total := hits + stale + misses
+	domains, _ := p.srv.deps.DB.ListFPDomains()
 	if total == 0 && st.prefetched.Load() == 0 {
-		return
+		// Nothing moved: still summarise when a round is
+		// active or paused — that is exactly the frozen
+		// queue the summary exists to explain.
+		interesting := false
+		for _, dom := range domains {
+			if dom.State == "off" {
+				continue
+			}
+			if pst, err := p.srv.deps.DB.FPPrefetchStateGet(dom.DomainID); err == nil &&
+				pst != nil && (pst.Active || pst.PauseReason != "") {
+				interesting = true
+			}
+			if p.srv.feedBackingOff(dom.MountID) {
+				interesting = true
+			}
+		}
+		if !interesting {
+			return
+		}
 	}
 	hitRate := 0.0
 	if total > 0 {
@@ -557,10 +950,42 @@ func (p *prefetcher) logSummary() {
 	}
 	p.mu.Lock()
 	queued := len(p.queue)
+	queuedBy := map[string]int{}
+	for _, q := range p.queue {
+		queuedBy[q.domainID]++
+	}
 	p.mu.Unlock()
 	log.Printf("[fp-cache-summary] enum=%d hit=%d stale=%d miss=%d hitRate=%.1f%% avgEnum=%s prefetched=%d queued=%d",
 		total, hits, stale, misses, hitRate, avg.Round(time.Millisecond),
 		st.prefetched.Load(), queued)
+	// Per-drive progress + pause reason: a frozen queue
+	// must say why, in the log as in Settings.
+	for _, dom := range domains {
+		if dom.State == "off" {
+			continue
+		}
+		pst, err := p.srv.deps.DB.FPPrefetchStateGet(dom.DomainID)
+		if err != nil || pst == nil {
+			continue
+		}
+		split, _ := p.srv.deps.DB.FPDirCachePendingSplit(dom.DomainID, time.Now().Add(-DirCacheTTL))
+		pause := pst.PauseReason
+		if pause == "" && p.srv.feedBackingOff(dom.MountID) {
+			// The change feed's own error backoff also
+			// holds background jobs (runnableLocked); it
+			// has no state-row pause, so name it here.
+			pause = "feed_backoff"
+		}
+		if pause == "" {
+			pause = "none"
+		}
+		if !pst.PauseUntil.IsZero() && time.Now().Before(pst.PauseUntil) {
+			pause += " until=" + pst.PauseUntil.Format("15:04:05")
+		}
+		log.Printf("[fp-cache-summary] mount=%q mode=%s round=%d active=%v calibrating=%v done=%d uncached=%d refresh=%d queued=%d pause=%s",
+			dom.DisplayName, pst.Mode, pst.Round, pst.Active, pst.Calibrating,
+			pst.DoneDirs, split.Uncached, split.Refresh, queuedBy[dom.DomainID], pause)
+	}
 }
 
 // --- power state ---
@@ -569,6 +994,8 @@ var (
 	powerMu     sync.Mutex
 	powerCached bool
 	powerAt     time.Time
+	// onACPowerOverride is a test hook (nil = real probe).
+	onACPowerOverride *bool
 )
 
 // onACPower reports whether the Mac is on mains power
@@ -576,6 +1003,9 @@ var (
 // count as AC so development and the helper never stall
 // prefetch on a guess.
 func onACPower() bool {
+	if onACPowerOverride != nil {
+		return *onACPowerOverride
+	}
 	if runtime.GOOS != "darwin" {
 		return true
 	}

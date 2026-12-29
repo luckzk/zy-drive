@@ -805,6 +805,36 @@ var migrations = []string{
 	ALTER TABLE gallery_sources ADD COLUMN last_scan_mode TEXT NOT NULL DEFAULT '';
 	ALTER TABLE gallery_items ADD COLUMN stable_id TEXT NOT NULL DEFAULT '';
 	ALTER TABLE gallery_dirs ADD COLUMN path TEXT NOT NULL DEFAULT ''`,
+	// v85 (后台目录获取进度续跑): the prefetch queue and
+	// per-domain round state persist, so quitting / a helper
+	// restart / a battery pause resumes the round where it
+	// stopped instead of re-walking fetched folders, and
+	// Settings can show round progress + pause reason from
+	// another process. kind separates frontier (never
+	// cached) from refresh (stale/TTL-expired).
+	`CREATE TABLE IF NOT EXISTS fp_prefetch_state (
+		domain_id TEXT PRIMARY KEY,
+		round INTEGER NOT NULL DEFAULT 0,
+		active INTEGER NOT NULL DEFAULT 0,
+		done_dirs INTEGER NOT NULL DEFAULT 0,
+		round_started_at TEXT NOT NULL DEFAULT '',
+		last_completed_at TEXT NOT NULL DEFAULT '',
+		pause_reason TEXT NOT NULL DEFAULT '',
+		pause_until TEXT NOT NULL DEFAULT '',
+		mode TEXT NOT NULL DEFAULT '',
+		calibrating INTEGER NOT NULL DEFAULT 0,
+		updated_at TEXT NOT NULL DEFAULT ''
+	);
+	CREATE TABLE IF NOT EXISTS fp_prefetch_jobs (
+		domain_id TEXT NOT NULL,
+		parent_id TEXT NOT NULL DEFAULT '',
+		prio INTEGER NOT NULL DEFAULT 2,
+		depth INTEGER NOT NULL DEFAULT -1,
+		kind TEXT NOT NULL DEFAULT 'frontier',
+		seq INTEGER NOT NULL DEFAULT 0,
+		created_at TEXT NOT NULL DEFAULT '',
+		PRIMARY KEY (domain_id, parent_id)
+	)`,
 }
 
 // Migrate applies pending migrations in a transaction per migration.

@@ -100,10 +100,12 @@ function toNode(it: GalleryItem): Node {
 
 export default function GalleryPage({
   mounts,
+  mountsLoading = false,
   onToast,
   onLocate,
 }: {
   mounts: Mount[]
+  mountsLoading?: boolean
   onToast: ToastFn
   onLocate: (item: LocateTarget, openFile: boolean) => void
 }) {
@@ -1571,6 +1573,7 @@ export default function GalleryPage({
       {addOpen && (
         <AddSourceDialog
           mounts={mounts.filter((m) => !m.id.startsWith('vault:'))}
+          mountsLoading={mountsLoading}
           existing={sources ?? []}
           onCancel={() => setAddOpen(false)}
           onConfirm={async (inputs) => {
@@ -2061,11 +2064,13 @@ function ConfirmDialog({
 // a local mount, when the user has one, lists like any drive.
 function AddSourceDialog({
   mounts,
+  mountsLoading = false,
   existing,
   onCancel,
   onConfirm,
 }: {
   mounts: Mount[]
+  mountsLoading?: boolean
   existing: GallerySource[]
   onCancel: () => void
   onConfirm: (inputs: { mountId: string; ref: string; path: string }[]) => Promise<boolean>
@@ -2182,7 +2187,7 @@ function AddSourceDialog({
         </div>
         <div className="dialog-body">
           {mounts.length === 0 ? (
-            <p className="muted">还没有挂载网盘，先在左侧添加网盘。</p>
+            <p className="muted">{mountsLoading ? '网盘列表加载中…' : '还没有挂载网盘，先在左侧添加网盘。'}</p>
           ) : (
             <div className="gallery-add-list">
               {mounts.map((mount) => {

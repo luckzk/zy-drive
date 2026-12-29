@@ -736,6 +736,18 @@ export interface FPDomainStatus {
   cachePendingDirs: number;
   cacheComplete: boolean;
   cacheWarning?: string;
+  cacheUncachedDirs: number;
+  cacheRefreshDirs: number;
+  cacheRound: number;
+  cacheRoundActive: boolean;
+  cacheRoundDone: number;
+  cacheRoundTotal: number;
+  cacheCalibrating: boolean;
+  cacheMode?: string;
+  cachePauseReason?: string;
+  cachePauseUntil?: string;
+  cacheLastDoneAt?: string;
+  feedCursorOk: boolean;
   /**
    * LocalCopiesExist is verified against the actual
    * ~/Library/CloudStorage entries (incl. timestamped
@@ -3796,6 +3808,8 @@ export const DesktopService = {
    * files are never re-done (batch-level resume, V0.9.0).
    */
   retryTransfer: bind<[string], Transfer | null>("DesktopService.RetryTransfer", (id: string) => [id]),
+  /** OpenLogFolder opens the app log folder (Settings → 挂载). */
+  openLogFolder: bind<[], void>("DesktopService.OpenLogFolder", () => []),
   /** RevealFPDomainInFinder opens the mount's Finder location. */
   revealFPDomainInFinder: bind<[string], void>("DesktopService.RevealFPDomainInFinder", (mountID: string) => [mountID]),
   /**

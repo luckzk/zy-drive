@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -185,7 +184,13 @@ func main() {
 	if token == "" {
 		log.Printf("core: ZYDRIVE_CORE_TOKEN empty; interface auth disabled (dev only)")
 	}
-	ln, err := net.Listen("tcp", *addr)
+	addrExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "addr" {
+			addrExplicit = true
+		}
+	})
+	ln, err := listenCore(*addr, addrExplicit)
 	if err != nil {
 		log.Fatalf("core: listen %s: %v", *addr, err)
 	}

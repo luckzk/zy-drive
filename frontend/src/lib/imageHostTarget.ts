@@ -127,3 +127,19 @@ export function resolveImageHostFolder(
   }
   return localFolder ?? defaultFolder
 }
+
+// S3/R2 公开域名三态：种子盘（首屏缓存、还没被本次刷新确
+// 认）的 publicDomain 不进缓存、恒为空——那是「还不知道」
+// 不是「没填」。第一帧就报「还没填公开域名」是假报，还会把
+// 默认目标误判成不健康跳过它。pending = 还没确认：显示读
+// 取中、上传先等确认，不下结论；确认后没填才是 missing。
+export type ImageHostDomainState = 'not-s3' | 'ready' | 'missing' | 'pending'
+
+export function imageHostDomainState(
+  mount: { provider: string; publicDomain?: string } | null | undefined,
+  pending: boolean,
+): ImageHostDomainState {
+  if (!mount || mount.provider !== 's3') return 'not-s3'
+  if (mount.publicDomain) return 'ready'
+  return pending ? 'pending' : 'missing'
+}

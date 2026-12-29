@@ -186,3 +186,17 @@ test('never set defaults to the first healthy mount, skipping expired', () => {
     { status: 'ready', mountId: 'mnt-a' },
   )
 })
+
+import { imageHostDomainState } from '../src/lib/imageHostTarget.ts'
+
+test('S3 公开域名三态：种子盘未知不假报没填，确认后没填才是 missing', () => {
+  // 种子行 publicDomain 恒空 + pending：还不知道。
+  assert.equal(imageHostDomainState({ provider: 's3' }, true), 'pending')
+  assert.equal(imageHostDomainState({ provider: 's3', publicDomain: '' }, true), 'pending')
+  // 已确认且没填：真没填。
+  assert.equal(imageHostDomainState({ provider: 's3' }, false), 'missing')
+  // 填了就是 ready，pending 也不影响。
+  assert.equal(imageHostDomainState({ provider: 's3', publicDomain: 'img.example.com' }, true), 'ready')
+  assert.equal(imageHostDomainState({ provider: 'onedrive' }, true), 'not-s3')
+  assert.equal(imageHostDomainState(null, true), 'not-s3')
+})

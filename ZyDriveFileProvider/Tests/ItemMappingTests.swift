@@ -147,8 +147,9 @@ final class ItemMappingTests: XCTestCase {
         XCTAssertEqual(url.path, file.standardizedFileURL.path)
     }
 
-    // stageIn：同卷应硬链接成功，内容一致，相对路径形状正确。
-    func testStageInHardlink() throws {
+    // stageIn：同卷应 clone 成功（非 APFS 环境回退复制/硬链接），
+    // 内容一致，相对路径形状正确。
+    func testStageInClone() throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("fp-stagein-\(UUID().uuidString)")
         try FileManager.default.createDirectory(
@@ -164,9 +165,10 @@ final class ItemMappingTests: XCTestCase {
         XCTAssertEqual(staged.size, 5)
         XCTAssertEqual(try Data(contentsOf: staged.fileURL),
                        Data("hello".utf8))
-        // 同一临时卷内硬链接应成功；若环境不支持，复制也算过，
-        // 但 linkMode 必须如实报告。
-        XCTAssertTrue(staged.linkMode == .hardlink
-                      || staged.linkMode == .copy)
+        // 同一临时卷内 APFS clone 应成功；若环境不支持（非 APFS），
+        // 复制/硬链接回退也算过，但 linkMode 必须如实报告。
+        XCTAssertTrue(staged.linkMode == .clone
+                      || staged.linkMode == .copy
+                      || staged.linkMode == .hardlink)
     }
 }

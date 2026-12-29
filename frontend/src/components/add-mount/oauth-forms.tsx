@@ -39,17 +39,22 @@ export function ProxyField({
   proxyRef,
   setProxyRef,
   proxies,
+  disabled = false,
 }: {
   step: 1 | 2 | 3
   proxyRef: string
   setProxyRef: Dispatch<SetStateAction<string>>
   proxies: ProxyEntry[]
+  // 重授权现有设置还没读到时禁用：此时显示的「跟随全局」
+  // 是种子假值，改选会被新鲜数据覆盖或写掉真值。
+  disabled?: boolean
 }) {
   return (
     <div className="field">
       <label>代理</label>
       <ZySelect
         ariaLabel="代理"
+        disabled={disabled}
         value={proxyRef}
         onChange={setProxyRef}
         options={[

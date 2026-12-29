@@ -2,7 +2,9 @@
 // ZyDriveShell — Swift shell (docs/swift-shell-plan.md stages
 // 0-2). NSWindow + WKWebView + tray + full menus, launching and
 // supervising the Go core (zydrive-core) as a child process and
-// injecting a globalThis.mygo-compatible bridge so the existing
+// injecting an origin-gated globalThis.mygo-compatible bridge
+// (core loopback origin only; main-frame navigation off that
+// origin goes to the system browser) so the existing
 // frontend runs unchanged: RPC over fetch, events over
 // fetch-stream SSE (Authorization header, token never in a URL),
 // native file drop, zydrive-preview:// scheme forwarded to the
@@ -353,9 +355,41 @@ final class ShellWebView: WKWebView {
 
 // MARK: - Bridge JS (globalThis.mygo, mygo-runtime compatible)
 
-func bridgeJS(token: String) -> String {
+// Parse the core's "host:port" ready address (ln.Addr().String()
+// core-side: normally 127.0.0.1:18765, a random loopback port
+// when 18765 was taken, or an explicit --addr in dev).
+func coreOrigin(_ addr: String) -> (host: String, port: Int)? {
+    guard let colon = addr.lastIndex(of: ":"),
+          let port = Int(addr[addr.index(after: colon)...]),
+          (1...65535).contains(port) else { return nil }
+    var host = String(addr[..<colon])
+    if host.hasPrefix("[") && host.hasSuffix("]") {
+        host = String(host.dropFirst().dropLast())
+    }
+    guard !host.isEmpty else { return nil }
+    return (host, port)
+}
+
+func isLoopbackHost(_ host: String?) -> Bool {
+    guard let host = host else { return false }
+    return host == "localhost" || host == "::1" || host.hasPrefix("127.")
+}
+
+// The script is generated only once the core reports its
+// actual address (installBridgeScript, from onReady before
+// the page load; regenerated on every core restart, whose
+// port may differ). It still re-checks the origin inside the
+// page before binding the token: WKUserScript runs on every
+// main-frame document, so if any other page ever lands in
+// this WebView (a stray link, a redirect) it must not find
+// globalThis.mygo or the token. The navigation delegate is
+// the first wall; this check is the second, and it fails
+// closed on any mismatch.
+func bridgeJS(token: String, coreHost: String, corePort: Int) -> String {
     return """
     (function(){
+      var host = location.hostname.replace(/^\\[|\\]$/g, '');
+      if (location.protocol !== 'http:' || host !== \(jsonString(coreHost)) || location.port !== '\(corePort)') return;
       const TOKEN = \(jsonString(token));
       window.__zyShell = {kind: \(jsonString(shellKind)), version: \(jsonString(shellVersion()))};
       const listeners = {};
@@ -738,6 +772,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     let core = CoreProcess()
     var window: NSWindow!
     var webView: ShellWebView!
+    // Retained so the bridge user script can be (re)installed
+    // when the core reports its actual address; the script
+    // embeds that host:port for its in-page origin gate, so
+    // it cannot be built at window-creation time.
+    let userContentController = WKUserContentController()
+    // Core origin from the last ready report. Kept across a
+    // core restart gap so a reload of the old page still
+    // counts as core navigation; replaced on the next ready.
+    var coreHost: String?
+    var corePort: Int?
     var statusItem: NSStatusItem!
     let previewHandler = PreviewSchemeHandler()
     var quitting = false
@@ -827,6 +871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             guard let self = self else { return }
             self.coreRestarts = 0
             self.previewHandler.coreAddr = addr
+            self.installBridgeScript(addr: addr)
             let url = URL(string: "http://\(addr)/" + (coldStartEnabled ? "?coldstart=1" : ""))!
             shellLog("loading \(url)")
             self.pageLoaded = false
@@ -998,10 +1043,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     func buildWindow() {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(previewHandler, forURLScheme: "zydrive-preview")
-        let script = WKUserScript(source: bridgeJS(token: core.token),
-                                  injectionTime: .atDocumentStart, forMainFrameOnly: true)
-        config.userContentController.addUserScript(script)
-        config.userContentController.add(self, name: "shell")
+        config.userContentController = userContentController
+        // No bridge user script yet: it embeds the core's
+        // actual host:port for its origin gate, known only
+        // when the core reports ready. installBridgeScript
+        // adds it from onReady, before the page load.
+        userContentController.add(self, name: "shell")
         webView = ShellWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -1017,6 +1064,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         window.center()
         // Dock icon comes from the bundle icns; never set at
         // runtime (stage 2 requirement).
+    }
+
+    // (Re)install the bridge script for the core's actual
+    // address. Called from onReady before loading the page,
+    // and again after every core restart (the fallback port
+    // may differ from the previous run's). A non-loopback
+    // core host (explicit --addr in dev) gets no token
+    // injection at all: the page still loads, the bridge
+    // stays absent, and the log says why — never inject the
+    // token for a non-loopback origin.
+    func installBridgeScript(addr: String) {
+        guard let origin = coreOrigin(addr) else {
+            shellLog("core addr unparseable; bridge not installed")
+            coreHost = nil
+            corePort = nil
+            userContentController.removeAllUserScripts()
+            return
+        }
+        coreHost = origin.host
+        corePort = origin.port
+        userContentController.removeAllUserScripts()
+        guard isLoopbackHost(origin.host) else {
+            shellLog("core host \(origin.host) is not loopback; bridge token not injected")
+            return
+        }
+        let script = WKUserScript(
+            source: bridgeJS(token: core.token,
+                             coreHost: origin.host, corePort: origin.port),
+            injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        userContentController.addUserScript(script)
+    }
+
+    func isCoreOrigin(_ url: URL) -> Bool {
+        guard let host = coreHost, let port = corePort,
+              url.scheme?.lowercased() == "http",
+              var urlHost = url.host else { return false }
+        if urlHost.hasPrefix("[") && urlHost.hasSuffix("]") {
+            urlHost = String(urlHost.dropFirst().dropLast())
+        }
+        return urlHost == host && url.port == port
     }
 
     func buildTray() {
@@ -3156,6 +3243,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
+        // The handler is reachable from every frame, but only
+        // the core-origin main frame may drive the shell
+        // (close, clipboard write, shell events, ...). A
+        // preview iframe or any foreign frame posting here is
+        // ignored, not acted on.
+        guard message.frameInfo.isMainFrame,
+              let frameURL = message.frameInfo.request.url,
+              isCoreOrigin(frameURL) else {
+            shellLog("ignored shell message from non-core frame")
+            return
+        }
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
         switch action {
@@ -3183,6 +3281,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             pageReadyForRoutes = true
             flushPendingMenuRoutes()
         default: shellLog("unknown shell action \(action)")
+        }
+    }
+
+    // Main-frame navigation stays on the core origin. Any
+    // other main-frame target (a plain external link, a
+    // redirect off the core, location= from page content)
+    // opens in the system browser and the WebView navigation
+    // is cancelled, so a foreign page never lands in the
+    // window that carries the bridge script and the shell
+    // message handler. Subframes (the PDF preview iframe)
+    // and subresources are not gated here: the bridge script
+    // is main-frame only and origin-gated in-page, and the
+    // shell message handler checks frame + origin itself.
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let targetFrame = navigationAction.targetFrame else {
+            // target=_blank / window.open: createWebViewWith
+            // below routes http(s) to the system browser.
+            decisionHandler(.allow)
+            return
+        }
+        guard targetFrame.isMainFrame else {
+            decisionHandler(.allow)
+            return
+        }
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        if isCoreOrigin(url) || url.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        // Blob/data downloads (the sync-log export clicks an
+        // a[download] blob URL) keep their pre-existing path;
+        // a download never replaces the page.
+        if navigationAction.shouldPerformDownload
+            && (scheme == "blob" || scheme == "data") {
+            decisionHandler(.allow)
+            return
+        }
+        switch scheme {
+        case "http", "https":
+            if isLoopbackHost(url.host) {
+                // Loopback but not the core origin: a stale
+                // core port during a restart gap, or another
+                // local service. Neither belongs in this
+                // window, and opening it in the browser would
+                // just show a dead or foreign local page.
+                shellLog("blocked main-frame navigation to non-core loopback port \(url.port ?? -1)")
+                decisionHandler(.cancel)
+                return
+            }
+            // Host only in the log: an external URL may carry
+            // query secrets (OAuth codes) that must not land
+            // in the shell log.
+            shellLog("external main-frame navigation -> system browser host=\(url.host ?? "-")")
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+        case "mailto", "tel", "sms":
+            shellLog("external main-frame navigation -> system handler scheme=\(scheme)")
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+        default:
+            // Custom schemes from page content are not handed
+            // to LaunchServices; zydrive-preview: is a
+            // subresource scheme, never a main-frame target.
+            shellLog("blocked main-frame navigation scheme=\(scheme)")
+            decisionHandler(.cancel)
         }
     }
 

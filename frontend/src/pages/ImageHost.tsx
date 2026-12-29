@@ -22,6 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ImageHostRecord, Mount } from '../mygo'
 import { api, friendlyError } from '../api/client'
 import {
+  imageHostDomainState,
   imageHostTargetEquals,
   mergeImageHostTarget,
   resolveImageHostFolder,
@@ -203,6 +204,7 @@ function formats(name: string, url: string): { label: string; value: string }[] 
 export default function ImageHostPage({
   mounts,
   mountsLoading = false,
+  pendingMountIds = [],
   onToast,
   onReauth,
   onUploadInFlightChange,
@@ -214,6 +216,9 @@ export default function ImageHostPage({
   // a remembered target absent from a partial list is not yet
   // proven deleted.
   mountsLoading?: boolean
+  // 还没被本次刷新确认的种子盘 id：它们的 publicDomain 不
+  // 进首屏缓存、恒为空，只能说「还不知道」不能报「没填」。
+  pendingMountIds?: string[]
   onToast: (message: string, tone?: 'ok' | 'error') => void
   // 目标盘授权过期时就地重新授权（App 的重授权弹窗）。
   onReauth?: (m: Mount) => void
@@ -263,7 +268,7 @@ export default function ImageHostPage({
       .filter(
         (m) =>
           m.status !== 'auth_expired' &&
-          !(m.provider === 's3' && !m.publicDomain),
+          imageHostDomainState(m, pendingMountIds.includes(m.id)) !== 'missing',
       )
       .map((m) => m.id),
     rememberedKnown: coreTargetKnown,
@@ -275,7 +280,12 @@ export default function ImageHostPage({
   const targetExpired = !!target && target.status === 'auth_expired'
   // S3/R2 图床需要公开访问域名 (v0.72.26); 没填先提示,
   // 不上传。有效期只有 S3/R2 能做 (桶生命周期规则)。
-  const targetNeedsPublicDomain = !!target && target.provider === 's3' && !target.publicDomain
+  const targetDomainState = imageHostDomainState(
+    target,
+    !!target && pendingMountIds.includes(target.id),
+  )
+  const targetNeedsPublicDomain = targetDomainState === 'missing'
+  const targetDomainPending = targetDomainState === 'pending'
   const targetCanExpire = !!target && target.provider === 's3'
   const effectiveExpireDays = targetCanExpire ? expireDays : 0
   const folder = target
@@ -467,6 +477,10 @@ export default function ImageHostPage({
         )
         return
       }
+      if (targetDomainPending) {
+        onToast('这个网盘的信息还在更新，公开域名确认后再上传。', 'error')
+        return
+      }
       if (targetNeedsPublicDomain) {
         onToast('这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址。', 'error')
         return
@@ -518,7 +532,7 @@ export default function ImageHostPage({
         }
       }
     },
-    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, targetExpired, effectiveExpireDays, resolution.status, onUploadInFlightChange],
+    [target, folder, onToast, loadRecords, targetNeedsPublicDomain, targetDomainPending, targetExpired, effectiveExpireDays, resolution.status, onUploadInFlightChange],
   )
 
   // Ctrl+V anywhere on the page: clipboard images upload
@@ -616,7 +630,7 @@ export default function ImageHostPage({
       <div className="imagehost-targets">
         <span className="muted">存到</span>
         {mounts.length === 0 ? (
-          <span className="muted">还没有网盘，先添加一个 OneDrive 或 S3/R2。</span>
+          <span className="muted">{mountsLoading ? '网盘列表加载中…' : '还没有网盘，先添加一个 OneDrive 或 S3/R2。'}</span>
         ) : (
           <>
             {target && <BrandLogo provider={target.provider} endpointHost={target.endpointHost} size={20} />}
@@ -704,6 +718,12 @@ export default function ImageHostPage({
             </div>
           )}
         </div>
+      )}
+
+      {targetDomainPending && (
+        <p className="muted" style={{ margin: '0 0 12px' }}>
+          这个网盘的信息还在更新，公开域名确认后就能上传…
+        </p>
       )}
 
       {targetNeedsPublicDomain && (

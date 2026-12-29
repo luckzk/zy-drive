@@ -81,6 +81,7 @@ import { KeyProviderForm } from './add-mount/key-form'
 import { ConfirmStep, OAuthStep } from './add-mount/oauth-step'
 import { ProviderGrid } from './add-mount/provider-grid'
 import { isKeyProvider, isOAuthProvider, isQRProvider, PROVIDERS } from './add-mount/providers'
+import { findReauthMount, reauthConfigFromMount, reauthSaveBlock, type ReauthConfigState } from '../lib/reauthConfig'
 import { addedWorkspaceMounts, autoMountName, createWorkspaceFetchGuard, pickDefaultWorkspace, reauthWorkspaceMove, workspaceDisplayName, type ExistingDrimeMount, type WorkspaceMove } from '../lib/drimeWorkspace'
 
 export { HelpTip } from './add-mount/oauth'
@@ -94,6 +95,7 @@ export default function AddMountDialog({
   initialGroup,
   reauthMount,
   onToast,
+  seedMounts,
 }: {
   onClose: () => void
   onAdded: (m: Mount) => void
@@ -109,6 +111,8 @@ export default function AddMountDialog({
   initialName?: string
   initialGroup?: string
   reauthMount?: Mount
+  // App 网盘列表种子：Drime 已添加标记第一帧就有，后台拉取纠正。
+  seedMounts?: Mount[]
 }) {
   const [closing, requestClose] = useClosing(onClose)
   const [step, setStep] = useState<1 | 2 | 3>(initialStep ?? 1)
@@ -146,6 +150,61 @@ export default function AddMountDialog({
   // S3/R2 图床公开访问域名 (v0.72.26): custom domain or
   // pub-xxx.r2.dev; re-auth prefills, clearing turns off.
   const [publicDomain, setPublicDomain] = useState(reauthMount?.publicDomain ?? '')
+  // 重授权现有配置防清（lib/reauthConfig）：种子行打开时上面
+  // 三项是空的假值，打开即拉新鲜盘数据初始化；拉到前禁用保
+  // 存与这三项的编辑，拉不到拦下保存给重试，绝不无提示清
+  // 掉代理/公开域名/Cloudflare 账号。非重授权恒 ready。
+  const [reauthConfigState, setReauthConfigState] = useState<ReauthConfigState>(
+    reauthMount ? 'loading' : 'not-reauth',
+  )
+  const [reauthConfigError, setReauthConfigError] = useState<string | null>(null)
+  const [freshReauthMount, setFreshReauthMount] = useState<Mount | null>(null)
+  const reauthConfigGenRef = useRef(0)
+  const loadReauthConfig = () => {
+    if (!reauthMount) return
+    const gen = ++reauthConfigGenRef.current
+    setReauthConfigState('loading')
+    setReauthConfigError(null)
+    void api
+      .listMounts()
+      .then((mounts) => {
+        if (reauthConfigGenRef.current !== gen) return
+        const fresh = findReauthMount(mounts, reauthMount.id)
+        if (!fresh) {
+          setReauthConfigState('failed')
+          setReauthConfigError(`没找到「${reauthMount.displayName}」现在的设置，它可能已被移除。`)
+          return
+        }
+        const cfg = reauthConfigFromMount(fresh)
+        setProxyRef(cfg.proxyRef)
+        setPublicDomain(cfg.publicDomain)
+        setCfAccountId(cfg.cloudflareAccountId)
+        setFreshReauthMount(fresh)
+        // 工作区也以新鲜为准（旧缓存种子可能没带），但用户已
+        // 经选了别的就不覆盖——加载中工作区选择还没开始，
+        // 这里只在与种子一致时同步。
+        if ((fresh.workspaceId ?? '') !== (reauthMount.workspaceId ?? '')) {
+          setWorkspaceId(fresh.workspaceId ?? '')
+          setSelectedWsName(fresh.workspaceLabel ?? '')
+        }
+        setReauthConfigState('ready')
+      })
+      .catch((e) => {
+        if (reauthConfigGenRef.current !== gen) return
+        setReauthConfigState('failed')
+        setReauthConfigError(friendlyError(e))
+      })
+  }
+  useEffect(() => {
+    if (reauthMount) loadReauthConfig()
+    return () => {
+      reauthConfigGenRef.current += 1
+    }
+    // 只在对话框打开时拉一次；重试走横幅按钮。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const reauthBlock = reauthSaveBlock(reauthConfigState)
+  const configPending = reauthBlock !== null
   // OAuth
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
@@ -312,7 +371,11 @@ export default function AddMountDialog({
     setDrimeAccountId('')
   }
   // Existing Drime mounts, for marking workspaces already added.
-  const [existingDrime, setExistingDrime] = useState<ExistingDrimeMount[]>([])
+  const [existingDrime, setExistingDrime] = useState<ExistingDrimeMount[]>(() =>
+    (seedMounts ?? [])
+      .filter((m) => m.provider === 'drime')
+      .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' })),
+  )
   useEffect(() => {
     if (provider !== 'drime') return
     let cancelled = false
@@ -347,6 +410,10 @@ export default function AddMountDialog({
     }
   }
   const fetchWorkspaces = async () => {
+    if (reauthBlock) {
+      setWsError(reauthBlock)
+      return
+    }
     const token = accessToken.trim()
     if (!token) {
       setWsError('请先粘贴个人访问令牌，再获取工作区列表。')
@@ -358,7 +425,9 @@ export default function AddMountDialog({
     try {
       const [result, mounts] = await Promise.all([
         api.listDrimeWorkspaces(token),
-        api.listMounts().catch(() => []),
+        // 拉不到已添加列表就保留种子标记（null），不许用空
+        // 数组把种子抹掉后假装一个都没添加。
+        api.listMounts().catch(() => null),
       ])
       // A newer fetch (or a token edit) superseded this one while
       // it was in flight: its list/account/selection must not
@@ -366,10 +435,12 @@ export default function AddMountDialog({
       if (!wsGuardRef.current.isCurrent(mine)) return
       const list = result?.workspaces ?? []
       const accountId = result?.accountId ?? ''
-      const existing = (mounts ?? [])
-        .filter((m) => m && m.provider === 'drime')
-        .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' }))
-      setExistingDrime(existing)
+      const existing = mounts
+        ? mounts
+            .filter((m) => m && m.provider === 'drime')
+            .map((m) => ({ id: m.id, displayName: m.displayName, workspaceId: m.workspaceId ?? '', accountId: m.drimeAccountId ?? '' }))
+        : existingDrime
+      if (mounts) setExistingDrime(existing)
       setWorkspaces(list)
       setDrimeAccountId(accountId)
       // Always land on a highlighted, selectable card: keep the
@@ -405,6 +476,10 @@ export default function AddMountDialog({
     setBucketError(null)
   }
   const fetchBuckets = async () => {
+    if (reauthBlock) {
+      setBucketError(reauthBlock)
+      return
+    }
     if (!accessKey.trim() || !secretKey.trim()) {
       setBucketError('请先填 AccessKey 与 SecretKey，再获取 bucket 列表。')
       return
@@ -524,6 +599,12 @@ export default function AddMountDialog({
 
   const beginCloud189QR = async () => {
     if (!isQRProvider(provider)) return
+    // 扫码登录走这个盘的代理：现有设置没读到前不开始，读到
+    // 后下面的 effect 会自动补上二维码。
+    if (reauthBlock) {
+      setQrMsg({ text: reauthBlock, tone: 'info' })
+      return
+    }
     // 先停上一轮 (只停本地循环; 上一轮 loginID 的后端会话
     // 10 分钟自过期, 见 CancelCloud189QRCode 注释)。
     qrStopRef.current = true
@@ -551,6 +632,10 @@ export default function AddMountDialog({
   // 189 密码登录 (备用页签): 成功直接持有会话; -133 时后端
   // 返回 needSms, 短信码提交成功后才算"已登录"。
   const beginCloud189Password = async () => {
+    if (reauthBlock) {
+      setPwMsg({ text: reauthBlock, tone: 'info' })
+      return
+    }
     if (!pwAccount.trim() || !pwPassword) {
       setPwMsg({ text: '请填账号和密码。', tone: 'error' })
       return
@@ -574,6 +659,26 @@ export default function AddMountDialog({
       setPwBusy(false)
     }
   }
+
+  // 重授权 189：打开时二维码因现有设置未读到被推迟，读到后
+  // 自动补上，不用用户再点一次。
+  const qrAutoBeganRef = useRef(false)
+  useEffect(() => {
+    if (
+      reauthMount &&
+      reauthConfigState === 'ready' &&
+      isQRProvider(provider) &&
+      step === 2 &&
+      qrStatus === 'idle' &&
+      !qrUuid &&
+      !qrAutoBeganRef.current
+    ) {
+      qrAutoBeganRef.current = true
+      void beginCloud189QR()
+    }
+    // beginCloud189QR 每渲染重建，靠 qrAutoBeganRef 防重复。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reauthConfigState, provider, step, qrStatus, qrUuid])
 
   const submitCloud189SMS = async () => {
     if (!pwSmsCode.trim()) {
@@ -796,7 +901,7 @@ export default function AddMountDialog({
         const keepCreds = !!reauthMount && !accessKey.trim() && !secretKey.trim()
         if (
           (cfAccountId.trim() === '') !== (cfApiToken.trim() === '') &&
-          !(reauthMount?.hasCloudflareToken && cfAccountId.trim() !== '' && cfApiToken.trim() === '')
+          !((freshReauthMount ?? reauthMount)?.hasCloudflareToken && cfAccountId.trim() !== '' && cfApiToken.trim() === '')
         ) {
           return 'R2 免费额度监控需要 Cloudflare Account ID 和 API Token 都填；不想监控就都留空。'
         }
@@ -860,6 +965,10 @@ export default function AddMountDialog({
   }
 
   const goStep3 = () => {
+    if (reauthBlock) {
+      setFormError(reauthBlock)
+      return
+    }
     const err = validateStep2()
     if (err) {
       setFormError(err)
@@ -891,7 +1000,9 @@ export default function AddMountDialog({
   // Next is only enabled when the in-component test passed for the
   // current credentials AND the name is filled (group optional).
   // When it is not, the hint names exactly what is missing.
-  const nextHint: string | null = !displayName.trim()
+  const nextHint: string | null = reauthBlock
+    ? reauthBlock
+    : !displayName.trim()
     ? '还差一步：请填写名字。'
     : isQRProvider(provider)
       ? !cloud189Ready
@@ -914,9 +1025,9 @@ export default function AddMountDialog({
         : null
   // 189 不走 in-component 测试 (单次会话会被 TestMountConfig
   // 耗掉): "已登录"就算通过, 探针在保存那一步里跑。
-  const canGoStep3 = isQRProvider(provider)
+  const canGoStep3 = !configPending && (isQRProvider(provider)
     ? cloud189Ready && displayName.trim() !== ''
-    : testFresh && displayName.trim() !== ''
+    : testFresh && displayName.trim() !== '')
 
   // In-component connection test: probe the root listing with the
   // current credentials and show the result inside the auth
@@ -924,6 +1035,10 @@ export default function AddMountDialog({
   // tokens were just set and the state has not re-rendered yet.
   const runAuthTest = async (overrideTokens?: { accessToken: string; refreshToken: string }) => {
     if (!provider || !isOAuthProvider(provider)) return
+    if (reauthBlock) {
+      setAuthTestMsg(reauthBlock)
+      return
+    }
     const at = (overrideTokens?.accessToken ?? accessToken).trim()
     const rt = (overrideTokens?.refreshToken ?? refreshToken).trim()
     if (!at && !rt) {
@@ -962,6 +1077,10 @@ export default function AddMountDialog({
   // 探通才落盘。保存失败意味着会话已耗掉, 留在第 2 步重新
   // 登录（第 2 步就是保存页）, 不要让用户对着一个死 loginID 点"重试"。
   const saveCloud189Mount = async () => {
+    if (reauthBlock) {
+      setFormError(reauthBlock)
+      return
+    }
     const err = validateStep2()
     if (err) {
       setFormError(err)
@@ -999,6 +1118,10 @@ export default function AddMountDialog({
   }
 
   const testAndSave = async () => {
+    if (reauthBlock) {
+      setError(reauthBlock)
+      return
+    }
     setTesting(true)
     setError(null)
     try {
@@ -1019,6 +1142,10 @@ export default function AddMountDialog({
   // A pass records the exact input it ran against; editing any
   // field afterwards makes it stale.
   const testConnection = async () => {
+    if (reauthBlock) {
+      setFormError(reauthBlock)
+      return
+    }
     if (reauthMount && provider === 's3' && !accessKey.trim() && !secretKey.trim()) {
       setFormError('AccessKey / SecretKey 留空表示保持原凭证，直接保存即可，不用测试连接。')
       return
@@ -1048,6 +1175,10 @@ export default function AddMountDialog({
   // 在设置页 → 网盘 → 重新测试）— saving is the user's choice,
   // the test is only information.
   const saveKeyMount = async (confirmedMove = false) => {
+    if (reauthBlock) {
+      setFormError(reauthBlock)
+      return
+    }
     const err = validateStep2()
     if (err) {
       setFormError(err)
@@ -1060,7 +1191,7 @@ export default function AddMountDialog({
     if (provider === 'drime' && reauthMount && !confirmedMove) {
       const w = workspaces?.find((x) => String(x.id) === workspaceId.trim())
       const move = reauthWorkspaceMove(
-        reauthMount,
+        freshReauthMount ?? reauthMount,
         workspaceId,
         w ? workspaceDisplayName(w) : selectedWsName,
       )
@@ -1239,6 +1370,12 @@ export default function AddMountDialog({
 
   const exchangeCode = async (autoCode?: string, stateOverride?: string) => {
     if (!provider || !isOAuthProvider(provider)) return
+    // 换 Token 走这个盘的代理：没读到现有设置前不换，免得走
+    // 错代理还把保存时的代理清掉。
+    if (reauthBlock) {
+      setOauthMsg({ text: reauthBlock, tone: 'error' })
+      return
+    }
     const useCode = (autoCode ?? code).trim()
     if (!useCode) {
       setOauthMsg({ text: '请先粘贴授权码（code）。', tone: 'error' })
@@ -1381,20 +1518,37 @@ export default function AddMountDialog({
             : `第 ${step} 步 / 共 ${totalSteps} 步：${stepLabel}`}
         </p>
 
+        {reauthMount && reauthConfigState === 'loading' && (
+          <p className="muted" style={{ margin: '0 0 12px' }}>
+            正在读取「{reauthMount.displayName}」现在的设置（代理、公开域名等），读到后再保存…
+          </p>
+        )}
+        {reauthMount && reauthConfigState === 'failed' && (
+          <div className="error-box" style={{ marginBottom: 12 }}>
+            没读到「{reauthMount.displayName}」现在的设置（代理、公开域名等）
+            {reauthConfigError ? `：${reauthConfigError}` : ''}。没读到就保存会把原来的设置清掉，所以保存先拦下；凭证可以先填，读到后再保存。
+            <div style={{ marginTop: 8 }}>
+              <button className="btn btn-sm" style={{ width: 'fit-content' }} onClick={loadReauthConfig}>
+                重新读取
+              </button>
+            </div>
+          </div>
+        )}
+
         {step === 1 && (
         <ProviderGrid provider={provider} setProvider={setProvider} step={step} setStep={setStep} requestClose={requestClose} />
         )}
         {step === 2 && chosen && isKeyProvider(provider) && (
-        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} localPath={localPath} workspaceId={workspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={reauthMount} requestClose={requestClose} fetchWorkspaces={fetchWorkspaces} selectWorkspace={selectWorkspace} existingDrime={existingDrime} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} onDrimeTokenChange={onDrimeTokenChange} drimeAccountId={drimeAccountId} selectedWsName={selectedWsName} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
+        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} localPath={localPath} workspaceId={workspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={freshReauthMount ?? reauthMount} requestClose={requestClose} fetchWorkspaces={fetchWorkspaces} selectWorkspace={selectWorkspace} existingDrime={existingDrime} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} onDrimeTokenChange={onDrimeTokenChange} drimeAccountId={drimeAccountId} selectedWsName={selectedWsName} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} />
         )}
         {step === 2 && chosen && isQRProvider(provider) && (
-        <Cloud189Form provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} qrTab={qrTab} setQrTab={setQrTab} qrDataUrl={qrDataUrl} qrStatus={qrStatus} qrMsg={qrMsg} qrBusy={qrBusy} pwAccount={pwAccount} setPwAccount={setPwAccount} pwPassword={pwPassword} setPwPassword={setPwPassword} pwSmsCode={pwSmsCode} setPwSmsCode={setPwSmsCode} pwNeedSms={pwNeedSms} pwBusy={pwBusy} pwMsg={pwMsg} testing={testing} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} saveCloud189Mount={saveCloud189Mount} beginCloud189QR={beginCloud189QR} beginCloud189Password={beginCloud189Password} submitCloud189SMS={submitCloud189SMS} setQrLoginId={setQrLoginId} setQrUuid={setQrUuid} setQrDataUrl={setQrDataUrl} setQrStatus={setQrStatus} setQrMsg={setQrMsg} stopCloud189QR={stopCloud189QR} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} />
+        <Cloud189Form provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} qrTab={qrTab} setQrTab={setQrTab} qrDataUrl={qrDataUrl} qrStatus={qrStatus} qrMsg={qrMsg} qrBusy={qrBusy} pwAccount={pwAccount} setPwAccount={setPwAccount} pwPassword={pwPassword} setPwPassword={setPwPassword} pwSmsCode={pwSmsCode} setPwSmsCode={setPwSmsCode} pwNeedSms={pwNeedSms} pwBusy={pwBusy} pwMsg={pwMsg} testing={testing} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} saveCloud189Mount={saveCloud189Mount} beginCloud189QR={beginCloud189QR} beginCloud189Password={beginCloud189Password} submitCloud189SMS={submitCloud189SMS} setQrLoginId={setQrLoginId} setQrUuid={setQrUuid} setQrDataUrl={setQrDataUrl} setQrStatus={setQrStatus} setQrMsg={setQrMsg} stopCloud189QR={stopCloud189QR} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} />
         )}
         {step === 2 && chosen && isOAuthProvider(provider) && (
         <OAuthStep provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} clientId={clientId} authUrl={authUrl} code={code} oauthBusy={oauthBusy} oauthMsg={oauthMsg} authTest={authTest} authTestMsg={authTestMsg} exchangeRetryable={exchangeRetryable} popupBlocked={popupBlocked} saveCustomAppChecked={saveCustomAppChecked} setSaveCustomAppChecked={setSaveCustomAppChecked} linkAt={linkAt} builtinClientId={builtinClientId} appSource={appSource} customApp={customApp} customError={customError} confirmDeleteCustom={confirmDeleteCustom} waiting={waiting} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} goStep3={goStep3} genAuthLink={genAuthLink} exchangeCode={exchangeCode} runAuthTest={runAuthTest} pickAppSource={pickAppSource} saveCustomApp={saveCustomApp} deleteCustomApp={deleteCustomApp} stopWaiting={stopWaiting} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} accessToken={accessToken} refreshToken={refreshToken} setCode={setCode} showManual={showManual} setShowManual={setShowManual} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} setClientId={setClientId} clientSecret={clientSecret} setClientSecret={setClientSecret} needSecret={needSecret} setNeedSecret={setNeedSecret} pcloudRegion={pcloudRegion} setPcloudRegion={setPcloudRegion} />
         )}
         {step === 3 && chosen && isOAuthProvider(provider) && (
-        <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={requestClose} testAndSave={testAndSave} />
+        <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={requestClose} testAndSave={testAndSave} configPending={configPending} />
         )}
 
       </div>
