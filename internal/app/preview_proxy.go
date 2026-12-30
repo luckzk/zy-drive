@@ -26,15 +26,13 @@ import (
 // see storage.DirectURLer). It streams provider OpenRead to the
 // webview, with HTTP Range support so <video> can seek.
 //
-// Why a custom scheme, not http://127.0.0.1: the production
-// frontend loads from mygo://localhost/ (a custom scheme), and a
-// plain-http subresource from it is mixed content the webview may
-// refuse. So the proxy is registered as a mygo Protocol scheme
-// ("zydrive-preview", cmd/desktop/mygo.go, before the window is
-// created) and PreviewURL mints zydrive-preview://localhost/
-// preview/<token> URLs. The same ServeHTTP works over plain HTTP
-// too (tests use httptest), but the desktop never listens on a TCP
-// port for it.
+// Why a custom scheme: PreviewURL mints
+// zydrive-preview://localhost/preview/<token> URLs and the
+// Swift shell registers a WKURLSchemeHandler for the scheme,
+// forwarding each request to the core's /api/preview/ route
+// (token in the URL, bearer token added by the shell). The
+// same ServeHTTP works over plain HTTP too (tests use
+// httptest; the core mounts it under /api/preview/).
 //
 // Tokens: 16 random bytes, hex. A token is minted per PreviewURL
 // call, lives 10 minutes, and is reusable inside that window —
@@ -238,7 +236,7 @@ func (p *previewProxy) activeExternalStreams(now time.Time) int {
 }
 
 // previewSchemeBase is the URL prefix PreviewURL mints for proxy
-// previews. The scheme is registered in cmd/desktop/mygo.go.
+// previews. The scheme handler lives in the Swift shell.
 const previewSchemeBase = "zydrive-preview://localhost/preview/"
 
 // externalOpenTimeout bounds how long an external-player

@@ -924,8 +924,8 @@ type FPSystemDomain struct {
 // with "no valid file provider (null)" — only the containing
 // app's main process may manage domains. cmd/core wires this
 // hook to the shell broker so the Swift shell performs the
-// operation; mygo (desktop process IS the app) leaves it nil
-// and uses the in-process bridge dylib.
+// operation; without a hook (tests, bare core) the in-process
+// bridge dylib path is used instead.
 func (a *App) SetFPDomainHook(hook func(ctx context.Context, cmd, domainID, displayName string) ([]FPSystemDomain, error)) {
 	a.fpDomainHook = hook
 }
@@ -948,8 +948,8 @@ func (a *App) fpSystemDomains() []FPSystemDomain {
 // live state must treat registration as unknown rather than
 // dressing the DB row up as confirmed. The in-process
 // bridge path keeps its historical contract (nil = no
-// system view available, known=true) so GetFPStatus on the
-// mygo route is unchanged.
+// system view available, known=true) so GetFPStatus without
+// a shell hook is unchanged.
 func (a *App) fpSystemDomainsCtx(ctx context.Context) (domains []FPSystemDomain, known bool) {
 	if a.fpDomainHook == nil {
 		return fpBridgeSystemDomains(), true

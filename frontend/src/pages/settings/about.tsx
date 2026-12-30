@@ -2,7 +2,7 @@
 // Settings about 节（2026-12-17 从 Settings.tsx 拆出，纯机械搬移：
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ExitSummary, VersionInfo } from '../../mygo'
+import type { ExitSummary, VersionInfo } from '../../rpc'
 import {
   api,
   friendlyError,
@@ -281,14 +281,16 @@ export function AboutSection({
   const staged = status?.phase === 'staged'
   const failed = status?.phase === 'error'
   // 上次安装结论（脚本结果文件，后端读后即删、状态里带回）：
-  // 成功一句「已更新到 X」，失败说清原因与已恢复旧版；
-  // 关闭后本会话不再显示，下次启动也不会再出现。
+  // 成功由首开模态弹窗明说（App 的 UpdateSuccessDialog），
+  // 这里不再留一行小字（2026-12-30 用户反馈太小）；失败
+  // 横幅保持原样，说清原因与已恢复旧版，关闭后本会话
+  // 不再显示，下次启动也不会再出现。
   // 生成绑定的 phase 是 string，lib 的 Like 是联合类型，统一 cast。
   const statusLike = status as DesktopUpdateStatusLike | null
   const lastResult = statusLike?.lastResult ?? null
   const lastResultKey = lastResult ? updateResultKey(lastResult) : null
   const showLastResult =
-    lastResult !== null && lastResultKey !== dismissedResultKey && !active && !staged
+    lastResult !== null && !lastResult.ok && lastResultKey !== dismissedResultKey && !active && !staged
   const published = check?.hasUpdate ? formatPublishedAt(check.publishedAt) : ''
   const notes = check?.hasUpdate ? truncateNotes(check.notes) : { text: '', truncated: false }
 
@@ -321,12 +323,12 @@ export function AboutSection({
     <SectionHead section="about" title={t(lang, 'about')} desc="版本信息。" />
     <Row title="后端版本" control={<span>{versions?.backend ?? '—'}</span>} />
     {(() => {
-      // Swift 壳构建标识：桥注入 window.__zyShell（mygo 版无此值，不显示）。
+      // Swift 壳构建标识：桥注入 window.__zyShell（无此值不显示）。
       const shell = (window as unknown as { __zyShell?: { kind?: string; version?: string } }).__zyShell
       return shell?.kind ? (
         <Row
           title="桌面壳"
-          desc="Swift 壳 + Go 核心构建（去 mygo 路线）。"
+          desc="Swift 壳 + Go 核心构建。"
           control={<span>{shell.kind}{shell.version ? ` ${shell.version}` : ''}</span>}
         />
       ) : null

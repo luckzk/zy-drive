@@ -5,7 +5,7 @@
 // （复用站内 HelpTip），行内只留短状态；失败原因、未启用引导、
 // 门控提示这类必须看见的仍留行内。常驻后台收成一行开关。
 import { useState } from 'react'
-import type { FPDomainStatus, FPHelperStatus, Mount, ProviderKind, Settings } from '../../mygo'
+import type { FPDomainStatus, FPHelperStatus, Mount, ProviderKind, Settings } from '../../rpc'
 import { BrandLogo } from '../../components/icons'
 import { HelpTip } from '../../components/AddMountDialog'
 import { Skeleton } from '../../components/motion'

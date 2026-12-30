@@ -72,8 +72,8 @@
 // (AES-256-GCM, master key in the config dir), and never uploaded.
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
-import { isMyGo } from 'mygo-runtime'
-import type { AddMountInput, CustomOAuthApp, Mount, ProxyEntry } from '../mygo'
+import { isDesktopShell } from '../rpc'
+import type { AddMountInput, CustomOAuthApp, Mount, ProxyEntry } from '../rpc'
 import {
   pickSharePointDrive,
   sharePointAutoMountName,
@@ -470,7 +470,7 @@ export default function AddMountDialog({
   // Drime workspace picker (V0.9.0): workspaces for the pasted
   // token, fetched from GET /me/workspaces — pick from the list,
   // never type a number. Single workspace auto-selects.
-  const [workspaces, setWorkspaces] = useState<import('../mygo').DrimeWorkspace[] | null>(null)
+  const [workspaces, setWorkspaces] = useState<import('../rpc').DrimeWorkspace[] | null>(null)
   const [wsLoading, setWsLoading] = useState(false)
   const [wsError, setWsError] = useState<string | null>(null)
   const [wsManual, setWsManual] = useState(false)
@@ -536,7 +536,7 @@ export default function AddMountDialog({
   // fills "Drime · <name>" only while the field is empty or still
   // holds that suggestion — a name the user typed is never clobbered.
   const autoNameRef = useRef('')
-  const selectWorkspace = (id: string, list: import('../mygo').DrimeWorkspace[] | null = workspaces) => {
+  const selectWorkspace = (id: string, list: import('../rpc').DrimeWorkspace[] | null = workspaces) => {
     setWorkspaceId(id)
     const w = list?.find((x) => String(x.id) === id.trim())
     setSelectedWsName(w ? workspaceDisplayName(w) : '')
@@ -1109,7 +1109,7 @@ export default function AddMountDialog({
   // PickFolders，可多选，取第一个），不用手敲路径。取消选择
   // 返回空数组，什么都不做；失败走 formError。
   const handlePickLocalFolder = async () => {
-    if (!isMyGo()) {
+    if (!isDesktopShell()) {
       setFormError('选择文件夹仅在 ZyDrive 桌面窗口中可用。')
       return
     }

@@ -22,7 +22,7 @@
 // table. A video format browsers cannot play (mkv, avi, …) is
 // honestly tier 2 with the reason stated — never a broken player.
 import { useEffect, useState } from 'react'
-import type { Node } from '../mygo'
+import type { Node } from '../rpc'
 import { api, friendlyError, isMpvMissingError } from '../api/client'
 import { formatSize } from '../lib/format'
 import { extOf, renderMarkdownSafe, tierOf, usePreviewSource } from './previewShared'

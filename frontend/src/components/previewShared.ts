@@ -13,7 +13,7 @@
 // first use so the initial bundle stays lean; the imports are
 // cached by the module loader after that.
 import { useEffect, useState } from 'react'
-import type { Node } from '../mygo'
+import type { Node } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { VIDEO_EXT, VIDEO_UNPLAYABLE_EXT } from '../lib/videoExt'
 
@@ -68,7 +68,7 @@ export function escapeHtml(s: string): string {
 // marked renders raw HTML from the file as-is, so the output is
 // always passed through DOMPurify before it touches the DOM:
 // a .md file from a shared folder must never be able to inject
-// script into the webview (which has mygo Bind access). Links
+// script into the webview (which has shell bridge access). Links
 // open in a new tab; javascript: hrefs are stripped by the
 // sanitizer.
 export async function renderMarkdownSafe(src: string): Promise<string> {

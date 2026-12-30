@@ -11,10 +11,12 @@ package app
 // from the containing app's main process. A bare helper
 // binary, or a separate .app under Contents/Helpers (even
 // with the host bundle id), fails with "no valid file
-// provider". So the desktop process dlopens the bridge
-// dylib (Contents/Frameworks/libzydrivefp.dylib) and calls
-// it in-process through purego (no cgo, mygo stays
-// cross-compilable).
+// provider". So the containing app's main process dlopens
+// the bridge dylib (Contents/Frameworks/libzydrivefp.dylib)
+// and calls it in-process through purego (no cgo, the core
+// stays cross-compilable). In the Swift-shell architecture
+// the shell performs the operation via the broker hook; this
+// in-process path is the fallback when no hook is installed.
 
 import (
 	"encoding/json"

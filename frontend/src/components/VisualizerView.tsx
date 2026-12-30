@@ -15,7 +15,7 @@
 // (start/stop + 100ms poll) lives in NowPlayingPage; this
 // view only receives the latest VizData.
 import { useEffect, useRef, useState } from 'react'
-import type { PlayerState, VisualizerState } from '../mygo'
+import type { PlayerState, VisualizerState } from '../rpc'
 import { formatClockSecs } from '../lib/format'
 import { IconNextFill, IconPauseFill, IconPlayFill, IconPrevFill } from './musicShared'
 import {

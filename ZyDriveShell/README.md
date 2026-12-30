@@ -1,7 +1,8 @@
-# ZyDriveShell（原型）
+# ZyDriveShell
 
-Swift 壳 + Go 核心去 mygo 原型，计划见 `docs/swift-shell-plan.md`。
-独立构建目标，不进现有打包链，不影响 mygo 桌面生产路径。
+Swift 壳 + Go 核心，桌面生产路径。正式打包走
+`scripts/package-macos.sh`（CI 同款）；下面是本地单独构建
+壳与核心的调试方式。
 
 ## 构建与运行（编译机）
 
@@ -18,7 +19,7 @@ ZYDRIVE_TRAY_ICON=$PWD/resources/tray-icon.png \
 ```
 
 壳生成随机 token 经 `ZYDRIVE_CORE_TOKEN` 传核心，读核心 stdout 的
-`ZYCORE_READY` 行拿回环地址，注入 `globalThis.mygo` 桥加载前端。
+`ZYCORE_READY` 行拿回环地址，注入 `globalThis.zyBridge` 桥加载前端。
 关窗隐藏不退，托盘「显示主窗口」重开，「退出」停核心后退出。
 
 ## 菜单栏（完整版）

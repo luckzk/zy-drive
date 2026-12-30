@@ -115,7 +115,7 @@ func (s *Server) requestShell(ctx context.Context, req shellRequest) (shellResul
 }
 
 // PickFilesHook adapts RequestShell to app.SetPickFilesHook.
-// Cancel in the panel returns nil paths, matching mygo.
+// Cancel in the panel returns nil paths.
 func (s *Server) PickFilesHook(ctx context.Context) ([]string, error) {
 	r, err := s.RequestShell(ctx, "pick-files", false)
 	return r.Paths, err

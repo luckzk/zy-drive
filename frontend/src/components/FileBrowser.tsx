@@ -5,7 +5,7 @@
 // enters a folder without opening the Inspector.
 //
 // Drag-drop upload: the whole browse area is a drop zone. Real paths
-// come from mygo-runtime onFileDrop (DOM File objects carry no path);
+// come from the shell bridge onFileDrop (DOM File objects carry no path);
 // the DOM drop handler only prevents the browser from navigating to
 // the file, and in a plain browser it says honestly that drag upload
 // needs the ZyDrive desktop window. Highlight + text use only the
@@ -14,9 +14,9 @@
 // lives in the TransferDock capsule (brand-green bar), which polls
 // transfers() every 5s.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { isMyGo, onFileDrop } from 'mygo-runtime'
-import type { Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../mygo'
-import { events } from '../mygo'
+import { isDesktopShell, onFileDrop } from '../rpc'
+import type { Mount, Node, PlayerResumeInfo, PlayerState, PlayerWatchItem, Transfer } from '../rpc'
+import { events } from '../rpc'
 import { api, friendlyError, isMpvMissingError, type ExternalPlayer, type UploadSkipped } from '../api/client'
 import { providerLabel } from '../lib/format'
 import { Skeleton, useClosing } from './motion'
@@ -1479,7 +1479,7 @@ export default function FileBrowser({
   // for this mount skips the restore outright; a target arriving
   // while the fetch is in flight cancels it via the cleanup, so
   // the restore can never overwrite a pick's crumbs. A failed
-  // read (dev shell, no mygo runtime) means root, never an
+  // read (no shell bridge) means root, never an
   // error box: browsing must not break over remembering.
   useEffect(() => {
     if (restoredMountRef.current === mount.id) return
@@ -1604,13 +1604,13 @@ export default function FileBrowser({
   }, [mountPending, listingStale, load])
 
   // Background-refresh events (v0.22.0): Go forwards the EventBus
-  // over the single "zydrive:app-event" mygo event
-  // (cmd/desktop/mygo.go). Only the directory on screen reloads
+  // over the single "zydrive:app-event" shell event.
+  // Only the directory on screen reloads
   // (mount + ref must both match — ev.ref is absent when the ref
   // is the "" root, hence ?? ''); a refresh for another folder
   // never disturbs this view. browse.error toasts — it must not
   // setError, which would replace the still-usable cached listing
-  // with the error box. Outside a mygo window (dev shell / plain
+  // with the error box. Outside the desktop window (plain
   // browser) there is no event source and subscribing throws;
   // manual refresh keeps working there.
   useEffect(() => {
@@ -1625,7 +1625,7 @@ export default function FileBrowser({
         } else if (ev.type === 'browse.error' && ev.message) onToast?.(ev.message, 'error')
       })
     } catch {
-      // No mygo event source here; manual refresh stays.
+      // No shell event source here; manual refresh stays.
     }
     return () => {
       off?.()
@@ -1827,13 +1827,13 @@ export default function FileBrowser({
     [mount.id, ref, load, onToast, onUploadFeedback],
   )
 
-  // 上传文件（v0.15.0）：原生文件选择器（mygo.Dialog.Open，
+  // 上传文件（v0.15.0）：原生文件选择器（壳 NSOpenPanel，
   // 经 DesktopService.PickFiles）。选中的路径走与拖拽完全相同
   // 的流程：先弹 UploadTargetDialog 选目标文件夹，再上传。
   // 取消选择返回空数组，什么都不发生；桌面窗口之外（浏览器、
   // dev shell）如实报错，绝不放一个点了没反应的假按钮。
   const handlePickFiles = async () => {
-    if (!isMyGo()) {
+    if (!isDesktopShell()) {
       setUploadError('上传文件仅在 ZyDrive 桌面窗口中可用。在浏览器里打开时，请用桌面窗口拖拽上传。')
       return
     }
@@ -1854,7 +1854,7 @@ export default function FileBrowser({
   // 成功报“已把 N 个文件夹加入上传队列”Toast）；空文件夹由
   // 后端在目标端补建，排除规则由后端接同步默认规则。
   const handlePickFolders = async () => {
-    if (!isMyGo()) {
+    if (!isDesktopShell()) {
       setUploadError('上传文件夹仅在 ZyDrive 桌面窗口中可用。在浏览器里打开时，请用桌面窗口拖拽上传。')
       return
     }
@@ -1869,13 +1869,13 @@ export default function FileBrowser({
     }
   }
 
-  // mygo gives real local paths via onFileDrop; register only inside
-  // the desktop window (guarded by isMyGo, registration failure
+  // The shell gives real local paths via onFileDrop; register only
+  // inside the desktop window (guarded by isDesktopShell, failure
   // never breaks the page). The drop is accepted only when it lands
   // inside this browser area. A drop only opens the target picker —
   // nothing uploads until the user confirms a folder there.
   useEffect(() => {
-    if (!isMyGo()) return
+    if (!isDesktopShell()) return
     let unsubscribe: (() => void) | undefined
     try {
       unsubscribe = onFileDrop(({ paths, x, y }) => {
@@ -1943,7 +1943,7 @@ export default function FileBrowser({
       }}
       onDragOver={(e) => {
         e.preventDefault()
-        e.dataTransfer.dropEffect = isMyGo() ? 'copy' : 'none'
+        e.dataTransfer.dropEffect = isDesktopShell() ? 'copy' : 'none'
       }}
       onDragLeave={() => {
         dragEvent('leave')
@@ -1951,7 +1951,7 @@ export default function FileBrowser({
       onDrop={(e) => {
         e.preventDefault()
         dragEvent('drop')
-        if (!isMyGo()) {
+        if (!isDesktopShell()) {
           // Plain browser: DOM File objects carry no local path, so
           // say so instead of pretending the drop worked.
           setUploadError('拖拽上传仅在 ZyDrive 桌面窗口中可用。在浏览器里打开时，请用桌面窗口拖拽上传。')

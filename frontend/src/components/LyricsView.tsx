@@ -9,7 +9,7 @@
 // the empty state ("没有找到歌词文件") — never an invented line.
 // lines === null while the fetch is still in flight.
 import { useEffect, useRef } from 'react'
-import type { LyricLine } from '../mygo'
+import type { LyricLine } from '../rpc'
 
 export default function LyricsView({
   lines,

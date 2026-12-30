@@ -112,7 +112,7 @@ xcodebuild -project ZyDriveFileProvider.xcodeproj \
 ## 注入 PlugIns 并签名（打包口径，架构 §8.7）
 
 ```bash
-APP=build/darwin-arm64/ZyDrive.app          # mygo build 产物
+APP=build/darwin-arm64/ZyDrive.app          # package-macos.sh 产物
 PRODUCTS=<DerivedData>/Build/Products/Release
 IDENTITY="ZyDrive Self-Signed"              # 自签证书名
 

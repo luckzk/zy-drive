@@ -18,7 +18,7 @@
 
 - 记账：`internal/cache/transfer_stats.go`（`RecordTransferBytes` / `LoadTransferStats`，迁移 v59 的 `transfer_daily_stats` 表）。
 - 记账点（只在成功完成时触发）：
-  - 传输队列：`internal/transfer/worker.go` 的 `OnCompleted` 钩子（`cmd/desktop/main.go`、`cmd/agent/main.go` 接线）。
+  - 传输队列：`internal/transfer/worker.go` 的 `OnCompleted` 钩子（`cmd/core/main.go`、`cmd/agent/main.go` 接线）。
   - 同步复制：`internal/sync/run.go` 的 `Runner.OnCopyCompleted` 钩子（`internal/app/syncjobs.go` 的 `runJob` 接线，按任务两边定种类）。
 - 读取：`DesktopService.TransferStats`（`internal/app/bind.go` → `internal/app/transfer_stats.go`）→ 前端 `api.transferStats()` → `TransferDock` 只在面板打开时拉取，每 5 秒刷新一次；拉取失败留旧数，不弹错。
 - 刻意没做的事：不从 `transfers` 表汇总——同步任务的复制从来不进传输队列，从那张表算会悄悄漏掉全部同步流量。

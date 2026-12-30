@@ -1,6 +1,6 @@
 #!/bin/bash
-# Assemble a Swift-shell ZyDrive.app for stage 1+2 verification
-# (docs/swift-shell-plan.md). Takes an existing packaged
+# Assemble a Swift-shell ZyDrive.app for local verification.
+# Takes an existing packaged
 # ZyDrive.app as the base (appex, fpdaemon, frontend dist,
 # icons, entitlements already correct) and swaps in the Swift
 # shell as Contents/MacOS/ZyDrive plus zydrive-core in
@@ -25,8 +25,8 @@ SIGN_ID="${SIGN_ID:--}"
 rm -rf "$OUT"
 cp -R "$BASE" "$OUT"
 
-# Shell becomes the main executable; keep the mygo binary name
-# out of the bundle so nothing launches the old path.
+# Shell becomes the main executable; clear any previous main
+# binary out of the bundle first.
 rm -f "$OUT/Contents/MacOS/"*
 cp ./ZyDriveShell "$OUT/Contents/MacOS/ZyDrive"
 chmod +x "$OUT/Contents/MacOS/ZyDrive"

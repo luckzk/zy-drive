@@ -5,7 +5,7 @@
 // 发出）。对话框本身不决定退出：用户的选择经 App 回传给
 // 后端（ConfirmExit），由后端再真正退出。选“直接退出”时
 // 前端不自己退出——前端没有退出窗口的 Bind。
-import type { ExitSummary } from '../mygo'
+import type { ExitSummary } from '../rpc'
 import { useClosing } from './motion'
 
 export default function ExitDialog({

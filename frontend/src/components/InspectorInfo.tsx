@@ -22,7 +22,7 @@
 // The overlay panel reuses these with dark CSS variables
 // (.preview-info in tokens.css), so the markup stays single-source.
 import { useEffect, useState } from 'react'
-import type { Caps, Mount, Node, ShareLink } from '../mygo'
+import type { Caps, Mount, Node, ShareLink } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatTime, hasValidTime, mimeLabel, providerLabel } from '../lib/format'
 import { storageClassLabel } from '../lib/storageClass'

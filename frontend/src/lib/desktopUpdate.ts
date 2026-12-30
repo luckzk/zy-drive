@@ -116,6 +116,34 @@ export function updateResultKey(
   return `${result.time ?? ''}|${result.version ?? ''}|${result.ok ? 'ok' : 'fail'}|${result.message ?? ''}`
 }
 
+// 更新成功弹窗的已读键：按版本号记（localStorage 持久化，
+// App 侧存取）。版本缺失时退回结论身份键，免得无版本结论
+// 每次首开都弹。失败/无结果给空串（失败走横幅/Toast，不弹窗）。
+export function updateSuccessAckKey(
+  result?: DesktopUpdateResultLike | null,
+): string {
+  if (!result || !result.ok) return ''
+  const v = (result.version ?? '').trim().replace(/^v/, '')
+  return v ? `v${v}` : updateResultKey(result)
+}
+
+// 成功结论要不要弹模态弹窗：已读键与已持久化的相同就不弹
+// （同一版本只弹一次），新版本（键不同）再弹。
+export function shouldShowUpdateSuccess(
+  result: DesktopUpdateResultLike | null | undefined,
+  ackedKey: string | null | undefined,
+): boolean {
+  const key = updateSuccessAckKey(result)
+  return key !== '' && key !== (ackedKey ?? '')
+}
+
+export function updateSuccessTitle(
+  result?: DesktopUpdateResultLike | null,
+): string {
+  const v = (result?.version ?? '').trim().replace(/^v/, '')
+  return v ? `已更新到 v${v}` : '已更新到最新版'
+}
+
 // GitHub 发布时间（ISO）→ 本地时间文案；拿不到/解析不了给
 // 空串，调用方就不显示这一段，不显示「—」占位。
 export function formatPublishedAt(iso?: string | null): string {

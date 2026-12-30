@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
-// SharePoint 独立盘（工作 / 学校账号）的前端类型与纯规则。
+// SharePoint 独立盘（工作 / 学校账号）的前端纯规则。
 //
-// mygo.ts 是 `mygo generate` 的生成文件（DO NOT EDIT），后端
-// SharePoint 批次重生成之前，ProviderKind 里还没有
-// "sharepoint"、DesktopService 里还没有 ListSharePointSites /
-// ListSharePointDrives。这里按 Gallery ThumbResult 的先例做
-// 本地 widening：类型在本文件声明，调用走 mygo-runtime 的
-// bind 直调（与生成代码同一机制、同名方法）。后端重生成后
-// 这份 widening 与生成类型等价，可整段删掉改回生成类型，
-// 调用方不用改。
+// 类型来自生成的 RPC 客户端（../rpc.ts，make generate-rpc
+// 从 Go 后端生成）：ProviderKind 已含 "sharepoint"，
+// DesktopService 已含 ListSharePointSites /
+// ListSharePointDrives / GetSharePointBinding /
+// RefreshSharePointToken，这里只留向导的纯规则与 extra
+// 载荷形状。
 //
 // 接口契约（与后端约定，勿改名）：
 //   ListSharePointSites(accessToken, search)
@@ -24,38 +22,16 @@
 //       Refresh Token 时先换 Access Token 再拉站点）
 //   建挂载走 AddMount，provider "sharepoint"，extra 带
 //   { drive_id, site_id, site_name, drive_name }。
-import type { AddMountInput, ProviderKind as GeneratedProviderKind } from '../mygo'
+import type { AddMountInput, SharePointBinding, SharePointDrive, SharePointSite } from '../rpc'
 
-// ProviderKind — 生成类型 + sharepoint。凡向导 / 图标 / 选盘
-// 处认 provider 的地方都用这个 widening，生成类型补上
-// sharepoint 后它自动与生成类型一致。
-export type ProviderKind = GeneratedProviderKind | 'sharepoint'
-
-export interface SharePointSite {
-  id: string
-  displayName: string
-  webUrl?: string
-}
-
-export interface SharePointSiteList {
-  sites: SharePointSite[]
-}
-
-export interface SharePointDrive {
-  id: string
-  name: string
-  // Graph driveType 原值：documentLibrary / personal / business
-  // 等。次行小字翻成人话（driveTypeLabel），未知原样透传。
-  driveType?: string
-  webUrl?: string
-  // 这个文档库已经添加为网盘：卡片置灰标「已添加」，不可选
-  // （重新授权时例外，见向导 step 4 的说明）。
-  alreadyAdded?: boolean
-}
-
-export interface SharePointDriveList {
-  drives: SharePointDrive[]
-}
+export type {
+  ProviderKind,
+  SharePointBinding,
+  SharePointDrive,
+  SharePointDriveList,
+  SharePointSite,
+  SharePointSiteList,
+} from '../rpc'
 
 // SharePointExtra — 建挂载时 extra 的形状（字段名与后端约定
 // 的 snake_case，勿改）。site_name / drive_name 是非密钥的
@@ -65,11 +41,15 @@ export interface SharePointExtra {
   site_id: string
   site_name: string
   drive_name: string
+  // 生成类型里 extra 是 Record<string, string>，带索引签名
+  // 才能直接赋给 AddMountInput，不用在调用点强转。
+  [key: string]: string
 }
 
-// AddMountInputWithExtra — AddMountInput + SharePoint 的 extra。
+// AddMountInputWithExtra — AddMountInput 把 extra 收窄成
+// SharePoint 的形状（生成类型里 extra 是 Record<string,string>）。
 // 其余厂商不带 extra，形状与原来完全一致。
-export type AddMountInputWithExtra = AddMountInput & { extra?: SharePointExtra }
+export type AddMountInputWithExtra = Omit<AddMountInput, 'extra'> & { extra?: SharePointExtra }
 
 // driveTypeLabel 把 Graph 的 driveType 翻成次行小字。未知值
 // 原样透传（小字，仍是真话）；空值给「文档库」——能列出来
@@ -121,19 +101,6 @@ function hostOf(url?: string): string {
 // 套用，用户手改过的不覆盖（与 Drime autoMountName 同规矩）。
 export function sharePointAutoMountName(site: SharePointSite, drive: SharePointDrive): string {
   return `${siteDisplayName(site)} · ${driveDisplayName(drive)}`
-}
-
-// SharePointBinding is the library a saved SharePoint mount is
-// bound to right now (from the stored non-secret config via
-// GetSharePointBinding): ids for matching, names for wording.
-// Empty driveId = the stored config carries no binding (legacy
-// row / unreadable), which the wizard treats as "unknown", never
-// as "no binding, pick anything".
-export interface SharePointBinding {
-  driveId: string
-  siteId: string
-  siteName: string
-  driveName: string
 }
 
 // pickSharePointDrive decides the selection after a drive-list

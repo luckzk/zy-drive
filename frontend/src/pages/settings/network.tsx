@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Settings network 节（2026-12-17 从 Settings.tsx 拆出，纯机械搬移：
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
-import type { Settings, SystemProxyInfo } from '../../mygo'
+import type { Settings, SystemProxyInfo } from '../../rpc'
 import { Skeleton, staggerStyle } from '../../components/motion'
 import Segmented from '../../components/Segmented'
 import { SectionHead, Row } from './shared'

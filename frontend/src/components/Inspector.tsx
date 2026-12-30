@@ -16,7 +16,7 @@
 // Demo v8 .kv — label left, value right, grouped sections with
 // dividers), not loose stacked rows. Capacity is deliberately NOT
 // shown here — it lives on the sidebar mount card.
-import type { Mount, Node } from '../mygo'
+import type { Mount, Node } from '../rpc'
 import { FileTypeIcon, IconClose } from './icons'
 import StarButton from './StarButton'
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'

@@ -379,7 +379,7 @@ WAL 允许多读单写，10 秒 busy timeout 让写操作排队等待，`_txlock
 
 ## 8. 给 ZyDrive 的建议
 
-背景：ZyDrive 是 Go + mygo 桌面多网盘管理器，已有 SQLite 缓存与可选的 Provider Search 接口；同步引擎是 Scan → Compare → Plan → Confirm → Execute；客户端加密的本地索引设计见 `docs/client-encryption.md` 第八节。
+背景：ZyDrive 是 Go 核心 + Swift 壳桌面多网盘管理器，已有 SQLite 缓存与可选的 Provider Search 接口；同步引擎是 Scan → Compare → Plan → Confirm → Execute；客户端加密的本地索引设计见 `docs/client-encryption.md` 第八节。
 
 ### 8.1 直接抄的
 

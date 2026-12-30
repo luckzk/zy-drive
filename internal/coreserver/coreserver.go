@@ -2,7 +2,7 @@
 // Package coreserver is the local HTTP interface of the Go
 // core in the Swift-shell architecture (docs/swift-shell-plan.md):
 // reflection RPC over app.DesktopService (same method names and
-// positional-arg shape as the mygo bind client, so the frontend
+// positional-arg shape as the generated RPC client, so the frontend
 // needs no changes), SSE event push, static frontend hosting
 // and the preview proxy. Loopback only, bearer-token auth.
 package coreserver
@@ -92,7 +92,7 @@ func New(application *app.App, opts Options) *Server {
 		done:    make(chan struct{}),
 	}
 	if opts.FrontendDir != "" {
-		s.frontend = http.FileServer(http.Dir(opts.FrontendDir))
+		s.frontend = frontendHandler(opts.FrontendDir)
 	}
 	v := reflect.ValueOf(s.svc)
 	t := v.Type()
@@ -272,7 +272,7 @@ const rpcMaxBodyBytes = 72 << 20
 // handleRPC dispatches {"method":"DesktopService.X","args":[...]}
 // to the DesktopService method of that name. A method error is
 // a 200 {"error": "..."} (the bridge rethrows it as CallError,
-// matching mygo bind semantics); protocol problems are 4xx
+// matching the RPC error semantics); protocol problems are 4xx
 // with the same {"error": "人话"} shape, so the shell and
 // bridge can show the reason instead of guessing 没连上核心
 // from an unparseable plain-text body.

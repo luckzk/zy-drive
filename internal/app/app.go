@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Package app is the application layer: the only business-orchestration
-// entry point. The UI (frontend via mygo.Bind), the CLI and the Agent
+// entry point. The UI (frontend via the DesktopService RPC), the CLI and the Agent
 // all call into App. App only talks to the storage.Provider interface,
 // the sync/transfer engines and the cache — it never imports a concrete
 // driver package and never contains a vendor name.
@@ -38,8 +38,8 @@ type App struct {
 
 	mounts map[string]MountHandle
 	// mountsMu guards mounts (and mountsLoading): since v0.18.0
-	// the startup load runs in the background while the mygo
-	// thread serves ListMounts concurrently, so every map access
+	// the startup load runs in the background while RPC
+	// handlers serve ListMounts concurrently, so every map access
 	// — read or write — goes through it. Mount structs themselves
 	// are copy-on-write on the rebuild paths (TestMount,
 	// UpdateMountRoot, ...): a rebuild mutates a copy and swaps
@@ -174,31 +174,31 @@ type App struct {
 	// from the config dir's master.key). Nil until SetSecrets is
 	// called at startup; cloud mounts cannot be added without it.
 	secrets *auth.SecretsStore
-	// loginGet/loginSet are installed by cmd/desktop (mygo shell)
-	// and call mygo.App.OpenAtLogin / SetOpenAtLogin. Nil anywhere
-	// else (dev shell, tests): Get/SetOpenAtLogin then report
+	// loginGet/loginSet are installed by cmd/core and relay to
+	// the Swift shell's LaunchAgent management. Nil anywhere
+	// else (tests, Agent): Get/SetOpenAtLogin then report
 	// honestly that the setting is unavailable in this run mode.
 	loginGet func() (bool, error)
 	loginSet func(bool) error
-	// pickFiles is installed by cmd/desktop (mygo shell) and calls
-	// mygo.Dialog.Open. Nil anywhere else (dev shell, tests):
+	// pickFiles is installed by cmd/core and relays to the
+	// Swift shell's NSOpenPanel. Nil anywhere else (tests):
 	// PickFiles then reports honestly that the picker is
 	// unavailable in this run mode.
 	pickFiles func(ctx context.Context) ([]string, error)
-	// pickFolders is installed by cmd/desktop (mygo shell) and calls
-	// mygo.Dialog.Open with Directory: true (v0.32.0, folder
-	// upload). Nil anywhere else (dev shell, tests): PickFolders
+	// pickFolders is installed by cmd/core and relays to the
+	// Swift shell's folder panel (v0.32.0, folder upload).
+	// Nil anywhere else (tests): PickFolders
 	// then reports honestly that the picker is unavailable in
 	// this run mode, same as PickFiles.
 	pickFolders func(ctx context.Context) ([]string, error)
-	// quitHook is installed by cmd/desktop (mygo shell) and quits
-	// the app (mygo.App.Quit). Nil anywhere else (dev shell,
-	// tests, Agent): ConfirmExit(true) then only sets the flag
+	// quitHook is installed by cmd/core and shuts the core
+	// down gracefully (the shell then exits). Nil anywhere
+	// else (tests, Agent): ConfirmExit(true) then only sets the flag
 	// below and does nothing, instead of pretending to quit.
 	quitHook func()
 	// exitConfirmed is set by ConfirmExit(true) before the quit
 	// hook runs, so the second Quit does not trip OnBeforeQuit
-	// again (cmd/desktop reads it via ExitConfirmed). Guarded by
+	// again (the shell reads it via ExitConfirmed). Guarded by
 	// exitMu; never reset — one confirmed exit per process run.
 	exitMu        sync.Mutex
 	exitConfirmed bool
@@ -293,7 +293,7 @@ type App struct {
 	uploadParentInflight map[string]*uploadParentCall
 	// searchIndexEnabled gates the local search index population
 	// from sync scans (v0.21.0, §21): only the desktop sets it
-	// (cmd/desktop/main.go) — the Agent runs the same PreviewJob
+	// (cmd/core/main.go) — the Agent runs the same PreviewJob
 	// code but must not build a search index on the server, and
 	// the CLI never scans. Default false.
 	searchIndexEnabled bool

@@ -9,7 +9,7 @@
 // switches between the two views; the choice persists in
 // localStorage (key zydrive.view, default list).
 import { useEffect, useRef, useState } from 'react'
-import type { Node } from '../mygo'
+import type { Node } from '../rpc'
 import { formatSize, formatTime } from '../lib/format'
 import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
@@ -25,7 +25,7 @@ import {
   type GridThumbState,
   type ThumbQueueHandle,
 } from '../lib/gallery'
-import type { GalleryThumbResult } from '../mygo'
+import type { GalleryThumbResult } from '../rpc'
 import { EqualizerBars } from './musicShared'
 
 // GridThumb: image/video card cover from the unified gallery

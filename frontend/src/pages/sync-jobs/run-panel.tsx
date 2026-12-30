@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SyncJobs 运行详情面板（自 SyncJobs.tsx 机械拆分，行为不变）。
 import { useEffect, useRef, useState } from 'react'
-import type { Agent, JobProgress, Mount, SyncJob } from '../../mygo'
+import type { Agent, JobProgress, Mount, SyncJob } from '../../rpc'
 import { friendlyErrorOrNull } from '../../api/client'
 import { compareLabel, directionLabel, formatDurationSecs, formatSize, formatSpeed, formatTime, runOnLabel } from '../../lib/format'
 import { remainingCounts } from '../../lib/syncRemaining'

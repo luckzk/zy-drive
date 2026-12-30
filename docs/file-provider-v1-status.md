@@ -50,7 +50,7 @@ Pro 接线：公开仓库只有接口（`internal/app/progate.go` 的
 
 ## 编译机冒烟结论（2026-12-17，macOS 14.8.7，不算 M0）
 
-- 宿主 app 组装成功：VM 交叉编译桌面（mygo 无 cgo）+ 前端 dist
+- 宿主 app 组装成功：VM 交叉编译桌面（旧壳 无 cgo）+ 前端 dist
   进 `Contents/Resources/frontend/dist`（桌面已加 bundle 内查找，
   此前打包版无 UI 回落 dev shell）+ appex 注入 PlugIns + 小助手
   Helpers + 桥 dylib Frameworks，ad-hoc 签名
@@ -65,7 +65,7 @@ Pro 接线：公开仓库只有接口（`internal/app/progate.go` 的
   remove 实测 ok）。已改架构：Swift 桥 dylib
   `libzydrivefp.dylib`（`Helper/Bridge.swift`）由桌面 Go 进程
   purego dlopen 进程内调用，小助手降为诊断工具。
-- 桌面在编译机启动正常（mygo 窗口，测试 config 目录）；
+- 桌面在编译机启动正常（桌面壳窗口，测试 config 目录）；
   无真账号，未验设置页开开关注册 domain 与枚举。
 - **自签未成**：openssl 自签证书导入专用钥匙串后 codesign
   报找不到 identity（证书未受信任，`add-trusted-cert` 需 GUI
@@ -200,8 +200,8 @@ fpapi 真账号全流程（只用自建「ZyDrive挂载测试」目录，
   golangci-lint，PATH 补 `~/go/bin`）全过。
 - 新增单测：cache FP DAO、changefeed、fileops 文件名、
   fpapi 契约、oauth 写回回调；`internal/app` 全量测试过。
-- 前端 `npx tsc -b`、`npm run build` 过；`mygo generate`
-  已跑（mygo.ts +66 行）。
+- 前端 `npx tsc -b`、`npm run build` 过；`make generate-rpc`
+  已跑（rpc.ts +66 行）。
 - Swift 源码 2026-12-17 在用户 Mac 编译通过（见上表），
   打包脚本只过 `bash -n`。
 
@@ -419,11 +419,11 @@ fpapi/fileops/changefeed：
 ## 图标修复（2026-12-19 晚，用户截图）
 
 - **根因**：`export-logo-png.mjs` 第 2 步视口误写 1024x723，
-  `resources/icon.png` 实为 1024x723 非正方形，被 mygo 拉进
+  `resources/icon.png` 实为 1024x723 非正方形，被 旧壳 拉进
   方形 .icns/Dock 槽位横向压扁。已修脚本：icon.png 1024x1024
   画布、云朵 820x579 居中（宽约 80%，实测内容 804x563 居中）；
   新增 `resources/tray-icon.png` 64x64（云朵 60x42 近满幅）供
-  菜单栏，`cmd/desktop/mygo.go` 菜单栏去掉 Title 只留图标
+  菜单栏，`旧桌面入口` 菜单栏去掉 Title 只留图标
   （ToolTip 保留），tray 图标缺失回退 app 图标。
   `package-macos.sh` 注入 tray-icon.png 并校验 icon.png 正方形
   （sips），`make check-icon` 同校验；`.gitignore` 补 tray 图标。

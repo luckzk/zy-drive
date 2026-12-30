@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// App — desktop shell (mygo Web frontend mode), rebuilt from the
+// App — desktop shell frontend, rebuilt from the
 // user-confirmed UI Demo (v8, 2026-11-24). Layout:
 //   top: ZyDrive + search (Ctrl+K) — sync creation lives on the
 //         Sync Tasks page (v0.13.0: the header 新建同步 button was
@@ -10,7 +10,7 @@
 //           dual-pane) / settings (Agent list)
 //   bottom-right: transfer capsule (no permanent bottom bar)
 //
-// All data comes from the backend through api/client (mygo.Bind).
+// All data comes from the backend through api/client (DesktopService RPC).
 // There is no demo data anywhere: no mounts means an empty state
 // with an add-drive guide, never invented drives or files.
 //
@@ -18,13 +18,19 @@
 // (base curve) via .page-enter, keyed by page; loading states are
 // skeleton blocks shaped like the real content, never "加载中…" text.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Agent, AgentStatus, ExitSummary, Mount, MountQuota, MountSummary, PlayerState, Settings, Transfer } from './mygo'
-import { events } from './mygo'
-import { event as mygoEvent } from 'mygo-runtime'
+import type { Agent, AgentStatus, ExitSummary, Mount, MountQuota, MountSummary, PlayerState, Settings, Transfer } from './rpc'
+import { events } from './rpc'
+import { event as shellEvent } from './rpc'
 import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
-import { updateResultKey, updateResultText } from './lib/desktopUpdate'
+import {
+  shouldShowUpdateSuccess,
+  updateResultKey,
+  updateResultText,
+  updateSuccessAckKey,
+  type DesktopUpdateResultLike,
+} from './lib/desktopUpdate'
 import {
   isQuotaAuthExpiredError,
   loadFirstScreenCache,
@@ -57,6 +63,7 @@ import ToastHost, { type ToastAction, type ToastItem, type ToastTone } from './c
 import CommandPalette, { type PaletteResult } from './components/CommandPalette'
 import AddMountDialog from './components/AddMountDialog'
 import ExitDialog from './components/ExitDialog'
+import UpdateSuccessDialog from './components/UpdateSuccessDialog'
 import SyncJobsPage from './pages/SyncJobs'
 import AgentDashboardPage from './pages/AgentDashboard'
 import SharesPage from './pages/Shares'
@@ -219,6 +226,9 @@ export default function App() {
   // only ok toasts are dropped to make room, never errors.
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const toastId = useRef(0)
+  // 更新成功首开模态弹窗（2026-12-30 用户反馈小字太小）：
+  // 非空即显示，关闭时按版本号记已读，同一版本不再弹。
+  const [updateSuccess, setUpdateSuccess] = useState<DesktopUpdateResultLike | null>(null)
   // v0.54.0: second arg picks the tone — ok (default, 5s) or error
   // (red left edge + icon, never auto-dismisses). Every onToast
   // prop in the tree takes the same (message, tone?) signature, so
@@ -285,29 +295,49 @@ export default function App() {
     }
     return () => off?.()
   }, [pushToast])
-  // 更新后首开：上次安装结论右上角明说（成功「已更新到 X」/
-  // 失败原因+出路），不要求用户自己去设置→关于看横幅；
+  // 更新后首开：成功弹模态弹窗明说「已更新到 vX」
+  // （2026-12-30 用户反馈关于页小字太小；关闭按版本号记
+  // 已读、同一版本只弹一次，新版本再弹）；失败保持原样，
+  // 右上角 Toast 报原因+出路、关于页横幅仍可关闭。
   // 后端读结果文件即删、结论缓存整个会话，页面重载会再
-  // 挂载到这里——用 sessionStorage 记已报过的结论身份，
-  // 同一条只报一次（重载不重报，真正重启 App 是新会话
-  // 且后端已无缓存，也不会再报），关于页横幅仍可关闭。
+  // 挂载到这里——失败用 sessionStorage 记已报身份防重报；
+  // 成功弹窗未关就重载会再弹（还没确认过，理应再弹），
+  // 关掉后已读键挡住重载与后续启动。
   useEffect(() => {
     let alive = true
     void (async () => {
       try {
         const st = await api.desktopUpdateStatus()
-        const r = (st as { lastResult?: { ok: boolean; version?: string; message?: string; time?: string } | null })?.lastResult
+        const r = (st as { lastResult?: DesktopUpdateResultLike | null })?.lastResult
         if (!alive || !r) return
+        if (r.ok) {
+          let acked: string | null = null
+          try {
+            acked = window.localStorage.getItem('zy-update-success-acked')
+          } catch { /* localStorage 不可用就照常弹，不吞结论 */ }
+          if (shouldShowUpdateSuccess(r, acked)) setUpdateSuccess(r)
+          return
+        }
         const key = updateResultKey(r)
         try {
           if (window.sessionStorage.getItem('zy-update-result-toast') === key) return
           window.sessionStorage.setItem('zy-update-result-toast', key)
         } catch { /* sessionStorage 不可用就照常报，不吞结论 */ }
-        pushToast(updateResultText(r), r.ok ? 'ok' : 'error')
+        pushToast(updateResultText(r), 'error')
       } catch { /* 旧后端无此接口就不打扰 */ }
     })()
     return () => { alive = false }
   }, [pushToast])
+  const closeUpdateSuccess = useCallback(() => {
+    setUpdateSuccess((r) => {
+      if (r) {
+        try {
+          window.localStorage.setItem('zy-update-success-acked', updateSuccessAckKey(r))
+        } catch { /* 存不下就下次再弹，不假装已读 */ }
+      }
+      return null
+    })
+  }, [])
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])
@@ -402,7 +432,7 @@ export default function App() {
   }, [pushToast, pollPlayerState])
 
   // 退出确认：有同步任务/传输在跑时先问一句。触发源是壳的
-  // 退出拦截（mygo 事件 "zydrive:exit-request"，见
+  // 退出拦截（壳事件 "zydrive:exit-request"，见
   // ExitDialog.tsx 头注；另有同名 DOM 事件与
   // window.__zydriveRequestExit 备用入口）。前端只负责问
   // 用户；“退出”本身由后端执行：决定经
@@ -422,7 +452,7 @@ export default function App() {
   // thinking >5s) and stacks a second native confirm on
   // top, and menu routes clicked during a reload have no
   // "page ready" signal to queue against. No-op outside
-  // the shell (mygo / browser have no message handler).
+  // the shell (a plain browser has no message handler).
   const postShellMessage = useCallback((action: string) => {
     try {
       const w = window as unknown as {
@@ -497,7 +527,7 @@ export default function App() {
   useEffect(() => {
     let off: (() => void) | undefined
     try {
-      off = mygoEvent<unknown>('zydrive:exit-request').on((payload) => void requestExit(payload))
+      off = shellEvent<unknown>('zydrive:exit-request').on((payload) => void requestExit(payload))
     } catch {
       // 不在桌面窗口里（开发壳 / 纯浏览器）：没有这个事件源。
     }
@@ -1238,7 +1268,7 @@ export default function App() {
   // menu clicks through the core, which broadcasts
   // "zydrive:menu-action" with { action, mountId?, jobId? }
   // (lib/menuAction.ts is the contract). Same dual channel as
-  // exit-request above: the mygo event, plus a same-named DOM
+  // exit-request above: the shell event, plus a same-named DOM
   // event as fallback. If both channels deliver one click, the
   // second copy inside 500ms is dropped — navigation is
   // idempotent anyway, but the Toasts (empty queue, unknown
@@ -1344,7 +1374,7 @@ export default function App() {
     }
     let off: (() => void) | undefined
     try {
-      off = mygoEvent<unknown>('zydrive:menu-action').on(handle)
+      off = shellEvent<unknown>('zydrive:menu-action').on(handle)
     } catch {
       // 不在桌面窗口里（开发壳 / 纯浏览器）：没有这个事件源。
     }
@@ -1688,6 +1718,9 @@ export default function App() {
           onQuitNow={() => closeExitDialog(true)}
           onStay={() => closeExitDialog(false)}
         />
+      )}
+      {updateSuccess && !exitDialog && (
+        <UpdateSuccessDialog result={updateSuccess} onClose={closeUpdateSuccess} />
       )}
     </div>
   )

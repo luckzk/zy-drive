@@ -22,8 +22,8 @@
 // 不含单选根——之前两行同绿 + 回显照常写“源：…/照片”，
 // 用户会按错误预期创建任务。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { isMyGo } from 'mygo-runtime'
-import { events, type Mount, type Node } from '../mygo'
+import { isDesktopShell } from '../rpc'
+import { events, type Mount, type Node } from '../rpc'
 import { api, friendlyError, type SideSel } from '../api/client'
 import { formatSize } from '../lib/format'
 import { Skeleton, staggerStyle, useClosing } from './motion'
@@ -247,7 +247,7 @@ export default function DualPane({
         })()
       })
     } catch {
-      // 非 mygo 窗口没有事件源；新建后的轮询兜底仍在。
+      // 非桌面窗口没有事件源；新建后的轮询兜底仍在。
     }
     return () => {
       off?.()
@@ -312,7 +312,7 @@ export default function DualPane({
   // PickFolders，可多选，取第一个），选完直接跳到该文件夹，
   // 不用再点“前往”。取消返回空数组，什么都不做。
   const pickLocal = async () => {
-    if (!isMyGo()) {
+    if (!isDesktopShell()) {
       setError('选择文件夹仅在 ZyDrive 桌面窗口中可用。')
       return
     }

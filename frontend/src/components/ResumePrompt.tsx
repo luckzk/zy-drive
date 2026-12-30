@@ -5,7 +5,7 @@
 // disappear on its own) and not a Modal: "上次看到 12:34，要继续
 // 吗？" + [继续播放] (primary) + [从头开始] + [✕]. The parent
 // (FileBrowser) owns the api calls behind the three actions.
-import type { PlayerResumeInfo } from '../mygo'
+import type { PlayerResumeInfo } from '../rpc'
 import { formatClockSecs } from '../lib/format'
 
 export default function ResumePrompt({

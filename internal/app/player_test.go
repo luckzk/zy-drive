@@ -189,7 +189,7 @@ func TestPlayerAudioBinds(t *testing.T) {
 
 // TestPlayerMpvStatusBindShape proves the bind method returns
 // the struct the frontend reads ({ installed, path?,
-// version? }) — not a multi-value return, which mygo.Bind
+// version? }) — not a multi-value return, which the RPC layer
 // cannot encode.
 func TestPlayerMpvStatusBindShape(t *testing.T) {
 	a := newTestApp(t)

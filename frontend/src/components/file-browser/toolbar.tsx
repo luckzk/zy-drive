@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
-import { isMyGo } from 'mygo-runtime'
-import type { Cloud189Family, Mount, Node } from '../../mygo'
+import { isDesktopShell } from '../../rpc'
+import type { Cloud189Family, Mount, Node } from '../../rpc'
 import { api, friendlyError } from '../../api/client'
 import { formatSize } from '../../lib/format'
 import type { ToastAction } from '../Toasts'
@@ -167,7 +167,7 @@ export function DropHighlight({ dragOver }: { dragOver: boolean }) {
       }}
     >
       <span style={{ fontSize: 14, fontWeight: 400, lineHeight: '20px', color: 'var(--ink)' }}>
-        {isMyGo() ? '松开以选择上传文件夹' : '拖拽上传仅在 ZyDrive 桌面窗口中可用'}
+        {isDesktopShell() ? '松开以选择上传文件夹' : '拖拽上传仅在 ZyDrive 桌面窗口中可用'}
       </span>
     </div>
     </>

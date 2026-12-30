@@ -43,8 +43,8 @@ type Event struct {
 }
 
 // EventBus is a tiny in-process pub/sub for UI progress. The frontend
-// subscribes via mygo events (desktop) or SSE (Agent); the bus itself
-// knows nothing about transports.
+// subscribes via the shell bridge events (desktop) or SSE
+// (Agent); the bus itself knows nothing about transports.
 type EventBus struct {
 	mu   sync.RWMutex
 	subs map[chan Event]struct{}
@@ -81,4 +81,18 @@ func (b *EventBus) Publish(e Event) {
 		default:
 		}
 	}
+}
+
+// MenuActionPayload is the zydrive:menu-action event payload:
+// the shell routes a menu-bar shortcut to a page and the
+// frontend switches on Action ("search" / "gallery" /
+// "recents" / "shares" / "imagehost-records" / "settings" /
+// ...). MountID rides along on "reauth", JobID on "sync-job";
+// the rest are bare page/overlay requests. The contract is
+// mirrored in frontend/src/lib/menuAction.ts — do not rename
+// fields.
+type MenuActionPayload struct {
+	Action  string `json:"action"`
+	MountID string `json:"mountId,omitempty"`
+	JobID   string `json:"jobId,omitempty"`
 }

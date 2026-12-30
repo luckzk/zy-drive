@@ -253,7 +253,7 @@ type PlayerWatchItem struct {
 }
 
 // PlayerMpvStatus is the single return value of
-// Service.MpvStatus / DesktopService.PlayerMpvStatus: mygo.Bind
+// Service.MpvStatus / DesktopService.PlayerMpvStatus: the RPC layer
 // allows one value plus an error, so the three fields travel as
 // one struct. Path is the resolved mpv binary ("" when not
 // found); Version is "0.37.0" style ("" when it cannot run).

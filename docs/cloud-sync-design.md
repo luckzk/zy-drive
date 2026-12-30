@@ -41,7 +41,7 @@
 | Mount 与 SyncJob 都有 `updated_at`（RFC3339，SQLite 与 domain 层都有） | `internal/cache/mounts.go`、`internal/cache/syncjobs.go`、`internal/domain/mount.go:102`、`internal/domain/syncjob.go:82` |
 | 本地文件夹挂载/任务导不出去（对方没有这台电脑的磁盘），导出时明说跳过 | `docs/agent-deploy.md` §配置下发 |
 | 设置是通用 KV（`GetSetting` / `SetSetting`） | `internal/cache/settings.go` |
-| 前端只允许 `frontend/src/api/client.ts` 调后端；Bind 方法在 mygo 窗口外抛错 | `frontend/src/api/client.ts` |
+| 前端只允许 `frontend/src/api/client.ts` 调后端；Bind 方法在 桌面壳窗口外抛错 | `frontend/src/api/client.ts` |
 
 **由上表直接得出的三个设计约束：**
 
@@ -143,7 +143,7 @@ ZyDrive/sync/
   **口令本身不存**。忘掉口令的后果：已有设备继续同步不受影响（密钥还在），新设备加不进来；
   恢复办法是在一台已有设备上重置同步（重新生成口令并全量重传，旧记录作废）。
 - 手机端：密钥进系统钥匙串能力（iOS Keychain / Android Keystore），不要放明文文件。
-  mygo 侧有没有现成的安全存储接口，实现时核实；没有就先用 master.key 加密文件顶着。
+  桌面壳侧有没有现成的安全存储接口，实现时核实；没有就先用 master.key 加密文件顶着。
 
 ## 5. 首次接入（bootstrap，仍需手动一次）
 

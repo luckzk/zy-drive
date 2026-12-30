@@ -8,7 +8,7 @@
 // them with fresh state — no stale zoom/rotation/page leaks
 // across files.
 import { useEffect, useRef, useState, type MutableRefObject } from 'react'
-import type { Node } from '../mygo'
+import type { Node } from '../rpc'
 import { formatSize } from '../lib/format'
 import { Skeleton } from './motion'
 import { FileTypeIcon } from './icons'
@@ -218,7 +218,7 @@ export function MediaViewer({
 }
 
 // ---------------------------------------------------------------- PDF
-// PDF.js (bundled worker, vite ?url import — works in the mygo
+// PDF.js (bundled worker, vite ?url import — works in the shell
 // webview and in the harness's static server alike). Page
 // navigation / zoom / fit-width are driven by the shell toolbar
 // through this imperative handle; the viewer reports the current

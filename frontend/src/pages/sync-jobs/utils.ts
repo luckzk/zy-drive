@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SyncJobs 纯工具函数与常量（自 SyncJobs.tsx 机械拆分，行为不变）。
-import type { Agent, JobProgress, Mount, Plan, SyncJob } from '../../mygo'
+import type { Agent, JobProgress, Mount, Plan, SyncJob } from '../../rpc'
 import { api } from '../../api/client'
 import type { SideSel } from '../../api/client'
 import { formatTime } from '../../lib/format'

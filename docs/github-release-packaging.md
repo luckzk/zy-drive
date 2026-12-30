@@ -7,7 +7,7 @@
 
 本地 VM 到打包机 Mac 的传输极慢（单流约 14KB/s），桌面 +
 fpdaemon 70 多 MB 每次都要经服务器中转分片传。改在 GitHub 的
-macOS runner（`macos-14`，arm64）上构建组装，产物直接发
+macOS runner（`macos-15`，arm64）上构建组装，产物直接发
 GitHub Release，用户从 Release 页下载，绕开慢速传输。仓库是
 公开的，Release 包同样公开——本来就是分发包，无妨。
 
@@ -26,25 +26,27 @@ GitHub Release，用户从 Release 页下载，绕开慢速传输。仓库是
 版本校验：触发版本（tag 去 `v` 前缀，或手动输入）必须与仓库
 `VERSION` 文件一致，否则流水线直接停住。二进制内版本号编译
 自 `internal/version`，zip 名与它不一致就是货不对板。发版前
-先按版本号纪律升齐各出处（`VERSION`、`mygo.json`、
-`frontend/package.json` 等）再打 tag。
+先按版本号纪律升齐五处出处（`VERSION`、
+`internal/version/version.go`、`frontend/src/version.ts`、
+`frontend/package.json`、`frontend/package-lock.json`）再打 tag。
 
 ## 流水线做了什么
 
 1. checkout，解析并校验版本（见上）。
-2. setup-go（版本读 `go.mod`）、setup-node 22。
+2. setup-go（版本读 `go.mod`），校验生成客户端不过期
+   （`go run ./cmd/genrpc -check`；本地修法 `make generate-rpc`），
+   setup-node 22。
 3. 前端 `npm ci && npm run build`。
 4. 生成图标：`resources/icon.png` / `tray-icon.png` 被
    `.gitignore` 排除、不在仓库里，现场用 ImageMagick +
    librsvg 从 `frontend/public/logo.svg` 生成（icon
    1024×1024 方形、云朵 820×579 居中；tray 64×64、云朵
    60×42，口径同 `scripts/visual-check/export-logo-png.mjs`），
-   并校验正方形（非正方形会被 mygo 拉进方形 .icns 槽位压扁）。
-5. `go install github.com/egoist/mygo/cmd/mygo@v0.10.0`
-   （与 `go.mod` 的 mygo 版本、Makefile `app` 目标提示一致），
-   `mygo build -platform darwin/arm64 -skip-dmg` 出桌面本体
-   `build/darwin-arm64/ZyDrive.app`。
-6. swiftc 直编 File Provider 组件并组装进 .app：
+   并校验正方形（非正方形会被拉进方形 .icns 槽位压扁）。
+5. 组装/签名/打 zip 统一走 `scripts/package-macos.sh --adhoc
+   --skip-frontend`（Swift 壳 + Go 核心，本地与 CI 同一条路线；
+   选 Xcode 26 编 `Assets.car`，缺了脚本停住不发包）。脚本内：
+   swiftc 直编 Swift 壳与 File Provider 组件并组装进 .app：
    - 扩展：`ZyDriveFileProvider/Shared/` + `Extension/` 全部
      Swift 源文件单模块编译（`-parse-as-library`、模块名
      `ZyDriveFileProvider`、入口 `_NSExtensionMain`、目标
@@ -74,12 +76,9 @@ GitHub Release，用户从 Release 页下载，绕开慢速传输。仓库是
    artifact。权限 `permissions: contents: write`，同 ref
    并发自动取消旧跑。
 
-为什么不用 `scripts/package-macos.sh`：它走 xcodebuild
-scheme，但仓库没有 shared scheme，且它默认的
-`HELPER_SCHEME=zydrive-fphelper`/产物名与 Xcode 工程实际
-target（`ZyDriveFPHelper`）对不上，CI 上跑不通。本流水线走
-打包机实测过的 swiftc 直编 + 手工组装路线，组装内容与该
-脚本第 3~6 步一致。本地自签正式包仍走该脚本（需自签证书）。
+CI 与本地共用 `scripts/package-macos.sh`：swiftc 直编 +
+手工组装，不走 xcodebuild scheme。本地自签正式包走同一脚本
+（需自签证书，CI 用 `--adhoc`）。
 
 ## 签名口径与 Gatekeeper（ad-hoc，如实说）
 
@@ -100,9 +99,8 @@ target（`ZyDriveFPHelper`）对不上，CI 上跑不通。本流水线走
 
 - `go.mod` 的 Go 版本在 setup-go 能否取到（版本较新时
   runner 预装/下载通道是否就绪）。
-- `go install mygo@v0.10.0` 与 `mygo build` 在 runner 上
-  的完整行为（本地打包机走的是交叉编译+替换二进制，
-  mygo 在 Mac 上整包构建未实测）。
+- Swift 壳在 runner 上整包构建与启动（本地无 swiftc，
+  靠 CI 编译 + 真机点验）。
 - ImageMagick/librsvg 渲染 logo.svg 的图标观感（渐变、
   clipPath、透明底）与本地 Chromium 导出是否一致。
 - swiftc 直编 appex（`_NSExtensionMain` 入口、模块名、

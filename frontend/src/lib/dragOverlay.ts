@@ -5,7 +5,7 @@
 // rows. The counter balances enters against leaves.
 //
 // Why so many resets: in the desktop window the drop itself is
-// consumed by the native layer (mygo onFileDrop delivers real
+// consumed by the native layer (shell onFileDrop delivers real
 // paths) and the DOM drop/dragleave pair may never fire — the
 // counter then stays positive and the pale-green overlay covers
 // the listing forever (2026-12-29真机截图: 松开、选完文件夹后
@@ -23,7 +23,7 @@ export type DragOverlayEvent =
   | 'enter'
   | 'leave'
   | 'drop' // DOM drop
-  | 'nativeDrop' // mygo onFileDrop (DOM drop may not fire)
+  | 'nativeDrop' // shell onFileDrop (DOM drop may not fire)
   | 'pickerDone' // target picker confirmed or cancelled
   | 'blur' // window lost focus mid-drag
   | 'hidden' // tab/page hidden

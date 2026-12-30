@@ -143,7 +143,7 @@ func (a *App) Copy(ctx context.Context, srcMount, srcRef, dstMount, dstRef strin
 
 // BatchResult is the single return value of BatchDownload/BatchCopy:
 // the queued transfers plus the selections that never entered the
-// queue, with a human reason each. mygo.Bind allows at most one
+// queue, with a human reason each. The RPC layer allows at most one
 // value plus an error, so both travel together.
 type BatchResult struct {
 	Transfers []*domain.Transfer `json:"transfers"`
@@ -516,7 +516,7 @@ type UploadSkipped struct {
 	Reason string `json:"reason"`
 }
 
-// UploadResult is the single return value of UploadFiles: mygo.Bind
+// UploadResult is the single return value of UploadFiles: the RPC layer
 // allows at most one value plus an error, so the transfers and the
 // skipped list travel together. Transfers are queued, not finished:
 // the worker executes them asynchronously and Transfers() shows live
@@ -829,7 +829,7 @@ func (a *App) executeDownload(ctx context.Context, t *domain.Transfer, report fu
 	if err != nil {
 		// This error lands in Transfer.Error, which the transfer
 		// dock renders verbatim (no "app:" stripping, unlike
-		// mygo Bind errors) — so no prefix here, just the human
+		// RPC errors) — so no prefix here, just the human
 		// sentence. Raw error stays in the backend log.
 		log.Printf("transfer: download mount=%s ref=%s: %v", t.SrcMount, logRef(t.SrcMount, t.SrcRef), err)
 		return errors.New(humanCloudError("下载", providerKindOf(a, t.SrcMount), err))

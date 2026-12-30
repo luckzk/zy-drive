@@ -1,20 +1,20 @@
 # Swift 壳阶段 1：198 方法逐页点验清单
 
-> 生成日期 2026-12-23，脚本化提取（只读分析，未改代码）。计划见 `docs/swift-shell-plan.md` 阶段 1：198 方法全量回归（反射分发单测枚举＋前端逐页点验），验收「前端每页功能与 mygo 版一致，清单逐项过」。
+> 生成日期 2026-12-23，脚本化提取（只读分析，未改代码）。计划见 `docs/swift-shell-plan.md` 阶段 1：198 方法全量回归（反射分发单测枚举＋前端逐页点验），验收「前端每页功能与 旧壳版一致，清单逐项过」。
 
 ## 提取方法与口径
 
 - Go 侧：`internal/app/bind.go` 中 `func (s *DesktopService) X(...)` 全部导出方法（参数个数不含 `ctx context.Context`）。
-- 生成客户端：`frontend/src/mygo.ts` 中 `bind<...>("DesktopService.X", ...)` 条目。
+- 生成客户端：`frontend/src/rpc.ts` 中 `bind<...>("DesktopService.X", ...)` 条目。
 - api 封装：`frontend/src/api/client.ts` 的 `api` 对象逐键解析其调用的 `DesktopService.*`（`api.xxx -> DesktopService.Yyy`）。
-- 前端实际调用：`frontend/src/**`（除 `mygo.ts`、`api/client.ts`）中 `api.xxx(` 调用点，含跨行 `api\n .xxx()` 写法；注释已剔除。前端无绕过 api 层直调 `DesktopService.*` 的代码（仅注释提及）。
+- 前端实际调用：`frontend/src/**`（除 `rpc.ts`、`api/client.ts`）中 `api.xxx(` 调用点，含跨行 `api\n .xxx()` 写法；注释已剔除。前端无绕过 api 层直调 `DesktopService.*` 的代码（仅注释提及）。
 - 同一方法在多页出现时每页各列一行（逐页点验）；附录 A 给 198 方法全量索引去重。
 - 分类：只读＝不改本地/远端/会话状态（联网读、铸短期链、读文件内容仍记只读，但在验证方式里降级）；写＝改状态；特殊通道＝原生对话框/系统打开/退出握手。
 - 验证方式：形状单测＝反射分发枚举签名形状（全部 198 方法基线）；安全只读探针＝无副作用且无参或参数可由前置只读结果构造，可自动跑；需用户点验＝只读但联网较重/铸链/读内容/含 secret/原生通道；写操作（阶段 3 补强）＝隔离环境契约测试真跑成功路径或错误形状，真实成功路径仍需用户点验的在「阶段 3」节逐条给步骤。
 
 ## 覆盖汇总
 
-- DesktopService 方法（Go）：**198**；mygo.ts 客户端条目：**198**；差集：Go 有 mygo 无 **0**，mygo 有 Go 无 **0**（同名同形，参数个数逐一一致）。
+- DesktopService 方法（Go）：**198**；rpc.ts 客户端条目：**198**；差集：Go 有客户端无 **0**，客户端有 Go 无 **0**（同名同形，参数个数逐一一致）。
 - api 封装键：**198** 个，其中 `api.health` 走 HTTP `/api/health`、不对应 DesktopService；其余 197 键各映射恰好 1 个 DesktopService 方法，覆盖 **197** 个方法。
 - 无 api 封装的 DesktopService 方法：**1** 个——`CleanupIncompleteUploads`（前端无从调用，Swift 壳只需形状单测覆盖）。
 - 前端实际调用：api 键 **193** 个、调用点 **283** 处，对应 DesktopService 方法 **193 / 198**。
@@ -622,7 +622,7 @@
 
 ## 特殊通道单列
 
-这些不只是 RPC 形状问题，Swift 壳（WKWebView＋Go 核心）与 mygo 的差异最容易在这里暴露，逐项人工点验：
+这些不只是 RPC 形状问题，Swift 壳（WKWebView＋Go 核心）与旧壳的差异最容易在这里暴露，逐项人工点验：
 
 ### 原生文件/文件夹选择器
 
@@ -631,14 +631,14 @@
 
 ### 开机启动
 
-- ☐ `GetOpenAtLogin`（`api.getOpenAtLogin`，0 参，只读）：调用点 `pages/Settings.tsx`:682。mygo 版靠 mygo 运行时实现，Swift 壳需 SMAppService/LaunchAgent 等价实现；点验：设置·通用开关读值、拨动后系统登录项真实增减、非打包运行时的错误文案不误报。Get 可作安全只读探针，Set 不自动跑。
-- ☐ `SetOpenAtLogin`（`api.setOpenAtLogin`，1 参，写）：调用点 `pages/Settings.tsx`:1121。mygo 版靠 mygo 运行时实现，Swift 壳需 SMAppService/LaunchAgent 等价实现；点验：设置·通用开关读值、拨动后系统登录项真实增减、非打包运行时的错误文案不误报。Get 可作安全只读探针，Set 不自动跑。
+- ☐ `GetOpenAtLogin`（`api.getOpenAtLogin`，0 参，只读）：调用点 `pages/Settings.tsx`:682。旧壳版靠旧桥运行时实现，Swift 壳需 SMAppService/LaunchAgent 等价实现；点验：设置·通用开关读值、拨动后系统登录项真实增减、非打包运行时的错误文案不误报。Get 可作安全只读探针，Set 不自动跑。
+- ☐ `SetOpenAtLogin`（`api.setOpenAtLogin`，1 参，写）：调用点 `pages/Settings.tsx`:1121。旧壳版靠旧桥运行时实现，Swift 壳需 SMAppService/LaunchAgent 等价实现；点验：设置·通用开关读值、拨动后系统登录项真实增减、非打包运行时的错误文案不误报。Get 可作安全只读探针，Set 不自动跑。
 
 ### 退出握手与挂载脏数据
 
 - ☐ `GetExitSummary`（`api.getExitSummary`，0 参，只读）：调用点 `App.tsx`。只读，可安全探针；点验退出对话框计数与在跑同步/传输一致。
 - ☐ `ConfirmExit`（`api.confirmExit`，1 参，特殊通道）：调用点 `App.tsx`:309。特殊通道；点验 quit=true/false 两条路、关窗隐藏不退与托盘退出不绕过握手。
-- ☐ 退出请求事件本身（mygo 事件 `zydrive:exit-request`，App.tsx 监听）：Swift 壳关窗/托盘退出须经 SSE 桥发出同名事件，前端 ExitDialog 才能弹出。
+- ☐ 退出请求事件本身（壳事件 `zydrive:exit-request`，App.tsx 监听）：Swift 壳关窗/托盘退出须经 SSE 桥发出同名事件，前端 ExitDialog 才能弹出。
 
 ### 上传与下载
 

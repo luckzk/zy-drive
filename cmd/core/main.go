@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Command zydrive-core is the headless Go core of the
-// Swift-shell architecture (docs/swift-shell-plan.md): the same
-// assembly as cmd/desktop (config, providers, mounts, transfer
-// worker, File Provider init) minus the mygo window, serving
+// Swift-shell architecture: config, providers, mounts,
+// transfer worker and File Provider init, serving
 // the frontend and the DesktopService RPC interface over
 // loopback HTTP (internal/coreserver). The Swift shell launches
 // it, passes the bearer token via ZYDRIVE_CORE_TOKEN, and reads

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SyncJobs 冲突列表与双栏差异预览（自 SyncJobs.tsx 机械拆分，行为不变）。
-import type { ConflictChoice, ConflictDetail, Agent, Plan, PlanItem } from '../../mygo'
+import type { ConflictChoice, ConflictDetail, Agent, Plan, PlanItem } from '../../rpc'
 import { formatSize, formatTime } from '../../lib/format'
 import { IconCheck, IconConflict, IconSync, IconTrash, IconUpload } from '../../components/icons'
 

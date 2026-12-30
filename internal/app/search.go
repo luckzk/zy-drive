@@ -53,7 +53,7 @@ import (
 // subtree, grouped per directory) into the same table (alist
 // §8.3: "同步扫描时顺手更新搜索索引，零额外遍历"). The wrapper
 // is desktop-only:
-// SetSearchIndexEnabled is set by cmd/desktop; the Agent runs the
+// SetSearchIndexEnabled is set by cmd/core; the Agent runs the
 // same PreviewJob code but must not build a search index on the
 // server. Index writes are best-effort — a cache failure never
 // fails a sync preview.
@@ -547,7 +547,7 @@ func (a *App) SetMountSearchLive(mountID string, enabled bool) error {
 
 // SetSearchIndexEnabled gates index population from sync scans
 // (desktop only — see the file header). Called once at startup by
-// cmd/desktop; the Agent and CLI never call it, so their
+// cmd/core; the Agent and CLI never call it, so their
 // PreviewJob runs leave the search index alone.
 func (a *App) SetSearchIndexEnabled(enabled bool) {
 	a.searchIndexEnabled = enabled

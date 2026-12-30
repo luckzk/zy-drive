@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# package-macos.sh — ZyDrive macOS 打包（Swift 壳阶段 3，docs/swift-shell-plan.md）
+# package-macos.sh — ZyDrive macOS 打包（Swift 壳 + Go 核心）
 #
-# 默认打 Swift 壳包：Swift 壳（Contents/MacOS/ZyDrive）+ Go 核心
+# 打 Swift 壳包：Swift 壳（Contents/MacOS/ZyDrive）+ Go 核心
 # zydrive-core（Contents/Helpers/）+ 常驻 fpdaemon + File Provider
 # 扩展 appex + 诊断小助手 + 桥 dylib，swiftc 直编（与 GitHub CI
 # release-macos.yml 同一条已实测路线，不依赖 Xcode 工程 scheme），
 # 分层签名内层先签（绝不能只 codesign --deep，会剥 appex
 # entitlements 并丢扩展注册，2026-12-17/18 教训）。
-# --shell=mygo 打旧 mygo 桌面包（保留一个大版本可切回，计划 §7）。
 #
 # 口径（docs/file-provider-architecture.md §8，用户 2026-12-17 定）：
 #   不开 Apple Developer Program：无 Developer ID、无公证。
@@ -16,18 +15,16 @@
 #
 # 用法（在 Mac 上）：
 #   export ZYDRIVE_SIGN_IDENTITY="ZyDrive Self-Signed Code Signing"
-#   bash scripts/package-macos.sh [--shell=swift|mygo] [--pro]
+#   bash scripts/package-macos.sh [--pro]
 #   bash scripts/package-macos.sh --adhoc            # 本机测试
 #   bash scripts/package-macos.sh --dry-run          # 只校验+打印计划（Linux 可跑）
 #
 # 选项：
-#   --shell=swift|mygo  桌面壳，默认 swift（阶段 3 切换；mygo 保留切回）。
-#   --pro               官方包：core/desktop 带 -tags pro（私有模块
+#   --pro               官方包：core 带 -tags pro（私有模块
 #                       zy-drive-pro 须已 replace 到本地检出，见私有
 #                       仓库 CI 口径；公开构建不要加）。
 #   --adhoc             ad-hoc 签名，仅本机测试，不能分发。
 #   --skip-frontend     跳过前端构建（复用 frontend/dist）。
-#   --skip-mygo         仅 --shell=mygo：复用已有 build/darwin-arm64/ZyDrive.app。
 #   --dry-run           校验参数/文件并打印将执行的步骤，不构建。
 #   -h, --help          显示本说明。
 #
@@ -47,20 +44,15 @@ cd "$REPO_ROOT"
 APP_DIR="build/darwin-arm64/ZyDrive.app"
 APPEX_NAME="ZyDriveFileProvider.appex"
 
-SHELL_KIND="swift"
 ADHOC=0
 PRO=0
 SKIP_FRONTEND=0
-SKIP_MYGO=0
 DRY_RUN=0
 for arg in "$@"; do
   case "$arg" in
-    --shell=swift|--shell=mygo) SHELL_KIND="${arg#--shell=}" ;;
-    --shell=*) echo "不认识的壳：${arg}（可用 --shell=swift 或 --shell=mygo）" >&2; exit 1 ;;
     --pro) PRO=1 ;;
     --adhoc) ADHOC=1 ;;
     --skip-frontend) SKIP_FRONTEND=1 ;;
-    --skip-mygo) SKIP_MYGO=1 ;;
     --skip-xcodebuild) echo "提示：--skip-xcodebuild 已废弃（扩展改 swiftc 直编），忽略。" >&2 ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help)
@@ -68,7 +60,7 @@ for arg in "$@"; do
       exit 0
       ;;
     *)
-      echo "不认识的选项：${arg}（可用：--shell=swift|mygo --pro --adhoc --skip-frontend --skip-mygo --dry-run -h）" >&2
+      echo "不认识的选项：${arg}（可用：--pro --adhoc --skip-frontend --dry-run -h）" >&2
       exit 1
       ;;
   esac
@@ -115,13 +107,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   else
     echo "干跑提示：resources/icon.png 不存在（打包机/CI 现场生成），正式打包前必须有。"
   fi
-  echo "干跑通过：将打包 ZyDrive ${VERSION}（shell=$SHELL_KIND pro=$PRO adhoc=${ADHOC}）"
+  echo "干跑通过：将打包 ZyDrive ${VERSION}（pro=$PRO adhoc=${ADHOC}）"
   echo "  1. 前端构建（skip=${SKIP_FRONTEND}）"
-  if [ "$SHELL_KIND" = "swift" ]; then
-    echo "  2. swiftc 编 Swift 壳 + go build zydrive-core（${GO_TAGS}）组装 .app 骨架（Info.plist/icns 版本=${VERSION}）"
-  else
-    echo "  2. mygo build 桌面本体（skip=${SKIP_MYGO}）"
-  fi
+  echo "  2. swiftc 编 Swift 壳 + go build zydrive-core（${GO_TAGS}）组装 .app 骨架（Info.plist/icns 版本=${VERSION}）"
   echo "  3. swiftc 直编 appex（Info.plist 版本=${VERSION}）+ 小助手 + 桥 dylib；go build fpdaemon"
   echo "  4. 注入 dist/tray 图标；版本同包校验（app/appex/core/fpdaemon=${VERSION}）"
   echo "  5. 分层签名内层先签（appex→小助手→fpdaemon→core→桥→主程序→app，禁只 --deep）"
@@ -138,9 +126,6 @@ fi
 for c in swiftc codesign ditto security shasum go plutil sips iconutil; do
   command -v "$c" >/dev/null || { echo "缺工具：${c}。swiftc 需要 Xcode 或 Command Line Tools；go 需要 Go 工具链；其余是 macOS 自带。" >&2; exit 1; }
 done
-if [ "$SHELL_KIND" = "mygo" ] && [ "$SKIP_MYGO" -eq 0 ]; then
-  command -v mygo >/dev/null || { echo "mygo CLI 不在 PATH。安装：go install github.com/egoist/mygo/cmd/mygo@v0.10.0" >&2; exit 1; }
-fi
 [ -f resources/icon.png ] || { echo "resources/icon.png 不存在，.app 会用通用图标。先重新生成：node scripts/visual-check/export-logo-png.mjs" >&2; exit 1; }
 ICON_W="$(sips -g pixelWidth resources/icon.png 2>/dev/null | awk '/pixelWidth/{print $2}')"
 ICON_H="$(sips -g pixelHeight resources/icon.png 2>/dev/null | awk '/pixelHeight/{print $2}')"
@@ -168,7 +153,7 @@ else
   fi
 fi
 
-echo "版本：$VERSION  壳：$SHELL_KIND  pro：$PRO"
+echo "版本：$VERSION  pro：$PRO"
 echo "签名身份：$([ "$ADHOC" -eq 1 ] && echo 'ad-hoc（仅本机测试）' || echo "$IDENTITY")"
 echo "产物：$APP_DIR → $ZIP_PATH"
 
@@ -183,14 +168,13 @@ fi
 
 # ---- 2. 桌面本体 ----
 mkdir -p build/darwin-arm64
-if [ "$SHELL_KIND" = "swift" ]; then
-  step="2/6 组装 Swift 壳 .app 骨架 + 编壳/core"
-  rm -rf "$APP_DIR"
-  mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" \
-           "$APP_DIR/Contents/PlugIns" "$APP_DIR/Contents/Frameworks" \
-           "$APP_DIR/Contents/Resources/frontend"
-  # Info.plist：版本与 VERSION 同源（版本同包校验第 4 步核）。
-  cat > "$APP_DIR/Contents/Info.plist" <<PLIST
+step="2/6 组装 Swift 壳 .app 骨架 + 编壳/core"
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" \
+         "$APP_DIR/Contents/PlugIns" "$APP_DIR/Contents/Frameworks" \
+         "$APP_DIR/Contents/Resources/frontend"
+# Info.plist：版本与 VERSION 同源（版本同包校验第 4 步核）。
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -210,42 +194,23 @@ if [ "$SHELL_KIND" = "swift" ]; then
 </dict>
 </plist>
 PLIST
-  plutil -lint "$APP_DIR/Contents/Info.plist"
-  # icns：icon.png（1024 透明画布+纯绿云）→ iconset → AppIcon.icns。
-  ICONSET="$(mktemp -d)/AppIcon.iconset"
-  mkdir -p "$ICONSET"
-  for size in 16 32 128 256 512; do
-    sips -z $size $size resources/icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-    sips -z $((size*2)) $((size*2)) resources/icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-  done
-  iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
-  # Swift 壳（build.sh 处理编译机 CLT 残留绕法）。
-  bash ZyDriveShell/build.sh "$APP_DIR/Contents/MacOS/ZyDrive"
-  chmod +x "$APP_DIR/Contents/MacOS/ZyDrive"
-  # Go 核心。
-  # shellcheck disable=SC2086
-  GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath $GO_TAGS \
-    -o "$APP_DIR/Contents/Helpers/zydrive-core" ./cmd/core
-  chmod +x "$APP_DIR/Contents/Helpers/zydrive-core"
-else
-  if [ "$SKIP_MYGO" -eq 0 ]; then
-    step="2/6 mygo build 桌面本体（darwin/arm64，-skip-dmg）"
-    if [ "$PRO" -eq 1 ]; then
-      GOFLAGS="-tags=pro ${GOFLAGS:-}" mygo build -platform darwin/arm64 -skip-dmg
-    else
-      mygo build -platform darwin/arm64 -skip-dmg
-    fi
-  else
-    step="2/6 跳过 mygo build（--skip-mygo），检查已有 .app"
-    echo "跳过 mygo build，复用已有 $APP_DIR"
-  fi
-  [ -d "$APP_DIR" ] || { echo "mygo 没产出 ${APP_DIR}（或 --skip-mygo 时它不存在）。" >&2; exit 1; }
-  mkdir -p "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/PlugIns" \
-           "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/frontend"
-  # mygo 包版本对齐 VERSION（mygo.json version 应已一致，这里强制同源）。
-  plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP_DIR/Contents/Info.plist"
-  plutil -replace CFBundleVersion -string "$VERSION" "$APP_DIR/Contents/Info.plist"
-fi
+plutil -lint "$APP_DIR/Contents/Info.plist"
+# icns：icon.png（1024 透明画布+纯绿云）→ iconset → AppIcon.icns。
+ICONSET="$(mktemp -d)/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  sips -z $size $size resources/icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+  sips -z $((size*2)) $((size*2)) resources/icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+# Swift 壳（build.sh 处理编译机 CLT 残留绕法）。
+bash ZyDriveShell/build.sh "$APP_DIR/Contents/MacOS/ZyDrive"
+chmod +x "$APP_DIR/Contents/MacOS/ZyDrive"
+# Go 核心。
+# shellcheck disable=SC2086
+GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath $GO_TAGS \
+  -o "$APP_DIR/Contents/Helpers/zydrive-core" ./cmd/core
+chmod +x "$APP_DIR/Contents/Helpers/zydrive-core"
 
 # ---- 3. 扩展 + 小助手 + 桥 + fpdaemon（swiftc 直编，CI 同路线） ----
 step="3/6 swiftc 编扩展/小助手/桥 + go build fpdaemon"
@@ -290,7 +255,7 @@ chmod +x "$APP_DIR/Contents/Helpers/zydrive-fphelper"
 
 # domain 管理桥 dylib：宿主 App 主进程 dlopen 进程内调用
 # （子进程调 NSFileProviderManager 必失败，2026-12-17 实测；
-# Swift 壳模式下由 core 进程 dlopen，同理）。
+# 由 core 进程 dlopen，同理）。
 swiftc ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} -swift-version 5 -O -emit-library -target arm64-apple-macos14.0 \
   -framework FileProvider \
   -o "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib" \
@@ -362,11 +327,9 @@ check_plist_version "$APPEX/Contents/Info.plist" "appex"
 FPDAEMON_V="$("$APP_DIR/Contents/Helpers/zydrive-fpdaemon" --version | awk '{print $2}')"
 [ "$FPDAEMON_V" = "$VERSION" ] || { echo "版本不一致：fpdaemon=${FPDAEMON_V}，VERSION=${VERSION}。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
 echo "  fpdaemon=$FPDAEMON_V"
-if [ "$SHELL_KIND" = "swift" ]; then
-  CORE_V="$("$APP_DIR/Contents/Helpers/zydrive-core" --version | awk '{print $2}')"
-  [ "$CORE_V" = "$VERSION" ] || { echo "版本不一致：core=${CORE_V}，VERSION=${VERSION}。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
-  echo "  core=$CORE_V"
-fi
+CORE_V="$("$APP_DIR/Contents/Helpers/zydrive-core" --version | awk '{print $2}')"
+[ "$CORE_V" = "$VERSION" ] || { echo "版本不一致：core=${CORE_V}，VERSION=${VERSION}。internal/version.AppVersion 与 VERSION 须同批升。" >&2; exit 1; }
+echo "  core=$CORE_V"
 
 # ---- 5. 签名：内层先签，最后签整个 .app（禁只 --deep） ----
 step="5/6 分层签名（appex→小助手→fpdaemon→core→桥→主程序→app）"
@@ -377,10 +340,8 @@ codesign --force --sign "$IDENTITY" --timestamp=none \
   "$APP_DIR/Contents/Helpers/zydrive-fphelper"
 codesign --force --sign "$IDENTITY" --timestamp=none \
   "$APP_DIR/Contents/Helpers/zydrive-fpdaemon"
-if [ "$SHELL_KIND" = "swift" ]; then
-  codesign --force --sign "$IDENTITY" --timestamp=none \
-    "$APP_DIR/Contents/Helpers/zydrive-core"
-fi
+codesign --force --sign "$IDENTITY" --timestamp=none \
+  "$APP_DIR/Contents/Helpers/zydrive-core"
 codesign --force --sign "$IDENTITY" --timestamp=none \
   "$APP_DIR/Contents/Frameworks/libzydrivefp.dylib"
 MAIN_EXEC="$(plutil -extract CFBundleExecutable raw "$APP_DIR/Contents/Info.plist")"
@@ -398,7 +359,7 @@ step="6/6 ditto 打 zip 到 $ZIP_PATH"
 rm -f "$ZIP_PATH" "$ZIP_PATH.sha256"
 ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
 (cd build && shasum -a 256 "$(basename "$ZIP_PATH")" > "$(basename "$ZIP_PATH").sha256")
-echo "完成：${APP_DIR}（shell=$SHELL_KIND pro=${PRO}）"
+echo "完成：${APP_DIR}（pro=${PRO}）"
 echo "  $ZIP_PATH"
 echo "  $ZIP_PATH.sha256（$(awk '{print $1}' "$ZIP_PATH.sha256")）"
 if [ "$ADHOC" -eq 1 ]; then

@@ -96,7 +96,7 @@
 | G2 | MUST | 桌面↔Agent 的 refreshToken 分叉：刷新会换新 refreshToken（快照 `utils.go:957-960` 每次刷新都保存新值，失败时清空旧值），桌面与 Agent 各持一份拷贝，先刷新的一方会让另一方的拷贝失效；旧计划只写“Agent 刷新验证”，没说分叉后怎么办 | 快照 `refreshTokenWithRetry`（`utils.go:906-963`）；`internal/app/bundle.go`（包是一次性快照，无回写通道）；`internal/agentrun/runner.go`（Agent 独立运行） | §4.2a 新增：分叉模型、刷新两次探针、事后补救（重推包 / 桌面重登）；Phase 6 验收加一项 | Phase 1（设计）+ Phase 6（验证） |
 | G3 | MUST | 驱动生命周期没法定：旧计划写“keepAlive 定时器……`Close()` 时停”，但 ZyDrive 的 `Provider` 接口没有 `Close`，`setHandle`（`internal/app/app.go:326`）只换 map 条目、从不关闭旧驱动；定时器在 `New()` 里启动会在重授权/删盘时泄漏，还会拿旧 token 副本继续刷新 | `internal/storage/provider.go:79`（接口无 `Close`）；`internal/app/app.go:183-186, 323-328`（`MountHandle` 无关闭路径）；快照 `driver.go:109-110`（`cron.Do(keepAlive)`）与 `driver.go` 的 `Drop`（停 cron）——OpenList 有 `Drop`，ZyDrive 没有等价物 | §4.4 新增：v1 定为按需刷新、不跑驱动内定时器；闲置会话探针进 Phase 6；若实测证明必须保活，再走应用层 ticker（须新接口，不在 v1 做） | Phase 1（定方案） |
 | G4 | MUST | Agent 侧网络可达性没验：Agent 跑在美国凤凰城服务器（161.153.90.122）上，189 是中国服务，旧计划默认“Agent 能直连 189”，没排验证；若美国机房到 `api.cloud.189.cn` 不通或很慢，Agent 侧的 189 同步整条路都不成立 | 部署事实（MEMORY：Agent 在 161.153.90.122）；计划 §4.3 只写了 per-mount 代理，没写 Agent 出站可达性 | §4.5 新增：Phase 0 spike（精确 curl 命令与判定门槛、三种退路：国内 Agent / 仅桌面执行 / per-mount 代理）；D10 新增 | Phase 0（spike） |
-| G5 | MUST | 扫码会话交接没设计：旧计划只说“已确认时返回 token 摘要，不直接返明文”，没说 AddMount 怎么拿到 token——token 若经前端回传会进前端内存与日志，若不回传则后端须有交接物；密码登录的 AddMountInput 字段也没列 | `frontend/src/mygo.ts:14-80`（`AddMountInput` 只有 `megaEmail/megaPassword/megaTwoFactor` 等字段，无 189 字段）；`internal/app/accounts.go:160`（`AddMountWithCredentials`）与 `:1036`（`TestMountConfig`，向导第 3 步探活用） | §5 Phase 5 重写：`cloud189LoginID` 单次交接 id（后端内存持有会话，10 分钟过期）+ 密码登录走专用调用 `BeginCloud189PasswordLogin` / `SubmitCloud189SMSCode`（-133 待决登录以 `PasswordLogin` 对象留内存，同一套参数复用；密码不进 `AddMountInput`，`AddMountInput` 只带 `Cloud189LoginID` + `Cloud189Account`）；`UpdateMountCredentials` 的 189 分支 | Phase 1（定形状，已落地，见 §5 Phase 1 完成记录偏差 3）+ Phase 5（落地） |
+| G5 | MUST | 扫码会话交接没设计：旧计划只说“已确认时返回 token 摘要，不直接返明文”，没说 AddMount 怎么拿到 token——token 若经前端回传会进前端内存与日志，若不回传则后端须有交接物；密码登录的 AddMountInput 字段也没列 | `frontend/src/rpc.ts:14-80`（`AddMountInput` 只有 `megaEmail/megaPassword/megaTwoFactor` 等字段，无 189 字段）；`internal/app/accounts.go:160`（`AddMountWithCredentials`）与 `:1036`（`TestMountConfig`，向导第 3 步探活用） | §5 Phase 5 重写：`cloud189LoginID` 单次交接 id（后端内存持有会话，10 分钟过期）+ 密码登录走专用调用 `BeginCloud189PasswordLogin` / `SubmitCloud189SMSCode`（-133 待决登录以 `PasswordLogin` 对象留内存，同一套参数复用；密码不进 `AddMountInput`，`AddMountInput` 只带 `Cloud189LoginID` + `Cloud189Account`）；`UpdateMountCredentials` 的 189 分支 | Phase 1（定形状，已落地，见 §5 Phase 1 完成记录偏差 3）+ Phase 5（落地） |
 | G6 | SHOULD | 账号风险与下线预案缺失：借用官方 PC appId 是所有 ZyDrive 用户共用一个身份，一旦被封/被吊销是全员同时断线；旧计划 R2 只写“登录参数漂移”，没写 ToS/封号风险、没写向导里的披露文案、没写坏了之后怎么下线 | 快照：appId 是官方 PC 客户端的固定值（`utils.go:48`），无 per-user appId 可言；计划 §6/Phase 6 只有发版说明一句话 | §4.6 新增：共享 appId 单点故障、ToS 风险分级、向导披露文案、下线三档预案（常量修复 → 向导隐藏 → 存量挂载失败语义）；R16 新增 | Phase 0（文案定稿）+ Phase 6（预案演练进清单） |
 | G7 | SHOULD | 错误文案归属没定：旧计划只说“用人话报错”，没说翻译落在哪一层——向导是把后端错误原样展示的（`mountConfig` 注释：验证错误是 plain-language，shown verbatim），前端 `friendlyErrorOrNull`（`frontend/src/api/client.ts:54-81`）只认几类固定模式，其余 fallback 原文；189 的新错误（额度/扫码过期/-133）若两边都不认，用户会看到裸英文 | `internal/app/accounts.go:289-292`（注释）；`frontend/src/api/client.ts:39-45`（fallback 原文） | §5 Phase 1/5 新增：189 驱动直接出中文人话错误（源头翻译）+ 前端 `friendlyErrorOrNull` 补三条模式（额度/扫码过期/会话过期） | Phase 1（驱动）+ Phase 5（前端） |
 | G8 | SHOULD | 图标没排：新增网盘在向导选厂商页与侧栏都走 `BrandLogo`（`frontend/src/components/icons.tsx:655`），无条目时 fallback 是通用文件夹图标；旧计划 §5 Phase 5 没提 `icons.tsx` | `frontend/src/components/icons.tsx:587-685`（`BRAND` 表 + `drime`/`pcloud` 专属分支）；`AddMountDialog.tsx:1621`（选厂商卡片用 `<BrandLogo provider={p.kind} size={32} />`） | §5 Phase 5 新增：`BRAND` 加 `cloud189` 条目（颜色 + SVG 路径 + label），或走 `drime` 式专属分支；验收：向导卡片与侧栏行都不是文件夹图标 | Phase 5 |
@@ -1239,7 +1239,7 @@ Agent 侧 189 Mount 在向导与任务编辑器里标“该 Agent 连不上天�
 > 每个阶段结束都是一个可验证、可合入的状态；版本号按“每次修改都换版本号”
 > 的纪律走（前后端分开：`VERSION` / `internal/version/version.go` /
 > `frontend/src/version.ts` / `frontend/package.json` / `package-lock.json` 仅第 3、9 行 /
-> `mygo.json` 六处同步）。每阶段末尾跑 `make lint`（PATH 须同时含 `~/go/bin`
+> `旧壳配置` 六处同步）。每阶段末尾跑 `make lint`（PATH 须同时含 `~/go/bin`
 > 与 `~/tools/go/bin` 的 golangci-lint）+ 相关测试。
 >
 > **发版形态（D9）**：189 整个功能随 **v0.57.0** 一次发（当前基线 v0.56.0，
@@ -1297,7 +1297,7 @@ Agent 侧 189 Mount 在向导与任务编辑器里标“该 Agent 连不上天�
 修改文件：
 
 - `internal/domain/mount.go`：加 `ProviderCloud189 ProviderKind = "cloud189"` + `Label()`（返回“天翼云盘”）。
-- `cmd/desktop/main.go:82-90`、`cmd/agent/main.go:131-139`：各加一行
+- `旧桌面入口:82-90`、`cmd/agent/main.go:131-139`：各加一行
   `registry.Register(domain.ProviderCloud189, cloud189.New)`（行号已核实：桌面端
   注册块在 82–90 行，Agent 端在 131–139 行；现有顺序是
   `s3/dropbox/drive/drime/onedrive/box/pcloud/mega/local`，新行插在
@@ -1317,7 +1317,7 @@ Agent 侧 189 Mount 在向导与任务编辑器里标“该 Agent 连不上天�
   3 个新绑定（按 `DesktopService` 既有模式，如 `TestMountConfig`/`BeginOAuth`）——
   请求二维码、轮询一轮（20 秒上限）、取消轮询；密码登录复用既有的
   `TestMountConfig` + `AddMountInput` 字段扩展（账号/密码/短信码，见 §5 Phase 5）。
-  绑定落在 `internal/app/bind.go`（`DesktopService`，mygo.Bind 目标）+
+  绑定落在 `internal/app/bind.go`（`DesktopService`，DesktopService RPC 目标）+
   新文件 `internal/app/cloud189.go`（处理器逻辑，照 `oauth.go` 的分工）。
 
 测试（mock 优先，`httptest` 挡掉真实 189 服务）：
@@ -1358,8 +1358,8 @@ Agent 侧 189 Mount 在向导与任务编辑器里标“该 Agent 连不上天�
   `cloud189_login_name`、Add/Update 的导出 + 合并、`mountRuntime` 加 provider
   参数装 hook）、`bundle.go`（两处导出点 + `installBundle` 映射与合并）、
   `mountload.go`（加载映射）、`agentapi/bundle.go`（`BundleCredentials` 加
-  4 字段）、`bind.go`（5 个 `DesktopService` 方法）+ `mygo generate` 已跑，
-  `frontend/src/mygo.ts` 含新绑定与 `"cloud189"`。
+  4 字段）、`bind.go`（5 个 `DesktopService` 方法）+ `make generate-rpc` 已跑，
+  `frontend/src/rpc.ts` 含新绑定与 `"cloud189"`。
 - **测试**：驱动 29 个（签名/AES/RSA 已知向量、QR 五态、密码登录、-133 短信
   分支、刷新假成功回归、重试上限、会话恢复 + 探针、契约 `Caps` 断言）；
   应用层 6 个（G1 字段链全程、`mountConfig` 无登录报错、包往返、held
@@ -1772,8 +1772,8 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
 
 后端/绑定：
 
-- `frontend/src/mygo.ts`：`ProviderKind` 联合类型加 `"cloud189"`（`mygo.json`
-  生成，改后跑 `mygo generate`；已核实 `ProviderKind` 在 `mygo.ts` 约第 944 行，
+- `frontend/src/rpc.ts`：`ProviderKind` 联合类型加 `"cloud189"`（`旧壳配置`
+  生成，改后跑 `make generate-rpc`；已核实 `ProviderKind` 在 `rpc.ts` 约第 944 行，
   现有值为 `s3|dropbox|drive|onedrive|drime|box|pcloud|mega|local|facebook|instagram`）；
   `AddMountInput`（约第 14 行）加四个字段：`cloud189LoginID?`（扫码交接 id，
   见上）、`cloud189Account?` / `cloud189Password?` / `cloud189SmsCode?`
@@ -1920,10 +1920,10 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
      `TestMountConfig`（会耗掉单次会话），探针在保存调用内完成（根目录
      List，`skipProbe` 不传）；“探活”与“保存探针”是同一个后端调用，结论一致。
      v0.58.0：向导改 2 步，保存就在第 2 步（第 3 步已删）。
-  4. **后端/绑定**：本节列的 `mygo.ts`（`ProviderKind` + 绑定）、
+  4. **后端/绑定**：本节列的 `rpc.ts`（`ProviderKind` + 绑定）、
      `mount.go`（`Label()`）、`accounts.go`（`mountConfig` 分支、
      `nonSecretConfig`、`UpdateMountCredentials` 分支）全部是 Phase 1 已落
-     地的，Phase 5 无后端改动、无需跑 `mygo generate`。
+     地的，Phase 5 无后端改动、无需跑 `make generate-rpc`。
   5. **表 E“Ref 语义 id 制”**：文档节原文的简称易误读——按 §3.6 对照表登
      记为准：189 的 Ref 是逻辑路径形，`IDBased=true` 仅表示有服务端 ID
      （与 OneDrive/Drime/Box/MEGA 同款说明），不是“Ref 是 ID”。
@@ -2338,7 +2338,7 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   接口定义（`internal/storage/provider.go`、`internal/domain/caps.go`、
   `internal/domain/mount.go`、`internal/storage/contracttest/contract.go`、
   `internal/app/accounts.go`、`frontend/src/components/AddMountDialog.tsx`、
-  `frontend/src/mygo.ts`）。更正三处错误：① 分片不是固定 10 MB，
+  `frontend/src/rpc.ts`）。更正三处错误：① 分片不是固定 10 MB，
   按文件大小取 10/20/50+ MiB；② Provider 边界 ref 是逻辑路径不是 189 id，
   须加 `idMap` + `resolve` 层；③ `SupportsFileProvider` 应为 false（Finder 挂载仅三家）。
   新增：§0.5 路线总览（阶段总表 + Go/No-Go + 日历排期）、§3.0 Ref 语义、
@@ -2445,7 +2445,7 @@ S3 缺口修法，须补测试），结论回填 §2.6 与能力矩阵表 B/G；
   账号，扫码登录，目前免费、待会充值金牌/白金；充值前免费额度（每天上传
   2 GB、单文件 2 GB）仍适用，上传类探针等充值后再跑，大文件/续传密集测试
   按 §7.3 拆天排期。版本号六处一致升 0.57.0（VERSION、version.go、
-  version.ts、package.json、package-lock.json 第 3/9 行、mygo.json），六处
+  version.ts、package.json、package-lock.json 第 3/9 行、旧壳配置），六处
   无 0.56.0 残留；`make build` 通过（主 JS 646,519 B，与 Phase 5 持平），
   `make lint` 0 issues，`go test ./internal/...` 26 包 0 FAIL，CLI 自报
   0.57.0；189 驱动 21 个文件、向导 cloud189 接入、qrcode 依赖、能力矩阵/

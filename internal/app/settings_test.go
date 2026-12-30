@@ -206,7 +206,7 @@ func TestOpenAtLoginWithoutHooks(t *testing.T) {
 	if err := a.SetOpenAtLogin(true); err == nil {
 		t.Fatalf("SetOpenAtLogin without hooks must error")
 	}
-	// With hooks installed (as cmd/desktop does), values round-trip.
+	// With hooks installed (as cmd/core does), values round-trip.
 	state := false
 	a.SetLoginHooks(
 		func() (bool, error) { return state, nil },

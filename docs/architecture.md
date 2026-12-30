@@ -17,7 +17,7 @@ UI 只调应用层，应用层只认 Provider 接口，驱动只管一家云的�
 | ADR-2 | 桌面配置 + 服务器 Agent 执行 |
 | ADR-3 | 不用 rclone，全部原生 API |
 | ADR-4 | 功能路线对标 Air Explorer，界面推翻重做 |
-| ADR-5 | Go + mygo Web 模式 + SQLite |
+| ADR-5 | Go 核心 + Swift 壳 Web 前端 + SQLite（旧壳路线已删除） |
 | ADR-6 | 双向冲突第一版规则定死：新版占名、旧版留冲突副本 |
 | ADR-7 | 桌面与 Agent 共用表结构与协议类型 |
 | ADR-8 | 同步 UI 定版 A 全屏双栏（2026-11-24 21:39，见下） |

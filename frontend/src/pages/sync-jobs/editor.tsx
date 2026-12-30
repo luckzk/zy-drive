@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SyncJobs 双栏编辑器（自 SyncJobs.tsx 机械拆分，行为不变）。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ConflictChoice, Agent, Mount, Plan, SyncJob } from '../../mygo'
+import type { ConflictChoice, Agent, Mount, Plan, SyncJob } from '../../rpc'
 import { api, friendlyError } from '../../api/client'
 import type { SideSel } from '../../api/client'
 import { compareLabel, newId } from '../../lib/format'

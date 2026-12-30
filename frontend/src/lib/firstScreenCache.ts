@@ -29,7 +29,7 @@
 // 版本：结构变了就 bump FIRST_SCREEN_CACHE_VERSION，旧缓存
 // 读时直接作废（返回 null，走首次启动的骨架路径），不做迁
 // 移——它只是首屏加速，丢了重建即可。
-import type { AgentStatus, Mount, MountQuota, Node } from '../mygo'
+import type { AgentStatus, Mount, MountQuota, Node } from '../rpc'
 
 export const FIRST_SCREEN_CACHE_VERSION = 1
 export const FIRST_SCREEN_CACHE_KEY = 'zydrive.firstScreen.v1'
@@ -79,7 +79,7 @@ export function sanitizeMount(m: Mount): Mount {
     rootLabel: m.rootLabel,
     workspaceLabel: m.workspaceLabel,
     workspaceId: m.workspaceId,
-    // Drime 账号标识是非敏感的账号 id（mygo 注释明说
+    // Drime 账号标识是非敏感的账号 id（后端注释明说
     // non-secret）：不进缓存的话添加向导的「已添加」种子标
     // 记永远对不上账号、第一帧不生效。凭证引用 accountId
     // 仍剥掉，两者不是一回事。

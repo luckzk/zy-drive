@@ -15,7 +15,7 @@ test('Load failed is an interrupted request, not a missing backend', () => {
   assert.match(friendlyError(new Error('NetworkError when attempting to fetch resource')), /请求中断/)
 })
 
-test('missing mygo runtime still says open the desktop window', () => {
-  const msg = friendlyError(new Error('mygo: runtime not found'))
+test('missing shell bridge still says open the desktop window', () => {
+  const msg = friendlyError(new Error('桌面壳桥未注入：请在 ZyDrive 桌面窗口中打开。'))
   assert.match(msg, /未能连接到桌面后端/)
 })

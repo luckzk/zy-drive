@@ -10,7 +10,7 @@
 // (previewable files in the fullscreen overlay, the rest in the
 // system app); "所在位置" jumps to its directory instead.
 import { useEffect, useMemo, useState } from 'react'
-import type { Mount, RecentItem } from '../mygo'
+import type { Mount, RecentItem } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatRelativeTime, formatSize, formatTime } from '../lib/format'
 import { type LocateTarget } from '../lib/locate'

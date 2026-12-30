@@ -2,7 +2,7 @@
 // Settings player 节（2026-12-17 从 Settings.tsx 拆出，纯机械搬移：
 // 状态与 handler 仍在 SettingsPage，面板常驻不卸载，切 tab 不丢状态）。
 import { useEffect, useState } from 'react'
-import type { ExternalPlayer, PlayerMpvStatus, Settings } from '../../mygo'
+import type { ExternalPlayer, PlayerMpvStatus, Settings } from '../../rpc'
 import { api } from '../../api/client'
 import ZySelect from '../../components/ZySelect'
 import { Skeleton, staggerStyle } from '../../components/motion'

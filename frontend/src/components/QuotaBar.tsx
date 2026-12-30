@@ -15,7 +15,7 @@
 // with the reason on the title tooltip instead of inline; the
 // local-disk note gets its own line ("本机磁盘") instead of being
 // squeezed onto the numbers line.
-import type { MountQuota, R2Usage } from '../mygo'
+import type { MountQuota, R2Usage } from '../rpc'
 import { formatQuotaSize } from '../lib/format'
 
 // R2 free-tier usage (v0.72.25): account-level this-month

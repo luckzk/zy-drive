@@ -23,7 +23,7 @@
 // （tokens.css），否则每次回切都会重播。加载态是 skeleton 块
 // （no "加载中…" text, no spinner）。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, FPDomainStatus, Mount, MountQuota, PlayerMpvStatus, ProxyEntry, Settings, SystemProxyInfo, VersionInfo } from '../mygo'
+import type { Agent, FPDomainStatus, Mount, MountQuota, PlayerMpvStatus, ProxyEntry, Settings, SystemProxyInfo, VersionInfo } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatSize, newId } from '../lib/format'
 import { t, type Lang } from '../lib/i18n'
@@ -233,7 +233,7 @@ export default function SettingsPage({
   // ---- about ----
   const [versions, setVersions] = useState<VersionInfo | null>(null)
 
-  // ---- open at login (real mygo state; null = unavailable here) ----
+  // ---- open at login (real shell state; null = unavailable here) ----
   const [openAtLogin, setOpenAtLogin] = useState<boolean | null>(null)
   const [loginNote, setLoginNote] = useState<string | null>(null)
 
@@ -422,16 +422,16 @@ export default function SettingsPage({
   // loaded on mount and refreshed after a clear or a limit save.
   // v0.31.0：清理成功走右上角 Toast，失败进 cacheError（行内
   // error-box）；旧的 cacheMsg 行内通知框已删。
-  const [cacheInfo, setCacheInfo] = useState<import('../mygo').PreviewCacheInfo | null>(null)
+  const [cacheInfo, setCacheInfo] = useState<import('../rpc').PreviewCacheInfo | null>(null)
   const [cacheLoading, setCacheLoading] = useState(false)
   const [cacheError, setCacheError] = useState<string | null>(null)
   const [clearingCache, setClearingCache] = useState(false)
   // 画廊缩略图缓存（本机生成/Box 原生字节的落盘缓存）。
-  const [galleryThumbInfo, setGalleryThumbInfo] = useState<import('../mygo').GalleryThumbCacheInfo | null>(null)
+  const [galleryThumbInfo, setGalleryThumbInfo] = useState<import('../rpc').GalleryThumbCacheInfo | null>(null)
   const [galleryThumbLoading, setGalleryThumbLoading] = useState(true)
   const [clearingGalleryThumb, setClearingGalleryThumb] = useState(false)
   // 挂载内容缓存（小文件预取 + 物化副本 LRU）。
-  const [contentCacheInfo, setContentCacheInfo] = useState<import('../mygo').ContentCacheInfo | null>(null)
+  const [contentCacheInfo, setContentCacheInfo] = useState<import('../rpc').ContentCacheInfo | null>(null)
   const [contentCacheLoading, setContentCacheLoading] = useState(true)
   const [clearingContentCache, setClearingContentCache] = useState(false)
   // 加载中与加载失败分开：null + loading 是「正在读取」，
@@ -519,7 +519,7 @@ export default function SettingsPage({
   const [fpFailStreak, setFpFailStreak] = useState(0)
   const [fpToggling, setFpToggling] = useState<Record<string, boolean>>({})
   const [fpError, setFpError] = useState<Record<string, string>>({})
-  const [fpHelper, setFpHelper] = useState<import('../mygo').FPHelperStatus | null>(null)
+  const [fpHelper, setFpHelper] = useState<import('../rpc').FPHelperStatus | null>(null)
   const [fpHelperToggling, setFpHelperToggling] = useState(false)
   const loadFPStatus = useCallback(async (): Promise<boolean> => {
     let ok = false
@@ -677,7 +677,7 @@ export default function SettingsPage({
       setSaved(loaded)
       // v0.21.0: 总开关是 Settings 的类型字段
       // searchCrossMountLive（后端 settings.go 已注册
-      // search.cross_mount_live，mygo.ts 已生成）；缺字段
+      // search.cross_mount_live，rpc.ts 已生成）；缺字段
       // 的旧后端即默认开（契约默认值）。
       setSearchLive(s.searchCrossMountLive ?? true)
     } catch (e) {
@@ -740,8 +740,8 @@ export default function SettingsPage({
         setLoginNote(null)
       })
       .catch((e) => {
-        // Dev shell / non-packaged run: mygo can't manage login
-        // items there. Say so; don't fake a value.
+        // Non-packaged run: the shell can't manage the login
+        // item there. Say so; don't fake a value.
         setOpenAtLogin(null)
         setLoginNote(friendlyError(e))
       })

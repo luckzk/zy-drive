@@ -7,7 +7,7 @@
 // 假空态，刷新失败还会把已有列表整页换成错误框。这一层把
 // 「有旧列表就先显示、后台刷新原地纠正、失败保留并标注」
 // 收成纯函数，各界面共用同一判断，不再各写一套。
-import type { FPDomainStatus, Mount } from '../mygo'
+import type { FPDomainStatus, Mount } from '../rpc'
 
 // 列表呈现状态：
 // - skeleton：真没数据且在加载（首次启动无缓存）才骨架；

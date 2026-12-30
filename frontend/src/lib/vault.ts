@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // vault — 端到端加密保险库的前端类型与合成挂载（v0.70.0，
-// 设计见 docs/e2e-vault-design.md）。类型来自 mygo.ts 生成绑定。
-import type { Mount } from '../mygo'
+// 设计见 docs/e2e-vault-design.md）。类型来自 rpc.ts 生成绑定。
+import type { Mount } from '../rpc'
 
-export type { AddExistingVaultInput, CreateVaultInput, VaultInfo } from '../mygo'
-import type { VaultInfo } from '../mygo'
+export type { AddExistingVaultInput, CreateVaultInput, VaultInfo } from '../rpc'
+import type { VaultInfo } from '../rpc'
 
 /** CreateVaultResult 是 createVault 的返回（vault 已解包非空）。 */
 export interface CreateVaultResult {

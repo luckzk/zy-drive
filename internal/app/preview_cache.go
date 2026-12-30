@@ -613,8 +613,8 @@ func (a *App) ClearPreviewCache() (*PreviewCacheCleared, error) {
 }
 
 // ClearPreviewCacheOnExit clears the cache when the
-// "退出时清理缓存" setting is on. Called from main after the
-// window loop returns (mygo has no OnExit hook). When the setting
+// "退出时清理缓存" setting is on. Called by cmd/core during
+// graceful shutdown. When the setting
 // is off it is a no-op; when the cache is unavailable it is a
 // plain error for the caller to log, never fatal.
 func (a *App) ClearPreviewCacheOnExit() error {

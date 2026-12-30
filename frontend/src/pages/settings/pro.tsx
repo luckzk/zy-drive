@@ -6,7 +6,7 @@
 // 留状态本身。自带状态（同 GPG 节），切进本节时重新拉一次状态，
 // 激活/续费后回来看到的是新状态。
 import { useCallback, useEffect, useState } from 'react'
-import type { ProStatus } from '../../mygo'
+import type { ProStatus } from '../../rpc'
 import { api, friendlyError } from '../../api/client'
 import { Skeleton } from '../../components/motion'
 import { SectionHead, Row } from './shared'

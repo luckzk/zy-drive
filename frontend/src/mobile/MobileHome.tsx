@@ -52,7 +52,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ComponentType } from 'react'
 import { api, friendlyError } from '../api/client'
-import type { Mount, MountQuota, PreviewCacheInfo, Settings, SyncJob, Transfer } from '../mygo'
+import type { Mount, MountQuota, PreviewCacheInfo, Settings, SyncJob, Transfer } from '../rpc'
 import { BrandLogo } from '../components/icons'
 import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib/format'
 

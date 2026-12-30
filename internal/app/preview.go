@@ -63,9 +63,9 @@ func (a *App) previewProxy() *previewProxy {
 	return a.pproxy
 }
 
-// PreviewHandler is the http.Handler cmd/desktop registers as the
-// "zydrive-preview" mygo Protocol scheme (before the window is
-// created). It serves the proxy token URLs PreviewURL mints.
+// PreviewHandler is the http.Handler the core mounts under
+// /api/preview/ for the shell's "zydrive-preview" scheme
+// handler. It serves the proxy token URLs PreviewURL mints.
 func (a *App) PreviewHandler() http.Handler { return a.previewProxy() }
 
 // PreviewURL resolves a file to a URL the webview can render
@@ -80,7 +80,7 @@ func (a *App) PreviewURL(ctx context.Context, mountID, ref string) (*PreviewURLR
 	}
 	st, err := h.Provider.Stat(ctx, ref)
 	if err != nil {
-		// Human sentence to the frontend (mygo Bind error, the
+		// Human sentence to the frontend (RPC error, the
 		// "app:" prefix is stripped by friendlyError); raw
 		// error stays in the backend log.
 		log.Printf("preview: mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)

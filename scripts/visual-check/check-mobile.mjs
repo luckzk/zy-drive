@@ -6,7 +6,7 @@
 //
 // Serves frontend/dist statically and opens ?mobile=1 in headless
 // Chromium at 390×844 (iPhone 14) and 430×932 (large Android).
-// Like check.mjs, it injects a window.mygo stub before load — the
+// Like check.mjs, it injects a window.zyBridge stub before load — the
 // stub mounts/quotas below are CHECK-ONLY data (never in frontend
 // code): they let the cards render with realistic numbers on this
 // VM, where there are no user mounts. Real-device verification on
@@ -164,7 +164,7 @@ const STUB_QUOTAS = process.env.VISUAL_MOBILE_EMPTY
     ]
 
 const STUB = `(() => {
-  window.mygo = {
+  window.zyBridge = {
     locale: 'zh-CN', dir: 'ltr',
     on: () => () => {},
     once: () => () => {},
@@ -180,7 +180,7 @@ const STUB = `(() => {
       if (method === 'DesktopService.RetryTransfer') return true
       throw new Error('stub: unimplemented ' + method)
     },
-    callWith: async (method, args) => window.mygo.call(method, ...(args ?? [])),
+    callWith: async (method, args) => window.zyBridge.call(method, ...(args ?? [])),
   }
 })()`
 

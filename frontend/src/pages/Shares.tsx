@@ -13,14 +13,14 @@
 // Errors are human words on screen (friendlyError) with the raw
 // error kept in the console log — the v0.25.0收口 rule.
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { Mount, SharedFile } from '../mygo'
+import type { Mount, SharedFile } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatTime } from '../lib/format'
 import { mountStillBuilding, seedMountFetchError } from '../lib/mountList'
 import { Skeleton, useClosing } from '../components/motion'
 import { FileTypeIcon, IconCopy, IconXLine } from '../components/icons'
 
-// SharedFile.isDir is a plain boolean in mygo.ts (no pointer),
+// SharedFile.isDir is a plain boolean in rpc.ts (no pointer),
 // so the icon call is direct.
 function isExpired(s: SharedFile): boolean {
   if (!s.expiresAt) return false

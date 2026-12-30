@@ -69,8 +69,8 @@ type Settings struct {
 	// Preview cache (Settings → 缓存， v0.9.1): the cap for
 	// downloaded "open with system app" copies, in MB — one of
 	// 512 / 1024 / 2048 / 5120, default 2048. ClearOnExit wipes
-	// the cache when the app quits (mygo has no OnExit hook, so
-	// main runs it after App.Run returns); default off.
+	// the cache when the app quits (cmd/core runs it during
+	// graceful shutdown); default off.
 	PreviewCacheLimitMB     int  `json:"previewCacheLimitMB"`
 	PreviewCacheClearOnExit bool `json:"previewCacheClearOnExit"`
 	// Gallery thumbnail cache (Settings → 缓存）: cap for
@@ -729,13 +729,13 @@ func (a *App) GetVersions() VersionInfo {
 	}
 }
 
-// --- File picker (mygo) ---
+// --- File picker (shell hook) ---
 //
-// Same hook shape as the open-at-login hooks above: internal/app
-// must not import mygo, so cmd/desktop installs a hook that calls
-// mygo.Dialog.Open (native NSOpenPanel sheet on macOS). Without
-// the hook — dev shell, tests, plain browser — the picker reports
-// itself unavailable instead of the UI showing a dead button.
+// Same hook shape as the open-at-login hooks below: internal/app
+// stays shell-agnostic, so cmd/core installs a hook that relays
+// to the Swift shell's NSOpenPanel. Without the hook — tests,
+// plain browser — the picker reports itself unavailable instead
+// of the UI showing a dead button.
 func (a *App) SetPickFilesHook(pick func(ctx context.Context) ([]string, error)) {
 	a.pickFiles = pick
 }
@@ -751,7 +751,7 @@ func (a *App) PickFiles(ctx context.Context) ([]string, error) {
 
 // SetPickFoldersHook installs the folder picker (v0.32.0, upload
 // folder): same hook shape as SetPickFilesHook, so internal/app
-// stays mygo-free and cmd/desktop is the only bridge.
+// stays shell-agnostic and the core/shell relay is the only bridge.
 func (a *App) SetPickFoldersHook(pick func(ctx context.Context) ([]string, error)) {
 	a.pickFolders = pick
 }
@@ -770,15 +770,13 @@ func (a *App) PickFolders(ctx context.Context) ([]string, error) {
 
 // --- Exit confirmation ---
 //
-// Same hook shape as the picker above: internal/app must not
-// import mygo, so cmd/desktop installs a hook that calls
-// mygo.App.Quit, and registers OnBeforeQuit (plus the main
-// window's OnClose, for the red-X close — the window is gone
-// before OnBeforeQuit runs) to ask the frontend first
-// (cmd/desktop/mygo.go). The flow: Quit requested ->
-// OnBeforeQuit prevents it and emits "zydrive:exit-request" ->
-// the frontend shows the exit dialog -> the user's decision
-// comes back through DesktopService.ConfirmExit below.
+// Same hook shape as the picker above: internal/app stays
+// shell-agnostic, so cmd/core installs a hook that shuts the
+// core down, and the Swift shell intercepts quit / red-X close
+// to ask the frontend first. The flow: quit requested -> the
+// shell emits "zydrive:exit-request" through the core -> the
+// frontend shows the exit dialog -> the user's decision comes
+// back through DesktopService.ConfirmExit below.
 func (a *App) SetQuitHook(quit func()) {
 	a.quitHook = quit
 }
@@ -872,24 +870,22 @@ func (a *App) ExitSummary() ExitSummary {
 }
 
 // ExitConfirmed reports whether ConfirmExit(true) has run in this
-// process. cmd/desktop's OnBeforeQuit reads it to let a confirmed
-// quit through instead of intercepting it a second time.
+// process. The shell's quit interception reads it (via the
+// core's exit-state) to let a confirmed quit through instead
+// of intercepting it a second time.
 func (a *App) ExitConfirmed() bool {
 	a.exitMu.Lock()
 	defer a.exitMu.Unlock()
 	return a.exitConfirmed
 }
 
-// --- Open at login (mygo) ---
+// --- Open at login (shell hook) ---
 //
-// internal/app must not import mygo (the app layer is UI-shell
-// agnostic), so cmd/desktop installs two hooks at startup that call
-// mygo.App.OpenAtLogin / SetOpenAtLogin on the main thread. Without
-// hooks — dev shell, tests, or any non-mygo run — the setting
-// honestly reports itself unavailable instead of pretending to work.
-// mygo v0.10.0 (docs/app.md "Start at login"): macOS 13+ needs the
-// packaged app bundle (login item); macOS 12 uses a launch agent;
-// Linux writes an XDG autostart entry; Windows writes a Run entry.
+// internal/app is UI-shell agnostic, so cmd/core installs two
+// hooks at startup that relay to the Swift shell, which manages
+// the LaunchAgent (it owns the app bundle path). Without hooks
+// — tests, Agent, any non-desktop run — the setting honestly
+// reports itself unavailable instead of pretending to work.
 func (a *App) SetLoginHooks(get func() (bool, error), set func(bool) error) {
 	a.loginGet = get
 	a.loginSet = set

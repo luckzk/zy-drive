@@ -79,28 +79,28 @@ master.key 每台机器随机，同步密钥来自各设备共知的口令，见
 
 手机首页靠运行时判断：`?mobile=1` 查询参数，或
 `matchMedia('(pointer: coarse)')`。真机 webview 应报粗指针，
-因此手机包无需改 `mygo.json`、不用单独入口。桌面预览：
+因此手机包不用单独入口。桌面预览：
 `npm run dev --prefix frontend` 后打开
 `http://localhost:5173/?mobile=1`。
 
-## 三、mygo 手机构建矩阵（2026-11-26 在本 VM 上实测）
+## 三、旧壳手机构建矩阵（2026-11-26 在本 VM 上实测；旧壳路线已删除，仅留历史记录）
 
-mygo 0.10.0，PR #940（2026-10-31）合入的手机支持。
+旧壳 0.10.0，PR #940（2026-10-31）合入的手机支持。
 
 | 目标 | 本 VM（Linux） | 用户 Mac |
 | --- | --- | --- |
-| `mygo build -platform android/arm64` | 目标被识别，但报错 `no Android SDK: install Android Studio, or set ANDROID_HOME`——缺 SDK，无法构建 | 装 Android Studio（或 cmdline-tools）并设 `ANDROID_HOME` 后可构建 `.apk` / `.aab` |
-| `mygo build -platform ios/arm64` | 报错 `iOS apps build on a Mac with Xcode`——Linux 上不可能 | 需 Xcode，可出签名的 `.ipa` |
-| `mygo doctor` | android 一项 ✗（no SDK）；无设备 | SDK / Xcode 装好后 `mygo devices` 列出模拟器与真机 |
-| `mygo publish` | 未试 | 按帮助可上传到 App Store / Google Play |
+| `旧壳打包 -platform android/arm64` | 目标被识别，但报错 `no Android SDK: install Android Studio, or set ANDROID_HOME`——缺 SDK，无法构建 | 装 Android Studio（或 cmdline-tools）并设 `ANDROID_HOME` 后可构建 `.apk` / `.aab` |
+| `旧壳打包 -platform ios/arm64` | 报错 `iOS apps build on a Mac with Xcode`——Linux 上不可能 | 需 Xcode，可出签名的 `.ipa` |
+| `旧壳 doctor` | android 一项 ✗（no SDK）；无设备 | SDK / Xcode 装好后 `旧壳 devices` 列出模拟器与真机 |
+| `旧壳 publish` | 未试 | 按帮助可上传到 App Store / Google Play |
 
 **未验证（SDK 门在 Go 编译之前就拦住了）：** 同一个
 `cmd/desktop` 主入口能否直接为 android/ios 编译通过。
-`cmd/desktop/mygo.go` 里有托盘、Dock 图标、菜单等桌面逻辑
+`旧桌面入口` 里有托盘、Dock 图标、菜单等桌面逻辑
 （注释写明 Dock.SetIcon 在非 macOS 是 no-op、托盘失败只记
-日志），但在手机目标上是否被 mygo 正确降级，要在 Mac 上
+日志），但在手机目标上是否被 旧壳 正确降级，要在 Mac 上
 第一次构建时才知道；若不行，需要一个手机专用的 main
-（只组装依赖 + 跑 mygo，不建托盘/菜单）。
+（只组装依赖 + 跑 旧壳，不建托盘/菜单）。
 
 Mac 上构建命令（推上之后）：
 
@@ -108,9 +108,9 @@ Mac 上构建命令（推上之后）：
 # Android：先装 Android Studio，设 ANDROID_HOME
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 cd ~/Documents/zy-drive && git pull
-~/tools/go/bin/mygo build -platform android/arm64
+~/tools/go/bin/旧壳打包 -platform android/arm64
 # iOS：需 Xcode
-~/tools/go/bin/mygo build -platform ios/arm64
+~/tools/go/bin/旧壳打包 -platform ios/arm64
 ```
 
 本地只看首页效果不用构建手机包：
@@ -247,7 +247,7 @@ VISUAL_MOBILE_EMPTY=1 node scripts/visual-check/check-mobile.mjs  # 空态
   匹配、查看全部切换轮播↔列表、grid 菜单两动作、同步/传输/
   设置三视图及失败重试与深色切换。检查脚本桩数据新增同步
   任务 2 个、传输 3 条、设置与缓存各 1 份（均为 check-only）。
-  两个教训：mygo 绑定走线上的方法是首字母大写的
+  两个教训：RPC 绑定走线上的方法是首字母大写的
   （`DesktopService.ListSyncJobs`，不是 client.ts 里的属性名），
   桩要按线名写；`clearPreviewCache` 返回的是
   `{freedBytes, fileCount}`，不是 `PreviewCacheInfo`，清完要

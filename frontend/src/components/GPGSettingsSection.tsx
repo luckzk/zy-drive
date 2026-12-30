@@ -6,7 +6,7 @@
 // 这里不用预先给每把钥匙做任何配置。
 import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { GPGKeyInfo } from '../mygo'
+import type { GPGKeyInfo } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatTime } from '../lib/format'
 import {

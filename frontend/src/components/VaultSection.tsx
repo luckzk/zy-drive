@@ -11,7 +11,7 @@
 // 一个锁定按钮。卡片不用 data-mount-id——侧栏长按拖拽的
 // 几何测量只认挂载卡片，保险库不参与排序。
 import { useEffect, useRef, useState } from 'react'
-import type { Mount } from '../mygo'
+import type { Mount } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import type { VaultInfo } from '../lib/vault'
 import { IconLock, IconUnlock } from './icons'

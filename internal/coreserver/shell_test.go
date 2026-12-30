@@ -97,15 +97,15 @@ func TestExitStateShape(t *testing.T) {
 	}
 }
 
-// Contract: the generated TS client (frontend/src/mygo.ts) and
+// Contract: the generated TS client (frontend/src/rpc.ts) and
 // the Go DesktopService must expose the identical method set —
 // the shell bridge dispatches by name, so drift here is a
 // runtime 404 in the shell build only.
 func TestMethodSetMatchesGeneratedClient(t *testing.T) {
 	s := newTestServer(t)
-	raw, err := os.ReadFile(filepath.Join("..", "..", "frontend", "src", "mygo.ts"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "frontend", "src", "rpc.ts"))
 	if err != nil {
-		t.Fatalf("read mygo.ts: %v", err)
+		t.Fatalf("read rpc.ts: %v", err)
 	}
 	re := regexp.MustCompile(`"DesktopService\.([A-Za-z0-9]+)"`)
 	ts := map[string]bool{}
@@ -113,16 +113,16 @@ func TestMethodSetMatchesGeneratedClient(t *testing.T) {
 		ts[m[1]] = true
 	}
 	if len(ts) != len(s.methods) {
-		t.Fatalf("mygo.ts methods = %d, Go methods = %d", len(ts), len(s.methods))
+		t.Fatalf("rpc.ts methods = %d, Go methods = %d", len(ts), len(s.methods))
 	}
 	for name := range s.methods {
 		if !ts[name] {
-			t.Errorf("Go method %s missing from mygo.ts", name)
+			t.Errorf("Go method %s missing from rpc.ts", name)
 		}
 	}
 	for name := range ts {
 		if _, ok := s.methods[name]; !ok {
-			t.Errorf("mygo.ts method %s missing from Go DesktopService", name)
+			t.Errorf("rpc.ts method %s missing from Go DesktopService", name)
 		}
 	}
 }

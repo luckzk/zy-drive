@@ -11,7 +11,7 @@
 // and audio mixed (design §7.4). An empty list renders nothing
 // at all — no empty-state copy, the sections simply are not
 // there. Either section renders only when it has rows.
-import type { PlayerWatchItem } from '../mygo'
+import type { PlayerWatchItem } from '../rpc'
 import { formatClockSecs } from '../lib/format'
 import { extOf, isAudioFile } from './previewShared'
 

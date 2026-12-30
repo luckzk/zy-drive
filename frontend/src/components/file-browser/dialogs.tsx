@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { Mount, Node } from '../../mygo'
+import type { Mount, Node } from '../../rpc'
 import { nameRuleHint } from '../../lib/nameRules'
 import type { ToastAction } from '../Toasts'
 import UploadTargetDialog from '../UploadTargetDialog'

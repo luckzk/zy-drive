@@ -63,7 +63,7 @@ type ProStatus struct {
 }
 
 // LicenseManager is implemented by the private pro module's
-// license client (adapted in cmd/desktop, build tag `pro`).
+// license client (adapted in cmd/core, build tag `pro`).
 // Status must be cheap and non-blocking: ProEntitled calls
 // it on feature gates. The action methods may hit the
 // network and return the post-action status.

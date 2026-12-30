@@ -42,8 +42,8 @@ node scripts/visual-check/check.mjs
 
 ## 原理
 
-纯浏览器里没有 mygo 运行时，脚本在页面加载前注入一个测试专用的
-`window.mygo` 桩：所有 Bind 调用返回空数据（零网盘、零 Agent、零任务、
+纯浏览器里没有桌面壳桥，脚本在页面加载前注入一个测试专用的
+`window.zyBridge` 桩：所有 Bind 调用返回空数据（零网盘、零 Agent、零任务、
 零传输），只看布局不看数据。桩只活在检查脚本里，不进前端代码。
 
 Chromium 用 `scripts/visual-check/.chromium/chrome-linux64/chrome`（首次跑

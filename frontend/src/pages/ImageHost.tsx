@@ -19,7 +19,7 @@
 // save still leaves the local pick working (lib/imageHostTarget
 // owns the merge rules).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ImageHostRecord, Mount } from '../mygo'
+import type { ImageHostRecord, Mount } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import {
   imageHostDomainState,
@@ -159,7 +159,7 @@ function isImageFile(f: File): boolean {
 }
 
 // fileToBase64 reads the picked / pasted blob in the webview;
-// the backend bind takes base64 (mygo has no binary channel).
+// the backend RPC takes base64 (the bridge has no binary channel).
 function fileToBase64(f: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const r = new FileReader()

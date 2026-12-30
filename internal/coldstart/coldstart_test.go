@@ -26,7 +26,7 @@ func capture(t *testing.T) *bytes.Buffer {
 func TestDisabledByDefault(t *testing.T) {
 	buf := capture(t)
 	os.Unsetenv("ZYDRIVE_COLD_START_PROBE")
-	Start("mygo")
+	Start("swift")
 	Mark("first-rpc")
 	if buf.Len() != 0 {
 		t.Fatalf("disabled probe logged: %s", buf.String())

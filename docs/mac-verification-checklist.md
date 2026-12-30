@@ -315,7 +315,7 @@
 
 ### 改了什么（代码已核实）
 - 后端新增 `POST /api/bundles`（`internal/agentapi/server.go`，走现有 Bearer 令牌鉴权）：收 v2 分包结构的明文 JSON，先 `ValidateTaskBundle` + 任务 ID allowlist 校验，再经 executor 上的新可选接口 `BundleImporter`（`ImportBundlePlain`）导入；成功 201 + 任务名/ID/网盘数；失败 `{"error": "<人话>"}`（校验/导入失败 400，无 executor 或未实现时 503 人话）。`internal/agentrun/bundle.go` 新增 `Runner.ImportBundlePlain(bundle, raw)`：与 CLI `ImportBundle` 同样的 snapshot/rollback + `archiveBundle`（先以本地归档密钥加密成信封再存，0600）+ `RegisterJobs` + `RetryPendingCleanups`；`handleBundles` 成功后把任务写进 `Server.jobs` 内存缓存（否则 `GET /api/jobs` 看不到、`/run` 会 404，直到重启）。`internal/app/bundle.go` 从 `ExportAgentTaskBundle` 抽出 `buildAgentTaskBundle`（只构造明文包，不加密不写文件），导出行为不变；新增 `ImportBundlePlain`，安装部分抽成共享 `installBundle`。`internal/agentapi/client.go` 新增 `Client.PushBundle`。`internal/app/agents.go` 新增 `App.PushTaskBundleToAgent`（找任务 → `AgentForJob`/`agentClient` 含 Health 检查 → 构造明文包 → 推）。`internal/app/bind.go` 暴露 `DesktopService.PushTaskBundleToAgent`。`PushJobToAgent`/`TriggerAgentJob` 原样不动。`POST /api/bundles` 与 `ImportBundlePlain` 都有新测试。
-- 前端 `frontend/src/mygo.ts` 跑 `mygo generate` 重生成：`PushTaskBundleToAgent` 已生成。注意：提交版的 mygo.ts 严重过期（567 行 / 20 个接口），重生成后 1960 行 / 55 个接口，补上了自 v0.6 以来后端攒下的绑定，不只是这一个方法；tsc 0 错、构建通过。
+- 前端 `frontend/src/rpc.ts` 跑 `make generate-rpc` 重生成：`PushTaskBundleToAgent` 已生成。注意：提交版的 rpc.ts 严重过期（567 行 / 20 个接口），重生成后 1960 行 / 55 个接口，补上了自 v0.6 以来后端攒下的绑定，不只是这一个方法；tsc 0 错、构建通过。
 - 前端 `frontend/src/api/client.ts`：加 `api.pushTaskBundleToAgent(jobID)`；`friendlyError` 新增 `extractAgentError`：把 `agentapi: POST /api/bundles: status 400: {"error":"..."}` 里的内层 error 剥出来只显示人话，401 的 `{"error":"unauthorized"}` 单独给提示（核对 API Token 与服务器 `ZY_DRIVE_AGENT_TOKEN`），不再误报成“云端授权过期”。
 - 前端 `frontend/src/components/icons.tsx`：新增 `IconPushToAgent`（flat-color-icons 的 `export`，橙色箭头出框，“推出去”语义）。
 - 前端 `frontend/src/pages/SyncJobs.tsx`：任务卡片“导出到 Agent”旁加图标按钮（`icon-btn` + `IconPushToAgent`，title/aria-label 均为“推送到 Agent”，busy 时禁用防重复点）；成功走右上角 Toast，失败在卡片操作行下方就近显示 error-box；`runOn=local` 或含本地文件夹的任务按钮置灰、title 说清原因；约 971 行过期文案（“推送只传任务配置，不传凭证”）改成一键推送传配置+凭证的准确说法，“导出到 Agent”标注为备用手动路径。
@@ -342,7 +342,7 @@
 
 ### 改了什么（代码已核实）
 - 后端 `internal/sync/plan.go`：`Plan` 新增 `SameCount`（两边完全相同的文件数，只计数、不成行——可执行计划保持精简）；`PlanItem` 新增 `DstSize`/`DstModTime`（目标端已有文件时的大小与修改时间，仅更新行有值；上传行没有，双向行不带——双向比的是基线不是实时目标）。`BuildPlan`（单向复制/镜像）统计 SameCount、更新行带目标端数值；`internal/sync/conflict.go` 的双向合并里两边都未改的路径同样计入 SameCount。新增测试 `TestBuildPlanSameCountAndDstFields`、`TestBidirectionalPlanSameCount`；`go test ./...` 25 包全绿。
-- 前端 `frontend/src/mygo.ts` 跑 `mygo generate` 重生成（1960 → 1978 行，只多了新字段，无其他 churn）：`Plan.sameCount`、`PlanItem.dstSize?`、`PlanItem.dstModTime?` 已生成。
+- 前端 `frontend/src/rpc.ts` 跑 `make generate-rpc` 重生成（1960 → 1978 行，只多了新字段，无其他 churn）：`Plan.sameCount`、`PlanItem.dstSize?`、`PlanItem.dstModTime?` 已生成。
 - 前端 `frontend/src/pages/SyncJobs.tsx`：删掉 v0.27.0 的两栏树预览（`PlanColumn`/`PlanTreeDirRow`/`PlanItemRow` + `frontend/src/lib/planTree.ts` 整个文件已删），换成统一三栏网格 `PlanGrid`：左文件 | 中间动作 | 右文件，一行一个文件对。左格：源文件名 + 源大小（悬停看完整源路径）；中间格：彩色图标 + 文字动作（新增 → 目标绿、更新 → 目标、删除目标文件红、冲突琥珀、相同不处理灰，永不纯图标）+ 下方一行原因；右格：目标文件名 + 目标大小/时间（更新行有值时显示，上传行显示“目标端没有”，删除行显示目标大小，冲突行显示“见上方冲突详情”）。目标路径 = 目标栏 label + 相对路径拼出（文件对文件时 label 本身已是目标文件，不再重复拼；唯一显示层面的边界：目标文件夹恰好与源文件名同名时会少一层）。
 - 每行原因 `reasonFor`：后端 note 映射成人话（"only on source" → 目标端没有此文件；"size differs" → 大小不同；"modification time differs" → 大小相同，修改时间不同；"checksum differs" → 校验值不同；删除 → 目标端多余的文件；双向的 "source: "/"target: " 前缀先剥掉再映射；已是中文的 note（冲突行）原样通过；未知英文一律按动作给通用原因，永不原文上屏。
 - 顶部 chips（带真实计数，可点筛选）：全部 n · 新增 n · 更新 n · 删除 n · 冲突 n · 相同 n · 已排除 n。新增/更新/删除/冲突点一下过滤网格，再点一下（或点全部）恢复；相同与已排除没有逐行数据——相同点一下显示说明行（“N 个文件两边完全相同，不处理，未逐行列出”），默认显示“已隐藏 N 个相同项”+ 显示按钮；已排除点一下显示说明行。筛选在新预览到达时自动回到全部；冲突多选时不重置（items 数组不变）。
@@ -553,7 +553,7 @@
 - [ ] `go test ./internal/storage/...` 全过；新增复现测试先失败（失败信息与用户日志逐字一致）再修后通过；`make lint` 0 issues、`tsc -b` 0 错误、构建通过
 - [ ] 189：4 个新测试全过 + 回退对照（改回旧代码 4 个测试全挂，证明真能抓住 bug）
 - [ ] 挂载编辑：`TestUpdateMountMeta` / `TestUpdateMountCredentialsEmptyKeepsStored` / `TestCredentialsEmpty`（14 子用例）全过；改名后凭证仍是旧值、重启后仍在、会话失效时空凭证编辑失败且名字与凭证原样不动
-- [ ] `mygo generate` 重跑：`frontend/src/mygo.ts` 与生成结果逐字节一致（含 `updateMountMeta` 与 `PlayerClearPlaylist`），无漂移
+- [ ] `make generate-rpc` 重跑：`frontend/src/rpc.ts` 与生成结果逐字节一致（含 `updateMountMeta` 与 `PlayerClearPlaylist`），无漂移
 
 ## v0.66.0 天翼云盘 Phase 6 探针 + 三件小事 + 搜索/回收站定案
 
@@ -620,7 +620,7 @@
 **[VM 已验]**
 - [ ] `make lint` 0 issues、`tsc -b` 0 错误、构建通过、`go test ./...` 27 个包全过
 - [ ] 驱动 15 个家庭云测试全过（家庭 id 发现、根/容量/上传走家庭端点、转存 COPY 任务 copyType:"2"、冲突 dealWay、刷新后仍用家庭密钥签名）；App 层 2 个测试全过（建挂载字段正确、重复添加被拒、无空间不保存挂载）；前端菜单 3 个测试全过
-- [ ] `mygo generate` 两次运行，第二次 "up to date"，生成结果幂等
+- [ ] `make generate-rpc` 两次运行，第二次 "up to date"，生成结果幂等
 
 ## v0.68.0 未做功能盘点五项 + 矩阵文档修
 
@@ -891,7 +891,7 @@
 - [ ] 同步任务子菜单：运行中进度%/阶段+暂停全部；空闲点任务立即运行；传输队列计数与展开
 - [ ] 快速打开：搜索直达 ⌘K 面板、画廊、最近文件、分享管理、设置、检查更新通知、日志文件夹；退出确认流程不变
 - [ ] 图床页记住的盘/文件夹升级后不丢（localStorage 迁移到核心设置），菜单直传与图床页目标一致
-- [ ] mygo 回滚路线 tray 静态快捷项（搜索/画廊/最近/分享/图床记录/设置）可达；状态区与剪贴板上传 mygo 无（已知降级）
+- [ ] 菜单栏 tray 快捷项（搜索/画廊/最近/分享/图床记录/设置）可达；状态区与剪贴板上传在 Swift 壳可用（旧壳回滚路线已删除）
 
 ### v0.73.35 菜单栏审计修复 + 画廊缩略图清晰度
 

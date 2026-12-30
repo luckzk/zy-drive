@@ -12,7 +12,7 @@
 // the player binds directly; a failed call toasts the backend's
 // own reason, never a fake state.
 import { useCallback } from 'react'
-import type { PlayerState } from '../mygo'
+import type { PlayerState } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatClockSecs } from '../lib/format'
 import {

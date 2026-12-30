@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { AddMountInput, DrimeWorkspace, Mount, ProxyEntry } from '../../mygo'
+import type { AddMountInput, DrimeWorkspace, Mount, ProxyEntry } from '../../rpc'
 import type { ProviderKind } from '../../lib/sharepoint'
 import type { WizardStep } from './providers'
 import SearchableSelect from '../SearchableSelect'

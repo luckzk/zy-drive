@@ -14,7 +14,7 @@
 import { useEffect, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { api } from '../api/client'
-import type { PlayerState, PlaylistItem } from '../mygo'
+import type { PlayerState, PlaylistItem } from '../rpc'
 
 /** DEFAULT_ACCENT is the fallback when PlayerState.accent is empty: the app's real brand green, not an invented per-track colour. */
 export const DEFAULT_ACCENT = '#56e16c'

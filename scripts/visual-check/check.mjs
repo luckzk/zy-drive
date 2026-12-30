@@ -5,8 +5,8 @@
 // 默认截图输出到 scripts/visual-check/shots/（已 gitignore，不推送）。
 //
 // 做法：静态服务跑 frontend/dist（生产构建产物），headless Chromium
-// 1280×800 打开（mygo 窗口尺寸）。因为纯浏览器里没有 mygo 运行时，
-// 脚本在页面加载前注入一个测试专用的 window.mygo 桩：所有 Bind 调用
+// 1280×800 打开（桌面窗口尺寸）。因为纯浏览器里没有桌面壳桥，
+// 脚本在页面加载前注入一个测试专用的 window.zyBridge 桩：所有 Bind 调用
 // 返回空数据（零网盘、零 Agent、零任务、零传输），只为看布局，不看
 // 数据——桩只活在检查脚本里，不进前端代码。另截一张不注桩的图，
 // 确认 Bind 失败时的人话错误态也能正常渲染。
@@ -28,7 +28,7 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/jav
 // .mjs 必须给 text/javascript：PDF.js worker 是 module worker，
 // 浏览器拒绝非 JS MIME 的 worker 脚本（v0.14.0：没这一项时 PDF
 // overlay 永远渲染不出 canvas）。Go 自身的 mime 表本来就有
-// .mjs → text/javascript，真机 mygo 资产服务不受影响。
+// .mjs → text/javascript，真机壳内资产服务不受影响。
 
 // 测试桩：Bind 返回空数据，让 App 走零网盘空态。只看布局不看数据。
 // VISUAL_MOUNTS=1 时注入三条假网盘（仅检查脚本里有，不进前端代码），
@@ -211,7 +211,7 @@ const STUB = `(() => {
   const __mockMountEnabled = {}
   const __mockMountPending = {}
   const listeners = {}
-  window.mygo = {
+  window.zyBridge = {
     locale: 'zh-CN', dir: 'ltr',
     on: (name, fn) => { (listeners[name] ??= []).push(fn); return () => { listeners[name] = (listeners[name] ?? []).filter((f) => f !== fn) } },
     once: (name, fn) => { const wrap = (p) => { fn(p); listeners[name] = (listeners[name] ?? []).filter((f) => f !== wrap) }; (listeners[name] ??= []).push(wrap); return () => {} },
@@ -501,7 +501,7 @@ const STUB = `(() => {
       // 直接返回一条已选路径——断言只认“点了按钮 → 弹出目标框”。
       if (method === 'DesktopService.PickFiles') return ['/Users/zy/照片/test.jpg']
       // Open-at-login deliberately throws here: in the dev shell /
-      // non-packaged runs mygo cannot manage login items, and the
+      // non-packaged runs the shell cannot manage login items, and the
       // Settings page must show its honest "暂不支持" note. The text
       // mirrors the backend's own error (internal/app/settings.go).
       if (method === 'DesktopService.GetOpenAtLogin') throw new Error('app: 开机启动在当前运行方式下不可用（需要打包后的桌面应用）')
@@ -509,11 +509,11 @@ const STUB = `(() => {
       if (method in empty) return empty[method]
       throw new Error('stub: unimplemented ' + method)
     },
-    callWith: async (method, args) => window.mygo.call(method, ...(args ?? [])),
+    callWith: async (method, args) => window.zyBridge.call(method, ...(args ?? [])),
   }
-  // 测试用：模拟一次 mygo 文件拖放（FileBrowser 用 onFileDrop 接）。
-  window.__fireFileDrop = (paths, x = 700, y = 400) => { (listeners['mygo:file-drop'] ?? []).forEach((fn) => fn({ paths, x, y })) }
-  // v0.19.0 测试用：模拟 Go 侧发出的退出请求（mygo 事件
+  // 测试用：模拟一次壳文件拖放（FileBrowser 用 onFileDrop 接）。
+  window.__fireFileDrop = (paths, x = 700, y = 400) => { (listeners['zydrive:file-drop'] ?? []).forEach((fn) => fn({ paths, x, y })) }
+  // v0.19.0 测试用：模拟 Go 侧发出的退出请求（壳事件
   // "zydrive:exit-request"），演练退出 dirty 对话框；配合
   // window.__stubExitState（未上传数）与 window.__stubFlushResult
   // （刷盘结果）使用。

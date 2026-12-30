@@ -19,12 +19,9 @@
 # 变，更新后 TCC 权限/扩展注册/domain 关联可能要重走，这是已知
 # 取舍，不要把本流水线产物说成自签正式包。
 #
-# 与 scripts/package-macos.sh 的关系（阶段 3 起统一）：组装/签名/
-# 打 zip 全走该脚本（swiftc 直编 appex、Swift 壳默认、--shell=mygo
-# 切回、版本同包校验），CI 只负责前端/图标生成与 Release 上传。
-# 手动触发可选 shell=mygo 回滚试打包；tag 触发默认 swift
-# （2026-12-23 编译机 macOS 14 验证过，v0.73.8 首发；使用机
-# macOS 26 干净安装待用户验证，docs/swift-shell-plan.md §11）。
+# 与 scripts/package-macos.sh 的关系：组装/签名/打 zip 全走该
+# 脚本（swiftc 直编 appex、Swift 壳 + Go 核心、版本同包校验），
+# CI 只负责前端/图标生成与 Release 上传。
 name: Release macOS
 
 "on":
@@ -37,12 +34,6 @@ name: Release macOS
         description: "版本号（留空读 VERSION 文件；填了必须与 VERSION 一致）"
         required: false
         type: string
-      shell:
-        description: "桌面壳 swift|mygo（默认 swift，v0.73.8 起；mygo 为回滚）"
-        required: false
-        type: choice
-        options: [swift, mygo]
-        default: swift
 
 permissions:
   contents: write
@@ -89,6 +80,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      # 生成的 RPC 客户端必须与 DesktopService 同步，过期就停
+      # （本地修法：make generate-rpc 后同批提交）。
+      - name: 校验生成客户端（rpc.ts 不过期）
+        run: go run ./cmd/genrpc -check
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -163,17 +159,13 @@ jobs:
           echo "resources/tray-icon.png: ${tray_w}x${tray_h}"
           [ "$tray_w" = "144" ] && [ "$tray_h" = "102" ] || { echo "tray-icon.png 应为 144x102（云比例）"; exit 1; }
 
-      # mygo CLI 版本与 go.mod 里 github.com/egoist/mygo 及
-      # 组装/签名/打 zip 统一走 scripts/package-macos.sh（阶段 3：
-      # 默认 Swift 壳、--shell=mygo 切回；swiftc 直编 appex、分层
-      # 签名、版本同包校验都在脚本里，本地与 CI 同一条路线）。
-      # tag 触发无 inputs，shell 取 swift（v0.73.8 首发）；
-      # 手动触发可选 mygo 回滚试打包。
+      # 组装/签名/打 zip 统一走 scripts/package-macos.sh
+      # （Swift 壳 + Go 核心；swiftc 直编 appex、分层签名、版本
+      # 同包校验都在脚本里，本地与 CI 同一条路线）。
       - name: 打包 ZyDrive.app（package-macos.sh，ad-hoc）
         id: zip
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          SHELL_KIND: ${{ inputs.shell || 'swift' }}
           # macOS 26 图标 Assets.car 必须编入（actool 26+），缺了
           # 打包脚本直接停，不发带系统浅绿底板的包。
           REQUIRE_ASSETS_CAR: "1"
@@ -186,12 +178,8 @@ jobs:
           sudo xcode-select -s "$XCODE26"
           xcodebuild -version
           xcrun actool --version
-          if [ "$SHELL_KIND" = "mygo" ]; then
-            go install github.com/egoist/mygo/cmd/mygo@v0.10.0
-            export PATH="$HOME/go/bin:$PATH"
-          fi
           set +e
-          bash scripts/package-macos.sh --adhoc --skip-frontend --shell="$SHELL_KIND" > package.log 2>&1
+          bash scripts/package-macos.sh --adhoc --skip-frontend > package.log 2>&1
           rc=$?
           set -e
           tail -60 package.log
@@ -255,7 +243,7 @@ jobs:
           set -euo pipefail
           NOTES="ZyDrive $VERSION macOS 版（Apple Silicon / arm64，macOS 14+）。
 
-          本版桌面换 Swift 壳首发（原生窗口/托盘/菜单 + Go 核心子进程，替代 mygo 壳；配置与数据格式不变）。如遇壳相关问题可回滚：装回上一版 v0.73.7 的 zip 覆盖即可（配置不用动），或源码打包时 bash scripts/package-macos.sh --shell=mygo。
+          桌面为 Swift 壳（原生窗口/托盘/菜单）+ Go 核心子进程；配置与数据格式不变。如遇问题可回滚：装回上一版的 zip 覆盖即可（配置不用动）。
 
           签名口径：ad-hoc 签名、无苹果公证（不开 Apple Developer Program）。首次打开会被 Gatekeeper 拦，按 docs/macos-install.md 放行一次即可（系统设置「仍要打开」或安装脚本去隔离标记）。ad-hoc 无稳定签名身份，更新覆盖后 File Provider 开关/domain 关联可能要重走一遍。
 

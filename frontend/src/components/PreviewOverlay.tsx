@@ -17,7 +17,7 @@
 // no self-built Office renderer, no sync/transfer panels inside
 // the overlay (the transfer capsule stays as-is).
 import { useEffect, useRef, useState } from 'react'
-import type { Mount, Node } from '../mygo'
+import type { Mount, Node } from '../rpc'
 import { api, friendlyError, isMpvMissingError } from '../api/client'
 import { Skeleton, useClosing } from './motion'
 import {

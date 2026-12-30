@@ -15,7 +15,7 @@
 // cloud files are never touched.
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import type { AgentStatus, Cloud189Family, Mount, MountQuota, MountSummary } from '../mygo'
+import type { AgentStatus, Cloud189Family, Mount, MountQuota, MountSummary } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'

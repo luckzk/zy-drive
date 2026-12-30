@@ -2,7 +2,7 @@
 /build/
 /dist/
 zy-drive
-zy-drive-desktop
+zydrive-core
 zy-drive-agent
 zy-drive
 
@@ -51,7 +51,5 @@ Thumbs.db
 # 本地编出的二进制，不进仓库
 /agent
 
-# 本地构建产物不进仓库
-/desktop
 /release/
 *.muse-github-snapshot-sync.json

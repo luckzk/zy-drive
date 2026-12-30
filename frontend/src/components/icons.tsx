@@ -63,7 +63,7 @@ import gridIcon from '@iconify-icons/flat-color-icons/grid'
 import plusIcon from '@iconify-icons/flat-color-icons/plus'
 import upIcon from '@iconify-icons/flat-color-icons/up'
 import rightIcon from '@iconify-icons/flat-color-icons/right'
-import type { ProviderKind } from '../mygo'
+import type { ProviderKind } from '../rpc'
 
 // ---------------------------------------------------------------- UI icons
 // flat-color-icons, 48×48 colourful glyphs, sized by the caller.

@@ -10,7 +10,7 @@
 // #56E16C），动效复用 .dialog（基础曲线 500ms 入场、300ms 关闭），
 // 只动 transform/opacity。字重 400。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Mount, Node } from '../mygo'
+import type { Mount, Node } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { Skeleton, useClosing } from './motion'
 import { FileTypeIcon } from './icons'

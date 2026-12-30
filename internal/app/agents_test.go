@@ -18,7 +18,7 @@ import (
 
 // TestAddAgentDefaultsZeroTimes: the 2026-12-01 bug — the Settings
 // "add Agent" form built a new Agent with createdAt/updatedAt as
-// empty strings, and the mygo JSON binding refuses "" for time.Time,
+// empty strings, and JSON decoding refuses "" for time.Time,
 // so saving died before reaching the DB. The frontend now sends
 // ISO timestamps, and AddAgent also defaults zero times itself, so
 // no caller can store a year-1 timestamp again.

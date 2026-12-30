@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SyncJobs 胶囊/meta 展示组件（自 SyncJobs.tsx 机械拆分，行为不变）。
-import type { JobProgress, Mount, SyncJob } from '../../mygo'
+import type { JobProgress, Mount, SyncJob } from '../../rpc'
 import { BrandLogo } from '../../components/icons'
 import { lastRunLabel, lastRunTone, jobSideDisplay, isRootTarget, scheduleLabel } from './utils'
 import type { MetaTone, JobSideDisplay } from './utils'

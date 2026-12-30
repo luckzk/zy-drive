@@ -91,7 +91,7 @@ func TestRPCListMountsAndAuth(t *testing.T) {
 }
 
 // Method errors surface as 200 {"error": ...} so the bridge can
-// rethrow them as CallError (mygo bind semantics).
+// rethrow them as CallError (the RPC error semantics).
 func TestRPCMethodErrorShape(t *testing.T) {
 	s := newTestServer(t)
 	// GetLastActiveMount on a fresh DB: either a value or an

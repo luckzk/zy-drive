@@ -4,7 +4,7 @@
 // count, pops open on click, and shows an unread dot when a transfer
 // finished while it was closed. Inside: two tabs, 传输队列 / 已完成.
 import { useEffect, useRef, useState } from 'react'
-import type { Mount, Transfer, TransferStats } from '../mygo'
+import type { Mount, Transfer, TransferStats } from '../rpc'
 import { api, friendlyError, friendlyErrorOrNull } from '../api/client'
 import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib/format'
 import { staggerStyle, useClosing } from './motion'

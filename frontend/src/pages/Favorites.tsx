@@ -10,7 +10,7 @@
 // "所在位置" in the actions column jumps to its directory
 // instead. The "打开" button does the same as clicking the row.
 import { useEffect, useMemo, useState } from 'react'
-import type { FavoriteItem, Mount } from '../mygo'
+import type { FavoriteItem, Mount } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatTime } from '../lib/format'
 import { parentDirOf, type LocateTarget } from '../lib/locate'

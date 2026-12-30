@@ -2,7 +2,7 @@
 // ZyDriveShell — Swift shell (docs/swift-shell-plan.md stages
 // 0-2). NSWindow + WKWebView + tray + full menus, launching and
 // supervising the Go core (zydrive-core) as a child process and
-// injecting an origin-gated globalThis.mygo-compatible bridge
+// injecting an origin-gated globalThis.zyBridge bridge
 // (core loopback origin only; main-frame navigation off that
 // origin goes to the system browser) so the existing
 // frontend runs unchanged: RPC over fetch, events over
@@ -23,7 +23,7 @@ func shellLog(_ msg: String) {
 }
 
 // Cold-start probe (plan stage 3): same [cold-start] line
-// shape and desktop.log landing as the mygo shell, opt-in via
+// shape and desktop.log landing as the core, opt-in via
 // ZYDRIVE_COLD_START_PROBE=1. t0 is shell launch; it is passed
 // to the core so core-side stages share this t0.
 let coldStartT0 = Date()
@@ -392,7 +392,7 @@ final class ShellWebView: WKWebView {
             ]
             if let json = try? JSONSerialization.data(withJSONObject: payload),
                let text = String(data: json, encoding: .utf8) {
-                evaluateJavaScript("window.__zyDispatch && window.__zyDispatch('mygo:file-drop', \(text))")
+                evaluateJavaScript("window.__zyDispatch && window.__zyDispatch('zydrive:file-drop', \(text))")
                 shellLog("file-drop \(urls.count) path(s)")
                 return true
             }
@@ -401,7 +401,7 @@ final class ShellWebView: WKWebView {
     }
 }
 
-// MARK: - Bridge JS (globalThis.mygo, mygo-runtime compatible)
+// MARK: - Bridge JS (globalThis.zyBridge, the shell bridge)
 
 // Parse the core's "host:port" ready address (ln.Addr().String()
 // core-side: normally 127.0.0.1:18765, a random loopback port
@@ -430,7 +430,7 @@ func isLoopbackHost(_ host: String?) -> Bool {
 // page before binding the token: WKUserScript runs on every
 // main-frame document, so if any other page ever lands in
 // this WebView (a stray link, a redirect) it must not find
-// globalThis.mygo or the token. The navigation delegate is
+// globalThis.zyBridge or the token. The navigation delegate is
 // the first wall; this check is the second, and it fails
 // closed on any mismatch.
 func bridgeJS(token: String, coreHost: String, corePort: Int) -> String {
@@ -445,9 +445,10 @@ func bridgeJS(token: String, coreHost: String, corePort: Int) -> String {
         (listeners[name]||[]).slice().forEach(fn=>{ try{ fn(payload); }catch(e){ console.error(e); } });
       }
       window.__zyDispatch = dispatch;
-      async function callWith(method, args){
+      async function callWith(method, args, options){
         const resp = await fetch('/api/rpc', {method:'POST',
           headers:{'Content-Type':'application/json','Authorization':'Bearer '+TOKEN},
+          signal: options && options.signal ? options.signal : undefined,
           body: JSON.stringify({method: method, args: args||[]})});
         const out = await resp.json().catch(()=>null);
         if(!resp.ok){ const e=new Error((out && out.error) || ('core rpc '+resp.status)); e.name='CallError'; throw e; }
@@ -518,7 +519,7 @@ func bridgeJS(token: String, coreHost: String, corePort: Int) -> String {
           }});
         }
       } catch(e){ console.log('[bridge] clipboard shim skipped', e); }
-      globalThis.mygo = {
+      globalThis.zyBridge = {
         call: function(method){ return callWith(method, Array.prototype.slice.call(arguments,1)); },
         callWith: callWith,
         on: on,
@@ -542,7 +543,7 @@ func bridgeJS(token: String, coreHost: String, corePort: Int) -> String {
           setTitle: async function(t){ shellMsg('title', {title: t}); }
         }
       };
-      console.log('[bridge] globalThis.mygo installed');
+      console.log('[bridge] globalThis.zyBridge installed');
     })();
     """
 }
@@ -935,7 +936,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 shellLog("loading \(url)")
                 self.pageLoaded = false
                 self.pageReadyForRoutes = false
-                self.webView.load(URLRequest(url: url))
+                // 固定端口 origin 下 WKWebView 会启发式缓存旧
+                // index.html，更新后页面还跑旧版前端（2026-12-30
+                // 实测后端/壳 0.73.54、前端停在 0.73.47）。入口
+                // 文档每次绕过本地缓存取新，带哈希的 assets
+                // 仍走缓存；服务端也给了 no-store 双保险。
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                self.webView.load(req)
                 self.coreReadyOnce = true
                 self.pollMenuStatusForDot()
             }
@@ -1082,7 +1090,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let v = shellVersion()
         let alert = NSAlert()
         alert.messageText = "ZyDrive\(v.isEmpty ? "" : " \(v)")"
-        alert.informativeText = "\(shellKind) + Go 核心构建（去 mygo 路线）\n挂载后台与同步引擎与桌面版一致。"
+        alert.informativeText = "\(shellKind) + Go 核心构建\n挂载后台与同步引擎与桌面版一致。"
         alert.addButton(withTitle: "好")
         alert.runModal()
     }
@@ -1138,7 +1146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             // navigation actually starts).
             self.pageLoaded = false
             self.pageReadyForRoutes = false
-            self.webView.reload()
+            // reloadFromOrigin 绕过本地缓存：普通 reload 可能
+            // 继续用缓存的旧 index.html（同上，更新后前端
+            // 版本停在旧版）。
+            self.webView.reloadFromOrigin()
         }
     }
     @objc func zoomIn() { webView.pageZoom = min(webView.pageZoom * 1.1, 3) }
@@ -3525,10 +3536,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         coldStartMark("page-loaded")
         shellLog("page loaded: \(webView.url?.absoluteString ?? "?") title=\(webView.title ?? "")")
         let probe = """
-          const out = {isMyGo: typeof globalThis.mygo !== 'undefined',
+          const out = {hasBridge: typeof globalThis.zyBridge !== 'undefined',
                        shell: window.__zyShell || null};
           for (const m of ['DesktopService.ListMounts','DesktopService.AgentStatus','DesktopService.ListSyncJobs','DesktopService.GetVersions']) {
-            try { const r = await globalThis.mygo.callWith(m, []);
+            try { const r = await globalThis.zyBridge.callWith(m, []);
                   out[m] = Array.isArray(r) ? 'array:'+r.length : JSON.stringify(r).slice(0,120); }
             catch(e){ out[m] = 'ERR '+e.message; }
           }

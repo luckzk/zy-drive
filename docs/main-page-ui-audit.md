@@ -2,7 +2,7 @@
 
 > 分析专用，不改代码。审计方法：逐行读了当前实现（`frontend/src/App.tsx`、`components/Sidebar.tsx`、`FileBrowser.tsx`、`FileTable.tsx`、`FileGrid.tsx`、`Inspector.tsx`、`InspectorInfo.tsx`、`TransferDock.tsx`、`CommandPalette.tsx`、`Toasts.tsx`、`tokens.css`）并逐项对照 Demo v8（`~/workspace/ts-spaces/duo-wang-pan-guan-jia-zhuo-mian-ban-ui-demo/index.html`）。对照物：macOS Finder、Google Drive、Dropbox、Air Explorer；凡标注“未核实”的是没有在真机或源码里验证过的。
 >
-> 努力度：S = CSS/文案级；M = 组件改造；L = 行为 + 后端（或需 mygo 能力）。
+> 努力度：S = CSS/文案级；M = 组件改造；L = 行为 + 后端（或需 旧壳 能力）。
 > 约定：字重全站 400、不用 emoji、品牌绿只做强调，审计不推翻这些已定规则；凡与用户已拍板事项冲突的改法列在文末“已否决”里，不混进建议。
 
 ---
@@ -15,7 +15,7 @@
 |---|---|---|---|
 | 1.1 | 占位文案与实际能力不符。`App.tsx` 的 `searchPlaceholder` 是“搜索全部网盘… (Ctrl+K)”，但 `CommandPalette.tsx:29-38` 只调 `api.search(activeMount.id, q)`——只搜当前网盘。用户点进来搜别的盘会以为搜过了、其实没搜。 | 二选一：S——把占位文案改成“在当前网盘搜索… (Ctrl+K)”（诚实，零成本）；L——真做跨网盘搜索（后端新接口或对每个网盘各调一次再合并，见 §11.5）。 | S 或 L |
 | 1.2 | 搜索框没有放大镜图标、没有 ⌘K 提示芯片。`App.tsx:198-205` 是一个 `readOnly` 的裸 input。Demo v8 的 searchbox 带放大镜图标。 | S：在 input 左侧放一个内联放大镜 SVG，右侧放一个 `⌘K` 小芯片（`kbd` 样式，`var(--card)` 底 + 边框）。 | S |
-| 1.3 | 主页面没有任何“上传”入口。上传目前只有拖拽（`FileBrowser.tsx` 的 drop zone + 空文件夹文案“把文件拖进来上传”）。非空文件夹里，用鼠标的用户找不到上传。Demo v8 的 toolbar 和 actions 行都有“上传文件”按钮。 | L：在 crumbs 行加“上传文件”按钮；但前端没有任何文件选择器（全仓 grep 无 `pickFile`/`showOpenFilePicker`），需要 mygo 暴露选文件能力或后端接一个选择器，确认 mygo 是否支持后再排。过渡期不做假按钮。 | L |
+| 1.3 | 主页面没有任何“上传”入口。上传目前只有拖拽（`FileBrowser.tsx` 的 drop zone + 空文件夹文案“把文件拖进来上传”）。非空文件夹里，用鼠标的用户找不到上传。Demo v8 的 toolbar 和 actions 行都有“上传文件”按钮。 | L：在 crumbs 行加“上传文件”按钮；但前端没有任何文件选择器（全仓 grep 无 `pickFile`/`showOpenFilePicker`），需要 旧壳 暴露选文件能力或后端接一个选择器，确认 旧壳 是否支持后再排。过渡期不做假按钮。 | L |
 | 1.4 | 顶栏右侧是空白（搜索框 `flex: 1` 撑满）。不算问题，留白是对的；不要为了填满加东西。 | 不改。 | — |
 
 ## 2. 左导航（文件浏览 / 同步任务 / 设置）
@@ -158,7 +158,7 @@
 
 ## 优先 Top 5（建议用户点单）
 
-1. **主区加“新建文件夹”+ 排期“上传文件”**（§4.1 + §1.3）——主页面最大的功能缺口：现在不靠拖拽就传不上去、也建不了文件夹。新建文件夹 M（`api.mkdir` 现成）；上传文件 L（需 mygo 文件选择器，先确认能力）。
+1. **主区加“新建文件夹”+ 排期“上传文件”**（§4.1 + §1.3）——主页面最大的功能缺口：现在不靠拖拽就传不上去、也建不了文件夹。新建文件夹 M（`api.mkdir` 现成）；上传文件 L（需 原生文件选择器，先确认能力）。
 2. **列表排序 + 全选**（§5.1 + §5.2）——每个文件管理器都有的基础操作，现在表头点不动、也全选不了。M。
 3. **Inspector 加操作按钮**（§8.1）——打开 / 下载 / 复制到…；详情页现在只能看不能动。M。
 4. **批量栏上移到表格上方 + 补“移动到…”**（§7.1 + §7.2）——栏现在藏在长列表底下，移动还只能走右键。M + S。

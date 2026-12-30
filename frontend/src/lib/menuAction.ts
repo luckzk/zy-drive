@@ -14,7 +14,7 @@ export interface MenuActionPayload {
   jobId?: string
 }
 
-// parseMenuAction accepts the mygo event payload and the DOM
+// parseMenuAction accepts the shell event payload and the DOM
 // CustomEvent detail alike. A JSON string is tolerated (some
 // bridges stringify), everything else must already be an object
 // with a non-empty string action. mountId/jobId survive only as

@@ -48,7 +48,7 @@ pro vX.Y.Z）。
 
 - 后端 Go 文件首行：`// SPDX-License-Identifier: MPL-2.0`
 - `frontend/` 下的 TS / TSX / JS 文件首行：`// SPDX-License-Identifier: MIT`
-- 生成文件不用加（例如 `frontend/src/mygo.ts` 由 `mygo generate` 生成）；
+- 生成文件不用加（例如 `frontend/src/rpc.ts` 由 `make generate-rpc` 生成）；
   JSON、CSS、二进制与图片不用加。
 
 ## 开发流程

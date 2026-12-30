@@ -10,7 +10,7 @@
 // parent — sorting state lives in FileBrowser so the grid view
 // shares the same order; this component only renders the headers
 // and reports header clicks back.
-import type { Node } from '../mygo'
+import type { Node } from '../rpc'
 import { formatSize, formatTime } from '../lib/format'
 import { storageClassBadge, storageClassLabel } from '../lib/storageClass'
 import { useListKeyboard } from '../lib/useListKeyboard'

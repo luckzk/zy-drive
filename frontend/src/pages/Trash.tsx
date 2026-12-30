@@ -21,7 +21,7 @@
 // reports the human error "这个 OneDrive 账号不支持查看回收站",
 // shown in the inline error box.
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { Mount, TrashItem } from '../mygo'
+import type { Mount, TrashItem } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatSize, formatTime } from '../lib/format'
 import { mountStillBuilding, seedMountFetchError } from '../lib/mountList'

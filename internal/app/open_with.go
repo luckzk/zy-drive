@@ -20,8 +20,8 @@ import (
 // The app list comes from macOS LaunchServices, which only the
 // Swift shell can query (NSWorkspace.urlsForApplications(toOpen:))
 // — the core asks through the shell broker hook, the same channel
-// as the File Provider domain operations. Without the shell (mygo
-// rollback, dev server, Windows/Linux) the list degrades to a
+// as the File Provider domain operations. Without the shell
+// (bare core, Windows/Linux) the list degrades to a
 // single "默认应用" entry that opens with the OS default: honest
 // and still walkable from the front end, never a dead menu.
 

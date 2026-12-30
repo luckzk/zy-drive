@@ -25,7 +25,7 @@ import (
 // human reason (Failed), and copy transfers still running in the
 // queue (Transfers — cross-cloud moves only; the worker deletes
 // each source file after its own copy succeeds, see
-// Transfer.DeleteSource). mygo.Bind allows at most one value plus
+// Transfer.DeleteSource). The RPC layer allows at most one value plus
 // an error, so all three travel together.
 type FileOpResult struct {
 	Done      []string           `json:"done"`
@@ -165,7 +165,7 @@ func (a *App) RenameNode(ctx context.Context, mountID, srcRef, newName string) (
 		dst = parent + "/" + newName
 	}
 	if err := p.Rename(ctx, srcRef, dst); err != nil {
-		// Human sentence to the frontend (mygo Bind error);
+		// Human sentence to the frontend (RPC error);
 		// raw error stays in the backend log.
 		log.Printf("rename: mount=%s src=%s dst=%s: %v", mountID, logRef(mountID, srcRef), logRef(mountID, dst), err)
 		return "", fmt.Errorf("app: %s", humanCloudError("重命名", providerKindOf(a, mountID), err))

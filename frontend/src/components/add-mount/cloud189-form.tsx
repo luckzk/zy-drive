@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { ProxyEntry } from '../../mygo'
+import type { ProxyEntry } from '../../rpc'
 import type { ProviderKind } from '../../lib/sharepoint'
 import type { WizardStep } from './providers'
 import Segmented from '../Segmented'

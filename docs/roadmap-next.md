@@ -29,14 +29,14 @@
 
 - **驱动**：S3/R2、Dropbox、Google Drive、OneDrive、Drime、Box、pCloud、MEGA、天翼云盘、本地文件夹十家全部原生真实现（官方 API，无 rclone；MEGA 走 go-mega 客户端库（已加进 go.mod，pin c6acd6a，与 Alist/rclone 同一 commit）；天翼云盘暂无官方开放接口，走 PC 客户端登录方式逆向接入，见 `docs/189-integration-plan.md`；v0.57.0 已推，v0.67.0 已加家庭云（免费，第二 Mount）。
 - **浏览**：双栏文件浏览、按需 Inspector、分组挂载（分组 session-only，未持久化）、多账号按 Mount 隔离。
-- **上传**：拖拽上传（mygo onFileDrop，流式、200ms 进度节流、目标文件夹选择、只重传失败项），无上传按钮/系统文件选框；**单文件断点续传已泛化（v0.23.0：S3/OneDrive/Drive/Dropbox/Box 接 `ResumableUploader`；MEGA 已验证不可行、pCloud 未做）**；同步上传 v0.49.0 起符合 Caps 的目标也走断点续传。
+- **上传**：拖拽上传（壳 onFileDrop，流式、200ms 进度节流、目标文件夹选择、只重传失败项），无上传按钮/系统文件选框；**单文件断点续传已泛化（v0.23.0：S3/OneDrive/Drive/Dropbox/Box 接 `ResumableUploader`；MEGA 已验证不可行、pCloud 未做）**；同步上传 v0.49.0 起符合 Caps 的目标也走断点续传。
 - **下载/复制**：单文件下载、复制有驱动级能力；批量上传/下载/复制已接线（v0.9.0）。
 - **同步**：SyncJob 持久化、双栏选根、双栏多选（每项各建一个任务，两边多选笛卡尔积，批量只创建不运行）、默认排除规则 9 条、比较/计划/预览/执行引擎已实现、双向冲突可视化已做（v0.20.0：冲突逐项列出、可选留哪边；本地参与的冲突默认保留双方、不自动判新旧）。
 - **同步执行**：本机 RunJob 能跑已确认的计划；Agent Runner/调度器已接线（v0.9.0：服务器每天 02:00 跑任务，桌面关掉也能跑；v0.24.0 按任务分包）。
 - **授权**：三家官方应用 Client ID 内置、一键授权默认入口、自建应用单独存放可切换；本机 loopback 回调自动收 code；Box/pCloud 无内置应用、须自建应用；MEGA 存会话不存密码。
 - **容量**：九家云盘 + 本地均有 Quota（Box/pCloud/MEGA/天翼云盘后补），侧栏“已用 X / 共 Y”+ 进度条；S3/R2 故意不实现（无桶级配额 API）；Drime 按工作区返回、旁标工作区标签。
 - **传输**：Queue + Worker（并发参数存在）+ Limiter 类存在；并发与限速已生效（v0.9.0：`transfer.Semaphore` + 全局限速器，设置保存后立即生效）。
-- **设置**：主题/语言（英文只覆盖导航/顶栏/设置页）/同步默认/网盘/Agent 列表/关于；检查更新未接入；开机启动接 mygo API、未打包验证。
+- **设置**：主题/语言（英文只覆盖导航/顶栏/设置页）/同步默认/网盘/Agent 列表/关于；检查更新未接入；开机启动接 桌面壳 API、未打包验证。
 - **代理**：系统代理检测 + 设置页代理选项（跟随系统/手动/直连）+ 测试代理按钮已做（v0.8.5）；每盘可自选代理（v0.18.0）。
 - **图标**：logo 已定稿为用户自发版本（裁画框）；`make app` 打带图标 .app 已做（v0.8.5）。
 - **真实验证**：真实账号端到端跑通过 R2、MEGA（2026-11-26）；OneDrive 只跑通过目标侧、Drime 只跑通过 List；其余全是 mock（见验证矩阵）。
@@ -61,7 +61,7 @@
 | # | 功能 | 解决什么问题 / 用户是谁 | 工作量 | 前置条件 | 坑 |
 |---|---|---|---|---|---|
 | 4 | **批量上传/下载/复制接线**：多选文件/文件夹后批量传，队列里看进度、失败重传 | 现在只能拖拽单批上传；双栏多选只服务于建同步任务，选完文件却传不走，用户会觉得多选是半成品 | M | 传输队列、Worker 已存在；双栏多选已存在 | 大批量跨云复制要走流式 pipe，不能落盘中转；失败重试与断点要与第 8 项配合 |
-| 5 | **检查更新 feed 接线**：设置页“检查更新”真能查到新版本 | 现在明确写着“暂未接入”；没有它，用户永远不知道有新版，只能靠聊天通知 | S | 需要一个更新源（GitHub Releases 就是现成的；mygo Updater 需要打包时配置 feed） | 免费方案（GitHub Releases）与签名验证要一起定；不要在用户没问时弹更新 |
+| 5 | **检查更新 feed 接线**：设置页“检查更新”真能查到新版本 | 现在明确写着“暂未接入”；没有它，用户永远不知道有新版，只能靠聊天通知 | S | 需要一个更新源（GitHub Releases 就是现成的；旧壳更新器 需要打包时配置 feed） | 免费方案（GitHub Releases）与签名验证要一起定；不要在用户没问时弹更新 |
 | 6 | **Drime 工作区选择器**：加 Drime 盘时从 `GET /me/workspaces` 拉工作区列表点选，不用手填 ID | 现在工作区 ID 要用户自己找出来手填数字（8762 这种），新手根本找不到；且填错就挂到错误的区 | S | Drime API 有该端点（需核实返回结构） | 个人空间 id 0 与团队工作区的展示要分清；向导里要处理“只有一个工作区”的情况（直接默认，不打扰） |
 | 7 | **同步冲突可视化**（免费，2026-11-25 用户定）：双向同步出冲突时，列表里能看到“两边都改了”，逐项选留哪边、留冲突副本还是合并 | 现在冲突策略只有 keep-both 且是静默的；用户不知道冲突发生过，也没得选 | M | 比较/计划引擎已能识别冲突（conflict.go 已存在） | 冲突判断依赖时间戳+哈希，跨云哈希口径不一会误判；UI 上不要让新手看到“冲突”两个字就慌。规则细化（2026-11-27，CloudDrive2 对标）：只有两边都是云盘时才允许“保留较新的”，任一边是本地文件夹时一律保留双方——本地时间戳是 OS mtime（local.go:115），与云端服务器时间不可比。现状注意（2026-11-27 查代码）：conflict.go 的 V0.1 规则是两边都改时按 ModTime 自动判“较新者保留原名”，本地参与时也一样——做可视化时要改掉：本地参与的冲突不自动判新旧，进列表由用户逐项选；无人值守的定时任务默认保留双方并在报告里标明。**已做（v0.20.0，2026-11-28，未推）：conflict.go 的按 ModTime 自动判新旧已改掉——本地参与的冲突不再自动判，默认保留双方；云盘对云盘仍可“保留较新的”（须用户逐项选）；冲突副本命名 `name (conflict copy from <side> <date>).ext`；计划预览里冲突逐项列出、可选留哪边。已修（本次修改，未推）：“保留右”不再是 no-op——执行时把目标端版本反向拷回源端，两边收敛，下次同步不再重复报冲突；“保留较新的”落在右端时同理。** |
 | 8 | **单文件断点续传**（免费，2026-11-25 用户定）：大文件分片上传中断后，重启应用能接着传，不是从头传；Drime 先行（走 S3 分片），再扩到 OneDrive uploadSession / Drive resumable | Drime 大文件走 S3 分片，现在失败就整个 abort；用户传大文件（aigo 的剧集动辄几 GB）时断一次就重传一次 | M | transfer/resume.go 已有 Resume 骨架；Drime 分片会话 API 已存在 | uploadId 与已传分片号要持久化到 SQLite；Drime 的分片会话有效期未知，需先验证；失败重试不能触发 429 罚时。**已做（v0.9.1，Drime 先行），见文末落地记录；其他云待扩。** |
@@ -158,8 +158,8 @@ v0.9.0 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
    - **MEGA**：私有协议 + 客户端加密，不走标准 REST。用 `github.com/t3rm1n4l/go-mega` 包在 Provider 接口后面（与 S3 用 aws-sdk-go-v2 同一个模式）。邮箱+密码登录（可选 2FA），向导是一页表单（测试+保存同页，探活失败也可保存为未验证）；密码永不存盘，只存导出的会话（session ID + base64 主密钥，加密存放），重启后凭会话登录。测试 7/7（假客户端：2.5 MiB 上传/下载往返、分块 seek、会话导出重登、容量、搜索、分享）。**2026-11-26 用户拍板加依赖**：go-mega 已加进 go.mod（v0.0.0-20260717075258-c6acd6a5bd04，与 Alist/rclone 同一 commit），stub 已删、真适配器已编译进默认构建（go build + 全量测试通过）；搜索是客户端全树遍历（O(tree)，大账号会慢）；上传必须已知大小。
    - OAuth 接线：Box 固定端口 57103、pCloud 57104（端口被占就明确报错、不悄悄换随机口）；pCloud 回调会丢 `state`，单挂起流程时容忍缺失 state；PKCE 只在 Dropbox/Drive/OneDrive 用，Box/pCloud 不用。另修了一个真 bug：`closeListener` 只关 `server.Close()`，CancelOAuth 若在 Serve 启动前跑会漏关监听器、端口一直占着——现同时关 `p.listener`。
 3. **文件预览（免费，两档）**：Inspector 里点文件就出预览（在 mime 行下、“高级”上）。
-   - **应用内直接预览**：图片（`<img>`，maxWidth 100% / maxHeight 240）、视频/音频（`<video>`/`<audio>` 流式播放，`preload="metadata"`，不先下整文件）、PDF（`<iframe>` 内嵌）、纯文本/代码/Markdown（512 KiB 截断 + 自写最小 Markdown 渲染，先转义再套格式，不引依赖）。直链优先：S3（15 分钟预签名）、Dropbox（临时链接）、OneDrive（downloadUrl）、pCloud（getfilelink）四家有 DirectURL；拿不到直链时走代理。**代理走 `zydrive-preview://` 自定义 scheme**（不是 127.0.0.1 HTTP——前端本身跑在 `mygo://` 上，http 子资源会被当混合内容拦），Go 端注册协议处理，Token 16 随机字节、10 分钟有效、窗口内可复用（视频 seek 要多次请求，单次有效会断播）；Range 请求支持（`bytes=<start>-` / `<start>-<end>`），不支持 ranged 读的驱动 seek 时从头重下再丢弃前缀（慢 seek，已在代码里注明）；限速只计真正吐给 webview 的字节，不计丢弃的前缀。验证：Go 测试全过（整文件 + Range + 416 + 过期 Token + 文本截断 + 二进制拒显）；visual-check 五档断言全过（图片真渲染、代码 `<pre>`、Office 只给系统按钮、视频降级文案、PDF 有 iframe）。
-   - **系统应用打开**：Office/PSD 等应用内渲染不了的，先下载到本地预览缓存，再调系统默认应用打开——Mac 优先 Quick Look（`qlmanage -p`，打不开再落到 `open`），Windows ShellExecute，Linux xdg-open；另有“在 Finder/资源管理器中显示”入口（Mac `open -R`、Windows `explorer /select`、Linux 打开父目录）。预览缓存按 2026-11-25 用户确认的规则实现（见文末附录）：只存系统打开那档的副本（应用内预览不落盘）；位置是各平台应用缓存目录；键是 mount_id + 远端路径哈希；SQLite 清单表记大小/远端 mtime/最后访问，启动时清单与磁盘对账；写入原子化（临时文件 + rename）；复用比大小与远端 mtime；超上限按 LRU 淘汰（5 分钟内访问过的不淘汰）；写完置只读 0444；设置 → 缓存一张卡（当前大小与文件数、清理缓存一键清空、500 MB / 1 GB / 2 GB / 5 GB 上限、退出时清理开关默认关）。验证：缓存测试全过（复用、mtime 失效重下、LRU 淘汰、对账、清理）；设置往返测试覆盖新字段。**诚实缺口：`zydrive-preview://` 在真实 webview 里能不能加载（`<img>`/`<video>`/`<iframe>` 吃不吃 Go 注册的自定义 scheme 子资源），本机 Linux VM 没有 webview、dev-shell 也没有 mygo 运行时，验证不了——Mac 上必须实测；如果 webview 不认，退路是 127.0.0.1 HTTP 代理（混合内容策略要另验）。系统打开那半（`qlmanage -p`/`open`）也只在 Mac 上能验，下载那半有测试覆盖。**
+   - **应用内直接预览**：图片（`<img>`，maxWidth 100% / maxHeight 240）、视频/音频（`<video>`/`<audio>` 流式播放，`preload="metadata"`，不先下整文件）、PDF（`<iframe>` 内嵌）、纯文本/代码/Markdown（512 KiB 截断 + 自写最小 Markdown 渲染，先转义再套格式，不引依赖）。直链优先：S3（15 分钟预签名）、Dropbox（临时链接）、OneDrive（downloadUrl）、pCloud（getfilelink）四家有 DirectURL；拿不到直链时走代理。**代理走 `zydrive-preview://` 自定义 scheme**（不是 127.0.0.1 HTTP——前端本身跑在 `旧壳://` 上，http 子资源会被当混合内容拦），Go 端注册协议处理，Token 16 随机字节、10 分钟有效、窗口内可复用（视频 seek 要多次请求，单次有效会断播）；Range 请求支持（`bytes=<start>-` / `<start>-<end>`），不支持 ranged 读的驱动 seek 时从头重下再丢弃前缀（慢 seek，已在代码里注明）；限速只计真正吐给 webview 的字节，不计丢弃的前缀。验证：Go 测试全过（整文件 + Range + 416 + 过期 Token + 文本截断 + 二进制拒显）；visual-check 五档断言全过（图片真渲染、代码 `<pre>`、Office 只给系统按钮、视频降级文案、PDF 有 iframe）。
+   - **系统应用打开**：Office/PSD 等应用内渲染不了的，先下载到本地预览缓存，再调系统默认应用打开——Mac 优先 Quick Look（`qlmanage -p`，打不开再落到 `open`），Windows ShellExecute，Linux xdg-open；另有“在 Finder/资源管理器中显示”入口（Mac `open -R`、Windows `explorer /select`、Linux 打开父目录）。预览缓存按 2026-11-25 用户确认的规则实现（见文末附录）：只存系统打开那档的副本（应用内预览不落盘）；位置是各平台应用缓存目录；键是 mount_id + 远端路径哈希；SQLite 清单表记大小/远端 mtime/最后访问，启动时清单与磁盘对账；写入原子化（临时文件 + rename）；复用比大小与远端 mtime；超上限按 LRU 淘汰（5 分钟内访问过的不淘汰）；写完置只读 0444；设置 → 缓存一张卡（当前大小与文件数、清理缓存一键清空、500 MB / 1 GB / 2 GB / 5 GB 上限、退出时清理开关默认关）。验证：缓存测试全过（复用、mtime 失效重下、LRU 淘汰、对账、清理）；设置往返测试覆盖新字段。**诚实缺口：`zydrive-preview://` 在真实 webview 里能不能加载（`<img>`/`<video>`/`<iframe>` 吃不吃 Go 注册的自定义 scheme 子资源），本机 Linux VM 没有 webview、dev-shell 也没有 旧桥运行时，验证不了——Mac 上必须实测；如果 webview 不认，退路是 127.0.0.1 HTTP 代理（混合内容策略要另验）。系统打开那半（`qlmanage -p`/`open`）也只在 Mac 上能验，下载那半有测试覆盖。**
 
 顺手修的两个前端问题（都是测试先发现的）：① 视频/音频播不出来时，“流式播放中”的提示还挂着——现失败态不显示该提示；音频失败时原来连降级文案都没有，现与视频一致（文案 + 系统打开按钮）。② `TestSettingsRoundTripAcrossRestart` 旧测试的期望值没跟上新字段：它期望重启后 `PreviewCacheLimitMB` 为 0，但 0 不是合法上限（保存时转默认 2048）——现把新字段显式填进期望值（1024 + 退出清理开），让测试真正覆盖往返。
 
@@ -272,7 +272,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 
 ### B. 文件右键菜单 + 三个新后端方法
 
-- 后端（`internal/app/fileops.go` 新文件）：`DeleteNodes`（逐个调 Provider.Delete，逐项结果；Provider 为 nil 时返回 v0.9.3 的人类可读错误；Caps.CanDelete 为 false 直接报错）、`RenameNode`（空名、含 `/` 或 `\`、`.`/`..`、改根目录都拒绝；同名是 no-op；目标 ref = 同目录 + 新名）、`MoveNodes`（同盘逐个 Rename；跨盘先走 BatchCopy 排队，复制成功的源文件再由 worker 逐个删——实现方式是在 Transfer 上加 `DeleteSource` 标志（migration v23，`transfers.delete_source`），`executeCopy` 在 `dst.Upload` 成功后才删源，复制失败的源文件绝不删；空文件夹没有文件可复制，改为同步在目标建目录 + 删源文件夹，否则移动空文件夹会静默无事发生）。三个方法都绑进 DesktopService（bind.go），`frontend/src/mygo.ts` 重新生成，`api/client.ts` 加 wrapper。
+- 后端（`internal/app/fileops.go` 新文件）：`DeleteNodes`（逐个调 Provider.Delete，逐项结果；Provider 为 nil 时返回 v0.9.3 的人类可读错误；Caps.CanDelete 为 false 直接报错）、`RenameNode`（空名、含 `/` 或 `\`、`.`/`..`、改根目录都拒绝；同名是 no-op；目标 ref = 同目录 + 新名）、`MoveNodes`（同盘逐个 Rename；跨盘先走 BatchCopy 排队，复制成功的源文件再由 worker 逐个删——实现方式是在 Transfer 上加 `DeleteSource` 标志（migration v23，`transfers.delete_source`），`executeCopy` 在 `dst.Upload` 成功后才删源，复制失败的源文件绝不删；空文件夹没有文件可复制，改为同步在目标建目录 + 删源文件夹，否则移动空文件夹会静默无事发生）。三个方法都绑进 DesktopService（bind.go），`frontend/src/rpc.ts` 重新生成，`api/client.ts` 加 wrapper。
 - 菜单项按 Caps 显隐（不支持的能力不出现，不灰掉点不动）：单选——打开（文件夹进目录；文件选中并开 Inspector）、预览、下载（现有 batchDownload）、复制到…（现有 UploadTargetDialog + batchCopy）、移动到…（复用 UploadTargetDialog + 新 MoveNodes）、重命名（仅单选）、删除（二次确认）、在 Finder 中显示（按系统换文案，与 PreviewPane 共用 `revealLabel`）、用系统应用打开、详情（选中并开 Inspector；v0.22.0 起“高级”折叠取消，详情内容全部直接展示，不再需要展开信号）；多选——下载、复制到…、移动到…、删除（无重命名）。
 - 删除语义（按 Caps.DeleteToTrash）：能进回收站的盘（Box/Drime/Drive/Dropbox/MEGA/OneDrive/pCloud）写“将移入回收站，可在网盘回收站恢复。”；本地文件夹、S3/R2 写“将永久删除，无法恢复。”。确认框显示数量 + 前几个文件名；危险按钮确认后才执行。删除/移动/重命名后刷新列表，按现有 batchMsg/batchError 模式显示结果，清空相应选择。批量栏（`checked.size>0` 的 notice-box）也加了一个“删除”按钮，走同一确认与删除流程，样式与原型一致用红色（`.btn-danger`）。
 - 跨盘移动收尾（前端轮询，复用上传轮询的 2s 间隔与 30 分钟上限）：等队列里的移动全部终态后，文件夹下所有文件都已复制成功、且没有失败的，才删源文件夹——有任何失败文件留在里面时绝不删；队列里找不到的传输视为已终态（不阻塞轮询），但它的文件夹不参与清理。嵌套空子文件夹不在此列：BatchCopy 本来就不复制空目录，移过去的文件夹里空子文件夹会丢（已知缺口，见下）。
@@ -303,7 +303,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 - 迁移 v24：mounts 表加 `sort_order INTEGER NOT NULL DEFAULT 0`；迁移 v25 回填：按 created_at 顺序给每组内现有盘依次编号（同 created_at 时按 id 排），现有顺序不变。两个迁移是因为框架每条迁移只执行一条 SQL。
 - `ListMounts` 改成 `ORDER BY sort_order ASC, created_at ASC`。`sort_order` 只在组内有意义（每组内从 0 连续编号）；全局顺序由每组内的 sort_order 决定，前端按组过滤渲染。
 - 新方法 `MoveMount(ctx, id, group string, index int) (*domain.Mount, error)`（`internal/app/accounts.go`，仿照 UpdateMountGroup 的内存 + DB 双写）：把一个盘移到目标分组内的第 index 个位置，index 夹取到 [0, 目标组盘数]。同组内移动时被挤开的盘依次后移（8→4 则原 4..7 变成 5..8）；跨组时源组收拢、目标组腾出位置；移到空分组即 index 0；移到同一位置是 no-op（不写库，UpdatedAt 不变）。DB 层 `UpdateMountOrders`（`internal/cache/mounts.go`）一个事务批量重编号，只写变了的行；`UpdateMountGroup` 改成追加到目标组末尾（同组是 no-op）；新增挂载默认追加到组末尾（sort_order = 组内 max+1）；删盘后同组内后面的盘收拢（保持 0..n-1 连续）。
-- 绑进 DesktopService（bind.go），`frontend/src/mygo.ts` 重新生成，`frontend/src/api/client.ts` 加 `moveMount` wrapper。Go 测试（`internal/app/mountorder_test.go`、`internal/cache/migrate_test.go`）：同组 8→4 顺序与后移、跨组两组都对、空分组、index 越界夹取、同位 no-op 不改 updated_at、重启后顺序保持、删盘收拢、新盘追加到末尾、v23 库升级回填。
+- 绑进 DesktopService（bind.go），`frontend/src/rpc.ts` 重新生成，`frontend/src/api/client.ts` 加 `moveMount` wrapper。Go 测试（`internal/app/mountorder_test.go`、`internal/cache/migrate_test.go`）：同组 8→4 顺序与后移、跨组两组都对、空分组、index 越界夹取、同位 no-op 不改 updated_at、重启后顺序保持、删盘收拢、新盘追加到末尾、v23 库升级回填。
 
 ### B. 可排序的拖拽（前端，Sidebar.tsx 重写）
 
@@ -334,7 +334,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 - S3/R2（`internal/storage/providers/s3/s3.go`）：`Versions` 先 `GetBucketVersioning` 再 `ListObjectVersions`（按精确 key 过滤，跳过删除标记）；**桶没开版本控制时返回空列表、不报错**（代码注释与 Caps 注释都写明了）。`Restore` 是 `GetObject`（带 VersionId）再经 transfermanager 重传为新 head。`Rename` 内部的复制步骤改走新的 `Copy`。
 - Dropbox（`internal/storage/providers/dropbox/dropbox.go`）：`Versions` 走 `/2/files/list_revisions`，`Restore` 走 `/2/files/restore`（path + rev）；`dbxEntry` 加了 `Rev` 字段。
 - 契约测试（`internal/storage/contracttest/contract.go`）：新增 `AssertCapsMatchInterfaces`——`SupportsVersions ⇔ Versioner`、`SupportsServerSideCopy ⇔ Copier`，从 `Run()` 里调用（跑在每家驱动的 mock/fake 上），另有 `TestCapsMatchInterfacesAllDrivers`（8 家无网络驱动用占位凭证构造；MEGA 因 `New` 要联网登录被排除，改由 fake client 的 `Run` 覆盖）。本次只断言 Versions + ServerSideCopy 两项，其余六个可选接口未断言。
-- UI 接线：新 `internal/app/versions.go`（`ListVersions`/`RestoreVersion`，不支持的驱动报“不支持历史版本”）→ DesktopService 绑定 → `frontend/src/mygo.ts` 重新生成 → `client.ts` 加 `api.listVersions/restoreVersion`。Inspector“高级”里“查看历史版本”现在是真按钮（仅 `caps.supportsVersions` 且选中文件时显示），列出时间/大小，两步确认恢复，恢复后刷新列表与浏览视图；文件右键菜单加“历史版本…”（同一 Caps 门控），点开 Inspector 高级页并直接加载列表。没新开页面。
+- UI 接线：新 `internal/app/versions.go`（`ListVersions`/`RestoreVersion`，不支持的驱动报“不支持历史版本”）→ DesktopService 绑定 → `frontend/src/rpc.ts` 重新生成 → `client.ts` 加 `api.listVersions/restoreVersion`。Inspector“高级”里“查看历史版本”现在是真按钮（仅 `caps.supportsVersions` 且选中文件时显示），列出时间/大小，两步确认恢复，恢复后刷新列表与浏览视图；文件右键菜单加“历史版本…”（同一 Caps 门控），点开 Inspector 高级页并直接加载列表。没新开页面。
 
 ### B. Copier 服务端复制（S3 / Dropbox）
 
@@ -453,7 +453,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 ### F. PDF：iframe 换成 PDF.js（PreviewViewers.tsx PdfViewer）
 
 - `pdfjs-dist@5.4.296` + `?url` worker import（构建产物里 worker 是独立 asset `pdf.worker.min-*.mjs`）；默认适应宽度；DPR 上限 2 的 canvas 渲染；渲染任务可取消（切页/缩放时旧任务 `RenderingCancelledException` 直接忽略，不是失败）；页码/缩放状态走 imperative `PdfApi` handle，壳的工具条只调它。
-- 加载失败 → 失败面板（原因 + 下载 + 系统打开）。harness 的教训：静态服务的 MIME 表本来没有 `.mjs`，module worker 因 MIME 被拒、PDF 永远渲染不出来——harness 的 MIME 表已补 `.mjs → text/javascript`（检查脚本的改动，不进应用代码）。Go 自身的 mime 表本来就有 `.mjs → text/javascript`，真机 mygo 资产服务不受影响。
+- 加载失败 → 失败面板（原因 + 下载 + 系统打开）。harness 的教训：静态服务的 MIME 表本来没有 `.mjs`，module worker 因 MIME 被拒、PDF 永远渲染不出来——harness 的 MIME 表已补 `.mjs → text/javascript`（检查脚本的改动，不进应用代码）。Go 自身的 mime 表本来就有 `.mjs → text/javascript`，真机 旧壳资产服务不受影响。
 - 依赖：`pdfjs-dist@5.4.296`。
 
 ### G. 文本/代码/Markdown（previewShared.ts / PreviewViewers.tsx TextViewer）
@@ -492,17 +492,17 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 - go vet 全过；go test ./... 全过（21 个包；整轮里 `internal/agentrun` 抖了一次——`TestRunnerRetryOnce`，单跑通过、整包重跑通过，是已知 flaky，不是本版改动）；make lint exit 0（gofmt + vet + golangci-lint 0 issues + tsc）；npm 构建通过（JS 463.73 kB / gzip 142.57 kB，v0.13.0 是 441.46 kB——多出的是 pdf.js 懒加载块 439.53 kB + highlight.js common 块 165 kB + marked，首屏主包只多了约 22 kB）；make build 三二进制均报 0.14.0。
 - visual-check 三种模式全过（默认 / VISUAL_MOUNTS=1 / VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1），新增 2o（overlay 盖满 1280×800、遮罩 rgba(17,17,17,0.92)、标题“封面.png”、图片 naturalWidth 240）、2p（Esc 关闭）、2q（“下一个文件”→ 旅行.mp4、← 回封面.png）、2r（放大后标签“适应”→“125%”、图片 240 → 300px）、2s（PDF canvas 1248×1248、页码 1 / 1、无 iframe）、2t（代码 `.hljs-keyword` = "package"、行号 5 行、Markdown h1“说明”+ 2 项列表）。截图 02o/02r/02s/02t 已目视：遮罩、图片、PDF "Hello" 页、代码高亮与行号都正常。
 - 构建时修的两个真问题：① overlay 重构脚本吃掉了“下一个文件”按钮的 `</button>`（tsc 报错定位）；② harness 的 MIME 表缺 `.mjs` 导致 PDF worker 起不来（见 F）。③ 桩列表多了 说明.md 后，同步多选“全选本页”断言从 12 改成 13（检查脚本的改动，不进应用代码）。
-- 诚实缺口：PDF.js 的 `zydrive-preview://` 取数与 `?url` worker 在真机 mygo webview 里还没验过（harness 走 data: URL + 静态服务，与真机路径不同）；`navigator.clipboard` 在 mygo 自定义 scheme 下是否可用没验过（复制失败时会如实 toast，不静默）；图片缩放的宽高过渡是特意破例（transform/opacity 规则之外，只作用于单张 img、拖动时关掉）；视频/音频的倍速与全屏只在桩里点过，真机播放体验待用户验；overlay 的焦点陷阱与 Space/方向键只在桩浏览器里跑过，真机键盘行为待验；网格缩略图、Toast 悬停计时、Inspector "类型：文件"兜底等 v0.13.0 的缺口原样保留。
+- 诚实缺口：PDF.js 的 `zydrive-preview://` 取数与 `?url` worker 在真机 桌面壳 webview 里还没验过（harness 走 data: URL + 静态服务，与真机路径不同）；`navigator.clipboard` 在 旧壳自定义 scheme 下是否可用没验过（复制失败时会如实 toast，不静默）；图片缩放的宽高过渡是特意破例（transform/opacity 规则之外，只作用于单张 img、拖动时关掉）；视频/音频的倍速与全屏只在桩里点过，真机播放体验待用户验；overlay 的焦点陷阱与 Space/方向键只在桩浏览器里跑过，真机键盘行为待验；网格缩略图、Toast 悬停计时、Inspector "类型：文件"兜底等 v0.13.0 的缺口原样保留。
 
 ## 附：v0.15.0（2026-11-26，主页面 UI 审计 Top 5；未推）
 
-用户 2026-11-26 20:34 让看主页面 UI 还能怎么优化；审计（`docs/main-page-ui-audit.md`，13 个区）列了 Top 5，用户 21:25 批了“Top 5 全做”。本版就是这五项 + 同区的 S 项。上传文件入口先做了 mygo 文件选择器调查（见 A），不是先写按钮再找实现。
+用户 2026-11-26 20:34 让看主页面 UI 还能怎么优化；审计（`docs/main-page-ui-audit.md`，13 个区）列了 Top 5，用户 21:25 批了“Top 5 全做”。本版就是这五项 + 同区的 S 项。上传文件入口先做了 原生文件选择器调查（见 A），不是先写按钮再找实现。
 
-### A. 上传文件：先调查 mygo 的选择器，再写按钮
+### A. 上传文件：先调查 旧壳 的选择器，再写按钮
 
-- 结论：原生选择器走得通——`mygo.Dialog.Open`（mygo v0.10.0，`dialog.go:141-176`；macOS NSOpenPanel、Linux GTK chooser；选项 Title/Filters/Multiple/Directory/ShowHiddenFiles/CreateDirectories/Parent）。但它是 Go 侧 API，mygo-runtime 0.10.0 没有导出 dialog（`frontend/node_modules/mygo-runtime/dist/index.d.ts` 完整导出表查过，dist/index.js 里 grep dialog 无结果），所以前端不能直接调；做法是新绑一个 Go 方法 + `mygo generate` 重生成绑定。
-- 落地：`internal/app/app.go` 加 `pickFiles` 字段；`internal/app/settings.go` 加 `SetPickFilesHook` + `PickFiles()`（hook 为 nil 时报诚实错误“文件选择器在当前运行方式下不可用”，不假装能选）；`internal/app/bind.go` 加 `DesktopService.PickFiles`；`cmd/desktop/mygo.go` 在 `SetLoginHooks` 旁边装 hook（`mygo.Dialog.Open`，`Parent: mygo.CallerWindow(ctx)`，`Title: "选择要上传的文件"`，`Multiple: true`）。`mygo generate` 后 `frontend/src/mygo.ts:895` 多了 `pickFiles` 绑定；`client.ts` 加 `api.pickFiles()`。前端“上传文件”按钮点它 → 拿到路径 → 复用已有的 `UploadTargetDialog`（选目标文件夹）→ 走已有的 `handleUpload`，不另起上传路径。
-- 死胡同（都试过、都不走）：① `<input type="file">` 能弹出选择框，但 DOM File 对象不带本地路径，而 `UploadFiles` 要的是绝对路径字符串——要走它得另做一套“传字节”的后端，不值得；② File System Access API（`showOpenFilePicker`）在 mygo webview 里没有任何证据；③ 在 `internal/app` 里直接调 `mygo.Dialog` 会打破“应用层不依赖 mygo”的分层——用 hook 模式，`internal/app` 只认一个函数字段。
+- 结论：原生选择器走得通——`原生文件选择器（NSOpenPanel）`（旧壳 v0.10.0，`dialog.go:141-176`；macOS NSOpenPanel、Linux GTK chooser；选项 Title/Filters/Multiple/Directory/ShowHiddenFiles/CreateDirectories/Parent）。但它是 Go 侧 API，旧桥运行时 0.10.0 没有导出 dialog（`frontend/node_modules/旧桥运行时/dist/index.d.ts` 完整导出表查过，dist/index.js 里 grep dialog 无结果），所以前端不能直接调；做法是新绑一个 Go 方法 + `make generate-rpc` 重生成绑定。
+- 落地：`internal/app/app.go` 加 `pickFiles` 字段；`internal/app/settings.go` 加 `SetPickFilesHook` + `PickFiles()`（hook 为 nil 时报诚实错误“文件选择器在当前运行方式下不可用”，不假装能选）；`internal/app/bind.go` 加 `DesktopService.PickFiles`；`旧桌面入口` 在 `SetLoginHooks` 旁边装 hook（`原生文件选择器（NSOpenPanel）`，`Parent: 旧壳.CallerWindow(ctx)`，`Title: "选择要上传的文件"`，`Multiple: true`）。`make generate-rpc` 后 `frontend/src/rpc.ts:895` 多了 `pickFiles` 绑定；`client.ts` 加 `api.pickFiles()`。前端“上传文件”按钮点它 → 拿到路径 → 复用已有的 `UploadTargetDialog`（选目标文件夹）→ 走已有的 `handleUpload`，不另起上传路径。
+- 死胡同（都试过、都不走）：① `<input type="file">` 能弹出选择框，但 DOM File 对象不带本地路径，而 `UploadFiles` 要的是绝对路径字符串——要走它得另做一套“传字节”的后端，不值得；② File System Access API（`showOpenFilePicker`）在 桌面壳 webview 里没有任何证据；③ 在 `internal/app` 里直接调 `原生文件选择器` 会打破“应用层不依赖 旧壳”的分层——用 hook 模式，`internal/app` 只认一个函数字段。
 - 真机缺口：无头浏览器打不开 NSOpenPanel，harness 只能验接线（桩 `PickFiles` 返回一条假路径，断言“点了按钮 → 弹出目标框、显示 1 个文件将上传”）；**真的选文件 → 上传整条路必须在用户 Mac 上验**。
 
 ### B. 新建文件夹（FileBrowser.tsx）
@@ -584,10 +584,10 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 
 ### 验证（2026-11-28）
 
-- 版本六处一致 0.20.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行）、`mygo.json`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
+- 版本六处一致 0.20.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行）、`旧壳配置`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
 - `go test ./...`：23 个有测试的包全过（5 个包无测试文件）。首轮 `internal/agentrun` 的 `TestRunnerRetryOnce` 抖了一次（`retries scheduled = 0, want exactly 1`），单跑通过、整包重跑通过，是已知时序 flaky，不是本版改动。
 - `make lint` exit 0（gofmt + go vet + golangci-lint 0 issues + tsc -b）；`npx tsc -b` 干净；`npm run build` 通过，主 JS 525.06 kB（v0.19.0 是 514.45 kB）；`make build` 三二进制均报 0.20.0（desktop/agent `-version`/`version`、`cli --version`；注意 desktop 的 `version` 不是子命令，直接跑会启动 GUI，须用 `-version`）。
-- `mygo generate` 重跑：`frontend/src/mygo.ts is up to date`，校验和不变，零 diff。
+- `make generate-rpc` 重跑：`frontend/src/rpc.ts is up to date`，校验和不变，零 diff。
 - visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1`），同步默认新断言在其中：总开关行存在且 `aria-checked=false`（默认关），数量上限 20、比例上限 10。
 - 回归测试（全部 PASS）：`TestGateBoundaries`（20/21 个、恰好 10%/11%、目标未知时只看数量）、`TestApplyDeletePolicySwitchOff`（开关关时删除剥离、上传保留）、`TestApplyDeletePolicySwitchOnGate`、`TestApplyDeletePolicyCopyUnaffected`、`TestWithoutDeletes`、`TestJobDeletesAllowed`、`TestExecuteRefusesDeletesWhenSwitchOff`、`TestExecuteRechecksDeletesNotFlag`、`TestExecuteGateRefusesUnconfirmed`、`TestExecuteGateBelowThresholdRuns`、`TestRunnerDeleteSuspendedByDefault`、`TestRunnerDeleteGateSuspended`、`TestRunnerDeleteAllowedSmall`、`TestPreviewAndRunMirrorDeleteDefaultOff`、`TestPreviewAndRunMirrorDeleteJobOn`、`TestPreviewMirrorDeleteGateTrips`、`TestSyncJobsDeleteEnabledRoundTrip`（v28 字段往返）、`TestConflictCopyNameFormat`、`TestBidirectionalConflictLocalNoNewer`、`TestBidirectionalConflictCloudOffersNewer`、`TestExecuteConflictKeepBothDefault`、`TestExecuteConflictChoices`、`TestExecuteConflictKeepNewerLocalRejected`、`TestExecuteConflictKeepNewerCloud`。
 - 诚实缺口（只能在用户 Mac 上验）：闸对话框三条路真走一遍（确认删除 / 只同步非删除部分 / 取消）；真实双向冲突（两台云盘 + 本地文件夹各一例）；Agent 闸触发后回桌面确认的整条路；v0.13.0–v0.19.0 的缺口（拖拽真机手感、OneDrive 409 真账号、版本恢复真账号、PDF.js 真机）原样保留。
@@ -613,15 +613,15 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 ### C. 验证 agent 弥合的三处缝隙（实现 agent 交付后补的）
 
 1. **每盘开关初始值**：后端原来只把开关存在 config map（`search_live`），`Mount` 上根本没有对应字段，前端读的 `Mount.searchLiveEnabled` 是猜的名字、永远读不到。按 `MountEnabled`/`mount_enabled` 的先例补了 `domain.Mount.SearchLive` 字段：`cache.ListMounts` 从 config map 填（缺省默认开）、`SetMountSearchLive` 同步更新内存 handle、新盘创建时默认开、配置包导入按 config map 归一化（老包没这个键也默认开）；设置页改读 `m.searchLive ?? true`。回归测试 `TestSearchLiveSwitchPersistsAndAgreesWithSearch`（DB 行、内存 handle、搜索行为三处一致，拨动即生效不用重启）与 `TestSearchLiveFreshMountDefaultsOn`。
-2. **总开关字段**：`mygo.ts` 的 `Settings` 里已有 `searchCrossMountLive`（后端 settings.go 已注册该键并重生成过），前端两处透传写法（`as` 强制转换）改回类型字段直读直写。
-3. **`api.searchAll` 调用方式**：`mygo.ts` 里已有生成的 `DesktopService.searchAll` / `.setMountSearchLive` 绑定（与其它 bind 同一 mygo-runtime 机制，visual-check 桩按方法名拦截，两边都走得通），前端删掉 mygo-runtime 直调与本地重复的 `SearchGroup`/`SearchAllResult` 类型声明，改回生成调用，`client.ts` 不再混用两种调用且有注释说明原因。
+2. **总开关字段**：`rpc.ts` 的 `Settings` 里已有 `searchCrossMountLive`（后端 settings.go 已注册该键并重生成过），前端两处透传写法（`as` 强制转换）改回类型字段直读直写。
+3. **`api.searchAll` 调用方式**：`rpc.ts` 里已有生成的 `DesktopService.searchAll` / `.setMountSearchLive` 绑定（与其它 bind 同一 旧桥运行时 机制，visual-check 桩按方法名拦截，两边都走得通），前端删掉 旧桥运行时 直调与本地重复的 `SearchGroup`/`SearchAllResult` 类型声明，改回生成调用，`client.ts` 不再混用两种调用且有注释说明原因。
 
 ### 验证（2026-11-28）
 
-- 版本六处一致 0.21.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行，python 定点替换）、`mygo.json`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
+- 版本六处一致 0.21.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行，python 定点替换）、`旧壳配置`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
 - `go test ./...`：23 个有测试的包；两轮全量各抖一个已知时序 flaky（第一轮 `internal/agentrun` 的 `TestRunnerRetryOnce`，第二轮 `internal/mount` 的 `TestExitDirtyState`——后端回报里提过它全量并行时失败、单跑通过），两个都是本版没动过的包，单跑均通过（mount 整包 `-count=5` 全过、`TestRunnerRetryOnce` 单跑 3/3），判定为并行负载下的既有偶发，不是本次引入。
 - `make lint` exit 0（gofmt + go vet + golangci-lint 0 issues + tsc -b）；`npm run build` 通过，主 JS 529.66 kB（v0.20.0 是 525.06 kB，多出的是跨盘搜索 UI）；`make build` 三二进制均报 0.21.0。
-- `mygo generate` 重跑后 `frontend/src/mygo.ts` 含 `SearchAll`/`SetMountSearchLive`/`searchCrossMountLive`/`searchLive`，tsc 与构建通过。
+- `make generate-rpc` 重跑后 `frontend/src/rpc.ts` 含 `SearchAll`/`SetMountSearchLive`/`searchCrossMountLive`/`searchLive`，tsc 与构建通过。
 - visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1`），新增设置页跨盘搜索断言：总开关默认开、清单列出 8 个网盘、R2 与本地照片行写“仅本地索引”且无开关、Dropbox/Drive/OneDrive/Drime 开关默认开；命令面板断言（输“行程”出 1 条、`<mark>` 高亮、输“.p”出 3 条、方向键导航）继续通过。
 - 回归测试（全部 PASS，后端 14 个搜索测试 = 原 12 个 + 新增 2 个）：`TestSearchAllMergesLiveAndLocal`（Drive 实时 + S3 本地合并）、`TestSearchAllMasterSwitchOff`（总开关关时零实时查询）、`TestSearchAllPerMountSwitchOff`（某盘关时该盘不发实时查询、另一盘照常）、`TestSearchAllLocalOnlyProviders`（MEGA/本地只走本地索引，MEGA 树遍历不跑）、`TestSearchAllEmptyQueryCallsNothing`（空/空白查询不调接口）、`TestSearchAllRateLimitedDisablesMountForSession`（429 后该盘当会话不再查询、回落本地索引、`RateLimited` 标志）、`TestSearchAllLiveFailureFallsBackWithHumanError`（非 429 失败回落本地索引 + 人话原因、无裸状态码）、`TestSearchAllSingleflightSameQuery`（并发同查询只发一次）、`TestSearchAllSerializesDifferentQueriesPerMount`（同盘不同查询串行、最大并发 1）、`TestSearchAllPerMountCap`（每盘 50 条）、`TestSearchIndexPopulationFromScan`（同步扫描后深目录文件进索引；索引开关关时不进，Agent 行为）、`TestSearchMasterSwitchDefault`（总开关默认开）、新增 `TestSearchLiveSwitchPersistsAndAgreesWithSearch`、`TestSearchLiveFreshMountDefaultsOn`。前端逐项核对：S3/本地/MEGA 清单“仅本地索引”无开关（visual-check 新断言）；防抖 400ms 与每盘 1 在途（`CommandPalette` 代码 + 后端 singleflight 测试）；429 提示（`CommandPalette` 限流文案 + 后端测试）；新鲜度标示（`sourceLabel` 四种文案）；搜索框文案与实际一致（只搜文件名）；空查询不调接口（前端 guard + 后端测试）；开关重启后持久（config map + 新增测试）。
 - 诚实缺口（只能在用户 Mac 上验）：多盘真分组、某盘真 429 时的限流提示、总开关与每盘开关重启后持久、真实多盘大库下的搜索速度、本地索引覆盖度（从未浏览也未同步过的深目录搜不到是已知行为），见 `docs/mac-verification-checklist.md` 的 v0.21.0 一节；v0.13.0–v0.20.0 的缺口原样保留。
@@ -649,13 +649,13 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 
 ### C. 验证 agent 缝合
 
-1. `api/client.ts` 的 mygo-runtime 直调窄桥删掉，改回生成版调用（`DesktopService.shareLink / .revokeShare / .presignedURL`），本地 `ShareLinkResult` / `PresignedURLResult` 类型与 `NodeDetails` 扩展类型删掉，改用生成的类型与 Node 字段；方法名与返回形状与后端契约逐字核对一致。
-2. `internal/domain/caps.go:9` 的旧文案源头（`collapsed under "Advanced" by default`）改为 `shown directly in the file details — never hidden behind a fold`，随后 `mygo generate` 重生成。
+1. `api/client.ts` 的 旧桥运行时 直调窄桥删掉，改回生成版调用（`DesktopService.shareLink / .revokeShare / .presignedURL`），本地 `ShareLinkResult` / `PresignedURLResult` 类型与 `NodeDetails` 扩展类型删掉，改用生成的类型与 Node 字段；方法名与返回形状与后端契约逐字核对一致。
+2. `internal/domain/caps.go:9` 的旧文案源头（`collapsed under "Advanced" by default`）改为 `shown directly in the file details — never hidden behind a fold`，随后 `make generate-rpc` 重生成。
 3. `internal/mount/uploader_test.go` 仅测试的 flake 修复：`TestExitDirtyState`（v0.19.0 起就有的测试竞态，与 v0.22.0 无关——唯一的 Go 改动是 caps.go 的注释）并行全量 2/2 失败（`flush = {Flushed:0 Remaining:0}`，要 1 flushed），根因是 `enqueue` 后后台 worker 可能在测试调 `FlushDirty` 之前就把文件传完；去掉“恰好 `Flushed==1`”的断言（测的是调度时序而非行为），保留全部结果断言（Remaining==0、ExitState 干净、远端内容正确）。生产代码未动；如不同意此修法可直接 revert 这一个文件。
 
 ### 验证（2026-11-28）
 
-- 版本六处一致 0.22.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行，python 定点替换）、`mygo.json`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
+- 版本六处一致 0.22.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行，python 定点替换）、`旧壳配置`；`react-refresh` 仍是 0.17.0，`pdfjs-dist` engines 行未动。
 - `go test ./...`：23 个包 ok，0 FAIL（连续 3 遍全量并行跑全绿，含上述仅测试的 flake 修复前 2/2 并行失败、单测 `-count=5` 全过、串行全量全过）。
 - `make lint` 0 问题（gofmt + go vet + golangci-lint 0 issues + tsc -b）；`npm run build` 通过，主 JS 532.35 kB（v0.21.0 是 529.66 kB，+2.69 kB）；三二进制均报 0.22.0。
 - visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_MOUNTS=1 + VISUAL_SLOW_LOAD=1`）；截图实测详情面板正常渲染（基本信息、预览、全屏查看、支持的能力、分享、删除与路径均可见，无折叠）。
@@ -699,7 +699,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 
 - 只改 `frontend/src/components/FileBrowser.tsx` 一个文件：`selected` 加镜像 ref（`loadQuiet` 是 `useCallback`，直接读 `selected` 会随选区变化重建、订阅反复重挂）；overlay 加镜像 ref（当前 overlay 文件的 `nodeKey`）；`loadQuiet` 重写——刷新后按 `nodeKey`（`ref || path`，与 `FileTable`/`FileGrid` 渲染 key 一致）在新列表里找选中文件，找到了且 12 个字段（名字、大小、修改时间、路径、mime、hash、hashKind、存储类型、创建时间、共享状态、缩略图、isDir）任一变了就地 `setSelected(新 Node)`，没变不换对象；找不到了清掉选中并 Toast 人话“该文件已被删除或移动，详情已关闭。”（只报一次；overlay 同一文件时只报详情那句，不同文件时各报各的）。刷新仍静默（不置骨架、不动列表选中、不碰 `checked`）；对话框开着也不暂缓（用户 2026-11-29 早先已定，保持现状）；`load()`（手动/全量刷新）刻意没动。
 - Inspector 与全屏 overlay 共用 `InspectorInfo`：overlay 的节点来自 `files[index]`（由 `nodes` 派生），列表刷新后自动就是新数据；`loadQuiet` 里顺手按 key 重锚 overlay 下标（还在就移到新下标，不在了关掉 overlay）。
-- 验证：`tsc -b` 干净；`npm run build` 通过，主 JS 534.78 kB（改前 533.84 kB，+0.94 kB）；visual-check 默认模式通过；三二进制均报 0.22.0；回归逐项代码级核实（刷新后文件还在时详情更新、文件不在时 Inspector 清空并提示、刷新不闪骨架不丢选中）。诚实缺口：三项回归只在代码级核实，未做带真实选中态的运行时交互验证（需真机 mygo 环境），见清单 v0.22.0 一节新增项。
+- 验证：`tsc -b` 干净；`npm run build` 通过，主 JS 534.78 kB（改前 533.84 kB，+0.94 kB）；visual-check 默认模式通过；三二进制均报 0.22.0；回归逐项代码级核实（刷新后文件还在时详情更新、文件不在时 Inspector 清空并提示、刷新不闪骨架不丢选中）。诚实缺口：三项回归只在代码级核实，未做带真实选中态的运行时交互验证（需真机 旧壳环境），见清单 v0.22.0 一节新增项。
 - 同批用户决定（2026-11-29 13:06）：`browse.error` 跨目录报错仅当目录提示、不全局弹（理由：定时刷新，偶尔报错无所谓，一直有问题当前目录也会报错）；查代码确认现状即如此，不用改。
 
 ### 附：v0.23.0（2026-11-29，未推）
@@ -710,7 +710,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 
 - 地基：`upload.Session` 扩展（Provider / ExpiresAt / Fingerprint / Meta / Status、`IsResumable`、HashAlgo、`ComputeFingerprint` 指纹格式 `<size>:<mtimeUnixNano>:<sha256hex(前 1 MiB)>`）；迁移 v33–v39（`upload_sessions` 加 provider / session_blob / chunk_size / fingerprint / expires_at / status + expires 索引，旧行默认值：provider `''`、session_blob `'{}'`、chunk_size 0、fingerprint `''`、expires_at NULL、status `'active'`）；迁移 v40–v44（`transfers` 加 done_parts / total_parts / part_size / resumed_bytes / resumed，默认值全是“未知、未续传”）。
 - 驱动：S3、OneDrive、Drive、Dropbox、Box 五家实现 `storage.ResumableUploader`（各有 `resume_test.go`；Drive 的测试在 `drive_test.go`），Caps 已改回 true；MEGA 核实不可行、保持 false（go-mega 的 Upload 是单次调用随机密钥 + 内存 MAC 链，无重建路径，MEGA 也无查已传分片接口）；pCloud 保持 false（无已核实的续传 API）。Drime 仍是 v0.9.1 的实现，Caps true 不变。契约测试补 `ResumableUploader` 断言：drime / dropbox / s3 / drive / onedrive / box 六家 must 广告，pCloud must-NOT；MEGA 由 `AssertCapsMatchInterfaces` 覆盖（Caps false ↔ 未实现接口）。
-- 传输侧：`domain.Transfer` 新增 DoneParts / TotalParts / PartSize / ResumedBytes / Resumed 五字段（显示用记账，会话本身仍以 `upload_sessions` 为准）；`Requeue` 不再把 Done 归 0（只改状态、清 Error、Retries+1）；`mygo.ts` 重生成；TransferDock 显示 `x/y 片`、已续传（`已续传 · 从 X 继续`）、第 N 次重试——字段缺失时不渲染（`typeof` 守卫 + `totalParts > 0` / `resumedBytes > 0`），绝不从 size / partSize 推导数字。
+- 传输侧：`domain.Transfer` 新增 DoneParts / TotalParts / PartSize / ResumedBytes / Resumed 五字段（显示用记账，会话本身仍以 `upload_sessions` 为准）；`Requeue` 不再把 Done 归 0（只改状态、清 Error、Retries+1）；`rpc.ts` 重生成；TransferDock 显示 `x/y 片`、已续传（`已续传 · 从 X 继续`）、第 N 次重试——字段缺失时不渲染（`typeof` 守卫 + `totalParts > 0` / `resumedBytes > 0`），绝不从 size / partSize 推导数字。
 - 回归测试（本轮独立验证 agent 实跑，2026-11-29）：`go test ./...` 24 个包全过、0 FAIL；续传专项 S3 7 个、OneDrive 13 个、Drive 10 个、Dropbox 10 个、Box 6 个、Drime 8 个全过；契约测试全过；`TestRequeueKeepsDone`、`TestTransferResumeFieldsRoundTrip`（落盘往返 + 重存覆盖不留旧值）、小文件不建会话、会话失效重建、失败会话保留不 abort 均通过。
 
 #### 与原定出入
@@ -734,7 +734,7 @@ v0.9.1 之后仍未做的诚实缺口：真实账号端到端仍只测过 S3/R2�
 
 #### 验证（2026-11-29，独立验证 agent）
 
-- 版本六处一致 0.23.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行）、`mygo.json`；`react-refresh` 仍 0.17.0，`pdfjs-dist` 5.4.296、engines 行（`node >=20.15.0 || >=22.3.0`）未动。
+- 版本六处一致 0.23.0：`VERSION`、`internal/version/version.go`、`frontend/src/version.ts`、`frontend/package.json`、`frontend/package-lock.json`（第 3、9 行）、`旧壳配置`；`react-refresh` 仍 0.17.0，`pdfjs-dist` 5.4.296、engines 行（`node >=20.15.0 || >=22.3.0`）未动。
 - `go build ./...` 通过；`go test ./...` 24 个包 ok、0 FAIL（首遍即全绿，无 flaky、无需重跑）；`make lint` 退出码 0（PATH 含 `$HOME/tools/go/bin` 与 `~/go/bin`，golangci-lint 2.15.0 实跑，0 issues；gofmt + go vet + `tsc -b` 均干净）；`npm run build` 通过，主 JS `index-ey1WhbEu.js` 535,314 字节（535.31 kB；v0.22.0 是 534.78 kB，+0.53 kB）。
 - 三二进制均报 0.23.0：linux 实跑 `--version`（desktop / agent / cli）；darwin arm64 + amd64 双架构交叉编译，`file` 确认 Mach-O 架构、`strings` 确认各含 `0.23.0`。注：首次交叉编译 darwin-amd64-desktop 时 `/tmp`（512M tmpfs，仅剩 77M）报 `no space left on device`，改放 workspace 临时目录后成功——环境问题，与产品无关。
 - visual-check 三种模式全过（默认 / `VISUAL_MOUNTS=1` / `VISUAL_SLOW_LOAD=1`，均为 `VISUAL CHECK OK`，80 张截图）；抽看 `01-browse-empty.png` 与 `04-settings.png`，布局正常、无溢出。**但 visual-check 里没有 TransferDock 续传截图**：桩的 `Transfers` 恒为空，69 次截图调用无一覆盖传输坞；Dock 的续传显示只做了代码级核实（`TransferDock.tsx:110-116` 的 `typeof` 守卫），未做截图验证——见诚实缺口。

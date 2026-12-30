@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { CustomOAuthApp, ProxyEntry } from '../../mygo'
+import type { CustomOAuthApp, ProxyEntry } from '../../rpc'
 import { SHAREPOINT_PASTE_HINT, type ProviderKind } from '../../lib/sharepoint'
 import type { WizardStep } from './providers'
 import { OAUTH_HELP, OAUTH_JUMPBACK_NOTE, OAuthCodeFlow, OwnAppSecretField } from './oauth'

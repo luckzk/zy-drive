@@ -8,9 +8,9 @@ import (
 	"github.com/luckzk/zy-drive/internal/sync"
 )
 
-// api.go documents the Bind surface: the methods the frontend calls
-// through mygo.Bind (desktop) — one method per user action, all routed
-// through the app layer. The frontend never calls drivers or cloud APIs
+// api.go documents the RPC surface: the methods the frontend
+// calls through DesktopService (desktop) — one method per user
+// action, all routed through the app layer. The frontend never calls drivers or cloud APIs
 // directly. Method names are stable: renaming one breaks the generated
 // TypeScript client.
 //

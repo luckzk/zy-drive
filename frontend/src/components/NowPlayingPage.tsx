@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // NowPlayingPage — the expanded Now Playing page (v0.62.0 M1,
 // music-player-design §7.2, mockup v4 ②, minus the M2 parts).
-// A view inside the main window (mygo has one window): the
+// A view inside the main window (the shell has one window): the
 // mini bar's cover/title/⤢ opens it, 收起 closes it back to the
 // file list. Two pages: left = big designed cover + title /
 // artist · album + like (♥, wired to the real favorites) +
@@ -26,7 +26,7 @@
 // allowed (design §7.2/§12).
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import type { LyricLine, PlayerState, VisualizerState } from '../mygo'
+import type { LyricLine, PlayerState, VisualizerState } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatClockSecs } from '../lib/format'
 import { IconChevronDown } from './icons'

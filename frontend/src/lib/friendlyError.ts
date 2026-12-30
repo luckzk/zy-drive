@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // friendlyError — backend/Bind error -> plain language. Split
 // out of api/client.ts so the wording rules are unit-testable
-// without the mygo runtime (frontend/tests/friendlyError.test.mjs).
+// without the shell bridge (frontend/tests/friendlyError.test.mjs).
 // api/client re-exports these names; callers keep importing
 // from there.
 
@@ -46,13 +46,13 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   }
   // Two different failures used to share one sentence: (1) no
   // desktop backend at all (plain browser / dev shell — the
-  // mygo runtime is absent), (2) a request to a live backend
+  // shell bridge is absent), (2) a request to a live backend
   // that was interrupted or timed out mid-flight (WKWebView
   // "Load failed" after ~1 minute — the old synchronous
   // open-with download hit exactly this and was misreported
   // as "not connected"). They need different words: (1) is a
   // wrong-window problem, (2) is a retry problem.
-  if (/mygo\s*:\s*runtime|runtime not found|not in a mygo|mygo runtime/i.test(msg)) {
+  if (/桌面壳桥未注入|runtime not found/i.test(msg)) {
     return '未能连接到桌面后端。请在 ZyDrive 桌面窗口中打开，不要用浏览器直接访问。'
   }
   if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) {

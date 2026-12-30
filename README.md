@@ -84,18 +84,23 @@ or the [website feature table](https://zydrive.tool.mba/features.html).
 Requires Go 1.27+ and Node.js (for the frontend build).
 
 ```sh
-make build        # frontend + desktop + agent + CLI
-./build/zy-drive-desktop
+make build        # frontend + agent + CLI + core
+make run-core     # dev only: headless core serving the frontend
 ```
 
-Other targets: `make test`, `make lint`, `make fmt`.
+The macOS desktop app (Swift shell + Go core) is packaged on a
+Mac with `scripts/package-macos.sh`; release builds come from
+GitHub Releases. Other targets: `make test`, `make lint`,
+`make fmt`, `make generate-rpc` (regenerate the frontend RPC
+client after changing `internal/app` bind methods).
 
 ## Architecture
 
 - **Go backend, pure Go (no cgo)** — provider drivers behind a common
   interface, a shared sync engine, and SQLite (pure-Go driver) for local state.
-- **Desktop UI** — React + TypeScript in a mygo window shell; the same backend
-  powers the headless Agent.
+- **Desktop UI** — React + TypeScript in a Swift shell window,
+  talking to the Go core over a loopback RPC bridge; the same
+  backend powers the headless Agent.
 - **Credentials** — OAuth tokens and secrets are stored encrypted on your
   device; there is no ZyDrive server collecting your files.
 
@@ -137,8 +142,10 @@ API 原生实现，不用 rclone。
 
 官网：<https://zydrive.tool.mba>（默认英文，可切换中文）
 
-构建：需要 Go 1.27+ 与 Node.js，`make build` 后运行
-`./build/zy-drive-desktop`。
+构建：需要 Go 1.27+ 与 Node.js，`make build` 编前端、Agent、
+CLI 与 Go 核心；macOS 桌面 App（Swift 壳 + Go 核心）在 Mac 上
+用 `scripts/package-macos.sh` 打包，正式版从 GitHub Releases
+下载。
 
 许可证：核心 MPL-2.0，前端 MIT，Pro 模块与 Agent 服务端为专有部分（独立
 私有仓库）。

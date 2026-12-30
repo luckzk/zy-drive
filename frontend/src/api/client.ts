@@ -1,54 +1,24 @@
 // SPDX-License-Identifier: MIT
 // api client — the only layer allowed to talk to the Go backend.
-// Desktop (mygo window): calls go through mygo.Bind via the generated
-// client in ../mygo.ts (DesktopService, from internal/app/bind.go).
-// Dev shell: plain HTTP to the cmd/desktop dev server on
-// 127.0.0.1:18080 — only /api/health exists there, so the Bind methods
-// throw outside a mygo window. Callers must catch that and show a
-// human error, never fake data. The UI never calls a cloud API
+// Desktop (Swift shell window): calls go through the generated
+// RPC client in ../rpc.ts (DesktopService, from
+// internal/app/bind.go) over the shell bridge to the Go core.
+// Outside the desktop window the bridge is absent and the RPC
+// methods reject; callers must catch that and show a human
+// error, never fake data. The UI never calls a cloud API
 // directly.
-import { DesktopService } from '../mygo'
-import { bind } from 'mygo-runtime'
-import type { AddMountInputWithExtra, ProviderKind as WidenedProviderKind, SharePointBinding, SharePointDriveList, SharePointSiteList } from '../lib/sharepoint'
+import { DesktopService } from '../rpc'
+import type { AddMountInputWithExtra } from '../lib/sharepoint'
 
 export type { AddMountInputWithExtra, SharePointBinding, SharePointDrive, SharePointDriveList, SharePointExtra, SharePointSite, SharePointSiteList } from '../lib/sharepoint'
 
-// SharePoint 站点 / 文档库列表：后端重生成 mygo.ts 之前走
-// mygo-runtime bind 直调（与生成代码同一机制，见
-// lib/sharepoint.ts 的契约说明）。search 空 = 我关注的站点，
-// 非空 = 按名字搜索。
-const listSharePointSitesBind = bind<[string, string], SharePointSiteList>(
-  'DesktopService.ListSharePointSites',
-  (accessToken: string, search: string) => [accessToken, search],
-)
-const listSharePointDrivesBind = bind<[string, string], SharePointDriveList>(
-  'DesktopService.ListSharePointDrives',
-  (accessToken: string, siteId: string) => [accessToken, siteId],
-)
-// 重新授权读当前绑定（预选原库 / 换绑确认）：Mount 上不带
-// drive_id / site_id，从已存配置读。
-const getSharePointBindingBind = bind<[string], SharePointBinding>(
-  'DesktopService.GetSharePointBinding',
-  (mountId: string) => [mountId],
-)
-// 只粘贴 Refresh Token 时先换 Access Token 再拉站点：用向导
-// 当前选的应用（官方一键 / 自己的）与选的代理。
-const refreshSharePointTokenBind = bind<[string, string, string, string], { accessToken: string; refreshToken?: string }>(
-  'DesktopService.RefreshSharePointToken',
-  (clientId: string, clientSecret: string, refreshToken: string, proxyRef: string) => [
-    clientId,
-    clientSecret,
-    refreshToken,
-    proxyRef,
-  ],
-)
 import { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExit } from '../lib/friendlyError'
 
 export { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExit }
 import type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo } from '../lib/vault'
 
 export type { AddExistingVaultInput, CreateVaultInput, CreateVaultResult, VaultInfo }
-import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, DesktopUpdateStatus, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, ContentCacheInfo, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../mygo'
+import type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, DesktopUpdateStatus, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, ContentCacheInfo, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, SystemOpenResult, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  } from '../rpc'
 
 export type { AddMountInput, Agent, AgentCard, AgentGitHubCheck, AgentSpeedTestResult, AgentStatus, AgentTestResult, JobResponse, SystemInfo, UpdateResponse, AudioMetadata, BatchResult, BrowseState, ConflictChoice, DesktopUpdateCheck, DesktopUpdateStatus, ConflictDetail, DeletePolicyInfo, DrimeWorkspace, ExportResult, FavoriteItem, FileOpResult, GalleryItem, GalleryItemsPage, GallerySource, GallerySourceInput, ContentCacheInfo, GalleryThumbCacheInfo, GalleryThumbResult, GPGDecryptItem, GPGImportResult, GPGInspectResult, GPGKeyInfo, LyricLine, Mount, MountQuota, MountSummary, Node, OAuthStart, OAuthTokens, Plan, PlayerMpvStatus, PlayerResumeInfo, PlayerState, PlayerTrack, PlayerWatchItem, ExternalPlayer, OpenWithApp, ProState, ProStatus, ProviderKind, ProxyEntry, RecentItem, RestoreResult, Run, RunResponse, SearchAllResult, SearchGroup, SearchResult, Settings, SharedFile, SyncJob, Transfer, TransferStats, TrashItem, UploadResult, UploadSkipped, VersionInfo, VisualizerState,  }
 
@@ -116,14 +86,11 @@ function inactivePlayerState(): PlayerState {
   }
 }
 
-// v0.21.0 跨盘搜索的返回形状是 mygo.ts 生成的
+// v0.21.0 跨盘搜索的返回形状是 rpc.ts 生成的
 // SearchGroup / SearchAllResult（internal/app/bind.go），
-// 与后端同一份定义，不在这里另声明——以前直调
-// mygo-runtime bind 是因为当时 mygo.ts 还没重生成；
-// 生成代码里的 searchAll / setMountSearchLive 就是同一
-// 个 mygo-runtime bind 机制（同名方法、同一调用），
-// 所以现在改回 DesktopService 直接调用，行为完全一致，
-// 且 visual-check 桩按方法名拦截，两边都走得通。
+// 与后端同一份定义，不在这里另声明。searchAll /
+// setMountSearchLive 走生成代码的 DesktopService 直接调用，
+// visual-check 桩按方法名拦截。
 
 /** SideSel is one side of a sync job as the UI holds it. */
 export interface SideSel {
@@ -175,12 +142,12 @@ export const api = {
   search: (mountID: string, query: string, signal?: AbortSignal) =>
     signal ? DesktopService.search.with({ signal })(mountID, query) : DesktopService.search(mountID, query),
   // v0.21.0 跨盘搜索（roadmap §21）：一次搜全部挂载的盘，
-  // 结果按盘分组。走 mygo.ts 生成的 DesktopService.searchAll
+  // 结果按盘分组。走 rpc.ts 生成的 DesktopService.searchAll
   // / .setMountSearchLive（与上面其它 bind 同一机制）。
   // 字段含义：source 是这组结果的实际来源（live = 各家实时
   // 搜索，local = 本地文件名索引，可能不全）；rateLimited
   // 是该盘触发了限流（429），实时搜索已停，只剩本地结果。
-  // signal（#15，v0.25.0）：mygo 的 bind 支持 .with({signal})，
+  // signal（#15，v0.25.0）：生成的 bind 支持 .with({signal})，
   // abort 会取消 Go 方法的 context——改查询词、切目录、关
   // 对话框时在途搜索是真的被取消，而不只是不显示结果。
   searchAll: async (query: string, signal?: AbortSignal) =>
@@ -208,7 +175,7 @@ export const api = {
     if (!r) return { transfers: [], skipped: [], excluded: 0 }
     return { transfers: nonNull(r.transfers), skipped: nonNull(r.skipped), excluded: r.excluded ?? 0 }
   },
-  // V0.15.0: native file picker (mygo.Dialog.Open via the Go hook).
+  // V0.15.0: native file picker (shell NSOpenPanel via the Go hook).
   // Returns the chosen absolute paths, or [] when the user cancels.
   // Null from the binding means the backend produced nothing.
   pickFiles: async () => (await DesktopService.pickFiles()) ?? [],
@@ -319,7 +286,7 @@ export const api = {
   removeMount: (id: string) => DesktopService.removeMount(id),
   testMountConfig: (input: AddMountInputWithExtra) => DesktopService.testMountConfig(input as AddMountInput),
   testMount: (id: string) => DesktopService.testMount(id),
-  beginOAuth: (provider: WidenedProviderKind, clientID: string, region = '') => DesktopService.beginOAuth(provider as ProviderKind, clientID, region),
+  beginOAuth: (provider: ProviderKind, clientID: string, region = '') => DesktopService.beginOAuth(provider, clientID, region),
   pollOAuthCallback: (state: string) => DesktopService.pollOAuthCallback(state),
   cancelOAuth: (state: string) => DesktopService.cancelOAuth(state),
   // 189 天翼云盘扫码 / 密码登录（Phase 5 向导）：后端返回的
@@ -340,20 +307,20 @@ export const api = {
     nonNullOne(await DesktopService.addCloud189FamilyMount(sourceMountID, familyID)),
   transferCloud189FamilyToPersonal: (familyMountID: string, srcRef: string, dstRef: string) =>
     DesktopService.transferCloud189FamilyToPersonal(familyMountID, srcRef, dstRef),
-  builtinOAuthClientID: (provider: WidenedProviderKind) => DesktopService.builtinOAuthClientID(provider as ProviderKind),
+  builtinOAuthClientID: (provider: ProviderKind) => DesktopService.builtinOAuthClientID(provider),
   // The user's OWN OAuth app for a provider (separate store,
   // custom-oauth-clients.json) — never the builtin. The secret,
   // when saved, comes back in memory only, for the wizard to
   // pass to the exchange; the frontend never persists it.
-  getCustomOAuthApp: (provider: WidenedProviderKind) => DesktopService.getCustomOAuthApp(provider as ProviderKind),
-  saveCustomOAuthApp: (provider: WidenedProviderKind, clientID: string, clientSecret: string) =>
-    DesktopService.saveCustomOAuthApp(provider as ProviderKind, clientID, clientSecret),
-  deleteCustomOAuthApp: (provider: WidenedProviderKind) => DesktopService.deleteCustomOAuthApp(provider as ProviderKind),
+  getCustomOAuthApp: (provider: ProviderKind) => DesktopService.getCustomOAuthApp(provider),
+  saveCustomOAuthApp: (provider: ProviderKind, clientID: string, clientSecret: string) =>
+    DesktopService.saveCustomOAuthApp(provider, clientID, clientSecret),
+  deleteCustomOAuthApp: (provider: ProviderKind) => DesktopService.deleteCustomOAuthApp(provider),
   // v0.18.0: the exchange travels through the wizard's chosen
   // per-mount proxy (7th arg): "" follows the global setting,
   // "direct" goes direct, an id uses that proxy-list entry.
-  exchangeOAuthCode: (provider: WidenedProviderKind, clientID: string, clientSecret: string, code: string, state: string, tokenURL: string, proxyRef = '') =>
-    DesktopService.exchangeOAuthCode(provider as ProviderKind, clientID, clientSecret, code, state, tokenURL, proxyRef),
+  exchangeOAuthCode: (provider: ProviderKind, clientID: string, clientSecret: string, code: string, state: string, tokenURL: string, proxyRef = '') =>
+    DesktopService.exchangeOAuthCode(provider, clientID, clientSecret, code, state, tokenURL, proxyRef),
   getSettings: () => DesktopService.getSettings(),
   saveSettings: (s: Settings) => DesktopService.saveSettings(s),
   // V0.9.0: in-place re-authorization (same mount, new credentials),
@@ -364,13 +331,13 @@ export const api = {
   // 搜索）→ 选文档库（alreadyAdded 的已添加置灰）。null
   // 返回按 bug 处理，空列表是合法空状态、原样给向导。
   listSharePointSites: async (accessToken: string, search: string) =>
-    nonNullOne(await listSharePointSitesBind(accessToken, search)),
+    nonNullOne(await DesktopService.listSharePointSites(accessToken, search)),
   listSharePointDrives: async (accessToken: string, siteId: string) =>
-    nonNullOne(await listSharePointDrivesBind(accessToken, siteId)),
+    nonNullOne(await DesktopService.listSharePointDrives(accessToken, siteId)),
   getSharePointBinding: async (mountId: string) =>
-    nonNullOne(await getSharePointBindingBind(mountId)),
+    nonNullOne(await DesktopService.getSharePointBinding(mountId)),
   refreshSharePointToken: async (clientId: string, clientSecret: string, refreshToken: string, proxyRef = '') =>
-    nonNullOne(await refreshSharePointTokenBind(clientId, clientSecret, refreshToken, proxyRef)),
+    nonNullOne(await DesktopService.refreshSharePointToken(clientId, clientSecret, refreshToken, proxyRef)),
   listS3Buckets: async (input: AddMountInput) => nonNull(await DesktopService.listS3Buckets(input)),
   batchDownload: (mountID: string, refs: string[], destDir: string) => DesktopService.batchDownload(mountID, refs, destDir),
   batchCopy: (srcMount: string, refs: string[], dstMount: string, dstRef: string) =>
@@ -389,7 +356,7 @@ export const api = {
   listVersions: async (mountID: string, ref: string) => nonNull(await DesktopService.listVersions(mountID, ref)),
   restoreVersion: (mountID: string, ref: string, versionID: string) =>
     DesktopService.restoreVersion(mountID, ref, versionID),
-  // v0.22.0 分享与预签名直链：走 mygo.ts 生成的
+  // v0.22.0 分享与预签名直链：走 rpc.ts 生成的
   // DesktopService.shareLink / .revokeShare / .presignedURL
   // （internal/app/share.go + bind.go）。返回形状与后端
   // 同一份定义：ShareLink {url, expiresAt, canRevoke}、
@@ -503,10 +470,7 @@ export const api = {
   playerBringToFront: () => DesktopService.playerBringToFront(),
   playerMpvStatus: async (): Promise<PlayerMpvStatus | null> => await DesktopService.playerMpvStatus(),
   // v0.62.0 (M1 music player): the audio session + queue
-  // controls. The binds are hand-added in mygo.ts until the
-  // backend M1 lands and `mygo generate` rewrites them — the
-  // call shapes are identical either way, so these wrappers do
-  // not change on regeneration.
+  // controls, through the generated DesktopService binds.
   playerPlayAudio: (mountID: string, ref: string, dirRef: string, resume: boolean) =>
     DesktopService.playerPlayAudio(mountID, ref, dirRef, resume),
   // v0.72.9: embedded album art (data URL, '' when none).

@@ -9,7 +9,7 @@
 // 或 onToast）；口令 / 恢复码只进 api 调用，不落盘。
 import { useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import type { Mount } from '../mygo'
+import type { Mount } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { providerLabel } from '../lib/format'
 import {

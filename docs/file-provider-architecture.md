@@ -858,14 +858,15 @@ CREATE INDEX IF NOT EXISTS idx_fp_items_parent ON fp_items(domain_id, parent_id)
 
 ## 8. 签名与打包
 
-### 8.1 现状（已核实）：现在没有任何签名
+### 8.1 现状（历史记录，2026-11-30 核实）：当时没有任何签名
 
-- `Makefile` 的 `app` 目标只做一件事：`mygo build -platform darwin/arm64 -skip-dmg`
-  （`APP_PLATFORM ?= darwin/arm64`），产出 `build/darwin-arm64/ZyDrive.app`。
-  没有签名步骤，没有公证步骤，没有 entitlements 文件，没有 Xcode 工程。
-- `mygo.json`：`identifier: com.luckzk.zy-drive`，`name: ZyDrive`，
-  `main: ./cmd/desktop`，`out: build`；Go 1.27.3，mygo v0.10.0。
-- 结论：签名/打包对 FP 是**从零新建**，不是在现有流程上加一步。
+- 当时桌面打包只有旧壳一条路线，产出
+  `build/darwin-arm64/ZyDrive.app`，没有签名/公证步骤，
+  没有 entitlements 文件。旧壳路线现已删除：桌面为
+  Swift 壳 + Go 核心，`scripts/package-macos.sh` 组装、
+  分层 ad-hoc 签名（CI 同款），bundle id
+  `com.luckzk.zy-drive`。
+- 当时结论：签名/打包对 FP 是**从零新建**，不是在现有流程上加一步。
 
 ### 8.2 已定口径：不开 Apple Developer Program（用户 2026-12-17 定）
 
@@ -983,7 +984,7 @@ M0 干净 Mac 验证清单（逐项记录结论，失败项进回退阶梯）：
   （33.0.0 引入沙箱后 13 上跑不了）；Nimbus 15+；FreeDroid 15.4+。
 - **建议：FP 目标 macOS 14+。** 理由：FreeMount 骨架本身就是 14+，
   照抄不用降级适配；用户的机器是 Tahoe 26，不受影响；ZyDrive
-  桌面本身的下限（mygo 的下限）不受 FP 影响——FP 只是桌面里的
+  桌面本身的下限不受 FP 影响——FP 只是桌面里的
   一个可选模式，低版本 macOS 上 FP 开关直接隐藏（Caps 规则：
   能力缺失隐藏，不置灰）。
 - **已定：14+**（用户 2026-11-30，见 §10.4 Q2）。
@@ -993,21 +994,20 @@ M0 干净 Mac 验证清单（逐项记录结论，失败项进回退阶梯）：
 **打包脚本（`scripts/package-macos.sh`，替代旧稿 §8.3 的公证流程）：**
 
 ```
-1. mygo build -platform darwin/arm64 -skip-dmg          （不变）
-2. xcodebuild -project ZyDriveFileProvider.xcodeproj     （编扩展 + 小助手）
+1. swiftc 编 Swift 壳 + Go 核心（cmd/core）            （现路线）
+2. swiftc 直编 File Provider 扩展 + 小助手             （编扩展 + 小助手）
 3. cp -R ZyDriveFileProvider.appex \
       build/darwin-arm64/ZyDrive.app/Contents/PlugIns/  （注入）
 4. codesign 内层先签 .appex 与小助手，再签整个 .app，
    身份为自签证书（§8.4），带各自 entitlements
 5. codesign --verify --deep --strict 自检
-6. ditto -c -k --keepParent 打 zip 分发（.dmg 另议，mygo 现为 -skip-dmg）
+6. ditto -c -k --keepParent 打 zip 分发（.dmg 另议）
 ```
 
 - 无公证、无 hardened runtime 强制要求（那是公证的前提，已不做）；
   entitlements 两个文件（应用/扩展）确切 key 以 FreeMount 工程为准、
   M0 核实回填。Xcode 工程放仓库根 `ZyDriveFileProvider/`。
-- 第一版不改 `make app` 默认行为（仍产出不含扩展的包），含扩展的
-  自签包只走新脚本；全量阶段再议是否合并，避免污染现有发布流程。
+- 含扩展的包只走 `scripts/package-macos.sh`（CI 与本地同款）。
 - 自签私钥不进仓库、不进脚本、不进日志；脚本从本机钥匙串取证书。
 
 **分发与首次打开引导（设置页 + 官网 + 下载页同口径，只标注不执行官网改动）：**
@@ -1212,7 +1212,7 @@ Drive 也能做，但第一版第一个里程碑就要同时啃原生文档，�
   TokenSource 单飞 + 60 秒余量；凭证 AES-256-GCM + master.key；
   持续同步游标绑基线按任务存；`nodes`/`idmap` 表结构；冲突规则与删除闸阈值；
   FUSE 的 watcher 间隔（60 秒 / 5 分钟）；`make app` 无签名；
-  mygo.json 的 identifier；FreeMount 模式 A 与 MIT 协议；
+  当时旧壳配置的 identifier；FreeMount 模式 A 与 MIT 协议；
   Nextcloud 的 UUID domain 与 GPL/LGPL；FreeDroid 的 XPC 规则；
   Go 写不了扩展（穷举未发现反例）。
 
@@ -1323,8 +1323,8 @@ File Provider 以后只换表面（同一套核心 + 同一个缓存 + 同一套
   `internal/sync/deletegate.go`：20 / 10% 阈值与“恰好等于不触发”。
 - `internal/sync/state.go`：`Baseline` 与 `BaselineStore`。
 - `internal/mount/`（FUSE 后端）：已于 v0.73.9 整包删除。
-- `cmd/desktop/main.go:144,151,171,186`：启动顺序。
-- `Makefile` + `mygo.json`：`make app` 流程、identifier、Go 1.27.3、mygo v0.10.0。
+- `旧桌面入口:144,151,171,186`：启动顺序。
+- `Makefile` + 当时旧壳配置：打包流程、identifier、Go 1.27.3、旧壳 v0.10.0（历史记录）。
 - `frontend/src/pages/Settings.tsx:1112`：设置页已有 `'mount'` 专页。
 - `internal/storage/providers/drive/drive.go:426-440,805-833`：
   原生文档 `files.export`、Search 无父路径、`Delta` 实现。

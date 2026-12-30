@@ -11,7 +11,7 @@
 // 自动匹配与远程一致；已解好的文件重试时不会重复解。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { GPGInspectResult, GPGKeyInfo } from '../mygo'
+import type { GPGInspectResult, GPGKeyInfo } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import {
   REMEMBER_OPTIONS,

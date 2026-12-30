@@ -56,7 +56,7 @@
 | WP-06 Xcode 工程与扩展骨架 | `ZyDriveFileProvider/`：扩展 + 小助手两 target、entitlements、App Group、共享 Keychain（受限 entitlement 无付费账号可用性按架构 §8.3 回退阶梯验证）；骨架照 FreeMount（MIT，保留许可声明）逐文件读过再抄；FruitBasket 许可原文核实 | WP-01 | M | 工程能编出 `.appex` 与小助手；entitlements key 与 §12 对照表一致；干净 Mac 上扩展可被发现/加载（或阶梯落点明确） | 是（M0 会话，干净 Mac） |
 | WP-07 Swift 扩展主体 | §5 全部模块：Enumerator、Item 映射、HTTP 客户端、描述符读取、进度、错误翻译 | WP-01、06 | L | Swift 单测过（§11.2）；对 mock daemon 能枚举/下载/上传 | 是（M0/M1 会话） |
 | WP-08 小助手与 domain 管理 | 注册/注销/改名 domain、回环 token 生成轮换、描述符写入；Go 侧 `fpdomains.go` 调小助手 | WP-02、06 | M | 注册后 Finder 出现条目、注销后消失、改名行为有结论（架构 §4.4） | 是（M0 会话） |
-| WP-09 打包脚本（第一版） | `scripts/package-macos.sh`：mygo build → xcodebuild → 注入 PlugIns → 自签证书签名（内层先签）→ 打 zip；不改 `make app` 默认行为（架构 §8.7）；自签证书生成与私钥备份流程一并落地（架构 §8.4） | WP-06 | S | 一条命令出含扩展的自签 `.app`；`codesign --verify --deep --strict` 过；干净 Mac 下载解压后按引导能放行打开 | 是（M0 会话，干净 Mac） |
+| WP-09 打包脚本（第一版） | `scripts/package-macos.sh`：旧壳打包 → xcodebuild → 注入 PlugIns → 自签证书签名（内层先签）→ 打 zip；不改 `make app` 默认行为（架构 §8.7）；自签证书生成与私钥备份流程一并落地（架构 §8.4） | WP-06 | S | 一条命令出含扩展的自签 `.app`；`codesign --verify --deep --strict` 过；干净 Mac 下载解压后按引导能放行打开 | 是（M0 会话，干净 Mac） |
 | WP-10 设置页 FP 专页（第一版） | 挂载专页：OneDrive/Drive 每盘开关 + 状态词 + Pro 标记与升级引导 + 首次开启三步引导 + 在 Finder 中显示 + 删除本地副本 + 重置 FP 数据 + FUSE 组并存呈现与同盘双开拦截（架构 §9.6） | WP-08 | M | 两家开关能开/关；状态与 §6 状态机一致；未购 Pro 点开启走升级引导 | 是（M1 会话） |
 | WP-11 OneDrive 接入（M1+M2） | delta 发现器接线、懒枚举、暂存下载、暂存上传、ETag 条件写新加（或兜底比对）、冲突副本、改名保 ID、路径/非法字符校验、个人 vs 工作/学校端点核实（§8.1） | WP-03、05、07、08、10 | L | 架构 §9.3 M1 三条 + M2 前两条验收全过；§11.5 OneDrive 用例全勾 | 是（M1、M2 会话） |
 | WP-12 Google Drive 接入（M2+M3） | changes 发现器、ID 映射与同名共存、懒枚举、暂存下载、原生文档只读物化、上传/改名/删除、条件写核实（或 Stat+md5 兜底）、750 GB 限额错误映射（§8.2） | WP-11 | L | 架构 §9.3 M2 后两条 + M3 第一条验收全过；§11.5 Drive 用例全勾 | 是（M2、M3 会话） |
@@ -121,7 +121,7 @@ M0 验收就是架构 §9.3 的五条，集中在一次 Mac 会话里验完（§
 
 **WP-08 小助手与 domain**：- [ ] register/remove/rename 命令与 JSON 结果，验收：M0 真机注册/注销通；- [ ] token 生成/轮换 + Keychain 写入，验收：轮换后旧 token 被 daemon 拒；- [ ] 描述符写入与端口更新，验收：daemon 重启换端口后扩展自动跟上；- [ ] Go 侧 fpdomains.go 状态机接线（§6），验收：enabling 超时转 error 单测过。
 
-**WP-09 打包脚本**：- [ ] 自签证书生成 + 私钥离线备份流程，验收：换机能用备份恢复签名身份；- [ ] mygo build → xcodebuild → 注入 → 自签证书签名（内层先签）→ 打 zip 一条命令，验收：codesign --verify --deep --strict 过；- [ ] 不改 make app 默认行为，验收：make app 产物与改前一致；- [ ] 脚本失败时报错指明哪一步，验收：故意断一步能定位；- [ ] 干净 Mac 下载解压放行全流程，验收：按引导三条路径至少一条通、提示原文记录回填架构 §8.7。
+**WP-09 打包脚本**：- [ ] 自签证书生成 + 私钥离线备份流程，验收：换机能用备份恢复签名身份；- [ ] 旧壳打包 → xcodebuild → 注入 → 自签证书签名（内层先签）→ 打 zip 一条命令，验收：codesign --verify --deep --strict 过；- [ ] 不改 make app 默认行为，验收：make app 产物与改前一致；- [ ] 脚本失败时报错指明哪一步，验收：故意断一步能定位；- [ ] 干净 Mac 下载解压放行全流程，验收：按引导三条路径至少一条通、提示原文记录回填架构 §8.7。
 
 **WP-10 设置页 FP 专页**：- [ ] 两家开关 + 状态词 + 状态机呈现（§6.2），验收：各状态（含 Pro 过期只读）逐个可达且文案对；- [ ] Pro 标记与升级引导，验收：未购 Pro 点开启走引导不报错；- [ ] Gatekeeper 放行引导入口（首次打开/更新后），验收：文案与架构 §8.7 三条路径一致；- [ ] 首次开启三步引导，验收：新用户路径走通；- [ ] 在 Finder 中显示/删除本地副本/重置 FP 数据，验收：三动作真机有效；- [ ] FUSE 组并存 + 同盘双开拦截，验收：双开被拦且文案明说先关哪个；- [ ] 其余各盘不显示 FP 开关 + 顶部说明句，验收：截图核对。
 

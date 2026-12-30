@@ -30,7 +30,7 @@ func TestConfirmExit(t *testing.T) {
 		t.Fatalf("quit hook called %d times, want 1", quits)
 	}
 	// A second true decision re-runs the hook (the flag is already
-	// set); mygo.App.Quit itself is idempotent while quitting.
+	// set); the quit hook itself is idempotent while quitting.
 	a.ConfirmExit(true)
 	if quits != 2 {
 		t.Fatalf("second ConfirmExit(true): quit hook called %d times, want 2", quits)

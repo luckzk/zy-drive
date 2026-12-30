@@ -19,7 +19,7 @@
 // overwrites a newer one), per-group source + rate-limit notes,
 // honest empty state naming the drives searched.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { Mount } from '../mygo'
+import type { Mount } from '../rpc'
 import { api, friendlyError, type SearchGroup } from '../api/client'
 import { formatSize, formatTime } from '../lib/format'
 import { useClosing } from './motion'
@@ -102,7 +102,7 @@ export default function CommandPalette({
   // slower earlier response never overwrites a newer one.
   const searchSeq = useRef(0)
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // #15: the in-flight search's AbortController. mygo aborts the
+  // #15: the in-flight search's AbortController. The bridge aborts the
   // Go call's context when the signal fires, so a superseded
   // search stops on the backend too — the seq guard alone only
   // hid its result while the call kept running (and kept holding

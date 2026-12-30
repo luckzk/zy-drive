@@ -3,7 +3,7 @@
 // 钥匙显示名、自动选钥的优先顺序、导入结果的人话汇总。
 // 选钥原则（模拟人类操作）：能自动对上的绝不让用户选；
 // 多把都对得上时，默认钥匙优先，其次最近用过的，最后第一把。
-import type { GPGImportResult, GPGKeyInfo } from '../mygo'
+import type { GPGImportResult, GPGKeyInfo } from '../rpc'
 
 const GPG_EXTS = ['.gpg', '.pgp', '.asc']
 

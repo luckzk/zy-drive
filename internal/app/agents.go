@@ -132,7 +132,7 @@ func (a *App) AddAgent(ag *domain.Agent) error {
 	if ag.Address == "" {
 		return fmt.Errorf("app: agent address is required")
 	}
-	// Zero timestamps must not survive: the mygo JSON binding rejects
+	// Zero timestamps must not survive: the RPC JSON decoding rejects
 	// "" for time.Time outright (2026-12-01: adding an Agent from
 	// Settings failed before reaching the DB because the new-agent
 	// form sent createdAt/updatedAt as empty strings), and a zero

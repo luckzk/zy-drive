@@ -23,7 +23,7 @@ import (
 )
 
 // startTestWorker runs the transfer worker with the app's executor
-// (the same code path cmd/desktop wires up) until the test ends.
+// (the same code path cmd/core wires up) until the test ends.
 // The worker is also assigned to a.Worker, like main does —
 // CancelTransfer needs it.
 func startTestWorker(t *testing.T, a *App) {

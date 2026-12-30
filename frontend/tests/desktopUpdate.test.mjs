@@ -14,8 +14,11 @@ import {
   truncateNotes,
   updatePhaseLabel,
   updateProgressText,
+  shouldShowUpdateSuccess,
   updateResultKey,
   updateResultText,
+  updateSuccessAckKey,
+  updateSuccessTitle,
 } from '../src/lib/desktopUpdate.ts'
 
 const st = (over) => ({
@@ -182,4 +185,27 @@ test('updateResultKey：同一结论同键，新结论（同版本同文案）�
   assert.notEqual(updateResultKey(r), updateResultKey({ ...r, ok: true }))
   assert.equal(updateResultKey(null), '')
   assert.equal(updateResultKey(undefined), '')
+})
+
+test('更新成功弹窗：首开弹、关掉同版本不弹、新版本再弹、失败不弹', () => {
+  const ok54 = { ok: true, version: '0.73.54', time: '2026-12-30T10:00:00+0800' }
+  // 首开（无已读）弹；标题带 v 前缀版本号。
+  assert.equal(shouldShowUpdateSuccess(ok54, null), true)
+  assert.equal(updateSuccessTitle(ok54), '已更新到 v0.73.54')
+  // 关闭后按版本记已读：同一版本（哪怕结论时间不同）不弹。
+  const acked = updateSuccessAckKey(ok54)
+  assert.equal(acked, 'v0.73.54')
+  assert.equal(shouldShowUpdateSuccess(ok54, acked), false)
+  assert.equal(shouldShowUpdateSuccess({ ...ok54, time: '2026-12-31T10:00:00+0800' }, acked), false)
+  // 再更新到新版本：键不同，再弹。
+  const ok55 = { ok: true, version: '0.73.55', time: '2026-12-31T10:00:00+0800' }
+  assert.equal(shouldShowUpdateSuccess(ok55, acked), true)
+  // 失败不弹窗（走 Toast/横幅），无结果不弹。
+  assert.equal(shouldShowUpdateSuccess({ ok: false, version: '0.73.55' }, null), false)
+  assert.equal(shouldShowUpdateSuccess(null, null), false)
+  assert.equal(updateSuccessAckKey({ ok: false }), '')
+  // 版本带 v 前缀/缺失都不编：标题与已读键兜底。
+  assert.equal(updateSuccessTitle({ ok: true, version: 'v0.73.54' }), '已更新到 v0.73.54')
+  assert.equal(updateSuccessTitle({ ok: true }), '已更新到最新版')
+  assert.notEqual(updateSuccessAckKey({ ok: true, time: 't1' }), '')
 })

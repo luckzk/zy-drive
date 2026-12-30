@@ -22,8 +22,8 @@ import (
 // this package; this file is the only bridge.
 //
 // Why a loopback HTTP server: PlaybackURL mints
-// zydrive-preview:// token URLs, a scheme registered inside
-// the mygo webview (cmd/desktop/mygo.go) — mpv runs as an
+// zydrive-preview:// token URLs, a scheme handled inside
+// the shell webview — mpv runs as an
 // external process and cannot resolve it. So the App also
 // serves the SAME preview proxy (same tokens, same sliding
 // renewal, same Range handling) on a loopback TCP port, and
@@ -179,8 +179,8 @@ func (a *App) playerDB() *sql.DB {
 	return a.DB.SQL
 }
 
-// ShutdownPlayer stops mpv if it is playing. Called from
-// cmd/desktop after the window loop returns: no orphan mpv may
+// ShutdownPlayer stops mpv if it is playing. Called by
+// cmd/core during shutdown: no orphan mpv may
 // keep playing after ZyDrive quits. Safe to call when the
 // player was never used.
 func (a *App) ShutdownPlayer() {

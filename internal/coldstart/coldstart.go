@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-// Package coldstart is the shared cold-start timing probe for
-// the Swift-shell vs mygo comparison (docs/swift-shell-plan.md
-// stage 3). Both shells log the same line shape to the same
-// desktop.log so a dual-machine run is directly comparable:
+// Package coldstart is the cold-start timing probe for the
+// Swift shell + Go core. Shell and core log the same line
+// shape to the same desktop.log:
 //
 //	[cold-start] shell=swift stage=first-rpc elapsed_ms=1234
-//	[cold-start] shell=mygo  stage=first-rpc elapsed_ms=1234
 //
-// Stages: process-start (t0), window-created (mygo) /
-// core-ready + page-loaded (swift), first-rpc (the frontend
+// Stages: process-start (t0), core-ready + page-loaded,
+// first-rpc (the frontend
 // probe's DesktopService.GetVersions call reaching Go — the
 // page has loaded and the bridge round-trips). The probe is
 // opt-in via ZYDRIVE_COLD_START_PROBE=1 so normal launches log
@@ -33,11 +31,10 @@ var (
 // Enabled reports whether the probe is switched on.
 func Enabled() bool { return os.Getenv("ZYDRIVE_COLD_START_PROBE") == "1" }
 
-// Start records t0 for this shell ("swift" or "mygo") and logs
+// Start records t0 for this shell ("swift") and logs
 // process-start. The Swift shell passes its own launch time to
 // the core via ZYDRIVE_COLD_START_T0_MS (epoch ms) so core-side
-// stages measure from shell launch, not core launch — the same
-// t0 the mygo single process measures from.
+// stages measure from shell launch, not core launch.
 func Start(shellName string) {
 	if !Enabled() {
 		return

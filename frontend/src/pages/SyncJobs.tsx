@@ -15,8 +15,8 @@
 // Jobs are persisted in SQLite via listSyncJobs/saveSyncJob. There is
 // no demo data: an empty list is an honest empty state.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent, JobProgress, Mount, RunResponse, SyncJob } from '../mygo'
-import { events } from '../mygo'
+import type { Agent, JobProgress, Mount, RunResponse, SyncJob } from '../rpc'
+import { events } from '../rpc'
 import { api, friendlyError, friendlyErrorOrNull } from '../api/client'
 import { formatTime } from '../lib/format'
 import { cumulativePercent } from '../lib/syncRemaining'
@@ -484,8 +484,8 @@ export default function SyncJobsPage({
   }, [refreshAgentProgress])
 
   // Sync completion events (v0.22.0): the same
-  // "zydrive:app-event" mygo event as browse refreshes
-  // (cmd/desktop/mygo.go). A job run from this page ("立即同步")
+  // "zydrive:app-event" shell event as browse refreshes.
+  // A job run from this page ("立即同步")
   // already reports inline with its counts in doRunNow, so its
   // event is skipped — otherwise the generic line would
   // overwrite the detailed one. Runs started elsewhere (Agent,
@@ -495,7 +495,7 @@ export default function SyncJobsPage({
   // renders it through friendlyErrorOrNull and only shows the raw
   // text behind a "查看原始错误" toggle, never verbatim) and
   // leave an info line naming the job.
-  // Outside a mygo window there is no event source and
+  // Outside the desktop window there is no event source and
   // subscribing throws; the page still reloads on visit.
   useEffect(() => {
     let off: (() => void) | undefined
@@ -515,7 +515,7 @@ export default function SyncJobsPage({
         )
       })
     } catch {
-      // No mygo event source here; the page still reloads on visit.
+      // No shell event source here; the page still reloads on visit.
     }
     return () => {
       off?.()

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SyncJobs 运行记录（自 SyncJobs.tsx 机械拆分，行为不变）。
-import type { JobProgress, RunResponse, SyncJob } from '../../mygo'
+import type { JobProgress, RunResponse, SyncJob } from '../../rpc'
 import { formatDurationSecs, formatSize, formatSpeed, formatTime } from '../../lib/format'
 import { RunError } from './run-panel'
 

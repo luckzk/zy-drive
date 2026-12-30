@@ -38,8 +38,8 @@ type Account struct {
 }
 
 // AddMountInput is the wizard's payload for registering one mount
-// with credentials. It is flat on purpose: mygo.Bind generates the
-// TypeScript client from it, and every field is one form input.
+// with credentials. It is flat on purpose: the generated TypeScript
+// RPC client (frontend/src/rpc.ts) mirrors it, and every field is one form input.
 // Secrets travel here only in memory, from the user's own Mac UI;
 // they are encrypted before anything is written to SQLite.
 type AddMountInput struct {

@@ -14,8 +14,8 @@
 // multi-select and download match the file list. Vaults never
 // appear as sources.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ExternalPlayer, GalleryItem, GallerySource, GalleryThumbResult, Mount, Node } from '../mygo'
-import { events } from '../mygo'
+import type { ExternalPlayer, GalleryItem, GallerySource, GalleryThumbResult, Mount, Node } from '../rpc'
+import { events } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatDurationSecs, formatSize, formatTime, providerLabel } from '../lib/format'
 import { mapLimit } from '../lib/parallel'
@@ -81,9 +81,8 @@ function itemKey(it: GalleryItem): string {
 }
 
 // The backend's placeholder reason (gallery_thumb.go) rides
-// on the result; the generated mygo type does not carry it
-// yet, so read it through this local widening.
-type ThumbResult = GalleryThumbResult & { reason?: string }
+// on the result as GalleryThumbResult.reason.
+type ThumbResult = GalleryThumbResult
 
 // Drives whose paths compare case-insensitively for source
 // overlap (mirrors the backend's galleryCaseInsensitivePaths).

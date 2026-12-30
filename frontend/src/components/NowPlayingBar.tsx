@@ -7,7 +7,7 @@
 // controls — those live in the mpv window (zy-osc script).
 // The parent (App) only renders it while state.active is true
 // and owns the api calls behind onBringToFront / onStop.
-import type { PlayerState } from '../mygo'
+import type { PlayerState } from '../rpc'
 import { formatClockSecs } from '../lib/format'
 
 export default function NowPlayingBar({

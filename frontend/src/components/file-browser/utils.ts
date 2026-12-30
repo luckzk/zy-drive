@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import type { Node } from '../../mygo'
+import type { Node } from '../../rpc'
 import type { SortDir, SortKey } from '../FileTable'
 
 export interface Crumb {

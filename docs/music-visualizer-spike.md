@@ -202,8 +202,8 @@ ffmpeg -re -ss <pos> -i <url> -filter_complex \
   由同一份 `previewProxy` handler 在 loopback TCP 上服务（含 Range：只认
   `bytes=<start>-` 与 `bytes=<start>-<end>`；支持 `storage.RangedReader` 的盘直通，
   否则重开丢弃到偏移）。`internal/app/preview_proxy.go` 头部注释亦同。
-- 但 dev-shell（`cmd/desktop/mygo.go` 的 `runDevShell`）只服静态前端 + `/api/health`，
-  **没有调用 bound 方法的 HTTP 入口**；mygo 绑定要 webview，VM 无 webview。
+- 但 dev-shell（`旧桌面入口` 的 `runDevShell`）只服静态前端 + `/api/health`，
+  **没有调用 bound 方法的 HTTP 入口**；RPC 绑定要 webview，VM 无 webview。
   另写 harness 调 `App.PlaybackURL` + `App.PreviewHandler()` 的尝试做到一半：
   Go 工具链存在（`/home/hatch/.local/go/bin/go` 1.27.3，`go build ./internal/app/` 离线 15 秒通过），
   但模块外程序不能 import `internal/*` 包；把 harness 放进仓库复制品里需要复制/构建仓库代码，
