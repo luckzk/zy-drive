@@ -10,6 +10,7 @@ import {
   hasRunningWork,
   installOverlayText,
   nextInstallStage,
+  pollDesktopUpdateResult,
   isUpdateActive,
   truncateNotes,
   updatePhaseLabel,
@@ -208,4 +209,51 @@ test('更新成功弹窗：首开弹、关掉同版本不弹、新版本再弹�
   assert.equal(updateSuccessTitle({ ok: true, version: 'v0.73.54' }), '已更新到 v0.73.54')
   assert.equal(updateSuccessTitle({ ok: true }), '已更新到最新版')
   assert.notEqual(updateSuccessAckKey({ ok: true, time: 't1' }), '')
+})
+
+test('结果文件延迟出现：轮询等到成功结论，弹窗仍弹', async () => {
+  // 安装脚本先拉起新版、等 3 秒才写结果：前几次查不到，
+  // 之后出现。只查一次的旧逻辑在这里永远拿不到结论。
+  const ok = { ok: true, version: '0.73.58', time: '2026-12-30T22:00:00+0800' }
+  let calls = 0
+  const sleeps = []
+  const r = await pollDesktopUpdateResult(
+    async () => {
+      calls += 1
+      return calls < 4 ? { lastResult: null } : { lastResult: ok }
+    },
+    { attempts: 30, intervalMs: 1000, sleep: async (ms) => { sleeps.push(ms) } },
+  )
+  assert.deepEqual(r, ok)
+  assert.equal(calls, 4)
+  assert.deepEqual(sleeps, [1000, 1000, 1000])
+  assert.equal(shouldShowUpdateSuccess(r, null), true)
+  // 关掉后同版本不重弹（只弹一次语义不变）。
+  assert.equal(shouldShowUpdateSuccess(r, updateSuccessAckKey(r)), false)
+})
+
+test('普通启动无结论：查满有限次数即停，不常驻轮询', async () => {
+  let calls = 0
+  const r = await pollDesktopUpdateResult(
+    async () => { calls += 1; return { lastResult: null } },
+    { attempts: 5, sleep: async () => {} },
+  )
+  assert.equal(r, null)
+  assert.equal(calls, 5)
+  // 接口抛错（旧后端）也查满为止，不抛给调用方。
+  let errCalls = 0
+  const r2 = await pollDesktopUpdateResult(
+    async () => { errCalls += 1; throw new Error('no such method') },
+    { attempts: 3, sleep: async () => {} },
+  )
+  assert.equal(r2, null)
+  assert.equal(errCalls, 3)
+  // 组件卸载（shouldContinue 转假）立刻停。
+  let aliveCalls = 0
+  const r3 = await pollDesktopUpdateResult(
+    async () => { aliveCalls += 1; return { lastResult: null } },
+    { attempts: 30, sleep: async () => {}, shouldContinue: () => aliveCalls < 2 },
+  )
+  assert.equal(r3, null)
+  assert.equal(aliveCalls, 2)
 })

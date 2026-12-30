@@ -137,6 +137,41 @@ export function shouldShowUpdateSuccess(
   return key !== '' && key !== (ackedKey ?? '')
 }
 
+// 首开等安装结论的有限轮询。安装脚本先拉起新版、确认进程
+// 存活几秒后才写结果文件（写早了新版崩掉回滚时结论就假
+// 了），新版页面挂载时查一次多半还查不到——只查一次的话
+// 成功弹窗正常路径永远不弹（2026-12-30 审计）。所以挂载
+// 后每秒查一次、最多查满 attempts 次：结论延迟几秒出现也
+// 能弹；普通启动没有结论，查满就停，不常驻轮询。fetch 抛
+// 错（旧后端无此接口）同样查满为止，不打扰。sleep 可注入
+// 便于单测；shouldContinue 为假（组件已卸载）立刻停。
+export const UPDATE_RESULT_POLL_ATTEMPTS = 30
+export const UPDATE_RESULT_POLL_INTERVAL_MS = 1000
+
+export async function pollDesktopUpdateResult(
+  fetchStatus: () => Promise<{ lastResult?: DesktopUpdateResultLike | null } | null | undefined>,
+  opts: {
+    attempts?: number
+    intervalMs?: number
+    sleep?: (ms: number) => Promise<void>
+    shouldContinue?: () => boolean
+  } = {},
+): Promise<DesktopUpdateResultLike | null> {
+  const attempts = Math.max(1, opts.attempts ?? UPDATE_RESULT_POLL_ATTEMPTS)
+  const intervalMs = opts.intervalMs ?? UPDATE_RESULT_POLL_INTERVAL_MS
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  for (let i = 0; i < attempts; i++) {
+    if (opts.shouldContinue && !opts.shouldContinue()) return null
+    try {
+      const st = await fetchStatus()
+      const r = st?.lastResult
+      if (r) return r
+    } catch { /* 旧后端无此接口/后端未就绪：继续等，查满为止 */ }
+    if (i + 1 < attempts) await sleep(intervalMs)
+  }
+  return null
+}
+
 export function updateSuccessTitle(
   result?: DesktopUpdateResultLike | null,
 ): string {

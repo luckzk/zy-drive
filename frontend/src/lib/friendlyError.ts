@@ -29,7 +29,11 @@ export function friendlyError(e: unknown): string {
 // human sentence ("sync: 授权已过期…") still matches.
 export function friendlyErrorOrNull(e: unknown): string | null {
   const msg = e instanceof Error ? e.message : String(e)
-  const m = msg.replace(/^(app|cache|sync|transfer|storage):\s*/g, '')
+  // Strip stacked internal prefixes ("app: sync: …"), not just one.
+  let m = msg
+  while (/^(app|cache|sync|transfer|storage):\s*/.test(m)) {
+    m = m.replace(/^(app|cache|sync|transfer|storage):\s*/, '')
+  }
   // One-click push (and the other agentapi calls) wrap the Agent's
   // own reply inside the error string, e.g.
   // `agentapi: POST /api/bundles: status 400: {"error":"..."}` —
@@ -63,6 +67,22 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   // sentence — never let the generic 401 branch below relabel
   // it as an expired cloud-drive OAuth session.
   if (/令牌不对/.test(m)) return m
+  // Backend already-translated human sentences (humanCloudError
+  // and friends: 「上传失败：对方限流了…」「下载失败：授权已过期
+  // 或无效…」「网盘空间已满…」) pass through as-is. The branches
+  // below only recognise the English raw signals, so these used
+  // to fall to null and the transfer row showed bare「失败」
+  // (2026-12-30 audit). Whitelist of known human phrases only,
+  // and only when no raw-error markers ride along (status codes,
+  // storage:/operation error tails, URLs) — those fall through
+  // to the translations below or null, never to the screen.
+  // Internal mount IDs are scrubbed either way.
+  if (
+    /授权已过期|对方限流了|限流了|网盘空间已满|空间已满|本地磁盘空间不足|没有权限|找不到这个位置|网盘没能加载|网络不通|已经有同名文件|目标位置是个文件夹|目标路径不对|文件名太长|不能跨磁盘移动|S3 归档存储|S3 拒绝访问|账号不支持|文档库不支持|失败，请重试/.test(m) &&
+    !/StatusCode|operation error|https?:\/\/|invalid_|AccessDenied|unauthorized|(?<![0-9A-Za-z])(401|403|404|429|507)(?![0-9A-Za-z])/i.test(m)
+  ) {
+    return m.replace(/mnt-[0-9a-f]+/gi, '这个网盘')
+  }
   if (/auth_expired|unauthorized|401|token expired|session expired|reauthor/i.test(m)) return '授权已过期，请重新授权后再试。'
   // 189 天翼云盘（Phase 5，G7）：驱动直接出中文人话错误（源头
   // 翻译），这里只认它的中文形态——额度错与会话过期都只有 189

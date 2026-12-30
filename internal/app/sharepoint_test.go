@@ -524,6 +524,13 @@ func TestParseSharePointSiteURL(t *testing.T) {
 		{"https://contoso.sharepoint.com/sites/proj/Shared%20Documents/Forms/AllItems.aspx", "contoso.sharepoint.com", "sites/proj/Shared Documents", 2, ""},
 		{"https://contoso.sharepoint.com/:f:/r/sites/proj/Shared%20Documents", "contoso.sharepoint.com", "sites/proj/Shared Documents", 2, ""},
 		{"https://contoso.sharepoint.com/sites/proj/_layouts/15/onedrive.aspx?id=%2Fsites%2Fproj%2FShared%20Documents", "contoso.sharepoint.com", "sites/proj/Shared Documents", 2, ""},
+		// Teams/Outlook 分享链接（不透明 token）：明确报错，
+		// 绝不静默回退根站点（2026-12-30 审计）。
+		{"https://contoso.sharepoint.com/:f:/g/personal/u_contoso_com/Eabc123?e=xyz", "", "", 0, "分享链接"},
+		{"https://contoso.sharepoint.com/:w:/s/proj/Eabc123?e=xyz", "", "", 0, "分享链接"},
+		{"https://contoso.sharepoint.com/:f:/t/team1/Eabc123", "", "", 0, "分享链接"},
+		{"https://contoso.sharepoint.com/:x:/g/sites/proj/Eabc123", "", "", 0, "分享链接"},
+		{"https://contoso.sharepoint.com/:f:/r/", "", "", 0, "分享链接"},
 		{"https://example.com/sites/proj", "", "", 0, "不是 SharePoint 地址"},
 		{"https://contoso-admin.sharepoint.com/", "", "", 0, "管理中心"},
 		{"https://contoso.sharepoint.com/sites", "", "", 0, "缺少站点名"},
@@ -647,6 +654,10 @@ func TestResolveSharePointSiteErrors(t *testing.T) {
 		// Another tenant's root must not resolve to this
 		// tenant's root via the /sites/root alias.
 		{"https://other.sharepoint.com/", "找不到这个站点"},
+		// 分享链接不回退根站点：报错说清请粘贴站点/文档库
+		// 地址（2026-12-30 审计，旧行为一路下一步加错盘）。
+		{"https://contoso.sharepoint.com/:f:/g/personal/u_contoso_com/Eabc123?e=xyz", "分享链接"},
+		{"https://contoso.sharepoint.com/:w:/s/proj/Eabc123?e=xyz", "分享链接"},
 	}
 	for _, tc := range cases {
 		_, err := a.ResolveSharePointSite(ctx, "tok", tc.url)
@@ -666,6 +677,23 @@ func TestResolveSharePointSiteErrors(t *testing.T) {
 	if _, err := a.ResolveSharePointSite(ctx, "", "https://contoso.sharepoint.com/sites/proj"); err == nil ||
 		!strings.Contains(err.Error(), "授权") {
 		t.Errorf("empty token err = %v, want 授权 wording", err)
+	}
+	// 分享链接在解析层就拦下：一次 Graph 都不打，更不会
+	// 走到根站点候选。
+	m.mu.Lock()
+	m.paths = nil
+	m.mu.Unlock()
+	if _, err := a.ResolveSharePointSite(ctx, "tok",
+		"https://contoso.sharepoint.com/:f:/g/personal/u_contoso_com/Eabc123?e=xyz"); err == nil ||
+		!strings.Contains(err.Error(), "分享链接") ||
+		!strings.Contains(err.Error(), "站点或文档库") {
+		t.Errorf("sharing link err = %v, want 分享链接 guidance", err)
+	}
+	m.mu.Lock()
+	paths := append([]string(nil), m.paths...)
+	m.mu.Unlock()
+	if len(paths) != 0 {
+		t.Errorf("sharing link reached Graph (root fallback risk): %v", paths)
 	}
 }
 

@@ -75,6 +75,7 @@ import QRCode from 'qrcode'
 import { isDesktopShell } from '../rpc'
 import type { AddMountInput, CustomOAuthApp, Mount, ProxyEntry } from '../rpc'
 import {
+  createSharePointLoadingTracker,
   pickSharePointDrive,
   sharePointAutoMountName,
   sharePointDriveSelectable,
@@ -430,6 +431,10 @@ export default function AddMountDialog({
   const [spSaving, setSpSaving] = useState(false)
   const spTokenRef = useRef('')
   const spGuardRef = useRef(createWorkspaceFetchGuard())
+  // loading 归属按链分开记（数据守卫仍三链共用）：被交叉操作
+  // 取代的链结束时清自己的 loading，不永久卡死（见
+  // createSharePointLoadingTracker）。
+  const spLoadingRef = useRef(createSharePointLoadingTracker())
   const spDrivesForRef = useRef('')
   // 选库套用的名字建议（与 Drime autoNameRef 同规矩：只在
   // 名字框为空或还留着上次建议时覆盖，用户改过的不动）。
@@ -1372,6 +1377,7 @@ export default function AddMountDialog({
       return
     }
     const mine = spGuardRef.current.begin()
+    spLoadingRef.current.claim('sites', mine)
     setSpSitesLoading(true)
     setSpSitesError(null)
     try {
@@ -1391,7 +1397,7 @@ export default function AddMountDialog({
       setSpSitesError(text)
       onToast?.(text, 'error')
     } finally {
-      if (spGuardRef.current.isCurrent(mine)) setSpSitesLoading(false)
+      if (spLoadingRef.current.shouldClear('sites', mine)) setSpSitesLoading(false)
     }
   }
 
@@ -1422,6 +1428,7 @@ export default function AddMountDialog({
       return
     }
     const mine = spGuardRef.current.begin()
+    spLoadingRef.current.claim('resolve', mine)
     setSpSiteUrlLoading(true)
     setSpSiteUrlError(null)
     try {
@@ -1450,7 +1457,7 @@ export default function AddMountDialog({
       setSpSiteUrlError(text)
       onToast?.(text, 'error')
     } finally {
-      if (spGuardRef.current.isCurrent(mine)) setSpSiteUrlLoading(false)
+      if (spLoadingRef.current.shouldClear('resolve', mine)) setSpSiteUrlLoading(false)
     }
   }
 
@@ -1466,6 +1473,7 @@ export default function AddMountDialog({
       return
     }
     const mine = spGuardRef.current.begin()
+    spLoadingRef.current.claim('drives', mine)
     const site = spSite
     setSpDrivesLoading(true)
     setSpDrivesError(null)
@@ -1521,7 +1529,7 @@ export default function AddMountDialog({
       setSpDrivesError(text)
       onToast?.(text, 'error')
     } finally {
-      if (spGuardRef.current.isCurrent(mine)) setSpDrivesLoading(false)
+      if (spLoadingRef.current.shouldClear('drives', mine)) setSpDrivesLoading(false)
     }
   }
 

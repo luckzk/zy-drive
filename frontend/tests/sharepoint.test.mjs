@@ -9,6 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  createSharePointLoadingTracker,
   SHAREPOINT_PASTE_HINT,
   SHAREPOINT_PRIVATE_HINT,
   driveDisplayName,
@@ -238,4 +239,26 @@ test('fetch errors are one sentence, never prefix-wrapped repeats', () => {
   assert.equal(expired, '「项目组」的文档库列表没拉到：授权已过期，回上一步重新授权后再来选。')
   const plain = sharePointFetchErrorText('sites', '连接超时：网络不通或对方没有响应。')
   assert.equal(plain, 'SharePoint 站点列表没拉到：连接超时：网络不通或对方没有响应。')
+})
+
+test('交叉操作 loading 清除：被别的链取代也清自己的，同链新跑接管', () => {
+  const tracker = createSharePointLoadingTracker()
+  // 列表刷新中（sites gen=1）点「打开链接」（resolve gen=2
+  // 取代它的数据守卫）：sites 结束时仍清自己的 loading，
+  // 不永久卡死；resolve 结束清自己的。
+  tracker.claim('sites', 1)
+  tracker.claim('resolve', 2)
+  assert.equal(tracker.shouldClear('sites', 1), true)
+  assert.equal(tracker.shouldClear('resolve', 2), true)
+  // 选库链被回上一步的列表链取代，同理。
+  tracker.claim('drives', 3)
+  tracker.claim('sites', 4)
+  assert.equal(tracker.shouldClear('drives', 3), true)
+  assert.equal(tracker.shouldClear('sites', 4), true)
+  // 同一条链连点两次：旧跑结束不清新跑的 loading，新跑
+  // 结束才清。
+  tracker.claim('sites', 5)
+  tracker.claim('sites', 6)
+  assert.equal(tracker.shouldClear('sites', 5), false)
+  assert.equal(tracker.shouldClear('sites', 6), true)
 })

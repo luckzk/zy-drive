@@ -66,6 +66,35 @@ export type AddMountInputWithExtra = Omit<AddMountInput, 'extra'> & { extra?: Sh
 export const SHAREPOINT_PRIVATE_HINT =
   '只显示你有权访问的站点；私有站点须是成员，找不到可粘贴站点 URL 直达。'
 
+// createSharePointLoadingTracker owns the wizard's three
+// loading flags (site list / paste-link resolve / drive list).
+// The three chains share one generation guard for DATA (a slow
+// earlier response must never overwrite a newer chain's state),
+// but loading ownership is per chain: a chain superseded by a
+// CROSS chain (list refreshing, user clicks 打开链接) still
+// clears its own loading when it ends, while a chain superseded
+// by a newer run of ITSELF leaves the flag to that newer run.
+// Sharing the data guard for loading too left the superseded
+// chain's flag set forever — every button disabled, only
+// closing the wizard recovered (2026-12-30 audit).
+export type SharePointChain = 'sites' | 'resolve' | 'drives'
+
+export function createSharePointLoadingTracker() {
+  const latest = new Map<SharePointChain, number>()
+  return {
+    // claim records gen as this chain's newest run (call with
+    // the shared guard's begin() value when the chain starts).
+    claim(chain: SharePointChain, gen: number) {
+      latest.set(chain, gen)
+    },
+    // shouldClear: this run may clear its chain's loading flag
+    // — true unless a newer run of the same chain claimed it.
+    shouldClear(chain: SharePointChain, gen: number): boolean {
+      return latest.get(chain) === gen
+    },
+  }
+}
+
 // groupSharePointSites splits the default list into its
 // sections: root site pinned, followed shortcut group, the
 // tenant-search rest. The backend already dedupes and

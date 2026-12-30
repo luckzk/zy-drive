@@ -686,8 +686,10 @@ var sharePointHostSuffixes = []string{
 // hostname and decoded server-relative path segments.
 // baseLen is the managed-path length that must remain a
 // site candidate (2 for /sites/<名>, /teams/<名>,
-// /personal/<用户>; 0 for the root site). Sharing-link
-// prefixes (/:f:/r/…), library view suffixes
+// /personal/<用户>; 0 for the root site). Sharing links
+// that carry the real path (/:f:/r/…) are unwrapped, opaque
+// sharing tokens (/:f:/g/…, /:w:/s/…) error out instead of
+// falling back to the root site; library view suffixes
 // (…/Forms/AllItems.aspx, …/_layouts/15/…, SitePages) and
 // the ?id=/?RootFolder= deep-link parameters are unwrapped
 // here; the caller then tries candidate paths from longest
@@ -747,9 +749,19 @@ func parseSharePointSiteURL(raw string) (host string, segments []string, baseLen
 		}
 		segments = append(segments, decoded)
 	}
-	// Sharing links: /:f:/r/sites/<名>/… (also :w: :x: :s: …).
-	if len(segments) >= 2 && len(segments[0]) == 3 &&
-		segments[0][0] == ':' && segments[0][2] == ':' && strings.EqualFold(segments[1], "r") {
+	// Sharing links: /:f:/r/sites/<名>/… (also :w: :x: :s: …)
+	// carries the real site path after /r/ and unwraps below.
+	// Every other sharing form — Teams/Outlook copy-link
+	// /:f:/g/…, /:w:/s/…, /:f:/t/… — is an opaque token: the
+	// site is not in the link. It must error plainly here;
+	// letting it fall through made the candidate walk land on
+	// the tenant root site, and clicking through added the
+	// root library as the drive (2026-12-30 audit).
+	if len(segments) >= 1 && len(segments[0]) == 3 &&
+		segments[0][0] == ':' && segments[0][2] == ':' {
+		if len(segments) < 3 || !strings.EqualFold(segments[1], "r") {
+			return "", nil, 0, fmt.Errorf("app: 解析站点链接失败：这是文件或文件夹的分享链接，链接里看不出它属于哪个站点，不能直接拿来添加。请在浏览器打开这个链接，进到站点或文档库页面后，复制浏览器地址栏的地址再粘贴（应像 https://你的组织.sharepoint.com/sites/项目组），或在列表里选站点")
+		}
 		segments = segments[2:]
 	}
 	// View-page containers are never part of a site path.

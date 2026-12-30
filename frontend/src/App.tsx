@@ -25,6 +25,7 @@ import { api, friendlyError, isPlayerCrashExit } from './api/client'
 import { t, type Lang } from './lib/i18n'
 import { createLatestFetcher } from './lib/latestFetch'
 import {
+  pollDesktopUpdateResult,
   shouldShowUpdateSuccess,
   updateResultKey,
   updateResultText,
@@ -307,8 +308,18 @@ export default function App() {
     let alive = true
     void (async () => {
       try {
-        const st = await api.desktopUpdateStatus()
-        const r = (st as { lastResult?: DesktopUpdateResultLike | null })?.lastResult
+        // 安装脚本先拉起新版、确认存活几秒后才写结果文件，
+        // 页面挂载时查一次查不到就永不弹（2026-12-30 审计）。
+        // 有限轮询等结论出现（30 次 × 1 秒，查满即停）；
+        // 普通启动无结论，轮询静默结束。只弹一次语义不变：
+        // 成功靠已读键、失败靠 sessionStorage 身份键。
+        const r = await pollDesktopUpdateResult(
+          async () =>
+            (await api.desktopUpdateStatus()) as {
+              lastResult?: DesktopUpdateResultLike | null
+            },
+          { shouldContinue: () => alive },
+        )
         if (!alive || !r) return
         if (r.ok) {
           let acked: string | null = null
