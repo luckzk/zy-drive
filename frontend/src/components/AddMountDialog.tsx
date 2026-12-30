@@ -411,8 +411,17 @@ export default function AddMountDialog({
   const [spSites, setSpSites] = useState<SharePointSite[] | null>(null)
   const [spSitesLoading, setSpSitesLoading] = useState(false)
   const [spSitesError, setSpSitesError] = useState<string | null>(null)
+  const [spSitesNotice, setSpSitesNotice] = useState<string | null>(null)
+  const [spSitesTruncated, setSpSitesTruncated] = useState(false)
   const [spSiteSearch, setSpSiteSearch] = useState('')
   const [spSitesQuery, setSpSitesQuery] = useState('')
+  // 粘贴站点 URL 直达；链接指向文档库时 spPreferredDriveRef
+  // 记下要预选的库，选库步拉到列表后套用（不可选/没列出
+  // 时不默认选别的库，明说让用户手动选）。
+  const [spSiteUrl, setSpSiteUrl] = useState('')
+  const [spSiteUrlLoading, setSpSiteUrlLoading] = useState(false)
+  const [spSiteUrlError, setSpSiteUrlError] = useState<string | null>(null)
+  const spPreferredDriveRef = useRef<{ id: string; name: string } | null>(null)
   const [spSite, setSpSite] = useState<SharePointSite | null>(null)
   const [spDrives, setSpDrives] = useState<SharePointDrive[] | null>(null)
   const [spDrivesLoading, setSpDrivesLoading] = useState(false)
@@ -1215,9 +1224,12 @@ export default function AddMountDialog({
     setAuthTestMsg(null)
     try {
       if (provider === 'sharepoint') {
-        // 还没选站点 / 文档库，没有根目录可探：拉一次关注
-        // 站点就是连接测试——Token 有效、Sites 权限拿到才
-        // 拉得动。结果直接留给第 3 步用，不重复拉。
+        // 还没选站点 / 文档库，没有根目录可探：拉一次全租户
+        // 站点列表（根站点兜底）就是连接测试——Token 有效、
+        // Sites 权限拿到才拉得动。绝不拿 followedSites 当
+        // 入口：它走 OneDrive for Business，未开通的账号裸
+        // 403 会把授权步卡死（2026-12-30 真账号）。结果直接
+        // 留给第 3 步用，不重复拉。
         if (sharePointTokenPlan(at, rt) === 'refresh') {
           // 只粘贴了 Refresh Token：先用当前选的应用（官方
           // 一键 / 自己的，buildInput 的 clientId 解析与保存
@@ -1235,6 +1247,8 @@ export default function AddMountDialog({
         const result = await api.listSharePointSites(at, '')
         spTokenRef.current = at
         setSpSites(result.sites ?? [])
+        setSpSitesNotice(result.notice ?? null)
+        setSpSitesTruncated(!!result.truncated)
         setSpSitesQuery('')
         setSpSiteSearch('')
         setSpSitesError(null)
@@ -1242,8 +1256,8 @@ export default function AddMountDialog({
         setTestedCredKey(JSON.stringify({ provider, accessToken: at, refreshToken: rt }))
         setAuthTestMsg(
           (result.sites ?? []).length > 0
-            ? '授权成功：能看到你关注的 SharePoint 站点，下一步选站点。'
-            : '授权成功：你关注的站点是空的，下一步可以按名字搜索站点。',
+            ? '授权成功：能看到 SharePoint 站点，下一步选站点。'
+            : '授权成功：站点列表是空的，下一步可以按名字搜索站点，或粘贴站点链接直达。',
         )
         return
       }
@@ -1346,9 +1360,11 @@ export default function AddMountDialog({
     }
   }
 
-  // SharePoint 第 3 步：拉站点。search 空 = 我关注的站点，
-  // 非空 = 按名字搜索。真刷新：每次调用都重新请求，不吃
-  // 缓存。失败行内人话 + 重试，同时右上角 Toast 带盘名。
+  // SharePoint 第 3 步：拉站点。search 空 = 全租户列表
+  // （根站点置顶、关注可选分组），非空 = 服务端按名字搜。
+  // 搜索框输入的本地过滤在选站点步里做，不走这里。真刷新：
+  // 每次调用都重新请求，不吃缓存。失败行内人话 + 重试，
+  // 同时右上角 Toast。
   const fetchSpSites = async (search: string) => {
     const token = accessToken.trim()
     if (!token) {
@@ -1363,6 +1379,8 @@ export default function AddMountDialog({
       if (!spGuardRef.current.isCurrent(mine)) return
       spTokenRef.current = token
       setSpSites(result.sites ?? [])
+      setSpSitesNotice(result.notice ?? null)
+      setSpSitesTruncated(!!result.truncated)
       setSpSitesQuery(search)
       // 刷新后选中的站点不在新列表里：选择作废，不留幽灵
       // 选择让下一步把人带去一个看不见的站点。
@@ -1379,14 +1397,61 @@ export default function AddMountDialog({
 
   const selectSpSite = (site: SharePointSite) => {
     if (spSite?.id !== site.id) {
-      // 换站点：上一个站点的文档库列表与选择作废。
+      // 换站点：上一个站点的文档库列表与选择作废，链接预选
+      // 的库也作废（手动选站点时不再套用旧链接的库）。
       setSpDrives(null)
       setSpDrivesError(null)
       setSpDrive(null)
       spDriveExplicitRef.current = false
       spDrivesForRef.current = ''
+      spPreferredDriveRef.current = null
     }
     setSpSite(site)
+  }
+
+  // SharePoint 第 3 步：粘贴站点 URL 直达。解析成功直接进
+  // 选文档库步；链接指向文档库时记下预选库。失败行内人话
+  // 分因（格式/不是 SharePoint/不存在/无权限）+ Toast，
+  // 留在本步改链接或从列表选。
+  const resolveSpSiteUrl = async () => {
+    const token = accessToken.trim()
+    const url = spSiteUrl.trim()
+    if (!url) return
+    if (!token) {
+      setSpSiteUrlError('授权已过期：回上一步重新授权后再粘贴站点链接。')
+      return
+    }
+    const mine = spGuardRef.current.begin()
+    setSpSiteUrlLoading(true)
+    setSpSiteUrlError(null)
+    try {
+      const resolved = await api.resolveSharePointSite(token, url)
+      if (!spGuardRef.current.isCurrent(mine)) return
+      const site = resolved.site
+      spTokenRef.current = token
+      // 解析出的站点并进列表（回上一步能看到已选的它）；
+      // 已在列表里就不重复。
+      setSpSites((cur) => (cur && !cur.some((x) => x.id === site.id) ? [...cur, site] : cur))
+      selectSpSite(site)
+      spPreferredDriveRef.current = resolved.driveId
+        ? { id: resolved.driveId, name: resolved.driveName ?? '' }
+        : null
+      const text = resolved.driveId
+        ? `已打开站点「${siteDisplayName(site)}」，链接指向的文档库「${resolved.driveName ?? ''}」会在下一步替你选好。`
+        : `已打开站点「${siteDisplayName(site)}」，下一步选它的文档库。`
+      onToast?.(text, 'ok')
+      // 强制选库步重拉：哪怕解析回的是刚选过的同一个站点，
+      // 链接预选的库也要走一遍套用逻辑，不能吃旧列表。
+      spDrivesForRef.current = ''
+      setStep(4)
+    } catch (e) {
+      if (!spGuardRef.current.isCurrent(mine)) return
+      const text = sharePointFetchErrorText('sites', friendlyError(e))
+      setSpSiteUrlError(text)
+      onToast?.(text, 'error')
+    } finally {
+      if (spGuardRef.current.isCurrent(mine)) setSpSiteUrlLoading(false)
+    }
   }
 
   // SharePoint 第 4 步：拉选中站点的文档库。alreadyAdded
@@ -1410,6 +1475,34 @@ export default function AddMountDialog({
       const list = result.drives ?? []
       spDrivesForRef.current = site.id
       setSpDrives(list)
+      // 粘贴的链接指向了某个文档库：能选就替用户选好它
+      // （用户亲手粘的链接，算明确选择）；已添加/没列出时
+      // 不默认选别的库蒙混过去，明说让用户手动选。
+      const preferred = spPreferredDriveRef.current
+      if (preferred) {
+        spPreferredDriveRef.current = null
+        const target = list.find((d) => d.id === preferred.id) ?? null
+        if (
+          target &&
+          sharePointDriveSelectable(target, {
+            reauth: !!reauthMount,
+            binding: spBinding,
+            bindingKnown: spBindingState === 'ready',
+          })
+        ) {
+          selectSpDrive(target, site, true)
+          return
+        }
+        setSpDrive(null)
+        spDriveExplicitRef.current = false
+        onToast?.(
+          target
+            ? `链接指向的文档库「${preferred.name || target.name}」已经添加为网盘，不能重复添加；请手动选另一个文档库。`
+            : `链接指向的文档库「${preferred.name}」没在这个站点的列表里（可能没权限）；请手动选一个文档库。`,
+          'error',
+        )
+        return
+      }
       const pickedId = pickSharePointDrive(list, {
         reauth: !!reauthMount,
         currentId: spDrive?.id ?? '',
@@ -1525,13 +1618,15 @@ export default function AddMountDialog({
 
   // 进第 3 步时站点列表不是当前 Token 拉的（换账号重新授
   // 权 / 手动粘贴了别的 Token）：旧选择作废，按新 Token
-  // 重拉关注列表。进第 4 步时文档库不是当前站点的：拉。
+  // 重拉全租户列表。进第 4 步时文档库不是当前站点的：拉。
   useEffect(() => {
     if (!isSharePoint) return
     if (step === 3 && spTokenRef.current !== accessToken.trim()) {
       setSpSite(null)
       setSpDrive(null)
       spDriveExplicitRef.current = false
+      spPreferredDriveRef.current = null
+      setSpSiteUrlError(null)
       setSpDrives(null)
       spDrivesForRef.current = ''
       void fetchSpSites('')
@@ -1970,7 +2065,7 @@ export default function AddMountDialog({
         <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={requestClose} testAndSave={testAndSave} configPending={configPending} />
         )}
         {step === 3 && isSharePoint && (
-        <SharePointSiteStep setStep={setStep} sites={spSites} sitesLoading={spSitesLoading} sitesError={spSitesError} siteSearch={spSiteSearch} setSiteSearch={setSpSiteSearch} sitesQuery={spSitesQuery} selectedSite={spSite} selectSite={selectSpSite} fetchSites={fetchSpSites} requestClose={requestClose} binding={spBinding} bindingKnown={spBindingState === 'ready'} />
+        <SharePointSiteStep setStep={setStep} sites={spSites} sitesLoading={spSitesLoading} sitesError={spSitesError} sitesNotice={spSitesNotice} sitesTruncated={spSitesTruncated} siteSearch={spSiteSearch} setSiteSearch={setSpSiteSearch} sitesQuery={spSitesQuery} selectedSite={spSite} selectSite={selectSpSite} fetchSites={fetchSpSites} siteUrl={spSiteUrl} setSiteUrl={setSpSiteUrl} siteUrlLoading={spSiteUrlLoading} siteUrlError={spSiteUrlError} resolveSiteUrl={resolveSpSiteUrl} requestClose={requestClose} binding={spBinding} bindingKnown={spBindingState === 'ready'} />
         )}
         {step === 4 && isSharePoint && spSite && (
         <SharePointDriveStep setStep={setStep} site={spSite} drives={spDrives} drivesLoading={spDrivesLoading} drivesError={spDrivesError} selectedDrive={spDrive} selectDrive={(d) => selectSpDrive(d, spSite, true)} fetchDrives={fetchSpDrives} reauth={!!reauthMount} requestClose={requestClose} binding={spBinding} bindingState={spBindingState} retryBinding={loadSpBinding} />

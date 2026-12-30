@@ -167,9 +167,12 @@ var oauthProviders = map[domain.ProviderKind]oauthProvider{
 		// SharePoint is work/school only: the "organizations"
 		// tenant refuses personal Microsoft accounts up
 		// front instead of letting one authorize and then
-		// fail to list sites. Sites.ReadWrite.All is what
-		// listing sites/libraries and file access on a
-		// document library need; it is added ONLY here, so
+		// fail to list sites. Sites.Read.All is the least
+		// privilege for tenant search / get-by-path /
+		// followed sites (some tenants refuse the search
+		// with only ReadWrite consented), Sites.ReadWrite.All
+		// covers library file access; both are added ONLY
+		// here, so
 		// existing OneDrive mounts and personal-account
 		// authorizations never see it (no re-consent, no
 		// admin-consent surprise on the OneDrive path).
@@ -177,7 +180,7 @@ var oauthProviders = map[domain.ProviderKind]oauthProvider{
 		// endpoint (driver default, sharePointTokenURL).
 		authEndpoint: "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
 		tokenURL:     "https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
-		scopes:       []string{"Files.ReadWrite.All", "Sites.ReadWrite.All", "offline_access"},
+		scopes:       []string{"Files.ReadWrite.All", "Sites.Read.All", "Sites.ReadWrite.All", "offline_access"},
 		pkce:         true,
 	},
 	domain.ProviderBox: {

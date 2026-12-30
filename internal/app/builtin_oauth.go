@@ -106,8 +106,9 @@ var builtinClientIDFallbacks = map[domain.ProviderKind]string{
 	// SharePoint reuses the same Azure app registration:
 	// one public client, the kind only changes tenant +
 	// scopes. The registration must also carry the
-	// Sites.ReadWrite.All delegated permission, or the
-	// SharePoint consent fails at Microsoft's page.
+	// Sites.Read.All + Sites.ReadWrite.All delegated
+	// permissions, or the SharePoint consent fails at
+	// Microsoft's page.
 	domain.ProviderSharePoint: "367e206e-fdfb-4372-8380-7f795ee42533",
 }
 

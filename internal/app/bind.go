@@ -767,13 +767,25 @@ type drimeWorkspace struct {
 }
 
 // ListSharePointSites lists SharePoint sites for the
-// add-mount wizard: empty search = followed sites
-// (GET /me/followedSites), otherwise tenant search
-// (GET /sites?search=). Work/school accounts only —
-// personal-account / no-permission / admin-consent
-// failures come back in plain language.
+// add-mount wizard: empty search = tenant-wide search
+// (GET /sites?search=*) with the root site pinned and
+// followed sites as an optional shortcut group (their
+// failure is silent), otherwise server search by keyword.
+// Work/school accounts only — personal-account /
+// no-permission / admin-consent failures come back in
+// plain language.
 func (s *DesktopService) ListSharePointSites(ctx context.Context, accessToken, search string) (SharePointSiteList, error) {
 	return s.app.ListSharePointSites(ctx, accessToken, search)
+}
+
+// ResolveSharePointSite resolves a pasted SharePoint site
+// URL (site, root, teams, or a document-library/view URL
+// under one) to its site — and library, when the URL
+// points into one — via Graph get-by-path. Failures are
+// plain language split by cause (bad link / not SharePoint
+// / not found / no permission).
+func (s *DesktopService) ResolveSharePointSite(ctx context.Context, accessToken, siteURL string) (SharePointResolvedSite, error) {
+	return s.app.ResolveSharePointSite(ctx, accessToken, siteURL)
 }
 
 // ListSharePointDrives lists one site's document libraries

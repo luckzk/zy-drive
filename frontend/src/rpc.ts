@@ -2720,16 +2720,49 @@ export interface SharePointDriveList {
   drives: SharePointDrive[];
 }
 
-/** SharePointSite is one site in the picker. */
+/**
+ * SharePointResolvedSite is ResolveSharePointSite's payload:
+ * the site a pasted URL resolved to, plus the document
+ * library when the URL pointed into one (…/Shared Documents/
+ * Forms/AllItems.aspx) and it could be matched against the
+ * site's drives — the wizard then preselects that library.
+ * Empty DriveID just means pick a library in the next step.
+ */
+export interface SharePointResolvedSite {
+  site: SharePointSite;
+  driveId?: string;
+  driveName?: string;
+}
+
+/**
+ * SharePointSite is one site in the picker. IsRoot marks the
+ * tenant root site (pinned first, never duplicated from the
+ * search results); Followed marks the optional "我关注的"
+ * shortcut group (followedSites failing is silent — it is
+ * only reachable through OneDrive for Business and must
+ * never gate the wizard, 2026-12-30 real-account 403).
+ */
 export interface SharePointSite {
   id: string;
   displayName: string;
   webUrl: string;
+  isRoot?: boolean;
+  followed?: boolean;
 }
 
-/** SharePointSiteList is ListSharePointSites' payload. */
+/**
+ * SharePointSiteList is ListSharePointSites' payload.
+ * Truncated means the tenant has more sites than the picker
+ * cap and only the first ones are listed — the wizard says
+ * so and points at server search / pasting a URL instead of
+ * silently hiding the rest. Notice is a plain-language
+ * partial-list explanation (e.g. tenant search refused, only
+ * the root site could be listed).
+ */
 export interface SharePointSiteList {
   sites: SharePointSite[];
+  truncated?: boolean;
+  notice?: string;
 }
 
 /**
@@ -3727,11 +3760,13 @@ export const DesktopService = {
   listSharePointDrives: bind<[string, string], SharePointDriveList>("DesktopService.ListSharePointDrives", (accessToken: string, siteID: string) => [accessToken, siteID]),
   /**
    * ListSharePointSites lists SharePoint sites for the
-   * add-mount wizard: empty search = followed sites
-   * (GET /me/followedSites), otherwise tenant search
-   * (GET /sites?search=). Work/school accounts only —
-   * personal-account / no-permission / admin-consent
-   * failures come back in plain language.
+   * add-mount wizard: empty search = tenant-wide search
+   * (GET /sites?search=*) with the root site pinned and
+   * followed sites as an optional shortcut group (their
+   * failure is silent), otherwise server search by keyword.
+   * Work/school accounts only — personal-account /
+   * no-permission / admin-consent failures come back in
+   * plain language.
    */
   listSharePointSites: bind<[string, string], SharePointSiteList>("DesktopService.ListSharePointSites", (accessToken: string, search: string) => [accessToken, search]),
   /**
@@ -4073,6 +4108,15 @@ export const DesktopService = {
    * state (local copies stay, detached).
    */
   resetFPData: bind<[], void>("DesktopService.ResetFPData", () => []),
+  /**
+   * ResolveSharePointSite resolves a pasted SharePoint site
+   * URL (site, root, teams, or a document-library/view URL
+   * under one) to its site — and library, when the URL
+   * points into one — via Graph get-by-path. Failures are
+   * plain language split by cause (bad link / not SharePoint
+   * / not found / no permission).
+   */
+  resolveSharePointSite: bind<[string, string], SharePointResolvedSite>("DesktopService.ResolveSharePointSite", (accessToken: string, siteURL: string) => [accessToken, siteURL]),
   /**
    * ResolveSyncConfirm answers a task's waiting-confirm pause
    * (delete gate / unconfirmed deletes): "confirm" /

@@ -327,11 +327,14 @@ export const api = {
   // Drime workspace picker, batch transfer, Agent run control.
   updateMountCredentials: (id: string, input: AddMountInputWithExtra) => DesktopService.updateMountCredentials(id, input as AddMountInput),
   listDrimeWorkspaces: async (accessToken: string) => nonNullOne(await DesktopService.listDrimeWorkspaces(accessToken)),
-  // SharePoint 向导：选站点（search 空 = 我关注的，非空 =
-  // 搜索）→ 选文档库（alreadyAdded 的已添加置灰）。null
+  // SharePoint 向导：选站点（search 空 = 全租户搜索+根站点
+  // 置顶+关注分组，非空 = 服务端按名字搜索；也可粘贴站点
+  // URL 直达）→ 选文档库（alreadyAdded 的已添加置灰）。null
   // 返回按 bug 处理，空列表是合法空状态、原样给向导。
   listSharePointSites: async (accessToken: string, search: string) =>
     nonNullOne(await DesktopService.listSharePointSites(accessToken, search)),
+  resolveSharePointSite: async (accessToken: string, siteUrl: string) =>
+    nonNullOne(await DesktopService.resolveSharePointSite(accessToken, siteUrl)),
   listSharePointDrives: async (accessToken: string, siteId: string) =>
     nonNullOne(await DesktopService.listSharePointDrives(accessToken, siteId)),
   getSharePointBinding: async (mountId: string) =>

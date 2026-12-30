@@ -10,7 +10,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   SHAREPOINT_PASTE_HINT,
+  SHAREPOINT_PRIVATE_HINT,
   driveDisplayName,
+  groupSharePointSites,
   driveTypeLabel,
   drivesEmptyText,
   pickSharePointDrive,
@@ -24,6 +26,8 @@ import {
   sharePointTokenPlan,
   siteDisplayName,
   sitesEmptyText,
+  sitesTruncatedText,
+  visibleSharePointSites,
 } from '../src/lib/sharepoint.ts'
 
 const site = { id: 'site-1', displayName: '项目组', webUrl: 'https://contoso.sharepoint.com/sites/proj' }
@@ -167,21 +171,71 @@ test('extra payload carries the contract field names, only when complete', () =>
   assert.equal(sharePointExtraOf(null, drives[1]), undefined)
 })
 
-test('empty states name the work/school account requirement', () => {
+test('empty states name the work/school account requirement and the paste-URL path', () => {
   assert.match(sitesEmptyText(''), /工作 \/ 学校账号/)
   assert.match(sitesEmptyText(''), /管理员/)
+  assert.match(sitesEmptyText(''), /粘贴站点 URL 直达/)
   assert.match(sitesEmptyText('财务'), /没搜到叫「财务」的站点/)
+  assert.match(sitesEmptyText('财务'), /私有站点须是成员/)
   assert.match(sitesEmptyText('财务'), /个人 Microsoft 账号没有 SharePoint/)
   assert.match(drivesEmptyText('项目组'), /「项目组」下面没有能添加的文档库/)
 })
 
-test('fetch errors carry the drive/site name and the right hint', () => {
+test('site list groups root pinned, followed shortcut, rest', () => {
+  const root = { id: 'root', displayName: '根站点', isRoot: true }
+  const followed = { id: 'f1', displayName: '关注站', followed: true }
+  const rest = { id: 'a1', displayName: '普通站' }
+  const g = groupSharePointSites([root, followed, rest])
+  assert.deepEqual(g.root, [root])
+  assert.deepEqual(g.followed, [followed])
+  assert.deepEqual(g.rest, [rest])
+  // No followed sites (403/empty is silent): group is just empty.
+  assert.deepEqual(groupSharePointSites([root, rest]).followed, [])
+})
+
+test('search box filters locally, server results stay unfiltered for their keyword', () => {
+  const list = [
+    { id: '1', displayName: '项目组', webUrl: 'https://contoso.sharepoint.com/sites/proj' },
+    { id: '2', displayName: '财务', webUrl: 'https://contoso.sharepoint.com/sites/fin' },
+  ]
+  assert.deepEqual(visibleSharePointSites(list, '', '').map((x) => x.id), ['1', '2'])
+  assert.deepEqual(visibleSharePointSites(list, '项目', '').map((x) => x.id), ['1'])
+  assert.deepEqual(visibleSharePointSites(list, 'FIN', '').map((x) => x.id), ['2'])
+  // Server search ran with this exact keyword: Graph hits may
+  // not literally contain it, never hide them locally.
+  assert.deepEqual(visibleSharePointSites(list, 'proj', 'proj').map((x) => x.id), ['1', '2'])
+  // Editing past the server keyword filters those results again.
+  assert.deepEqual(visibleSharePointSites(list, '财务', 'proj').map((x) => x.id), ['2'])
+})
+
+test('truncation and private-site hints say how to find the rest', () => {
+  assert.match(sitesTruncatedText(500), /列了 500 个，还没列全/)
+  assert.match(sitesTruncatedText(500), /搜索全部站点/)
+  assert.match(sitesTruncatedText(500), /粘贴站点 URL/)
+  assert.match(SHAREPOINT_PRIVATE_HINT, /只显示你有权访问的站点/)
+  assert.match(SHAREPOINT_PRIVATE_HINT, /私有站点须是成员/)
+  assert.match(SHAREPOINT_PRIVATE_HINT, /粘贴站点 URL 直达/)
+})
+
+test('fetch errors are one sentence, never prefix-wrapped repeats', () => {
+  // Backend humanSharePointError replies are complete sentences:
+  // pass through untouched (2026-12-30 user hit the same
+  // permission hint three times from prefix + backend + append).
+  const backend =
+    '拉取站点列表失败：这个账号没有权限，最可能是组织管理员还没同意 Sites 权限。请管理员在 Entra 管理中心为这个应用授予 Sites.ReadWrite.All 的管理员同意，同意后点“重新获取”；个人 Microsoft 账号没有 SharePoint，须用工作/学校账号。'
+  assert.equal(sharePointFetchErrorText('sites', backend), backend)
+  const backendDrives = '拉取文档库列表失败：授权已过期或无效，请重新授权。SharePoint 只支持工作/学校账号，个人 Microsoft 账号用不了'
+  assert.equal(sharePointFetchErrorText('drives', backendDrives, '项目组'), backendDrives)
+  const backendResolve = '解析站点链接失败：当前账号没有这个站点的访问权限。私有站点须是成员（或被单独共享）才能打开，请找站点管理员加权限，或换一个有权限的账号授权'
+  assert.equal(sharePointFetchErrorText('sites', backendResolve), backendResolve)
+  // Generic friendlyError translations get the list context once;
+  // the folder-flavoured generic 403 is replaced, not appended to.
   const perm = sharePointFetchErrorText('sites', '没权限（403）：账号对这个文件夹没有写入/删除权限')
-  assert.match(perm, /^SharePoint 站点列表没拉到：/)
-  assert.match(perm, /管理员先同意 Sites 权限/)
+  assert.match(perm, /^SharePoint 站点列表没拉到：微软拒绝了这个账号/)
+  assert.match(perm, /许可证/)
+  assert.doesNotMatch(perm, /文件夹/)
   const expired = sharePointFetchErrorText('drives', '授权已过期，请重新授权后再试。', '项目组')
-  assert.match(expired, /^「项目组」的文档库列表没拉到：/)
-  assert.match(expired, /回上一步重新授权/)
+  assert.equal(expired, '「项目组」的文档库列表没拉到：授权已过期，回上一步重新授权后再来选。')
   const plain = sharePointFetchErrorText('sites', '连接超时：网络不通或对方没有响应。')
   assert.equal(plain, 'SharePoint 站点列表没拉到：连接超时：网络不通或对方没有响应。')
 })

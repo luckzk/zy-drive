@@ -33,7 +33,7 @@ func TestSharePointOAuthEntry(t *testing.T) {
 		t.Error("sharepoint pkce = false, want true")
 	}
 	joined := strings.Join(sp.scopes, " ")
-	for _, want := range []string{"Files.ReadWrite.All", "Sites.ReadWrite.All", "offline_access"} {
+	for _, want := range []string{"Files.ReadWrite.All", "Sites.Read.All", "Sites.ReadWrite.All", "offline_access"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("sharepoint scopes %q missing %s", joined, want)
 		}
@@ -78,10 +78,24 @@ func newGraphPickerMock(t *testing.T, status int) *graphPickerMock {
 			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
 				map[string]any{"id": "site1", "displayName": "项目站", "webUrl": "https://contoso.sharepoint.com/sites/proj"},
 			}})
+		case "/sites/root":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "root1", "displayName": "根站点", "webUrl": "https://contoso.sharepoint.com",
+			})
 		case "/sites":
-			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
-				map[string]any{"id": "site2", "displayName": "搜索站", "webUrl": "https://contoso.sharepoint.com/sites/search"},
-			}})
+			if r.URL.Query().Get("search") == "*" {
+				// Tenant search also returns the root site:
+				// the picker must dedupe it behind the pinned
+				// root card, not list it twice.
+				_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
+					map[string]any{"id": "root1", "displayName": "根站点", "webUrl": "https://contoso.sharepoint.com"},
+					map[string]any{"id": "site2", "displayName": "搜索站", "webUrl": "https://contoso.sharepoint.com/sites/search"},
+				}})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
+					map[string]any{"id": "site2", "displayName": "搜索站", "webUrl": "https://contoso.sharepoint.com/sites/search"},
+				}})
+			}
 		case "/sites/site1/drives":
 			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
 				map[string]any{"id": "lib1", "name": "Documents", "driveType": "documentLibrary", "webUrl": "https://contoso.sharepoint.com/sites/proj/Documents"},
@@ -103,12 +117,21 @@ func TestListSharePointSitesAndDrives(t *testing.T) {
 	a := newTestApp(t)
 	ctx := context.Background()
 
+	// Default view: root pinned first (deduped out of the
+	// tenant search), followed shortcut group next, then the
+	// rest of the tenant search.
 	sites, err := a.ListSharePointSites(ctx, "tok-1", "")
 	if err != nil {
-		t.Fatalf("ListSharePointSites followed: %v", err)
+		t.Fatalf("ListSharePointSites default: %v", err)
 	}
-	if len(sites.Sites) != 1 || sites.Sites[0].DisplayName != "项目站" || sites.Sites[0].ID != "site1" {
-		t.Fatalf("followed sites = %+v", sites.Sites)
+	if len(sites.Sites) != 3 ||
+		sites.Sites[0].ID != "root1" || !sites.Sites[0].IsRoot ||
+		sites.Sites[1].ID != "site1" || !sites.Sites[1].Followed ||
+		sites.Sites[2].ID != "site2" || sites.Sites[2].IsRoot || sites.Sites[2].Followed {
+		t.Fatalf("default sites = %+v, want [root1(IsRoot) site1(Followed) site2]", sites.Sites)
+	}
+	if sites.Truncated || sites.Notice != "" {
+		t.Fatalf("default list truncated=%v notice=%q, want complete list", sites.Truncated, sites.Notice)
 	}
 
 	sites, err = a.ListSharePointSites(ctx, "tok-1", "搜索")
@@ -134,7 +157,7 @@ func TestListSharePointSitesAndDrives(t *testing.T) {
 	if auth != "Bearer tok-1" {
 		t.Errorf("Authorization = %q, want Bearer tok-1", auth)
 	}
-	for _, want := range []string{"/me/followedSites", "/sites?search=", "/sites/site1/drives"} {
+	for _, want := range []string{"/me/followedSites", "/sites/root", "/sites?search=*", "/sites?search=", "/sites/site1/drives"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing Graph call %q in:\n%s", want, joined)
 		}
@@ -156,8 +179,9 @@ func TestListSharePointHumanErrors(t *testing.T) {
 	if err == nil {
 		t.Fatal("403 must error")
 	}
-	if !strings.Contains(err.Error(), "管理员") || strings.Contains(err.Error(), "raw english") {
-		t.Errorf("403 err = %q, want human admin-consent wording without raw Graph text", err)
+	if !strings.Contains(err.Error(), "许可证") || !strings.Contains(err.Error(), "重新获取") ||
+		!strings.Contains(err.Error(), "工作/学校账号") || strings.Contains(err.Error(), "raw english") {
+		t.Errorf("403 err = %q, want human sentence: license/provisioning or policy, 重新获取, work/school account, no raw Graph text", err)
 	}
 
 	newGraphPickerMock(t, http.StatusUnauthorized)
@@ -341,5 +365,318 @@ func TestRefreshSharePointTokenHumanErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), "不是当前选的应用发出的") ||
 		strings.Contains(err.Error(), "invalid_grant") || strings.Contains(err.Error(), "raw english") {
 		t.Errorf("invalid_grant err = %q, want human wording without raw provider text", err)
+	}
+}
+
+// followedSites is only reachable through OneDrive for
+// Business: an unprovisioned account 403s there even with
+// Sites scopes (2026-12-30 real account). It is an optional
+// shortcut group now — failing is silent and the default
+// list comes from tenant search + root, never gated on it.
+func TestListSharePointSitesFollowedSilent(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/me/followedSites", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "accessDenied", "message": "Access denied"}})
+	})
+	mux.HandleFunc("/sites/root", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "root1", "displayName": "根站点", "webUrl": "https://contoso.sharepoint.com",
+		})
+	})
+	mux.HandleFunc("/sites", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
+			map[string]any{"id": "root1", "displayName": "根站点", "webUrl": "https://contoso.sharepoint.com"},
+			map[string]any{"id": "site9", "displayName": "财务站", "webUrl": "https://contoso.sharepoint.com/sites/fin"},
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	old := sharePointGraphBase
+	sharePointGraphBase = srv.URL
+	defer func() { sharePointGraphBase = old }()
+
+	sites, err := a.ListSharePointSites(ctx, "tok", "")
+	if err != nil {
+		t.Fatalf("followed 403 must not error the list: %v", err)
+	}
+	if len(sites.Sites) != 2 || sites.Sites[0].ID != "root1" || !sites.Sites[0].IsRoot ||
+		sites.Sites[1].ID != "site9" || sites.Sites[1].Followed {
+		t.Fatalf("sites = %+v, want [root1(IsRoot) site9] with no followed group", sites.Sites)
+	}
+}
+
+// Tenant search refused but root answers: the wizard gets
+// the root site plus a plain-language partial-list notice
+// (and the paste-a-URL escape), not a dead end.
+func TestListSharePointSitesRootOnlyNotice(t *testing.T) {
+	a := newTestApp(t)
+	mux := http.NewServeMux()
+	denied := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "accessDenied", "message": "Access denied"}})
+	}
+	mux.HandleFunc("/me/followedSites", denied)
+	mux.HandleFunc("/sites", denied)
+	mux.HandleFunc("/sites/root", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "root1", "displayName": "根站点", "webUrl": "https://contoso.sharepoint.com",
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	old := sharePointGraphBase
+	sharePointGraphBase = srv.URL
+	defer func() { sharePointGraphBase = old }()
+
+	sites, err := a.ListSharePointSites(context.Background(), "tok", "")
+	if err != nil {
+		t.Fatalf("root-only list must not error: %v", err)
+	}
+	if len(sites.Sites) != 1 || !sites.Sites[0].IsRoot ||
+		!strings.Contains(sites.Notice, "只列了根站点") || !strings.Contains(sites.Notice, "粘贴站点 URL") {
+		t.Fatalf("sites = %+v notice=%q, want root only + partial notice", sites.Sites, sites.Notice)
+	}
+}
+
+// nextLink is followed to the end; past the cap the list
+// reports Truncated instead of silently hiding sites.
+func TestListSharePointSitesPaginationAndTruncation(t *testing.T) {
+	a := newTestApp(t)
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/me/followedSites", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{}})
+	})
+	mux.HandleFunc("/sites/root", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/sites", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
+				map[string]any{"id": "p2", "displayName": "第二页站", "webUrl": "https://contoso.sharepoint.com/sites/p2"},
+			}})
+			return
+		}
+		if r.URL.Query().Get("search") == "many" {
+			value := make([]any, 0, sharePointSiteCap+1)
+			for i := 0; i <= sharePointSiteCap; i++ {
+				value = append(value, map[string]any{
+					"id": "many-" + stringInt(i), "displayName": "站",
+					"webUrl": "https://contoso.sharepoint.com/sites/x",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": value})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"value": []any{
+				map[string]any{"id": "p1", "displayName": "第一页站", "webUrl": "https://contoso.sharepoint.com/sites/p1"},
+			},
+			"@odata.nextLink": srv.URL + "/sites?page=2",
+		})
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+	old := sharePointGraphBase
+	sharePointGraphBase = srv.URL
+	defer func() { sharePointGraphBase = old }()
+
+	sites, err := a.ListSharePointSites(context.Background(), "tok", "")
+	if err != nil || len(sites.Sites) != 2 || sites.Sites[1].ID != "p2" || sites.Truncated {
+		t.Fatalf("paginated sites = %+v truncated=%v err=%v, want both pages", sites.Sites, sites.Truncated, err)
+	}
+	sites, err = a.ListSharePointSites(context.Background(), "tok", "many")
+	if err != nil || len(sites.Sites) != sharePointSiteCap || !sites.Truncated {
+		t.Fatalf("capped sites len=%d truncated=%v err=%v, want cap + truncated", len(sites.Sites), sites.Truncated, err)
+	}
+}
+
+func stringInt(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b []byte
+	for i > 0 {
+		b = append([]byte{byte('0' + i%10)}, b...)
+		i /= 10
+	}
+	return string(b)
+}
+
+func TestParseSharePointSiteURL(t *testing.T) {
+	cases := []struct {
+		raw      string
+		host     string
+		segments string
+		baseLen  int
+		errPart  string
+	}{
+		{"https://contoso.sharepoint.com/sites/proj", "contoso.sharepoint.com", "sites/proj", 2, ""},
+		{"https://contoso.sharepoint.com/teams/team1/", "contoso.sharepoint.com", "teams/team1", 2, ""},
+		{"https://contoso.sharepoint.com", "contoso.sharepoint.com", "", 0, ""},
+		{"https://contoso.sharepoint.com/", "contoso.sharepoint.com", "", 0, ""},
+		{"contoso.sharepoint.com/sites/proj", "contoso.sharepoint.com", "sites/proj", 2, ""},
+		{"https://contoso-my.sharepoint.com/personal/u_contoso_com/Documents", "contoso-my.sharepoint.com", "personal/u_contoso_com/Documents", 2, ""},
+		{"https://contoso.sharepoint.cn/sites/proj", "contoso.sharepoint.cn", "sites/proj", 2, ""},
+		{"https://contoso.sharepoint.com/sites/proj/Shared%20Documents/Forms/AllItems.aspx", "contoso.sharepoint.com", "sites/proj/Shared Documents", 2, ""},
+		{"https://contoso.sharepoint.com/:f:/r/sites/proj/Shared%20Documents", "contoso.sharepoint.com", "sites/proj/Shared Documents", 2, ""},
+		{"https://contoso.sharepoint.com/sites/proj/_layouts/15/onedrive.aspx?id=%2Fsites%2Fproj%2FShared%20Documents", "contoso.sharepoint.com", "sites/proj/Shared Documents", 2, ""},
+		{"https://example.com/sites/proj", "", "", 0, "不是 SharePoint 地址"},
+		{"https://contoso-admin.sharepoint.com/", "", "", 0, "管理中心"},
+		{"https://contoso.sharepoint.com/sites", "", "", 0, "缺少站点名"},
+		{"", "", "", 0, "不像一个完整"},
+		{"ftp://contoso.sharepoint.com/sites/proj", "", "", 0, "不像一个完整"},
+	}
+	for _, tc := range cases {
+		host, segments, baseLen, err := parseSharePointSiteURL(tc.raw)
+		if tc.errPart != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.errPart) {
+				t.Errorf("parse %q err = %v, want containing %q", tc.raw, err, tc.errPart)
+			}
+			continue
+		}
+		if err != nil || host != tc.host || strings.Join(segments, "/") != tc.segments || baseLen != tc.baseLen {
+			t.Errorf("parse %q = %q %v base=%d err=%v, want %q %q base=%d",
+				tc.raw, host, segments, baseLen, err, tc.host, tc.segments, tc.baseLen)
+		}
+	}
+}
+
+// resolveMock serves get-by-path for the URL forms the
+// wizard accepts; unknown paths 404 like Graph does for a
+// library/folder path that is not a site.
+func resolveMock(t *testing.T) *graphPickerMock {
+	t.Helper()
+	m := &graphPickerMock{}
+	site := func(w http.ResponseWriter, id, name, webURL string) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "displayName": name, "webUrl": webURL})
+	}
+	drives := func(w http.ResponseWriter, libWebURL string) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
+			map[string]any{"id": "lib1", "name": "Documents", "driveType": "documentLibrary", "webUrl": libWebURL},
+			map[string]any{"id": "lib2", "name": "资料", "driveType": "documentLibrary", "webUrl": libWebURL + "-2"},
+		}})
+	}
+	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		m.paths = append(m.paths, r.URL.Path)
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/sites/contoso.sharepoint.com:/sites/proj":
+			site(w, "proj1", "项目站", "https://contoso.sharepoint.com/sites/proj")
+		case "/sites/contoso.sharepoint.com:/teams/team1":
+			site(w, "team1", "团队站", "https://contoso.sharepoint.com/teams/team1")
+		case "/sites/contoso.sharepoint.com:/sites/proj/sub":
+			site(w, "sub1", "子站点", "https://contoso.sharepoint.com/sites/proj/sub")
+		case "/sites/contoso.sharepoint.com:/sites/private":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "accessDenied", "message": "raw english"}})
+		case "/sites/root":
+			site(w, "root1", "根站点", "https://contoso.sharepoint.com")
+		case "/sites/proj1/drives", "/sites/sub1/drives":
+			drives(w, "https://contoso.sharepoint.com/sites/proj/Shared Documents")
+		case "/sites/root1/drives":
+			drives(w, "https://contoso.sharepoint.com/Shared Documents")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "itemNotFound", "message": "raw english"}})
+		}
+	}))
+	t.Cleanup(m.srv.Close)
+	old := sharePointGraphBase
+	sharePointGraphBase = m.srv.URL
+	t.Cleanup(func() { sharePointGraphBase = old })
+	return m
+}
+
+func TestResolveSharePointSite(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	resolveMock(t)
+
+	cases := []struct {
+		url     string
+		siteID  string
+		driveID string
+		isRoot  bool
+	}{
+		{"https://contoso.sharepoint.com/sites/proj", "proj1", "", false},
+		{"https://contoso.sharepoint.com/teams/team1", "team1", "", false},
+		{"https://contoso.sharepoint.com", "root1", "", true},
+		{"https://contoso.sharepoint.com/", "root1", "", true},
+		// Document-library URL: falls back to the site and
+		// locates the library drive.
+		{"https://contoso.sharepoint.com/sites/proj/Shared%20Documents/Forms/AllItems.aspx", "proj1", "lib1", false},
+		{"https://contoso.sharepoint.com/sites/proj/Documents", "proj1", "lib1", false},
+		{"https://contoso.sharepoint.com/sites/proj/Shared%20Documents/子文件夹", "proj1", "lib1", false},
+		// Subsite library URL resolves the subsite, not the parent.
+		{"https://contoso.sharepoint.com/sites/proj/sub/Shared%20Documents", "sub1", "lib1", false},
+		// Root-site library URL.
+		{"https://contoso.sharepoint.com/Shared%20Documents/Forms/AllItems.aspx", "root1", "lib1", true},
+		// Sharing link + ?id= deep link.
+		{"https://contoso.sharepoint.com/:f:/r/sites/proj/Shared%20Documents", "proj1", "lib1", false},
+		{"https://contoso.sharepoint.com/sites/proj/_layouts/15/onedrive.aspx?id=%2Fsites%2Fproj%2FShared%20Documents", "proj1", "lib1", false},
+	}
+	for _, tc := range cases {
+		got, err := a.ResolveSharePointSite(ctx, "tok", tc.url)
+		if err != nil {
+			t.Errorf("resolve %q: %v", tc.url, err)
+			continue
+		}
+		if got.Site.ID != tc.siteID || got.DriveID != tc.driveID || got.Site.IsRoot != tc.isRoot {
+			t.Errorf("resolve %q = %+v, want site=%s drive=%s root=%v", tc.url, got, tc.siteID, tc.driveID, tc.isRoot)
+		}
+	}
+}
+
+func TestResolveSharePointSiteErrors(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	m := resolveMock(t)
+
+	cases := []struct{ url, want string }{
+		{"https://example.com/sites/proj", "不是 SharePoint 地址"},
+		{"https://contoso.sharepoint.com/sites", "缺少站点名"},
+		{"", "不像一个完整"},
+		{"https://contoso.sharepoint.com/sites/nope", "找不到这个站点"},
+		{"https://contoso.sharepoint.com/sites/private", "没有这个站点的访问权限"},
+		// Another tenant's root must not resolve to this
+		// tenant's root via the /sites/root alias.
+		{"https://other.sharepoint.com/", "找不到这个站点"},
+	}
+	for _, tc := range cases {
+		_, err := a.ResolveSharePointSite(ctx, "tok", tc.url)
+		if err == nil || !strings.Contains(err.Error(), tc.want) ||
+			strings.Contains(err.Error(), "raw english") {
+			t.Errorf("resolve %q err = %v, want human %q without raw Graph text", tc.url, err, tc.want)
+		}
+	}
+	// 403 stops at the site: no fallback that lands the user
+	// on a parent/root site they did not paste.
+	m.mu.Lock()
+	joined := strings.Join(m.paths, "\n")
+	m.mu.Unlock()
+	if strings.Contains(joined, "/sites/contoso.sharepoint.com:/sites/private/") {
+		t.Errorf("private resolve walked past the site path:\n%s", joined)
+	}
+	if _, err := a.ResolveSharePointSite(ctx, "", "https://contoso.sharepoint.com/sites/proj"); err == nil ||
+		!strings.Contains(err.Error(), "授权") {
+		t.Errorf("empty token err = %v, want 授权 wording", err)
+	}
+}
+
+func TestTokenScopes(t *testing.T) {
+	// header.payload.sig with scp claim; only scope names out.
+	payload := "eyJzY3AiOiJGaWxlcy5SZWFkV3JpdGUuQWxsIFNpdGVzLlJlYWQuQWxsIn0"
+	scopes := tokenScopes("h." + payload + ".s")
+	if !hasSitesScope(scopes) || len(scopes) != 2 {
+		t.Errorf("scopes = %v, want Files+Sites", scopes)
+	}
+	if tokenScopes("opaque") != nil {
+		t.Error("opaque token must yield nil scopes")
 	}
 }

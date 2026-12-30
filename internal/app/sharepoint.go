@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,9 @@ import (
 // identity helpers the save path shares.
 //
 // Flow: authorize (organizations tenant + Sites scope, see
-// oauth.go) → ListSharePointSites (followed sites, or search)
+// oauth.go) → ListSharePointSites (tenant-wide search with the
+// root site pinned and followed sites as an optional shortcut
+// group, or ResolveSharePointSite from a pasted site URL)
 // → ListSharePointDrives (the site's document libraries) →
 // pick one → AddMount with provider "sharepoint" and the
 // library's drive_id in Extra. The mount then binds to
@@ -38,16 +41,43 @@ const sharePointGraphBaseDefault = "https://graph.microsoft.com/v1.0"
 // at an httptest Graph mock.
 var sharePointGraphBase = sharePointGraphBaseDefault
 
-// SharePointSite is one site in the picker.
+// SharePointSite is one site in the picker. IsRoot marks the
+// tenant root site (pinned first, never duplicated from the
+// search results); Followed marks the optional "我关注的"
+// shortcut group (followedSites failing is silent — it is
+// only reachable through OneDrive for Business and must
+// never gate the wizard, 2026-12-30 real-account 403).
 type SharePointSite struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"displayName"`
 	WebURL      string `json:"webUrl"`
+	IsRoot      bool   `json:"isRoot,omitempty"`
+	Followed    bool   `json:"followed,omitempty"`
 }
 
 // SharePointSiteList is ListSharePointSites' payload.
+// Truncated means the tenant has more sites than the picker
+// cap and only the first ones are listed — the wizard says
+// so and points at server search / pasting a URL instead of
+// silently hiding the rest. Notice is a plain-language
+// partial-list explanation (e.g. tenant search refused, only
+// the root site could be listed).
 type SharePointSiteList struct {
-	Sites []SharePointSite `json:"sites"`
+	Sites     []SharePointSite `json:"sites"`
+	Truncated bool             `json:"truncated,omitempty"`
+	Notice    string           `json:"notice,omitempty"`
+}
+
+// SharePointResolvedSite is ResolveSharePointSite's payload:
+// the site a pasted URL resolved to, plus the document
+// library when the URL pointed into one (…/Shared Documents/
+// Forms/AllItems.aspx) and it could be matched against the
+// site's drives — the wizard then preselects that library.
+// Empty DriveID just means pick a library in the next step.
+type SharePointResolvedSite struct {
+	Site      SharePointSite `json:"site"`
+	DriveID   string         `json:"driveId,omitempty"`
+	DriveName string         `json:"driveName,omitempty"`
 }
 
 // SharePointDrive is one document library in the picker.
@@ -271,7 +301,43 @@ func (e *graphError) Error() string {
 // consent and no-permission are the expected failure modes
 // of this flow, so each gets its own sentence instead of a
 // generic retry.
+// tokenScopes extracts the scp claim (scope names only,
+// never the token) for diagnostics: a 403 with Sites.* in
+// scp means the endpoint/account refused; without it the
+// consent never granted Sites at all. Non-JWT tokens
+// (mocks, opaque) return nil.
+func tokenScopes(accessToken string) []string {
+	parts := strings.Split(accessToken, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var claims struct {
+		Scp string `json:"scp"`
+	}
+	if json.Unmarshal(raw, &claims) != nil || claims.Scp == "" {
+		return nil
+	}
+	return strings.Fields(claims.Scp)
+}
+
+func hasSitesScope(scopes []string) bool {
+	for _, sc := range scopes {
+		if strings.HasPrefix(sc, "Sites.") {
+			return true
+		}
+	}
+	return false
+}
+
 func humanSharePointError(what string, err error) error {
+	return humanSharePointErrorScopes(what, err, nil)
+}
+
+func humanSharePointErrorScopes(what string, err error, scopes []string) error {
 	log.Printf("sharepoint: %s: %v", what, err)
 	var ge *graphError
 	if errors.As(err, &ge) {
@@ -279,7 +345,10 @@ func humanSharePointError(what string, err error) error {
 		case http.StatusUnauthorized:
 			return fmt.Errorf("app: %s失败：授权已过期或无效，请重新授权。SharePoint 只支持工作/学校账号，个人 Microsoft 账号用不了", what)
 		case http.StatusForbidden:
-			return fmt.Errorf("app: %s失败：这个账号没有权限。可能是组织管理员还没同意 SharePoint 权限（Sites.ReadWrite.All），或账号无权访问这些站点，请联系管理员同意后重试", what)
+			if scopes != nil && !hasSitesScope(scopes) {
+				return fmt.Errorf("app: %s失败：这次授权里没拿到 Sites 权限（同意时被组织策略挡下或应用没配这个权限）。请管理员在 Entra 管理中心为这个应用授予 Sites.Read.All 与 Sites.ReadWrite.All 的管理员同意，再重新授权；个人 Microsoft 账号没有 SharePoint，须用工作/学校账号。", what)
+			}
+			return fmt.Errorf("app: %s失败：微软拒绝了这个账号访问 SharePoint。常见原因：账号没有 SharePoint 许可证或还没开通 OneDrive/SharePoint、组织策略拦截。请先在网页打开 SharePoint 确认这个账号能进，管理员确认许可证与 Sites 权限同意后点“重新获取”；个人 Microsoft 账号没有 SharePoint，须用工作/学校账号。", what)
 		case http.StatusNotFound:
 			return fmt.Errorf("app: %s失败：找不到这个站点，它可能已被删除或你无权访问，请重新选站点", what)
 		case http.StatusTooManyRequests:
@@ -338,6 +407,14 @@ func sharePointGraphGet(ctx context.Context, accessToken, firstURL string, decod
 			if msg == "" {
 				msg = strings.TrimSpace(string(body))
 			}
+			endpoint := u
+			if parsed, perr := url.Parse(u); perr == nil {
+				endpoint = parsed.Path
+				if q := parsed.Query().Get("search"); q != "" {
+					endpoint += "?search=" + q
+				}
+			}
+			log.Printf("sharepoint: graph %s -> %d (%s): %s", endpoint, resp.StatusCode, eb.Error.Code, msg)
 			return &graphError{status: resp.StatusCode, code: eb.Error.Code, msg: msg}
 		}
 		next, err := decode(body)
@@ -349,49 +426,519 @@ func sharePointGraphGet(ctx context.Context, accessToken, firstURL string, decod
 	return nil
 }
 
-// ListSharePointSites lists the sites the token can see for
-// the add-mount wizard: an empty search is the sites the
-// user follows (GET /me/followedSites — the ones they
-// actually work in), a non-empty search queries the tenant
-// (GET /sites?search=).
-func (a *App) ListSharePointSites(ctx context.Context, accessToken, search string) (SharePointSiteList, error) {
-	if strings.TrimSpace(accessToken) == "" {
-		return SharePointSiteList{}, fmt.Errorf("app: 请先完成 SharePoint 授权，才能拉站点列表")
+// sharePointSiteCap bounds one picker list. A tenant can
+// have thousands of sites; following nextLink forever would
+// hang the wizard, and silently stopping would hide sites.
+// So the fetch stops at the cap, reports Truncated, and the
+// wizard tells the user to server-search by name or paste a
+// site URL — completeness is slowed/explained, never faked.
+const sharePointSiteCap = 500
+
+type sharePointSiteJSON struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"displayName"`
+	Name        string `json:"name"`
+	WebURL      string `json:"webUrl"`
+}
+
+func (v sharePointSiteJSON) site() SharePointSite {
+	name := v.DisplayName
+	if name == "" {
+		name = v.Name
 	}
-	base := strings.TrimSuffix(sharePointGraphBase, "/")
-	var u string
-	if q := strings.TrimSpace(search); q != "" {
-		u = base + "/sites?search=" + url.QueryEscape(q) + "&$select=" + url.QueryEscape("id,displayName,webUrl")
-	} else {
-		u = base + "/me/followedSites?$select=" + url.QueryEscape("id,displayName,webUrl")
-	}
-	out := SharePointSiteList{Sites: []SharePointSite{}}
-	err := sharePointGraphGet(ctx, accessToken, u, func(page []byte) (string, error) {
+	return SharePointSite{ID: v.ID, DisplayName: name, WebURL: v.WebURL}
+}
+
+// fetchSharePointSites GETs one Graph site collection,
+// following @odata.nextLink until the cap. truncated reports
+// that more pages (or a bigger page) existed past the cap.
+func fetchSharePointSites(ctx context.Context, accessToken, firstURL string) (sites []SharePointSite, truncated bool, err error) {
+	err = sharePointGraphGet(ctx, accessToken, firstURL, func(page []byte) (string, error) {
 		var resp struct {
-			Value []struct {
-				ID          string `json:"id"`
-				DisplayName string `json:"displayName"`
-				Name        string `json:"name"`
-				WebURL      string `json:"webUrl"`
-			} `json:"value"`
-			NextLink string `json:"@odata.nextLink"`
+			Value    []sharePointSiteJSON `json:"value"`
+			NextLink string               `json:"@odata.nextLink"`
 		}
 		if err := json.Unmarshal(page, &resp); err != nil {
 			return "", err
 		}
 		for _, v := range resp.Value {
-			name := v.DisplayName
-			if name == "" {
-				name = v.Name
+			if v.ID != "" {
+				sites = append(sites, v.site())
 			}
-			out.Sites = append(out.Sites, SharePointSite{ID: v.ID, DisplayName: name, WebURL: v.WebURL})
+		}
+		if len(sites) >= sharePointSiteCap {
+			truncated = resp.NextLink != "" || len(sites) > sharePointSiteCap
+			sites = sites[:sharePointSiteCap]
+			return "", nil
 		}
 		return resp.NextLink, nil
 	})
-	if err != nil {
-		return SharePointSiteList{}, humanSharePointError("拉取站点列表", err)
+	return sites, truncated, err
+}
+
+// fetchSharePointSite GETs one site resource (root, or
+// resolved by hostname + server-relative path).
+func fetchSharePointSite(ctx context.Context, accessToken, u string) (SharePointSite, error) {
+	var site SharePointSite
+	err := sharePointGraphGet(ctx, accessToken, u, func(page []byte) (string, error) {
+		var v sharePointSiteJSON
+		if err := json.Unmarshal(page, &v); err != nil {
+			return "", err
+		}
+		site = v.site()
+		return "", nil
+	})
+	if err == nil && site.ID == "" {
+		err = &graphError{status: http.StatusNotFound, code: "itemNotFound", msg: "site response had no id"}
 	}
-	return out, nil
+	return site, err
+}
+
+func graphDenied(err error) bool {
+	var ge *graphError
+	return errors.As(err, &ge) && (ge.status == http.StatusForbidden || ge.status == http.StatusNotFound)
+}
+
+// mergeSharePointSites orders the default picker list: root
+// site pinned first, then the followed shortcut group, then
+// the tenant-search rest — each site exactly once (root and
+// followed sites also appear in search results; showing them
+// twice only confuses the pick).
+func mergeSharePointSites(root *SharePointSite, followed, all []SharePointSite) []SharePointSite {
+	seen := map[string]bool{}
+	out := []SharePointSite{}
+	add := func(site SharePointSite) {
+		if site.ID == "" || seen[site.ID] {
+			return
+		}
+		seen[site.ID] = true
+		out = append(out, site)
+	}
+	if root != nil {
+		r := *root
+		r.IsRoot = true
+		r.Followed = false
+		add(r)
+	}
+	for _, site := range followed {
+		site.Followed = true
+		site.IsRoot = false
+		add(site)
+	}
+	for _, site := range all {
+		site.IsRoot = false
+		site.Followed = false
+		add(site)
+	}
+	return out
+}
+
+func dedupeSharePointSites(in []SharePointSite) []SharePointSite {
+	seen := map[string]bool{}
+	out := []SharePointSite{}
+	for _, site := range in {
+		if site.ID == "" || seen[site.ID] {
+			continue
+		}
+		seen[site.ID] = true
+		out = append(out, site)
+	}
+	return out
+}
+
+// ListSharePointSites lists the sites the token can see for
+// the add-mount wizard.
+//
+// Empty search (the default view and the authorization-step
+// connection test): tenant-wide search (GET /sites?search=*,
+// nextLink followed to the cap) with the root site
+// (GET /sites/root) pinned first and followed sites
+// (GET /me/followedSites) as an optional shortcut group.
+// followedSites is only reachable through OneDrive for
+// Business — an unprovisioned account gets a bare 403 there
+// even with Sites scopes consented (2026-12-30) — so it is
+// best-effort only: failing/empty is silent, never an error,
+// never a gate. If tenant search itself is refused but the
+// root site answers, the wizard still gets the root (plus
+// any followed sites) with a Notice saying the list is
+// partial and a URL can be pasted instead.
+//
+// Keyword search goes to the server (GET /sites?search=q)
+// so a truncated tenant list never hides a match; the
+// wizard additionally filters the already-loaded list
+// locally while typing. A refused keyword search falls back
+// to tenant search filtered locally, then to the root site.
+func (a *App) ListSharePointSites(ctx context.Context, accessToken, search string) (SharePointSiteList, error) {
+	if strings.TrimSpace(accessToken) == "" {
+		return SharePointSiteList{}, fmt.Errorf("app: 请先完成 SharePoint 授权，才能拉站点列表")
+	}
+	scopes := tokenScopes(accessToken)
+	q := strings.TrimSpace(search)
+	log.Printf("sharepoint: 拉取站点列表 search=%q token_scopes=%v", q, scopes)
+	base := strings.TrimSuffix(sharePointGraphBase, "/")
+	sel := "&$select=" + url.QueryEscape("id,displayName,webUrl")
+	rootURL := base + "/sites/root?$select=" + url.QueryEscape("id,displayName,webUrl")
+
+	if q != "" {
+		sites, truncated, err := fetchSharePointSites(ctx, accessToken, base+"/sites?search="+url.QueryEscape(q)+sel)
+		if err != nil && graphDenied(err) {
+			log.Printf("sharepoint: 站点搜索被拒，回退全租户搜索本地过滤: %v", err)
+			var all []SharePointSite
+			all, truncated, err = fetchSharePointSites(ctx, accessToken, base+"/sites?search=*"+sel)
+			if err == nil {
+				sites = nil
+				for _, site := range all {
+					if strings.Contains(strings.ToLower(site.DisplayName+" "+site.WebURL), strings.ToLower(q)) {
+						sites = append(sites, site)
+					}
+				}
+			}
+		}
+		if err != nil && graphDenied(err) {
+			log.Printf("sharepoint: 站点搜索也被拒，回退根站点: %v", err)
+			root, rerr := fetchSharePointSite(ctx, accessToken, rootURL)
+			if rerr == nil {
+				out := SharePointSiteList{Sites: []SharePointSite{},
+					Notice: "按名字搜索没拉到，下面只列了根站点；找不到的站点可以粘贴站点 URL 直达。"}
+				if strings.Contains(strings.ToLower(root.DisplayName+" "+root.WebURL), strings.ToLower(q)) {
+					root.IsRoot = true
+					out.Sites = []SharePointSite{root}
+				}
+				return out, nil
+			}
+		}
+		if err != nil {
+			return SharePointSiteList{}, humanSharePointErrorScopes("拉取站点列表", err, scopes)
+		}
+		return SharePointSiteList{Sites: dedupeSharePointSites(sites), Truncated: truncated}, nil
+	}
+
+	// Default view: the three sources are independent, fetch
+	// them in parallel (same token; each is one Graph GET
+	// chain). followedSites failure is silent by design.
+	type sitesResult struct {
+		sites     []SharePointSite
+		truncated bool
+		err       error
+	}
+	type siteResult struct {
+		site SharePointSite
+		err  error
+	}
+	allCh := make(chan sitesResult, 1)
+	rootCh := make(chan siteResult, 1)
+	followedCh := make(chan sitesResult, 1)
+	go func() {
+		sites, truncated, err := fetchSharePointSites(ctx, accessToken, base+"/sites?search=*"+sel)
+		allCh <- sitesResult{sites, truncated, err}
+	}()
+	go func() {
+		site, err := fetchSharePointSite(ctx, accessToken, rootURL)
+		rootCh <- siteResult{site, err}
+	}()
+	go func() {
+		sites, _, err := fetchSharePointSites(ctx, accessToken,
+			base+"/me/followedSites?$select="+url.QueryEscape("id,displayName,webUrl"))
+		followedCh <- sitesResult{sites: sites, err: err}
+	}()
+	all := <-allCh
+	root := <-rootCh
+	followed := <-followedCh
+	if followed.err != nil {
+		// Silent: no ODfB provisioning / no license / empty
+		// follow list must not block picking a site.
+		log.Printf("sharepoint: followedSites 拉不到（静默跳过关注分组）: %v", followed.err)
+		followed.sites = nil
+	}
+	var rootPtr *SharePointSite
+	if root.err == nil {
+		rootPtr = &root.site
+	} else {
+		log.Printf("sharepoint: 根站点拉不到: %v", root.err)
+	}
+	if all.err != nil {
+		if rootPtr == nil && len(followed.sites) == 0 {
+			return SharePointSiteList{}, humanSharePointErrorScopes("拉取站点列表", all.err, scopes)
+		}
+		log.Printf("sharepoint: 全租户搜索失败，只列根站点/关注站点: %v", all.err)
+		return SharePointSiteList{
+			Sites:  mergeSharePointSites(rootPtr, followed.sites, nil),
+			Notice: "全租户站点列表没拉到，下面只列了根站点和你关注的站点；找不到的站点可以粘贴站点 URL 直达，或点“重新获取”再试。",
+		}, nil
+	}
+	return SharePointSiteList{
+		Sites:     mergeSharePointSites(rootPtr, followed.sites, all.sites),
+		Truncated: all.truncated,
+	}, nil
+}
+
+// sharePointHostSuffixes are the SharePoint host suffixes a
+// pasted site URL may carry (global, 21Vianet China, US
+// Gov, DoD, Germany). Anything else is "不是 SharePoint
+// 地址" — resolving an arbitrary host through Graph would
+// only produce a confusing 404.
+var sharePointHostSuffixes = []string{
+	".sharepoint.com", ".sharepoint.cn", ".sharepoint.us",
+	".sharepoint.de", ".sharepoint-mil.us",
+}
+
+// parseSharePointSiteURL splits a pasted site URL into its
+// hostname and decoded server-relative path segments.
+// baseLen is the managed-path length that must remain a
+// site candidate (2 for /sites/<名>, /teams/<名>,
+// /personal/<用户>; 0 for the root site). Sharing-link
+// prefixes (/:f:/r/…), library view suffixes
+// (…/Forms/AllItems.aspx, …/_layouts/15/…, SitePages) and
+// the ?id=/?RootFolder= deep-link parameters are unwrapped
+// here; the caller then tries candidate paths from longest
+// down to baseLen, so a document-library or folder URL
+// falls back to its site.
+func parseSharePointSiteURL(raw string) (host string, segments []string, baseLen int, err error) {
+	formatErr := fmt.Errorf("app: 解析站点链接失败：这不像一个完整的 SharePoint 站点链接。请打开 SharePoint 站点，复制浏览器地址栏的链接粘贴进来，例如 https://你的组织.sharepoint.com/sites/项目组")
+	text := strings.Trim(strings.TrimSpace(raw), "<>\"'")
+	if text == "" {
+		return "", nil, 0, formatErr
+	}
+	if !strings.Contains(text, "://") {
+		text = "https://" + text
+	}
+	u, perr := url.Parse(text)
+	if perr != nil || u.Host == "" {
+		return "", nil, 0, formatErr
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return "", nil, 0, formatErr
+	}
+	if u.User != nil || (u.Port() != "" && u.Port() != "443" && u.Port() != "80") {
+		return "", nil, 0, formatErr
+	}
+	host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	isSharePoint := false
+	for _, suffix := range sharePointHostSuffixes {
+		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+			isSharePoint = true
+			break
+		}
+	}
+	if !isSharePoint {
+		return "", nil, 0, fmt.Errorf("app: 解析站点链接失败：这不是 SharePoint 地址（站点域名应以 .sharepoint.com 结尾）。请打开 SharePoint 站点后复制浏览器地址栏的链接再粘贴")
+	}
+	if strings.HasSuffix(strings.Split(host, ".")[0], "-admin") {
+		return "", nil, 0, fmt.Errorf("app: 解析站点链接失败：这是 SharePoint 管理中心地址，不是站点。请打开要添加的站点本身，复制它的链接")
+	}
+
+	path := u.EscapedPath()
+	// Modern library/folder links carry the real path in
+	// ?id= or ?RootFolder= while the path itself is a view
+	// page (…/Forms/AllItems.aspx, …/_layouts/15/onedrive.aspx).
+	for _, key := range []string{"id", "RootFolder"} {
+		if v := strings.TrimSpace(u.Query().Get(key)); strings.HasPrefix(v, "/") {
+			path = (&url.URL{Path: v}).EscapedPath()
+			break
+		}
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "" {
+			continue
+		}
+		decoded, derr := url.PathUnescape(seg)
+		if derr != nil {
+			return "", nil, 0, formatErr
+		}
+		segments = append(segments, decoded)
+	}
+	// Sharing links: /:f:/r/sites/<名>/… (also :w: :x: :s: …).
+	if len(segments) >= 2 && len(segments[0]) == 3 &&
+		segments[0][0] == ':' && segments[0][2] == ':' && strings.EqualFold(segments[1], "r") {
+		segments = segments[2:]
+	}
+	// View-page containers are never part of a site path.
+	for i, seg := range segments {
+		switch strings.ToLower(seg) {
+		case "forms", "_layouts", "_catalogs", "sitepages":
+			segments = segments[:i]
+		}
+		if i >= len(segments) {
+			break
+		}
+	}
+	// A trailing page (default.aspx, Home.aspx) is not a site.
+	if n := len(segments); n > 0 && strings.HasSuffix(strings.ToLower(segments[n-1]), ".aspx") {
+		segments = segments[:n-1]
+	}
+	if len(segments) > 0 {
+		switch strings.ToLower(segments[0]) {
+		case "sites", "teams", "personal", "portals":
+			if len(segments) < 2 {
+				return "", nil, 0, fmt.Errorf("app: 解析站点链接失败：链接里缺少站点名（应像 https://你的组织.sharepoint.com/sites/项目组）。请打开站点本身再复制完整链接")
+			}
+			baseLen = 2
+		}
+	}
+	return host, segments, baseLen, nil
+}
+
+// sharePointCandidateLengths lists the path lengths to try
+// as a site, longest first down to the managed-path base.
+// Deep folder URLs would otherwise cost one Graph call per
+// level; past 7 attempts the base site is tried directly
+// (landing on the parent site still lets the user pick the
+// library, and the resolved site name is shown).
+func sharePointCandidateLengths(total, baseLen int) []int {
+	var out []int
+	for n := total; n >= baseLen; n-- {
+		out = append(out, n)
+		if len(out) == 7 && n > baseLen {
+			out = append(out, baseLen)
+			break
+		}
+	}
+	return out
+}
+
+func escapePathSegments(segments []string) string {
+	parts := make([]string, len(segments))
+	for i, seg := range segments {
+		parts[i] = url.PathEscape(seg)
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+// matchSharePointDrive finds the document library a URL's
+// remaining path points into: the first remaining segment
+// against each drive's webUrl tail or name, with the
+// default-library alias (URL "Shared Documents" vs drive
+// name "Documents", and vice versa).
+func matchSharePointDrive(drives []SharePointDrive, remaining []string) (SharePointDrive, bool) {
+	if len(remaining) == 0 {
+		return SharePointDrive{}, false
+	}
+	want := strings.ToLower(strings.TrimSpace(remaining[0]))
+	alias := map[string]string{"shared documents": "documents", "documents": "shared documents"}
+	for _, drive := range drives {
+		candidates := []string{strings.ToLower(strings.TrimSpace(drive.Name))}
+		if u, err := url.Parse(drive.WebURL); err == nil {
+			segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+			if len(segs) > 0 {
+				if decoded, derr := url.PathUnescape(segs[len(segs)-1]); derr == nil {
+					candidates = append(candidates, strings.ToLower(decoded))
+				}
+			}
+		}
+		for _, cand := range candidates {
+			if cand != "" && (cand == want || alias[cand] == want) {
+				return drive, true
+			}
+		}
+	}
+	return SharePointDrive{}, false
+}
+
+// ResolveSharePointSite resolves a pasted site URL to its
+// site (Graph GET /sites/{hostname}:/{server-relative-path},
+// Sites.Read.All delegated — the documented get-by-path
+// form). Document-library / folder / view URLs fall back
+// level by level to the containing site, and when the
+// leftover path names a library it is matched to a drive
+// so the wizard can preselect it. Failures are split by
+// cause in plain language: malformed link, not a SharePoint
+// address, site not found (404), no permission (403 —
+// private sites require membership), expired auth (401).
+func (a *App) ResolveSharePointSite(ctx context.Context, accessToken, siteURL string) (SharePointResolvedSite, error) {
+	if strings.TrimSpace(accessToken) == "" {
+		return SharePointResolvedSite{}, fmt.Errorf("app: 请先完成 SharePoint 授权，再粘贴站点链接")
+	}
+	host, segments, baseLen, err := parseSharePointSiteURL(siteURL)
+	if err != nil {
+		return SharePointResolvedSite{}, err
+	}
+	scopes := tokenScopes(accessToken)
+	base := strings.TrimSuffix(sharePointGraphBase, "/")
+	sel := "?$select=" + url.QueryEscape("id,displayName,webUrl")
+	log.Printf("sharepoint: 解析站点链接 host=%s path=/%s token_scopes=%v",
+		host, strings.Join(segments, "/"), scopes)
+
+	var lastErr error
+	for _, n := range sharePointCandidateLengths(len(segments), baseLen) {
+		// Root site: the get-by-path form with an empty
+		// relative path; /sites/root is the documented
+		// tenant-root alias and is tried last, with the
+		// returned hostname checked so another tenant's
+		// root URL cannot silently resolve to this one.
+		endpoints := []string{base + "/sites/" + host + ":" + escapePathSegments(segments[:n]) + sel}
+		if n == 0 {
+			endpoints = []string{
+				base + "/sites/" + host + ":/" + sel,
+				base + "/sites/" + host + ":" + sel,
+				base + "/sites/root" + sel,
+			}
+		}
+		for _, endpoint := range endpoints {
+			site, ferr := fetchSharePointSite(ctx, accessToken, endpoint)
+			if ferr == nil {
+				if u, uerr := url.Parse(site.WebURL); uerr == nil && u.Host != "" &&
+					!strings.EqualFold(u.Hostname(), host) {
+					ferr = &graphError{status: http.StatusNotFound, code: "itemNotFound",
+						msg: "resolved site hostname differs from pasted URL"}
+				} else {
+					site.IsRoot = n == 0
+					resolved := SharePointResolvedSite{Site: site}
+					if remaining := segments[n:]; len(remaining) > 0 {
+						if drives, derr := a.ListSharePointDrives(ctx, accessToken, site.ID); derr == nil {
+							if drive, ok := matchSharePointDrive(drives.Drives, remaining); ok {
+								resolved.DriveID = drive.ID
+								resolved.DriveName = drive.Name
+							}
+						} else {
+							log.Printf("sharepoint: 链接解析到站点后拉文档库定位失败（选库步再拉）: %v", derr)
+						}
+					}
+					return resolved, nil
+				}
+			}
+			lastErr = ferr
+			var ge *graphError
+			if errors.As(ferr, &ge) && (ge.status == http.StatusNotFound || ge.status == http.StatusBadRequest) {
+				continue // not a site at this level / form: fall back
+			}
+			// 401/403/429/network: a shorter path would mask
+			// the real cause (e.g. landing on the parent
+			// site of a private subsite the user cannot see).
+			return SharePointResolvedSite{}, humanResolveSharePointError(ferr, scopes)
+		}
+	}
+	return SharePointResolvedSite{}, humanResolveSharePointError(lastErr, scopes)
+}
+
+// humanResolveSharePointError words a pasted-URL failure by
+// cause. The raw Graph text stays in the log.
+func humanResolveSharePointError(err error, scopes []string) error {
+	log.Printf("sharepoint: 解析站点链接失败: %v", err)
+	var ge *graphError
+	if errors.As(err, &ge) {
+		switch ge.status {
+		case http.StatusNotFound, http.StatusBadRequest:
+			return fmt.Errorf("app: 解析站点链接失败：找不到这个站点，它可能已被删除、链接拼写不对，或不是当前授权账号所在组织的站点。私有站点须是成员才能访问；确认链接和账号后再试")
+		case http.StatusForbidden:
+			if scopes != nil && !hasSitesScope(scopes) {
+				return fmt.Errorf("app: 解析站点链接失败：这次授权里没拿到 Sites 权限。请管理员为这个应用授予 Sites.Read.All 与 Sites.ReadWrite.All 的管理员同意，再回上一步重新授权")
+			}
+			return fmt.Errorf("app: 解析站点链接失败：当前账号没有这个站点的访问权限。私有站点须是成员（或被单独共享）才能打开，请找站点管理员加权限，或换一个有权限的账号授权")
+		case http.StatusUnauthorized:
+			return fmt.Errorf("app: 解析站点链接失败：授权已过期或无效，请回上一步重新授权。SharePoint 只支持工作/学校账号，个人 Microsoft 账号用不了")
+		case http.StatusTooManyRequests:
+			return fmt.Errorf("app: 解析站点链接失败：对方限流了，请等一会儿再试")
+		}
+	}
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "no such host") || strings.Contains(msg, "connection refused") ||
+			strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded") ||
+			strings.Contains(msg, "Client.Timeout") {
+			return fmt.Errorf("app: 解析站点链接失败：网络不通，请检查网络或代理设置后再试")
+		}
+	}
+	return fmt.Errorf("app: 解析站点链接失败，请确认链接完整后重试")
 }
 
 // ListSharePointDrives lists one site's document libraries

@@ -4,14 +4,21 @@
 // 类型来自生成的 RPC 客户端（../rpc.ts，make generate-rpc
 // 从 Go 后端生成）：ProviderKind 已含 "sharepoint"，
 // DesktopService 已含 ListSharePointSites /
-// ListSharePointDrives / GetSharePointBinding /
-// RefreshSharePointToken，这里只留向导的纯规则与 extra
-// 载荷形状。
+// ResolveSharePointSite / ListSharePointDrives /
+// GetSharePointBinding / RefreshSharePointToken，这里只留
+// 向导的纯规则与 extra 载荷形状。
 //
 // 接口契约（与后端约定，勿改名）：
 //   ListSharePointSites(accessToken, search)
-//     → { sites: [{ id, displayName, webUrl }] }
-//     search 空 = 我关注的站点，非空 = 按名字搜索。
+//     → { sites: [{ id, displayName, webUrl, isRoot?,
+//         followed? }], truncated?, notice? }
+//     search 空 = 全租户搜索（根站点置顶、关注站点可选
+//     分组、关注拉不到静默），非空 = 服务端按名字搜索。
+//     truncated = 站点太多只列了前一部分（明说不静默截断），
+//     notice = 列表不完整的说明（如只列了根站点）。
+//   ResolveSharePointSite(accessToken, siteUrl)
+//     → { site, driveId?, driveName? }（粘贴站点 URL 直达；
+//       文档库链接解析到库时带 driveId 预选）
 //   ListSharePointDrives(accessToken, siteId)
 //     → { drives: [{ id, name, driveType, webUrl, alreadyAdded }] }
 //   GetSharePointBinding(mountId)
@@ -29,6 +36,7 @@ export type {
   SharePointBinding,
   SharePointDrive,
   SharePointDriveList,
+  SharePointResolvedSite,
   SharePointSite,
   SharePointSiteList,
 } from '../rpc'
@@ -50,6 +58,54 @@ export interface SharePointExtra {
 // SharePoint 的形状（生成类型里 extra 是 Record<string,string>）。
 // 其余厂商不带 extra，形状与原来完全一致。
 export type AddMountInputWithExtra = Omit<AddMountInput, 'extra'> & { extra?: SharePointExtra }
+
+
+// SHAREPOINT_PRIVATE_HINT — 选站点步的一句话说明（长说明进
+// ? 悬停）：搜索只返回有权访问的站点，私有站点找不到时
+// 粘贴 URL 是正路，不是让用户对着空列表猜。
+export const SHAREPOINT_PRIVATE_HINT =
+  '只显示你有权访问的站点；私有站点须是成员，找不到可粘贴站点 URL 直达。'
+
+// groupSharePointSites splits the default list into its
+// sections: root site pinned, followed shortcut group, the
+// tenant-search rest. The backend already dedupes and
+// orders; this only buckets by flag for rendering.
+export function groupSharePointSites(sites: SharePointSite[]): {
+  root: SharePointSite[]
+  followed: SharePointSite[]
+  rest: SharePointSite[]
+} {
+  return {
+    root: sites.filter((x) => x.isRoot),
+    followed: sites.filter((x) => !x.isRoot && x.followed),
+    rest: sites.filter((x) => !x.isRoot && !x.followed),
+  }
+}
+
+// visibleSharePointSites applies the search box's local
+// filter to the already-loaded list while typing (instant,
+// no network). When the box still holds exactly the keyword
+// the server search ran with, results show unfiltered —
+// Graph search is semantic and a hit's name/URL may not
+// literally contain the keyword; hiding it locally would
+// make the server search look broken.
+export function visibleSharePointSites(
+  sites: SharePointSite[],
+  input: string,
+  serverQuery: string,
+): SharePointSite[] {
+  const q = input.trim().toLowerCase()
+  if (!q || q === serverQuery.trim().toLowerCase()) return sites
+  return sites.filter((x) =>
+    `${x.displayName ?? ''} ${x.webUrl ?? ''}`.toLowerCase().includes(q),
+  )
+}
+
+// sitesTruncatedText — 站点太多只列了前一部分时明说，
+// 并给出两条找全的路（服务端搜索 / 粘贴 URL），不静默截断。
+export function sitesTruncatedText(count: number): string {
+  return `这个组织的站点很多，下面列了 ${count} 个，还没列全。没找到要的站点时，在搜索框输入名字点“搜索全部站点”（到服务器按名字搜），或直接粘贴站点 URL 打开。`
+}
 
 // driveTypeLabel 把 Graph 的 driveType 翻成次行小字。未知值
 // 原样透传（小字，仍是真话）；空值给「文档库」——能列出来
@@ -258,16 +314,15 @@ export function sharePointExtraOf(
   }
 }
 
-// sitesEmptyText — 站点列表为空时的人话空状态。关注列表空
-// 和搜索无结果是两回事，文案分开：前者多半是没关注过站点、
-// 个人账号没有 SharePoint、或 Sites 权限还没被管理员同意；
-// 后者先查拼写与权限。两条都明说需工作 / 学校账号。
+// sitesEmptyText — 站点列表为空时的人话空状态。默认列表空
+// 和搜索无结果是两回事，文案分开；两条都给粘贴 URL 直达
+// 这条路，并明说需工作 / 学校账号。
 export function sitesEmptyText(search: string): string {
   const q = search.trim()
   if (q) {
-    return `没搜到叫「${q}」的站点。检查一下名字拼写，或者这个站点你没有访问权限；SharePoint 需要工作 / 学校账号，个人 Microsoft 账号没有 SharePoint 站点。`
+    return `没搜到叫「${q}」的站点。检查一下名字拼写，或者这个站点你没有访问权限（私有站点须是成员）；知道链接的话粘贴站点 URL 直达。SharePoint 需要工作 / 学校账号，个人 Microsoft 账号没有 SharePoint 站点。`
   }
-  return '你关注的站点是空的。可以在上面按名字搜索站点；如果搜不到，多半是账号问题：SharePoint 需要工作 / 学校账号（个人 Microsoft 账号没有 SharePoint），也可能需要组织管理员先同意 Sites 权限，同意后再回来重新获取。'
+  return '没列出站点。可以粘贴站点 URL 直达，或点“重新获取”再试；如果一直是空的，多半是账号问题：SharePoint 需要工作 / 学校账号（个人 Microsoft 账号没有 SharePoint），也可能需要组织管理员先同意 Sites 权限，同意后再回来重新获取。'
 }
 
 // drivesEmptyText — 站点下没有文档库时的人话空状态。
@@ -275,25 +330,29 @@ export function drivesEmptyText(siteName: string): string {
   return `「${siteName}」下面没有能添加的文档库：这个站点可能还没有文档库，或者你的账号对它的文档库没有访问权限。换一个站点，或找站点管理员确认权限后再回来重新获取。`
 }
 
-// sharePointFetchErrorText wraps a friendlyError message with
-// the SharePoint context the user needs: which list failed,
-// and — for permission-shaped failures — the work/school
-// account + admin-consent hint. The drive/site name rides in
-// the sentence; internal IDs never do.
+// sharePointFetchErrorText words a picker fetch failure as ONE
+// sentence. Backend humanSharePointError replies already are
+// complete sentences ("拉取站点列表失败：…") — pass them
+// through untouched instead of wrapping them in another
+// "没拉到：" prefix and re-appending the same admin-consent
+// hint (the triple-repeat the user hit on 2026-12-30). Only
+// generic friendlyError translations get the list context
+// added, and permission-shaped ones are replaced outright:
+// the generic 403 wording talks about folders, which is the
+// wrong place here.
 export function sharePointFetchErrorText(
   what: 'sites' | 'drives',
   friendly: string,
   siteName?: string,
 ): string {
-  const head =
-    what === 'sites'
-      ? `SharePoint 站点列表没拉到：${friendly}`
-      : `「${siteName ?? 'SharePoint'}」的文档库列表没拉到：${friendly}`
+  if (/^(拉取(站点|文档库)列表失败|解析站点链接失败)/.test(friendly)) return friendly
+  const label =
+    what === 'sites' ? 'SharePoint 站点列表' : `「${siteName ?? 'SharePoint'}」的文档库列表`
   if (/403|没权限|权限|consent|管理员|AADSTS|个人/.test(friendly)) {
-    return `${head} SharePoint 需要工作 / 学校账号；如果是组织账号，可能需要管理员先同意 Sites 权限，同意后点“重新获取”。`
+    return `${label}没拉到：微软拒绝了这个账号访问 SharePoint。常见原因：账号没有 SharePoint 许可证或还没开通 OneDrive/SharePoint、组织策略拦截。请先在网页打开 SharePoint 确认这个账号能进，管理员确认许可证与 Sites 权限同意后点“重新获取”；个人 Microsoft 账号没有 SharePoint，须用工作/学校账号。`
   }
   if (/授权已过期|重新授权/.test(friendly)) {
-    return `${head} 回上一步重新授权后再来选。`
+    return `${label}没拉到：授权已过期，回上一步重新授权后再来选。`
   }
-  return head
+  return `${label}没拉到：${friendly}`
 }

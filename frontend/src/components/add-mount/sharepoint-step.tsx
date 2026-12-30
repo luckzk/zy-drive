@@ -7,7 +7,9 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { BrandLogo, IconCheck } from '../icons'
 import {
+  SHAREPOINT_PRIVATE_HINT,
   driveDisplayName,
+  groupSharePointSites,
   driveTypeLabel,
   drivesEmptyText,
   sharePointBindingLabel,
@@ -15,6 +17,8 @@ import {
   sharePointDriveSelectable,
   siteDisplayName,
   sitesEmptyText,
+  sitesTruncatedText,
+  visibleSharePointSites,
   type SharePointBinding,
   type SharePointDrive,
   type SharePointRebind,
@@ -74,20 +78,29 @@ function Skeletons() {
   )
 }
 
-// SiteStep — 第 3 步选站点。默认列「我关注的站点」，搜索框
-// 按名字搜（ListSharePointSites 带 search）；清空搜索回到
-// 关注列表。重新获取 = 按当前搜索词真刷新。
+// SiteStep — 第 3 步选站点。默认全租户搜索列站点：根站点
+// 置顶、「我关注的」是可选快捷分组（拉不到静默不显示），
+// 其余站点在「全部站点」。搜索框输入先本地过滤已加载
+// 列表，「搜索全部站点」才走服务端按名字搜（大租户列表
+// 截断时靠它找全）。粘贴站点 URL 可直达（含文档库链接）。
 export function SharePointSiteStep({
   setStep,
   sites,
   sitesLoading,
   sitesError,
+  sitesNotice,
+  sitesTruncated,
   siteSearch,
   setSiteSearch,
   sitesQuery,
   selectedSite,
   selectSite,
   fetchSites,
+  siteUrl,
+  setSiteUrl,
+  siteUrlLoading,
+  siteUrlError,
+  resolveSiteUrl,
   requestClose,
   binding,
   bindingKnown,
@@ -96,14 +109,24 @@ export function SharePointSiteStep({
   sites: SharePointSite[] | null
   sitesLoading: boolean
   sitesError: string | null
+  // 列表不完整的人话说明（后端 notice，如只列了根站点）。
+  sitesNotice: string | null
+  // 站点太多只列了前一部分：明说，不静默截断。
+  sitesTruncated: boolean
   siteSearch: string
   setSiteSearch: Dispatch<SetStateAction<string>>
-  // 上次实际拉取用的搜索词（空 = 关注列表）：空状态文案与
-  // 「正在看哪份列表」按它说，不按输入框里还没提交的字。
+  // 上次实际走服务端搜索用的词（空 = 默认全租户列表）：
+  // 本地过滤与「正在看哪份列表」按它判定。
   sitesQuery: string
   selectedSite: SharePointSite | null
   selectSite: (site: SharePointSite) => void
   fetchSites: (search: string) => Promise<void>
+  // 粘贴站点 URL 直达（状态在 AddMountDialog）。
+  siteUrl: string
+  setSiteUrl: Dispatch<SetStateAction<string>>
+  siteUrlLoading: boolean
+  siteUrlError: string | null
+  resolveSiteUrl: () => Promise<void>
   requestClose: () => void
   // 重新授权时这个盘当前绑定的站点 / 文档库：原站点卡片标
   // 「当前绑定」，免得选错站点后在下一步找不到原库。首次
@@ -111,13 +134,69 @@ export function SharePointSiteStep({
   binding: SharePointBinding | null
   bindingKnown: boolean
 }) {
+  const visible = sites ? visibleSharePointSites(sites, siteSearch, sitesQuery) : null
+  const groups = visible ? groupSharePointSites(visible) : null
+  const localFilterActive =
+    !!sites && !!siteSearch.trim() && siteSearch.trim().toLowerCase() !== sitesQuery.trim().toLowerCase()
+
+  const siteCard = (site: SharePointSite) => {
+    const selected = selectedSite?.id === site.id
+    const bound = bindingKnown && !!binding?.siteId && site.id === binding.siteId
+    return (
+      <button
+        key={site.id}
+        type="button"
+        className={`provider-card${selected ? ' selected' : ''}`}
+        aria-pressed={selected}
+        onClick={() => selectSite(site)}
+      >
+        <BrandLogo provider="sharepoint" size={28} />
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span className="provider-name">
+            {siteDisplayName(site)}
+            {site.isRoot && (
+              <span className="badge" style={{ marginLeft: 6 }}>
+                根站点
+              </span>
+            )}
+            {bound && (
+              <span className="badge" style={{ marginLeft: 6 }}>
+                当前绑定
+              </span>
+            )}
+          </span>
+          {site.webUrl && (
+            <span className="provider-sub" style={{ display: 'block' }}>
+              {site.webUrl}
+            </span>
+          )}
+        </span>
+        {selected && (
+          <span className="provider-check" aria-label="已选">
+            <IconCheck />
+          </span>
+        )}
+      </button>
+    )
+  }
+
+  const section = (title: string, list: SharePointSite[]) =>
+    list.length > 0 ? (
+      <div key={title} style={{ display: 'grid', gap: 8 }}>
+        <div className="hint" style={{ fontWeight: 600 }}>
+          {title}
+        </div>
+        {list.map(siteCard)}
+      </div>
+    ) : null
+
   return (
     <>
       <div className="dialog-body">
         <div className="field">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <label style={{ margin: 0 }}>选站点</label>
-            <HelpTip text="默认列你关注的 SharePoint 站点；关注列表里没有的，在下面按名字搜索。SharePoint 需要工作 / 学校账号。" />
+            <HelpTip text="默认列这个组织里你有权访问的站点，根站点在最上面，你关注的站点单独一组（拉不到就不显示，不影响选站点）。搜索框输入先过滤下面已列出的站点；站点太多没列全时，点“搜索全部站点”到服务器按名字搜。列表里找不到的站点（比如私有站点你刚被加为成员），粘贴站点链接也能直达，文档库链接也可以。SharePoint 需要工作 / 学校账号。" />
             <span style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
               <button
                 className="btn btn-sm"
@@ -130,7 +209,8 @@ export function SharePointSiteStep({
             </span>
           </div>
           <div className="hint">
-            {sitesQuery ? `正在看搜索「${sitesQuery}」的结果。` : '正在看你关注的站点。'}选一个站点，下一步选它的文档库。
+            {SHAREPOINT_PRIVATE_HINT}
+            {sitesQuery ? `正在看搜索「${sitesQuery}」的结果。` : ''}
             {bindingKnown && binding?.siteId && (
               <>这个网盘现在绑定{sharePointBindingLabel(binding)}，原站点标了「当前绑定」。</>
             )}
@@ -139,16 +219,21 @@ export function SharePointSiteStep({
             <input
               className="input"
               style={{ flex: 1, minWidth: 0 }}
-              placeholder="按站点名字搜索，例如：项目组"
+              placeholder="按站点名字过滤，例如：项目组"
               autoComplete="off"
               value={siteSearch}
               onChange={(e) => setSiteSearch(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') void fetchSites(siteSearch.trim())
+                if (e.key === 'Enter' && siteSearch.trim()) void fetchSites(siteSearch.trim())
               }}
             />
-            <button className="btn" type="button" disabled={sitesLoading} onClick={() => void fetchSites(siteSearch.trim())}>
-              搜索
+            <button
+              className="btn"
+              type="button"
+              disabled={sitesLoading || !siteSearch.trim()}
+              onClick={() => void fetchSites(siteSearch.trim())}
+            >
+              搜索全部站点
             </button>
             {sitesQuery && (
               <button
@@ -160,63 +245,67 @@ export function SharePointSiteStep({
                   void fetchSites('')
                 }}
               >
-                看关注的站点
+                看全部站点
               </button>
             )}
           </div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <input
+              className="input"
+              style={{ flex: 1, minWidth: 0 }}
+              placeholder="或粘贴站点链接直达，例如 https://你的组织.sharepoint.com/sites/项目组"
+              autoComplete="off"
+              value={siteUrl}
+              onChange={(e) => setSiteUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && siteUrl.trim() && !siteUrlLoading) void resolveSiteUrl()
+              }}
+            />
+            <button
+              className="btn"
+              type="button"
+              disabled={siteUrlLoading || !siteUrl.trim()}
+              onClick={() => void resolveSiteUrl()}
+            >
+              {siteUrlLoading ? '打开中…' : '打开链接'}
+            </button>
+          </div>
+          {siteUrlError && (
+            <div className="error-box" role="alert" style={{ marginTop: 8 }}>
+              {siteUrlError}
+            </div>
+          )}
         </div>
+        {sitesTruncated && sites && <div className="notice-box">{sitesTruncatedText(sites.length)}</div>}
+        {sitesNotice && <div className="notice-box">{sitesNotice}</div>}
         {sitesLoading && !sites && <Skeletons />}
         {sitesError && <ListError error={sitesError} loading={sitesLoading} onRetry={() => void fetchSites(sitesQuery)} />}
         {sites && sites.length === 0 && !sitesLoading && (
           <div className="notice-box">{sitesEmptyText(sitesQuery)}</div>
         )}
-        {sites && sites.length > 0 && (
-          <div style={{ opacity: sitesLoading ? 0.6 : 1, display: 'grid', gap: 8 }}>
-            {sites.map((site) => {
-              const selected = selectedSite?.id === site.id
-              const bound = bindingKnown && !!binding?.siteId && site.id === binding.siteId
-              return (
-                <button
-                  key={site.id}
-                  type="button"
-                  className={`provider-card${selected ? ' selected' : ''}`}
-                  aria-pressed={selected}
-                  onClick={() => selectSite(site)}
-                >
-                  <BrandLogo provider="sharepoint" size={28} />
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    <span className="provider-name">
-                      {siteDisplayName(site)}
-                      {bound && (
-                        <span className="badge" style={{ marginLeft: 6 }}>
-                          当前绑定
-                        </span>
-                      )}
-                    </span>
-                    {site.webUrl && (
-                      <span className="provider-sub" style={{ display: 'block' }}>
-                        {site.webUrl}
-                      </span>
-                    )}
-                  </span>
-                  {selected && (
-                    <span className="provider-check" aria-label="已选">
-                      <IconCheck />
-                    </span>
-                  )}
-                </button>
-              )
-            })}
+        {sites && sites.length > 0 && visible && visible.length === 0 && !sitesLoading && (
+          <div className="notice-box">
+            已列出的站点里没有叫「{siteSearch.trim()}」的。可以点“搜索全部站点”到服务器按名字搜，或粘贴站点 URL 直达。
+          </div>
+        )}
+        {groups && visible && visible.length > 0 && (
+          <div style={{ opacity: sitesLoading ? 0.6 : 1, display: 'grid', gap: 12 }}>
+            {section('根站点', groups.root)}
+            {section('我关注的', groups.followed)}
+            {section(sitesQuery ? '搜索结果' : '全部站点', groups.rest)}
           </div>
         )}
         {!selectedSite && sites && sites.length > 0 && (
-          <p className="muted">还差一步：点一个站点选上它，再点下一步。</p>
+          <p className="muted">还差一步：点一个站点选上它（或粘贴链接打开），再点下一步选文档库。</p>
+        )}
+        {selectedSite && localFilterActive && visible && !visible.some((x) => x.id === selectedSite.id) && (
+          <p className="muted">已选站点「{siteDisplayName(selectedSite)}」被上面的过滤词挡住了，清空过滤词能看到它；直接点下一步也可以。</p>
         )}
       </div>
       <StepActions
         onBack={() => setStep(2)}
         requestClose={requestClose}
-        nextDisabled={!selectedSite || sitesLoading}
+        nextDisabled={!selectedSite || sitesLoading || siteUrlLoading}
         onNext={() => setStep(4)}
       />
     </>

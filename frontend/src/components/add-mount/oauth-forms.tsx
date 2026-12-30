@@ -421,7 +421,7 @@ export function SelfBuiltForm({
             secretLabel="Client Secret（加密存在本机）"
           />
           <p className="muted">SharePoint 需要工作 / 学校账号，个人 Microsoft 账号授权了也看不到站点。桌面应用一般不需要填 Secret：建应用时选“移动和桌面应用程序”平台即可；如果换取 Token 时提示缺少 Secret，再去“证书和密码”里新建一个客户端密码，勾上填回来。</p>
-          <p className="muted">本次授权请求的权限：Sites.ReadWrite.All、Files.ReadWrite.All、offline_access（没有 offline_access 拿不到 Refresh Token）。授权后下一步选站点、再选文档库。</p>
+          <p className="muted">本次授权请求的权限：Sites.Read.All、Sites.ReadWrite.All、Files.ReadWrite.All、offline_access（没有 offline_access 拿不到 Refresh Token）。授权后下一步选站点、再选文档库。</p>
           <OAuthCodeFlow
             authUrl={authUrl}
             popupBlocked={popupBlocked}

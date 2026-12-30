@@ -144,7 +144,8 @@ export function OAuthStep({
             )}
             {provider === 'sharepoint' && (
               <p className="muted" style={{ margin: '0 0 12px' }}>
-                先用工作 / 学校账号授权，授权后选站点、再选文档库，最后给这个网盘起名。
+                先用工作 / 学校账号授权，授权后选站点、再选文档库，最后给这个网盘起名。本次授权会请求
+                Sites.Read.All、Sites.ReadWrite.All 等权限（列站点和文档库用）；重新授权时浏览器可能再次弹出同意页，请点允许，同意后下一步会直接列出站点。
               </p>
             )}
             <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} disabled={configPending} />
