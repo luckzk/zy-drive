@@ -57,7 +57,7 @@ const (
 // they are native once the drivers implement them.
 func galleryThumbModeOf(kind domain.ProviderKind) GalleryThumbMode {
 	switch kind {
-	case domain.ProviderOneDrive, domain.ProviderDrive,
+	case domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderDrive,
 		domain.ProviderDropbox, domain.ProviderDrime,
 		domain.ProviderCloud189, domain.ProviderBox,
 		domain.ProviderPCloud:
@@ -298,7 +298,7 @@ func (a *App) gallerySourceView(r cache.GallerySource) GallerySource {
 // galleryCaseInsensitivePaths: drives whose display paths
 // compare case-insensitively (same set the delta model uses).
 func galleryCaseInsensitivePaths(kind domain.ProviderKind) bool {
-	return kind == domain.ProviderDropbox || kind == domain.ProviderOneDrive
+	return kind == domain.ProviderDropbox || kind == domain.ProviderOneDrive || kind == domain.ProviderSharePoint
 }
 
 // galleryOverlapLabel words one side of an overlap error:

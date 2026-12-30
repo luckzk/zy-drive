@@ -52,6 +52,7 @@ func newTestAppWithDB(t *testing.T, dbPath string) *App {
 	register(domain.ProviderDrive, drive.New)
 	register(domain.ProviderDrime, drime.New)
 	register(domain.ProviderOneDrive, onedrive.New)
+	register(domain.ProviderSharePoint, onedrive.New)
 	a := New(db, reg, transfer.NewQueue(db))
 	a.SetSecrets(testSecretsStore(t))
 	return a

@@ -103,6 +103,12 @@ var builtinClientIDFallbacks = map[domain.ProviderKind]string{
 	domain.ProviderDropbox:  "ocx73kxhcpga24m",                                                          // Dropbox App key, app "ZyDrive-app", Full Dropbox
 	domain.ProviderDrive:    "504630572830-9nkremocc6fsmbrg0lpk5n185ii4b447.apps.googleusercontent.com", // Google OAuth 客户端 ID, 应用类型“桌面应用”, app "ZyDrive-app"
 	domain.ProviderOneDrive: "367e206e-fdfb-4372-8380-7f795ee42533",                                     // Azure 应用程序（客户端）ID, app "ZyDrive-app", 移动和桌面应用程序, http://localhost
+	// SharePoint reuses the same Azure app registration:
+	// one public client, the kind only changes tenant +
+	// scopes. The registration must also carry the
+	// Sites.ReadWrite.All delegated permission, or the
+	// SharePoint consent fails at Microsoft's page.
+	domain.ProviderSharePoint: "367e206e-fdfb-4372-8380-7f795ee42533",
 }
 
 var (
@@ -146,7 +152,7 @@ func loadBuiltinClientsFrom(raw []byte) map[domain.ProviderKind]string {
 		p := domain.ProviderKind(strings.TrimSpace(key))
 		switch p {
 		case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderOneDrive,
-			domain.ProviderBox, domain.ProviderPCloud:
+			domain.ProviderSharePoint, domain.ProviderBox, domain.ProviderPCloud:
 			// Box/pCloud are accepted here for format uniformity,
 			// but the JSON carries no values for them (see the
 			// file header: their exchanges need a Client Secret,

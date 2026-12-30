@@ -86,6 +86,18 @@
 // client secret is stored, it is sent on refresh/exchange like
 // Dropbox/Google. Token refresh is the shared FormRefresher.
 //
+// SharePoint (ProviderSharePoint) is the same driver bound to
+// one document library: cfg.Extra["drive_id"] is fixed at
+// add-mount time and every drive-scoped call goes to
+// /drives/{driveId}/... instead of /me/drive/... (drivePath).
+// Auth differs only in the tenant: "organizations" (work/school
+// accounts only) plus the Sites.ReadWrite.All scope, both set
+// by the app layer's oauthProviders table; the token refresh
+// default below follows the kind so a SharePoint refresh never
+// redeems at "common". Quota reads /drives/{driveId} (the
+// library's own quota object), never /me/drive — that would
+// show the account's personal drive numbers on the library.
+//
 // Rate limits: Graph throttles with 429/503 and a Retry-After
 // header. The shared client honours Retry-After, then waits 60s
 // and retries a 429 at most twice; a third 429 fails with a
@@ -125,6 +137,11 @@ import (
 const (
 	defaultAPIBase  = "https://graph.microsoft.com/v1.0"
 	defaultTokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+	// sharePointTokenURL is the refresh endpoint for
+	// SharePoint mounts: the authorization ran against
+	// "organizations" (work/school only), so the refresh
+	// redeems there too, never at "common".
+	sharePointTokenURL = "https://login.microsoftonline.com/organizations/oauth2/v2.0/token"
 	// simpleUploadLimit is the small-upload ceiling: files up to
 	// 4 MiB go in one PUT /content; larger files use an upload
 	// session (Microsoft's own guidance draws the line at 4 MiB,
@@ -174,9 +191,15 @@ var graphPolicy = &shttp.RetryPolicy{
 type Provider struct {
 	proxyCfg netproxy.Config // mount proxy, for [ext-play] route diagnostics
 	apiBase  string
-	tokens   *oauth.TokenSource
-	client   *shttp.Client
-	plain    *http.Client // downloadUrl / uploadUrl: no credential, no retry wrapper
+	// kind is ProviderOneDrive (personal/work drive,
+	// /me/drive) or ProviderSharePoint (one document
+	// library, /drives/{driveId}); drivePrefix is the
+	// drive-scoped path prefix every call hangs off.
+	kind        domain.ProviderKind
+	drivePrefix string
+	tokens      *oauth.TokenSource
+	client      *shttp.Client
+	plain       *http.Client // downloadUrl / uploadUrl: no credential, no retry wrapper
 	// download is the raw client for the pre-authenticated
 	// downloadUrl GET in OpenRead (v0.47.0); downloadAPI is the
 	// retrying client for the /content fallback. Both have no
@@ -207,11 +230,12 @@ type Provider struct {
 	dlCache map[string]dlCacheEntry
 
 	// driveMu guards driveID: the drive's id, cached from the
-	// quota call (GET /me/drive?$select=id,quota returns it —
+	// quota call (GET {drive}?$select=id,quota returns it —
 	// v0.33.0). The recycle-bin calls are drive-scoped
 	// (/drives/{driveId}/...), so ListTrash / RestoreTrash /
 	// DeleteTrashForever read the id here instead of a second
-	// /me/drive round trip.
+	// round trip. A SharePoint mount's id is known from the
+	// start (cfg.Extra["drive_id"]) and is preset in New.
 	driveMu sync.Mutex
 	driveID string
 
@@ -254,11 +278,15 @@ func (p *Provider) StatByID(ctx context.Context, id string) (domain.Node, error)
 
 var _ storage.IDStatter = (*Provider)(nil)
 
-// New builds a OneDrive provider. cfg.Token is the OAuth access
-// token. cfg.Extra may carry refresh_token / client_id /
-// client_secret (confidential registrations only; public clients
-// leave it empty) / token_url. cfg.Extra["api_base"] overrides the
-// Graph endpoint (tests; normally empty).
+// New builds a OneDrive provider — or, when cfg.Kind is
+// ProviderSharePoint (or cfg.Extra["drive_id"] is set), the
+// same driver bound to that SharePoint document library.
+// cfg.Token is the OAuth access token. cfg.Extra may carry
+// refresh_token / client_id / client_secret (confidential
+// registrations only; public clients leave it empty) /
+// token_url / drive_id (SharePoint, required). cfg.Extra
+// ["api_base"] overrides the Graph endpoint (tests; normally
+// empty).
 func New(cfg storage.Config) (storage.Provider, error) {
 	apiBase := defaultAPIBase
 	if v := cfg.Extra["api_base"]; v != "" {
@@ -268,6 +296,23 @@ func New(cfg storage.Config) (storage.Provider, error) {
 }
 
 func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
+	driveID := strings.TrimSpace(cfg.Extra["drive_id"])
+	kind := cfg.Kind
+	if kind == "" {
+		// Direct construction without the registry: a fixed
+		// drive id can only mean a SharePoint library.
+		if driveID != "" {
+			kind = domain.ProviderSharePoint
+		} else {
+			kind = domain.ProviderOneDrive
+		}
+	}
+	if kind == domain.ProviderSharePoint && driveID == "" {
+		// Never fall back to /me/drive: that would silently
+		// mount the account's personal drive under a
+		// SharePoint name.
+		return nil, fmt.Errorf("sharepoint: 还没选文档库，请在添加向导里先选站点和文档库再保存")
+	}
 	if cfg.Token == "" && cfg.Extra["refresh_token"] == "" {
 		return nil, fmt.Errorf("onedrive: access token or refresh token is required")
 	}
@@ -276,6 +321,9 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 		tokenURL := cfg.Extra["token_url"]
 		if tokenURL == "" {
 			tokenURL = defaultTokenURL
+			if kind == domain.ProviderSharePoint {
+				tokenURL = sharePointTokenURL
+			}
 		}
 		// Public (desktop) clients send no secret; confidential
 		// (web) registrations send theirs. FormRefresher only
@@ -293,11 +341,14 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 	// pair or a restart falls back to the stale stored one.
 	ts.SetOnRefreshed(cfg.OnTokenRefreshed)
 	p := &Provider{
-		proxyCfg: cfg.Proxy,
-		apiBase:  strings.TrimSuffix(apiBase, "/"),
-		tokens:   ts,
-		idMap:    map[string]string{},
-		plain:    &http.Client{Timeout: 180 * time.Second, Transport: netproxy.TransportOrShared(cfg.Proxy)},
+		proxyCfg:    cfg.Proxy,
+		apiBase:     strings.TrimSuffix(apiBase, "/"),
+		kind:        kind,
+		drivePrefix: drivePrefixFor(kind, driveID),
+		driveID:     driveID,
+		tokens:      ts,
+		idMap:       map[string]string{},
+		plain:       &http.Client{Timeout: 180 * time.Second, Transport: netproxy.TransportOrShared(cfg.Proxy)},
 		// v0.23.0: the resume store persists upload sessions
 		// across restarts (UploadResumable); nil disables it.
 		mountID:     cfg.MountID,
@@ -333,6 +384,32 @@ func newWithBase(cfg storage.Config, apiBase string) (*Provider, error) {
 	return p, nil
 }
 
+// drivePrefixFor is the drive-scoped Graph path prefix: the
+// account's own drive for OneDrive, the fixed document
+// library for SharePoint. Every item/root/search/delta call
+// hangs off this prefix (drivePath), so the two kinds share
+// one implementation.
+func drivePrefixFor(kind domain.ProviderKind, driveID string) string {
+	if kind == domain.ProviderSharePoint {
+		return "/drives/" + url.PathEscape(driveID)
+	}
+	return "/me/drive"
+}
+
+// drivePath is apiBase + the drive prefix: the base every
+// drive-scoped URL is built from.
+func (p *Provider) drivePath() string { return p.apiBase + p.drivePrefix }
+
+// label is the human name for error wording ("OneDrive" /
+// "SharePoint"), so a SharePoint mount never reports itself
+// as OneDrive.
+func (p *Provider) label() string {
+	if p.kind == domain.ProviderSharePoint {
+		return "SharePoint"
+	}
+	return "OneDrive"
+}
+
 // authTransport attaches the Bearer token on every attempt, so a
 // retried request (after a 401 refresh) carries the fresh token.
 type authTransport struct {
@@ -350,7 +427,18 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req2)
 }
 
-// Caps declares OneDrive capabilities, from the Graph docs.
+// Caps declares OneDrive / SharePoint capabilities, from the
+// Graph docs. The two kinds share the table: every surface
+// below is a driveItem/drive call that Graph serves the same
+// way on a document library (list/upload/download/rename/
+// move/delete/search/share/versions/thumbnails/delta), the
+// recycle bin is already drive-scoped, and the image-host
+// anyone-link branch is the work/school one SharePoint
+// shares use. fileSystemInfo modtime preservation is
+// declared for both; whether a document library honours it
+// the same way is unverified against a real tenant (the
+// PATCH/session item is identical, so it is kept on rather
+// than silently dropping sync's mtime comparisons).
 // Absent on purpose: server-side copy (Graph has a copy action,
 // but it is async with a monitor URL, not the synchronous
 // semantics the transfer engine expects) and encryption / storage
@@ -385,7 +473,7 @@ func (p *Provider) Caps() domain.Caps {
 
 // --- wire types ---
 
-const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,fileSystemInfo,webUrl,shared,eTag,cTag"
+const itemFields = "id,name,size,file,folder,parentReference,createdDateTime,lastModifiedDateTime,fileSystemInfo,webUrl,shared,eTag,cTag,root"
 
 type driveItem struct {
 	ID string `json:"id"`
@@ -425,6 +513,11 @@ type driveItem struct {
 	WebURL      string    `json:"webUrl"`
 	DownloadURL string    `json:"@microsoft.graph.downloadUrl"`
 	Deleted     *struct{} `json:"deleted,omitempty"`
+	// Root is the root facet Graph stamps on a drive's root
+	// item. A SharePoint library root's name is the library
+	// name (not "root"), so delta/display code keys off
+	// this facet, never the name.
+	Root *struct{} `json:"root,omitempty"`
 	// Shared is the shared facet: present only when the item is
 	// shared (its absence means "not shared", per Graph docs).
 	Shared *struct {
@@ -496,13 +589,26 @@ func (it driveItem) node(displayPath string) domain.Node {
 }
 
 // displayPathOf rebuilds a display path from a driveItem's
-// parentReference.path ("/drive/root:/a/b") plus its name. The root
-// item itself has no parent path and maps to "".
+// parentReference.path plus its name. The path is
+// "/drive/root:/a/b" on a personal drive and
+// "/drives/{driveId}/root:/a/b" on a SharePoint library, so
+// the cut is at the "/root:" marker, never a fixed prefix —
+// stripping only "/drive/root:" left the drive id in every
+// SharePoint search/favorite/recent path. The root item
+// itself (root facet, or no parent path) maps to "".
 func displayPathOf(it driveItem) string {
+	if it.Root != nil {
+		return ""
+	}
 	if it.ParentReference == nil || it.ParentReference.Path == "" {
 		return it.Name
 	}
-	parent := strings.TrimPrefix(it.ParentReference.Path, "/drive/root:")
+	parent := it.ParentReference.Path
+	if i := strings.Index(parent, "/root:"); i >= 0 {
+		parent = parent[i+len("/root:"):]
+	} else {
+		parent = strings.TrimPrefix(parent, "/drive/root:")
+	}
 	parent = strings.Trim(parent, "/")
 	if parent == "" {
 		return it.Name
@@ -618,24 +724,32 @@ func (p *Provider) wrap(op string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &storage.ProviderError{Op: op, Provider: "onedrive", Err: err}
+	name := string(p.kind)
+	if name == "" {
+		name = "onedrive"
+	}
+	return &storage.ProviderError{Op: op, Provider: name, Err: err}
 }
 
 // checkPath rejects refs OneDrive cannot store: a full path over
 // ~400 characters, or a name containing characters OneDrive
 // forbids. The caller gets a plain-language error instead of a
 // cryptic Graph 400.
-func checkPath(ref string) error {
+func checkPath(ref string) error { return checkPathFor("OneDrive", ref) }
+
+func (p *Provider) checkPath(ref string) error { return checkPathFor(p.label(), ref) }
+
+func checkPathFor(label, ref string) error {
 	ref = strings.Trim(ref, "/")
 	if len(ref) > maxPathLen {
-		return fmt.Errorf("onedrive: 路径太长（%d 字符，OneDrive 上限约 400 字符）：请缩短文件夹名或把文件往上层放", len(ref))
+		return fmt.Errorf("onedrive: 路径太长（%d 字符，%s 上限约 400 字符）：请缩短文件夹名或把文件往上层放", len(ref), label)
 	}
 	for _, seg := range strings.Split(ref, "/") {
 		if seg == "" {
 			continue
 		}
 		if strings.ContainsAny(seg, `"/\:*?<>|`) {
-			return fmt.Errorf("onedrive: 文件名 %q 含有 OneDrive 不允许的字符（\" : * ? < > |），请改名后再试", seg)
+			return fmt.Errorf("onedrive: 文件名 %q 含有 %s 不允许的字符（\" : * ? < > |），请改名后再试", seg, label)
 		}
 	}
 	return nil
@@ -678,7 +792,7 @@ func (p *Provider) resolve(ctx context.Context, ref string) (string, error) {
 		return id, nil
 	}
 	p.mu.Unlock()
-	u := p.apiBase + "/me/drive/root:/" + escapePath(ref) +
+	u := p.drivePath() + "/root:/" + escapePath(ref) +
 		"?$select=" + url.QueryEscape("id")
 	var it driveItem
 	if err := p.doJSON(ctx, "Stat", http.MethodGet, u, nil, &it); err != nil {
@@ -771,7 +885,7 @@ func (p *Provider) resolveLive(ctx context.Context, op, ref string) (string, err
 
 // getItem fetches one item's metadata by id.
 func (p *Provider) getItem(ctx context.Context, op, id string) (driveItem, error) {
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) +
+	u := p.drivePath() + "/items/" + url.PathEscape(id) +
 		"?$select=" + url.QueryEscape(itemFields)
 	var it driveItem
 	if err := p.doJSON(ctx, op, http.MethodGet, u, nil, &it); err != nil {
@@ -784,7 +898,7 @@ func (p *Provider) getItem(ctx context.Context, op, id string) (driveItem, error
 // consuming @odata.nextLink pagination inside.
 func (p *Provider) listChildren(ctx context.Context, parentID string) ([]driveItem, error) {
 	var out []driveItem
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(parentID) + "/children" +
+	u := p.drivePath() + "/items/" + url.PathEscape(parentID) + "/children" +
 		"?$select=" + url.QueryEscape(itemFields) + "&$top=200"
 	for u != "" {
 		var resp struct {
@@ -804,7 +918,7 @@ func (p *Provider) listChildren(ctx context.Context, parentID string) ([]driveIt
 
 // List returns direct children of ref. Pagination is consumed inside.
 func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) {
-	if err := checkPath(ref); err != nil {
+	if err := p.checkPath(ref); err != nil {
 		return nil, p.wrap("List", err)
 	}
 	parentID, err := p.resolve(ctx, ref)
@@ -832,7 +946,7 @@ func (p *Provider) List(ctx context.Context, ref string) ([]domain.Node, error) 
 
 // Stat returns metadata for one node.
 func (p *Provider) Stat(ctx context.Context, ref string) (domain.Node, error) {
-	if err := checkPath(ref); err != nil {
+	if err := p.checkPath(ref); err != nil {
 		return domain.Node{}, p.wrap("Stat", err)
 	}
 	if strings.Trim(ref, "/") == "" {
@@ -876,7 +990,7 @@ func (p *Provider) evictDownloadItem(ref string) {
 // an error here: the caller falls back to GET .../content
 // (OpenRead) or to the loopback proxy (DirectURL).
 func (p *Provider) downloadItem(ctx context.Context, op, ref string) (driveItem, error) {
-	if err := checkPath(ref); err != nil {
+	if err := p.checkPath(ref); err != nil {
 		return driveItem{}, p.wrap(op, err)
 	}
 	p.dlMu.Lock()
@@ -889,7 +1003,7 @@ func (p *Provider) downloadItem(ctx context.Context, op, ref string) (driveItem,
 	if err != nil {
 		return driveItem{}, err
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) +
+	u := p.drivePath() + "/items/" + url.PathEscape(id) +
 		"?$select=" + url.QueryEscape(itemFields+",@microsoft.graph.downloadUrl")
 	var it driveItem
 	if err := p.doJSON(ctx, op, http.MethodGet, u, nil, &it); err != nil {
@@ -978,7 +1092,7 @@ func (p *Provider) OpenRead(ctx context.Context, ref string) (io.ReadCloser, err
 	if err != nil {
 		return nil, err
 	}
-	req, err := p.newRequest(ctx, http.MethodGet, p.apiBase+"/me/drive/items/"+url.PathEscape(id)+"/content", nil)
+	req, err := p.newRequest(ctx, http.MethodGet, p.drivePath()+"/items/"+url.PathEscape(id)+"/content", nil)
 	if err != nil {
 		return nil, p.wrap("OpenRead", err)
 	}
@@ -1069,7 +1183,7 @@ func (p *Provider) OpenReadRange(ctx context.Context, ref string, offset, length
 }
 
 func (p *Provider) openReadRangeContent(ctx context.Context, it driveItem, rangeHeader string, offset, length int64) (io.ReadCloser, error) {
-	req, err := p.newRequest(ctx, http.MethodGet, p.apiBase+"/me/drive/items/"+url.PathEscape(it.ID)+"/content", nil)
+	req, err := p.newRequest(ctx, http.MethodGet, p.drivePath()+"/items/"+url.PathEscape(it.ID)+"/content", nil)
 	if err != nil {
 		return nil, p.wrap("OpenReadRange", err)
 	}
@@ -1146,7 +1260,7 @@ func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int
 // beyond that it is spooled to a temp file so the session gets an
 // exact total.
 func (p *Provider) upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
-	if err := checkPath(ref); err != nil {
+	if err := p.checkPath(ref); err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
 	}
 	parentRef, name := splitRef(ref)
@@ -1219,7 +1333,7 @@ func (p *Provider) spool(r io.Reader, head []byte) (string, error) {
 // path address creates the file or replaces an existing file of
 // the same name.
 func (p *Provider) simpleUpload(ctx context.Context, ref, parentID, name string, data []byte) (domain.Node, error) {
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(parentID) + ":/" +
+	u := p.drivePath() + "/items/" + url.PathEscape(parentID) + ":/" +
 		url.PathEscape(name) + ":/content"
 	req, err := p.newRequest(ctx, http.MethodPut, u, bytes.NewReader(data))
 	if err != nil {
@@ -1311,7 +1425,7 @@ func (p *Provider) createUploadSession(ctx context.Context, parentID, name strin
 		item["fileSystemInfo"] = map[string]any{"lastModifiedDateTime": mt}
 	}
 	body := map[string]any{"item": item}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(parentID) + ":/" +
+	u := p.drivePath() + "/items/" + url.PathEscape(parentID) + ":/" +
 		url.PathEscape(name) + ":/createUploadSession"
 	var session struct {
 		UploadURL          string `json:"uploadUrl"`
@@ -1374,7 +1488,7 @@ func (p *Provider) applyUploadModTime(ctx context.Context, node domain.Node) (do
 		},
 	}
 	var it driveItem
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id)
+	u := p.drivePath() + "/items/" + url.PathEscape(id)
 	if err := p.doJSON(ctx, "Upload", http.MethodPatch, u, body, &it); err != nil {
 		return domain.Node{}, err
 	}
@@ -1777,7 +1891,7 @@ func (e *chunkSessionGoneError) Error() string { return e.msg }
 // a 409 re-checks with resolve, so a real failure (no permission,
 // bad parent) still surfaces.
 func (p *Provider) Mkdir(ctx context.Context, ref string) error {
-	if err := checkPath(ref); err != nil {
+	if err := p.checkPath(ref); err != nil {
 		return p.wrap("Mkdir", err)
 	}
 	parentRef, name := splitRef(ref)
@@ -1793,7 +1907,7 @@ func (p *Provider) Mkdir(ctx context.Context, ref string) error {
 		"folder":                            map[string]any{},
 		"@microsoft.graph.conflictBehavior": "fail",
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(parentID) + "/children"
+	u := p.drivePath() + "/items/" + url.PathEscape(parentID) + "/children"
 	var it driveItem
 	if err := p.doJSON(ctx, "Mkdir", http.MethodPost, u, body, &it); err != nil {
 		if strings.Contains(err.Error(), "409") || strings.Contains(err.Error(), "nameAlreadyExists") {
@@ -1839,7 +1953,7 @@ func (p *Provider) Rename(ctx context.Context, src, dst string) error {
 	if srcParentID != dstParentID {
 		body["parentReference"] = map[string]any{"id": dstParentID}
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id)
+	u := p.drivePath() + "/items/" + url.PathEscape(id)
 	var it driveItem
 	if err := p.doJSON(ctx, "Rename", http.MethodPatch, u, body, &it); err != nil {
 		return err
@@ -1855,7 +1969,7 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
-	req, err := p.newRequest(ctx, http.MethodDelete, p.apiBase+"/me/drive/items/"+url.PathEscape(id), nil)
+	req, err := p.newRequest(ctx, http.MethodDelete, p.drivePath()+"/items/"+url.PathEscape(id), nil)
 	if err != nil {
 		return p.wrap("Delete", err)
 	}
@@ -1874,10 +1988,11 @@ func (p *Provider) Delete(ctx context.Context, ref string) error {
 // --- optional interfaces ---
 
 // getDriveID returns the drive's id, cached from the quota call
-// (GET /me/drive?$select=id,quota already returns it — no extra
+// (GET {drive}?$select=id,quota already returns it — no extra
 // round trip when Quota has run, which the app does at startup).
-// If Quota has not run yet, one /me/drive call fetches and caches
-// it; later trash calls reuse it.
+// If Quota has not run yet, one drive call fetches and caches
+// it; later trash calls reuse it. A SharePoint mount's id is
+// preset from the config, so this never round-trips there.
 func (p *Provider) getDriveID(ctx context.Context) (string, error) {
 	p.driveMu.Lock()
 	if p.driveID != "" {
@@ -1889,7 +2004,7 @@ func (p *Provider) getDriveID(ctx context.Context) (string, error) {
 	var resp struct {
 		ID string `json:"id"`
 	}
-	if err := p.doJSON(ctx, "DriveID", http.MethodGet, p.apiBase+"/me/drive?$select=id,quota", nil, &resp); err != nil {
+	if err := p.doJSON(ctx, "DriveID", http.MethodGet, p.drivePath()+"?$select=id,quota", nil, &resp); err != nil {
 		return "", err
 	}
 	if resp.ID == "" {
@@ -1908,9 +2023,12 @@ func (p *Provider) getDriveID(ctx context.Context) (string, error) {
 // for the segment 'recycleBin'"), so retrying cannot help.
 // Other failures pass through unchanged. The raw Graph error
 // stays chained so the app log still carries it.
-func trashUnsupported(action string, err error) error {
+func (p *Provider) trashUnsupported(action string, err error) error {
 	var ae *apiError
 	if errors.As(err, &ae) && ae.status == http.StatusBadRequest {
+		if p.kind == domain.ProviderSharePoint {
+			return fmt.Errorf("sharepoint: 这个 SharePoint 文档库不支持%s: %w", action, err)
+		}
 		return fmt.Errorf("onedrive: 这个 OneDrive 账号不支持%s: %w", action, err)
 	}
 	return err
@@ -1941,7 +2059,7 @@ func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
 			NextLink string      `json:"@odata.nextLink"`
 		}
 		if err := p.doJSON(ctx, "ListTrash", http.MethodGet, u, nil, &resp); err != nil {
-			return nil, trashUnsupported("查看回收站", err)
+			return nil, p.trashUnsupported("查看回收站", err)
 		}
 		for _, it := range resp.Value {
 			item := storage.TrashItem{
@@ -1998,7 +2116,7 @@ func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
 	}
 	if err := p.doJSON(ctx, "RestoreTrash", http.MethodPost,
 		p.apiBase+"/drives/"+url.PathEscape(id)+"/items/"+url.PathEscape(ref)+"/restore", arg, nil); err != nil {
-		return false, trashUnsupported("从回收站恢复文件", err)
+		return false, p.trashUnsupported("从回收站恢复文件", err)
 	}
 	return toRoot, nil
 }
@@ -2013,7 +2131,7 @@ func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
-	return trashUnsupported("永久删除回收站里的文件", p.doJSON(ctx, "DeleteTrashForever", http.MethodDelete,
+	return p.trashUnsupported("永久删除回收站里的文件", p.doJSON(ctx, "DeleteTrashForever", http.MethodDelete,
 		p.apiBase+"/drives/"+url.PathEscape(id)+"/items/"+url.PathEscape(ref), nil, nil))
 }
 
@@ -2022,7 +2140,7 @@ func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
 // operable refs.
 func (p *Provider) Search(ctx context.Context, query string) ([]domain.Node, error) {
 	q := strings.ReplaceAll(query, "'", "''")
-	u := p.apiBase + "/me/drive/root/search(q='" + url.QueryEscape(q) + "')" +
+	u := p.drivePath() + "/root/search(q='" + url.QueryEscape(q) + "')" +
 		"?$select=" + url.QueryEscape(itemFields) + "&$top=100"
 	var out []domain.Node
 	for u != "" {
@@ -2071,7 +2189,7 @@ func (p *Provider) Delta(ctx context.Context, cursor string) ([]domain.Node, str
 func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node, string, bool, error) {
 	var u string
 	if cursor == "" {
-		u = p.apiBase + "/me/drive/root/delta?token=latest"
+		u = p.drivePath() + "/root/delta?token=latest"
 		var resp struct {
 			DeltaLink string `json:"@odata.deltaLink"`
 		}
@@ -2097,7 +2215,7 @@ func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node,
 		for _, it := range resp.Value {
 			// The root item itself (no parent path, folder facet
 			// with a "root" marker) is not a change to report.
-			if it.ParentReference == nil && it.Folder != nil && it.Name == "root" {
+			if it.Root != nil || (it.ParentReference == nil && it.Folder != nil && it.Name == "root") {
 				continue
 			}
 			n := it.node(displayPathOf(it))
@@ -2152,7 +2270,7 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 			WebURL string `json:"webUrl"`
 		} `json:"link"`
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/createLink"
+	u := p.drivePath() + "/items/" + url.PathEscape(id) + "/createLink"
 	if err := p.doJSON(ctx, "Share", http.MethodPost, u,
 		map[string]any{"type": "view", "scope": "anonymous"}, &out); err != nil {
 		return storage.ShareInfo{}, err
@@ -2224,7 +2342,7 @@ func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/permissions"
+	u := p.drivePath() + "/items/" + url.PathEscape(id) + "/permissions"
 	var list struct {
 		Value []struct {
 			ID   string `json:"id"`
@@ -2265,7 +2383,7 @@ func (p *Provider) Versions(ctx context.Context, ref string) ([]domain.Node, err
 	if err != nil {
 		return nil, err
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/versions" +
+	u := p.drivePath() + "/items/" + url.PathEscape(id) + "/versions" +
 		"?$select=" + url.QueryEscape("id,lastModifiedDateTime,size")
 	var out []domain.Node
 	for u != "" {
@@ -2306,7 +2424,7 @@ func (p *Provider) Restore(ctx context.Context, ref, versionID string) error {
 	if err != nil {
 		return err
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) +
+	u := p.drivePath() + "/items/" + url.PathEscape(id) +
 		"/versions/" + url.PathEscape(versionID) + "/restoreVersion"
 	if err := p.doJSON(ctx, "Restore", http.MethodPost, u, nil, nil); err != nil {
 		return err
@@ -2337,7 +2455,7 @@ func (p *Provider) thumbnail(ctx context.Context, ref string, width int) (string
 	if err != nil {
 		return "", err
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/thumbnails"
+	u := p.drivePath() + "/items/" + url.PathEscape(id) + "/thumbnails"
 	var resp struct {
 		Value []struct {
 			Large struct {
@@ -2377,8 +2495,10 @@ func (p *Provider) thumbnail(ctx context.Context, ref string, width int) (string
 	return "", p.wrap("Thumbnail", fmt.Errorf("onedrive: %s has no thumbnail", ref))
 }
 
-// Quota implements storage.QuotaSource via GET /me/drive
-// ($select=id,quota): {"id": <drive id>, "quota": {"used":
+// Quota implements storage.QuotaSource via GET {drive}
+// ($select=id,quota; /me/drive for OneDrive, /drives/{id}
+// for a SharePoint library — never the personal drive's
+// numbers on a library): {"id": <drive id>, "quota": {"used":
 // <bytes>, "total": <bytes>, "remaining": <bytes>}}. The id is
 // cached for the drive-scoped trash endpoints
 // (/drives/{id}/...) — the quota call already returns it, so
@@ -2392,7 +2512,7 @@ func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
 			Total int64 `json:"total"`
 		} `json:"quota"`
 	}
-	if err := p.doJSON(ctx, "Quota", http.MethodGet, p.apiBase+"/me/drive?$select=id,quota", nil, &resp); err != nil {
+	if err := p.doJSON(ctx, "Quota", http.MethodGet, p.drivePath()+"?$select=id,quota", nil, &resp); err != nil {
 		return 0, 0, err
 	}
 	if resp.ID != "" {
@@ -2408,7 +2528,7 @@ func (p *Provider) Quota(ctx context.Context) (used, total int64, err error) {
 }
 
 // QuotaRemaining implements storage.RemainingQuotaSource from the
-// same /me/drive quota object: Graph reports remaining bytes and
+// same drive quota object: Graph reports remaining bytes and
 // a state (normal/nearing/critical/exceeded) that used/total
 // arithmetic cannot reproduce for pooled/tenant quotas — an
 // exceeded state refuses writes (507 quotaLimitReached) while
@@ -2420,7 +2540,7 @@ func (p *Provider) QuotaRemaining(ctx context.Context) (int64, string, error) {
 			State     string `json:"state"`
 		} `json:"quota"`
 	}
-	if err := p.doJSON(ctx, "Quota", http.MethodGet, p.apiBase+"/me/drive?$select=id,quota", nil, &resp); err != nil {
+	if err := p.doJSON(ctx, "Quota", http.MethodGet, p.drivePath()+"?$select=id,quota", nil, &resp); err != nil {
 		return -1, "", err
 	}
 	remaining := int64(-1)

@@ -149,6 +149,7 @@ func buildAgentApp(dir string) (*app.App, *cache.DB, error) {
 	registry.Register(domain.ProviderCloud189, cloud189.New)
 	registry.Register(domain.ProviderDrime, drime.New)
 	registry.Register(domain.ProviderOneDrive, onedrive.New)
+	registry.Register(domain.ProviderSharePoint, onedrive.New)
 	registry.Register(domain.ProviderBox, box.New)
 	registry.Register(domain.ProviderPCloud, pcloud.New)
 	registry.Register(domain.ProviderMega, mega.New)

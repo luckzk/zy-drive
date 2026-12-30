@@ -1125,7 +1125,7 @@ func (a *App) SetFPEnabled(ctx context.Context, mountID string, enabled bool) er
 	m := h.Mount
 	if enabled {
 		if !m.Caps.SupportsFileProvider {
-			return fmt.Errorf("%s 暂不支持 Finder 挂载，目前支持 OneDrive、Google Drive 和 Dropbox", m.Provider.Label())
+			return fmt.Errorf("%s 暂不支持 Finder 挂载，目前支持 OneDrive、SharePoint、Google Drive 和 Dropbox", m.Provider.Label())
 		}
 		if err := a.checkFPEnableAllowed(mountID); err != nil {
 			return err
@@ -1314,10 +1314,11 @@ func (a *App) saveFPEnabledFlag(mountID string, enabled bool) error {
 // Finder mounting, for mounts not loaded into memory yet
 // (their Caps are unknown until the provider is built).
 // Must stay in sync with the providers that set
-// Caps.SupportsFileProvider: OneDrive, Google Drive, Dropbox.
+// Caps.SupportsFileProvider: OneDrive, SharePoint,
+// Google Drive, Dropbox.
 func fpSupportedKind(kind domain.ProviderKind) bool {
 	switch kind {
-	case domain.ProviderOneDrive, domain.ProviderDrive, domain.ProviderDropbox:
+	case domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderDrive, domain.ProviderDropbox:
 		return true
 	}
 	return false
@@ -1334,7 +1335,7 @@ func fpCacheModeForKind(kind domain.ProviderKind) string {
 	switch kind {
 	case domain.ProviderDropbox:
 		return "push"
-	case domain.ProviderOneDrive, domain.ProviderDrive:
+	case domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderDrive:
 		return "incremental"
 	}
 	return "scan"

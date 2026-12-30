@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { ProviderKind } from '../../mygo'
+import type { ProviderKind } from '../../lib/sharepoint'
+import type { WizardStep } from './providers'
 import { BrandLogo, IconCheck } from '../icons'
 import { PROVIDERS } from './providers'
 
@@ -13,8 +14,8 @@ export function ProviderGrid({
 }: {
   provider: ProviderKind | null
   setProvider: Dispatch<SetStateAction<ProviderKind | null>>
-  step: 1 | 2 | 3
-  setStep: Dispatch<SetStateAction<1 | 2 | 3>>
+  step: WizardStep
+  setStep: Dispatch<SetStateAction<WizardStep>>
   requestClose: () => void
 }) {
   return (

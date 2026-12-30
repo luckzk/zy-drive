@@ -67,7 +67,7 @@ func (a *App) storedRefFor(ctx context.Context, mountID, pathRef string) (string
 		return "", domain.Node{}, fmt.Errorf("app: %s", humanCloudError("查看文件", providerKindOf(a, mountID), err))
 	}
 	switch providerKindOf(a, mountID) {
-	case domain.ProviderDrive, domain.ProviderOneDrive:
+	case domain.ProviderDrive, domain.ProviderOneDrive, domain.ProviderSharePoint:
 		// StableID is the server item ID (Drive file ID,
 		// OneDrive item ID); StatByID re-resolves the current
 		// path from it after a rename.

@@ -48,7 +48,7 @@ func (p *Provider) UploadConditional(ctx context.Context, ref string, r io.Reade
 	if err != nil {
 		return domain.Node{}, p.wrap("UploadConditional", err)
 	}
-	u := p.apiBase + "/me/drive/items/" + url.PathEscape(id) + "/content"
+	u := p.drivePath() + "/items/" + url.PathEscape(id) + "/content"
 	req, err := p.newRequest(ctx, http.MethodPut, u, bytes.NewReader(data))
 	if err != nil {
 		return domain.Node{}, p.wrap("UploadConditional", err)

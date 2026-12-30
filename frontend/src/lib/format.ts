@@ -279,6 +279,8 @@ export function providerLabel(provider: string): string {
       return 'Google Drive'
     case 'onedrive':
       return 'OneDrive'
+    case 'sharepoint':
+      return 'SharePoint'
     case 'drime':
       return 'Drime'
     case 'box':
@@ -311,6 +313,7 @@ export function isOAuthProvider(provider: string): boolean {
     case 'drive':
     case 'dropbox':
     case 'onedrive':
+    case 'sharepoint':
     case 'box':
     case 'pcloud':
       return true

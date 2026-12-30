@@ -45,14 +45,19 @@ func TestLoadBuiltinClientsJSON(t *testing.T) {
 	if got := good[domain.ProviderOneDrive]; got != "ms-id" {
 		t.Fatalf("onedrive = %q, want ms-id", got)
 	}
-	if len(good) != 2 {
-		t.Fatalf("want exactly 2 providers after ignoring _comment/unknown, got %v", good)
+	// SharePoint is not in this JSON, so its code-constant
+	// fallback (the same Azure app as OneDrive) stands.
+	if got := good[domain.ProviderSharePoint]; got == "" {
+		t.Fatalf("sharepoint fallback missing, got %v", good)
+	}
+	if len(good) != 3 {
+		t.Fatalf("want exactly 3 providers after ignoring _comment/unknown, got %v", good)
 	}
 
-	// Malformed JSON: the constants stand in (all three present).
+	// Malformed JSON: the constants stand in (all four present).
 	bad := loadBuiltinClientsFrom([]byte(`{not json`))
-	if len(bad) != 3 {
-		t.Fatalf("malformed JSON should fall back to 3 constants, got %v", bad)
+	if len(bad) != 4 {
+		t.Fatalf("malformed JSON should fall back to 4 constants, got %v", bad)
 	}
 	if bad[domain.ProviderDropbox] != "ocx73kxhcpga24m" {
 		t.Fatalf("malformed fallback dropbox = %q, want the builtin default", bad[domain.ProviderDropbox])

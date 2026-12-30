@@ -762,6 +762,23 @@ type drimeWorkspace struct {
 	Role string `json:"role,omitempty"`
 }
 
+// ListSharePointSites lists SharePoint sites for the
+// add-mount wizard: empty search = followed sites
+// (GET /me/followedSites), otherwise tenant search
+// (GET /sites?search=). Work/school accounts only —
+// personal-account / no-permission / admin-consent
+// failures come back in plain language.
+func (s *DesktopService) ListSharePointSites(ctx context.Context, accessToken, search string) (SharePointSiteList, error) {
+	return s.app.ListSharePointSites(ctx, accessToken, search)
+}
+
+// ListSharePointDrives lists one site's document libraries
+// (GET /sites/{siteId}/drives); alreadyAdded marks a
+// library an existing SharePoint mount already binds.
+func (s *DesktopService) ListSharePointDrives(ctx context.Context, accessToken, siteID string) (SharePointDriveList, error) {
+	return s.app.ListSharePointDrives(ctx, accessToken, siteID)
+}
+
 // BatchDownload enqueues a multi-select download (V0.9.0): files
 // and folders from one mount into a local directory, keeping folder
 // structure. Unreadable selections are skipped with a reason.

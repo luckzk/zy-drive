@@ -61,12 +61,23 @@ func (e *ProviderError) Unwrap() error { return e.Err }
 // Secrets travel here only in memory; they are never logged or persisted
 // by this package.
 type Config struct {
-	Endpoint  string            `json:"endpoint,omitempty"`  // S3-compatible endpoint
-	Region    string            `json:"region,omitempty"`    // S3 region
-	AccessKey string            `json:"accessKey,omitempty"` // S3 AK
-	SecretKey string            `json:"secretKey,omitempty"` // S3 SK, memory only
-	Token     string            `json:"token,omitempty"`     // OAuth access token, memory only
-	Extra     map[string]string `json:"extra,omitempty"`
+	// Kind is the provider kind this config is built for,
+	// stamped by Registry.New from the registration kind so
+	// a driver serving two kinds (OneDrive personal drive /
+	// SharePoint document library) can tell them apart and
+	// validate kind-specific config (SharePoint requires
+	// Extra["drive_id"]). Callers building a driver directly
+	// may leave it empty; such drivers fall back to their
+	// Extra config. It is part of the app's test memo key
+	// (the whole Config is hashed), which is right: the same
+	// tokens under a different kind are a different probe.
+	Kind      domain.ProviderKind `json:"kind,omitempty"`
+	Endpoint  string              `json:"endpoint,omitempty"`  // S3-compatible endpoint
+	Region    string              `json:"region,omitempty"`    // S3 region
+	AccessKey string              `json:"accessKey,omitempty"` // S3 AK
+	SecretKey string              `json:"secretKey,omitempty"` // S3 SK, memory only
+	Token     string              `json:"token,omitempty"`     // OAuth access token, memory only
+	Extra     map[string]string   `json:"extra,omitempty"`
 	// Proxy is this mount's own proxy (v0.18.0, per-mount proxy),
 	// already resolved by the app layer from the mount's ProxyRef
 	// ("" = global, "direct" = no proxy, an id = that proxy-list

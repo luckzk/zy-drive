@@ -83,11 +83,26 @@ type AddMountInput struct {
 	// persists it, because the duplicate-workspace guard is
 	// per account — every account has a personal space id 0.
 	DrimeAccountID string `json:"drimeAccountId,omitempty"`
-	LocalPath      string `json:"localPath,omitempty"`     // local mount: absolute folder path
-	MegaEmail      string `json:"megaEmail,omitempty"`     // MEGA account email
-	MegaPassword   string `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
-	MegaTwoFactor  string `json:"megaTwoFactor,omitempty"` // MEGA 2FA code (optional, one login only)
-	PCloudRegion   string `json:"pcloudRegion,omitempty"`  // pCloud region: "auto" | "us" | "eu", default "auto"
+	// SharePoint document-library identity (provider
+	// "sharepoint"): DriveID is the library's Graph drive
+	// id chosen in the wizard (site → library) and is
+	// required — the driver binds to /drives/{driveId}.
+	// SiteID/SiteName/DriveName are display/context only.
+	// All four persist in the non-secret config as
+	// drive_id / site_id / site_name / drive_name. The
+	// Extra map below carries the same keys for callers
+	// that build the payload generically; an explicit
+	// field wins over the map.
+	DriveID       string            `json:"driveId,omitempty"`
+	SiteID        string            `json:"siteId,omitempty"`
+	SiteName      string            `json:"siteName,omitempty"`
+	DriveName     string            `json:"driveName,omitempty"`
+	Extra         map[string]string `json:"extra,omitempty"`
+	LocalPath     string            `json:"localPath,omitempty"`     // local mount: absolute folder path
+	MegaEmail     string            `json:"megaEmail,omitempty"`     // MEGA account email
+	MegaPassword  string            `json:"megaPassword,omitempty"`  // MEGA account password (never persisted; the exported session is stored instead)
+	MegaTwoFactor string            `json:"megaTwoFactor,omitempty"` // MEGA 2FA code (optional, one login only)
+	PCloudRegion  string            `json:"pcloudRegion,omitempty"`  // pCloud region: "auto" | "us" | "eu", default "auto"
 	// Cloud189LoginID hands a confirmed 189 login to the save
 	// (plan §4.1, G5): BeginCloud189QRCode / BeginCloud189Password
 	// Login hold the session server-side, and mountConfig takes it
@@ -300,7 +315,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		return nil, fmt.Errorf("app: 请给网盘起个名字")
 	}
 	switch in.Provider {
-	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderCloud189, domain.ProviderLocal:
+	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderCloud189, domain.ProviderLocal:
 	default:
 		return nil, fmt.Errorf("app: %s 还在 V0.2 接入，现在加不了", in.Provider)
 	}
@@ -311,6 +326,9 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	}
 	a.resolveDrimeAccount(ctx, &in)
 	if err := a.checkDrimeWorkspaceFree(in, ""); err != nil {
+		return nil, err
+	}
+	if err := a.checkSharePointDriveFree(in, ""); err != nil {
 		return nil, err
 	}
 	cfg, creds, err := a.mountConfig(ctx, in)
@@ -518,7 +536,7 @@ func (a *App) mountConfig(ctx context.Context, in AddMountInput) (storage.Config
 		if in.PathStyle {
 			cfg.Extra["pathStyle"] = "true"
 		}
-	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud:
+	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderBox, domain.ProviderPCloud:
 		if strings.TrimSpace(in.AccessToken) == "" && strings.TrimSpace(in.RefreshToken) == "" {
 			return cfg, creds, fmt.Errorf("app: 需要填 Access Token 或 Refresh Token（用授权码换取，或直接粘贴）")
 		}
@@ -540,6 +558,22 @@ func (a *App) mountConfig(ctx context.Context, in AddMountInput) (storage.Config
 		}
 		if in.Provider == domain.ProviderDrime && strings.TrimSpace(in.WorkspaceID) != "" {
 			cfg.Extra["workspace_id"] = strings.TrimSpace(in.WorkspaceID)
+		}
+		if in.Provider == domain.ProviderSharePoint {
+			driveID := sharePointDriveID(in)
+			if driveID == "" {
+				return cfg, creds, fmt.Errorf("app: 还没选文档库：请先选站点，再选要添加的文档库")
+			}
+			cfg.Extra["drive_id"] = driveID
+			if v := sharePointField(in, "site_id", in.SiteID); v != "" {
+				cfg.Extra["site_id"] = v
+			}
+			if v := sharePointField(in, "site_name", in.SiteName); v != "" {
+				cfg.Extra["site_name"] = v
+			}
+			if v := sharePointField(in, "drive_name", in.DriveName); v != "" {
+				cfg.Extra["drive_name"] = v
+			}
 		}
 		if in.Provider == domain.ProviderPCloud {
 			// The region is the user's choice ("auto" | "us" |
@@ -700,7 +734,7 @@ func (a *App) nonSecretConfig(in AddMountInput) map[string]string {
 		if pd := strings.TrimSpace(in.PublicDomain); pd != "" {
 			cfg["public_domain"] = pd
 		}
-	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud:
+	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderBox, domain.ProviderPCloud:
 		cfg["client_id"] = strings.TrimSpace(in.ClientID)
 		if strings.TrimSpace(in.TokenURL) != "" {
 			cfg["token_url"] = strings.TrimSpace(in.TokenURL)
@@ -718,6 +752,23 @@ func (a *App) nonSecretConfig(in AddMountInput) map[string]string {
 			}
 			if acct := strings.TrimSpace(in.DrimeAccountID); acct != "" {
 				cfg["drime_account_id"] = acct
+			}
+		}
+		if in.Provider == domain.ProviderSharePoint {
+			// Library identity is non-secret config: the
+			// driver rebinds to drive_id on every load, and
+			// site/drive names label the mount in Settings.
+			if v := sharePointDriveID(in); v != "" {
+				cfg["drive_id"] = v
+			}
+			if v := sharePointField(in, "site_id", in.SiteID); v != "" {
+				cfg["site_id"] = v
+			}
+			if v := sharePointField(in, "site_name", in.SiteName); v != "" {
+				cfg["site_name"] = v
+			}
+			if v := sharePointField(in, "drive_name", in.DriveName); v != "" {
+				cfg["drive_name"] = v
 			}
 		}
 		if in.Provider == domain.ProviderPCloud {
@@ -996,6 +1047,9 @@ func rootLabelFor(in AddMountInput) string {
 	case domain.ProviderLocal:
 		abs, _ := filepath.Abs(strings.TrimSpace(in.LocalPath))
 		return abs
+	case domain.ProviderSharePoint:
+		return sharePointRootLabel(sharePointField(in, "site_name", in.SiteName),
+			sharePointField(in, "drive_name", in.DriveName))
 	default:
 		return ""
 	}
@@ -1024,6 +1078,8 @@ func healedRoot(provider domain.ProviderKind, cfg map[string]string) (rootRef, r
 			return "", "", false
 		}
 		return root, root, true
+	case domain.ProviderSharePoint:
+		return "", sharePointRootLabel(cfg["site_name"], cfg["drive_name"]), true
 	default:
 		return "", "", true
 	}
@@ -1224,7 +1280,7 @@ func credentialsEmpty(in AddMountInput) bool {
 	switch in.Provider {
 	case domain.ProviderS3:
 		return strings.TrimSpace(in.AccessKey) == "" && strings.TrimSpace(in.SecretKey) == ""
-	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderDrime:
+	case domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderDrime:
 		return strings.TrimSpace(in.AccessToken) == "" && strings.TrimSpace(in.RefreshToken) == ""
 	case domain.ProviderMega:
 		return strings.TrimSpace(in.MegaEmail) == "" && strings.TrimSpace(in.MegaPassword) == ""
@@ -1445,6 +1501,29 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	}
 	a.resolveDrimeAccount(ctx, &in)
 	if err := a.checkDrimeWorkspaceFree(in, id); err != nil {
+		return nil, err
+	}
+	// SharePoint re-auth: the wizard input may carry no
+	// library identity (token-only re-authorization) —
+	// restore it from the stored config so the mount stays
+	// bound to the same document library instead of failing
+	// validation or silently rebinding. An explicit new
+	// drive_id in the input wins (and is duplicate-checked).
+	if in.Provider == domain.ProviderSharePoint && sharePointDriveID(in) == "" {
+		if cfgMap, err := a.persistedConfig(id); err == nil {
+			in.DriveID = strings.TrimSpace(cfgMap["drive_id"])
+			if strings.TrimSpace(in.SiteID) == "" {
+				in.SiteID = strings.TrimSpace(cfgMap["site_id"])
+			}
+			if strings.TrimSpace(in.SiteName) == "" {
+				in.SiteName = strings.TrimSpace(cfgMap["site_name"])
+			}
+			if strings.TrimSpace(in.DriveName) == "" {
+				in.DriveName = strings.TrimSpace(cfgMap["drive_name"])
+			}
+		}
+	}
+	if err := a.checkSharePointDriveFree(in, id); err != nil {
 		return nil, err
 	}
 	// 189 family mount (Phase 7): a re-authorization keeps the
@@ -1800,7 +1879,7 @@ func (a *App) TestMountConfig(ctx context.Context, in AddMountInput) error {
 	// connection failure. The name is still required at save
 	// (AddMountWithCredentials) and by the wizard's Next gating.
 	switch in.Provider {
-	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderCloud189, domain.ProviderLocal:
+	case domain.ProviderS3, domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderDrime, domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderBox, domain.ProviderPCloud, domain.ProviderMega, domain.ProviderCloud189, domain.ProviderLocal:
 	default:
 		return fmt.Errorf("app: %s 还在 V0.2 接入，现在加不了", in.Provider)
 	}

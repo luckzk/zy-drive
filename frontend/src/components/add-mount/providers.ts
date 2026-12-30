@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
-import type { ProviderKind } from '../../mygo'
+import type { ProviderKind } from '../../lib/sharepoint'
 import type { SearchableOption } from '../SearchableSelect'
+
+// WizardStep — 向导步数。普通 OAuth 盘 3 步（选厂商 / 授权 /
+// 测试并保存），key 与扫码盘 2 步；SharePoint 授权后还要选
+// 站点、选文档库、命名，共 5 步。
+export type WizardStep = 1 | 2 | 3 | 4 | 5
 
 export type ProviderOption = {
   kind: ProviderKind
@@ -20,6 +25,11 @@ export const PROVIDERS: ProviderOption[] = [
   { kind: 'drive', name: 'Google Drive', desc: '用 OAuth 授权码换取 Token，或直接粘贴 Refresh Token。', sub: 'OAuth 授权码添加', available: true },
   { kind: 'local', name: '本地文件夹', desc: '这台 Mac 上的一个文件夹，浏览和同步都能用。', sub: '选本机上的一个文件夹', available: true },
   { kind: 'onedrive', name: 'OneDrive', desc: '用 OAuth 授权码换取 Token（公开客户端，PKCE），或直接粘贴 Refresh Token。个人与工作 / 学校账号都能用。', sub: 'OAuth 授权码添加', available: true },
+  // SharePoint 独立盘：只对它请求 Sites 权限，授权走
+  // organizations 端点，只有工作 / 学校账号能用（个人
+  // Microsoft 账号没有 SharePoint）。授权后选站点、再选
+  // 文档库，一个文档库挂成一个网盘。
+  { kind: 'sharepoint', name: 'SharePoint', desc: '组织站点的文档库：授权后选站点、再选文档库挂为网盘。需要工作 / 学校账号，个人 Microsoft 账号没有 SharePoint。', sub: 'OAuth 授权码添加 · 需工作 / 学校账号', available: true },
   { kind: 'drime', name: 'Drime', desc: '用个人访问令牌接入。', sub: '粘贴令牌添加', available: true },
   { kind: 'box', name: 'Box', desc: '用 OAuth 授权码换取 Token，或直接粘贴 Refresh Token。需要自己在 Box 开发者控制台建应用（换 Token 要 Client Secret，没有一键授权）。', sub: 'OAuth 授权码添加', available: true },
   { kind: 'pcloud', name: 'pCloud', desc: '用 OAuth 授权码换取 Token，或直接粘贴 Access Token。需要自己在 pCloud 控制台建应用（换 Token 要 Client Secret，没有一键授权）；账号分美区 / 欧区。', sub: 'OAuth 授权码添加', available: true },
@@ -29,8 +39,8 @@ export const PROVIDERS: ProviderOption[] = [
   { kind: 'cloud189', name: '天翼云盘', desc: '中国电信云盘：用天翼云盘 App 扫码登录，也支持账号密码登录（可能要短信验证码）。', sub: '扫码登录添加', available: true },
 ]
 
-export const isOAuthProvider = (p: ProviderKind | null): p is 'dropbox' | 'drive' | 'onedrive' | 'box' | 'pcloud' =>
-  p === 'dropbox' || p === 'drive' || p === 'onedrive' || p === 'box' || p === 'pcloud'
+export const isOAuthProvider = (p: ProviderKind | null): p is 'dropbox' | 'drive' | 'onedrive' | 'sharepoint' | 'box' | 'pcloud' =>
+  p === 'dropbox' || p === 'drive' || p === 'onedrive' || p === 'sharepoint' || p === 'box' || p === 'pcloud'
 // Key-based providers (C): one-page form, no step 3.
 export const isKeyProvider = (p: ProviderKind | null): p is 's3' | 'drime' | 'local' | 'mega' =>
   p === 's3' || p === 'drime' || p === 'local' || p === 'mega'

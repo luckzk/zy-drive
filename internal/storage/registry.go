@@ -49,6 +49,9 @@ func (r *Registry) New(kind domain.ProviderKind, cfg Config) (Provider, error) {
 	if !ok {
 		return nil, fmt.Errorf("storage: provider %q not registered", kind)
 	}
+	// Stamp the kind so a driver serving two kinds
+	// (OneDrive / SharePoint) knows which one it is.
+	cfg.Kind = kind
 	return f(cfg)
 }
 

@@ -64,6 +64,11 @@ type customOAuthFile struct {
 	Dropbox  *customOAuthAppFile `json:"dropbox,omitempty"`
 	Drive    *customOAuthAppFile `json:"drive,omitempty"`
 	OneDrive *customOAuthAppFile `json:"onedrive,omitempty"`
+	// SharePoint is its own entry even though it is the
+	// same Azure app shape: a user may register a separate
+	// app for the Sites scope (or reuse the OneDrive one
+	// by filling the same ID here).
+	SharePoint *customOAuthAppFile `json:"sharepoint,omitempty"`
 }
 
 func (f *customOAuthFile) entry(p domain.ProviderKind) *customOAuthAppFile {
@@ -74,6 +79,8 @@ func (f *customOAuthFile) entry(p domain.ProviderKind) *customOAuthAppFile {
 		return f.Drive
 	case domain.ProviderOneDrive:
 		return f.OneDrive
+	case domain.ProviderSharePoint:
+		return f.SharePoint
 	default:
 		return nil
 	}
@@ -87,13 +94,15 @@ func (f *customOAuthFile) setEntry(p domain.ProviderKind, e *customOAuthAppFile)
 		f.Drive = e
 	case domain.ProviderOneDrive:
 		f.OneDrive = e
+	case domain.ProviderSharePoint:
+		f.SharePoint = e
 	}
 }
 
 const customOAuthFileComment = "用户自己的 OAuth 应用（每网盘一个），与 ZyDrive 内置官方应用分开存放。Client ID 是公开标识；Client Secret 如有，用主密钥加密后存在 clientSecretEnc 里（base64），绝不明文存放。删掉某一行就是删掉那个网盘自己的应用，内置官方应用不受影响。"
 
 // CustomOAuthProviders are the providers a custom app can exist for.
-var CustomOAuthProviders = []domain.ProviderKind{domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderOneDrive}
+var CustomOAuthProviders = []domain.ProviderKind{domain.ProviderDropbox, domain.ProviderDrive, domain.ProviderOneDrive, domain.ProviderSharePoint}
 
 func isCustomOAuthProvider(p domain.ProviderKind) bool {
 	for _, c := range CustomOAuthProviders {

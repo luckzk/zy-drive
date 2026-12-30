@@ -100,7 +100,7 @@ func (a *App) runGalleryDeltaScan(ctx context.Context, src cache.GallerySource, 
 		return fail(err)
 	}
 	kind := providerKindOf(a, src.MountID)
-	caseInsensitive := kind == domain.ProviderDropbox || kind == domain.ProviderOneDrive
+	caseInsensitive := kind == domain.ProviderDropbox || kind == domain.ProviderOneDrive || kind == domain.ProviderSharePoint
 	model := newGalleryDeltaModel(src, oldItems, oldDirs, caseInsensitive)
 	decline, err := model.apply(ctx, h.Provider, changes)
 	if err != nil {

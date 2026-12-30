@@ -8,6 +8,23 @@
 // human error, never fake data. The UI never calls a cloud API
 // directly.
 import { DesktopService } from '../mygo'
+import { bind } from 'mygo-runtime'
+import type { AddMountInputWithExtra, ProviderKind as WidenedProviderKind, SharePointDriveList, SharePointSiteList } from '../lib/sharepoint'
+
+export type { AddMountInputWithExtra, SharePointDrive, SharePointDriveList, SharePointExtra, SharePointSite, SharePointSiteList } from '../lib/sharepoint'
+
+// SharePoint 站点 / 文档库列表：后端重生成 mygo.ts 之前走
+// mygo-runtime bind 直调（与生成代码同一机制，见
+// lib/sharepoint.ts 的契约说明）。search 空 = 我关注的站点，
+// 非空 = 按名字搜索。
+const listSharePointSitesBind = bind<[string, string], SharePointSiteList>(
+  'DesktopService.ListSharePointSites',
+  (accessToken: string, search: string) => [accessToken, search],
+)
+const listSharePointDrivesBind = bind<[string, string], SharePointDriveList>(
+  'DesktopService.ListSharePointDrives',
+  (accessToken: string, siteId: string) => [accessToken, siteId],
+)
 import { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExit } from '../lib/friendlyError'
 
 export { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExit }
@@ -281,11 +298,11 @@ export const api = {
   moveMount: (id: string, group: string, index: number) => DesktopService.moveMount(id, group, index),
   updateMountRoot: (id: string, bucket: string, prefix: string) => DesktopService.updateMountRoot(id, bucket, prefix),
   mkdir: (mountID: string, ref: string) => DesktopService.mkdir(mountID, ref),
-  addMount: (input: AddMountInput) => DesktopService.addMount(input),
+  addMount: (input: AddMountInputWithExtra) => DesktopService.addMount(input as AddMountInput),
   removeMount: (id: string) => DesktopService.removeMount(id),
-  testMountConfig: (input: AddMountInput) => DesktopService.testMountConfig(input),
+  testMountConfig: (input: AddMountInputWithExtra) => DesktopService.testMountConfig(input as AddMountInput),
   testMount: (id: string) => DesktopService.testMount(id),
-  beginOAuth: (provider: ProviderKind, clientID: string, region = '') => DesktopService.beginOAuth(provider, clientID, region),
+  beginOAuth: (provider: WidenedProviderKind, clientID: string, region = '') => DesktopService.beginOAuth(provider as ProviderKind, clientID, region),
   pollOAuthCallback: (state: string) => DesktopService.pollOAuthCallback(state),
   cancelOAuth: (state: string) => DesktopService.cancelOAuth(state),
   // 189 天翼云盘扫码 / 密码登录（Phase 5 向导）：后端返回的
@@ -306,26 +323,33 @@ export const api = {
     nonNullOne(await DesktopService.addCloud189FamilyMount(sourceMountID, familyID)),
   transferCloud189FamilyToPersonal: (familyMountID: string, srcRef: string, dstRef: string) =>
     DesktopService.transferCloud189FamilyToPersonal(familyMountID, srcRef, dstRef),
-  builtinOAuthClientID: (provider: ProviderKind) => DesktopService.builtinOAuthClientID(provider),
+  builtinOAuthClientID: (provider: WidenedProviderKind) => DesktopService.builtinOAuthClientID(provider as ProviderKind),
   // The user's OWN OAuth app for a provider (separate store,
   // custom-oauth-clients.json) — never the builtin. The secret,
   // when saved, comes back in memory only, for the wizard to
   // pass to the exchange; the frontend never persists it.
-  getCustomOAuthApp: (provider: ProviderKind) => DesktopService.getCustomOAuthApp(provider),
-  saveCustomOAuthApp: (provider: ProviderKind, clientID: string, clientSecret: string) =>
-    DesktopService.saveCustomOAuthApp(provider, clientID, clientSecret),
-  deleteCustomOAuthApp: (provider: ProviderKind) => DesktopService.deleteCustomOAuthApp(provider),
+  getCustomOAuthApp: (provider: WidenedProviderKind) => DesktopService.getCustomOAuthApp(provider as ProviderKind),
+  saveCustomOAuthApp: (provider: WidenedProviderKind, clientID: string, clientSecret: string) =>
+    DesktopService.saveCustomOAuthApp(provider as ProviderKind, clientID, clientSecret),
+  deleteCustomOAuthApp: (provider: WidenedProviderKind) => DesktopService.deleteCustomOAuthApp(provider as ProviderKind),
   // v0.18.0: the exchange travels through the wizard's chosen
   // per-mount proxy (7th arg): "" follows the global setting,
   // "direct" goes direct, an id uses that proxy-list entry.
-  exchangeOAuthCode: (provider: ProviderKind, clientID: string, clientSecret: string, code: string, state: string, tokenURL: string, proxyRef = '') =>
-    DesktopService.exchangeOAuthCode(provider, clientID, clientSecret, code, state, tokenURL, proxyRef),
+  exchangeOAuthCode: (provider: WidenedProviderKind, clientID: string, clientSecret: string, code: string, state: string, tokenURL: string, proxyRef = '') =>
+    DesktopService.exchangeOAuthCode(provider as ProviderKind, clientID, clientSecret, code, state, tokenURL, proxyRef),
   getSettings: () => DesktopService.getSettings(),
   saveSettings: (s: Settings) => DesktopService.saveSettings(s),
   // V0.9.0: in-place re-authorization (same mount, new credentials),
   // Drime workspace picker, batch transfer, Agent run control.
-  updateMountCredentials: (id: string, input: AddMountInput) => DesktopService.updateMountCredentials(id, input),
+  updateMountCredentials: (id: string, input: AddMountInputWithExtra) => DesktopService.updateMountCredentials(id, input as AddMountInput),
   listDrimeWorkspaces: async (accessToken: string) => nonNullOne(await DesktopService.listDrimeWorkspaces(accessToken)),
+  // SharePoint 向导：选站点（search 空 = 我关注的，非空 =
+  // 搜索）→ 选文档库（alreadyAdded 的已添加置灰）。null
+  // 返回按 bug 处理，空列表是合法空状态、原样给向导。
+  listSharePointSites: async (accessToken: string, search: string) =>
+    nonNullOne(await listSharePointSitesBind(accessToken, search)),
+  listSharePointDrives: async (accessToken: string, siteId: string) =>
+    nonNullOne(await listSharePointDrivesBind(accessToken, siteId)),
   listS3Buckets: async (input: AddMountInput) => nonNull(await DesktopService.listS3Buckets(input)),
   batchDownload: (mountID: string, refs: string[], destDir: string) => DesktopService.batchDownload(mountID, refs, destDir),
   batchCopy: (srcMount: string, refs: string[], dstMount: string, dstRef: string) =>

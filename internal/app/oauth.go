@@ -163,6 +163,23 @@ var oauthProviders = map[domain.ProviderKind]oauthProvider{
 		scopes: []string{"Files.ReadWrite.All", "offline_access"},
 		pkce:   true,
 	},
+	domain.ProviderSharePoint: {
+		// SharePoint is work/school only: the "organizations"
+		// tenant refuses personal Microsoft accounts up
+		// front instead of letting one authorize and then
+		// fail to list sites. Sites.ReadWrite.All is what
+		// listing sites/libraries and file access on a
+		// document library need; it is added ONLY here, so
+		// existing OneDrive mounts and personal-account
+		// authorizations never see it (no re-consent, no
+		// admin-consent surprise on the OneDrive path).
+		// Token refresh redeems at the same organizations
+		// endpoint (driver default, sharePointTokenURL).
+		authEndpoint: "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
+		tokenURL:     "https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
+		scopes:       []string{"Files.ReadWrite.All", "Sites.ReadWrite.All", "offline_access"},
+		pkce:         true,
+	},
 	domain.ProviderBox: {
 		authEndpoint: "https://account.box.com/api/oauth2/authorize",
 		tokenURL:     "https://api.box.com/oauth2/token",

@@ -138,7 +138,7 @@ func (a *App) deltaIncrementalPlan(ctx context.Context, job *domain.SyncJob, ds 
 		newCursor = base.DeltaCursor
 	}
 	kind := providerKindOf(a, job.SrcMount)
-	caseInsensitive := kind == domain.ProviderDropbox || kind == domain.ProviderOneDrive
+	caseInsensitive := kind == domain.ProviderDropbox || kind == domain.ProviderOneDrive || kind == domain.ProviderSharePoint
 	// Baseline key style: scans key nodes relative to the root,
 	// except an ID-rooted Drive job whose scan keys kept the
 	// full display path (the scan strips the ref string, which

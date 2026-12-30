@@ -76,7 +76,7 @@ export function SearchSection({
             <>
               <p className="muted" style={{ margin: '0 0 8px' }}>支持实时搜索的云盘：{view.staleError ? `（列表刷新失败，先显示上次的）` : view.updating ? '（更新中…）' : ''}</p>
               {mounts.map((m) => {
-                const indexOnly = m.provider === 's3' || m.provider === 'local' || m.provider === 'mega'
+                const indexOnly = !m.caps.supportsSearch
                 return (
                   <div key={m.id} className="agent-row">
                     <div className="agent-main">

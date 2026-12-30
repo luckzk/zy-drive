@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { AddMountInput, DrimeWorkspace, Mount, ProxyEntry, ProviderKind } from '../../mygo'
+import type { AddMountInput, DrimeWorkspace, Mount, ProxyEntry } from '../../mygo'
+import type { ProviderKind } from '../../lib/sharepoint'
+import type { WizardStep } from './providers'
 import SearchableSelect from '../SearchableSelect'
 import { HelpTip } from './oauth'
 import { ProxyField } from './oauth-forms'
@@ -87,8 +89,8 @@ export function KeyProviderForm({
   configPending = false,
 }: {
   provider: ProviderKind | null
-  step: 1 | 2 | 3
-  setStep: Dispatch<SetStateAction<1 | 2 | 3>>
+  step: WizardStep
+  setStep: Dispatch<SetStateAction<WizardStep>>
   displayName: string
   setDisplayName: Dispatch<SetStateAction<string>>
   group: string

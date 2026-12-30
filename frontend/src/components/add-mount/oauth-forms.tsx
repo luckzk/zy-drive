@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { CustomOAuthApp, ProxyEntry, ProviderKind } from '../../mygo'
+import type { CustomOAuthApp, ProxyEntry } from '../../mygo'
+import type { ProviderKind } from '../../lib/sharepoint'
+import type { WizardStep } from './providers'
 import { OAUTH_HELP, OAUTH_JUMPBACK_NOTE, OAuthCodeFlow, OwnAppSecretField } from './oauth'
 import ZySelect from '../ZySelect'
 
@@ -41,7 +43,7 @@ export function ProxyField({
   proxies,
   disabled = false,
 }: {
-  step: 1 | 2 | 3
+  step: WizardStep
   proxyRef: string
   setProxyRef: Dispatch<SetStateAction<string>>
   proxies: ProxyEntry[]
@@ -383,6 +385,62 @@ export function SelfBuiltForm({
           <ManualFallback accessToken={accessToken} refreshToken={refreshToken} code={code} setCode={setCode} oauthBusy={oauthBusy} authTest={authTest} showManual={showManual} setShowManual={setShowManual} waiting={waiting} exchangeCode={exchangeCode} runAuthTest={runAuthTest} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} />
           <p className="muted">
             直接粘贴也可以：Refresh Token 可在 Microsoft 的 OAuth 授权流程里拿到（权限须含 offline_access）；只有 Access Token 的话过期后需重新授权。
+          </p>
+        </>
+      )}
+
+      {/* SharePoint — its own form: 应用程序（客户端）ID from
+          the Azure portal, like OneDrive, but the account type
+          is organizations-only (work / school) and the scopes
+          add Sites.ReadWrite.All — only this provider asks for
+          Sites. After authorizing, the wizard picks a site and
+          a document library (steps 3-4), then names the mount. */}
+      {provider === 'sharepoint' && (
+        <>
+          {/* The app-console guide is always visible (no triangle fold). */}
+          <div className="notice-box" style={{ marginBottom: 12 }}>
+            <div style={{ marginBottom: 4 }}>{OAUTH_HELP.sharepoint.title}</div>
+            <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+              {OAUTH_HELP.sharepoint.steps.map((s, i) => (
+                <li key={i} className="muted" style={{ marginBottom: 4 }}>
+                  {s}
+                </li>
+              ))}
+            </ol>
+            <p className="muted" style={{ margin: '8px 0 0' }}>{OAUTH_JUMPBACK_NOTE}</p>
+          </div>
+          <div className="field">
+            <label>应用程序（客户端）ID（必填）</label>
+            <input className="input" autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} />
+          </div>
+          <OwnAppSecretField
+            needSecret={needSecret}
+            onNeedSecretChange={setNeedSecret}
+            clientSecret={clientSecret}
+            onClientSecretChange={setClientSecret}
+            secretLabel="Client Secret（加密存在本机）"
+          />
+          <p className="muted">SharePoint 需要工作 / 学校账号，个人 Microsoft 账号授权了也看不到站点。桌面应用一般不需要填 Secret：建应用时选“移动和桌面应用程序”平台即可；如果换取 Token 时提示缺少 Secret，再去“证书和密码”里新建一个客户端密码，勾上填回来。</p>
+          <p className="muted">本次授权请求的权限：Sites.ReadWrite.All、Files.ReadWrite.All、offline_access（没有 offline_access 拿不到 Refresh Token）。授权后下一步选站点、再选文档库。</p>
+          <OAuthCodeFlow
+            authUrl={authUrl}
+            popupBlocked={popupBlocked}
+            onOpenAuthUrl={() => window.open(authUrl, '_blank', 'noopener')}
+            oauthBusy={oauthBusy}
+            oauthMsg={oauthMsg}
+            waiting={waiting}
+            onCancelWait={() => stopWaiting(false)}
+            genAuthLink={() => void genAuthLink(clientId, needSecret ? clientSecret : '')}
+            linkAt={linkAt}
+            authTest={authTest}
+            authTestMsg={authTestMsg}
+            onRetest={() => void runAuthTest()}
+            exchangeRetryable={exchangeRetryable}
+            onRetryExchange={() => void exchangeCode()}
+          />
+          <ManualFallback accessToken={accessToken} refreshToken={refreshToken} code={code} setCode={setCode} oauthBusy={oauthBusy} authTest={authTest} showManual={showManual} setShowManual={setShowManual} waiting={waiting} exchangeCode={exchangeCode} runAuthTest={runAuthTest} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} />
+          <p className="muted">
+            直接粘贴也可以：Refresh Token 可在 Microsoft 的 OAuth 授权流程里拿到（权限须含 Sites.ReadWrite.All 与 offline_access）；只有 Access Token 的话过期后需重新授权。
           </p>
         </>
       )}

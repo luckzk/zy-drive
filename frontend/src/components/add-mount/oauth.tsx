@@ -30,6 +30,14 @@ export const OAUTH_HELP: Record<string, { title: string; steps: string[] }> = {
       '左侧“API 权限”→ 添加权限 → Microsoft Graph → 委派的权限 → 勾选 Files.ReadWrite.All 和 offline_access（没有 offline_access 拿不到 Refresh Token），点“代表组织授予管理员同意”（个人账号可跳过）；左侧“概述”里拿到“应用程序（客户端）ID”，填回来。',
     ],
   },
+  sharepoint: {
+    title: '去哪里拿 Client ID（Azure 门户 → 应用注册）',
+    steps: [
+      '打开 portal.azure.com → Microsoft Entra ID → 应用注册 → 新注册，起个名字（例如 ZyDrive）；“受支持的帐户类型”选“任何组织目录中的帐户”（SharePoint 只有工作 / 学校账号，个人 Microsoft 账号用不了）。',
+      '注册好后，左侧“身份验证”→ 添加平台 → 选“移动和桌面应用程序”，重定向 URI 填 http://localhost（不带端口，运行时用随机端口），点配置。桌面应用一般是公开客户端，没有 Secret 也可以授权；如果换取 Token 时报错缺少 Secret，再去“证书和密码”里新建一个客户端密码填回来。',
+      '左侧“API 权限”→ 添加权限 → Microsoft Graph → 委派的权限 → 勾选 Sites.ReadWrite.All、Files.ReadWrite.All 和 offline_access（没有 offline_access 拿不到 Refresh Token），点“代表组织授予管理员同意”；左侧“概述”里拿到“应用程序（客户端）ID”，填回来。',
+    ],
+  },
   box: {
     title: '去哪里拿 Client ID / Secret（Box 开发者控制台）',
     steps: [

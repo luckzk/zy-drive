@@ -63,13 +63,15 @@ import { formatSize, formatSpeed, formatTime, transferStatusLabel } from '../lib
 // is yellow #F5B81C while its logo stays the multicolour triangle.
 // Every other provider's accent is its brand colour.
 function themeOf(m: Mount): { accent: string; label: string } {
-  switch (m.provider) {
+  switch (m.provider as string) {
     case 'drive':
       return { accent: '#F5B81C', label: 'Google Drive' }
     case 'dropbox':
       return { accent: '#0061FF', label: 'Dropbox' }
     case 'onedrive':
       return { accent: '#0078D4', label: 'OneDrive' }
+    case 'sharepoint':
+      return { accent: '#036C70', label: 'SharePoint' }
     case 'drime':
       return { accent: '#56E16C', label: 'Drime' }
     case 's3':

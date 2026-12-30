@@ -73,14 +73,26 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { isMyGo } from 'mygo-runtime'
-import type { AddMountInput, CustomOAuthApp, Mount, ProviderKind, ProxyEntry } from '../mygo'
+import type { AddMountInput, CustomOAuthApp, Mount, ProxyEntry } from '../mygo'
+import {
+  pickDefaultDrive,
+  sharePointAutoMountName,
+  sharePointExtraOf,
+  sharePointFetchErrorText,
+  siteDisplayName,
+  type AddMountInputWithExtra,
+  type ProviderKind,
+  type SharePointDrive,
+  type SharePointSite,
+} from '../lib/sharepoint'
 import { api, friendlyError } from '../api/client'
 import { useClosing } from './motion'
 import { Cloud189Form, type Cloud189QRStatus } from './add-mount/cloud189-form'
 import { KeyProviderForm } from './add-mount/key-form'
 import { ConfirmStep, OAuthStep } from './add-mount/oauth-step'
 import { ProviderGrid } from './add-mount/provider-grid'
-import { isKeyProvider, isOAuthProvider, isQRProvider, PROVIDERS } from './add-mount/providers'
+import { isKeyProvider, isOAuthProvider, isQRProvider, PROVIDERS, type WizardStep } from './add-mount/providers'
+import { SharePointDriveStep, SharePointNameStep, SharePointSiteStep } from './add-mount/sharepoint-step'
 import { findReauthMount, oauthExchangeDecision, reauthConfigFromMount, reauthMountMissingVerdict, reauthSaveBlock, type ReauthConfigState } from '../lib/reauthConfig'
 import { addedWorkspaceMounts, autoMountName, createWorkspaceFetchGuard, mergeExistingDrimeMounts, pickDefaultWorkspace, reauthWorkspaceMove, workspaceDisplayName, type ExistingDrimeMount, type WorkspaceMove } from '../lib/drimeWorkspace'
 
@@ -102,7 +114,7 @@ export default function AddMountDialog({
   onClose: () => void
   onAdded: (m: Mount) => void
   // v0.31.0：“我的应用”保存/删除成功走右上角 Toast。
-  onToast?: (message: string) => void
+  onToast?: (message: string, tone?: 'ok' | 'error' | 'loading') => void
   // Re-auth entry (from Settings → 网盘 → 重新授权): open straight at
   // the credentials step for that provider, with the old name/group
   // prefilled. V0.9.0: saving updates the SAME mount in place
@@ -122,7 +134,7 @@ export default function AddMountDialog({
   seedPendingIds?: string[]
 }) {
   const [closing, requestClose] = useClosing(onClose)
-  const [step, setStep] = useState<1 | 2 | 3>(initialStep ?? 1)
+  const [step, setStep] = useState<WizardStep>(initialStep ?? 1)
   const [provider, setProvider] = useState<ProviderKind | null>(initialProvider ?? null)
   const [displayName, setDisplayName] = useState(initialName ?? '')
   const [group, setGroup] = useState(initialGroup ?? '')
@@ -386,6 +398,28 @@ export default function AddMountDialog({
   // 'us' / 'eu' pin the data centre. It only affects BeginOAuth
   // (which authorize/token host to use).
   const [pcloudRegion, setPcloudRegion] = useState('auto')
+  // SharePoint（独立盘）：授权后选站点 → 选文档库 → 命名。
+  // 列表与选择都绑当时用的 access token（spTokenRef）：换了
+  // 账号重新授权 / 手动粘贴别的 Token，旧列表与选择作废，
+  // 进第 3 步时按新 Token 重拉，绝不拿上一个账号的站点去
+  // 建盘。代次守卫与 Drime 工作区同款，慢响应不覆盖新列表。
+  const [spSites, setSpSites] = useState<SharePointSite[] | null>(null)
+  const [spSitesLoading, setSpSitesLoading] = useState(false)
+  const [spSitesError, setSpSitesError] = useState<string | null>(null)
+  const [spSiteSearch, setSpSiteSearch] = useState('')
+  const [spSitesQuery, setSpSitesQuery] = useState('')
+  const [spSite, setSpSite] = useState<SharePointSite | null>(null)
+  const [spDrives, setSpDrives] = useState<SharePointDrive[] | null>(null)
+  const [spDrivesLoading, setSpDrivesLoading] = useState(false)
+  const [spDrivesError, setSpDrivesError] = useState<string | null>(null)
+  const [spDrive, setSpDrive] = useState<SharePointDrive | null>(null)
+  const [spSaving, setSpSaving] = useState(false)
+  const spTokenRef = useRef('')
+  const spGuardRef = useRef(createWorkspaceFetchGuard())
+  const spDrivesForRef = useRef('')
+  // 选库套用的名字建议（与 Drime autoNameRef 同规矩：只在
+  // 名字框为空或还留着上次建议时覆盖，用户改过的不动）。
+  const spAutoNameRef = useRef('')
   // Drime workspace picker (V0.9.0): workspaces for the pasted
   // token, fetched from GET /me/workspaces — pick from the list,
   // never type a number. Single workspace auto-selects.
@@ -572,8 +606,24 @@ export default function AddMountDialog({
   const chosen = PROVIDERS.find((p) => p.kind === provider) ?? null
   // 189 向导只有 2 步：第 2 步登录成功后直接保存（用户 2026-12-02：
   // 第 3 步确认页重复，第 2 步就可以保存）。OAuth 仍是 3 步。
-  const totalSteps = isKeyProvider(provider) || isQRProvider(provider) ? 2 : 3
-  const stepLabel = step === 1 ? '选厂商' : step === 2 ? (isKeyProvider(provider) ? '填表单（一页）' : isQRProvider(provider) ? '扫码登录' : '授权') : '测试并保存'
+  const isSharePoint = provider === 'sharepoint'
+  const totalSteps = isKeyProvider(provider) || isQRProvider(provider) ? 2 : isSharePoint ? 5 : 3
+  const stepLabel =
+    step === 1
+      ? '选厂商'
+      : step === 2
+        ? isKeyProvider(provider)
+          ? '填表单（一页）'
+          : isQRProvider(provider)
+            ? '扫码登录'
+            : '授权'
+        : isSharePoint
+          ? step === 3
+            ? '选站点'
+            : step === 4
+              ? '选文档库'
+              : '命名并保存'
+          : '测试并保存'
 
   // 189 登录是否已完成:扫码须是"已确认",密码须登录成功且
   // 短信(如有)已提交。loginID 取扫码的(已确认)或密码的
@@ -879,9 +929,9 @@ export default function AddMountDialog({
     }
   }, [qrUuid])
 
-  const buildInput = (): AddMountInput => ({
+  const buildInput = (): AddMountInputWithExtra => ({
     displayName: displayName.trim(),
-    provider: provider as ProviderKind,
+    provider: provider as AddMountInput['provider'],
     group: group.trim() || undefined,
     endpoint: endpoint.trim() || undefined,
     region: region.trim() || undefined,
@@ -941,6 +991,10 @@ export default function AddMountDialog({
     // 供挂载列表显示 (nonSecretConfig 只存这一个)。
     cloud189LoginId: cloud189LoginId || undefined,
     cloud189Account: (qrStatus === 'confirmed' ? undefined : pwAccount.trim()) || undefined,
+    // SharePoint: extra 带选中的站点 / 文档库（契约字段名
+    // drive_id / site_id / site_name / drive_name）。没选完
+    // 时 undefined，半成品 extra 不进保存。
+    extra: isSharePoint ? sharePointExtraOf(spSite, spDrive) : undefined,
     // "" is explicit here (follow the global setting), not
     // "unset": the wizard always records the choice, including
     // re-auth (which would otherwise silently keep the old one).
@@ -948,7 +1002,8 @@ export default function AddMountDialog({
   })
 
   const validateStep2 = (): string | null => {
-    if (!displayName.trim()) return '请给网盘起个名字。'
+    // SharePoint 第 2 步只授权，名字在第 5 步选完文档库才填。
+    if (!isSharePoint && !displayName.trim()) return '请给网盘起个名字。'
     switch (provider) {
       case 's3': {
         // Re-auth with both keys blank keeps the stored
@@ -977,6 +1032,7 @@ export default function AddMountDialog({
       case 'dropbox':
       case 'drive':
       case 'onedrive':
+      case 'sharepoint':
       case 'box':
       case 'pcloud':
         if (!accessToken.trim() && !refreshToken.trim()) return '请先用授权码换取 Token，或直接粘贴 Access Token / Refresh Token。'
@@ -1059,7 +1115,7 @@ export default function AddMountDialog({
   // When it is not, the hint names exactly what is missing.
   const nextHint: string | null = reauthBlock
     ? reauthBlock
-    : !displayName.trim()
+    : !isSharePoint && !displayName.trim()
     ? '还差一步：请填写名字。'
     : isQRProvider(provider)
       ? !cloud189Ready
@@ -1084,7 +1140,7 @@ export default function AddMountDialog({
   // 耗掉): "已登录"就算通过, 探针在保存那一步里跑。
   const canGoStep3 = !configPending && (isQRProvider(provider)
     ? cloud189Ready && displayName.trim() !== ''
-    : testFresh && displayName.trim() !== '')
+    : testFresh && (isSharePoint || displayName.trim() !== ''))
 
   // In-component connection test: probe the root listing with the
   // current credentials and show the result inside the auth
@@ -1107,6 +1163,26 @@ export default function AddMountDialog({
     setAuthTest('testing')
     setAuthTestMsg(null)
     try {
+      if (provider === 'sharepoint') {
+        // 还没选站点 / 文档库，没有根目录可探：拉一次关注
+        // 站点就是连接测试——Token 有效、Sites 权限拿到才
+        // 拉得动。结果直接留给第 3 步用，不重复拉。
+        if (!at) throw new Error('只有 Refresh Token 还不够选站点：请走授权流程拿到 Access Token，或粘贴 Access Token。')
+        const result = await api.listSharePointSites(at, '')
+        spTokenRef.current = at
+        setSpSites(result.sites ?? [])
+        setSpSitesQuery('')
+        setSpSiteSearch('')
+        setSpSitesError(null)
+        setAuthTest('passed')
+        setTestedCredKey(JSON.stringify({ provider, accessToken: at, refreshToken: rt }))
+        setAuthTestMsg(
+          (result.sites ?? []).length > 0
+            ? '授权成功：能看到你关注的 SharePoint 站点，下一步选站点。'
+            : '授权成功：你关注的站点是空的，下一步可以按名字搜索站点。',
+        )
+        return
+      }
       await api.testMountConfig({ ...buildInput(), accessToken: at || undefined, refreshToken: rt || undefined })
       setAuthTest('passed')
       // Tokens only (see currentCredKey): the app source may
@@ -1116,13 +1192,19 @@ export default function AddMountDialog({
     } catch (e) {
       setAuthTest('failed')
       setTestedCredKey(null)
-      setAuthTestMsg(friendlyError(e))
+      if (provider === 'sharepoint') {
+        const text = sharePointFetchErrorText('sites', friendlyError(e))
+        setAuthTestMsg(text)
+        onToast?.(text, 'error')
+      } else {
+        setAuthTestMsg(friendlyError(e))
+      }
     }
   }
 
   // Save: new mount, or — in re-auth mode — new credentials on the
   // SAME mount (jobs, groups and cache stay).
-  const saveMount = async (input: AddMountInput): Promise<Mount | null> => {
+  const saveMount = async (input: AddMountInputWithExtra): Promise<Mount | null> => {
     if (reauthMount) return api.updateMountCredentials(reauthMount.id, input)
     return api.addMount(input)
   }
@@ -1194,6 +1276,143 @@ export default function AddMountDialog({
       setTesting(false)
     }
   }
+
+  // SharePoint 第 3 步：拉站点。search 空 = 我关注的站点，
+  // 非空 = 按名字搜索。真刷新：每次调用都重新请求，不吃
+  // 缓存。失败行内人话 + 重试，同时右上角 Toast 带盘名。
+  const fetchSpSites = async (search: string) => {
+    const token = accessToken.trim()
+    if (!token) {
+      setSpSitesError('授权已过期：回上一步重新授权后再来选站点。')
+      return
+    }
+    const mine = spGuardRef.current.begin()
+    setSpSitesLoading(true)
+    setSpSitesError(null)
+    try {
+      const result = await api.listSharePointSites(token, search)
+      if (!spGuardRef.current.isCurrent(mine)) return
+      spTokenRef.current = token
+      setSpSites(result.sites ?? [])
+      setSpSitesQuery(search)
+      // 刷新后选中的站点不在新列表里：选择作废，不留幽灵
+      // 选择让下一步把人带去一个看不见的站点。
+      setSpSite((cur) => (cur && (result.sites ?? []).some((x) => x.id === cur.id) ? cur : null))
+    } catch (e) {
+      if (!spGuardRef.current.isCurrent(mine)) return
+      const text = sharePointFetchErrorText('sites', friendlyError(e))
+      setSpSitesError(text)
+      onToast?.(text, 'error')
+    } finally {
+      if (spGuardRef.current.isCurrent(mine)) setSpSitesLoading(false)
+    }
+  }
+
+  const selectSpSite = (site: SharePointSite) => {
+    if (spSite?.id !== site.id) {
+      // 换站点：上一个站点的文档库列表与选择作废。
+      setSpDrives(null)
+      setSpDrivesError(null)
+      setSpDrive(null)
+      spDrivesForRef.current = ''
+    }
+    setSpSite(site)
+  }
+
+  // SharePoint 第 4 步：拉选中站点的文档库。alreadyAdded
+  // 的库卡片置灰；默认选第一个可选的（重新授权时已添加
+  // 的也算可选，这个盘自己就在里面）。
+  const fetchSpDrives = async () => {
+    const token = accessToken.trim()
+    if (!spSite) return
+    if (!token) {
+      setSpDrivesError('授权已过期：回上一步重新授权后再来选文档库。')
+      return
+    }
+    const mine = spGuardRef.current.begin()
+    const site = spSite
+    setSpDrivesLoading(true)
+    setSpDrivesError(null)
+    try {
+      const result = await api.listSharePointDrives(token, site.id)
+      if (!spGuardRef.current.isCurrent(mine)) return
+      const list = result.drives ?? []
+      spDrivesForRef.current = site.id
+      setSpDrives(list)
+      const pickedId = pickDefaultDrive(list, spDrive?.id ?? '', !!reauthMount)
+      const picked = list.find((d) => d.id === pickedId) ?? null
+      if (picked) selectSpDrive(picked, site)
+      else setSpDrive(null)
+    } catch (e) {
+      if (!spGuardRef.current.isCurrent(mine)) return
+      const text = sharePointFetchErrorText('drives', friendlyError(e), siteDisplayName(site))
+      setSpDrivesError(text)
+      onToast?.(text, 'error')
+    } finally {
+      if (spGuardRef.current.isCurrent(mine)) setSpDrivesLoading(false)
+    }
+  }
+
+  const selectSpDrive = (drive: SharePointDrive, site: SharePointSite | null = spSite) => {
+    setSpDrive(drive)
+    if (!site) return
+    const suggestion = sharePointAutoMountName(site, drive)
+    if (!displayName.trim() || displayName === spAutoNameRef.current) {
+      spAutoNameRef.current = suggestion
+      setDisplayName(suggestion)
+    }
+  }
+
+  // SharePoint 第 5 步保存：不带 skipProbe——第 2 步只测了
+  // 站点列表，文档库根目录还没探过；后端探通才落盘，测
+  // 不通留在本步报错重试，不留坏盘。
+  const saveSharePointMount = async () => {
+    if (reauthBlock) {
+      setError(reauthBlock)
+      return
+    }
+    if (!spSite || !spDrive) {
+      setError('还差一步：回上一步选好站点和文档库再保存。')
+      return
+    }
+    if (!displayName.trim()) {
+      setError('请给网盘起个名字。')
+      return
+    }
+    setError(null)
+    setSpSaving(true)
+    try {
+      const m = await saveMount(buildInput())
+      if (!m) throw new Error('添加失败：后端没有返回网盘信息。')
+      onAdded(m)
+    } catch (e) {
+      const text = `「${displayName.trim()}」没保存上：${friendlyError(e)}`
+      setError(text)
+      onToast?.(text, 'error')
+    } finally {
+      setSpSaving(false)
+    }
+  }
+
+  // 进第 3 步时站点列表不是当前 Token 拉的（换账号重新授
+  // 权 / 手动粘贴了别的 Token）：旧选择作废，按新 Token
+  // 重拉关注列表。进第 4 步时文档库不是当前站点的：拉。
+  useEffect(() => {
+    if (!isSharePoint) return
+    if (step === 3 && spTokenRef.current !== accessToken.trim()) {
+      setSpSite(null)
+      setSpDrive(null)
+      setSpDrives(null)
+      spDrivesForRef.current = ''
+      void fetchSpSites('')
+    }
+    if (step === 4 && spSite && spDrivesForRef.current !== spSite.id && !spDrivesLoading) {
+      void fetchSpDrives()
+    }
+    // fetchSpSites/fetchSpDrives 每渲染重建，靠上面的条件防
+    // 重复拉取（拉到后 token/站点标记即对上）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, isSharePoint, accessToken, spSite])
 
   // (C) one-page form: test the config without saving anything.
   // A pass records the exact input it ran against; editing any
@@ -1617,8 +1836,17 @@ export default function AddMountDialog({
         {step === 2 && chosen && isOAuthProvider(provider) && (
         <OAuthStep provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} clientId={clientId} authUrl={authUrl} code={code} oauthBusy={oauthBusy} oauthMsg={oauthMsg} authTest={authTest} authTestMsg={authTestMsg} exchangeRetryable={exchangeRetryable} popupBlocked={popupBlocked} saveCustomAppChecked={saveCustomAppChecked} setSaveCustomAppChecked={setSaveCustomAppChecked} linkAt={linkAt} builtinClientId={builtinClientId} appSource={appSource} customApp={customApp} customError={customError} confirmDeleteCustom={confirmDeleteCustom} waiting={waiting} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} goStep3={goStep3} genAuthLink={genAuthLink} exchangeCode={exchangeCode} runAuthTest={runAuthTest} pickAppSource={pickAppSource} saveCustomApp={saveCustomApp} deleteCustomApp={deleteCustomApp} stopWaiting={stopWaiting} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} accessToken={accessToken} refreshToken={refreshToken} setCode={setCode} showManual={showManual} setShowManual={setShowManual} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} setClientId={setClientId} clientSecret={clientSecret} setClientSecret={setClientSecret} needSecret={needSecret} setNeedSecret={setNeedSecret} pcloudRegion={pcloudRegion} setPcloudRegion={setPcloudRegion} />
         )}
-        {step === 3 && chosen && isOAuthProvider(provider) && (
+        {step === 3 && chosen && isOAuthProvider(provider) && !isSharePoint && (
         <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={requestClose} testAndSave={testAndSave} configPending={configPending} />
+        )}
+        {step === 3 && isSharePoint && (
+        <SharePointSiteStep setStep={setStep} sites={spSites} sitesLoading={spSitesLoading} sitesError={spSitesError} siteSearch={spSiteSearch} setSiteSearch={setSpSiteSearch} sitesQuery={spSitesQuery} selectedSite={spSite} selectSite={selectSpSite} fetchSites={fetchSpSites} requestClose={requestClose} />
+        )}
+        {step === 4 && isSharePoint && spSite && (
+        <SharePointDriveStep setStep={setStep} site={spSite} drives={spDrives} drivesLoading={spDrivesLoading} drivesError={spDrivesError} selectedDrive={spDrive} selectDrive={(d) => selectSpDrive(d)} fetchDrives={fetchSpDrives} reauth={!!reauthMount} requestClose={requestClose} />
+        )}
+        {step === 5 && isSharePoint && spSite && spDrive && (
+        <SharePointNameStep setStep={setStep} site={spSite} drive={spDrive} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} saving={spSaving} error={error} save={saveSharePointMount} requestClose={requestClose} />
         )}
 
       </div>

@@ -73,7 +73,7 @@ const PAGE_SIZE = 300
 // the backend's answer — this copy only labels the add-source
 // dialog before a source exists).
 const NATIVE_THUMB_PROVIDERS = new Set([
-  'onedrive', 'drive', 'dropbox', 'drime', 'cloud189', 'box', 'pcloud',
+  'onedrive', 'sharepoint', 'drive', 'dropbox', 'drime', 'cloud189', 'box', 'pcloud',
 ])
 
 function itemKey(it: GalleryItem): string {
@@ -87,7 +87,7 @@ type ThumbResult = GalleryThumbResult & { reason?: string }
 
 // Drives whose paths compare case-insensitively for source
 // overlap (mirrors the backend's galleryCaseInsensitivePaths).
-const CASE_INSENSITIVE_PATH_PROVIDERS = new Set(['dropbox', 'onedrive'])
+const CASE_INSENSITIVE_PATH_PROVIDERS = new Set(['dropbox', 'onedrive', 'sharepoint'])
 
 function toNode(it: GalleryItem): Node {
   return {

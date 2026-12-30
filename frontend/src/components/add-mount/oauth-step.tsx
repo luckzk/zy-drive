@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { CustomOAuthApp, ProxyEntry, ProviderKind } from '../../mygo'
+import type { CustomOAuthApp, ProxyEntry } from '../../mygo'
+import type { ProviderKind } from '../../lib/sharepoint'
+import type { WizardStep } from './providers'
 import { IconCheck } from '../icons'
 import { OAuthCodeFlow } from './oauth'
 import { ManualFallback, ProxyField, SelfBuiltForm } from './oauth-forms'
@@ -66,8 +68,8 @@ export function OAuthStep({
   setPcloudRegion,
 }: {
   provider: ProviderKind | null
-  step: 1 | 2 | 3
-  setStep: Dispatch<SetStateAction<1 | 2 | 3>>
+  step: WizardStep
+  setStep: Dispatch<SetStateAction<WizardStep>>
   displayName: string
   setDisplayName: Dispatch<SetStateAction<string>>
   group: string
@@ -126,14 +128,25 @@ export function OAuthStep({
   return (
           <>
             <div className="dialog-body">
-            <div className="field">
-              <label>名字</label>
-              <input className="input" placeholder="例如：工作 Drive、R2 备份" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
-            </div>
-            <div className="field">
-              <label>分组（可选）</label>
-              <input className="input" placeholder="例如：工作、个人，留空为“未分组”" value={group} onChange={(e) => setGroup(e.target.value)} />
-            </div>
+            {/* SharePoint 先授权、选完站点和文档库才命名（默认
+                「站点名 · 库名」），这一步不填名字 / 分组。 */}
+            {provider !== 'sharepoint' && (
+              <>
+                <div className="field">
+                  <label>名字</label>
+                  <input className="input" placeholder="例如：工作 Drive、R2 备份" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label>分组（可选）</label>
+                  <input className="input" placeholder="例如：工作、个人，留空为“未分组”" value={group} onChange={(e) => setGroup(e.target.value)} />
+                </div>
+              </>
+            )}
+            {provider === 'sharepoint' && (
+              <p className="muted" style={{ margin: '0 0 12px' }}>
+                先用工作 / 学校账号授权，授权后选站点、再选文档库，最后给这个网盘起名。
+              </p>
+            )}
             <ProxyField step={step} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} disabled={configPending} />
             {/* (B) 授权方式二选一：两个并排的选项卡片，与第 1 步
                 大图标网格的选中态一致（品牌绿边框 + 淡绿底 +
@@ -290,8 +303,8 @@ export function ConfirmStep({
   configPending = false,
 }: {
   provider: ProviderKind | null
-  step: 1 | 2 | 3
-  setStep: Dispatch<SetStateAction<1 | 2 | 3>>
+  step: WizardStep
+  setStep: Dispatch<SetStateAction<WizardStep>>
   displayName: string
   group: string
   testing: boolean

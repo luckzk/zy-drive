@@ -7,17 +7,18 @@ import "testing"
 // display. Keep in sync with frontend/src/lib/format.ts.
 func TestProviderKindLabel(t *testing.T) {
 	cases := map[ProviderKind]string{
-		ProviderS3:        "S3/R2",
-		ProviderDropbox:   "Dropbox",
-		ProviderDrive:     "Google Drive",
-		ProviderOneDrive:  "OneDrive",
-		ProviderDrime:     "Drime",
-		ProviderBox:       "Box",
-		ProviderPCloud:    "pCloud",
-		ProviderMega:      "MEGA",
-		ProviderLocal:     "本地文件夹",
-		ProviderFacebook:  "Facebook",
-		ProviderInstagram: "Instagram",
+		ProviderS3:         "S3/R2",
+		ProviderDropbox:    "Dropbox",
+		ProviderDrive:      "Google Drive",
+		ProviderOneDrive:   "OneDrive",
+		ProviderSharePoint: "SharePoint",
+		ProviderDrime:      "Drime",
+		ProviderBox:        "Box",
+		ProviderPCloud:     "pCloud",
+		ProviderMega:       "MEGA",
+		ProviderLocal:      "本地文件夹",
+		ProviderFacebook:   "Facebook",
+		ProviderInstagram:  "Instagram",
 	}
 	for kind, want := range cases {
 		if got := kind.Label(); got != want {

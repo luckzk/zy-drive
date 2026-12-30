@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
-import type { ProxyEntry, ProviderKind } from '../../mygo'
+import type { ProxyEntry } from '../../mygo'
+import type { ProviderKind } from '../../lib/sharepoint'
+import type { WizardStep } from './providers'
 import Segmented from '../Segmented'
 import { ProxyField } from './oauth-forms'
 import type { ProviderOption } from './providers'
@@ -53,8 +55,8 @@ export function Cloud189Form({
   configPending = false,
 }: {
   provider: ProviderKind | null
-  step: 1 | 2 | 3
-  setStep: Dispatch<SetStateAction<1 | 2 | 3>>
+  step: WizardStep
+  setStep: Dispatch<SetStateAction<WizardStep>>
   displayName: string
   setDisplayName: Dispatch<SetStateAction<string>>
   group: string

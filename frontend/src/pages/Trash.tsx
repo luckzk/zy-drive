@@ -235,8 +235,10 @@ export default function TrashPage({
             ? '回收站里的文件 30 天后自动彻底删除。'
             : selected.provider === 'onedrive'
               ? '回收站里的文件 30 天后自动彻底删除（工作 / 学校账号为 93 天）。'
-              : ''}
-          时间列是删除时间：Box 是真实删除时间；Google Drive、OneDrive、pCloud 用最后修改时间近似；MEGA 不提供，显示 —。
+              : (selected.provider as string) === 'sharepoint'
+                ? '回收站里的文件 93 天后自动彻底删除。'
+                : ''}
+          时间列是删除时间：Box 是真实删除时间；Google Drive、OneDrive、SharePoint、pCloud 用最后修改时间近似；MEGA 不提供，显示 —。
         </p>
       )}
 

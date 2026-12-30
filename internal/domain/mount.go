@@ -17,7 +17,14 @@ const (
 	ProviderDropbox  ProviderKind = "dropbox"
 	ProviderDrive    ProviderKind = "drive"
 	ProviderOneDrive ProviderKind = "onedrive"
-	ProviderDrime    ProviderKind = "drime"
+	// ProviderSharePoint is a SharePoint document library
+	// (work/school account only), served by the OneDrive
+	// Graph driver with a fixed drive id. It is a separate
+	// kind — not an OneDrive subtype — so only it carries
+	// the Sites.ReadWrite.All scope and the free-tier
+	// per-cloud account count stays separate.
+	ProviderSharePoint ProviderKind = "sharepoint"
+	ProviderDrime      ProviderKind = "drime"
 	// ProviderBox is Box, OAuth 2.0 + REST, v0.9.1.
 	ProviderBox ProviderKind = "box"
 	// ProviderPCloud is pCloud, OAuth 2.0 + REST (US/EU data
@@ -53,6 +60,8 @@ func (p ProviderKind) Label() string {
 		return "Google Drive"
 	case ProviderOneDrive:
 		return "OneDrive"
+	case ProviderSharePoint:
+		return "SharePoint"
 	case ProviderDrime:
 		return "Drime"
 	case ProviderBox:

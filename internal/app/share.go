@@ -54,7 +54,7 @@ type ShareLink struct {
 // kind (see ShareLink.RevokeScope).
 func revokeScopeFor(kind domain.ProviderKind) string {
 	switch kind {
-	case domain.ProviderOneDrive, domain.ProviderDropbox, domain.ProviderPCloud:
+	case domain.ProviderOneDrive, domain.ProviderSharePoint, domain.ProviderDropbox, domain.ProviderPCloud:
 		return "all"
 	default:
 		return "this"
