@@ -1075,7 +1075,11 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 			// upload proceeds normally).
 			snap, snapOK := a.recordResumeSnapshot(t, done)
 			rr := newResumableReader(rs, report, a.transferLimiter, done)
-			if _, err := ru.UploadResumable(ctx, t.DstRef, rr, t.Size); err != nil {
+			uctx := ctx
+			if sctx, tracker, ok := sentProgressContext(ctx, dst, report, done); ok {
+				uctx, rr.tracker, rr.count = sctx, tracker, false
+			}
+			if _, err := ru.UploadResumable(uctx, t.DstRef, rr, t.Size); err != nil {
 				log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 				return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 			}
@@ -1094,7 +1098,11 @@ func (a *App) executeUpload(ctx context.Context, t *domain.Transfer, report func
 		}
 	}
 	pr := newProgressReader(rc, report, a.transferLimiter)
-	if _, err := dst.Upload(ctx, t.DstRef, pr, t.Size); err != nil {
+	uctx := ctx
+	if sctx, tracker, ok := sentProgressContext(ctx, dst, report, 0); ok {
+		uctx, pr.tracker, pr.count = sctx, tracker, false
+	}
+	if _, err := dst.Upload(uctx, t.DstRef, pr, t.Size); err != nil {
 		log.Printf("transfer: upload src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("上传", providerKindOf(a, t.DstMount), err))
 	}
@@ -1404,11 +1412,16 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 	}
 	defer rc.Close()
 	pr, pw := io.Pipe()
+	uctx := ctx
+	reader := newProgressReader(rc, report, a.transferLimiter)
+	if sctx, tracker, ok := sentProgressContext(ctx, dst, report, 0); ok {
+		uctx, reader.tracker, reader.count = sctx, tracker, false
+	}
 	go func() {
-		_, err := io.Copy(pw, newProgressReader(rc, report, a.transferLimiter))
+		_, err := io.Copy(pw, reader)
 		_ = pw.CloseWithError(err)
 	}()
-	if _, err := dst.Upload(ctx, t.DstRef, pr, t.Size); err != nil {
+	if _, err := dst.Upload(uctx, t.DstRef, pr, t.Size); err != nil {
 		log.Printf("transfer: copy src=%s dst=%s ref=%s: %v", t.SrcMount, t.DstMount, logRefForTransfer(t.SrcMount, t.DstMount, t.SrcRef), err)
 		return errors.New(humanCloudError("复制", providerKindOf(a, t.DstMount), err))
 	}
@@ -1432,23 +1445,102 @@ func (a *App) executeCopy(ctx context.Context, t *domain.Transfer, report func(d
 	return nil
 }
 
-// progressReader counts bytes through to report, throttled to one
-// callback per 200ms so the queue (and the dock's 5s poll) is not
-// flooded by 32KB reads. When limiter is non-nil it also paces the
+// progressTracker is the shared byte counter behind every
+// transfer progress display: source-read counting (downloads,
+// plain uploads), resumable ReadAt counting, and network-sent
+// reporting (drivers implementing storage.SentProgressReporter,
+// whose chunk buffering would otherwise make progress jump a
+// whole fragment then stall for seconds). Reports are throttled
+// to one per 200ms; speed is a ~3s sliding window so it neither
+// jumps per chunk nor lags as a since-start average. Goroutine-
+// safe: sent-progress callbacks arrive on the HTTP transport
+// goroutine while reads happen on the worker goroutine.
+type progressTracker struct {
+	mu      stdsync.Mutex
+	report  func(done, speedBps int64)
+	done    int64
+	last    time.Time
+	samples []progressSample
+}
+
+type progressSample struct {
+	at   time.Time
+	done int64
+}
+
+func newProgressTracker(report func(done, speedBps int64), seed int64) *progressTracker {
+	now := time.Now()
+	return &progressTracker{report: report, done: seed, last: now, samples: []progressSample{{at: now, done: seed}}}
+}
+
+// add records an absolute done value (monotonic: a retried chunk
+// re-reporting an old range never moves the bar backwards).
+func (tr *progressTracker) add(done int64) {
+	tr.mu.Lock()
+	if done > tr.done {
+		tr.done = done
+	}
+	now := time.Now()
+	tr.samples = append(tr.samples, progressSample{at: now, done: tr.done})
+	// Keep ~3s of samples (plus the newest older one as anchor).
+	cut := now.Add(-3 * time.Second)
+	keep := 0
+	for keep < len(tr.samples)-1 && tr.samples[keep+1].at.Before(cut) {
+		keep++
+	}
+	tr.samples = tr.samples[keep:]
+	if now.Sub(tr.last) < 200*time.Millisecond {
+		tr.mu.Unlock()
+		return
+	}
+	tr.last = now
+	doneNow := tr.done
+	var speed int64
+	if first := tr.samples[0]; now.After(first.at) && doneNow > first.done {
+		speed = int64(float64(doneNow-first.done) / now.Sub(first.at).Seconds())
+	}
+	report := tr.report
+	tr.mu.Unlock()
+	if report != nil {
+		report(doneNow, speed)
+	}
+}
+
+func (tr *progressTracker) addDelta(n int64) {
+	tr.mu.Lock()
+	done := tr.done + n
+	tr.mu.Unlock()
+	tr.add(done)
+}
+
+// sentProgressContext wires network-sent progress for drivers
+// that report it: the returned tracker is fed by the driver via
+// ctx, and source readers must then NOT count reads (count=false)
+// or progress double-counts. ok=false leaves ctx untouched and
+// read counting in charge.
+func sentProgressContext(ctx context.Context, dst storage.Provider, report func(done, speedBps int64), seed int64) (context.Context, *progressTracker, bool) {
+	sr, ok := dst.(storage.SentProgressReporter)
+	if !ok || !sr.ReportsSentProgress() {
+		return ctx, nil, false
+	}
+	tr := newProgressTracker(report, seed)
+	return storage.WithSentProgress(ctx, tr.add), tr, true
+}
+
+// progressReader counts bytes through to the tracker (200ms
+// report throttle there) so the queue is not flooded by 32KB
+// reads. When limiter is non-nil it also paces the
 // stream: the read already happened at full speed, but the next
 // read waits, so the average throughput follows the cap.
 type progressReader struct {
 	r       io.Reader
-	report  func(done, speedBps int64)
+	tracker *progressTracker
 	limiter *transfer.Limiter
-	start   time.Time
-	last    time.Time
-	done    int64
+	count   bool // false when the driver reports sent bytes instead
 }
 
 func newProgressReader(r io.Reader, report func(done, speedBps int64), limiter *transfer.Limiter) *progressReader {
-	now := time.Now()
-	return &progressReader{r: r, report: report, limiter: limiter, start: now, last: now}
+	return &progressReader{r: r, tracker: newProgressTracker(report, 0), limiter: limiter, count: true}
 }
 
 func (p *progressReader) Read(b []byte) (int, error) {
@@ -1457,16 +1549,8 @@ func (p *progressReader) Read(b []byte) (int, error) {
 		if p.limiter != nil {
 			p.limiter.Wait(int64(n))
 		}
-		p.done += int64(n)
-		now := time.Now()
-		if now.Sub(p.last) >= 200*time.Millisecond {
-			elapsed := now.Sub(p.start).Seconds()
-			var speed int64
-			if elapsed > 0 {
-				speed = int64(float64(p.done) / elapsed)
-			}
-			p.report(p.done, speed)
-			p.last = now
+		if p.count {
+			p.tracker.addDelta(int64(n))
 		}
 	}
 	return n, err
@@ -1487,16 +1571,13 @@ func (p *progressReader) Read(b []byte) (int, error) {
 // time.
 type resumableReader struct {
 	rs      storage.SeekableSource
-	report  func(done, speedBps int64)
+	tracker *progressTracker
 	limiter *transfer.Limiter
-	start   time.Time
-	last    time.Time
-	done    int64 // seeded with the bytes already confirmed on the server
+	count   bool // false when the driver reports sent bytes instead
 }
 
 func newResumableReader(rs storage.SeekableSource, report func(done, speedBps int64), limiter *transfer.Limiter, done int64) *resumableReader {
-	now := time.Now()
-	return &resumableReader{rs: rs, report: report, limiter: limiter, start: now, last: now, done: done}
+	return &resumableReader{rs: rs, tracker: newProgressTracker(report, done), limiter: limiter, count: true}
 }
 
 func (r *resumableReader) Read(b []byte) (int, error) {
@@ -1524,16 +1605,8 @@ func (r *resumableReader) ReadAt(b []byte, off int64) (int, error) {
 		if r.limiter != nil {
 			r.limiter.Wait(int64(n))
 		}
-		r.done += int64(n)
-		now := time.Now()
-		if now.Sub(r.last) >= 200*time.Millisecond {
-			elapsed := now.Sub(r.start).Seconds()
-			var speed int64
-			if elapsed > 0 {
-				speed = int64(float64(r.done) / elapsed)
-			}
-			r.report(r.done, speed)
-			r.last = now
+		if r.count {
+			r.tracker.addDelta(int64(n))
 		}
 	}
 	return n, err

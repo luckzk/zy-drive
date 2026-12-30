@@ -39,6 +39,73 @@ func UploadModTime(ctx context.Context) (time.Time, bool) {
 	return t, ok && !t.IsZero()
 }
 
+type sentProgressKey struct{}
+
+// SentProgressFunc receives the absolute number of file bytes a
+// driver has handed to the network so far (not read from the
+// source): drivers that buffer a whole chunk before sending it
+// (OneDrive/SharePoint 5 MiB fragments) would otherwise report
+// progress in chunk-sized jumps with multi-second stalls between
+// them at slow speeds. Absolute, so a retried chunk re-reporting
+// the same range never double-counts; callers take the max.
+type SentProgressFunc func(done int64)
+
+// WithSentProgress carries a SentProgressFunc into Upload /
+// UploadResumable. Drivers that report it implement
+// SentProgressReporter so the caller knows not to also count
+// source reads (that would double-count).
+func WithSentProgress(ctx context.Context, fn SentProgressFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sentProgressKey{}, fn)
+}
+
+// ReportSentProgress calls the SentProgressFunc WithSentProgress
+// set, if any. Safe to call from the HTTP transport goroutine
+// reading the request body; the callback must be goroutine-safe.
+func ReportSentProgress(ctx context.Context, done int64) {
+	if fn, ok := ctx.Value(sentProgressKey{}).(SentProgressFunc); ok && fn != nil {
+		fn(done)
+	}
+}
+
+// SentProgressReporter is implemented by drivers that report
+// network-sent bytes via ReportSentProgress during Upload.
+type SentProgressReporter interface {
+	ReportsSentProgress() bool
+}
+
+// sentProgressReader wraps a request body and reports
+// base+bytes-read as the transport consumes it — bytes read by
+// the transport are bytes on the wire (modulo socket buffers).
+type sentProgressReader struct {
+	r    io.Reader
+	base int64
+	read int64
+	fn   SentProgressFunc
+}
+
+// NewSentProgressReader wraps r (a chunk body starting at file
+// offset base) so consumption reports sent progress. Without a
+// callback in ctx it returns r unchanged.
+func NewSentProgressReader(ctx context.Context, r io.Reader, base int64) io.Reader {
+	fn, ok := ctx.Value(sentProgressKey{}).(SentProgressFunc)
+	if !ok || fn == nil {
+		return r
+	}
+	return &sentProgressReader{r: r, base: base, fn: fn}
+}
+
+func (s *sentProgressReader) Read(b []byte) (int, error) {
+	n, err := s.r.Read(b)
+	if n > 0 {
+		s.read += int64(n)
+		s.fn(s.base + s.read)
+	}
+	return n, err
+}
+
 // ErrNotImplemented is returned by placeholder drivers (e.g. Dropbox in
 // V0.1) and by optional capabilities a driver does not support.
 var ErrNotImplemented = errors.New("storage: not implemented")

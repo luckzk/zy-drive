@@ -168,6 +168,8 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
   )
 
   const running = transfers.filter((t) => t.status === 'running' || t.status === 'queued')
+  const activeCount = transfers.filter((t) => t.status === 'running').length
+  const queuedCount = transfers.filter((t) => t.status === 'queued').length
   const finished = transfers.filter((t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
   const failed = finished.filter((t) => t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
   // v0.53.0：胶囊与轻提示只认真正的失败——用户自己取消的
@@ -215,11 +217,15 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
       {open && (
         <div className={`dock-panel${panelClosing ? ' closing' : ''}`} role="dialog" aria-label="传输队列">
           <header>
-            <button className={tab === 'queue' ? 'tab active' : 'tab'} onClick={() => setTab('queue')}>
-              传输队列
+            <button
+              className={tab === 'queue' ? 'tab active' : 'tab'}
+              onClick={() => setTab('queue')}
+              title={queuedCount > 0 ? `进行中 ${activeCount} · 排队 ${queuedCount}` : undefined}
+            >
+              传输队列 · {running.length}
             </button>
             <button className={tab === 'recent' ? 'tab active' : 'tab'} onClick={() => setTab('recent')}>
-              已完成
+              已完成 · {finished.length}
             </button>
             <span style={{ flex: 1 }} />
             <button className="icon-btn" onClick={requestPanelClose} aria-label="收起">

@@ -1237,7 +1237,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .tab.active { color: var(--ink); border-bottom-color: var(--brand); }
 .transfer-row { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
 .progress { height: 6px; border-radius: 3px; background: var(--card); overflow: hidden; margin-top: 6px; }
-.progress > div { height: 100%; background: var(--brand); }
+.progress > div { height: 100%; background: var(--brand); transition: width 0.35s linear; }
 
 /* ---- 设置 / Agent 列表 ---- */
 .agent-row {

@@ -1277,6 +1277,12 @@ func checkContentRange(v string, offset, length int64) error {
 // without it — applyUploadModTime PATCHes those, and is a
 // no-op when the returned node already reads the source time
 // back (or no mtime was given).
+// ReportsSentProgress: chunk bodies are wrapped in a counting
+// reader, so progress tracks bytes on the wire, not bytes read
+// into the 5 MiB chunk buffer (which jumped then stalled for
+// seconds at slow speeds). Covers SharePoint too (same driver).
+func (p *Provider) ReportsSentProgress() bool { return true }
+
 func (p *Provider) Upload(ctx context.Context, ref string, r io.Reader, size int64) (domain.Node, error) {
 	node, err := p.upload(ctx, ref, r, size)
 	if err != nil {
@@ -1371,6 +1377,12 @@ func (p *Provider) simpleUpload(ctx context.Context, ref, parentID, name string,
 		return domain.Node{}, p.wrap("Upload", err)
 	}
 	req.Header.Set("Content-Type", mimeOf(name))
+	// newRequest buffered the body; re-wrap it so consumption
+	// reports sent progress (small files on slow links too).
+	req.Body = io.NopCloser(storage.NewSentProgressReader(ctx, bytes.NewReader(data), 0))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(storage.NewSentProgressReader(ctx, bytes.NewReader(data), 0)), nil
+	}
 	resp, err := p.client.Do(ctx, req)
 	if err != nil {
 		return domain.Node{}, p.wrap("Upload", err)
@@ -1810,7 +1822,7 @@ func (p *Provider) putChunk(ctx context.Context, uploadURL string, offset int64,
 		if total < 0 {
 			totalStr = strconv.FormatInt(offset+int64(len(chunk)), 10)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(chunk))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, storage.NewSentProgressReader(ctx, bytes.NewReader(chunk), offset))
 		if err != nil {
 			return driveItem{}, false, nil, p.wrap("Upload", err)
 		}
