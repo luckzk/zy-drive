@@ -779,6 +779,22 @@ func (s *DesktopService) ListSharePointDrives(ctx context.Context, accessToken, 
 	return s.app.ListSharePointDrives(ctx, accessToken, siteID)
 }
 
+// GetSharePointBinding returns the library a saved SharePoint
+// mount is bound to, so the re-auth wizard preselects the
+// original library instead of defaulting to the first one and
+// silently rebinding the mount.
+func (s *DesktopService) GetSharePointBinding(mountID string) (SharePointBinding, error) {
+	return s.app.GetSharePointBinding(mountID)
+}
+
+// RefreshSharePointToken redeems a pasted refresh token for an
+// access token (organizations tenant, the wizard's chosen app
+// and proxy), so paste-a-refresh-token can list sites like the
+// authorization flow does.
+func (s *DesktopService) RefreshSharePointToken(ctx context.Context, clientID, clientSecret, refreshToken, proxyRef string) (OAuthTokens, error) {
+	return s.app.RefreshSharePointToken(ctx, clientID, clientSecret, refreshToken, proxyRef)
+}
+
 // BatchDownload enqueues a multi-select download (V0.9.0): files
 // and folders from one mount into a local directory, keeping folder
 // structure. Unreadable selections are skipped with a reason.

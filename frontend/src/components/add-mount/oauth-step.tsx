@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
 import type { CustomOAuthApp, ProxyEntry } from '../../mygo'
-import type { ProviderKind } from '../../lib/sharepoint'
+import { SHAREPOINT_PASTE_HINT, type ProviderKind } from '../../lib/sharepoint'
 import type { WizardStep } from './providers'
 import { IconCheck } from '../icons'
 import { OAuthCodeFlow } from './oauth'
@@ -231,6 +231,9 @@ export function OAuthStep({
                   generatePrimary
                 />
                 <ManualFallback accessToken={accessToken} refreshToken={refreshToken} code={code} setCode={setCode} oauthBusy={oauthBusy} authTest={authTest} showManual={showManual} setShowManual={setShowManual} waiting={waiting} exchangeCode={exchangeCode} runAuthTest={runAuthTest} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} />
+                {provider === 'sharepoint' && (
+                  <p className="muted" style={{ margin: '8px 0 0' }}>{SHAREPOINT_PASTE_HINT}</p>
+                )}
                 <p className="muted" style={{ margin: '8px 0 0' }}>
                   用的是 ZyDrive 官方共享应用（公开客户端，PKCE，不带 Secret）。共享应用有被限流或停用的风险（rclone
                   的共享客户端正在被逐步停用），想完全自己掌控就用“自己的应用”。

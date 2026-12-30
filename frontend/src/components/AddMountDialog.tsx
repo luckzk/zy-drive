@@ -75,14 +75,19 @@ import QRCode from 'qrcode'
 import { isMyGo } from 'mygo-runtime'
 import type { AddMountInput, CustomOAuthApp, Mount, ProxyEntry } from '../mygo'
 import {
-  pickDefaultDrive,
+  pickSharePointDrive,
   sharePointAutoMountName,
+  sharePointDriveSelectable,
   sharePointExtraOf,
   sharePointFetchErrorText,
+  sharePointRebindDecision,
+  sharePointTokenPlan,
   siteDisplayName,
   type AddMountInputWithExtra,
   type ProviderKind,
+  type SharePointBinding,
   type SharePointDrive,
+  type SharePointRebind,
   type SharePointSite,
 } from '../lib/sharepoint'
 import { api, friendlyError } from '../api/client'
@@ -420,6 +425,48 @@ export default function AddMountDialog({
   // 选库套用的名字建议（与 Drime autoNameRef 同规矩：只在
   // 名字框为空或还留着上次建议时覆盖，用户改过的不动）。
   const spAutoNameRef = useRef('')
+  // SharePoint 重新授权当前绑定（已存 drive_id / site_id）：
+  // 打开向导就读，选库步按它预选原库并标「当前绑定」，绝不
+  // 默认选列表第一个——多库站点一路下一步会静默换绑，名字
+  // 不变、同步/挂载/缓存全指向新库。读不到 = unknown：不
+  // 默认选、要求明确点选、保存前走换绑确认。首次添加 idle。
+  const isSharePointReauth = !!reauthMount && initialProvider === 'sharepoint'
+  const [spBinding, setSpBinding] = useState<SharePointBinding | null>(null)
+  const [spBindingState, setSpBindingState] = useState<'idle' | 'loading' | 'ready' | 'failed'>(
+    isSharePointReauth ? 'loading' : 'idle',
+  )
+  const spBindingGenRef = useRef(0)
+  const loadSpBinding = () => {
+    if (!reauthMount) return
+    const gen = ++spBindingGenRef.current
+    setSpBindingState('loading')
+    void api
+      .getSharePointBinding(reauthMount.id)
+      .then((binding) => {
+        if (spBindingGenRef.current !== gen) return
+        setSpBinding(binding)
+        setSpBindingState('ready')
+      })
+      .catch(() => {
+        if (spBindingGenRef.current !== gen) return
+        setSpBinding(null)
+        setSpBindingState('failed')
+      })
+  }
+  useEffect(() => {
+    if (isSharePointReauth) loadSpBinding()
+    return () => {
+      spBindingGenRef.current += 1
+    }
+    // 只在对话框打开时读一次；重试走选库步的「重新读取」。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  // 待确认的换绑（选的不是原库 / 绑定未知）：保存前弹窗，
+  // 确认才真保存，取消回选库步。与 Drime wsMoveConfirm 同款。
+  const [spRebindConfirm, setSpRebindConfirm] = useState<SharePointRebind | null>(null)
+  // 当前选库是不是用户亲手点的：绑定迟到（库列表先拉完）时
+  // 只补预选原库，绝不覆盖用户已经明确选的库。
+  const spDriveExplicitRef = useRef(false)
   // Drime workspace picker (V0.9.0): workspaces for the pasted
   // token, fetched from GET /me/workspaces — pick from the list,
   // never type a number. Single workspace auto-selects.
@@ -1152,12 +1199,16 @@ export default function AddMountDialog({
       setAuthTestMsg(reauthBlock)
       return
     }
-    const at = (overrideTokens?.accessToken ?? accessToken).trim()
-    const rt = (overrideTokens?.refreshToken ?? refreshToken).trim()
+    let at = (overrideTokens?.accessToken ?? accessToken).trim()
+    let rt = (overrideTokens?.refreshToken ?? refreshToken).trim()
     if (!at && !rt) {
       setAuthTest('failed')
       setTestedCredKey(null)
-      setAuthTestMsg('还没有 Token：请先完成授权，或在下面“手动粘贴”里粘贴 Access Token 后点“测试连接”。')
+      setAuthTestMsg(
+        provider === 'sharepoint'
+          ? '还没有 Token：请先完成授权，或在下面“手动粘贴”里粘贴 Access Token / Refresh Token 后点“测试连接”。'
+          : '还没有 Token：请先完成授权，或在下面“手动粘贴”里粘贴 Access Token 后点“测试连接”。',
+      )
       return
     }
     setAuthTest('testing')
@@ -1167,7 +1218,20 @@ export default function AddMountDialog({
         // 还没选站点 / 文档库，没有根目录可探：拉一次关注
         // 站点就是连接测试——Token 有效、Sites 权限拿到才
         // 拉得动。结果直接留给第 3 步用，不重复拉。
-        if (!at) throw new Error('只有 Refresh Token 还不够选站点：请走授权流程拿到 Access Token，或粘贴 Access Token。')
+        if (sharePointTokenPlan(at, rt) === 'refresh') {
+          // 只粘贴了 Refresh Token：先用当前选的应用（官方
+          // 一键 / 自己的，buildInput 的 clientId 解析与保存
+          // 时一致）和选的代理换 Access Token，再拉站点。
+          // 以前这里直接报错，表单文案却说可粘贴，是条死路。
+          // 换出的新 Token 回填表单，轮换的 Refresh Token
+          // 一并更新，保存存的就是这一对。
+          const input = buildInput()
+          const tokens = await api.refreshSharePointToken(input.clientId ?? '', input.clientSecret ?? '', rt, proxyRef)
+          at = tokens.accessToken
+          if (tokens.refreshToken) rt = tokens.refreshToken
+          setAccessToken(at)
+          setRefreshToken(rt)
+        }
         const result = await api.listSharePointSites(at, '')
         spTokenRef.current = at
         setSpSites(result.sites ?? [])
@@ -1193,7 +1257,12 @@ export default function AddMountDialog({
       setAuthTest('failed')
       setTestedCredKey(null)
       if (provider === 'sharepoint') {
-        const text = sharePointFetchErrorText('sites', friendlyError(e))
+        // Refresh Token 兑换失败的文案本身已完整（后端人话），
+        // 不再套「站点列表没拉到」的前缀误导定位。
+        const friendly = friendlyError(e)
+        const text = /Refresh Token|Client ID|Client Secret|哪个应用换 Token/.test(friendly)
+          ? friendly
+          : sharePointFetchErrorText('sites', friendly)
         setAuthTestMsg(text)
         onToast?.(text, 'error')
       } else {
@@ -1314,14 +1383,16 @@ export default function AddMountDialog({
       setSpDrives(null)
       setSpDrivesError(null)
       setSpDrive(null)
+      spDriveExplicitRef.current = false
       spDrivesForRef.current = ''
     }
     setSpSite(site)
   }
 
   // SharePoint 第 4 步：拉选中站点的文档库。alreadyAdded
-  // 的库卡片置灰；默认选第一个可选的（重新授权时已添加
-  // 的也算可选，这个盘自己就在里面）。
+  // 的库卡片置灰。首次添加默认选第一个可选的；重新授权
+  // 按已存 drive_id 预选原库，原库不在列表 / 绑定未知时
+  // 不默认选（pickSharePointDrive），等用户明确点选。
   const fetchSpDrives = async () => {
     const token = accessToken.trim()
     if (!spSite) return
@@ -1339,10 +1410,18 @@ export default function AddMountDialog({
       const list = result.drives ?? []
       spDrivesForRef.current = site.id
       setSpDrives(list)
-      const pickedId = pickDefaultDrive(list, spDrive?.id ?? '', !!reauthMount)
+      const pickedId = pickSharePointDrive(list, {
+        reauth: !!reauthMount,
+        currentId: spDrive?.id ?? '',
+        binding: spBinding,
+        bindingKnown: spBindingState === 'ready',
+      })
       const picked = list.find((d) => d.id === pickedId) ?? null
       if (picked) selectSpDrive(picked, site)
-      else setSpDrive(null)
+      else {
+        setSpDrive(null)
+        spDriveExplicitRef.current = false
+      }
     } catch (e) {
       if (!spGuardRef.current.isCurrent(mine)) return
       const text = sharePointFetchErrorText('drives', friendlyError(e), siteDisplayName(site))
@@ -1353,7 +1432,8 @@ export default function AddMountDialog({
     }
   }
 
-  const selectSpDrive = (drive: SharePointDrive, site: SharePointSite | null = spSite) => {
+  const selectSpDrive = (drive: SharePointDrive, site: SharePointSite | null = spSite, explicit = false) => {
+    if (explicit) spDriveExplicitRef.current = true
     setSpDrive(drive)
     if (!site) return
     const suggestion = sharePointAutoMountName(site, drive)
@@ -1363,10 +1443,55 @@ export default function AddMountDialog({
     }
   }
 
+  // 绑定迟到（库列表先拉完、绑定后读到）：用户还没亲手选
+  // 库时补预选原库；已经明确选了别的绝不覆盖。原库不在
+  // 列表时清掉非亲手的选择（不留一个看似默认的错库）。
+  useEffect(() => {
+    if (!isSharePointReauth || spBindingState !== 'ready' || !spDrives || !spSite) return
+    if (spDriveExplicitRef.current) {
+      // 绑定读到后发现亲手选的是另一个网盘的库（卡片已变
+      // 不可选）：清掉选择要求重选，不留一个保存必被拦的
+      // 已选状态。
+      if (
+        spDrive &&
+        !sharePointDriveSelectable(spDrive, { reauth: true, binding: spBinding, bindingKnown: true })
+      ) {
+        setSpDrive(null)
+        spDriveExplicitRef.current = false
+      }
+      return
+    }
+    const pickedId = pickSharePointDrive(spDrives, {
+      reauth: true,
+      currentId: '',
+      binding: spBinding,
+      bindingKnown: true,
+    })
+    const picked = spDrives.find((d) => d.id === pickedId) ?? null
+    if (picked) {
+      if (spDrive?.id !== picked.id) selectSpDrive(picked, spSite)
+    } else if (spDrive) {
+      setSpDrive(null)
+    }
+    // selectSpDrive 每渲染重建，靠上面的条件防重复套用。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSharePointReauth, spBindingState, spBinding, spDrives, spSite])
+
+  // 当前选法保存是否需要换绑确认（命名步行内预告 + 保存
+  // 前弹窗共用同一判定）。
+  const spRebind = sharePointRebindDecision({
+    reauth: !!reauthMount,
+    binding: spBinding,
+    bindingKnown: spBindingState === 'ready',
+    site: spSite,
+    drive: spDrive,
+  })
+
   // SharePoint 第 5 步保存：不带 skipProbe——第 2 步只测了
   // 站点列表，文档库根目录还没探过；后端探通才落盘，测
-  // 不通留在本步报错重试，不留坏盘。
-  const saveSharePointMount = async () => {
+  // 不通留在本步报错重试，不留坏盘。重新授权选的不是原
+  // 库（或绑定未知）先弹窗确认换绑，确认才真保存。
+  const saveSharePointMount = async (confirmedRebind = false) => {
     if (reauthBlock) {
       setError(reauthBlock)
       return
@@ -1377,6 +1502,10 @@ export default function AddMountDialog({
     }
     if (!displayName.trim()) {
       setError('请给网盘起个名字。')
+      return
+    }
+    if (spRebind && !confirmedRebind) {
+      setSpRebindConfirm(spRebind)
       return
     }
     setError(null)
@@ -1402,6 +1531,7 @@ export default function AddMountDialog({
     if (step === 3 && spTokenRef.current !== accessToken.trim()) {
       setSpSite(null)
       setSpDrive(null)
+      spDriveExplicitRef.current = false
       setSpDrives(null)
       spDrivesForRef.current = ''
       void fetchSpSites('')
@@ -1840,13 +1970,13 @@ export default function AddMountDialog({
         <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={requestClose} testAndSave={testAndSave} configPending={configPending} />
         )}
         {step === 3 && isSharePoint && (
-        <SharePointSiteStep setStep={setStep} sites={spSites} sitesLoading={spSitesLoading} sitesError={spSitesError} siteSearch={spSiteSearch} setSiteSearch={setSpSiteSearch} sitesQuery={spSitesQuery} selectedSite={spSite} selectSite={selectSpSite} fetchSites={fetchSpSites} requestClose={requestClose} />
+        <SharePointSiteStep setStep={setStep} sites={spSites} sitesLoading={spSitesLoading} sitesError={spSitesError} siteSearch={spSiteSearch} setSiteSearch={setSpSiteSearch} sitesQuery={spSitesQuery} selectedSite={spSite} selectSite={selectSpSite} fetchSites={fetchSpSites} requestClose={requestClose} binding={spBinding} bindingKnown={spBindingState === 'ready'} />
         )}
         {step === 4 && isSharePoint && spSite && (
-        <SharePointDriveStep setStep={setStep} site={spSite} drives={spDrives} drivesLoading={spDrivesLoading} drivesError={spDrivesError} selectedDrive={spDrive} selectDrive={(d) => selectSpDrive(d)} fetchDrives={fetchSpDrives} reauth={!!reauthMount} requestClose={requestClose} />
+        <SharePointDriveStep setStep={setStep} site={spSite} drives={spDrives} drivesLoading={spDrivesLoading} drivesError={spDrivesError} selectedDrive={spDrive} selectDrive={(d) => selectSpDrive(d, spSite, true)} fetchDrives={fetchSpDrives} reauth={!!reauthMount} requestClose={requestClose} binding={spBinding} bindingState={spBindingState} retryBinding={loadSpBinding} />
         )}
         {step === 5 && isSharePoint && spSite && spDrive && (
-        <SharePointNameStep setStep={setStep} site={spSite} drive={spDrive} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} saving={spSaving} error={error} save={saveSharePointMount} requestClose={requestClose} />
+        <SharePointNameStep setStep={setStep} site={spSite} drive={spDrive} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} saving={spSaving} error={error} save={() => saveSharePointMount()} requestClose={requestClose} rebind={spRebind} />
         )}
 
       </div>
@@ -1870,6 +2000,48 @@ export default function AddMountDialog({
                 }}
               >
                 确认挪移并保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {spRebindConfirm && (
+        <div
+          className="dialog-backdrop"
+          onClick={(e) => {
+            e.stopPropagation()
+            setSpRebindConfirm(null)
+            setStep(4)
+          }}
+        >
+          <div className="dialog" role="alertdialog" aria-label="确认换绑文档库" onClick={(e) => e.stopPropagation()}>
+            <h1>{spRebindConfirm.unknownBinding ? '确认绑定这个文档库？' : '换绑到另一个文档库？'}</h1>
+            <p style={{ margin: '0 0 12px' }}>
+              {spRebindConfirm.unknownBinding
+                ? `没读到这个网盘现在绑定的文档库，没法确认你选的是不是原来那个。按现在的选法保存，这个网盘会绑定到${spRebindConfirm.toLabel}。`
+                : `这个网盘现在绑定${spRebindConfirm.fromLabel}，按现在的选法保存会换绑到${spRebindConfirm.toLabel}。`}
+              网盘名字不变，但它看到的文件、同步任务、Finder 挂载和本地缓存都会指向新文档库；旧库里的文件不会被删，只是这个网盘不再指向它。
+            </p>
+            <div className="dialog-actions">
+              <button
+                className="btn"
+                disabled={spSaving}
+                onClick={() => {
+                  setSpRebindConfirm(null)
+                  setStep(4)
+                }}
+              >
+                取消，回选文档库
+              </button>
+              <button
+                className="btn-primary"
+                disabled={spSaving}
+                onClick={() => {
+                  setSpRebindConfirm(null)
+                  void saveSharePointMount(true)
+                }}
+              >
+                {spRebindConfirm.unknownBinding ? '确认并保存' : '确认换绑并保存'}
               </button>
             </div>
           </div>

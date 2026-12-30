@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import type { Dispatch, SetStateAction } from 'react'
 import type { CustomOAuthApp, ProxyEntry } from '../../mygo'
-import type { ProviderKind } from '../../lib/sharepoint'
+import { SHAREPOINT_PASTE_HINT, type ProviderKind } from '../../lib/sharepoint'
 import type { WizardStep } from './providers'
 import { OAUTH_HELP, OAUTH_JUMPBACK_NOTE, OAuthCodeFlow, OwnAppSecretField } from './oauth'
 import ZySelect from '../ZySelect'
@@ -439,9 +439,7 @@ export function SelfBuiltForm({
             onRetryExchange={() => void exchangeCode()}
           />
           <ManualFallback accessToken={accessToken} refreshToken={refreshToken} code={code} setCode={setCode} oauthBusy={oauthBusy} authTest={authTest} showManual={showManual} setShowManual={setShowManual} waiting={waiting} exchangeCode={exchangeCode} runAuthTest={runAuthTest} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} />
-          <p className="muted">
-            直接粘贴也可以：Refresh Token 可在 Microsoft 的 OAuth 授权流程里拿到（权限须含 Sites.ReadWrite.All 与 offline_access）；只有 Access Token 的话过期后需重新授权。
-          </p>
+          <p className="muted">{SHAREPOINT_PASTE_HINT}</p>
         </>
       )}
 

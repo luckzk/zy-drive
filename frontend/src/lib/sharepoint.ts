@@ -16,6 +16,12 @@
 //     search 空 = 我关注的站点，非空 = 按名字搜索。
 //   ListSharePointDrives(accessToken, siteId)
 //     → { drives: [{ id, name, driveType, webUrl, alreadyAdded }] }
+//   GetSharePointBinding(mountId)
+//     → { driveId, siteId, siteName, driveName }（重新授权预选
+//       原库 / 换绑确认用，Mount 上不带这些字段）
+//   RefreshSharePointToken(clientId, clientSecret, refreshToken,
+//     proxyRef) → { accessToken, refreshToken }（只粘贴
+//       Refresh Token 时先换 Access Token 再拉站点）
 //   建挂载走 AddMount，provider "sharepoint"，extra 带
 //   { drive_id, site_id, site_name, drive_name }。
 import type { AddMountInput, ProviderKind as GeneratedProviderKind } from '../mygo'
@@ -117,25 +123,157 @@ export function sharePointAutoMountName(site: SharePointSite, drive: SharePointD
   return `${siteDisplayName(site)} · ${driveDisplayName(drive)}`
 }
 
-// pickDefaultDrive decides the selection after a drive-list
-// fetch: keep the current id when it is still in the list and
-// selectable; otherwise the first selectable drive. Already-
-// added drives are never auto-picked in add mode (allowAdded
-// false); in re-auth mode they are selectable (the mount's own
-// drive is in that set and re-auth must be able to pick it
-// back), so they count as selectable there. Returns "" when
-// nothing is selectable.
-export function pickDefaultDrive(
+// SharePointBinding is the library a saved SharePoint mount is
+// bound to right now (from the stored non-secret config via
+// GetSharePointBinding): ids for matching, names for wording.
+// Empty driveId = the stored config carries no binding (legacy
+// row / unreadable), which the wizard treats as "unknown", never
+// as "no binding, pick anything".
+export interface SharePointBinding {
+  driveId: string
+  siteId: string
+  siteName: string
+  driveName: string
+}
+
+// pickSharePointDrive decides the selection after a drive-list
+// fetch. Returns "" when nothing may be auto-picked.
+//
+// Add mode: keep a still-selectable current pick, otherwise the
+// first selectable drive (already-added drives are never
+// auto-picked and stay disabled).
+//
+// Re-auth mode is the dangerous one: the mount already binds a
+// library, and defaulting to the first drive in the list would
+// silently rebind the mount (same name, sync / Finder mount /
+// cache all pointing at the new library) when the user just
+// clicks through. So re-auth NEVER defaults to the first drive:
+// it preselects the bound library when it is in the list, keeps
+// an explicit current pick, and otherwise selects nothing — the
+// user must click a library themselves. When the binding is
+// known, other already-added libraries (another mount's) are not
+// selectable at all; when it is unknown (binding not loaded /
+// load failed / empty), already-added drives stay selectable
+// because one of them may be this mount's own, and saving then
+// goes through the rebind confirmation (sharePointRebindDecision).
+export function pickSharePointDrive(
   list: SharePointDrive[],
-  currentId: string,
-  allowAdded: boolean,
+  opts: {
+    reauth: boolean
+    currentId: string
+    binding: SharePointBinding | null
+    bindingKnown: boolean
+  },
 ): string {
-  const selectable = (d: SharePointDrive) => allowAdded || !d.alreadyAdded
-  const current = list.find((d) => d.id === currentId.trim())
+  const boundId = opts.bindingKnown ? (opts.binding?.driveId ?? '').trim() : ''
+  const selectable = (d: SharePointDrive) => {
+    if (!d.alreadyAdded) return true
+    if (!opts.reauth) return false
+    // Re-auth: an already-added drive is selectable only when it
+    // is (or may be, binding unknown) this mount's own library.
+    return boundId === '' || d.id === boundId
+  }
+  const current = list.find((d) => d.id === opts.currentId.trim())
   if (current && selectable(current)) return current.id
+  if (opts.reauth) {
+    if (boundId === '') return ''
+    const bound = list.find((d) => d.id === boundId)
+    return bound && selectable(bound) ? bound.id : ''
+  }
   const first = list.find(selectable)
   return first ? first.id : ''
 }
+
+// sharePointDriveSelectable mirrors pickSharePointDrive's
+// selectability for the card rendering (disabled state): in
+// re-auth with a known binding, another mount's library is
+// disabled instead of selectable-then-rejected-at-save.
+export function sharePointDriveSelectable(
+  drive: SharePointDrive,
+  opts: { reauth: boolean; binding: SharePointBinding | null; bindingKnown: boolean },
+): boolean {
+  if (!drive.alreadyAdded) return true
+  if (!opts.reauth) return false
+  const boundId = opts.bindingKnown ? (opts.binding?.driveId ?? '').trim() : ''
+  return boundId === '' || drive.id === boundId
+}
+
+// sharePointBoundMissing: re-auth, binding known, and the bound
+// library is not in this site's list (deleted, no permission, or
+// the user picked a different site). The wizard says so inline
+// and selects nothing by default.
+export function sharePointBoundMissing(
+  list: SharePointDrive[] | null,
+  binding: SharePointBinding | null,
+  bindingKnown: boolean,
+): boolean {
+  const boundId = bindingKnown ? (binding?.driveId ?? '').trim() : ''
+  if (boundId === '' || !list) return false
+  return !list.some((d) => d.id === boundId)
+}
+
+// sharePointBindingLabel names the bound library for humans:
+// 站点「项目站」的文档库「文档」. Falls back per part, never to
+// an internal id.
+export function sharePointBindingLabel(binding: SharePointBinding | null): string {
+  const site = (binding?.siteName ?? '').trim()
+  const drive = (binding?.driveName ?? '').trim()
+  if (site && drive) return `站点「${site}」的文档库「${drive}」`
+  if (drive) return `文档库「${drive}」`
+  if (site) return `站点「${site}」的文档库`
+  return '原来的文档库'
+}
+
+// SharePointRebind is a pending re-auth save that would move the
+// mount to a different library (or cannot prove it would not):
+// the wizard must confirm it explicitly before saving.
+export interface SharePointRebind {
+  // True when the current binding could not be read, so the
+  // wizard cannot tell whether the pick is the original library.
+  unknownBinding: boolean
+  fromLabel: string
+  toLabel: string
+}
+
+// sharePointRebindDecision decides whether saving this pick in
+// re-auth needs the explicit rebind confirmation. Picking the
+// bound library back is the common path and never prompts;
+// picking anything else — or any pick while the binding is
+// unknown — does. Add mode never prompts.
+export function sharePointRebindDecision(opts: {
+  reauth: boolean
+  binding: SharePointBinding | null
+  bindingKnown: boolean
+  site: SharePointSite | null
+  drive: SharePointDrive | null
+}): SharePointRebind | null {
+  if (!opts.reauth || !opts.site || !opts.drive) return null
+  const toLabel = `站点「${siteDisplayName(opts.site)}」的文档库「${driveDisplayName(opts.drive)}」`
+  const boundId = opts.bindingKnown ? (opts.binding?.driveId ?? '').trim() : ''
+  if (boundId === '') {
+    return { unknownBinding: true, fromLabel: sharePointBindingLabel(opts.binding), toLabel }
+  }
+  if (opts.drive.id === boundId) return null
+  return { unknownBinding: false, fromLabel: sharePointBindingLabel(opts.binding), toLabel }
+}
+
+// sharePointTokenPlan decides how the wizard's connection test
+// gets an access token to list sites with: a pasted access token
+// is used as-is; a lone pasted refresh token is first redeemed
+// (RefreshSharePointToken with the currently chosen app) — that
+// path used to be a dead end the form copy promised worked.
+export function sharePointTokenPlan(accessToken: string, refreshToken: string): 'access' | 'refresh' | 'none' {
+  if (accessToken.trim()) return 'access'
+  if (refreshToken.trim()) return 'refresh'
+  return 'none'
+}
+
+// SHAREPOINT_PASTE_HINT is the paste-fallback wording under the
+// SharePoint form. It must stay true: a lone refresh token works
+// (redeemed with the chosen app at test time), but only when the
+// refresh token was issued by that same app.
+export const SHAREPOINT_PASTE_HINT =
+  '直接粘贴也可以：只粘贴 Refresh Token 也行，点“测试连接”会先用当前选的应用（官方一键应用，或你上面填的 Client ID）换出 Access Token 再拉站点——Refresh Token 必须是这个应用发出的，换了应用换不出来。只粘贴 Access Token 的话过期后需重新授权。'
 
 // sharePointExtraOf builds the extra payload from the wizard's
 // picks. Returns undefined until both a site and a drive are

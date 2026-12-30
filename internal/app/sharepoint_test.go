@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -235,5 +236,110 @@ func TestSharePointAddMountDuplicateAndAlreadyAdded(t *testing.T) {
 		if !d.AlreadyAdded {
 			t.Errorf("drive %s alreadyAdded = false, want true", d.ID)
 		}
+	}
+}
+
+// The re-auth wizard reads the stored binding to preselect the
+// original library instead of defaulting to the first drive in
+// the list (silent rebind). Unknown mounts error in plain
+// language; the wizard then treats the binding as unknown.
+func TestGetSharePointBinding(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	m, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "项目文档",
+		Provider:    domain.ProviderSharePoint,
+		AccessToken: "tok-1",
+		Extra:       map[string]string{"drive_id": "lib1", "site_id": "site1", "site_name": "项目站", "drive_name": "Documents"},
+		SkipProbe:   true,
+	})
+	if err != nil {
+		t.Fatalf("AddMountWithCredentials: %v", err)
+	}
+	b, err := a.GetSharePointBinding(m.ID)
+	if err != nil {
+		t.Fatalf("GetSharePointBinding: %v", err)
+	}
+	want := SharePointBinding{DriveID: "lib1", SiteID: "site1", SiteName: "项目站", DriveName: "Documents"}
+	if b != want {
+		t.Errorf("binding = %+v, want %+v", b, want)
+	}
+	if _, err := a.GetSharePointBinding("no-such-mount"); err == nil ||
+		!strings.Contains(err.Error(), "没读到") {
+		t.Errorf("unknown mount err = %v, want plain-language 没读到", err)
+	}
+}
+
+// Pasting only a refresh token must work: the wizard redeems it
+// with the chosen app at the organizations token endpoint, then
+// lists sites with the access token. The rotated refresh token
+// comes back so the save stores the fresh pair.
+func TestRefreshSharePointToken(t *testing.T) {
+	var gotForm url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("ParseForm: %v", err)
+		}
+		gotForm = r.Form
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "at-new", "refresh_token": "rt-rotated", "expires_in": 3600,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	old := sharePointRefreshTokenURL
+	sharePointRefreshTokenURL = srv.URL
+	t.Cleanup(func() { sharePointRefreshTokenURL = old })
+
+	a := newTestApp(t)
+	toks, err := a.RefreshSharePointToken(context.Background(), "client-1", "", "rt-pasted", "")
+	if err != nil {
+		t.Fatalf("RefreshSharePointToken: %v", err)
+	}
+	if toks.AccessToken != "at-new" || toks.RefreshToken != "rt-rotated" {
+		t.Errorf("tokens = %+v, want at-new / rt-rotated", toks)
+	}
+	if gotForm.Get("grant_type") != "refresh_token" || gotForm.Get("refresh_token") != "rt-pasted" ||
+		gotForm.Get("client_id") != "client-1" {
+		t.Errorf("token form = %v, want refresh_token grant for client-1", gotForm)
+	}
+	if _, ok := gotForm["client_secret"]; ok {
+		t.Errorf("public client must not send client_secret, form = %v", gotForm)
+	}
+}
+
+func TestRefreshSharePointTokenHumanErrors(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	if _, err := a.RefreshSharePointToken(ctx, "client-1", "", "  ", ""); err == nil ||
+		!strings.Contains(err.Error(), "Refresh Token") {
+		t.Errorf("empty refresh token err = %v, want plain-language Refresh Token", err)
+	}
+	if _, err := a.RefreshSharePointToken(ctx, "", "", "rt-pasted", ""); err == nil ||
+		!strings.Contains(err.Error(), "哪个应用") {
+		t.Errorf("empty client id err = %v, want plain-language 哪个应用", err)
+	}
+
+	// invalid_grant (expired/revoked token, or issued by another
+	// app): the wording names both causes, never the raw code.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": "invalid_grant", "error_description": "raw english detail",
+		})
+	}))
+	t.Cleanup(srv.Close)
+	old := sharePointRefreshTokenURL
+	sharePointRefreshTokenURL = srv.URL
+	t.Cleanup(func() { sharePointRefreshTokenURL = old })
+
+	_, err := a.RefreshSharePointToken(ctx, "client-1", "", "rt-dead", "")
+	if err == nil {
+		t.Fatal("invalid_grant must error")
+	}
+	if !strings.Contains(err.Error(), "不是当前选的应用发出的") ||
+		strings.Contains(err.Error(), "invalid_grant") || strings.Contains(err.Error(), "raw english") {
+		t.Errorf("invalid_grant err = %q, want human wording without raw provider text", err)
 	}
 }

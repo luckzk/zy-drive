@@ -69,6 +69,63 @@ type PresignedLink struct {
 	ExpiresAt string `json:"expiresAt,omitempty"` // RFC3339
 }
 
+// anonymousSharePolicyWording recognises a createLink refusal
+// that is (almost certainly) the organisation's sharing
+// policy, not a broken file: Share / image-host mint only
+// anonymous ("Anyone with the link") links, and on
+// SharePoint / work-school drives both the tenant and the
+// site must allow Anyone links or Graph refuses. The raw
+// Graph error stays in the log; the UI gets the likely
+// cause and the way out. SharePoint mounts get the policy
+// wording on any 403-class refusal (a document library is
+// always an organisation tenant, and a bare "没有权限，请
+// 检查授权范围" sends the user to re-authorise pointlessly);
+// a OneDrive mount only on explicit anonymous/sharing
+// signals, so a personal account's ordinary permission
+// failure keeps humanCloudError's wording. what is the
+// action phrase ("创建分享链接" / "生成图床直链").
+func anonymousSharePolicyWording(what string, kind domain.ProviderKind, err error) (string, bool) {
+	low := strings.ToLower(err.Error())
+	explicit := strings.Contains(low, "anonymous") ||
+		strings.Contains(low, "sharingdisabled") ||
+		strings.Contains(low, "sharing disabled") ||
+		strings.Contains(low, "external sharing")
+	forbidden := containsHTTPCode(err.Error(), "403") ||
+		strings.Contains(low, "accessdenied") ||
+		strings.Contains(low, "access denied") ||
+		strings.Contains(low, "notallowed") ||
+		strings.Contains(low, "not allowed")
+	switch {
+	case kind == domain.ProviderSharePoint && (explicit || forbidden):
+		return what + "失败：大概率是组织或站点策略不允许「任何人」匿名链接（ZyDrive 的分享只创建匿名链接）。请联系管理员在 SharePoint 管理中心把组织与这个站点的外部分享都开到 Anyone，或改在 SharePoint 网页端创建组织内链接", true
+	case kind == domain.ProviderOneDrive && explicit:
+		return what + "失败：这个账号不允许匿名分享（工作/学校账号常被管理员禁用外部分享），请联系管理员开启，或改在 OneDrive 网页端创建组织内链接", true
+	}
+	return "", false
+}
+
+// revokeSharePolicyWording is the revoke-side counterpart:
+// deleting a link permission can be refused because the
+// link was inherited from a parent folder/site (Graph only
+// deletes direct grants) or the account may not manage
+// sharing on the item. Same kind discipline as above.
+func revokeSharePolicyWording(kind domain.ProviderKind, err error) (string, bool) {
+	low := strings.ToLower(err.Error())
+	explicit := strings.Contains(low, "inherited") ||
+		strings.Contains(low, "notallowed") ||
+		strings.Contains(low, "not allowed")
+	forbidden := containsHTTPCode(err.Error(), "403") ||
+		strings.Contains(low, "accessdenied") ||
+		strings.Contains(low, "access denied")
+	switch {
+	case kind == domain.ProviderSharePoint && (explicit || forbidden):
+		return "撤销分享链接失败：大概率是这条链接从上级文件夹或站点继承而来、或你的账号没有管理这个文件分享的权限。请到 SharePoint 网页端这个文件的「管理访问」里删除链接，或联系站点管理员", true
+	case kind == domain.ProviderOneDrive && explicit:
+		return "撤销分享链接失败：大概率是这条链接从上级文件夹继承而来、或账号没有管理分享的权限。请到 OneDrive 网页端这个文件的「管理访问」里删除链接", true
+	}
+	return "", false
+}
+
 // ShareLink creates a public share link for one file. Only mounts
 // whose driver implements storage.Sharer offer this
 // (Caps.SupportsShare); anything else gets a plain-language
@@ -88,6 +145,9 @@ func (a *App) ShareLink(ctx context.Context, mountID, ref string) (ShareLink, er
 		log.Printf("share: ShareLink mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		if strings.Contains(err.Error(), "cannot share a folder") {
 			return ShareLink{}, fmt.Errorf("app: 创建分享链接失败：这个网盘只能分享文件，文件夹不能分享")
+		}
+		if wording, ok := anonymousSharePolicyWording("创建分享链接", providerKindOf(a, mountID), err); ok {
+			return ShareLink{}, fmt.Errorf("app: %s", wording)
 		}
 		return ShareLink{}, fmt.Errorf("app: %s", humanCloudError("创建分享链接", providerKindOf(a, mountID), err))
 	}
@@ -122,6 +182,9 @@ func (a *App) RevokeShare(ctx context.Context, mountID, ref string) error {
 	}
 	if err := r.RevokeShare(ctx, ref); err != nil {
 		log.Printf("share: RevokeShare mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
+		if wording, ok := revokeSharePolicyWording(providerKindOf(a, mountID), err); ok {
+			return fmt.Errorf("app: %s", wording)
+		}
 		return fmt.Errorf("app: %s", humanCloudError("撤销分享链接", providerKindOf(a, mountID), err))
 	}
 	// 图床 history rows for this file die with the share
@@ -252,6 +315,9 @@ func (a *App) ImageHostLink(ctx context.Context, mountID, ref string) (ImageHost
 		log.Printf("share: ImageHostLink mount=%s ref=%s: %v", mountID, logRef(mountID, ref), err)
 		if errors.Is(err, storage.ErrImageHostNeedsPublicDomain) {
 			return ImageHostLink{}, fmt.Errorf("app: 这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址（桶需开启公开访问，建议单独建一个桶放图床）")
+		}
+		if wording, ok := anonymousSharePolicyWording("生成图床直链", providerKindOf(a, mountID), err); ok {
+			return ImageHostLink{}, fmt.Errorf("app: %s。图床直链需要任何人可查看的链接，也可以换一个网盘做图床", wording)
 		}
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "anonymous") || strings.Contains(low, "sharingdisabled") ||

@@ -9,9 +9,9 @@
 // directly.
 import { DesktopService } from '../mygo'
 import { bind } from 'mygo-runtime'
-import type { AddMountInputWithExtra, ProviderKind as WidenedProviderKind, SharePointDriveList, SharePointSiteList } from '../lib/sharepoint'
+import type { AddMountInputWithExtra, ProviderKind as WidenedProviderKind, SharePointBinding, SharePointDriveList, SharePointSiteList } from '../lib/sharepoint'
 
-export type { AddMountInputWithExtra, SharePointDrive, SharePointDriveList, SharePointExtra, SharePointSite, SharePointSiteList } from '../lib/sharepoint'
+export type { AddMountInputWithExtra, SharePointBinding, SharePointDrive, SharePointDriveList, SharePointExtra, SharePointSite, SharePointSiteList } from '../lib/sharepoint'
 
 // SharePoint 站点 / 文档库列表：后端重生成 mygo.ts 之前走
 // mygo-runtime bind 直调（与生成代码同一机制，见
@@ -24,6 +24,23 @@ const listSharePointSitesBind = bind<[string, string], SharePointSiteList>(
 const listSharePointDrivesBind = bind<[string, string], SharePointDriveList>(
   'DesktopService.ListSharePointDrives',
   (accessToken: string, siteId: string) => [accessToken, siteId],
+)
+// 重新授权读当前绑定（预选原库 / 换绑确认）：Mount 上不带
+// drive_id / site_id，从已存配置读。
+const getSharePointBindingBind = bind<[string], SharePointBinding>(
+  'DesktopService.GetSharePointBinding',
+  (mountId: string) => [mountId],
+)
+// 只粘贴 Refresh Token 时先换 Access Token 再拉站点：用向导
+// 当前选的应用（官方一键 / 自己的）与选的代理。
+const refreshSharePointTokenBind = bind<[string, string, string, string], { accessToken: string; refreshToken?: string }>(
+  'DesktopService.RefreshSharePointToken',
+  (clientId: string, clientSecret: string, refreshToken: string, proxyRef: string) => [
+    clientId,
+    clientSecret,
+    refreshToken,
+    proxyRef,
+  ],
 )
 import { friendlyError, friendlyErrorOrNull, isMpvMissingError, isPlayerCrashExit } from '../lib/friendlyError'
 
@@ -350,6 +367,10 @@ export const api = {
     nonNullOne(await listSharePointSitesBind(accessToken, search)),
   listSharePointDrives: async (accessToken: string, siteId: string) =>
     nonNullOne(await listSharePointDrivesBind(accessToken, siteId)),
+  getSharePointBinding: async (mountId: string) =>
+    nonNullOne(await getSharePointBindingBind(mountId)),
+  refreshSharePointToken: async (clientId: string, clientSecret: string, refreshToken: string, proxyRef = '') =>
+    nonNullOne(await refreshSharePointTokenBind(clientId, clientSecret, refreshToken, proxyRef)),
   listS3Buckets: async (input: AddMountInput) => nonNull(await DesktopService.listS3Buckets(input)),
   batchDownload: (mountID: string, refs: string[], destDir: string) => DesktopService.batchDownload(mountID, refs, destDir),
   batchCopy: (srcMount: string, refs: string[], dstMount: string, dstRef: string) =>

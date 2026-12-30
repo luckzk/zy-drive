@@ -229,8 +229,9 @@ func uploadImageHost(ctx context.Context, mountID string, p storage.Provider, fo
 		}
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "anonymous") || strings.Contains(low, "sharingdisabled") ||
-			strings.Contains(low, "not allowed") || strings.Contains(low, "accessdenied") {
-			return ImageHostUploadResult{}, fmt.Errorf("app: 图片已上传，但生成直链失败：这个账号不允许匿名分享（工作/学校账号常被管理员禁用）")
+			strings.Contains(low, "not allowed") || strings.Contains(low, "accessdenied") ||
+			strings.Contains(low, "external sharing") {
+			return ImageHostUploadResult{}, fmt.Errorf("app: 图片已上传，但生成直链失败：大概率是组织或站点策略不允许「任何人」匿名链接（图床直链需要任何人可查看的链接）。请联系管理员开启外部分享，或在图床页换一个网盘")
 		}
 		return ImageHostUploadResult{}, fmt.Errorf("app: 图片已上传到 %s，但生成直链失败，请稍后在文件列表里右键重试", ref)
 	}

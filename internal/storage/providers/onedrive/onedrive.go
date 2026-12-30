@@ -428,23 +428,46 @@ func (t authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // Caps declares OneDrive / SharePoint capabilities, from the
-// Graph docs. The two kinds share the table: every surface
-// below is a driveItem/drive call that Graph serves the same
-// way on a document library (list/upload/download/rename/
-// move/delete/search/share/versions/thumbnails/delta), the
-// recycle bin is already drive-scoped, and the image-host
-// anyone-link branch is the work/school one SharePoint
-// shares use. fileSystemInfo modtime preservation is
-// declared for both; whether a document library honours it
-// the same way is unverified against a real tenant (the
-// PATCH/session item is identical, so it is kept on rather
-// than silently dropping sync's mtime comparisons).
+// Graph docs. The two kinds share most of the table: the
+// driveItem/drive calls below (list/upload/download/rename/
+// move/delete/search/share/versions/thumbnails/delta) are
+// served the same way on a document library, and the
+// image-host anyone-link branch is the work/school one
+// SharePoint shares use. Two honest exceptions:
+//
+//   - Trash: SharePoint reports SupportsTrashList=false.
+//     Graph v1.0 has no recycleBin relationship on a drive,
+//     and driveItem restore is documented as OneDrive
+//     Personal only (delegated work/school: not supported);
+//     a site's recycle bin is reachable only via the
+//     SharePoint REST API (/_api/web/recyclebin) or the
+//     beta site recycleBin, neither of which this driver
+//     speaks. permanentDelete exists for work/school, but
+//     without a list there is no ref to aim it at, so the
+//     whole trash surface stays off rather than half-on.
+//     Delete still lands in the site recycle bin
+//     (DeleteToTrash=true, 93 days, restorable on the web).
+//   - Share / image host stay on for SharePoint:
+//     createLink scope=anonymous is a documented
+//     document-library call, but whether it succeeds is
+//     tenant+site sharing policy (Anyone links may be
+//     disabled, or forced to expire), only knowable at
+//     runtime — the app layer words that refusal in plain
+//     language instead of the capability pretending the
+//     feature does not exist.
+//
+// fileSystemInfo modtime preservation is declared for both:
+// the facet is documented read/write on driveItems, but
+// whether a document library honours it the same way is
+// unverified against a real tenant (the PATCH/session item
+// is identical, so it is kept on rather than silently
+// dropping sync's mtime comparisons).
 // Absent on purpose: server-side copy (Graph has a copy action,
 // but it is async with a monitor URL, not the synchronous
 // semantics the transfer engine expects) and encryption / storage
 // class (not a OneDrive concept).
 func (p *Provider) Caps() domain.Caps {
-	return domain.Caps{
+	caps := domain.Caps{
 		CanMkdir: true, CanRename: true, CanDelete: true, DeleteToTrash: true,
 		SupportsServerSideCopy:   false,
 		SupportsVersions:         true,
@@ -469,6 +492,14 @@ func (p *Provider) Caps() domain.Caps {
 		IllegalChars:             `"/\:*?<>|`,
 		ReservedNames:            []string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"},
 	}
+	if p.kind == domain.ProviderSharePoint {
+		// See the Caps comment: no Graph v1.0 recycle-bin
+		// surface for a document library. The trash page
+		// hides this mount; the driver methods below also
+		// refuse plainly in case a stale UI still calls.
+		caps.SupportsTrashList = false
+	}
+	return caps
 }
 
 // --- wire types ---
@@ -2023,6 +2054,18 @@ func (p *Provider) getDriveID(ctx context.Context) (string, error) {
 // for the segment 'recycleBin'"), so retrying cannot help.
 // Other failures pass through unchanged. The raw Graph error
 // stays chained so the app log still carries it.
+// sharePointTrashUnsupported is the plain-language refusal
+// for every trash operation on a SharePoint mount (see the
+// Caps comment for why Graph cannot serve them). The
+// sentence carries the marker humanCloudError passes
+// through verbatim, and names the way out: the site
+// recycle bin on the SharePoint web UI. It is returned
+// before any Graph call — retrying the personal-only
+// endpoints against a document library cannot help.
+func (p *Provider) sharePointTrashUnsupported(action string) error {
+	return fmt.Errorf("sharepoint: 这个 SharePoint 文档库不支持在 ZyDrive 里%s，请到 SharePoint 网页端的站点回收站里恢复或永久删除（删除的文件在那里保留 93 天）", action)
+}
+
 func (p *Provider) trashUnsupported(action string, err error) error {
 	var ae *apiError
 	if errors.As(err, &ae) && ae.status == http.StatusBadRequest {
@@ -2047,6 +2090,9 @@ func (p *Provider) trashUnsupported(action string, err error) error {
 // recycle-bin items. OriginalPath is rebuilt from
 // parentReference.path ("/drive/root:/Photos" → "/Photos").
 func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
+	if p.kind == domain.ProviderSharePoint {
+		return nil, p.sharePointTrashUnsupported("查看回收站")
+	}
 	id, err := p.getDriveID(ctx)
 	if err != nil {
 		return nil, err
@@ -2095,8 +2141,12 @@ func (p *Provider) ListTrash(ctx context.Context) ([]storage.TrashItem, error) {
 // then decides). Note the Graph docs say restore is currently
 // only available for OneDrive Personal: a work/school account
 // answers this call with an error, which the app layer reports
-// in plain language.
+// in plain language. SharePoint never reaches the call at
+// all (guard above).
 func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
+	if p.kind == domain.ProviderSharePoint {
+		return false, p.sharePointTrashUnsupported("从回收站恢复文件")
+	}
 	toRoot := false
 	if it, err := p.getItem(ctx, "RestoreTrash", ref); err == nil && it.ParentReference != nil && it.ParentReference.ID != "" && it.ParentReference.ID != "root" {
 		if _, err := p.getItem(ctx, "RestoreTrash", it.ParentReference.ID); err != nil {
@@ -2127,6 +2177,9 @@ func (p *Provider) RestoreTrash(ctx context.Context, ref string) (bool, error) {
 // item — the difference is only which item the ID points at).
 // Irreversible; the app layer asks the user to confirm first.
 func (p *Provider) DeleteTrashForever(ctx context.Context, ref string) error {
+	if p.kind == domain.ProviderSharePoint {
+		return p.sharePointTrashUnsupported("永久删除回收站里的文件")
+	}
 	id, err := p.getDriveID(ctx)
 	if err != nil {
 		return err
@@ -2258,8 +2311,14 @@ func (p *Provider) DeltaPage(ctx context.Context, cursor string) ([]domain.Node,
 
 // Share implements storage.Sharer via createLink: a view-only
 // anyone link (no sign-in required), returning link.webUrl.
-// The link has no expiry unless one is set, so ExpiresAt stays
-// zero.
+// On SharePoint / work-school drives the tenant+site sharing
+// policy decides whether an anonymous link may exist at all
+// and whether it must expire; a refusal surfaces as the raw
+// Graph error here and the app layer words it (policy, way
+// out) in plain language. When the policy forces an expiry,
+// Graph reports expirationDateTime on the returned
+// permission — it is passed through so the UI never claims
+// a link is permanent when the tenant will kill it.
 func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, error) {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {
@@ -2269,6 +2328,7 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 		Link struct {
 			WebURL string `json:"webUrl"`
 		} `json:"link"`
+		ExpirationDateTime string `json:"expirationDateTime"`
 	}
 	u := p.drivePath() + "/items/" + url.PathEscape(id) + "/createLink"
 	if err := p.doJSON(ctx, "Share", http.MethodPost, u,
@@ -2278,7 +2338,11 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 	if out.Link.WebURL == "" {
 		return storage.ShareInfo{}, p.wrap("Share", fmt.Errorf("onedrive: share link created but no webUrl returned"))
 	}
-	return storage.ShareInfo{URL: out.Link.WebURL}, nil
+	info := storage.ShareInfo{URL: out.Link.WebURL}
+	if t, err := time.Parse(time.RFC3339, out.ExpirationDateTime); err == nil {
+		info.ExpiresAt = t
+	}
+	return info, nil
 }
 
 // ImageDirectLink implements storage.ImageHoster (v0.72.19
@@ -2299,7 +2363,12 @@ func (p *Provider) Share(ctx context.Context, ref string) (storage.ShareInfo, er
 //     resolves to nothing.
 //
 // Work/school tenants that forbid anonymous links fail inside
-// Share; the app layer turns that into plain language.
+// Share; the app layer turns that into plain language. The
+// download=1 rewrite is not a documented Graph surface, and
+// a tenant Anyone-link expiry policy can kill the direct
+// link later even when minting succeeded — both unverified
+// against a real SharePoint tenant, so the provider notes
+// say so instead of promising a permanent direct link.
 func (p *Provider) ImageDirectLink(ctx context.Context, ref string) (storage.ImageHostLinks, error) {
 	info, err := p.Share(ctx, ref)
 	if err != nil {
@@ -2337,6 +2406,14 @@ func directContentURL(shareURL string) string {
 // whose link carries no type/scope at all is deleted (Graph
 // versions that omit them cannot be told apart from a link
 // ZyDrive created).
+//
+// Inherited link permissions (granted on a parent folder or
+// the site) cannot be deleted from the item — Graph
+// documents delete-permission as direct grants only, and
+// OneDrive for Business / SharePoint do not even return
+// inheritedFrom to tell them apart. A refusal surfaces raw
+// here; the app layer points at SharePoint's own
+// "manage access" UI. Unverified against a real tenant.
 func (p *Provider) RevokeShare(ctx context.Context, ref string) error {
 	id, err := p.resolve(ctx, ref)
 	if err != nil {

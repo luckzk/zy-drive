@@ -15,6 +15,7 @@ import (
 
 	"github.com/luckzk/zy-drive/internal/domain"
 	"github.com/luckzk/zy-drive/internal/netproxy"
+	"github.com/luckzk/zy-drive/internal/storage/oauth"
 )
 
 // sharepoint.go — the SharePoint add-mount wizard's site /
@@ -65,6 +66,107 @@ type SharePointDrive struct {
 // SharePointDriveList is ListSharePointDrives' payload.
 type SharePointDriveList struct {
 	Drives []SharePointDrive `json:"drives"`
+}
+
+// SharePointBinding is the library a saved SharePoint mount is
+// bound to right now, read from its stored non-secret config.
+// The re-auth wizard needs it to preselect the original library
+// (and to confirm an explicit rebind): the Mount the frontend
+// holds carries only the display root label, no drive/site ids.
+// Empty DriveID means the stored config has no binding recorded;
+// the wizard treats that as unknown, never as pick-anything.
+type SharePointBinding struct {
+	DriveID   string `json:"driveId"`
+	SiteID    string `json:"siteId"`
+	SiteName  string `json:"siteName"`
+	DriveName string `json:"driveName"`
+}
+
+// GetSharePointBinding returns mountID's stored library binding.
+func (a *App) GetSharePointBinding(mountID string) (SharePointBinding, error) {
+	if a.DB == nil {
+		return SharePointBinding{}, fmt.Errorf("app: 没读到这个网盘现在绑定的文档库")
+	}
+	cfg, err := a.persistedConfig(strings.TrimSpace(mountID))
+	if err != nil {
+		return SharePointBinding{}, fmt.Errorf("app: 没读到这个网盘现在绑定的文档库，它可能已被移除")
+	}
+	return SharePointBinding{
+		DriveID:   strings.TrimSpace(cfg["drive_id"]),
+		SiteID:    strings.TrimSpace(cfg["site_id"]),
+		SiteName:  strings.TrimSpace(cfg["site_name"]),
+		DriveName: strings.TrimSpace(cfg["drive_name"]),
+	}, nil
+}
+
+// sharePointRefreshTokenURL is the organizations-tenant token
+// endpoint a pasted refresh token is redeemed at — the same
+// endpoint the driver refreshes at after save (never "common":
+// a work/school refresh token does not redeem there for Sites).
+// A var so tests can point it at a mock token endpoint.
+var sharePointRefreshTokenURL = oauthProviders[domain.ProviderSharePoint].tokenURL
+
+// RefreshSharePointToken redeems a pasted refresh token for an
+// access token so the wizard can list sites with it. Without
+// this the paste-a-refresh-token path the form advertises was a
+// dead end: the picker needs an access token, and only the
+// authorization-code flow ever produced one. The redemption is
+// the driver's own form refresher (same endpoint, same proxy
+// rule, rotated refresh token kept), so a token that redeems
+// here is exactly one the saved mount can keep refreshing.
+// clientID/clientSecret are the app the wizard currently has
+// chosen (builtin one-click or the user's own); a refresh token
+// issued by a different app will not redeem, and the error says
+// so instead of blaming the token alone.
+func (a *App) RefreshSharePointToken(ctx context.Context, clientID, clientSecret, refreshToken, proxyRef string) (OAuthTokens, error) {
+	rt := strings.TrimSpace(refreshToken)
+	if rt == "" {
+		return OAuthTokens{}, fmt.Errorf("app: 请先粘贴 Refresh Token，或走授权流程拿 Token")
+	}
+	cid := strings.TrimSpace(clientID)
+	if cid == "" {
+		return OAuthTokens{}, fmt.Errorf("app: 还不知道用哪个应用换 Token：请先选一键授权，或填应用程序（客户端）ID，再点“测试连接”")
+	}
+	proxyCfg := a.resolveMountProxyConfig(proxyRef)
+	refresher := oauth.FormRefresherWithProxy(sharePointRefreshTokenURL, cid, clientSecret, proxyCfg)
+	tok, err := refresher(ctx, rt)
+	if err != nil {
+		return OAuthTokens{}, humanSharePointRefreshError(err)
+	}
+	return OAuthTokens{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken}, nil
+}
+
+// humanSharePointRefreshError maps a refresh-token redemption
+// failure to plain language. The raw provider code stays in the
+// log; the user gets what to do next.
+func humanSharePointRefreshError(err error) error {
+	log.Printf("sharepoint: refresh token redemption failed: %v", err)
+	msg := err.Error()
+	if m := proxyKindRe.FindStringSubmatch(msg); m != nil {
+		switch kind, addr := m[1], m[2]; kind {
+		case "proxy-down":
+			if addr != "" {
+				return fmt.Errorf("app: 连不上本机代理（%s）：请检查代理软件是否在运行、端口是否正确，恢复后再点“测试连接”", addr)
+			}
+			return fmt.Errorf("app: 连不上本机代理：请检查代理软件是否在运行、端口是否正确，恢复后再点“测试连接”")
+		case "proxy-target":
+			return fmt.Errorf("app: 代理已连上，但通过代理连不上微软的 Token 接口：请检查代理节点或规则，之后再点“测试连接”")
+		case "direct":
+			return fmt.Errorf("app: 直连微软的 Token 接口被挡：请在设置 → 网络里打开代理（跟随系统代理，或手动填代理地址），保存后再点“测试连接”")
+		}
+	}
+	switch {
+	case strings.Contains(msg, "invalid_grant"):
+		return fmt.Errorf("app: 这个 Refresh Token 换不出 Access Token：它可能已过期或被撤销，或者不是当前选的应用发出的。请确认应用没选错（官方一键应用 / 自己的应用要和发这个 Token 的一致），或走上面的授权流程重新拿")
+	case strings.Contains(msg, "invalid_client"), strings.Contains(msg, "unauthorized_client"):
+		return fmt.Errorf("app: Client ID 不对（或这个应用被删了）：请检查一键授权用的官方应用，或改用“自己的应用”填对 Client ID 再试")
+	case strings.Contains(msg, "client_secret"):
+		return fmt.Errorf("app: 这个应用需要 Client Secret 才能换 Token：请改用“自己的应用”，勾上“这个应用需要 Client Secret”填好再点“测试连接”")
+	case strings.Contains(msg, "timeout"), strings.Contains(msg, "connection"), strings.Contains(msg, "network"), strings.Contains(msg, "no such host"):
+		return fmt.Errorf("app: 连不上微软的 Token 接口（网络问题）：请检查网络或代理设置（设置 → 网络）后再点“测试连接”")
+	default:
+		return fmt.Errorf("app: 用 Refresh Token 换 Access Token 失败：请确认 Token 没粘错、应用没选错，或走上面的授权流程重新拿")
+	}
 }
 
 // sharePointField reads one library-identity value from the

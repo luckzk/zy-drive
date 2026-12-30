@@ -10,9 +10,14 @@ import {
   driveDisplayName,
   driveTypeLabel,
   drivesEmptyText,
+  sharePointBindingLabel,
+  sharePointBoundMissing,
+  sharePointDriveSelectable,
   siteDisplayName,
   sitesEmptyText,
+  type SharePointBinding,
   type SharePointDrive,
+  type SharePointRebind,
   type SharePointSite,
 } from '../../lib/sharepoint'
 import { HelpTip } from './oauth'
@@ -84,6 +89,8 @@ export function SharePointSiteStep({
   selectSite,
   fetchSites,
   requestClose,
+  binding,
+  bindingKnown,
 }: {
   setStep: Dispatch<SetStateAction<WizardStep>>
   sites: SharePointSite[] | null
@@ -98,6 +105,11 @@ export function SharePointSiteStep({
   selectSite: (site: SharePointSite) => void
   fetchSites: (search: string) => Promise<void>
   requestClose: () => void
+  // 重新授权时这个盘当前绑定的站点 / 文档库：原站点卡片标
+  // 「当前绑定」，免得选错站点后在下一步找不到原库。首次
+  // 添加为 null。
+  binding: SharePointBinding | null
+  bindingKnown: boolean
 }) {
   return (
     <>
@@ -119,6 +131,9 @@ export function SharePointSiteStep({
           </div>
           <div className="hint">
             {sitesQuery ? `正在看搜索「${sitesQuery}」的结果。` : '正在看你关注的站点。'}选一个站点，下一步选它的文档库。
+            {bindingKnown && binding?.siteId && (
+              <>这个网盘现在绑定{sharePointBindingLabel(binding)}，原站点标了「当前绑定」。</>
+            )}
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
             <input
@@ -159,6 +174,7 @@ export function SharePointSiteStep({
           <div style={{ opacity: sitesLoading ? 0.6 : 1, display: 'grid', gap: 8 }}>
             {sites.map((site) => {
               const selected = selectedSite?.id === site.id
+              const bound = bindingKnown && !!binding?.siteId && site.id === binding.siteId
               return (
                 <button
                   key={site.id}
@@ -169,7 +185,14 @@ export function SharePointSiteStep({
                 >
                   <BrandLogo provider="sharepoint" size={28} />
                   <span style={{ flex: 1, minWidth: 0 }}>
-                    <span className="provider-name">{siteDisplayName(site)}</span>
+                    <span className="provider-name">
+                      {siteDisplayName(site)}
+                      {bound && (
+                        <span className="badge" style={{ marginLeft: 6 }}>
+                          当前绑定
+                        </span>
+                      )}
+                    </span>
                     {site.webUrl && (
                       <span className="provider-sub" style={{ display: 'block' }}>
                         {site.webUrl}
@@ -201,9 +224,12 @@ export function SharePointSiteStep({
 }
 
 // DriveStep — 第 4 步选文档库。alreadyAdded 的库置灰标
-// 「已添加」不可选；重新授权时例外可选（这个盘自己就在
-// 已添加集合里，选回原来的文档库才能完成重新授权，挪到
-// 别的已添加库保存时后端会拦重复）。
+// 「已添加」不可选。重新授权时当前绑定的库标「当前绑定」
+// 并预选（AddMountDialog 按已存 drive_id 选，不默认选第
+// 一个——一路下一步静默换绑正是要防的）；别的已添加库是
+// 另一个网盘的，绑定已知时同样不可选。原库不在列表 /
+// 绑定没读到时行内明说且不默认选，要求用户明确点选，
+// 保存前再走换绑确认。
 export function SharePointDriveStep({
   setStep,
   site,
@@ -215,6 +241,9 @@ export function SharePointDriveStep({
   fetchDrives,
   reauth,
   requestClose,
+  binding,
+  bindingState,
+  retryBinding,
 }: {
   setStep: Dispatch<SetStateAction<WizardStep>>
   site: SharePointSite
@@ -226,8 +255,15 @@ export function SharePointDriveStep({
   fetchDrives: () => Promise<void>
   reauth: boolean
   requestClose: () => void
+  binding: SharePointBinding | null
+  // 重新授权当前绑定的读取状态；首次添加恒 'idle'。
+  bindingState: 'idle' | 'loading' | 'ready' | 'failed'
+  retryBinding: () => void
 }) {
   const siteName = siteDisplayName(site)
+  const bindingKnown = bindingState === 'ready'
+  const boundMissing = reauth && sharePointBoundMissing(drives, binding, bindingKnown)
+  const bindingUnknown = reauth && (bindingState === 'failed' || (bindingKnown && !binding?.driveId))
   return (
     <>
       <div className="dialog-body">
@@ -242,9 +278,29 @@ export function SharePointDriveStep({
           </div>
           <div className="hint">
             「{siteName}」的文档库，选一个挂为网盘；每个文档库是独立的文件和容量。
-            {reauth && '重新授权选回原来的文档库即可；标「已添加」的也能选。'}
+            {reauth &&
+              bindingKnown &&
+              binding?.driveId &&
+              !boundMissing &&
+              `这个网盘现在绑定${sharePointBindingLabel(binding)}，已替你选好；不换库就直接下一步。`}
+            {reauth && bindingState === 'loading' && '正在读取这个网盘现在绑定的文档库，读到前不会替你默认选库。'}
           </div>
         </div>
+        {boundMissing && (
+          <div className="notice-box" role="alert">
+            当前绑定的{sharePointBindingLabel(binding)}不在这个站点的列表里：它可能被删了、你的账号没权限了，或选的不是原来的站点。不会替你默认选别的库——请明确点选一个文档库；选的和原来不同，保存前会再跟你确认换绑。
+          </div>
+        )}
+        {bindingUnknown && (
+          <div className="notice-box" role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <span style={{ flex: 1 }}>
+              没读到这个网盘现在绑定的文档库，没法替你预选原库，也不会默认选第一个。请明确点选一个文档库；保存前会再跟你确认绑定到选的这个库。
+            </span>
+            <button className="btn btn-sm" type="button" onClick={retryBinding}>
+              重新读取
+            </button>
+          </div>
+        )}
         {drivesLoading && !drives && <Skeletons />}
         {drivesError && <ListError error={drivesError} loading={drivesLoading} onRetry={() => void fetchDrives()} />}
         {drives && drives.length === 0 && !drivesLoading && (
@@ -255,12 +311,17 @@ export function SharePointDriveStep({
             {drives.map((drive) => {
               const selected = selectedDrive?.id === drive.id
               const added = !!drive.alreadyAdded
-              const disabled = added && !reauth
-              const sub = added
-                ? reauth
-                  ? '已添加（重新授权选回原来的文档库就选它）'
-                  : '已添加为网盘，不能重复添加'
-                : [driveTypeLabel(drive.driveType), drive.webUrl ?? ''].filter(Boolean).join(' · ')
+              const bound = bindingKnown && !!binding?.driveId && drive.id === binding.driveId
+              const disabled = !sharePointDriveSelectable(drive, { reauth, binding, bindingKnown })
+              const sub = bound
+                ? '当前绑定：这个网盘现在就挂在这个文档库'
+                : added
+                  ? reauth
+                    ? bindingKnown
+                      ? '已添加为另一个网盘，不能换绑到它'
+                      : '已添加为网盘（绑定没读到，选它保存前会再确认）'
+                    : '已添加为网盘，不能重复添加'
+                  : [driveTypeLabel(drive.driveType), drive.webUrl ?? ''].filter(Boolean).join(' · ')
               return (
                 <button
                   key={drive.id}
@@ -275,10 +336,16 @@ export function SharePointDriveStep({
                   <span style={{ flex: 1, minWidth: 0 }}>
                     <span className="provider-name">
                       {driveDisplayName(drive)}
-                      {added && (
+                      {bound ? (
                         <span className="badge" style={{ marginLeft: 6 }}>
-                          已添加
+                          当前绑定
                         </span>
+                      ) : (
+                        added && (
+                          <span className="badge" style={{ marginLeft: 6 }}>
+                            已添加
+                          </span>
+                        )
                       )}
                     </span>
                     <span className="provider-sub" style={{ display: 'block' }}>
@@ -299,7 +366,11 @@ export function SharePointDriveStep({
           </div>
         )}
         {!selectedDrive && drives && drives.length > 0 && (
-          <p className="muted">还差一步：点一个文档库选上它，再点下一步。</p>
+          <p className="muted">
+            {reauth
+              ? '还差一步：没有替你默认选库，请点一个文档库明确选上它，再点下一步。'
+              : '还差一步：点一个文档库选上它，再点下一步。'}
+          </p>
         )}
       </div>
       <StepActions
@@ -328,6 +399,7 @@ export function SharePointNameStep({
   error,
   save,
   requestClose,
+  rebind,
 }: {
   setStep: Dispatch<SetStateAction<WizardStep>>
   site: SharePointSite
@@ -340,6 +412,10 @@ export function SharePointNameStep({
   error: string | null
   save: () => Promise<void>
   requestClose: () => void
+  // 重新授权选的不是原库（或绑定未知）：保存前弹窗确认，
+  // 这一步先行内预告，免得点保存才被弹窗吓一跳。选回原库
+  // / 首次添加为 null。
+  rebind: SharePointRebind | null
 }) {
   return (
     <>
@@ -368,6 +444,13 @@ export function SharePointNameStep({
             onChange={(e) => setGroup(e.target.value)}
           />
         </div>
+        {rebind && (
+          <div className="notice-box" role="alert">
+            {rebind.unknownBinding
+              ? `没读到这个网盘现在绑定的文档库，没法确认选的是不是原来那个。点“保存”会先跟你确认绑定到${rebind.toLabel}，确认后才保存。`
+              : `注意：选的不是原来的文档库。保存会把这个网盘从${rebind.fromLabel}换绑到${rebind.toLabel}，点“保存”会先跟你确认，确认后才保存。`}
+          </div>
+        )}
         <p className="muted">点“保存”会先测这个文档库能不能列出来，测通才保存；测不通不会留下一个坏盘。</p>
         {saving && <div className="notice-box">正在测试并保存网盘，请稍候…</div>}
         {error && (

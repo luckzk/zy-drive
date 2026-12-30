@@ -272,3 +272,41 @@ func TestPresignedURLMissingFileIsHumanLanguage(t *testing.T) {
 		t.Fatalf("PresignedURL error: got %q, want the human not-found wording", err.Error())
 	}
 }
+
+// TestAnonymousSharePolicyWording: a SharePoint createLink
+// refusal reads as the organisation sharing policy with a
+// way out, while a personal OneDrive ordinary 403 keeps
+// the generic permission wording (no organisation blame),
+// and an explicit anonymous-sharing refusal on OneDrive
+// still gets the policy wording.
+func TestAnonymousSharePolicyWording(t *testing.T) {
+	raw := fmt.Errorf("storage: sharepoint.Share: graph api 403 (accessDenied): raw english")
+	wording, ok := anonymousSharePolicyWording("创建分享链接", domain.ProviderSharePoint, raw)
+	if !ok || !strings.Contains(wording, "组织或站点策略") || !strings.Contains(wording, "Anyone") || strings.Contains(wording, "raw english") {
+		t.Errorf("sharepoint 403 wording = %q ok=%v", wording, ok)
+	}
+	if _, ok := anonymousSharePolicyWording("创建分享链接", domain.ProviderOneDrive, raw); ok {
+		t.Error("onedrive bare 403 must not blame organisation policy")
+	}
+	explicit := fmt.Errorf("storage: onedrive.Share: graph api 400 (invalidRequest): Anonymous link support may be disabled by an administrator")
+	wording, ok = anonymousSharePolicyWording("生成图床直链", domain.ProviderOneDrive, explicit)
+	if !ok || !strings.Contains(wording, "不允许匿名分享") {
+		t.Errorf("onedrive explicit wording = %q ok=%v", wording, ok)
+	}
+	if _, ok := anonymousSharePolicyWording("创建分享链接", domain.ProviderSharePoint, fmt.Errorf("graph api 404 (itemNotFound): gone")); ok {
+		t.Error("sharepoint 404 must not read as sharing policy")
+	}
+}
+
+// TestRevokeSharePolicyWording: same kind discipline on the
+// revoke side (inherited link / no manage permission).
+func TestRevokeSharePolicyWording(t *testing.T) {
+	raw := fmt.Errorf("storage: sharepoint.RevokeShare: graph api 403 (notAllowed): raw english")
+	wording, ok := revokeSharePolicyWording(domain.ProviderSharePoint, raw)
+	if !ok || !strings.Contains(wording, "管理访问") || strings.Contains(wording, "raw english") {
+		t.Errorf("sharepoint revoke wording = %q ok=%v", wording, ok)
+	}
+	if _, ok := revokeSharePolicyWording(domain.ProviderOneDrive, fmt.Errorf("graph api 403 (accessDenied): x")); ok {
+		t.Error("onedrive bare 403 revoke must keep generic wording")
+	}
+}

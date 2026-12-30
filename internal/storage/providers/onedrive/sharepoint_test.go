@@ -114,8 +114,11 @@ func newSharePointMock(t *testing.T) *sharePointMock {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"@odata.deltaLink": m.srv.URL + "/drives/lib1/root/delta?token=next",
 			})
-		case strings.HasSuffix(r.URL.Path, "/recycleBin/children"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/createLink"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"link":               map[string]any{"webUrl": "https://contoso.sharepoint.com/:t:/s/proj/abc?e=xyz"},
+				"expirationDateTime": "2027-01-15T00:00:00Z",
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -193,12 +196,6 @@ func TestSharePointListQuotaSearchDeltaPaths(t *testing.T) {
 		t.Fatalf("delta cursor = %q, want a library deltaLink", cursor)
 	}
 
-	// Trash is drive-scoped and the id is preset: no quota
-	// round trip needed before it.
-	if _, err := p.ListTrash(ctx); err != nil {
-		t.Fatalf("ListTrash: %v", err)
-	}
-
 	m.assertNoPersonalDrive(t)
 	m.mu.Lock()
 	joined := strings.Join(m.paths, "\n")
@@ -208,7 +205,6 @@ func TestSharePointListQuotaSearchDeltaPaths(t *testing.T) {
 		"GET /drives/lib1",
 		"GET /drives/lib1/root/search(q='b')",
 		"GET /drives/lib1/root/delta",
-		"GET /drives/lib1/recycleBin/children",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing call %q in:\n%s", want, joined)
@@ -216,17 +212,75 @@ func TestSharePointListQuotaSearchDeltaPaths(t *testing.T) {
 	}
 }
 
-func TestSharePointCapsMatchOneDrive(t *testing.T) {
+// TestSharePointCapsDifferOnlyInTrash pins the one honest
+// capability difference: Graph v1.0 has no recycle-bin
+// surface for a document library (restore is OneDrive
+// Personal only), so SharePoint reports no trash list
+// while delete still lands in the site recycle bin.
+// Share / revoke / image host stay on — they are
+// policy-gated at runtime, not absent.
+func TestSharePointCapsDifferOnlyInTrash(t *testing.T) {
 	m := newSharePointMock(t)
 	sp := m.provider(t).Caps()
 	od, err := New(storage.Config{Kind: domain.ProviderOneDrive, Token: "tok", Extra: map[string]string{}})
 	if err != nil {
 		t.Fatalf("New onedrive: %v", err)
 	}
-	if !reflect.DeepEqual(sp, od.Caps()) {
-		t.Errorf("sharepoint caps %+v != onedrive caps %+v", sp, od.Caps())
+	want := od.Caps()
+	want.SupportsTrashList = false
+	if !reflect.DeepEqual(sp, want) {
+		t.Errorf("sharepoint caps %+v != onedrive caps minus trash %+v", sp, want)
 	}
-	if !sp.SupportsFileProvider || !sp.SupportsDelta || !sp.SupportsTrashList {
-		t.Errorf("sharepoint caps missing FP/delta/trash: %+v", sp)
+	if !sp.SupportsFileProvider || !sp.SupportsDelta || !sp.DeleteToTrash {
+		t.Errorf("sharepoint caps missing FP/delta/delete-to-trash: %+v", sp)
 	}
+	if !sp.SupportsShare || !sp.SupportsRevokeShare || !sp.SupportsImageHost {
+		t.Errorf("sharepoint share/revoke/image-host must stay on (policy-gated, not absent): %+v", sp)
+	}
+}
+
+// TestSharePointTrashRefusedPlainly: every trash operation
+// refuses before any Graph call, in plain language naming
+// the SharePoint web recycle bin as the way out — the
+// personal-only endpoints must never be aimed at a
+// document library.
+func TestSharePointTrashRefusedPlainly(t *testing.T) {
+	m := newSharePointMock(t)
+	p := m.provider(t)
+	ctx := context.Background()
+	if _, err := p.ListTrash(ctx); err == nil || !strings.Contains(err.Error(), "站点回收站") {
+		t.Errorf("ListTrash err = %v, want plain 站点回收站 refusal", err)
+	}
+	if _, err := p.RestoreTrash(ctx, "f1"); err == nil || !strings.Contains(err.Error(), "站点回收站") {
+		t.Errorf("RestoreTrash err = %v, want plain 站点回收站 refusal", err)
+	}
+	if err := p.DeleteTrashForever(ctx, "f1"); err == nil || !strings.Contains(err.Error(), "站点回收站") {
+		t.Errorf("DeleteTrashForever err = %v, want plain 站点回收站 refusal", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.paths) != 0 {
+		t.Errorf("trash refusal still called Graph: %v", m.paths)
+	}
+}
+
+// TestSharePointShareExpiryPassedThrough: a tenant Anyone
+// -link expiry policy surfaces as expirationDateTime on
+// the createLink permission; Share must pass it through
+// instead of reporting a permanent link.
+func TestSharePointShareExpiryPassedThrough(t *testing.T) {
+	m := newSharePointMock(t)
+	p := m.provider(t)
+	ctx := context.Background()
+	if _, err := p.List(ctx, ""); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	info, err := p.Share(ctx, "a.txt")
+	if err != nil {
+		t.Fatalf("Share: %v", err)
+	}
+	if info.ExpiresAt.Format("2006-01-02") != "2027-01-15" {
+		t.Errorf("Share ExpiresAt = %v, want the tenant-policy expiry 2027-01-15", info.ExpiresAt)
+	}
+	m.assertNoPersonalDrive(t)
 }
