@@ -285,41 +285,119 @@ func (a *App) checkSharePointDriveFree(in AddMountInput, excludeID string) error
 // validateSharePointDriveBelongsToSite is the save-time
 // backstop against a site_id/drive_id mismatched binding
 // (wizard race, 2026-12-31 audit): when the input carries a
-// site, a drive and an access token, the drive must appear in
-// that site's library list or the save is refused in plain
-// language. No token (refresh-token-only paste) or no site
-// recorded: nothing to verify against here — the wizard's own
-// consistency guard and the root probe still gate the save.
-func (a *App) validateSharePointDriveBelongsToSite(ctx context.Context, in AddMountInput) error {
+// site and a drive, the drive must appear in that site's
+// library list or the save is refused in plain language.
+//
+// Fail-closed (2026-12-31 audit): a list failure used to
+// wave the save through to the root probe, which only probes
+// the drive root — a mismatched library probes fine and
+// lands. The common case is the wizard sitting open until
+// the access token expires while the refresh token is still
+// good, exactly when the old check was absent. So: refresh
+// with the refresh token first (rotated tokens written back
+// into the input so the save persists the fresh pair), then
+// verify; a verification that still cannot run refuses the
+// save with the cause in plain language (expired auth /
+// network / rate limit) instead of guessing. The check
+// travels through the mount's own proxy choice, like the
+// driver will — a per-mount proxy user must not silently
+// skip (or mis-route) it. No site recorded: nothing to
+// verify against here — the wizard's own consistency guard
+// and the root probe still gate the save. No tokens at all
+// is mountConfig's error to word.
+func (a *App) validateSharePointDriveBelongsToSite(ctx context.Context, in *AddMountInput) error {
 	if in.Provider != domain.ProviderSharePoint {
 		return nil
 	}
-	driveID := sharePointDriveID(in)
-	siteID := sharePointField(in, "site_id", in.SiteID)
-	token := strings.TrimSpace(in.AccessToken)
-	if driveID == "" || siteID == "" || token == "" {
+	driveID := sharePointDriveID(*in)
+	siteID := sharePointField(*in, "site_id", in.SiteID)
+	if driveID == "" || siteID == "" {
 		return nil
 	}
-	list, err := a.ListSharePointDrives(ctx, token, siteID)
-	if err != nil {
-		// Only a definitive mismatch blocks the save. A list
-		// failure (expired access token with a refresh token
-		// alongside, transient network) is the root probe's
-		// call to make — blocking here would reject saves the
-		// driver could have refreshed its way through.
-		log.Printf("sharepoint: 保存前校验文档库归属拉列表失败，放行探针判定: %v", err)
+	if in.SkipProbe {
+		// Explicit save-unverified (one-page form): no network
+		// check of any kind gates it, and the mount is stored
+		// Verified=false. The SharePoint wizard never sets
+		// this — its save always verifies here first.
 		return nil
+	}
+	if strings.TrimSpace(in.AccessToken) == "" && strings.TrimSpace(in.RefreshToken) == "" {
+		return nil
+	}
+	proxyCfg := a.resolveMountProxyConfig(in.ProxyRef)
+	var list SharePointDriveList
+	var err error
+	if strings.TrimSpace(in.AccessToken) != "" {
+		list, err = a.listSharePointDrives(ctx, strings.TrimSpace(in.AccessToken), siteID, proxyCfg)
+	}
+	if (err != nil || strings.TrimSpace(in.AccessToken) == "") && strings.TrimSpace(in.RefreshToken) != "" {
+		// Access token expired (or the list call failed for a
+		// reason a fresh token may fix): redeem the refresh
+		// token and verify with the new access token. Only
+		// one refresh attempt — a second failure is the
+		// answer, worded below.
+		if rerr := a.refreshSharePointTokensForSave(ctx, in, proxyCfg); rerr != nil {
+			return rerr
+		}
+		list, err = a.listSharePointDrives(ctx, strings.TrimSpace(in.AccessToken), siteID, proxyCfg)
+	}
+	if err != nil {
+		log.Printf("sharepoint: 保存前校验文档库归属失败，拒绝保存: %v", err)
+		return humanSharePointValidateError(err, tokenScopes(strings.TrimSpace(in.AccessToken)))
 	}
 	for _, d := range list.Drives {
 		if d.ID == driveID {
 			return nil
 		}
 	}
-	siteName := sharePointField(in, "site_name", in.SiteName)
+	siteName := sharePointField(*in, "site_name", in.SiteName)
 	if siteName == "" {
 		siteName = "选的站点"
 	}
 	return fmt.Errorf("app: 选的文档库不在站点「%s」下面，站点和文档库对不上，没有保存。请回选文档库步重新选一个再保存", siteName)
+}
+
+// refreshSharePointTokensForSave redeems the input's refresh
+// token at the organizations endpoint through the mount's
+// proxy and writes the fresh pair back into the input, so
+// the save that follows persists the rotated refresh token
+// (redeeming without keeping the rotation would strand the
+// saved mount on a dead refresh token). The client id falls
+// back to the builtin app, matching mountConfig.
+func (a *App) refreshSharePointTokensForSave(ctx context.Context, in *AddMountInput, proxyCfg netproxy.Config) error {
+	clientID := strings.TrimSpace(in.ClientID)
+	if clientID == "" {
+		clientID = a.BuiltinOAuthClientID(domain.ProviderSharePoint)
+	}
+	tokenURL := strings.TrimSpace(in.TokenURL)
+	if tokenURL == "" {
+		tokenURL = sharePointRefreshTokenURL
+	}
+	refresher := oauth.FormRefresherWithProxy(tokenURL, clientID, in.ClientSecret, proxyCfg)
+	tok, err := refresher(ctx, strings.TrimSpace(in.RefreshToken))
+	if err != nil {
+		msg := humanSharePointRefreshError(err).Error()
+		msg = strings.TrimPrefix(msg, "app: ")
+		msg = strings.ReplaceAll(msg, "后再点“测试连接”", "后重新保存")
+		msg = strings.ReplaceAll(msg, "再点“测试连接”", "再重新保存")
+		msg = strings.ReplaceAll(msg, "点“测试连接”", "重新保存")
+		return fmt.Errorf("app: 保存前没能校验文档库归属：%s", msg)
+	}
+	in.AccessToken = tok.AccessToken
+	if strings.TrimSpace(tok.RefreshToken) != "" {
+		in.RefreshToken = tok.RefreshToken
+	}
+	return nil
+}
+
+// humanSharePointValidateError words a save-time ownership
+// check failure by cause, with the way out (re-authorize /
+// check network or proxy / wait out the rate limit). The
+// save is refused — never waved through unverified.
+func humanSharePointValidateError(err error, scopes []string) error {
+	msg := humanSharePointErrorScopes("保存前校验文档库归属", err, scopes).Error()
+	msg = strings.ReplaceAll(msg, "点“重新获取”", "回选文档库步点“重新获取”")
+	return fmt.Errorf("%s。没有保存，处理好后再保存", strings.TrimSuffix(msg, "。"))
 }
 
 // graphError is a Graph failure with its HTTP status and
@@ -414,9 +492,16 @@ func humanSharePointErrorScopes(what string, err error, scopes []string) error {
 // It travels through the global proxy setting — the picker
 // runs before the mount (and its per-mount proxy) exists.
 func sharePointGraphGet(ctx context.Context, accessToken, firstURL string, decode func(page []byte) (next string, err error)) error {
+	return sharePointGraphGetProxy(ctx, accessToken, firstURL, netproxy.Current(), decode)
+}
+
+// sharePointGraphGetProxy is sharePointGraphGet through an
+// explicit proxy config — the save-time ownership check
+// must travel the mount's own proxy, not the global one.
+func sharePointGraphGetProxy(ctx context.Context, accessToken, firstURL string, proxyCfg netproxy.Config, decode func(page []byte) (next string, err error)) error {
 	client := &http.Client{
 		Timeout:   30 * time.Second,
-		Transport: netproxy.TransportOrShared(netproxy.Current()),
+		Transport: netproxy.TransportOrShared(proxyCfg),
 	}
 	u := firstURL
 	for u != "" {
@@ -1037,12 +1122,24 @@ func (a *App) ListSharePointDrives(ctx context.Context, accessToken, siteID stri
 	if strings.TrimSpace(siteID) == "" {
 		return SharePointDriveList{}, fmt.Errorf("app: 请先选一个站点，再选文档库")
 	}
+	out, err := a.listSharePointDrives(ctx, accessToken, siteID, netproxy.Current())
+	if err != nil {
+		return SharePointDriveList{}, humanSharePointError("拉取文档库列表", err)
+	}
+	return out, nil
+}
+
+// listSharePointDrives is ListSharePointDrives with an
+// explicit proxy and the raw Graph error kept, for the
+// save-time ownership check (which words failures itself
+// and must use the mount's proxy).
+func (a *App) listSharePointDrives(ctx context.Context, accessToken, siteID string, proxyCfg netproxy.Config) (SharePointDriveList, error) {
 	base := strings.TrimSuffix(sharePointGraphBase, "/")
 	u := base + "/sites/" + url.PathEscape(strings.TrimSpace(siteID)) + "/drives?$select=" +
 		url.QueryEscape("id,name,driveType,webUrl")
 	existing := a.existingSharePointDrives("")
 	out := SharePointDriveList{Drives: []SharePointDrive{}}
-	err := sharePointGraphGet(ctx, accessToken, u, func(page []byte) (string, error) {
+	err := sharePointGraphGetProxy(ctx, accessToken, u, proxyCfg, func(page []byte) (string, error) {
 		var resp struct {
 			Value []struct {
 				ID        string `json:"id"`
@@ -1065,7 +1162,7 @@ func (a *App) ListSharePointDrives(ctx context.Context, accessToken, siteID stri
 		return resp.NextLink, nil
 	})
 	if err != nil {
-		return SharePointDriveList{}, humanSharePointError("拉取文档库列表", err)
+		return SharePointDriveList{}, err
 	}
 	return out, nil
 }

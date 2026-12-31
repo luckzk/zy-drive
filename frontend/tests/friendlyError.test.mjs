@@ -74,3 +74,82 @@ test('删源失败/GPG 人话透传，不只剩「失败」', () => {
   const dirty = friendlyErrorOrNull('删除源文件失败 operation error AccessDenied')
   assert.ok(dirty === null || !/operation error|AccessDenied/.test(dirty), dirty)
 })
+
+test('内部前缀中文句不透传黑话：额度走专用文案', () => {
+  // 审计原例：天翼额度句带 cloud189: 前缀与
+  // : storage: non-retryable 尾巴，曾原样上屏。
+  const quota = 'cloud189: 今日上传额度已用完，明天再试: storage: non-retryable'
+  assert.equal(friendlyErrorOrNull(quota), '今日上传额度已用完，明天再试或换账号/会员。')
+  assert.equal(friendlyError(new Error(quota)), '今日上传额度已用完，明天再试或换账号/会员。')
+  assert.doesNotMatch(friendlyError(new Error(quota)), /cloud189|storage|non-retryable/)
+  // 前缀链叠加 + 尾巴变体同样剥净走专用。
+  assert.equal(
+    friendlyErrorOrNull('app: transfer: cloud189: 每日上传额度已用完 (non-retryable)'),
+    '今日上传额度已用完，明天再试或换账号/会员。',
+  )
+})
+
+test('agentrun/netproxy/drime 等内部前缀中文句剥净后才透传，剥不净不透传', () => {
+  for (const [raw, human] of [
+    ['agentrun: 同步任务已取消，文件保留', '同步任务已取消，文件保留'],
+    ['netproxy: 代理连接失败，请检查代理设置', '代理连接失败，请检查代理设置'],
+    ['drime: 工作区列表没拉到，请重试', '工作区列表没拉到，请重试'],
+    ['agentapi: Agent 没响应，请确认它在运行', 'Agent 没响应，请确认它在运行'],
+    ['cache: 本地缓存已清理完毕', '本地缓存已清理完毕'],
+  ]) {
+    assert.equal(friendlyErrorOrNull(raw), human, raw)
+    assert.doesNotMatch(friendlyError(new Error(raw)), /agentrun|netproxy|drime|agentapi|cache:/, raw)
+  }
+  // 尾部黑话剥掉后透传人话部分。
+  assert.equal(
+    friendlyErrorOrNull('删除源文件失败，源文件还在: storage: non-retryable'),
+    '删除源文件失败，源文件还在',
+  )
+  // 剥不净：未知内部前缀 / 英文错误短语 / 内部 ID 残留
+  // 一律不通用透传（null，调用方显示通用句）。
+  for (const dirty of [
+    'somepkg: 上传失败了 operation error',
+    '上传失败了，原因 unknown error occurred',
+    '同步失败 drive_id=b!AbCdEfGhIjKlMnOp',
+    '同步失败 550e8400-e29b-41d4-a716-446655440000',
+    '上传失败：空间已满 retryable',
+  ]) {
+    const out = friendlyErrorOrNull(dirty)
+    assert.ok(
+      out === null || !/somepkg|operation error|unknown error|drive_id|550e8400|retryable/.test(out),
+      `${dirty} -> ${out}`,
+    )
+  }
+  // friendlyError 原始 fallback 也不露内部前缀/尾巴。
+  for (const raw of [
+    'agentrun: something broke: storage: non-retryable',
+    'netproxy: dial failed (non-retryable)',
+    'unknownpkg: 内部出错了',
+  ]) {
+    assert.doesNotMatch(friendlyError(new Error(raw)), /agentrun|netproxy|unknownpkg|storage:|non-retryable/, raw)
+  }
+})
+
+test('专用翻译优先于通用透传：会话/扫码/GPG/重启中断/授权过期', () => {
+  assert.equal(friendlyErrorOrNull('cloud189: 会话已过期，请重新扫码登录'), '会话已过期，请重新扫码登录。')
+  assert.equal(friendlyErrorOrNull('扫码已过期，请重新获取二维码'), '扫码已过期，请重新获取二维码。')
+  assert.equal(friendlyErrorOrNull('gpg: 私钥密码不对'), '私钥密码不对，请重新输入。')
+  assert.equal(
+    friendlyErrorOrNull('同步因程序重启中断，已传完的文件保留'),
+    '同步因程序重启中断，已传完的文件保留',
+  )
+  // 授权过期人话仍透传（白名单），带内部前缀剥净透传。
+  assert.equal(
+    friendlyErrorOrNull('上传失败：授权已过期或无效，请重新授权后再试'),
+    '上传失败：授权已过期或无效，请重新授权后再试',
+  )
+  assert.equal(
+    friendlyErrorOrNull('storage: 「zk-dropbox」的授权已过期，请重新授权'),
+    '「zk-dropbox」的授权已过期，请重新授权',
+  )
+  // 令牌不对不被 401 专用分支改写成授权过期。
+  assert.equal(
+    friendlyErrorOrNull('Agent「家里」拒绝了请求：令牌不对，去设置里核对'),
+    'Agent「家里」拒绝了请求：令牌不对，去设置里核对',
+  )
+})

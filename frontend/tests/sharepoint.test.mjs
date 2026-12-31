@@ -27,6 +27,7 @@ import {
   sharePointSelectionConsistent,
   sharePointFetchErrorText,
   sharePointRebindDecision,
+  resolveSharePointDriveAfterFetch,
   sharePointTokenPlan,
   siteDisplayName,
   sitesEmptyText,
@@ -320,4 +321,79 @@ test('保存一致性：选的库必须来自当前站点的列表', () => {
     sharePointSelectionConsistent({ siteId: 'site-1', driveId: 'drv-b', drivesForSiteId: 'site-1', drives: null }),
     false,
   )
+})
+
+test('重新获取期间亲手改选不被慢响应覆盖：explicit 优先于旧选择/链接预选/自动选', () => {
+  // 发请求时选的是 drv-b（currentId 旧值），loading 期间
+  // 用户亲手改选 drv-c；响应回来按最新 explicit 定，绝不
+  // 换回 drv-b，也不套用链接预选的 drv-b。
+  const freshList = drives.map((d) => ({ ...d }))
+  const kept = resolveSharePointDriveAfterFetch(freshList, {
+    reauth: false,
+    binding: null,
+    bindingKnown: false,
+    explicitDrive: drives[2],
+    preferred: { id: 'drv-b', name: '合同库' },
+    currentId: 'drv-b',
+  })
+  assert.equal(kept.action, 'keep-explicit')
+  assert.equal(kept.drive.id, 'drv-c')
+  // 保留的是新列表里的对象（已添加标记等以最新为准）。
+  assert.equal(kept.drive, freshList[2])
+  // 重授权同理：亲手选的库优先于原绑定预选。
+  const keptReauth = resolveSharePointDriveAfterFetch(freshList, {
+    reauth: true,
+    binding,
+    bindingKnown: true,
+    explicitDrive: drives[2],
+    preferred: null,
+    currentId: 'drv-a',
+  })
+  assert.deepEqual([keptReauth.action, keptReauth.drive.id], ['keep-explicit', 'drv-c'])
+})
+
+test('亲手选的库不在新列表/已不可选：明确清掉，不静默换别的库', () => {
+  const gone = resolveSharePointDriveAfterFetch([drives[1], drives[2]], {
+    reauth: false,
+    binding: null,
+    bindingKnown: false,
+    explicitDrive: { id: 'drv-gone', name: '已删的库', alreadyAdded: false },
+    preferred: { id: 'drv-b', name: '合同库' },
+    currentId: 'drv-b',
+  })
+  assert.equal(gone.action, 'explicit-unavailable')
+  assert.equal(gone.drive, null)
+  assert.equal(gone.explicitName, '已删的库')
+  // 还在列表里但变成已添加（不可选）：同样明确清掉。
+  const nowAdded = resolveSharePointDriveAfterFetch(
+    drives.map((d) => (d.id === 'drv-c' ? { ...d, alreadyAdded: true } : d)),
+    {
+      reauth: false,
+      binding: null,
+      bindingKnown: false,
+      explicitDrive: drives[2],
+      preferred: null,
+      currentId: 'drv-c',
+    },
+  )
+  assert.equal(nowAdded.action, 'explicit-unavailable')
+  assert.equal(nowAdded.explicitName, '归档')
+})
+
+test('没有亲手选择时链接预选与自动选照旧', () => {
+  const base = { reauth: false, binding: null, bindingKnown: false, explicitDrive: null, currentId: '' }
+  const preferred = resolveSharePointDriveAfterFetch(drives, {
+    ...base,
+    preferred: { id: 'drv-c', name: '归档' },
+  })
+  assert.deepEqual([preferred.action, preferred.drive.id], ['apply-preferred', 'drv-c'])
+  const preferredGone = resolveSharePointDriveAfterFetch(drives, {
+    ...base,
+    preferred: { id: 'drv-a', name: '文档' },
+  })
+  assert.equal(preferredGone.action, 'preferred-unavailable')
+  const auto = resolveSharePointDriveAfterFetch(drives, { ...base, preferred: null })
+  assert.deepEqual([auto.action, auto.drive.id], ['auto-pick', 'drv-b'])
+  const none = resolveSharePointDriveAfterFetch([], { ...base, preferred: null })
+  assert.equal(none.action, 'none')
 })

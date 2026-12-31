@@ -296,6 +296,67 @@ export function sharePointDriveSelectable(
   return boundId === '' || drive.id === boundId
 }
 
+// SharePointDriveFetchSelection — 选库列表（重新）拉回来后
+// 选择怎么定。explicit 是用户亲手点的库（响应回来那一刻
+// 的最新选择，不是发请求时的旧闭包）：它在新列表里可选
+// 就原样保留（换成新列表的对象），链接预选与自动选都不
+// 许覆盖它——重新获取期间用户改选了库，慢响应回来却换
+// 回旧选择，正是要防的（2026-12-31 审计）。explicit 不在
+// 新列表 / 已不可选时明确报 unavailable，调用方清掉选择
+// 并明说，绝不静默换成别的库。
+export type SharePointDriveFetchSelection =
+  | { action: 'keep-explicit'; drive: SharePointDrive }
+  | { action: 'explicit-unavailable'; drive: null; explicitId: string; explicitName: string }
+  | { action: 'apply-preferred'; drive: SharePointDrive }
+  | { action: 'preferred-unavailable'; drive: null }
+  | { action: 'auto-pick'; drive: SharePointDrive }
+  | { action: 'none'; drive: null }
+
+export function resolveSharePointDriveAfterFetch(
+  list: SharePointDrive[],
+  opts: {
+    reauth: boolean
+    binding: SharePointBinding | null
+    bindingKnown: boolean
+    // 响应回来时用户亲手选的库（没有亲手选过为 null）。
+    explicitDrive: SharePointDrive | null
+    // 粘贴链接预选的库（没有为 null）；explicit 优先于它。
+    preferred: { id: string; name: string } | null
+    // 非亲手选择的当前库 id（自动预选的），响应回来时的
+    // 最新值，供 pickSharePointDrive 判断能不能保留。
+    currentId: string
+  },
+): SharePointDriveFetchSelection {
+  const selectableOpts = { reauth: opts.reauth, binding: opts.binding, bindingKnown: opts.bindingKnown }
+  if (opts.explicitDrive) {
+    const kept = list.find((d) => d.id === opts.explicitDrive?.id) ?? null
+    if (kept && sharePointDriveSelectable(kept, selectableOpts)) {
+      return { action: 'keep-explicit', drive: kept }
+    }
+    return {
+      action: 'explicit-unavailable',
+      drive: null,
+      explicitId: opts.explicitDrive.id,
+      explicitName: driveDisplayName(opts.explicitDrive),
+    }
+  }
+  if (opts.preferred) {
+    const target = list.find((d) => d.id === opts.preferred?.id) ?? null
+    if (target && sharePointDriveSelectable(target, selectableOpts)) {
+      return { action: 'apply-preferred', drive: target }
+    }
+    return { action: 'preferred-unavailable', drive: null }
+  }
+  const pickedId = pickSharePointDrive(list, {
+    reauth: opts.reauth,
+    currentId: opts.currentId,
+    binding: opts.binding,
+    bindingKnown: opts.bindingKnown,
+  })
+  const picked = list.find((d) => d.id === pickedId) ?? null
+  return picked ? { action: 'auto-pick', drive: picked } : { action: 'none', drive: null }
+}
+
 // sharePointBoundMissing: re-auth, binding known, and the bound
 // library is not in this site's list (deleted, no permission, or
 // the user picked a different site). The wizard says so inline

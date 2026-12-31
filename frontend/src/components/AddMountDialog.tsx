@@ -85,6 +85,7 @@ import {
   sharePointSelectionConsistent,
   sharePointFetchErrorText,
   sharePointRebindDecision,
+  resolveSharePointDriveAfterFetch,
   sharePointTokenPlan,
   siteDisplayName,
   type AddMountInputWithExtra,
@@ -430,7 +431,16 @@ export default function AddMountDialog({
   const [spDrives, setSpDrives] = useState<SharePointDrive[] | null>(null)
   const [spDrivesLoading, setSpDrivesLoading] = useState(false)
   const [spDrivesError, setSpDrivesError] = useState<string | null>(null)
-  const [spDrive, setSpDrive] = useState<SharePointDrive | null>(null)
+  const [spDrive, setSpDriveState] = useState<SharePointDrive | null>(null)
+  // 当前选库的同步镜像：选库列表慢响应回来时按它读用户
+  // 最新选择（重新获取期间亲手改选的库），不能读发请求
+  // 那一帧闭包里的旧 spDrive，否则慢响应会把亲手选的库
+  // 换回旧选择。所有写选择都走统一 setter 同步 ref。
+  const spDriveRef = useRef<SharePointDrive | null>(null)
+  const setSpDrive = (drive: SharePointDrive | null) => {
+    spDriveRef.current = drive
+    setSpDriveState(drive)
+  }
   const [spSaving, setSpSaving] = useState(false)
   const spTokenRef = useRef('')
   const spGuardRef = useRef(createWorkspaceFetchGuard())
@@ -464,6 +474,12 @@ export default function AddMountDialog({
   const [spBindingState, setSpBindingState] = useState<'idle' | 'loading' | 'ready' | 'failed'>(
     isSharePointReauth ? 'loading' : 'idle',
   )
+  // 绑定的最新值镜像：选库响应回来时按它判可选性，绑定
+  // 在拉列表期间迟到读到也不能用发请求时的旧闭包判。
+  const spBindingRef = useRef<SharePointBinding | null>(null)
+  spBindingRef.current = spBinding
+  const spBindingStateRef = useRef(spBindingState)
+  spBindingStateRef.current = spBindingState
   const spBindingGenRef = useRef(0)
   const loadSpBinding = () => {
     if (!reauthMount) return
@@ -1530,45 +1546,61 @@ export default function AddMountDialog({
       const list = result.drives ?? []
       spDrivesForRef.current = site.id
       setSpDrives(list)
-      // 粘贴的链接指向了某个文档库：能选就替用户选好它
-      // （用户亲手粘的链接，算明确选择）；已添加/没列出时
-      // 不默认选别的库蒙混过去，明说让用户手动选。
+      // 选择按响应回来这一刻的最新状态定，不读发请求时的
+      // 旧闭包：重新获取期间用户亲手改选的库优先保留（还
+      // 在新列表里可选时），链接预选与自动选都不许覆盖
+      // 它；亲手选的已不在新列表/不可选时明确清掉并明
+      // 说，绝不静默换成别的库（resolveSharePointDriveAfterFetch）。
       const preferred = spPreferredDriveRef.current
-      if (preferred) {
-        spPreferredDriveRef.current = null
-        const target = list.find((d) => d.id === preferred.id) ?? null
-        if (
-          target &&
-          sharePointDriveSelectable(target, {
-            reauth: !!reauthMount,
-            binding: spBinding,
-            bindingKnown: spBindingState === 'ready',
-          })
-        ) {
-          selectSpDrive(target, site, true)
+      spPreferredDriveRef.current = null
+      const selection = resolveSharePointDriveAfterFetch(list, {
+        reauth: !!reauthMount,
+        binding: spBindingRef.current,
+        bindingKnown: spBindingStateRef.current === 'ready',
+        explicitDrive: spDriveExplicitRef.current ? spDriveRef.current : null,
+        preferred,
+        currentId: spDriveRef.current?.id ?? '',
+      })
+      switch (selection.action) {
+        case 'keep-explicit':
+          // 保留亲手选择，换成新列表里的对象（已添加标记
+          // 等以最新列表为准）。
+          selectSpDrive(selection.drive, site, true)
+          return
+        case 'explicit-unavailable':
+          setSpDrive(null)
+          spDriveExplicitRef.current = false
+          onToast?.(
+            `你刚选的文档库「${selection.explicitName}」不在最新列表里，或已经不能选了，已清掉这个选择；请重新选一个文档库。`,
+            'error',
+          )
+          return
+        case 'apply-preferred':
+          // 粘贴的链接指向了某个文档库：能选就替用户选好
+          // 它（用户亲手粘的链接，算明确选择）。
+          selectSpDrive(selection.drive, site, true)
+          return
+        case 'preferred-unavailable': {
+          // 已添加/没列出时不默认选别的库蒙混过去，明说让
+          // 用户手动选。
+          setSpDrive(null)
+          spDriveExplicitRef.current = false
+          const target = preferred ? (list.find((d) => d.id === preferred.id) ?? null) : null
+          onToast?.(
+            target
+              ? `链接指向的文档库「${preferred?.name || target.name}」已经添加为网盘，不能重复添加；请手动选另一个文档库。`
+              : `链接指向的文档库「${preferred?.name ?? ''}」没在这个站点的列表里（可能没权限）；请手动选一个文档库。`,
+            'error',
+          )
           return
         }
-        setSpDrive(null)
-        spDriveExplicitRef.current = false
-        onToast?.(
-          target
-            ? `链接指向的文档库「${preferred.name || target.name}」已经添加为网盘，不能重复添加；请手动选另一个文档库。`
-            : `链接指向的文档库「${preferred.name}」没在这个站点的列表里（可能没权限）；请手动选一个文档库。`,
-          'error',
-        )
-        return
-      }
-      const pickedId = pickSharePointDrive(list, {
-        reauth: !!reauthMount,
-        currentId: spDrive?.id ?? '',
-        binding: spBinding,
-        bindingKnown: spBindingState === 'ready',
-      })
-      const picked = list.find((d) => d.id === pickedId) ?? null
-      if (picked) selectSpDrive(picked, site)
-      else {
-        setSpDrive(null)
-        spDriveExplicitRef.current = false
+        case 'auto-pick':
+          selectSpDrive(selection.drive, site)
+          return
+        case 'none':
+          setSpDrive(null)
+          spDriveExplicitRef.current = false
+          return
       }
     } catch (e) {
       if (!stillCurrent()) return
@@ -2162,6 +2194,49 @@ export default function AddMountDialog({
         )}
         {step === 5 && isSharePoint && spSite && spDrive && (
         <SharePointNameStep setStep={setStep} site={spSite} drive={spDrive} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} saving={spSaving} error={error} save={() => saveSharePointMount()} requestClose={requestClose} rebind={spRebind} />
+        )}
+        {/* 兜底出口：绑定迟到读到后清掉选择（选的库是另一
+            个网盘的 / 原库不在列表）可能发生在命名步，站点
+            也可能被刷新作废——任何状态都不能只剩空白死
+            局，明说选择已失效并给返回重选 + 取消。按钮按
+            场景自适应宽度，不拉满整行。 */}
+        {step === 4 && isSharePoint && !spSite && (
+          <>
+            <div className="dialog-body">
+              <div className="notice-box" role="alert">
+                刚才选的站点已失效（列表刷新后不在了，或绑定信息更新了）。回上一步重新选一个站点，再选它的文档库。
+              </div>
+            </div>
+            <div className="dialog-actions">
+              <button className="btn" style={{ width: 'fit-content' }} onClick={() => setStep(3)}>
+                返回选站点
+              </button>
+              <button className="btn" style={{ width: 'fit-content' }} onClick={requestClose}>
+                取消
+              </button>
+            </div>
+          </>
+        )}
+        {step === 5 && isSharePoint && (!spSite || !spDrive) && (
+          <>
+            <div className="dialog-body">
+              <div className="notice-box" role="alert">
+                刚才选的{spSite ? '文档库' : '站点和文档库'}已失效：绑定信息刚更新完，选的库不能再用了，或列表刷新后它不在了。没有替你换成别的库——回上一步重新选一个文档库再保存。
+              </div>
+            </div>
+            <div className="dialog-actions">
+              <button
+                className="btn-primary"
+                style={{ width: 'fit-content' }}
+                onClick={() => setStep(spSite ? 4 : 3)}
+              >
+                {spSite ? '返回选文档库' : '返回选站点'}
+              </button>
+              <button className="btn" style={{ width: 'fit-content' }} onClick={requestClose}>
+                取消
+              </button>
+            </div>
+          </>
         )}
 
       </div>

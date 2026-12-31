@@ -730,13 +730,13 @@ func TestValidateSharePointDriveBelongsToSite(t *testing.T) {
 		AccessToken: "tok",
 		Extra:       map[string]string{"site_id": "proj1", "site_name": "项目站", "drive_id": "lib1"},
 	}
-	if err := a.validateSharePointDriveBelongsToSite(ctx, base); err != nil {
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &base); err != nil {
 		t.Errorf("matching drive rejected: %v", err)
 	}
 	// 竞态错配：drive 不在这个站点下面，保存前明确拒绝。
 	mismatch := base
 	mismatch.Extra = map[string]string{"site_id": "proj1", "site_name": "项目站", "drive_id": "other-site-lib"}
-	err := a.validateSharePointDriveBelongsToSite(ctx, mismatch)
+	err := a.validateSharePointDriveBelongsToSite(ctx, &mismatch)
 	if err == nil || !strings.Contains(err.Error(), "对不上") || strings.Contains(err.Error(), "other-site-lib") {
 		t.Errorf("mismatch err = %v, want human 对不上 without internal id", err)
 	}
@@ -745,7 +745,164 @@ func TestValidateSharePointDriveBelongsToSite(t *testing.T) {
 	noToken := base
 	noToken.AccessToken = ""
 	noToken.Extra = map[string]string{"site_id": "proj1", "drive_id": "other-site-lib"}
-	if err := a.validateSharePointDriveBelongsToSite(ctx, noToken); err != nil {
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &noToken); err != nil {
 		t.Errorf("no-token should skip validation: %v", err)
+	}
+}
+
+// validateMock serves drives by bearer token: "old" is an
+// expired access token (401), "new"/"tok" list lib1+lib2,
+// "limited" is rate-limited (429). The token endpoint
+// redeems rt-old → new/rt-new and rejects anything else.
+func validateMock(t *testing.T) {
+	t.Helper()
+	graph := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer old":
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "InvalidAuthenticationToken", "message": "raw english"}})
+		case "Bearer limited":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "tooManyRequests", "message": "raw english"}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
+				map[string]any{"id": "lib1", "name": "Documents", "driveType": "documentLibrary", "webUrl": "https://contoso.sharepoint.com/sites/proj/Shared Documents"},
+				map[string]any{"id": "lib2", "name": "资料", "driveType": "documentLibrary", "webUrl": "https://contoso.sharepoint.com/sites/proj/资料"},
+			}})
+		}
+	}))
+	t.Cleanup(graph.Close)
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Form.Get("refresh_token") != "rt-old" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "new", "refresh_token": "rt-new", "expires_in": 3600,
+		})
+	}))
+	t.Cleanup(tokenSrv.Close)
+	oldBase, oldTokenURL := sharePointGraphBase, sharePointRefreshTokenURL
+	sharePointGraphBase, sharePointRefreshTokenURL = graph.URL, tokenSrv.URL
+	t.Cleanup(func() { sharePointGraphBase, sharePointRefreshTokenURL = oldBase, oldTokenURL })
+}
+
+// AT 过期 + RT 有效是向导久停的最常见情形：校验必须先用
+// RT 换新 AT 再校验，错配照样拦下，轮换的 RT 回填输入
+// 供保存落盘；匹配的库正常放行（不误拒）。
+func TestValidateSharePointExpiredAccessTokenRefreshes(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	validateMock(t)
+
+	mismatch := AddMountInput{
+		Provider: domain.ProviderSharePoint, AccessToken: "old", RefreshToken: "rt-old",
+		Extra: map[string]string{"site_id": "proj1", "site_name": "项目站", "drive_id": "other-site-lib"},
+	}
+	err := a.validateSharePointDriveBelongsToSite(ctx, &mismatch)
+	if err == nil || !strings.Contains(err.Error(), "对不上") {
+		t.Errorf("expired-AT mismatch err = %v, want 对不上 rejection after refresh", err)
+	}
+	if mismatch.AccessToken != "new" || mismatch.RefreshToken != "rt-new" {
+		t.Errorf("tokens not written back: AT=%q RT=%q, want new/rt-new", mismatch.AccessToken, mismatch.RefreshToken)
+	}
+
+	match := AddMountInput{
+		Provider: domain.ProviderSharePoint, AccessToken: "old", RefreshToken: "rt-old",
+		Extra: map[string]string{"site_id": "proj1", "site_name": "项目站", "drive_id": "lib1"},
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &match); err != nil {
+		t.Errorf("expired-AT matching drive rejected after refresh: %v", err)
+	}
+
+	// 只粘 RT（无 AT）：同样先换 AT 再校验。
+	rtOnly := AddMountInput{
+		Provider: domain.ProviderSharePoint, RefreshToken: "rt-old",
+		Extra: map[string]string{"site_id": "proj1", "drive_id": "other-site-lib"},
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &rtOnly); err == nil ||
+		!strings.Contains(err.Error(), "对不上") {
+		t.Errorf("RT-only mismatch err = %v, want 对不上 rejection", err)
+	}
+}
+
+// 校验跑不起来时 fail-closed：无 RT 的过期 AT、限流、RT
+// 本身失效都拒绝保存并人话分因，不再放行探针。
+func TestValidateSharePointFailClosed(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	validateMock(t)
+
+	expired := AddMountInput{
+		Provider: domain.ProviderSharePoint, AccessToken: "old",
+		Extra: map[string]string{"site_id": "proj1", "drive_id": "lib1"},
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &expired); err == nil ||
+		!strings.Contains(err.Error(), "授权已过期") || !strings.Contains(err.Error(), "没有保存") {
+		t.Errorf("expired no-RT err = %v, want 授权已过期 + 没有保存", err)
+	}
+
+	limited := AddMountInput{
+		Provider: domain.ProviderSharePoint, AccessToken: "limited",
+		Extra: map[string]string{"site_id": "proj1", "drive_id": "lib1"},
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &limited); err == nil ||
+		!strings.Contains(err.Error(), "限流") || !strings.Contains(err.Error(), "没有保存") {
+		t.Errorf("429 err = %v, want 限流 + 没有保存", err)
+	}
+
+	deadRT := AddMountInput{
+		Provider: domain.ProviderSharePoint, AccessToken: "old", RefreshToken: "rt-dead",
+		Extra: map[string]string{"site_id": "proj1", "drive_id": "lib1"},
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &deadRT); err == nil ||
+		!strings.Contains(err.Error(), "Refresh Token") || strings.Contains(err.Error(), "invalid_grant") {
+		t.Errorf("dead RT err = %v, want human Refresh Token wording, no raw code", err)
+	}
+}
+
+// 校验走每盘代理：图接口直连只会 401，代理入口才给列表。
+// 设了每盘代理的用户校验必须经代理生效，不静默跳过。
+func TestValidateSharePointUsesMountProxy(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	validateMock(t)
+	// 非回环目标：回环地址按设计绕过代理，代理永远看不到
+	// 请求。代理入口直接应答列表，目标主机不会被真拨号。
+	sharePointGraphBase = "http://graph.example.test"
+
+	var mu sync.Mutex
+	var proxied []string
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxied = append(proxied, r.URL.String())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{
+			map[string]any{"id": "lib1", "name": "Documents", "driveType": "documentLibrary", "webUrl": "https://contoso.sharepoint.com/sites/proj/Shared Documents"},
+		}})
+	}))
+	t.Cleanup(proxySrv.Close)
+	proxyAddr := strings.TrimPrefix(proxySrv.URL, "http://")
+	entry, err := a.SaveProxy(ProxyEntry{Name: "校验代理", Type: "http", Addr: proxyAddr})
+	if err != nil {
+		t.Fatalf("SaveProxy: %v", err)
+	}
+
+	in := AddMountInput{
+		Provider: domain.ProviderSharePoint, AccessToken: "old", ProxyRef: entry.ID,
+		Extra: map[string]string{"site_id": "proj1", "drive_id": "lib1"},
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, &in); err != nil {
+		t.Errorf("validation through mount proxy rejected: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(proxied) == 0 || !strings.Contains(proxied[0], "/sites/proj1/drives") {
+		t.Errorf("proxy saw %v, want the drives list request through the mount proxy", proxied)
 	}
 }
