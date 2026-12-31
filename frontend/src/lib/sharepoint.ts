@@ -79,6 +79,52 @@ export const SHAREPOINT_PRIVATE_HINT =
 // closing the wizard recovered (2026-12-30 audit).
 export type SharePointChain = 'sites' | 'resolve' | 'drives'
 
+// sharePointDrivesResponseCurrent: a drive-list response may
+// install only when it is still the drives chain's newest run
+// AND it was fetched for the site still selected. The race it
+// kills (2026-12-31 audit): drives for site A slow-loading,
+// user goes back, picks site B, clicks 下一步 — A's response
+// landed under B's name, auto-picked A's first library, and
+// saving produced a site_id/drive_id mismatched mount.
+export function sharePointDrivesResponseCurrent(opts: {
+  fetchGen: number
+  currentGen: number
+  fetchSiteId: string
+  currentSiteId: string
+}): boolean {
+  return opts.fetchGen === opts.currentGen && opts.fetchSiteId !== '' && opts.fetchSiteId === opts.currentSiteId
+}
+
+// sharePointDrivesShouldAutoFetch: entering (or sitting on) the
+// drive step with no list for the selected site must fetch by
+// itself — a superseded chain clearing its loading used to
+// leave the step silently blank until a manual 重新获取.
+// An error state does NOT auto-retry (that would loop); it
+// shows the inline error + retry instead.
+export function sharePointDrivesShouldAutoFetch(opts: {
+  step: number
+  siteId: string
+  drivesForSiteId: string
+  loading: boolean
+  hasError: boolean
+}): boolean {
+  return opts.step === 4 && opts.siteId !== '' && opts.drivesForSiteId !== opts.siteId && !opts.loading && !opts.hasError
+}
+
+// sharePointSelectionConsistent: save-time guard — the picked
+// drive must come from the list fetched for the picked site.
+// Anything else (stale list, cross-site pick) must go back to
+// the drive step and refetch, never save a mismatched binding.
+export function sharePointSelectionConsistent(opts: {
+  siteId: string
+  driveId: string
+  drivesForSiteId: string
+  drives: SharePointDrive[] | null
+}): boolean {
+  if (!opts.siteId || !opts.driveId || opts.drivesForSiteId !== opts.siteId || !opts.drives) return false
+  return opts.drives.some((d) => d.id === opts.driveId)
+}
+
 export function createSharePointLoadingTracker() {
   const latest = new Map<SharePointChain, number>()
   return {

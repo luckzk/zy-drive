@@ -331,6 +331,9 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	if err := a.checkSharePointDriveFree(in, ""); err != nil {
 		return nil, err
 	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, in); err != nil {
+		return nil, err
+	}
 	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
 		return nil, err
@@ -1524,6 +1527,9 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 		}
 	}
 	if err := a.checkSharePointDriveFree(in, id); err != nil {
+		return nil, err
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, in); err != nil {
 		return nil, err
 	}
 	// 189 family mount (Phase 7): a re-authorization keeps the

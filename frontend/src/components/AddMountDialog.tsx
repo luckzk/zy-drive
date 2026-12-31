@@ -79,7 +79,10 @@ import {
   pickSharePointDrive,
   sharePointAutoMountName,
   sharePointDriveSelectable,
+  sharePointDrivesResponseCurrent,
+  sharePointDrivesShouldAutoFetch,
   sharePointExtraOf,
+  sharePointSelectionConsistent,
   sharePointFetchErrorText,
   sharePointRebindDecision,
   sharePointTokenPlan,
@@ -435,7 +438,19 @@ export default function AddMountDialog({
   // 取代的链结束时清自己的 loading，不永久卡死（见
   // createSharePointLoadingTracker）。
   const spLoadingRef = useRef(createSharePointLoadingTracker())
+  // 选库链自己的代次守卫（不与站点/链接链共用）：换站点 /
+  // 粘贴链接解析 / 换 Token 时失效它，旧站点的慢响应回来
+  // 直接丢弃，绝不装到新站点名下（2026-12-31 审计竞态）。
+  const spDrivesGenRef = useRef(0)
+  // 当前选中站点的同步镜像：响应回来时按它校验站点没换。
+  const spSiteRef = useRef<SharePointSite | null>(null)
   const spDrivesForRef = useRef('')
+  // 作废在途的选库请求并清 loading：被作废的响应回来既不
+  // 装列表也不自动选库，选库步靠自动拉取补上新站点的列表。
+  const invalidateSpDrives = () => {
+    spDrivesGenRef.current += 1
+    setSpDrivesLoading(false)
+  }
   // 选库套用的名字建议（与 Drime autoNameRef 同规矩：只在
   // 名字框为空或还留着上次建议时覆盖，用户改过的不动）。
   const spAutoNameRef = useRef('')
@@ -1390,7 +1405,19 @@ export default function AddMountDialog({
       setSpSitesQuery(search)
       // 刷新后选中的站点不在新列表里：选择作废，不留幽灵
       // 选择让下一步把人带去一个看不见的站点。
-      setSpSite((cur) => (cur && (result.sites ?? []).some((x) => x.id === cur.id) ? cur : null))
+      setSpSite((cur) => {
+        const next = cur && (result.sites ?? []).some((x) => x.id === cur.id) ? cur : null
+        if (next?.id !== cur?.id) {
+          // 选中站点不在新列表里：连同它的文档库选择一起
+          // 作废，在途选库响应也不许再装回来。
+          spSiteRef.current = next
+          invalidateSpDrives()
+          setSpDrives(null)
+          setSpDrive(null)
+          spDrivesForRef.current = ''
+        }
+        return next
+      })
     } catch (e) {
       if (!spGuardRef.current.isCurrent(mine)) return
       const text = sharePointFetchErrorText('sites', friendlyError(e))
@@ -1402,9 +1429,12 @@ export default function AddMountDialog({
   }
 
   const selectSpSite = (site: SharePointSite) => {
-    if (spSite?.id !== site.id) {
+    if (spSiteRef.current?.id !== site.id) {
       // 换站点：上一个站点的文档库列表与选择作废，链接预选
-      // 的库也作废（手动选站点时不再套用旧链接的库）。
+      // 的库也作废（手动选站点时不再套用旧链接的库）；在途
+      // 的旧站点选库请求失效并清 loading——它慢响应回来不
+      // 许装到新站点名下，选库步会自动拉新站点的列表。
+      invalidateSpDrives()
       setSpDrives(null)
       setSpDrivesError(null)
       setSpDrive(null)
@@ -1412,6 +1442,7 @@ export default function AddMountDialog({
       spDrivesForRef.current = ''
       spPreferredDriveRef.current = null
     }
+    spSiteRef.current = site
     setSpSite(site)
   }
 
@@ -1448,7 +1479,13 @@ export default function AddMountDialog({
         : `已打开站点「${siteDisplayName(site)}」，下一步选它的文档库。`
       onToast?.(text, 'ok')
       // 强制选库步重拉：哪怕解析回的是刚选过的同一个站点，
-      // 链接预选的库也要走一遍套用逻辑，不能吃旧列表。
+      // 链接预选的库也要走一遍套用逻辑，不能吃旧列表；在途
+      // 的旧选库请求一并失效，免得它回来覆盖预选逻辑。
+      invalidateSpDrives()
+      setSpDrives(null)
+      setSpDrivesError(null)
+      setSpDrive(null)
+      spDriveExplicitRef.current = false
       spDrivesForRef.current = ''
       setStep(4)
     } catch (e) {
@@ -1472,14 +1509,24 @@ export default function AddMountDialog({
       setSpDrivesError('授权已过期：回上一步重新授权后再来选文档库。')
       return
     }
-    const mine = spGuardRef.current.begin()
+    const mine = ++spDrivesGenRef.current
     spLoadingRef.current.claim('drives', mine)
     const site = spSite
+    // 响应只许装回它拉的那个站点：代次被换站点/解析链接/
+    // 换 Token 失效、或选中站点已换，整份丢弃（不装列表、
+    // 不自动选库），选库步自动拉当前站点的列表补上。
+    const stillCurrent = () =>
+      sharePointDrivesResponseCurrent({
+        fetchGen: mine,
+        currentGen: spDrivesGenRef.current,
+        fetchSiteId: site.id,
+        currentSiteId: spSiteRef.current?.id ?? '',
+      })
     setSpDrivesLoading(true)
     setSpDrivesError(null)
     try {
       const result = await api.listSharePointDrives(token, site.id)
-      if (!spGuardRef.current.isCurrent(mine)) return
+      if (!stillCurrent()) return
       const list = result.drives ?? []
       spDrivesForRef.current = site.id
       setSpDrives(list)
@@ -1524,7 +1571,7 @@ export default function AddMountDialog({
         spDriveExplicitRef.current = false
       }
     } catch (e) {
-      if (!spGuardRef.current.isCurrent(mine)) return
+      if (!stillCurrent()) return
       const text = sharePointFetchErrorText('drives', friendlyError(e), siteDisplayName(site))
       setSpDrivesError(text)
       onToast?.(text, 'error')
@@ -1601,6 +1648,26 @@ export default function AddMountDialog({
       setError('还差一步：回上一步选好站点和文档库再保存。')
       return
     }
+    if (
+      !sharePointSelectionConsistent({
+        siteId: spSite.id,
+        driveId: spDrive.id,
+        drivesForSiteId: spDrivesForRef.current,
+        drives: spDrives,
+      })
+    ) {
+      // 选的库不是当前站点的列表里选的（竞态残留）：绝不
+      // 保存错配绑定，回选库步重拉当前站点的列表再选。
+      invalidateSpDrives()
+      setSpDrives(null)
+      setSpDrivesError(null)
+      setSpDrive(null)
+      spDriveExplicitRef.current = false
+      spDrivesForRef.current = ''
+      setError('选的文档库和站点对不上，已回选文档库步重新拉列表，请重新选一个再保存。')
+      setStep(4)
+      return
+    }
     if (!displayName.trim()) {
       setError('请给网盘起个名字。')
       return
@@ -1630,22 +1697,37 @@ export default function AddMountDialog({
   useEffect(() => {
     if (!isSharePoint) return
     if (step === 3 && spTokenRef.current !== accessToken.trim()) {
+      spSiteRef.current = null
       setSpSite(null)
       setSpDrive(null)
       spDriveExplicitRef.current = false
       spPreferredDriveRef.current = null
       setSpSiteUrlError(null)
+      invalidateSpDrives()
       setSpDrives(null)
+      setSpDrivesError(null)
       spDrivesForRef.current = ''
       void fetchSpSites('')
     }
-    if (step === 4 && spSite && spDrivesForRef.current !== spSite.id && !spDrivesLoading) {
+    // 选库步没有当前站点的列表就自动拉（进本步、换站点后
+    // 进来、被取代的链清了 loading 后都靠它补拉，不静默
+    // 空白）；错误态不自动重试，行内报错+重试按钮处理。
+    if (
+      spSite &&
+      sharePointDrivesShouldAutoFetch({
+        step,
+        siteId: spSite.id,
+        drivesForSiteId: spDrivesForRef.current,
+        loading: spDrivesLoading,
+        hasError: !!spDrivesError,
+      })
+    ) {
       void fetchSpDrives()
     }
     // fetchSpSites/fetchSpDrives 每渲染重建，靠上面的条件防
     // 重复拉取（拉到后 token/站点标记即对上）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, isSharePoint, accessToken, spSite])
+  }, [step, isSharePoint, accessToken, spSite, spDrivesLoading, spDrivesError])
 
   // (C) one-page form: test the config without saving anything.
   // A pass records the exact input it ran against; editing any

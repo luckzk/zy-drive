@@ -282,6 +282,46 @@ func (a *App) checkSharePointDriveFree(in AddMountInput, excludeID string) error
 	return nil
 }
 
+// validateSharePointDriveBelongsToSite is the save-time
+// backstop against a site_id/drive_id mismatched binding
+// (wizard race, 2026-12-31 audit): when the input carries a
+// site, a drive and an access token, the drive must appear in
+// that site's library list or the save is refused in plain
+// language. No token (refresh-token-only paste) or no site
+// recorded: nothing to verify against here — the wizard's own
+// consistency guard and the root probe still gate the save.
+func (a *App) validateSharePointDriveBelongsToSite(ctx context.Context, in AddMountInput) error {
+	if in.Provider != domain.ProviderSharePoint {
+		return nil
+	}
+	driveID := sharePointDriveID(in)
+	siteID := sharePointField(in, "site_id", in.SiteID)
+	token := strings.TrimSpace(in.AccessToken)
+	if driveID == "" || siteID == "" || token == "" {
+		return nil
+	}
+	list, err := a.ListSharePointDrives(ctx, token, siteID)
+	if err != nil {
+		// Only a definitive mismatch blocks the save. A list
+		// failure (expired access token with a refresh token
+		// alongside, transient network) is the root probe's
+		// call to make — blocking here would reject saves the
+		// driver could have refreshed its way through.
+		log.Printf("sharepoint: 保存前校验文档库归属拉列表失败，放行探针判定: %v", err)
+		return nil
+	}
+	for _, d := range list.Drives {
+		if d.ID == driveID {
+			return nil
+		}
+	}
+	siteName := sharePointField(in, "site_name", in.SiteName)
+	if siteName == "" {
+		siteName = "选的站点"
+	}
+	return fmt.Errorf("app: 选的文档库不在站点「%s」下面，站点和文档库对不上，没有保存。请回选文档库步重新选一个再保存", siteName)
+}
+
 // graphError is a Graph failure with its HTTP status and
 // error code kept for the plain-language mapping; the raw
 // message only ever reaches the log.
@@ -747,6 +787,15 @@ func parseSharePointSiteURL(raw string) (host string, segments []string, baseLen
 		if derr != nil {
 			return "", nil, 0, formatErr
 		}
+		// A decoded segment still carrying a slash is a
+		// double-encoded path (%252Fsites%252F…): it names no
+		// site, and letting the candidate walk chew through it
+		// used to land on the root site silently.
+		if strings.ContainsAny(decoded, `/\`) ||
+			strings.Contains(strings.ToLower(decoded), "%2f") ||
+			strings.Contains(strings.ToLower(decoded), "%5c") {
+			return "", nil, 0, formatErr
+		}
 		segments = append(segments, decoded)
 	}
 	// Sharing links: /:f:/r/sites/<名>/… (also :w: :x: :s: …)
@@ -763,6 +812,13 @@ func parseSharePointSiteURL(raw string) (host string, segments []string, baseLen
 			return "", nil, 0, fmt.Errorf("app: 解析站点链接失败：这是文件或文件夹的分享链接，链接里看不出它属于哪个站点，不能直接拿来添加。请在浏览器打开这个链接，进到站点或文档库页面后，复制浏览器地址栏的地址再粘贴（应像 https://你的组织.sharepoint.com/sites/项目组），或在列表里选站点")
 		}
 		segments = segments[2:]
+	}
+	// A first segment still carrying a colon is a mangled
+	// sharing link (missing a colon, truncated paste): site
+	// names never contain one. Error plainly instead of
+	// walking candidates down to the root site.
+	if len(segments) >= 1 && strings.Contains(segments[0], ":") {
+		return "", nil, 0, fmt.Errorf("app: 解析站点链接失败：这像是一个没粘贴完整的分享链接，链接里看不出它属于哪个站点，不能直接拿来添加。请在浏览器打开站点或文档库页面，复制浏览器地址栏的完整地址再粘贴（应像 https://你的组织.sharepoint.com/sites/项目组），或在列表里选站点")
 	}
 	// View-page containers are never part of a site path.
 	for i, seg := range segments {
@@ -896,13 +952,31 @@ func (a *App) ResolveSharePointSite(ctx context.Context, accessToken, siteURL st
 					site.IsRoot = n == 0
 					resolved := SharePointResolvedSite{Site: site}
 					if remaining := segments[n:]; len(remaining) > 0 {
-						if drives, derr := a.ListSharePointDrives(ctx, accessToken, site.ID); derr == nil {
+						drives, derr := a.ListSharePointDrives(ctx, accessToken, site.ID)
+						matched := false
+						if derr == nil {
 							if drive, ok := matchSharePointDrive(drives.Drives, remaining); ok {
 								resolved.DriveID = drive.ID
 								resolved.DriveName = drive.Name
+								matched = true
 							}
 						} else {
 							log.Printf("sharepoint: 链接解析到站点后拉文档库定位失败（选库步再拉）: %v", derr)
+						}
+						// Landing on the ROOT site with a
+						// non-empty pasted path is only honest
+						// when that path names one of the root
+						// site's libraries (…/Shared Documents).
+						// Anything else (/foo/bar, a truncated or
+						// mistyped paste) resolved to no site at
+						// all — silently opening the root site
+						// added the wrong drive (2026-12-31
+						// audit). Only a true root URL (no path)
+						// opens the root site unconditionally.
+						if n == 0 && !matched {
+							return SharePointResolvedSite{}, humanResolveSharePointError(
+								&graphError{status: http.StatusNotFound, code: "itemNotFound",
+									msg: "pasted path matches no site or root library"}, scopes)
 						}
 					}
 					return resolved, nil

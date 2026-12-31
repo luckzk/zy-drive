@@ -54,3 +54,23 @@ test('原始英文/内部 ID 仍不露：人话短语带原始尾巴也不透传
   const scrubbed = friendlyErrorOrNull('mnt-abc123 的授权已过期，请重新授权')
   assert.ok(scrubbed && !scrubbed.includes('mnt-abc123'), scrubbed)
 })
+
+test('删源失败/GPG 人话透传，不只剩「失败」', () => {
+  // 跨云移动已复制成功、删源失败：吞掉这句会误判没传。
+  for (const human of [
+    '已复制到目标，但删除源文件失败（源文件还在），请稍后重试',
+    '文件损坏或不是 GPG 文件',
+    '这个文件没有加密，不需要解密',
+    '没有对应的私钥，或这把私钥解不开这个文件',
+    '没有对应的私钥，请先导入',
+    '密码不对，请重试',
+    '这个文件是密码加密的，请输入解密密码',
+    '写入解密文件失败',
+  ]) {
+    assert.equal(friendlyErrorOrNull(human), human, human)
+    assert.equal(friendlyError(new Error(`app: ${human}`)), human, human)
+  }
+  // 中文句带原始英文尾巴仍不透传。
+  const dirty = friendlyErrorOrNull('删除源文件失败 operation error AccessDenied')
+  assert.ok(dirty === null || !/operation error|AccessDenied/.test(dirty), dirty)
+})

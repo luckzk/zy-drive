@@ -531,6 +531,11 @@ func TestParseSharePointSiteURL(t *testing.T) {
 		{"https://contoso.sharepoint.com/:f:/t/team1/Eabc123", "", "", 0, "分享链接"},
 		{"https://contoso.sharepoint.com/:x:/g/sites/proj/Eabc123", "", "", 0, "分享链接"},
 		{"https://contoso.sharepoint.com/:f:/r/", "", "", 0, "分享链接"},
+		// 粘残/拼错的分享链接与双重编码：解析层明确报错，
+		// 不许候选走查落到根站点（2026-12-31 审计）。
+		{"https://contoso.sharepoint.com/:f/g/personal/u_contoso_com/Eabc123", "", "", 0, "分享链接"},
+		{"https://contoso.sharepoint.com/f:/g/personal/u_contoso_com/Eabc123", "", "", 0, "分享链接"},
+		{"https://contoso.sharepoint.com/%252Fsites%252Fproj", "", "", 0, "不像一个完整"},
 		{"https://example.com/sites/proj", "", "", 0, "不是 SharePoint 地址"},
 		{"https://contoso-admin.sharepoint.com/", "", "", 0, "管理中心"},
 		{"https://contoso.sharepoint.com/sites", "", "", 0, "缺少站点名"},
@@ -658,6 +663,12 @@ func TestResolveSharePointSiteErrors(t *testing.T) {
 		// 地址（2026-12-30 审计，旧行为一路下一步加错盘）。
 		{"https://contoso.sharepoint.com/:f:/g/personal/u_contoso_com/Eabc123?e=xyz", "分享链接"},
 		{"https://contoso.sharepoint.com/:w:/s/proj/Eabc123?e=xyz", "分享链接"},
+		// 畸形路径不回退根站点：/foo/bar 不是站点也不是根
+		// 站点文档库，明确报找不到（旧行为静默打开根站点）。
+		{"https://contoso.sharepoint.com/foo/bar", "找不到这个站点"},
+		{"https://contoso.sharepoint.com/foo", "找不到这个站点"},
+		{"https://contoso.sharepoint.com/:f/g/personal/u_contoso_com/Eabc123", "分享链接"},
+		{"https://contoso.sharepoint.com/%252Fsites%252Fproj", "不像一个完整"},
 	}
 	for _, tc := range cases {
 		_, err := a.ResolveSharePointSite(ctx, "tok", tc.url)
@@ -706,5 +717,35 @@ func TestTokenScopes(t *testing.T) {
 	}
 	if tokenScopes("opaque") != nil {
 		t.Error("opaque token must yield nil scopes")
+	}
+}
+
+func TestValidateSharePointDriveBelongsToSite(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	resolveMock(t) // /sites/proj1/drives → lib1, lib2
+
+	base := AddMountInput{
+		Provider:    domain.ProviderSharePoint,
+		AccessToken: "tok",
+		Extra:       map[string]string{"site_id": "proj1", "site_name": "项目站", "drive_id": "lib1"},
+	}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, base); err != nil {
+		t.Errorf("matching drive rejected: %v", err)
+	}
+	// 竞态错配：drive 不在这个站点下面，保存前明确拒绝。
+	mismatch := base
+	mismatch.Extra = map[string]string{"site_id": "proj1", "site_name": "项目站", "drive_id": "other-site-lib"}
+	err := a.validateSharePointDriveBelongsToSite(ctx, mismatch)
+	if err == nil || !strings.Contains(err.Error(), "对不上") || strings.Contains(err.Error(), "other-site-lib") {
+		t.Errorf("mismatch err = %v, want human 对不上 without internal id", err)
+	}
+	// 没 token / 没 site 记录时无从校验，不拦（向导一致性
+	// 守卫 + 根探针仍在）。
+	noToken := base
+	noToken.AccessToken = ""
+	noToken.Extra = map[string]string{"site_id": "proj1", "drive_id": "other-site-lib"}
+	if err := a.validateSharePointDriveBelongsToSite(ctx, noToken); err != nil {
+		t.Errorf("no-token should skip validation: %v", err)
 	}
 }

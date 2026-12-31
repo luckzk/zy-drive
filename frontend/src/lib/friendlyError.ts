@@ -83,6 +83,24 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   ) {
     return m.replace(/mnt-[0-9a-f]+/gi, '这个网盘')
   }
+  // Backend plain-language Chinese sentences in general
+  // (跨云移动「已复制到目标，但删除源文件失败…」、GPG「文件
+  // 损坏或不是 GPG 文件」「没有对应的私钥…」等): the phrase
+  // whitelist above kept missing new ones and the transfer row
+  // showed bare「失败」— for the move case that reads as
+  // "nothing transferred" when the copy actually landed
+  // (2026-12-31 audit). A sentence that is mostly Chinese and
+  // carries no raw-error markers (status codes, URLs, English
+  // error phrases, file paths) is the backend talking to the
+  // user: pass it through. Anything with raw markers falls
+  // through to the translations below or null.
+  if (
+    /[\u4e00-\u9fff]/.test(m) &&
+    !/StatusCode|operation error|https?:\/\/|invalid_|AccessDenied|unauthorized|(?<![0-9A-Za-z])(401|403|404|429|507)(?![0-9A-Za-z])|\/(Users|home|tmp|var)\/|\.go:\d/i.test(m) &&
+    !/[A-Za-z]{3,}( [A-Za-z]{3,}){2,}/.test(m)
+  ) {
+    return m.replace(/mnt-[0-9a-f]+/gi, '这个网盘')
+  }
   if (/auth_expired|unauthorized|401|token expired|session expired|reauthor/i.test(m)) return '授权已过期，请重新授权后再试。'
   // 189 天翼云盘（Phase 5，G7）：驱动直接出中文人话错误（源头
   // 翻译），这里只认它的中文形态——额度错与会话过期都只有 189

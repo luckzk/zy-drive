@@ -391,6 +391,9 @@ export function SharePointDriveStep({
           </div>
         )}
         {drivesLoading && !drives && <Skeletons />}
+        {!drives && !drivesLoading && !drivesError && (
+          <div className="notice-box">正在获取这个站点的文档库…</div>
+        )}
         {drivesError && <ListError error={drivesError} loading={drivesLoading} onRetry={() => void fetchDrives()} />}
         {drives && drives.length === 0 && !drivesLoading && (
           <div className="notice-box">{drivesEmptyText(siteName)}</div>

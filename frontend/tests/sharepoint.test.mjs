@@ -21,7 +21,10 @@ import {
   sharePointBindingLabel,
   sharePointBoundMissing,
   sharePointDriveSelectable,
+  sharePointDrivesResponseCurrent,
+  sharePointDrivesShouldAutoFetch,
   sharePointExtraOf,
+  sharePointSelectionConsistent,
   sharePointFetchErrorText,
   sharePointRebindDecision,
   sharePointTokenPlan,
@@ -261,4 +264,60 @@ test('交叉操作 loading 清除：被别的链取代也清自己的，同链�
   tracker.claim('sites', 6)
   assert.equal(tracker.shouldClear('sites', 5), false)
   assert.equal(tracker.shouldClear('sites', 6), true)
+})
+
+test('选库竞态：旧站点慢响应丢弃，不装到新站点名下', () => {
+  // A 站点选库慢拉中（gen=1）回上一步换 B 站点（代次失效
+  // gen=2）再下一步：A 的响应回来必须整份丢弃。
+  assert.equal(
+    sharePointDrivesResponseCurrent({ fetchGen: 1, currentGen: 2, fetchSiteId: 'site-a', currentSiteId: 'site-b' }),
+    false,
+  )
+  // 代次没失效但选中站点已换，同样丢弃。
+  assert.equal(
+    sharePointDrivesResponseCurrent({ fetchGen: 3, currentGen: 3, fetchSiteId: 'site-a', currentSiteId: 'site-b' }),
+    false,
+  )
+  // 同代次同站点才装。
+  assert.equal(
+    sharePointDrivesResponseCurrent({ fetchGen: 3, currentGen: 3, fetchSiteId: 'site-b', currentSiteId: 'site-b' }),
+    true,
+  )
+})
+
+test('选库步自动拉：无当前站点列表就拉，错误态不自动重试', () => {
+  const base = { step: 4, siteId: 'site-b', drivesForSiteId: '', loading: false, hasError: false }
+  assert.equal(sharePointDrivesShouldAutoFetch(base), true)
+  // 被取代的链清了 loading、列表还是旧站点的：补拉。
+  assert.equal(sharePointDrivesShouldAutoFetch({ ...base, drivesForSiteId: 'site-a' }), true)
+  // 已有当前站点列表 / 正在拉 / 不在选库步：不拉。
+  assert.equal(sharePointDrivesShouldAutoFetch({ ...base, drivesForSiteId: 'site-b' }), false)
+  assert.equal(sharePointDrivesShouldAutoFetch({ ...base, loading: true }), false)
+  assert.equal(sharePointDrivesShouldAutoFetch({ ...base, step: 3 }), false)
+  // 错误态行内报错+手动重试，自动重试会死循环。
+  assert.equal(sharePointDrivesShouldAutoFetch({ ...base, hasError: true }), false)
+})
+
+test('保存一致性：选的库必须来自当前站点的列表', () => {
+  assert.equal(
+    sharePointSelectionConsistent({ siteId: 'site-b', driveId: 'drv-z', drivesForSiteId: 'site-b', drives }),
+    false,
+  )
+  assert.equal(
+    sharePointSelectionConsistent({ siteId: 'site-1', driveId: 'drv-b', drivesForSiteId: 'site-1', drives }),
+    true,
+  )
+  // 列表是旧站点的（竞态残留）：不许保存。
+  assert.equal(
+    sharePointSelectionConsistent({ siteId: 'site-b', driveId: 'drv-b', drivesForSiteId: 'site-a', drives }),
+    false,
+  )
+  assert.equal(
+    sharePointSelectionConsistent({ siteId: 'site-1', driveId: '', drivesForSiteId: 'site-1', drives }),
+    false,
+  )
+  assert.equal(
+    sharePointSelectionConsistent({ siteId: 'site-1', driveId: 'drv-b', drivesForSiteId: 'site-1', drives: null }),
+    false,
+  )
 })
