@@ -58,7 +58,9 @@ import {
 import GPGDecryptDialog from './GPGDecryptDialog'
 import { PlayerStartingPill, usePlayerStarting } from './PlayerStarting'
 import { IconUpload } from './icons'
-import { buildCrumbs, readSortPref, sortNodes, type Crumb, type SearchTarget } from './file-browser/utils'
+import { buildCrumbs, readSortPref, sortNodes, ZY_DRAG_TYPE, type Crumb, type CrumbDnd, type FileDnd, type SearchTarget } from './file-browser/utils'
+import { dragMoveRejectReason } from '../lib/flowBatch'
+import Dialog from './Dialog'
 import { BrowserToolbar, BulkBar, DropHighlight } from './file-browser/toolbar'
 import { DeleteDialog, ImageHostDialog, NewFolderDialog, RenameDialog, TargetDialogs } from './file-browser/dialogs'
 
@@ -679,6 +681,18 @@ export default function FileBrowser({
   }
   const [moveMount, setMoveMount] = useState<Mount | null>(null)
   const [moveRefs, setMoveRefs] = useState<string[]>([])
+  // 批4 拖拽移动状态：拖起的节点（勾选集或单行）、当前悬停
+  // 落点 key/是否可放、拖拽提示条、同名冲突待确认。
+  const dragNodesRef = useRef<Node[]>([])
+  const [dropKey, setDropKey] = useState<string | null>(null)
+  const [dropValid, setDropValid] = useState(false)
+  const [dropHint, setDropHint] = useState<{ text: string; valid: boolean } | null>(null)
+  const [pendingDropMove, setPendingDropMove] = useState<{
+    refs: string[]
+    targetRef: string
+    targetName: string
+    collisions: string[]
+  } | null>(null)
   const [renameTarget, setRenameTarget] = useState<Node | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [renameError, setRenameError] = useState<string | null>(null)
@@ -1088,17 +1102,13 @@ export default function FileBrowser({
     }
   }
 
-  const handleMoveConfirm = async (targetRef: string) => {
-    if (!moveMount || moveRefs.length === 0 || batchBusy) return
-    const dst = moveMount
-    const refs = moveRefs
-    setMoveMount(null)
-    setMoveRefs([])
+  const doMove = async (refs: string[], dst: Mount, targetRef: string, targetName?: string) => {
+    if (refs.length === 0 || batchBusy) return
     setBatchBusy(true)
     try {
       const res = await api.moveNodes(mount.id, refs, dst.id, targetRef)
       if (!res) throw new Error('移动没有返回结果。')
-      const failed = res.failed?.length ? `；${res.failed.length} 个没移动：${res.failed.map((s) => `${s.path}（${s.reason}）`).join('、')}` : ''
+      const failed = res.failed?.length ? `；${res.failed.length} 个没移动：${res.failed.map((x) => `${x.path}（${x.reason}）`).join('、')}` : ''
       setChecked((prev) => {
         const next = new Set(prev)
         refs.forEach((r) => next.delete(r))
@@ -1106,7 +1116,10 @@ export default function FileBrowser({
       })
       if (dst.id === mount.id) {
         // 同盘：Rename 已同步完成，刷新即可。
-        onToast?.(`已移动 ${res.done?.length ?? 0} 个到 ${dst.displayName}${failed}。`, res.failed?.length ? 'error' : undefined)
+        onToast?.(
+          `已在「${dst.displayName}」移动 ${res.done?.length ?? 0} 个${targetName ? `到「${targetName}」` : ''}${failed}。`,
+          res.failed?.length ? 'error' : undefined,
+        )
         void load(true)
       } else {
         // 跨盘：文件在复制队列里跑，源文件由 worker 在各自复制
@@ -1119,10 +1132,184 @@ export default function FileBrowser({
         startMoveCleanupPoll((res.transfers ?? []).filter((t): t is Transfer => !!t), refs)
       }
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${mount.displayName}」移动失败：${friendlyError(e)}`, 'error')
     } finally {
       setBatchBusy(false)
     }
+  }
+
+  const handleMoveConfirm = async (targetRef: string) => {
+    if (!moveMount || moveRefs.length === 0 || batchBusy) return
+    const dst = moveMount
+    const refs = moveRefs
+    setMoveMount(null)
+    setMoveRefs([])
+    await doMove(refs, dst, targetRef)
+  }
+
+  // ---- 批4 拖拽移动（同盘）----
+  // 行/卡片拖到文件夹行/卡片或面包屑段。不可放目标（保险库/
+  // 只读/自己/子文件夹/当前文件夹）拖拽中明示原因、松手不
+  // 静默；同名冲突先确认（不静默覆盖）；跨盘拖放不开放——
+  // 拖到侧栏盘名会被明确拒绝（Sidebar），复制/移动跨盘走
+  // 「复制到…/移动到…」对话框，语义在对话框里说清。
+  const currentPath = crumbs.length === 0 ? '/' : `/${crumbs.map((c) => c.name).join('/')}`
+  const clearDragState = () => {
+    dragNodesRef.current = []
+    setDropKey(null)
+    setDropHint(null)
+  }
+  const dropReject = (targetName: string, targetPath: string) =>
+    dragMoveRejectReason({
+      dragged: dragNodesRef.current.map((n) => ({ name: n.name, path: n.path, isDir: n.isDir })),
+      targetName,
+      targetPath,
+      currentPath,
+      vault: isVaultMountId(mount.id),
+      canMove: mount.caps.canRename,
+      mountName: mount.displayName,
+    })
+  const dropMove = async (targetRef: string, targetName: string, targetPath: string) => {
+    const dragged = dragNodesRef.current
+    clearDragState()
+    if (dragged.length === 0 || batchBusy) return
+    const reason = dragMoveRejectReason({
+      dragged: dragged.map((n) => ({ name: n.name, path: n.path, isDir: n.isDir })),
+      targetName,
+      targetPath,
+      currentPath,
+      vault: isVaultMountId(mount.id),
+      canMove: mount.caps.canRename,
+      mountName: mount.displayName,
+    })
+    if (reason) {
+      onToast?.(reason, 'error')
+      return
+    }
+    // 同名检查：先看目标文件夹里有没有同名，有就确认——各家
+    // Rename 对同名的行为不一（覆盖/报错），绝不静默覆盖。
+    // 查不到目标列表时宁可不移动，也不盲移。
+    let existing: Node[]
+    try {
+      existing = await api.browse(mount.id, targetRef)
+    } catch (e) {
+      onToast?.(`「${mount.displayName}」没能确认「${targetName}」里有没有同名文件，为避免覆盖，这次没有移动：${friendlyError(e)}`, 'error')
+      return
+    }
+    const existingNames = new Set(existing.map((n) => n.name))
+    const collisions = dragged.filter((n) => existingNames.has(n.name)).map((n) => n.name)
+    const refs = dragged.map(nodeKey)
+    if (collisions.length > 0) {
+      setPendingDropMove({ refs, targetRef, targetName, collisions })
+      return
+    }
+    await doMove(refs, mount, targetRef, targetName)
+  }
+  const isInternalDrag = (e: React.DragEvent) => e.dataTransfer.types.includes(ZY_DRAG_TYPE)
+  const isFileDrag = (e: React.DragEvent) => e.dataTransfer.types.includes('Files')
+  const dnd: FileDnd = {
+    dropKey,
+    dropValid,
+    onDragStart: (n, e) => {
+      // 复选框/星标/播放等控件上起拖不算拖行。
+      if ((e.target as HTMLElement).closest('input, button')) {
+        e.preventDefault()
+        return
+      }
+      const live = checked.has(nodeKey(n))
+        ? nodes.filter((x) => checked.has(nodeKey(x)))
+        : [n]
+      dragNodesRef.current = live
+      e.dataTransfer.setData(ZY_DRAG_TYPE, JSON.stringify(live.map(nodeKey)))
+      e.dataTransfer.setData('text/plain', live.map((x) => x.name).join('\n'))
+      e.dataTransfer.effectAllowed = 'move'
+    },
+    onDragEnd: clearDragState,
+    onDragOverFolder: (n, e) => {
+      if (isInternalDrag(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        const reason = dropReject(n.name, n.path)
+        setDropKey(nodeKey(n))
+        setDropValid(!reason)
+        setDropHint({ text: reason ?? `松开移动到「${n.name}」（${mount.displayName}）`, valid: !reason })
+        e.dataTransfer.dropEffect = reason ? 'none' : 'move'
+      } else if (isFileDrag(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setDropKey(nodeKey(n))
+        setDropValid(true)
+        setDropHint({ text: `松开上传到「${n.name}」（${mount.displayName}）`, valid: true })
+        e.dataTransfer.dropEffect = isDesktopShell() ? 'copy' : 'none'
+      }
+    },
+    onDragLeaveFolder: (n, e) => {
+      if ((e.currentTarget as HTMLElement).contains(e.relatedTarget as HTMLElement | null)) return
+      if (dropKey === nodeKey(n)) {
+        setDropKey(null)
+        setDropHint(null)
+      }
+    },
+    onDropFolder: (n, e) => {
+      if (isInternalDrag(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        void dropMove(nodeKey(n), n.name, n.path)
+      } else if (isFileDrag(e)) {
+        // 外部文件：桌面窗口由原生 onFileDrop 按坐标定位到
+        // 这个文件夹预选目标；浏览器里如实说用不了。
+        e.preventDefault()
+        e.stopPropagation()
+        setDropKey(null)
+        setDropHint(null)
+        dragEvent('drop')
+        if (!isDesktopShell()) {
+          setUploadError('拖拽上传仅在 ZyDrive 桌面窗口中可用。在浏览器里打开时，请用桌面窗口拖拽上传。')
+        }
+      }
+    },
+  }
+  const crumbDnd: CrumbDnd = {
+    dropKey,
+    dropValid,
+    onDragOverCrumb: (ref, name, path, e) => {
+      if (isInternalDrag(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        const reason = dropReject(name, path)
+        setDropKey(`crumb:${ref}`)
+        setDropValid(!reason)
+        setDropHint({ text: reason ?? `松开移动到「${name}」（${mount.displayName}）`, valid: !reason })
+        e.dataTransfer.dropEffect = reason ? 'none' : 'move'
+      } else if (isFileDrag(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setDropKey(`crumb:${ref}`)
+        setDropValid(true)
+        setDropHint({ text: `松开上传到「${name}」（${mount.displayName}）`, valid: true })
+        e.dataTransfer.dropEffect = isDesktopShell() ? 'copy' : 'none'
+      }
+    },
+    onDragLeaveCrumb: () => {
+      setDropKey(null)
+      setDropHint(null)
+    },
+    onDropCrumb: (ref, name, path, e) => {
+      if (isInternalDrag(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        void dropMove(ref, name, path)
+      } else if (isFileDrag(e)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setDropKey(null)
+        setDropHint(null)
+        dragEvent('drop')
+        if (!isDesktopShell()) {
+          setUploadError('拖拽上传仅在 ZyDrive 桌面窗口中可用。在浏览器里打开时，请用桌面窗口拖拽上传。')
+        }
+      }
+    },
   }
 
   // 跨盘移动的收尾（v0.10.0）：文件由 worker 在复制成功后逐
@@ -1707,6 +1894,9 @@ export default function FileBrowser({
   // 的文案与入队成功的 Toast）；拖拽进来的一律按文件算。
   const [pendingPathsKind, setPendingPathsKind] = useState<'files' | 'folders'>('files')
   const [lastTargetRef, setLastTargetRef] = useState<string | null>(null)
+  // 批4：外部文件拖到文件夹行/面包屑段上时，目标选择框预选
+  // 那个文件夹（仍要用户确认才上传，不直接传）。
+  const [pendingUploadTarget, setPendingUploadTarget] = useState<{ ref: string; crumbs: Crumb[] } | null>(null)
 
   // 切盘/切文件夹时遮罩无条件清：拖拽中途导航后计数无从平衡。
   useEffect(() => {
@@ -1872,6 +2062,7 @@ export default function FileBrowser({
     try {
       const paths = await api.pickFiles()
       if (paths.length > 0) {
+        setPendingUploadTarget(null)
         setPendingPathsKind('files')
         setPendingPaths(paths)
       }
@@ -1893,6 +2084,7 @@ export default function FileBrowser({
     try {
       const paths = await api.pickFolders()
       if (paths.length > 0) {
+        setPendingUploadTarget(null)
         setPendingPathsKind('folders')
         setPendingPaths(paths)
       }
@@ -1917,7 +2109,28 @@ export default function FileBrowser({
         const zone = zoneRef.current
         const el = document.elementFromPoint(x, y)
         if (!zone || !el || !zone.contains(el)) return
-        if (paths.length > 0) setPendingPaths(paths)
+        if (paths.length === 0) return
+        // 批4：落点在文件夹行/卡片或面包屑段上 → 预选该文件夹
+        // 为上传目标（选择框里仍可改、确认后才传）。
+        const dropEl = el.closest<HTMLElement>('[data-drop-ref]')
+        if (dropEl) {
+          const dropRef = dropEl.getAttribute('data-drop-ref') ?? ''
+          const dropName = dropEl.getAttribute('data-drop-name') ?? ''
+          const cur = crumbsRef.current
+          const crumbIdx = cur.findIndex((c) => c.ref === dropRef)
+          const targetCrumbs =
+            dropRef === mount.rootRef && dropName === '根目录'
+              ? []
+              : crumbIdx >= 0
+                ? cur.slice(0, crumbIdx + 1)
+                : [...cur, { name: dropName, ref: dropRef }]
+          setPendingUploadTarget({ ref: dropRef, crumbs: targetCrumbs })
+        } else {
+          setPendingUploadTarget(null)
+        }
+        setPendingUploadTarget(null)
+        setPendingPathsKind('files')
+        setPendingPaths(paths)
       })
     } catch {
       unsubscribe = undefined
@@ -1925,7 +2138,7 @@ export default function FileBrowser({
     return () => {
       unsubscribe?.()
     }
-  }, [dragEvent])
+  }, [dragEvent, mount.rootRef])
 
   // 批2 修饰点选：Shift 点选锚点到目标的范围（勾选集合 =
   // 范围），⌘/Ctrl 点选逐个增减勾选，普通单击照旧选中/
@@ -2036,6 +2249,7 @@ export default function FileBrowser({
       else openFileDefault(n)
     },
     // v0.62.0 (M1): the playing audio row + its ▶ button.
+    dnd,
     playingRef: playingAudioRef,
     playing: playingAudio,
     onPlayAudio: (n: Node) => void playInPlayer(n),
@@ -2050,18 +2264,26 @@ export default function FileBrowser({
       className={`browser-layout${selected ? ' has-inspector' : ''}`}
       style={{ flex: 1, minHeight: 0, position: 'relative' }}
       onDragEnter={(e) => {
+        // 内部拖拽移动不触发上传遮罩（批4）。
+        if (e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
         e.preventDefault()
         dragEvent('enter')
       }}
       onDragOver={(e) => {
+        if (e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
         e.preventDefault()
         e.dataTransfer.dropEffect = isDesktopShell() ? 'copy' : 'none'
       }}
-      onDragLeave={() => {
+      onDragLeave={(e) => {
+        if (e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
         dragEvent('leave')
       }}
       onDrop={(e) => {
         e.preventDefault()
+        if (e.dataTransfer.types.includes(ZY_DRAG_TYPE)) {
+          clearDragState()
+          return
+        }
         dragEvent('drop')
         if (!isDesktopShell()) {
           // Plain browser: DOM File objects carry no local path, so
@@ -2075,7 +2297,7 @@ export default function FileBrowser({
     >
       <DropHighlight dragOver={dragOver} />
       <div
-        className="main-scroll main-scroll-file"
+        className={`main-scroll main-scroll-file${checked.size > 0 ? ' has-bulkbar' : ''}`}
         style={{ flex: 1, minWidth: 0 }}
         onClick={(e) => {
           // Blank click hides the Inspector.
@@ -2119,6 +2341,7 @@ export default function FileBrowser({
               ? '只显示了部分文件'
               : null
           }
+          crumbDnd={crumbDnd}
           staleTitle={
             listingStale && !listingStale.failed && listingStale.truncated
               ? `正在更新… ${staleLabel(listingStale.savedAt)}，只显示了部分文件，刷新完成后显示全部`
@@ -2126,23 +2349,6 @@ export default function FileBrowser({
           }
         />
 
-        <BulkBar
-          checked={checked}
-          mount={mount}
-          mounts={mounts}
-          batchBusy={batchBusy}
-          handleBatchDownload={handleBatchDownload}
-          checkedRefs={checkedRefs}
-          setCopyRefs={setCopyRefs}
-          setCopyMount={setCopyMount}
-          setMoveRefs={setMoveRefs}
-          setMoveMount={setMoveMount}
-          resetDeleteClose={resetDeleteClose}
-          setDeleteTargets={setDeleteTargets}
-          nodes={nodes}
-          nodeKey={nodeKey}
-          setChecked={setChecked}
-        />
         </div>
 
         {skipped.length > 0 && (
@@ -2293,6 +2499,30 @@ export default function FileBrowser({
           />
         )}
       </div>
+      {/* 批4 批量栏浮层：绝对定位覆盖列表底部，不占文档流，
+          勾选出现/消失列表不跳动。 */}
+      <BulkBar
+        checked={checked}
+        mount={mount}
+        mounts={mounts}
+        batchBusy={batchBusy}
+        handleBatchDownload={handleBatchDownload}
+        checkedRefs={checkedRefs}
+        setCopyRefs={setCopyRefs}
+        setCopyMount={setCopyMount}
+        setMoveRefs={setMoveRefs}
+        setMoveMount={setMoveMount}
+        resetDeleteClose={resetDeleteClose}
+        setDeleteTargets={setDeleteTargets}
+        nodes={nodes}
+        nodeKey={nodeKey}
+        setChecked={setChecked}
+      />
+      {dropHint && (
+        <div className={`drop-hint${dropHint.valid ? '' : ' drop-hint-invalid'}`} role="status">
+          {dropHint.text}
+        </div>
+      )}
       {selected && (
         <Inspector
           node={selected}
@@ -2327,6 +2557,35 @@ export default function FileBrowser({
               : undefined
           }
         />
+      )}
+      {pendingDropMove && (
+        <Dialog busy={batchBusy} onClose={() => setPendingDropMove(null)}>
+          <div className="dialog" role="alertdialog" aria-modal="true" aria-label="目标已有同名文件">
+            <h1>目标已有同名文件</h1>
+            <p style={{ margin: '0 0 12px' }}>
+              「{mount.displayName}」的「{pendingDropMove.targetName}」里已经有：
+              {pendingDropMove.collisions.join('、')}。继续移动可能覆盖同名文件（各网盘行为不同），
+              覆盖后找不回来。
+            </p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" disabled={batchBusy} onClick={() => setPendingDropMove(null)}>
+                取消，不移动
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={batchBusy}
+                onClick={() => {
+                  const p = pendingDropMove
+                  setPendingDropMove(null)
+                  void doMove(p.refs, mount, p.targetRef, p.targetName)
+                }}
+              >
+                继续移动
+              </button>
+            </div>
+          </div>
+        </Dialog>
       )}
       <TargetDialogs
         copyMount={copyMount}
@@ -2416,18 +2675,21 @@ export default function FileBrowser({
       {pendingPaths && (
         <UploadTargetDialog
           mount={mount}
-          initialRef={ref}
+          initialRef={pendingUploadTarget?.ref ?? ref}
+          initialCrumbs={pendingUploadTarget?.crumbs}
           fileCount={pendingPaths.length}
           itemLabel={pendingPathsKind === 'folders' ? '文件夹' : undefined}
           onConfirm={(targetRef) => {
             const paths = pendingPaths
             const folders = pendingPathsKind === 'folders'
             setPendingPaths(null)
+            setPendingUploadTarget(null)
             dragEvent('pickerDone')
             void handleUpload(paths, targetRef, folders ? { folders: true } : undefined)
           }}
           onCancel={() => {
             setPendingPaths(null)
+            setPendingUploadTarget(null)
             dragEvent('pickerDone')
           }}
         />

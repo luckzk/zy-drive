@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import type { DragEvent } from 'react'
 import type { Node } from '../../rpc'
 import type { SortDir, SortKey } from '../FileTable'
 
@@ -82,3 +83,28 @@ export interface SearchTarget {
   // fullscreen overlay, the rest go to the system app.
   openFile?: boolean
 }
+
+// FileDnd — 批4 拖拽移动的父子契约：FileBrowser 持有拖拽状态
+// 与移动执行，列表/网格只负责把行/卡片设为可拖、文件夹设为
+// 落点并按 dropKey/dropValid 高亮。dropKey 是当前悬停落点的
+// nodeKey（ref||path）或面包屑 key（crumb:<ref>）。
+export interface FileDnd {
+  dropKey: string | null
+  dropValid: boolean
+  onDragStart: (n: Node, e: DragEvent) => void
+  onDragEnd: () => void
+  onDragOverFolder: (n: Node, e: DragEvent) => void
+  onDragLeaveFolder: (n: Node, e: DragEvent) => void
+  onDropFolder: (n: Node, e: DragEvent) => void
+}
+
+export interface CrumbDnd {
+  dropKey: string | null
+  dropValid: boolean
+  onDragOverCrumb: (ref: string, name: string, path: string, e: DragEvent) => void
+  onDragLeaveCrumb: () => void
+  onDropCrumb: (ref: string, name: string, path: string, e: DragEvent) => void
+}
+
+/** 内部拖拽的 DataTransfer 类型：与外部文件拖入（Files）区分。 */
+export const ZY_DRAG_TYPE = 'application/x-zydrive-nodes'

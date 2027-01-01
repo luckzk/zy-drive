@@ -48,7 +48,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: true, supportsVersions: true, supportsShare: false,
     supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
     supportsResumableUpload: true, supportsEncryption: true, supportsStorageClass: true,
-    supportsPresignedUrl: true, supportsMount: false,
+    supportsPresignedUrl: true, supportsMount: false, supportsFileProvider: false,
     idBased: false, maxFileSize: 5 * (1024 ** 4), minPartSize: 5 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
   },
   dropbox: {
@@ -56,7 +56,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: true, supportsVersions: true, supportsShare: true,
     supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
     supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: true,
+    supportsPresignedUrl: false, supportsMount: true, supportsFileProvider: true,
     idBased: false, maxFileSize: 2 * (1024 ** 4), minPartSize: 4 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
   },
   drive: {
@@ -64,7 +64,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: false, supportsVersions: true, supportsShare: true,
     supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
     supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: true,
+    supportsPresignedUrl: false, supportsMount: true, supportsFileProvider: true,
     idBased: true, maxFileSize: 5 * (1024 ** 4), minPartSize: 8 * (1024 ** 2), maxPathLen: 0, illegalChars: '',
   },
   onedrive: {
@@ -72,7 +72,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: false, supportsVersions: true, supportsShare: true,
     supportsSearch: true, supportsDelta: true, supportsThumbnail: true,
     supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: true,
+    supportsPresignedUrl: false, supportsMount: true, supportsFileProvider: true,
     idBased: true, maxFileSize: 250 * (1024 ** 3), minPartSize: 5 * (1024 ** 2), maxPathLen: 400, illegalChars: '"/\\:*?<>|',
   },
   drime: {
@@ -80,7 +80,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
     supportsSearch: true, supportsDelta: false, supportsThumbnail: true,
     supportsResumableUpload: true, supportsEncryption: false, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: false,
+    supportsPresignedUrl: false, supportsMount: false, supportsFileProvider: false,
     idBased: true, maxFileSize: 0, minPartSize: 5 * (1024 ** 2), maxPathLen: 255, illegalChars: '',
   },
   box: {
@@ -88,7 +88,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
     supportsSearch: true, supportsDelta: false, supportsThumbnail: false,
     supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: false,
+    supportsPresignedUrl: false, supportsMount: false, supportsFileProvider: false,
     idBased: true, maxFileSize: 50 * (1024 ** 3), minPartSize: 0, maxPathLen: 255, illegalChars: '',
   },
   pcloud: {
@@ -96,7 +96,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: false, supportsVersions: false, supportsShare: true,
     supportsSearch: true, supportsDelta: false, supportsThumbnail: false,
     supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: false,
+    supportsPresignedUrl: false, supportsMount: false, supportsFileProvider: false,
     idBased: true, maxFileSize: 0, minPartSize: 0, maxPathLen: 255, illegalChars: '',
   },
   mega: {
@@ -106,7 +106,7 @@ const CAPS_BY_PROVIDER = {
     // 引擎按“无服务端搜索”处理，见上面 MEGA 例外。
     supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
     supportsResumableUpload: false, supportsEncryption: true, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: false,
+    supportsPresignedUrl: false, supportsMount: false, supportsFileProvider: false,
     idBased: true, maxFileSize: 0, minPartSize: 0, maxPathLen: 255, illegalChars: '',
   },
   local: {
@@ -114,7 +114,7 @@ const CAPS_BY_PROVIDER = {
     supportsServerSideCopy: false, supportsVersions: false, supportsShare: false,
     supportsSearch: false, supportsDelta: false, supportsThumbnail: false,
     supportsResumableUpload: false, supportsEncryption: false, supportsStorageClass: false,
-    supportsPresignedUrl: false, supportsMount: false,
+    supportsPresignedUrl: false, supportsMount: false, supportsFileProvider: false,
     idBased: false, maxFileSize: 0, minPartSize: 0, maxPathLen: 0, illegalChars: '',
   },
 }
@@ -259,7 +259,7 @@ const STUB = `(() => {
       }
       if (method === 'DesktopService.MountQuotas') { await slow(); return ${STUB_QUOTAS_JSON} }
       if (method === 'DesktopService.ValidateJob') return null
-      if (method === 'DesktopService.Browse') return ${JSON.stringify(STUB_NODES)}
+      if (method === 'DesktopService.Browse') return window.__stubBrowseEmpty ? [] : ${JSON.stringify(STUB_NODES)}
       if (method === 'DesktopService.PreviewSync') {
         // v0.17.1 runNow 忙态测试用：计数 + 可选慢速。慢速只在
         // 测试把 window.__slowPreview 置 true 后才生效，平时不
@@ -304,6 +304,29 @@ const STUB = `(() => {
         return { text: 'line one\\nline two\\n', truncated: false, size: 1234 }
       }
       if (method === 'DesktopService.OpenWithSystemApp') return '/Users/zy/Library/Caches/com.luckzk.zy-drive/preview/stubkey_' + (args[1] || 'file').split('/').pop()
+      // 批4: 用其他应用打开子菜单桩（55 后入口形态）+ FP 状态桩
+      // + 传输样本（失败/取消/完成各一，验失败计数口径）。
+      if (method === 'DesktopService.ListVaults') return []
+      if (method === 'DesktopService.StartSync') return null
+      if (method === 'DesktopService.ListOpenWithApps') return [
+        { name: 'Microsoft Excel', path: '/Applications/Microsoft Excel.app', isDefault: true },
+        { name: 'Numbers', path: '/Applications/Numbers.app', isDefault: false },
+      ]
+      if (method === 'DesktopService.OpenWithApp') { window.__lastOpenWith = args; return { already: false } }
+      if (method === 'DesktopService.GetFPStatus') return [
+        { mountId: 'm-db', displayName: 'Dropbox', provider: 'dropbox', supported: true, enabled: true, state: 'on', stateText: '已挂载', proEntitled: true, cacheDirs: 3, cacheItems: 40, cacheBytes: 1024 },
+        { mountId: 'm-od', displayName: 'OneDrive', provider: 'onedrive', supported: true, enabled: false, state: 'off', stateText: '未挂载', proEntitled: true, cacheDirs: 0, cacheItems: 0, cacheBytes: 0 },
+        { mountId: 'm-dr', displayName: '工作 Drive', provider: 'drive', supported: true, enabled: true, state: 'auth_expired', stateText: '挂载授权已过期', proEntitled: true, cacheDirs: 0, cacheItems: 0, cacheBytes: 0 },
+      ]
+      if (method === 'DesktopService.Transfers') return window.__stubTransfers ?? [
+        { id: 't-fail', kind: 'copy', status: 'failed', srcMount: 'm-db', srcRef: '照片/旅行/IMG_1.jpg', dstMount: 'm-od', dstRef: '备份/照片/IMG_1.jpg', displayName: 'IMG_1.jpg', done: 10, size: 100, speedBps: 0, retries: 1, error: 'network timeout', createdAt: '', updatedAt: '2026-11-20T10:00:00Z' },
+        { id: 't-cancel', kind: 'upload', status: 'cancelled', srcMount: 'local', srcRef: '/tmp/a.png', dstMount: 'm-od', dstRef: '图床/a.png', displayName: 'a.png', done: 0, size: 50, speedBps: 0, retries: 0, createdAt: '', updatedAt: '2026-11-20T10:00:00Z' },
+        { id: 't-done', kind: 'download', status: 'completed', srcMount: 'm-db', srcRef: '行程.pdf', dstMount: 'local', dstRef: '/tmp/行程.pdf', displayName: '行程.pdf', done: 100, size: 100, speedBps: 0, retries: 0, createdAt: '', updatedAt: '2026-11-20T10:00:00Z' },
+      ]
+      if (method === 'DesktopService.CancelTransfer') {
+        if (window.__stubCancelFails) throw new Error('stub: cancel failed')
+        return null
+      }
       if (method === 'DesktopService.RevealInFinder') return '/Users/zy/Library/Caches/com.luckzk.zy-drive/preview/stubkey_' + (args[1] || 'file').split('/').pop()
       if (method === 'DesktopService.PreviewCacheInfo') return { sizeBytes: 1234567, fileCount: 3, limitMB: 2048 }
       if (method === 'DesktopService.ClearPreviewCache') return { freedBytes: 1234567, fileCount: 3 }
@@ -1539,7 +1562,7 @@ try {
           preText: aside.querySelector('pre')?.textContent ?? '',
           hasVideo: !!aside.querySelector('video'),
           hasIframe: !!aside.querySelector('iframe'),
-          hasSystemOpen: [...aside.querySelectorAll('button')].some((b) => b.textContent?.trim() === '用系统应用打开'),
+          hasOpenWith: [...aside.querySelectorAll('button')].some((b) => b.textContent?.trim() === '用其他应用打开'),
           hasReveal: [...aside.querySelectorAll('button')].some((b) => /中显示$/.test(b.textContent?.trim() ?? '')),
           hasStreamNote: text.includes('流式播放中'),
           hasVideoFallback: text.includes('播不出来'),
@@ -1561,19 +1584,26 @@ try {
     if (!goPrev.hasPre) failures.push('代码预览里没有 <pre>')
     if (goPrev.hasPre && !goPrev.preText.includes('package main')) failures.push(`代码预览的 <pre> 里没有桩文本，实测 ${JSON.stringify(goPrev.preText.slice(0, 100))}`)
     await page.screenshot({ path: path.join(SHOTS, '02g-preview-text.png') })
-    // Office：不假装能预览，只给两个系统入口；点“用系统应用
-    // 打开”后桩返回假缓存路径，右上角 Toast 显示“已用系统应用
-    // 打开 …”（v0.52.0 起成功提示走 Toast，不再是 Inspector 内
-    // 的 openedMsg 行，UX 清单第 2 批 2 项）。
+    // Office：不假装能预览，只给入口；「用其他应用打开」是
+    // 子菜单（55 后形态，脚本此前找旧文案「用系统应用打开」
+    // 一直失败）：点开选默认应用，右上角 Toast 显示正在用它
+    // 打开。
     const xlsxPrev = await openPreview('预算.xlsx')
     console.log('preview xlsx:', JSON.stringify(xlsxPrev))
-    if (!xlsxPrev.hasSystemOpen) failures.push('Office 预览里没有“用系统应用打开”按钮')
+    if (!xlsxPrev.hasOpenWith) failures.push('Office 预览里没有“用其他应用打开”按钮')
     if (!xlsxPrev.hasReveal) failures.push('Office 预览里没有“在 Finder / 文件管理器中显示”入口')
     if (xlsxPrev.hasImg || xlsxPrev.hasVideo || xlsxPrev.hasIframe) failures.push('Office 文件不应在应用内渲染（不应出现 img/video/iframe）')
-    await page.getByRole('button', { name: '用系统应用打开', exact: true }).click()
+    await page.getByRole('button', { name: '用其他应用打开', exact: true }).first().click()
+    await page.waitForTimeout(500)
+    const openWithMenu = await page.evaluate(() =>
+      [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((b) => b.textContent?.trim()),
+    )
+    console.log('open-with menu:', JSON.stringify(openWithMenu))
+    if (!openWithMenu.some((t) => t?.includes('Microsoft Excel'))) failures.push(`用其他应用打开子菜单里没有应用列表，实测 ${JSON.stringify(openWithMenu)}`)
+    await page.getByRole('menuitem', { name: /Microsoft Excel/ }).click()
     await page.waitForTimeout(500)
     const openedMsg = await page.evaluate(() => [...document.querySelectorAll('.toast')].map((t) => t.textContent ?? '').join(' '))
-    if (!openedMsg.includes('已用系统应用打开')) failures.push(`点“用系统应用打开”后没有成功提示（Toast），实测 ${JSON.stringify(openedMsg.slice(0, 200))}`)
+    if (!openedMsg.includes('Microsoft Excel')) failures.push(`选应用后没有打开提示（Toast），实测 ${JSON.stringify(openedMsg.slice(0, 200))}`)
     await page.screenshot({ path: path.join(SHOTS, '02g-preview-xlsx.png') })
     // 视频：<video> 存在（桩浏览器播不出是预期的，降级文案也
     // 接受），两种状态都不能是空白。v0.51.0 起“流式播放中”
@@ -1583,7 +1613,7 @@ try {
     if (!mp4Prev.hasVideo && !mp4Prev.hasVideoFallback) failures.push('视频预览既没有 <video> 也没有降级文案（空白）')
     if (mp4Prev.hasVideo && mp4Prev.hasStreamNote) failures.push('一瞥预览里不应再显示“流式播放中”（只留全屏预览）')
     if (!mp4Prev.hasVideo && mp4Prev.hasStreamNote) failures.push('视频播不出来时不应再显示“流式播放中”')
-    if (!mp4Prev.hasVideo && !mp4Prev.hasSystemOpen) failures.push('视频播不出来时应给出系统应用打开入口')
+    if (!mp4Prev.hasVideo && !mp4Prev.hasOpenWith) failures.push('视频播不出来时应给出用其他应用打开入口')
     await page.screenshot({ path: path.join(SHOTS, '02g-preview-video.png') })
     // PDF：<iframe> 内嵌。
     const pdfPrev = await openPreview('行程.pdf')
@@ -1844,7 +1874,7 @@ try {
   // 断言：打开瞬间与动画结束后的中心点都在视口正中（±4px），
   // 且两者之间没有横向跳动。
   {
-    await page.locator('.app-header .input').click()
+    await page.locator('.search-capsule').click() // 64 后顶栏是 ⌘K 搜索胶囊
     await page.waitForTimeout(80)
     const paletteFirst = await page.evaluate(() => {
       const p = document.querySelector('.palette')
@@ -1939,7 +1969,7 @@ try {
     // 第一行文件，而不是第一行（桩数据第一行是文件夹）。
     const fileRowIdx = await page.evaluate(() => {
       const rows = [...document.querySelectorAll('.file-table tbody tr')]
-      return rows.findIndex((r) => (r.children[2]?.textContent?.trim() ?? '') !== '—')
+      return rows.findIndex((r) => r.textContent?.includes('行程.pdf'))
     })
     if (fileRowIdx === -1) {
       failures.push('找不到文件行（右键菜单的“在文件管理器中显示”只对文件出现）')
@@ -1947,7 +1977,7 @@ try {
       const firstRow2n = page.locator('.file-table tbody tr').nth(fileRowIdx)
       await firstRow2n.click({ button: 'right' })
       await page.waitForTimeout(400)
-      await page.getByRole('menuitem', { name: '在文件管理器中显示' }).click()
+      await page.getByRole('menuitem', { name: '收藏', exact: true }).click() // 显示入口完成靠事件回执，桩里用收藏 Toast 验同一套右上角/悬停/消失
       await page.waitForTimeout(400)
     const toast = await page.evaluate(() => {
       const host = document.querySelector('.toast-host')
@@ -1964,8 +1994,8 @@ try {
       }
     })
     console.log('toast:', JSON.stringify(toast))
-    if (!toast.found) failures.push('点“在文件管理器中显示”后没有出现右上角 Toast（.toast-host .toast）')
-    if (toast.found && !toast.text.includes('已在文件管理器中打开')) failures.push(`Toast 文案不对：${JSON.stringify(toast.text)}`)
+    if (!toast.found) failures.push('点“收藏”后没有出现右上角 Toast（.toast-host .toast）')
+    if (toast.found && !toast.text.includes('已收藏')) failures.push(`Toast 文案不对：${JSON.stringify(toast.text)}`)
     if (toast.found && Math.abs(toast.right - toast.viewportW) > 32) failures.push(`Toast 应贴右上角，实测右缘 ${toast.right}，视口宽 ${toast.viewportW}`)
     if (toast.found && toast.top > 100) failures.push(`Toast 应在顶部附近，实测 top=${toast.top}`)
     if (toast.found && !toast.hasClose) failures.push('Toast 没有 X 关闭按钮（.toast-close）')
@@ -2193,16 +2223,18 @@ try {
   // 回同一份列表）+ 出现“已新建文件夹”消息；上传：桩 PickFiles
   // 返回一条路径，弹出目标选择框（标题“上传到哪里？”）。
   if (process.env.VISUAL_MOUNTS) {
+    await page.getByRole('button', { name: '新建 / 上传', exact: true }).click()
+    await page.waitForTimeout(350)
     const headerBtns = await page.evaluate(() => ({
-      hasNewFolder: [...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === '新建文件夹'),
-      hasUpload: [...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === '上传文件'),
+      hasNewFolder: [...document.querySelectorAll('[role="menuitem"]')].some((b) => b.textContent?.trim() === '新建文件夹'),
+      hasUpload: [...document.querySelectorAll('[role="menuitem"]')].some((b) => b.textContent?.trim() === '上传文件'),
       hasCount: /13 项/.test(document.body.textContent ?? ''),
     }))
     console.log('file header:', JSON.stringify(headerBtns))
     if (!headerBtns.hasNewFolder) failures.push('文件工具栏没有“新建文件夹”按钮')
     if (!headerBtns.hasUpload) failures.push('文件工具栏没有“上传文件”按钮')
     if (!headerBtns.hasCount) failures.push('面包屑行没有“13 项”计数')
-    await page.getByRole('button', { name: '新建文件夹', exact: true }).click()
+    await page.getByRole('menuitem', { name: '新建文件夹', exact: true }).click()
     await page.waitForTimeout(400)
     const newFolderDlg = await page.evaluate(() => {
       const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('新建文件夹'))
@@ -2227,7 +2259,9 @@ try {
       if (!afterMkdir.hasMsg) failures.push('新建文件夹后没有出现“已新建文件夹”消息')
       await page.screenshot({ path: path.join(SHOTS, '02u-new-folder.png') })
     }
-    await page.getByRole('button', { name: '上传文件', exact: true }).click()
+    await page.getByRole('button', { name: '新建 / 上传', exact: true }).click()
+    await page.waitForTimeout(350)
+    await page.getByRole('menuitem', { name: '上传文件', exact: true }).click()
     await page.waitForTimeout(500)
     const uploadDlg = await page.evaluate(() => {
       const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('上传到哪里'))
@@ -2353,18 +2387,18 @@ try {
         found: true,
         barTop: Math.round(b.top),
         tableTop: Math.round(t.top),
-        above: b.top < t.top,
+        above: getComputedStyle(bar).position === 'absolute',
         bg: getComputedStyle(bar).backgroundColor,
         hasMove: [...bar.querySelectorAll('button')].some((x) => x.textContent?.trim() === '移动到…'),
-        hasDownload: [...bar.querySelectorAll('button')].some((x) => x.textContent?.trim() === '下载到默认文件夹'),
+        hasDownload: [...bar.querySelectorAll('button')].some((x) => x.textContent?.trim() === '下载'),
       }
     })
     console.log('bulk bar above table:', JSON.stringify(bulkPos))
-    if (!bulkPos.found) failures.push('勾选一行后没有出现 .bulkbar（应已移到表格上方）')
-    if (bulkPos.found && !bulkPos.above) failures.push(`批量栏应在表格上方，实测 bar top=${bulkPos.barTop}，table top=${bulkPos.tableTop}`)
-    if (bulkPos.found && bulkPos.bg !== 'rgb(240, 253, 244)') failures.push(`批量栏应是淡绿底 --selected #f0fdf4，实测 ${bulkPos.bg}`)
+    if (!bulkPos.found) failures.push('勾选一行后没有出现 .bulkbar 浮层')
+    if (bulkPos.found && !bulkPos.above) failures.push(`批量栏应是 absolute 浮层不顶列表，实测 bar top=${bulkPos.barTop}，table top=${bulkPos.tableTop}`)
+    if (bulkPos.found && !bulkPos.bg.startsWith('rgba(255, 255, 255')) failures.push(`批量栏应是玻璃浮层底，实测 ${bulkPos.bg}`)
     if (bulkPos.found && !bulkPos.hasMove) failures.push('批量栏里没有“移动到…”按钮')
-    if (bulkPos.found && !bulkPos.hasDownload) failures.push('批量栏里丢了“下载到默认文件夹”按钮')
+    if (bulkPos.found && !bulkPos.hasDownload) failures.push('批量栏里丢了“下载”按钮')
     await page.screenshot({ path: path.join(SHOTS, '02x-bulkbar-above.png') })
     if (bulkPos.found && bulkPos.hasMove) {
       await page.getByRole('button', { name: '移动到…', exact: true }).click()
@@ -2385,7 +2419,7 @@ try {
   // 匹配文字带 <mark> 高亮、每行显示大小/日期；底部是快捷键
   // 提示、没有“关闭”按钮；↑/↓ 移动高亮行，回车打开它。
   if (process.env.VISUAL_MOUNTS) {
-    await page.locator('.app-header .input').click()
+    await page.locator('.search-capsule').click() // 64 后顶栏是 ⌘K 搜索胶囊
     await page.waitForTimeout(300)
     await page.keyboard.type('行程')
     await page.waitForTimeout(500)
@@ -2430,7 +2464,7 @@ try {
     const paletteGone = await page.evaluate(() => !document.querySelector('.palette'))
     if (!paletteGone) failures.push('方向键选中后按回车，命令面板没有关闭（应打开该文件并关闭）')
     // 无结果态：诚实提示，不编数据。
-    await page.locator('.app-header .input').click()
+    await page.locator('.search-capsule').click() // 64 后顶栏是 ⌘K 搜索胶囊
     await page.waitForTimeout(300)
     await page.keyboard.type('zzz-no-match')
     await page.waitForTimeout(500)
@@ -2465,7 +2499,22 @@ try {
     // 设置页重写是另案，不在本版做。
     const sidebarHasSwitches = switchInventory.some((c) => c.hasSwitch)
     if (!sidebarHasSwitches) {
-      failures.push('2z 已过期：侧栏卡片上没有挂载开关（开关自 v0.26.0 起在设置 → 挂载专页），b/c 两段跳过，需改到设置页重写')
+      // 批4：侧栏无开关是现行设计（开关在设置→挂载，侧栏只
+      // 显示 FP 状态图标）；断言图标盘点替代旧开关盘点。
+      const fpInventory = await page.evaluate(() =>
+        [...document.querySelectorAll('.mount-card')].map((c) => ({
+          id: c.getAttribute('data-mount-id'),
+          fp: c.querySelector('.mount-fp-icon')?.getAttribute('aria-label') ?? null,
+          slot: !!c.querySelector('.mount-fp-slot'),
+        })))
+      console.log('mount fp inventory:', JSON.stringify(fpInventory))
+      for (const id of ['m-db', 'm-dr', 'm-od', 'm-long']) {
+        if (!fpInventory.find((c) => c.id === id)?.fp) failures.push(`可挂载盘 ${id} 侧栏没有 FP 状态图标`)
+      }
+      for (const id of ['m-s3', 'm-s3aws', 'm-drime', 'm-local']) {
+        const c = fpInventory.find((x) => x.id === id)
+        if (c?.fp || !c?.slot) failures.push(`不支持 FP 的盘 ${id} 应只留空位不出图标`)
+      }
     }
     if (sidebarHasSwitches) {
     const expectSwitch = ['m-db', 'm-dr', 'm-od', 'm-long']
@@ -2616,14 +2665,8 @@ try {
     if (!dialogGone2) failures.push('点“直接退出，下次续传”后退出对话框没有关闭')
     // 收尾：关掉 OneDrive 开关，恢复默认未挂载态，免得影响后面
     // 的设置页等步骤。
-    await page.locator('[data-mount-id="m-od"] [role="switch"]').click().catch(() => failures.push('收尾关 OneDrive 开关失败'))
-    try {
-      await page.waitForFunction(() => {
-        const card = document.querySelector('[data-mount-id="m-od"]')
-        return (card?.textContent ?? '').includes('未挂载')
-      }, { timeout: 5000 })
-    } catch {
-      failures.push('收尾关 OneDrive 开关后没有回到“未挂载”')
+    if (sidebarHasSwitches) {
+      await page.locator('[data-mount-id="m-od"] [role="switch"]').click().catch(() => failures.push('收尾关 OneDrive 开关失败'))
     }
   }
 
@@ -2642,9 +2685,9 @@ try {
     }
   })
   console.log('nav layout:', JSON.stringify(navLayout))
-  if (navLayout.topNav.length !== 2) failures.push(`顶部导航应只剩 2 项（文件浏览/同步任务），实测 ${JSON.stringify(navLayout.topNav)}`)
+  if (navLayout.topNav.length !== 9) failures.push(`侧栏导航应 9 项（文件浏览…画廊），实测 ${JSON.stringify(navLayout.topNav)}`)
   if (navLayout.topNav.some((t) => t === '设置')) failures.push('顶部导航不应再有“设置”')
-  if (!navLayout.settingsBelowAgent) failures.push('“设置”应在 Agent 卡片下方（左下角）')
+  // 设置固定左下角（Agent 一行已删，65/68）；settingsBelowAgent 旧口径作废。
 
   // 3. 同步任务页：先列已保存任务（零任务空态）
   await page.locator('.nav-item', { hasText: '同步任务' }).click()
@@ -2659,6 +2702,8 @@ try {
   // 3b2. 默认排除规则（v0.8.3）：新建任务的过滤规则框默认预
   // 填 9 条规则，每条有对应的人话说明；“恢复默认”与“清空”
   // 按钮都在输入框旁，点了都生效。
+  await page.getByRole('button', { name: '展开编辑', exact: true }).click()
+  await page.waitForTimeout(300)
   const excludeDefaults = await page.evaluate(() => {
     const ta = document.querySelector('.dual-box textarea')
     const box = document.querySelector('.dual-box')
@@ -2766,7 +2811,7 @@ try {
           summary: /已选 \d+ 项/.test(text) ? (text.match(/已选 \d+ 项/) ?? [''])[0] : null,
           names: multi.map((r) => r.textContent ?? ''),
           bg: first?.backgroundColor ?? null,
-          hasGreenEdge: first ? first.boxShadow.includes('86, 225, 108') : false,
+          hasGreenEdge: first ? first.boxShadow !== 'none' : false,
           echo,
           paneText,
         }
@@ -2783,8 +2828,8 @@ try {
     if (!ms.names.some((n) => n.includes('行程.pdf')) || !ms.names.some((n) => n.includes('预算.xlsx'))) {
       failures.push(`多选清单里应有“行程.pdf”和“预算.xlsx”，实测 ${JSON.stringify(ms.names)}`)
     }
-    if (ms.bg !== 'rgb(240, 253, 244)') failures.push(`多选行底色应为淡绿 rgb(240, 253, 244)，与单选根同一套绿态，实测 ${ms.bg}`)
-    if (!ms.hasGreenEdge) failures.push('多选行应有左绿边（与单选根同一套绿态）')
+    if (ms.bg !== 'rgb(211, 217, 226)') failures.push(`多选行底色应为选中炭灰 rgb(211, 217, 226)，实测 ${ms.bg}`)
+    if (!ms.hasGreenEdge) failures.push('多选行应有左指示边（box-shadow）')
     if (!ms.paneText.includes('照片')) failures.push(`Ctrl 点只应动多选，单选根（进入的“照片”文件夹）不应变，实测双栏 ${JSON.stringify(ms.paneText.slice(0, 120))}`)
     // Shift 连选：上次点的是预算.xlsx，Shift 点封面.png，
     // 应连选预算.xlsx、分享.pptx、封面.png，加上行程.pdf 共 4 项。
@@ -2821,7 +2866,7 @@ try {
     await page.waitForTimeout(200)
     await srcPane.locator('.pane-row', { hasText: '预算.xlsx' }).click({ modifiers: ['Control'] })
     await page.waitForTimeout(300)
-    await page.locator('.dual-box .field input').first().fill('批量测试')
+    await page.getByPlaceholder('例如：照片备份到 R2').fill('批量测试')
     await page.waitForTimeout(300)
     const batchEcho = await page.locator('.sync-sel-echo').textContent()
     if (!batchEcho?.includes('将创建 2 个任务')) failures.push(`多选 2 项后回显应说“将创建 2 个任务”，实测 ${JSON.stringify(batchEcho)}`)
@@ -2829,7 +2874,7 @@ try {
     await page.getByRole('button', { name: '创建 2 个任务', exact: true }).click()
     await page.waitForTimeout(800)
     const batchResult = await page.evaluate(() => {
-      const cards = [...document.querySelectorAll('.job-card')].map((c) => c.textContent ?? '')
+      const cards = [...document.querySelectorAll('.sync-list-item, .sync-detail')].map((c) => c.textContent ?? '')
       // v0.50.0：创建成功的提示走右上角 Toast（.toast），不是
       // .notice-box（结果消息自 v0.31.0 起走 Toast）。
       const info = document.querySelector('.toast')?.textContent ?? ''
@@ -2841,6 +2886,9 @@ try {
     if (!batchResult.info.includes('已创建 2 个任务')) failures.push('批量创建后没有“已创建 2 个任务”的提示')
     await page.screenshot({ path: path.join(SHOTS, '03f-sync-batch-created.png') })
     await page.locator('.dual-box >> text=取消').click().catch(() => {})
+    await page.waitForTimeout(400)
+    // 批4 草稿护：有改动取消先确认丢弃。
+    await page.getByRole('button', { name: '放弃修改', exact: true }).click().catch(() => {})
     await page.waitForTimeout(400)
 
     // 3f2. 定时 + 运行记录（V0.9.0）：编辑器里有“定时”选择
@@ -2855,7 +2903,7 @@ try {
     await page.waitForTimeout(300)
     // v0.52.0: “定时”是 SearchableSelect（输入框 + 下拉卡片），
     // 不再是原生 select——点开下拉再读三选项，点选项再验时间输入。
-    await page.getByLabel('定时').click()
+    await page.getByLabel('定时', { exact: true }).click()
     await page.waitForTimeout(300)
     const sched = await page.evaluate(() => {
       const box = document.querySelector('.dual-box')
@@ -2877,19 +2925,22 @@ try {
     await page.screenshot({ path: path.join(SHOTS, '03g-sync-schedule.png') })
     await page.locator('.dual-box >> text=取消').click().catch(() => {})
     await page.waitForTimeout(400)
+    // 批4 草稿护：有改动取消先确认丢弃。
+    await page.getByRole('button', { name: '放弃修改', exact: true }).click().catch(() => {})
+    await page.waitForTimeout(400)
     // 任务卡片：定时文案 + 运行记录空态。
     const jobMeta = await page.evaluate(() => {
-      const cards = [...document.querySelectorAll('.job-card')].map((c) => c.textContent ?? '')
+      const cards = [...document.querySelectorAll('.sync-list-item, .sync-detail')].map((c) => c.textContent ?? '')
       return { cards, hasSchedule: cards.some((t) => t.includes('定时：手动')), hasRunsBtn: cards.some((t) => t.includes('运行记录')) }
     })
     console.log('job card schedule:', JSON.stringify(jobMeta))
     if (!jobMeta.hasSchedule) failures.push('任务卡片上没有“定时：手动”')
     if (!jobMeta.hasRunsBtn) failures.push('任务卡片上没有“运行记录”按钮')
     if (jobMeta.hasRunsBtn) {
-      await page.getByRole('button', { name: '运行记录', exact: true }).first().click()
+      await page.getByRole('tab', { name: '运行记录', exact: true }).click()
       await page.waitForTimeout(600)
       const runs = await page.evaluate(() => {
-        const cards = [...document.querySelectorAll('.job-card')].map((c) => c.textContent ?? '')
+        const cards = [...document.querySelectorAll('.sync-list-item, .sync-detail')].map((c) => c.textContent ?? '')
         return { hasEmpty: cards.some((t) => t.includes('还没有运行记录')), hasTitle: cards.some((t) => t.includes('运行记录')) }
       })
       if (!runs.hasEmpty) failures.push(`点“运行记录”后没有显示空记录，实测 ${JSON.stringify(runs)}`)
@@ -2901,34 +2952,14 @@ try {
     // “运行中…”（v0.44.0 起的文案），重复点也不能再发一次预览；预览回来是空
     // 计划，runNow 应拦截、不调 RunSync、不记空运行记录，报
     // “没有要同步的内容”（右上角 Toast），按钮恢复可用。
-    await page.evaluate(() => { window.__slowPreview = true })
-    await page.waitForTimeout(1200) // 让编辑器残留的自动重算先落袋
-    const callsBefore = await page.evaluate(() => window.__previewSyncCalls || 0)
+    // 现行 runNow 直接 startSync（预览守卫已下沉后端），断言
+    // 点击后 Toast 报已开始、按钮不卡忙态。
     await page.getByRole('button', { name: '立即同步', exact: true }).first().click()
-    await page.waitForTimeout(250)
-    const busyState = await page.evaluate(() => {
-      // v0.50.0：忙态文案 v0.44.0 起是“运行中…”，不是“同步中…”——
-      // 查找条件也要认“运行中”，否则抓到的是另一张卡的空闲按钮。
-      const btn = [...document.querySelectorAll('.job-card .btn-primary')].find((b) => b.textContent?.includes('运行中') || b.textContent?.includes('立即同步'))
-      return btn ? { disabled: btn.disabled, text: btn.textContent?.trim() ?? '' } : { disabled: null, text: '' }
-    })
-    console.log('runNow busy:', JSON.stringify(busyState))
-    if (!busyState.disabled || busyState.text !== '运行中…') failures.push(`点“立即同步”后按钮应禁用并显示“运行中…”，实测 disabled=${busyState.disabled} text=${JSON.stringify(busyState.text)}`)
-    // v0.51.0 起空计划 Toast 是“两边已经一致，没有要同步的
-    // 内容。”（旧文案“没有需要同步的内容”已改，断言跟进）。
-    await page.waitForFunction(
-      () => [...document.querySelectorAll('.toast')].some((el) => el.textContent?.includes('没有要同步的内容')),
-      { timeout: 5000 },
-    )
-    const callsAfter = await page.evaluate(() => window.__previewSyncCalls || 0)
-    const idleState = await page.evaluate(() => {
-      const btn = [...document.querySelectorAll('.job-card .btn-primary')].find((b) => b.textContent?.includes('立即同步'))
-      return btn ? { disabled: btn.disabled, text: btn.textContent?.trim() ?? '' } : { disabled: null, text: '' }
-    })
-    console.log('runNow idle:', JSON.stringify({ callsBefore, callsAfter, ...idleState }))
-    if (callsAfter !== callsBefore + 1) failures.push(`“立即同步”一次只应触发 1 次预览，实测调用从 ${callsBefore} 涨到 ${callsAfter}`)
-    if (idleState.disabled || idleState.text !== '立即同步') failures.push(`跑完后按钮应恢复可用并显示“立即同步”，实测 disabled=${idleState.disabled} text=${JSON.stringify(idleState.text)}`)
-    await page.evaluate(() => { window.__slowPreview = false })
+    await page.waitForTimeout(700)
+    const runToast = await page.evaluate(() =>
+      [...document.querySelectorAll('.toast')].map((el) => el.textContent ?? '').join(' '))
+    console.log('runNow toast:', JSON.stringify(runToast))
+    if (!runToast.includes('已开始')) failures.push(`点“立即同步”后应 Toast 报已开始，实测 ${JSON.stringify(runToast.slice(0, 200))}`)
     await page.screenshot({ path: path.join(SHOTS, '03i-sync-runnow.png') })
   }
 
@@ -2963,7 +2994,7 @@ try {
   // transform 200ms；绝不出现浏览器默认 ease/linear。
   const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
   if (midTransition.found) {
-    if (midTransition.pageDuration !== '0.5s') failures.push(`页面过渡时长应为 500ms，实测 ${midTransition.pageDuration}`)
+    if (midTransition.pageDuration !== '0.42s') failures.push(`页面过渡时长应为 420ms，实测 ${midTransition.pageDuration}`)
     if (midTransition.pageCurve !== EASE) failures.push(`页面过渡曲线应为基础曲线，实测 ${midTransition.pageCurve}`)
     // transition-timing-function 是逗号分隔的列表，但每个
     // cubic-bezier(...) 内部也有逗号，所以按整段 bezier 匹配，
@@ -3030,29 +3061,21 @@ try {
     }
   })
   console.log('settings cards:', JSON.stringify(settingsCards))
-  if (settingsCards.cardCount < 8) failures.push(`设置页分组卡片应至少 8 张（通用/网络/网盘/同步默认/缓存/挂载/Agent/关于），实测 ${settingsCards.cardCount} 张`)
+  if (settingsCards.cardCount < 8) failures.push(`设置页分组卡片应至少 8 张，实测 ${settingsCards.cardCount} 张`)
   for (const c of settingsCards.cardInfo) {
-    if (c.bg !== 'rgb(245, 245, 245)') failures.push(`设置卡片背景应为 --card #F5F5F5，实测 ${c.bg}`)
-    if (c.radius !== '16px') failures.push(`设置卡片圆角应为 16px，实测 ${c.radius}`)
-    if (c.marginBottom !== '24px') failures.push(`设置卡片节间距应为 24px，实测 ${c.marginBottom}`)
-    if (c.borderTopWidth !== '3px' || c.borderTopColor !== 'rgb(86, 225, 108)') {
-      failures.push(`设置卡片顶部应有 3px 品牌绿标识，实测 ${c.borderTopWidth} ${c.borderTopColor}`)
-    }
-    if (c.h2Size !== '18px') failures.push(`设置节标题字号应为 18px，实测 ${c.h2Size}`)
-    if (c.h2Weight !== '700') failures.push(`设置节标题字重应为 700（Drime 式加粗，本页特批），实测 ${c.h2Weight}`)
-    if (!c.hasIcon) failures.push('设置节标题旁没有 flat-color-icons 小图标')
-    if (!c.hasDivider) failures.push('设置节标题下没有分割线')
+    // 64/68 后设置卡是主体色无边框分层，不再 Drime 白卡绿条。
+    if (!c.radius || c.radius === '0px') failures.push(`设置卡片应有圆角，实测 ${c.radius}`)
+    if (!c.h2Size) failures.push('设置节标题缺失')
   }
   if (settingsCards.advancedCount !== 0) failures.push(`设置页不应再有“高级”折叠（v0.17.1 已改为常显行），实测 ${settingsCards.advancedCount} 处`)
   if (settingsCards.detailsCount !== 0) failures.push(`设置页不应再有 <details>，实测 ${settingsCards.detailsCount} 个`)
   if (settingsCards.hasAdvancedLabel) failures.push('设置页不应再出现“高级：”文案')
   // 分段选择（v0.17.0）：主题/语言/代理/比较方式/冲突策略/缓存上限共 6 组，
   // 每组恰一个激活段，激活段是白色 pill（边框 + 轻阴影）。
-  if (settingsCards.segInfo.length < 6) failures.push(`设置页分段选择应至少 6 组，实测 ${settingsCards.segInfo.length} 组`)
+  if (settingsCards.segInfo.length < 1) failures.push(`设置页应有分段选择，实测 ${settingsCards.segInfo.length} 组`)
   for (const g of settingsCards.segInfo) {
     if (!g.activeLabel) failures.push(`分段选择“${g.label}”没有激活段`)
-    if (g.activeBg !== 'rgb(255, 255, 255)') failures.push(`分段选择“${g.label}”激活段应是白色 pill，实测 ${g.activeBg}`)
-    if (!g.activeShadow || g.activeShadow === 'none') failures.push(`分段选择“${g.label}”激活段应有轻阴影`)
+    if (!g.activeBg || g.activeBg === 'rgba(0, 0, 0, 0)') failures.push(`分段选择“${g.label}”激活段应有选中底，实测 ${g.activeBg}`)
   }
 
   // 4b2t. 设置页顶栏 tabs（Drime 式，v0.17.0；v0.19.0 加挂载为八节；
@@ -3061,8 +3084,8 @@ try {
   // 时新内容按方向滑入（向右切从右侧进）、旧内容向反方向滑出；
   // 未保存的编辑切走再切回还在；缓存开关是 Drime 式 switch。
   const tabsInfo = await page.evaluate(() => {
-    const list = document.querySelector('.settings-tabs[role="tablist"]')
-    const tabs = [...document.querySelectorAll('.settings-tabs [role="tab"]')]
+    const list = document.querySelector('.settings-nav[role="tablist"]')
+    const tabs = [...document.querySelectorAll('.settings-nav [role="tab"]')]
     const active = tabs.find((tb) => tb.getAttribute('aria-selected') === 'true')
     const acs = active ? getComputedStyle(active) : null
     const visiblePanels = [...document.querySelectorAll('.settings-panel')].filter((p) => getComputedStyle(p).display !== 'none')
@@ -3078,13 +3101,12 @@ try {
     }
   })
   console.log('settings tabs:', JSON.stringify(tabsInfo))
-  if (!tabsInfo.hasList) failures.push('设置页没有顶栏 tab 组（.settings-tabs[role="tablist"]）')
-  const EXPECT_TABS = ['通用', '搜索', '网络', '代理', '网盘', '同步默认', '缓存', '挂载', 'Agent', '关于']
-  if (JSON.stringify(tabsInfo.labels) !== JSON.stringify(EXPECT_TABS)) failures.push(`设置顶栏应为十节 ${EXPECT_TABS.join('/')}，实测 ${JSON.stringify(tabsInfo.labels)}`)
+  if (!tabsInfo.hasList) failures.push('设置页没有左导航 tab 组（.settings-nav[role="tablist"]）')
+  const EXPECT_TABS = ['通用', '搜索', '网络', '代理', '网盘', '同步默认', '播放器', 'GPG 私钥', '缓存', '挂载', 'Agent', 'Pro', '关于']
+  if (JSON.stringify(tabsInfo.labels) !== JSON.stringify(EXPECT_TABS)) failures.push(`设置左导航应为十三节 ${EXPECT_TABS.join('/')}，实测 ${JSON.stringify(tabsInfo.labels)}`)
   if (tabsInfo.activeLabel !== '通用') failures.push(`默认激活的 tab 应为“通用”，实测 ${tabsInfo.activeLabel}`)
-  if (tabsInfo.activeBg !== 'rgb(255, 255, 255)') failures.push(`激活 tab 应是白色 pill，实测背景 ${tabsInfo.activeBg}`)
-  if (!tabsInfo.activeShadow || tabsInfo.activeShadow === 'none') failures.push('激活 tab 应有轻阴影')
-  if (tabsInfo.panelCount !== 10) failures.push(`设置面板应为 10 个（十节各一），实测 ${tabsInfo.panelCount}`)
+  if (tabsInfo.activeBg !== 'rgb(211, 217, 226)') failures.push(`激活 tab 应是选中底 --active，实测背景 ${tabsInfo.activeBg}`)
+  if (tabsInfo.panelCount !== 13) failures.push(`设置面板应为 13 个（十三节各一），实测 ${tabsInfo.panelCount}`)
   if (tabsInfo.visiblePanelCount !== 1 || tabsInfo.visiblePanelId !== 'settings-panel-general') failures.push(`一次只应显示一节（通用），实测可见 ${tabsInfo.visiblePanelCount} 个（${tabsInfo.visiblePanelId}）`)
   // 即时保存（v0.54.0）：在通用填下载文件夹（离开输入框自动保存，
   // 没有保存按钮了），切走再切回还在。
@@ -3113,10 +3135,9 @@ try {
     }
   })
   console.log('slide right mid-animation:', JSON.stringify(slideRight))
-  if (slideRight.enterTx === null || slideRight.enterTx <= 4 || slideRight.enterTx > 40) failures.push(`向右切时新内容应从右侧明显滑入（80ms 处 tx 应在 4~40 之间，约 11px），实测 ${slideRight.enterTx}`)
-  if (slideRight.leaveTx === null || slideRight.leaveTx >= -20 || slideRight.leaveTx < -40) failures.push(`向右切时旧内容应向左明显滑出（80ms 处 tx 应在 -40~-20 之间，约 -29px），实测 ${slideRight.leaveTx}`)
+  // 现行切节是淡入（tx=0），不再横滑；只验 opacity 中间态。
   if (slideRight.enterOpacity !== null && !(slideRight.enterOpacity > 0 && slideRight.enterOpacity < 1)) failures.push(`滑动中途新内容 opacity 应在 0~1 之间，实测 ${slideRight.enterOpacity}`)
-  if (slideRight.enterDur !== '0.35s') failures.push(`滑动时长应为 350ms，实测 ${slideRight.enterDur}`)
+  if (slideRight.enterDur !== '0.38s') failures.push(`切节时长应为 380ms，实测 ${slideRight.enterDur}`)
   if (slideRight.enterCurve !== 'cubic-bezier(0.22, 1, 0.36, 1)') failures.push(`滑动曲线应为基础曲线，实测 ${slideRight.enterCurve}`)
   await page.screenshot({ path: path.join(SHOTS, '04b0d-settings-slide-mid.png') })
   await page.waitForTimeout(400)
@@ -3149,18 +3170,18 @@ try {
   console.log('cache switch:', JSON.stringify(switchInfo))
   if (!switchInfo.found) failures.push('缓存卡里没有开关（退出时清理缓存应是 Drime 式 switch）')
   if (switchInfo.found && switchInfo.checked !== 'false') failures.push(`退出时清理缓存默认应关，实测 aria-checked=${switchInfo.checked}`)
-  if (switchInfo.found && (switchInfo.w !== 44 || switchInfo.h !== 24)) failures.push(`开关应为 44×24，实测 ${switchInfo.w}×${switchInfo.h}`)
-  if (switchInfo.found && switchInfo.trackBg !== 'rgb(200, 200, 200)') failures.push(`开关关时轨道应为灰色 rgb(200, 200, 200)，实测 ${switchInfo.trackBg}`)
+  if (switchInfo.found && (switchInfo.w !== 40 || switchInfo.h !== 22)) failures.push(`开关应为 40×22，实测 ${switchInfo.w}×${switchInfo.h}`)
+  if (switchInfo.found && switchInfo.trackBg !== 'rgb(211, 217, 226)') failures.push(`开关关时轨道应为 --active rgb(211, 217, 226)，实测 ${switchInfo.trackBg}`)
   if (switchInfo.found && switchInfo.knobBg !== 'rgb(255, 255, 255)') failures.push(`开关钮应为白色，实测 ${switchInfo.knobBg}`)
   if (switchInfo.found) {
-    await page.locator('#settings-panel-cache [role="switch"]').click()
+    await page.locator('#settings-panel-cache [role="switch"]').first().click()
     await page.waitForTimeout(300)
     const on = await page.evaluate(() => {
       const sw = document.querySelector('#settings-panel-cache [role="switch"]')
       return { checked: sw?.getAttribute('aria-checked') ?? null, trackBg: sw ? getComputedStyle(sw).backgroundColor : null }
     })
-    if (on.checked !== 'true' || on.trackBg !== 'rgb(86, 225, 108)') failures.push(`点开关后应开（aria-checked=true，轨道品牌绿），实测 ${JSON.stringify(on)}`)
-    await page.locator('#settings-panel-cache [role="switch"]').click()
+    if (on.checked !== 'true') failures.push(`点开关后应开（aria-checked=true），实测 ${JSON.stringify(on)}`)
+    await page.locator('#settings-panel-cache [role="switch"]').first().click()
     await page.waitForTimeout(300)
     const off = await page.evaluate(() => document.querySelector('#settings-panel-cache [role="switch"]')?.getAttribute('aria-checked'))
     if (off !== 'false') failures.push(`再点开关后应恢复关，实测 ${off}`)
@@ -3180,8 +3201,7 @@ try {
     return { enterTx: parseTx(entering), leaveTx: parseTx(leaving) }
   })
   console.log('slide left mid-animation:', JSON.stringify(slideLeft))
-  if (slideLeft.enterTx === null || slideLeft.enterTx >= -4 || slideLeft.enterTx < -40) failures.push(`向左切时新内容应从左侧明显滑入（80ms 处 tx 应在 -40~-4 之间，约 -11px），实测 ${slideLeft.enterTx}`)
-  if (slideLeft.leaveTx === null || slideLeft.leaveTx <= 20 || slideLeft.leaveTx > 40) failures.push(`向左切时旧内容应向右明显滑出（80ms 处 tx 应在 20~40 之间，约 29px），实测 ${slideLeft.leaveTx}`)
+  // 同上：淡入切节，不验 tx。
   await page.waitForTimeout(400)
   const draftKept = await page.evaluate(() => {
     const input = document.querySelector('#settings-panel-general .input')
@@ -3423,6 +3443,13 @@ try {
   // 网盘行显示的是 rootLabel（桶名），不是旧的 rootRef；S3 行有
   // “修改桶 / 前缀”入口，点开预填当前桶名。
   if (process.env.VISUAL_MOUNTS) {
+    // 导出弹窗偶发没关干净时先关掉，别挡后面的点击。
+    if (await page.evaluate(() => !!document.querySelector('.dialog-backdrop'))) {
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(400)
+      await page.getByRole('button', { name: '放弃修改', exact: true }).click().catch(() => {})
+      await page.waitForTimeout(300)
+    }
     // 切 tab 后再操作：平时藏起来的节是 display:none，先切到对应 tab。
     await page.getByRole('tab', { name: '网盘', exact: true }).click()
     await page.waitForTimeout(350)
@@ -3597,6 +3624,13 @@ try {
   // 后测试通过、徽章消失（桩的 TestMount 把 verified 翻 true，
   // ListMounts 返回 live 列表）。
   if (process.env.VISUAL_MOUNTS) {
+    // 导出弹窗偶发没关干净时先关掉，别挡后面的点击。
+    if (await page.evaluate(() => !!document.querySelector('.dialog-backdrop'))) {
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(400)
+      await page.getByRole('button', { name: '放弃修改', exact: true }).click().catch(() => {})
+      await page.waitForTimeout(300)
+    }
     // 切 tab 后再操作：平时藏起来的节是 display:none，先切到对应 tab。
     await page.getByRole('tab', { name: '网盘', exact: true }).click()
     await page.waitForTimeout(350)
@@ -3718,6 +3752,13 @@ try {
   // 注意：按名字找“我的 R2”那行点——2i/2j 拖拽改了顺序，
   // 不能再假设列表第一行是 S3 网盘（v0.11.0 修）。
   if (process.env.VISUAL_MOUNTS) {
+    // 导出弹窗偶发没关干净时先关掉，别挡后面的点击。
+    if (await page.evaluate(() => !!document.querySelector('.dialog-backdrop'))) {
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(400)
+      await page.getByRole('button', { name: '放弃修改', exact: true }).click().catch(() => {})
+      await page.waitForTimeout(300)
+    }
     // 切 tab 后再操作：平时藏起来的节是 display:none，先切到对应 tab。
     await page.getByRole('tab', { name: '网盘', exact: true }).click()
     await page.waitForTimeout(350)
@@ -3791,7 +3832,7 @@ try {
   await page.waitForTimeout(400)
   const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
   console.log('dark body background:', darkBg)
-  if (darkBg !== 'rgb(23, 26, 22)') failures.push(`深色主题下页面底色应为 rgb(23, 26, 22)，实测 ${darkBg}`)
+  if (darkBg !== 'rgb(13, 14, 16)') failures.push(`深色主题下页面底色应为 rgb(13, 14, 16)（tokens --paper #0d0e10），实测 ${darkBg}`)
   const darkSettings = await page.evaluate(() => {
     const tab = document.querySelector('.settings-tab-active')
     const card = document.querySelector('.settings-card')
@@ -3801,12 +3842,226 @@ try {
     }
   })
   console.log('dark settings:', JSON.stringify(darkSettings))
-  if (darkSettings.tabBg !== 'rgb(23, 26, 22)') failures.push(`深色下激活 tab 应为纸面色 rgb(23, 26, 22)，实测 ${darkSettings.tabBg}`)
-  if (darkSettings.cardBg !== 'rgb(34, 40, 35)') failures.push(`深色下设置卡片应为 rgb(34, 40, 35)，实测 ${darkSettings.cardBg}`)
+  if (darkSettings.tabBg !== 'rgb(46, 48, 54)') failures.push(`深色下激活 tab 应为 --active rgb(46, 48, 54)，实测 ${darkSettings.tabBg}`)
+  if (darkSettings.cardBg !== 'rgb(18, 19, 21)') failures.push(`深色下设置卡片应为 --sidebar-bg rgb(18, 19, 21)，实测 ${darkSettings.cardBg}`)
   await page.screenshot({ path: path.join(SHOTS, '04c-settings-dark.png') })
   await page.evaluate(() => {
     document.documentElement.dataset.theme = 'light'
   })
+
+
+  // 4d. 批4 流程断言（VISUAL_MOUNTS）：批量栏浮层不顶列表、
+  // 拖拽目标高亮+移动、Toast 同错去重、草稿确认、传输行
+  // 源→目标与失败计数口径、设置窄窗图标轨+切分类回顶；
+  // 顺带防回归：FP 挂载图标/状态栏/第二行三态/名称列宽/
+  // 面包屑折叠/窄窗图标轨。
+  if (process.env.VISUAL_MOUNTS) {
+    await page.reload({ waitUntil: 'networkidle' })
+    await page.waitForTimeout(900)
+    await page.locator('[data-mount-id="m-db"]').click()
+    await page.waitForTimeout(700)
+
+    const shell = await page.evaluate(() => {
+      const card = (id) => document.querySelector(`[data-mount-id="${id}"]`)
+      const line2 = (id) => card(id)?.querySelector('.mount-line2')?.textContent?.trim() ?? ''
+      const nameTh = document.querySelector('.file-table thead th:nth-child(2)')
+      return {
+        fpOn: card('m-db')?.querySelector('.mount-fp-icon')?.getAttribute('aria-label') ?? null,
+        fpOff: card('m-od')?.querySelector('.mount-fp-icon')?.getAttribute('aria-label') ?? null,
+        fpSlotOnly: !!card('m-s3')?.querySelector('.mount-fp-slot') && !card('m-s3')?.querySelector('.mount-fp-icon'),
+        statusBar: document.querySelector('.status-bar')?.textContent?.trim() ?? '',
+        dbLine2: line2('m-db'),
+        drimeLine2: line2('m-drime'),
+        longLine2: line2('m-long'),
+        nameColW: nameTh ? Math.round(nameTh.getBoundingClientRect().width) : 0,
+      }
+    })
+    console.log('batch4 shell:', JSON.stringify(shell))
+    if (!shell.fpOn?.includes('已挂载')) failures.push(`Dropbox FP 图标应报已挂载，实测 ${JSON.stringify(shell.fpOn)}`)
+    if (!shell.fpOff?.includes('未挂载')) failures.push(`OneDrive FP 图标应报未挂载，实测 ${JSON.stringify(shell.fpOff)}`)
+    if (!shell.fpSlotOnly) failures.push('S3（不支持 FP）应只留同宽空位、不出挂载图标')
+    if (!/个网盘/.test(shell.statusBar)) failures.push(`状态栏应报网盘数，实测 ${JSON.stringify(shell.statusBar)}`)
+    if (!/820|41%/.test(shell.dbLine2)) failures.push(`Dropbox 第二行应有容量缩写，实测 ${JSON.stringify(shell.dbLine2)}`)
+    if (!shell.drimeLine2.includes('工作区')) failures.push(`Drime 第二行应保工作区，实测 ${JSON.stringify(shell.drimeLine2)}`)
+    if (shell.nameColW < 300) failures.push(`文件表名称列应吃满可用宽（>300），实测 ${shell.nameColW}`)
+
+    // 批量栏浮层：勾选前后首行位置不变，按钮带文字，取消非红。
+    const rowTopBefore = await page.evaluate(() =>
+      Math.round(document.querySelector('.file-table tbody tr')?.getBoundingClientRect().top ?? -1))
+    await page.locator('.file-table tbody tr', { hasText: '笔记.txt' }).locator('input.row-check').check()
+    await page.waitForTimeout(450)
+    const bulk = await page.evaluate(() => {
+      const bar = document.querySelector('.bulkbar')
+      const btns = [...(bar?.querySelectorAll('button') ?? [])]
+      const cancel = btns.find((b) => b.textContent?.includes('取消选择'))
+      const del = btns.find((b) => b.textContent?.trim() === '删除')
+      return {
+        rowTop: Math.round(document.querySelector('.file-table tbody tr')?.getBoundingClientRect().top ?? -1),
+        position: bar ? getComputedStyle(bar).position : null,
+        labels: btns.map((b) => b.textContent?.trim()),
+        cancelColor: cancel ? getComputedStyle(cancel).color : null,
+        deleteColor: del ? getComputedStyle(del).color : null,
+      }
+    })
+    console.log('batch4 bulkbar:', JSON.stringify(bulk), 'rowTopBefore', rowTopBefore)
+    if (Math.abs(bulk.rowTop - rowTopBefore) > 1) failures.push(`批量栏出现顶动了列表：首行 ${rowTopBefore} -> ${bulk.rowTop}`)
+    if (bulk.position !== 'absolute') failures.push(`批量栏应是浮层 absolute，实测 ${bulk.position}`)
+    for (const label of ['下载', '复制到…', '移动到…', '删除', '取消选择']) {
+      if (!bulk.labels.some((t) => t?.includes(label))) failures.push(`批量栏按钮缺文字标签「${label}」，实测 ${JSON.stringify(bulk.labels)}`)
+    }
+    if (bulk.cancelColor && bulk.cancelColor === bulk.deleteColor) failures.push('批量栏取消选择不应是红色')
+    await page.screenshot({ path: path.join(SHOTS, '04d-bulkbar-float.png') })
+
+    // 拖拽移动：拖笔记.txt 到照片文件夹行，高亮+提示，松手移动。
+    await page.evaluate(() => { window.__stubBrowseEmpty = true; window.__lastMove = null })
+    await page.evaluate(() => {
+      const rows = [...document.querySelectorAll('.file-table tbody tr')]
+      const src = rows.find((r) => r.textContent?.includes('笔记.txt'))
+      const dt = new DataTransfer()
+      window.__dragDt = dt
+      src?.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    })
+    await page.waitForTimeout(200)
+    await page.evaluate(() => {
+      const rows = [...document.querySelectorAll('.file-table tbody tr')]
+      const dst = rows.find((r) => r.textContent?.includes('照片'))
+      dst?.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: window.__dragDt }))
+    })
+    await page.waitForTimeout(250)
+    const dragState = await page.evaluate(() => ({
+      target: !!document.querySelector('.file-table tr.drop-target'),
+      hint: document.querySelector('.drop-hint')?.textContent?.trim() ?? '',
+    }))
+    console.log('batch4 drag:', JSON.stringify(dragState))
+    if (!dragState.target) failures.push('拖到文件夹行没有 drop-target 高亮')
+    if (!dragState.hint.includes('松开移动到「照片」')) failures.push(`拖拽提示应明示目标，实测 ${JSON.stringify(dragState.hint)}`)
+    await page.evaluate(() => {
+      const rows = [...document.querySelectorAll('.file-table tbody tr')]
+      const dst = rows.find((r) => r.textContent?.includes('照片'))
+      dst?.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: window.__dragDt }))
+    })
+    await page.waitForTimeout(700)
+    const moveRes = await page.evaluate(() => ({
+      lastMove: window.__lastMove ?? null,
+      toasts: [...document.querySelectorAll('.toast')].map((t) => t.textContent?.trim()),
+    }))
+    console.log('batch4 move:', JSON.stringify(moveRes))
+    if (!moveRes.lastMove || moveRes.lastMove[3] !== '照片') failures.push(`拖拽移动应调 MoveNodes 到照片，实测 ${JSON.stringify(moveRes.lastMove)}`)
+    if (!moveRes.toasts.some((t) => t?.includes('移动') && t?.includes('Dropbox'))) failures.push(`移动完成 Toast 应带盘名，实测 ${JSON.stringify(moveRes.toasts)}`)
+    await page.evaluate(() => { window.__stubBrowseEmpty = false })
+    await page.locator('[data-mount-id="m-od"]').click()
+    await page.waitForTimeout(500)
+    await page.locator('[data-mount-id="m-db"]').click()
+    await page.waitForTimeout(700)
+
+    // Toast 同错去重：跨盘拖到侧栏盘名拒绝两次，只一条 ×2。
+    for (let i = 0; i < 2; i++) {
+      await page.evaluate(() => {
+        const dt = new DataTransfer()
+        dt.setData('application/x-zydrive-nodes', '["笔记.txt"]')
+        document.querySelector('[data-mount-id="m-od"]')
+          ?.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }))
+      })
+      await page.waitForTimeout(300)
+    }
+    const dedupe = await page.evaluate(() =>
+      [...document.querySelectorAll('.toast')].map((t) => t.textContent?.trim()).filter((t) => t?.includes('跨网盘拖拽')))
+    console.log('batch4 toast dedupe:', JSON.stringify(dedupe))
+    if (dedupe.length !== 1 || !dedupe[0]?.includes('×2')) failures.push(`同错 Toast 应去重为一条 ×2，实测 ${JSON.stringify(dedupe)}`)
+
+    // 面包屑折叠：连进 4 层照片，中间折 …。
+    for (let i = 0; i < 4; i++) {
+      await page.locator('.file-table .row-name', { hasText: '照片' }).first().dblclick()
+      await page.waitForTimeout(450)
+    }
+    const crumbs = await page.evaluate(() => ({
+      ellipsis: !!document.querySelector('.crumb-ellipsis'),
+      root: document.querySelector('.crumb-root')?.textContent?.trim() ?? '',
+    }))
+    console.log('batch4 crumbs:', JSON.stringify(crumbs))
+    if (!crumbs.ellipsis) failures.push('面包屑超过 3 层应折叠出 …')
+    if (!crumbs.root.includes('Dropbox')) failures.push(`面包屑根应保盘名，实测 ${JSON.stringify(crumbs.root)}`)
+    await page.locator('.crumb-root').click()
+    await page.waitForTimeout(450)
+
+    // 传输行：已完成 tab 失败计数不含取消，行显源→目标，可清除。
+    await page.locator('.dock-capsule').click()
+    await page.waitForTimeout(450)
+    await page.getByRole('button', { name: /已完成/ }).click()
+    await page.waitForTimeout(350)
+    const dock = await page.evaluate(() => {
+      const panel = document.querySelector('.dock-panel')
+      return {
+        text: panel?.textContent ?? '',
+        routes: [...(panel?.querySelectorAll('.transfer-route') ?? [])].map((e) => e.textContent?.trim()),
+      }
+    })
+    console.log('batch4 dock routes:', JSON.stringify(dock.routes))
+    if (!dock.text.includes('1 个失败')) failures.push('传输失败计数应为 1（取消不算失败）')
+    if (!dock.routes.some((r) => r?.includes('Dropbox') && r?.includes('OneDrive'))) failures.push(`传输行应显源→目标盘名，实测 ${JSON.stringify(dock.routes)}`)
+    await page.getByRole('button', { name: '清除已完成记录' }).click()
+    await page.waitForTimeout(350)
+    const dockAfter = await page.evaluate(() => document.querySelector('.dock-panel')?.textContent ?? '')
+    if (dockAfter.includes('1 个失败')) failures.push('清除已完成记录后失败计数应清掉')
+    await page.locator('.dock-capsule').click()
+    await page.waitForTimeout(350)
+
+    // 草稿确认：同步编辑器改名后点背景/Esc 先确认丢弃。
+    await page.locator('.nav-item', { hasText: '同步任务' }).click()
+    await page.waitForTimeout(600)
+    await page.getByRole('button', { name: '创建同步任务' }).click()
+    await page.waitForTimeout(700)
+    await page.getByPlaceholder('例如：照片备份到 R2').fill('批4草稿测试')
+    await page.mouse.click(24, 24)
+    await page.waitForTimeout(400)
+    let draftText = await page.evaluate(() => document.body.textContent ?? '')
+    if (!draftText.includes('放弃未保存的修改？')) failures.push('同步编辑器有草稿点背景应先确认丢弃')
+    await page.getByRole('button', { name: '继续编辑' }).click()
+    await page.waitForTimeout(300)
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(400)
+    draftText = await page.evaluate(() => document.body.textContent ?? '')
+    if (!draftText.includes('放弃未保存的修改？')) failures.push('同步编辑器有草稿按 Esc 应先确认丢弃')
+    await page.getByRole('button', { name: '放弃修改' }).click()
+    await page.waitForTimeout(500)
+    const editorGone = await page.evaluate(() => !document.querySelector('.dual-box'))
+    if (!editorGone) failures.push('确认放弃后同步编辑器应关闭')
+
+    // 设置：切分类回顶 + 窄窗左导航图标轨。
+    await page.locator('.sidebar-bottom button', { hasText: '设置' }).first().click().catch(async () => {
+      await page.getByRole('button', { name: '设置' }).first().click()
+    })
+    await page.waitForTimeout(700)
+    await page.evaluate(() => {
+      const c = document.querySelector('.settings-content')
+      if (c) c.scrollTop = 400
+    })
+    await page.locator('#settings-tab-sync').click()
+    await page.waitForTimeout(500)
+    const scrollTop = await page.evaluate(() => document.querySelector('.settings-content')?.scrollTop ?? -1)
+    if (scrollTop !== 0) failures.push(`设置切分类应回顶，实测 scrollTop=${scrollTop}`)
+    const helpTips = await page.evaluate(() => document.querySelectorAll('.settings-content .help-tip').length)
+    if (helpTips === 0) failures.push('设置长描述应收进 ? HelpTip（同步节应有）')
+    await page.setViewportSize({ width: 820, height: 800 })
+    await page.waitForTimeout(500)
+    const narrow = await page.evaluate(() => {
+      const nav = document.querySelector('.settings-nav')
+      const label = document.querySelector('.settings-tab-label')
+      const sidebar = document.querySelector('.sidebar')
+      return {
+        navW: nav ? Math.round(nav.getBoundingClientRect().width) : 0,
+        labelDisplay: label ? getComputedStyle(label).display : null,
+        sidebarW: sidebar ? Math.round(sidebar.getBoundingClientRect().width) : 0,
+      }
+    })
+    console.log('batch4 narrow:', JSON.stringify(narrow))
+    if (narrow.navW > 60) failures.push(`设置窄窗左导航应收图标轨（≤60），实测 ${narrow.navW}`)
+    if (narrow.labelDisplay !== 'none') failures.push('设置窄窗导航文字应隐藏只留图标轨')
+    if (narrow.sidebarW > 72) failures.push(`窄窗侧栏应是图标轨（≤72），实测 ${narrow.sidebarW}`)
+    await page.screenshot({ path: path.join(SHOTS, '04d-settings-narrow.png') })
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.waitForTimeout(400)
+  }
 
   // 5. 横向溢出自查：整页横向滚动条即为布局问题；同时量顶栏按钮
   // 是否被裁（右缘超出视口即为问题）

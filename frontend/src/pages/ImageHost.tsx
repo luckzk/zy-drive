@@ -64,6 +64,8 @@ function RecordThumb({ rec }: { rec: ImageHostRecord }) {
 }
 
 interface HostedItem {
+  /** 失败重试用：原文件留着，点重试只重传这一张。 */
+  file?: File
   id: number
   name: string
   size: number
@@ -520,7 +522,7 @@ export default function ImageHostPage({
           }
         }
         pending.push({ id, f, name })
-        return { id, name, size: f.size, thumb: URL.createObjectURL(f), status: 'uploading' as const }
+        return { id, name, size: f.size, thumb: URL.createObjectURL(f), status: 'uploading' as const, file: f }
       })
       setItems((prev) => [...cards, ...prev])
       await mapLimit(pending, 3, async ({ id, f, name }) => {
@@ -631,6 +633,13 @@ export default function ImageHostPage({
           拖拽图片到这里，或<span className="imagehost-pick">点击选择</span>
         </div>
         <div className="muted">支持 Ctrl+V 粘贴 · 可多张批量上传 · 单张不超过 50 MB</div>
+        <div className="imagehost-drop-dest" role="status">
+          {target
+            ? `存到「${target.displayName}」${folder ? ` / ${folder}` : ' / 根目录'}（按日期分子文件夹）`
+            : resolution.status === 'missing'
+              ? '目标盘已不在，先在下面重新选择网盘'
+              : '还没有选目标网盘，先在下面选一个'}
+        </div>
         <input
           ref={fileInput}
           type="file"
@@ -772,7 +781,26 @@ export default function ImageHostPage({
               {it.name} · {formatSize(it.size)}
             </div>
             {it.status === 'uploading' && <div className="imagehost-status">上传中…</div>}
-            {it.status === 'error' && <div className="error-box">{it.error}</div>}
+            {it.status === 'error' && (
+              <>
+                <div className="error-box">{it.error}</div>
+                {it.file && it.size <= IMAGE_HOST_MAX_BYTES && (
+                  <div style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        const f = it.file!
+                        setItems((prev) => prev.filter((x) => x.id !== it.id))
+                        void upload([f])
+                      }}
+                    >
+                      重试这张
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
             {it.status === 'done' && it.url && (
               <>
                 <div className="imagehost-status">
@@ -799,7 +827,14 @@ export default function ImageHostPage({
 
       <h2 className="imagehost-history-title" ref={recordsTitleRef}>历史记录</h2>
       {recordsError ? (
-        <div className="error-box">{recordsError}</div>
+        <div className="error-box">
+          {recordsError}
+          <div style={{ marginTop: 8 }}>
+            <button type="button" className="btn btn-sm" onClick={() => void loadRecords()}>
+              重试读取记录
+            </button>
+          </div>
+        </div>
       ) : records === null ? (
         <p className="muted">正在读取记录…</p>
       ) : records.length === 0 ? (
@@ -811,7 +846,7 @@ export default function ImageHostPage({
             <div className="imagehost-card-main">
               <div className="muted">
                 {rec.name}
-                {rec.size >= 0 ? ` · ${formatSize(rec.size)}` : ''} · {rec.mountName || '未知网盘'} · {rec.ref} ·{' '}
+                {rec.size >= 0 ? ` · ${formatSize(rec.size)}` : ''} · {rec.mountName || '未知网盘'} ·{' '}
                 {formatTime(rec.createdAt)}
                 {rec.expireDays
                   ? ` · 有效期 ${rec.expireDays} 天${rec.expiresAt ? `，${formatTime(rec.expiresAt)} 到期` : ''}${rec.expiresAt && new Date(rec.expiresAt).getTime() < Date.now() ? '（已到期）' : ''}`

@@ -37,7 +37,7 @@ function capsList(caps: Caps, node: Node, provider: string): string[] {
   const out: string[] = []
   if (caps.supportsVersions && !node.isDir) out.push('历史版本')
   if (caps.supportsShare && !(node.isDir && shareForbiddenForDir(provider))) out.push('分享链接')
-  if (caps.supportsPresignedUrl && !node.isDir) out.push('预签名直链')
+  if (caps.supportsPresignedUrl && !node.isDir) out.push('临时直链')
   return out
 }
 
@@ -260,7 +260,16 @@ export function InspectorDetails({
     setShareLoading(true)
     setShareError(null)
     try {
-      setShare(await api.shareLink(mount.id, node.ref))
+      const link = await api.shareLink(mount.id, node.ref)
+      setShare(link)
+      // 批4 生成即自动复制（与临时直链一致），复制失败明说
+      // 链接已显示可手动复制，不假装复制成功。
+      try {
+        await navigator.clipboard.writeText(link.url)
+        onToast?.('分享链接已生成并复制到剪贴板。')
+      } catch {
+        setShareError('分享链接已生成，但复制失败：浏览器不允许访问剪贴板。链接已显示在上方，可以手动复制。')
+      }
     } catch (e) {
       setShareError(friendlyError(e))
     } finally {
@@ -426,8 +435,8 @@ export function InspectorDetails({
 
       {mount && mount.caps.supportsPresignedUrl && !node.isDir && (
         <div className="insp-section">
-          <p className="insp-section-title">预签名直链</p>
-          <p className="muted" style={{ margin: '0 0 8px' }}>直链自生成起 1 小时内有效，过期后需重新生成。</p>
+          <p className="insp-section-title">临时直链</p>
+          <p className="muted" style={{ margin: '0 0 8px' }}>生成一条不用登录就能打开的临时链接，1 小时内有效，过期后需重新生成。拿到链接的人都能下载这个文件。</p>
           {presigned && (
             <>
               <div className="insp-kv">

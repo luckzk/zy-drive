@@ -11,8 +11,9 @@ import { isVideoFileName, quickTimeCanPlay } from '../src/lib/videoExt.ts'
 test('loading toast never auto-dismisses and hover does not arm a timer', () => {
   assert.equal(toastAutoDismisses('loading'), false)
   assert.equal(toastHoverPauses('loading'), false)
-  assert.equal(toastAutoDismisses('error'), false)
-  assert.equal(toastHoverPauses('error'), false)
+  // 批4: error toasts auto-dismiss after 8s, hover pauses.
+  assert.equal(toastAutoDismisses('error'), true)
+  assert.equal(toastHoverPauses('error'), true)
   assert.equal(toastAutoDismisses('ok'), true)
   assert.equal(toastHoverPauses('ok'), true)
   assert.equal(toastAutoDismisses(undefined), true)

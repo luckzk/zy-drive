@@ -5,10 +5,10 @@ import type { Cloud189Family, Mount, Node } from '../../rpc'
 import { api, friendlyError } from '../../api/client'
 import { formatSize } from '../../lib/format'
 import type { ToastAction } from '../Toasts'
-import { IconClose, IconCopy, IconDownload, IconFilterLine, IconFolderPlusLine, IconGridLine, IconListLine, IconMove, IconPlusLine, IconRefreshLine, IconTrash, IconUploadFolderLine, IconUploadLine } from '../icons'
+import { IconCopy, IconDownload, IconFilterLine, IconFolderPlusLine, IconGridLine, IconListLine, IconMove, IconPlusLine, IconRefreshLine, IconTrash, IconUploadFolderLine, IconUploadLine } from '../icons'
 import ZySelect from '../ZySelect'
 import { useMenuKeyboard } from '../menuKeyboard'
-import type { Crumb } from './utils'
+import type { Crumb, CrumbDnd } from './utils'
 
 // ViewToggle — the list/grid segmented control (v0.13.0).
 // v0.73.65：改单色线性图标（用户截图：蓝色分段太花），
@@ -179,13 +179,28 @@ export function DropHighlight({ dragOver }: { dragOver: boolean }) {
 // 在菜单里按原顺序列全，点哪层回哪层。
 function CrumbTrail({
   mountName,
+  rootRef,
   crumbs,
   setCrumbs,
+  crumbDnd,
 }: {
   mountName: string
+  rootRef: string
   crumbs: Crumb[]
   setCrumbs: (next: Crumb[]) => void
+  crumbDnd?: CrumbDnd
 }) {
+  // 批4：面包屑段是拖拽移动落点（拖到父级/根目录）；外部文件
+  // 拖到段上由 FileBrowser 的原生 drop 坐标定位（data-drop-*）。
+  const crumbDropProps = (ref: string, name: string, path: string) => ({
+    'data-drop-ref': ref,
+    'data-drop-name': name,
+    'data-drop-path': path,
+    className: crumbDnd?.dropKey === `crumb:${ref}` ? (crumbDnd.dropValid ? 'crumb-drop-target' : 'crumb-drop-invalid') : undefined,
+    onDragOver: crumbDnd ? (e: React.DragEvent) => crumbDnd.onDragOverCrumb(ref, name, path, e) : undefined,
+    onDragLeave: crumbDnd ? () => crumbDnd.onDragLeaveCrumb() : undefined,
+    onDrop: crumbDnd ? (e: React.DragEvent) => crumbDnd.onDropCrumb(ref, name, path, e) : undefined,
+  })
   const [open, setOpen] = useState(false)
   const menuKb = useMenuKeyboard(open, () => setOpen(false))
   const wrapRef = useRef<HTMLSpanElement | null>(null)
@@ -203,7 +218,13 @@ function CrumbTrail({
   const visibleStart = crumbs.length - visible.length
   return (
     <>
-      <button type="button" className="crumb-root" onClick={() => setCrumbs([])} title={mountName}>
+      <button
+        type="button"
+        {...crumbDropProps(rootRef, '根目录', '/')}
+        className={`crumb-root${crumbDnd?.dropKey === `crumb:${rootRef}` ? (crumbDnd.dropValid ? ' crumb-drop-target' : ' crumb-drop-invalid') : ''}`}
+        onClick={() => setCrumbs([])}
+        title={mountName}
+      >
         {mountName}
       </button>
       {collapsed && (
@@ -228,6 +249,7 @@ function CrumbTrail({
                   type="button"
                   role="menuitem"
                   title={c.name}
+                  {...crumbDropProps(c.ref, c.name, `/${crumbs.slice(0, i + 1).map((x) => x.name).join('/')}`)}
                   onClick={() => {
                     setOpen(false)
                     setCrumbs(crumbs.slice(0, i + 1))
@@ -245,7 +267,12 @@ function CrumbTrail({
         return (
           <span key={`${c.ref}-${i}`} className="crumb-item">
             <span className="crumb-sep">/</span>
-            <button type="button" onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>
+            <button
+              type="button"
+              {...crumbDropProps(c.ref, c.name, `/${crumbs.slice(0, i + 1).map((x) => x.name).join('/')}`)}
+              onClick={() => setCrumbs(crumbs.slice(0, i + 1))}
+              title={c.name}
+            >
               {c.name}
             </button>
           </span>
@@ -283,6 +310,7 @@ export function BrowserToolbar({
   onOpenSearch,
   staleNote,
   staleTitle,
+  crumbDnd,
 }: {
   mount: Mount
   mounts: Mount[]
@@ -317,6 +345,7 @@ export function BrowserToolbar({
   // 间全文。刷新失败仍在列表上方整行，带重试/重新授权。
   staleNote?: string | null
   staleTitle?: string | null
+  crumbDnd?: CrumbDnd
 }) {
   // 「+」菜单（新建文件夹/上传文件/上传文件夹）与筛选漏斗：
   // 点外/Esc/选完收起；筛选有词时输入框保持展开且漏斗亮点。
@@ -365,7 +394,7 @@ export function BrowserToolbar({
             onToast={onToast}
           />
         )}
-        <CrumbTrail mountName={mount.displayName} crumbs={crumbs} setCrumbs={setCrumbs} />
+        <CrumbTrail mountName={mount.displayName} rootRef={mount.rootRef} crumbs={crumbs} setCrumbs={setCrumbs} crumbDnd={crumbDnd} />
         <span
           className="toolbar-meta"
           title={
@@ -552,26 +581,23 @@ export function BulkBar({
   const liveRefs = [...checked].filter((r) => nodes.some((n) => nodeKey(n) === r))
   return (
     <>
-    {/* 批量操作栏（v0.15.0）：挪到表格上方、随滚动固定在主区
-        顶部（Demo v8 .bulkbar 淡绿条），不再是灰色的
-        notice-box。只在有勾选时出现；结果消息走右上角
-        Toast（v0.31.0），不写进栏里、也不留在表格下方。
-        v0.33.0：图标优先、全部彩色——下载 / 复制 / 移动 /
-        删除 / 取消选择都是图标按钮（title 与 aria-label
-        保留原文字）；移动是文件夹+右箭头徽章（图标库没有
-        移动图标，见 icons.tsx 的 FolderBadge）。 */}
+    {/* 批量操作栏（批4 改浮层）：悬浮在列表底部中央覆盖显示，
+        勾选出现/消失不改变列表布局（旧版在文档流里顶列表
+        47px 跳动）。按钮图标+文字标签（不再纯图标靠猜），
+        取消选择是中性文字按钮（不用红色禁止符号）。结果消息
+        走右上角 Toast。 */}
     {liveRefs.length > 0 && (
-      <div className="bulkbar">
-        <span>已选 {liveRefs.length} 个</span>
-        <button className="icon-btn" title="下载到默认文件夹" aria-label="下载到默认文件夹" disabled={batchBusy} onClick={() => void handleBatchDownload(checkedRefs())}>
-          <IconDownload size={18} />
+      <div className="bulkbar" role="toolbar" aria-label="批量操作">
+        <span className="bulkbar-count">已选 {liveRefs.length} 个</span>
+        <button className="bulkbar-btn" title="下载到默认文件夹" aria-label="下载到默认文件夹" disabled={batchBusy} onClick={() => void handleBatchDownload(checkedRefs())}>
+          <IconDownload size={16} /> 下载
         </button>
         {/* 没有别的网盘时不渲染“复制到…”——不支持的能力不
             出现，而不是灰掉点不动（与 Inspector 的 onCopyTo
             为空时不渲染一致）。 */}
         {mounts.some((m) => m.id !== mount.id) && (
           <button
-            className="icon-btn"
+            className="bulkbar-btn"
             title="复制到…"
             aria-label="复制到…"
             disabled={batchBusy}
@@ -583,11 +609,11 @@ export function BulkBar({
               }
             }}
           >
-            <IconCopy size={18} />
+            <IconCopy size={16} /> 复制到…
           </button>
         )}
         <button
-          className="icon-btn"
+          className="bulkbar-btn"
           title="移动到…"
           aria-label="移动到…"
           disabled={batchBusy}
@@ -596,11 +622,11 @@ export function BulkBar({
             setMoveMount(mount)
           }}
         >
-          <IconMove size={18} />
+          <IconMove size={16} /> 移动到…
         </button>
         {mount.caps.canDelete && (
           <button
-            className="icon-btn"
+            className="bulkbar-btn bulkbar-btn-danger"
             title="删除"
             aria-label="删除"
             disabled={batchBusy}
@@ -613,11 +639,11 @@ export function BulkBar({
               setDeleteTargets(targets)
             }}
           >
-            <IconTrash size={18} />
+            <IconTrash size={16} /> 删除
           </button>
         )}
-        <button className="icon-btn" title="取消选择" aria-label="取消选择" disabled={batchBusy} onClick={() => setChecked(new Set())}>
-          <IconClose size={18} />
+        <button className="bulkbar-btn bulkbar-btn-cancel" title="取消选择" aria-label="取消选择" disabled={batchBusy} onClick={() => setChecked(new Set())}>
+          取消选择
         </button>
       </div>
     )}

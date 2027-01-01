@@ -120,7 +120,38 @@ export default function GalleryPage({
   const [items, setItems] = useState<GalleryItem[]>([])
   const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('')
-  const [layout, setLayout] = useState<GalleryLayout>('masonry')
+  // 批4 布局持久化：瀑布流/等高网格记住选择。
+  const [layout, setLayoutState] = useState<GalleryLayout>(() => {
+    try {
+      return window.localStorage.getItem('zydrive.galleryLayout') === 'grid' ? 'grid' : 'masonry'
+    } catch {
+      return 'masonry'
+    }
+  })
+  const setLayout = (next: GalleryLayout) => {
+    setLayoutState(next)
+    try {
+      window.localStorage.setItem('zydrive.galleryLayout', next)
+    } catch {
+      // storage blocked: 本次会话内仍生效
+    }
+  }
+  // 批4 来源卡折叠持久化：来源多时收起不占首屏。
+  const [sourcesCollapsed, setSourcesCollapsedState] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('zydrive.gallerySourcesCollapsed') === '1'
+    } catch {
+      return false
+    }
+  })
+  const setSourcesCollapsed = (next: boolean) => {
+    setSourcesCollapsedState(next)
+    try {
+      window.localStorage.setItem('zydrive.gallerySourcesCollapsed', next ? '1' : '0')
+    } catch {
+      // storage blocked
+    }
+  }
   // 展示视频 switch (persisted in settings, default on): off
   // leaves only photos in the stream; counts follow.
   const [showVideos, setShowVideos] = useState<boolean | null>(null)
@@ -1359,6 +1390,14 @@ export default function GalleryPage({
             </span>
             <span style={{ flex: 1 }} />
             <button
+              type="button"
+              className="gallery-ghost-btn"
+              aria-expanded={!sourcesCollapsed}
+              onClick={() => setSourcesCollapsed(!sourcesCollapsed)}
+            >
+              {sourcesCollapsed ? `展开 ${sources.length} 个来源` : '收起来源'}
+            </button>
+            <button
               className="gallery-ghost-btn"
               disabled={rescanAllBusy || ((sources ?? []).some((s) => s.enabled) && (sources ?? []).filter((s) => s.enabled).every((s) => s.scanning))}
               onClick={() => void rescanAll()}
@@ -1366,6 +1405,7 @@ export default function GalleryPage({
               <IconRefresh size={15} /> {rescanAllBusy ? '正在开始扫描…' : '重新扫描'}
             </button>
           </div>
+          {!sourcesCollapsed && (
           <div className="gallery-sources">
             {sources.map((source) => (
               <div key={source.id} className={`gallery-source${source.enabled ? '' : ' off'}`}>
@@ -1433,6 +1473,7 @@ export default function GalleryPage({
               </div>
             ))}
           </div>
+          )}
         </>
       )}
 

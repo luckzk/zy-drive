@@ -22,11 +22,16 @@
 // - 背景点关闭：busy 时不关；点卡片内部不关（不再靠每个
 //   弹窗自己 stopPropagation，旧的 stopPropagation 留着也
 //   无害）。
+// - 草稿护（v0.73.72 批4）：dirty=true 时 Esc/背景点不直接
+//   关，先弹「放弃未保存的修改？」确认（继续编辑/放弃修改）；
+//   确认开着时 Esc 只关确认。显式取消按钮是用户主动放弃，
+//   不走这里（调用方自己决定）。busy 优先于 dirty。
 // - 嵌套弹窗（添加网盘里的工作区挪移确认等）：栈顶才响应
 //   Esc/Tab，下层不跟上层抢。
 import {
   useEffect,
   useRef,
+  useState,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react'
@@ -64,6 +69,8 @@ export default function Dialog({
   closing,
   onClose,
   busy,
+  dirty,
+  dirtyMessage,
   label,
   children,
 }: {
@@ -71,17 +78,34 @@ export default function Dialog({
   onClose: () => void
   /** 操作进行中：Esc 与背景点都不关，避免后台继续而人不知。 */
   busy?: boolean
+  /** 有未保存草稿：Esc/背景点先确认丢弃，不直接关。 */
+  dirty?: boolean
+  dirtyMessage?: string
   /** aria-label；不传则取卡片里第一个 h1 的文字。 */
   label?: string
   children: ReactNode
 }) {
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  const confirmRef = useRef(false)
+  confirmRef.current = confirmDiscard
   const backdropRef = useRef<HTMLDivElement | null>(null)
   const idRef = useRef(0)
   if (idRef.current === 0) idRef.current = nextId++
   // onClose/busy 每次渲染都可能是新闭包，事件处理读 ref
   // 里的最新值，监听只挂一次。
-  const stateRef = useRef({ onClose, busy })
-  stateRef.current = { onClose, busy }
+  const stateRef = useRef({ onClose, busy, dirty })
+  stateRef.current = { onClose, busy, dirty }
+  // Esc/背景点的统一关闭请求：busy 不关；dirty 先确认。
+  const requestClose = () => {
+    if (stateRef.current.busy) return
+    if (stateRef.current.dirty) {
+      setConfirmDiscard(true)
+      return
+    }
+    stateRef.current.onClose()
+  }
+  const requestCloseRef = useRef(requestClose)
+  requestCloseRef.current = requestClose
 
   useEffect(() => {
     const id = idRef.current
@@ -133,10 +157,17 @@ export default function Dialog({
       if (e.key === 'Escape') {
         // 弹窗里开着菜单/下拉：Esc 归菜单（它自己的处理
         // 在同一轮冒泡里关掉自己），弹窗不连带关。
-        if (root.querySelector('[role="menu"], [role="listbox"], .combo-list')) return
+        // 只让行弹层菜单/下拉；双栏文件夹列表也是 role=listbox
+        // 但常驻 DOM，不能让它吞掉 Esc（批4 草稿护实测暴露）。
+        if (root.querySelector('[role="menu"], .combo-list, .zy-select-menu')) return
         e.preventDefault()
         e.stopPropagation()
-        if (!stateRef.current.busy) stateRef.current.onClose()
+        // 丢弃确认开着时 Esc 只关确认，回到编辑。
+        if (confirmRef.current) {
+          setConfirmDiscard(false)
+          return
+        }
+        requestCloseRef.current()
         return
       }
       if (e.key === 'Tab') {
@@ -177,8 +208,7 @@ export default function Dialog({
 
   const onBackdropClick = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return
-    if (busy) return
-    onClose()
+    requestClose()
   }
 
   return (
@@ -188,6 +218,31 @@ export default function Dialog({
       onClick={onBackdropClick}
     >
       {children}
+      {confirmDiscard && (
+        <div className="dialog-discard-confirm" role="alertdialog" aria-modal="true" aria-label="放弃未保存的修改？">
+          <div className="dialog dialog-discard-card">
+            <h1>放弃未保存的修改？</h1>
+            <p className="muted" style={{ margin: '0 0 12px' }}>
+              {dirtyMessage ?? '这个弹窗里有还没保存的修改，关掉就会丢掉。'}
+            </p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" autoFocus onClick={() => setConfirmDiscard(false)}>
+                继续编辑
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => {
+                  setConfirmDiscard(false)
+                  onClose()
+                }}
+              >
+                放弃修改
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

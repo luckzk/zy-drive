@@ -169,6 +169,10 @@ export function buildFileContextMenuItems(opts: {
       items.push({ label: '播放', onClick: a.playAudio })
     }
   }
+  // 批4 菜单分组：打开/播放 | 下载/网页/解密/图床 | 复制/
+  // 移动/转存 | 重命名/收藏/删除 | 显示/其他应用 | 详情/版本。
+  // 只加分隔线，项序不变（收藏仍在重命名与删除之间）。
+  if (items.length > 0) items.push('sep')
   // v0.72.10: 不可下载文件（Dropbox 只读共享）下载项灰掉并
   // 写清原因，不等点了才失败；多选时照常可用，批量下载会
   // 跳过不可下载的并说明。
@@ -196,6 +200,7 @@ export function buildFileContextMenuItems(opts: {
   if (single && !single.isDir && canImageHost && a.imageHost) {
     items.push({ label: '图床直链', onClick: a.imageHost })
   }
+  items.push('sep')
   items.push({ label: '复制到…', onClick: a.copyTo })
   items.push({ label: '移动到…', onClick: a.moveTo })
   // v0.67.0 (Phase 7): family→personal server-side transfer —
@@ -205,6 +210,7 @@ export function buildFileContextMenuItems(opts: {
   if (single && canTransferToPersonal && a.transferToPersonal) {
     items.push({ label: '转存到个人云…', onClick: a.transferToPersonal })
   }
+  if (single) items.push('sep')
   if (single && canRename) {
     items.push({ label: '重命名', onClick: a.rename })
   }

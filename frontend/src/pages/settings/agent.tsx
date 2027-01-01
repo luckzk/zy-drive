@@ -183,7 +183,17 @@ export function AgentDialog({
   return (
     <>
     {editing && (
-      <Dialog closing={agentDialogClosing} busy={agentBusy} onClose={requestAgentDialogClose}>
+      <Dialog
+        closing={agentDialogClosing}
+        busy={agentBusy}
+        dirty={
+          formName !== editing.name ||
+          formAddress !== editing.address ||
+          formToken.trim() !== ''
+        }
+        dirtyMessage="Agent 的修改还没保存，关掉就会丢掉。"
+        onClose={requestAgentDialogClose}
+      >
         <div className={`dialog${agentDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>{editing.id ? '编辑 Agent' : '添加 Agent'}</h1>
           <div className="field">
@@ -199,17 +209,17 @@ export function AgentDialog({
               placeholder="例如：192.168.1.10:8080 或 agent.example.com"
             />
             <div className="hint">填 Agent 的 HTTP 地址，不用加 http:// 也行。测试连接调的是这个地址的 /api/health，不需要 Token。</div>
-            <div className="hint">已部署好域名的 Agent 直接填 https://agent.myahs.org（或自己的域名）；没域名才用 SSH 转发，填本机转发的地址，如 http://127.0.0.1:18080。</div>
+            <div className="hint">已部署好域名的 Agent 直接填自己的域名，例如 https://agent.example.com；没域名才用 SSH 转发，填本机转发的地址，如 http://127.0.0.1:18080。</div>
           </div>
           <div className="field">
-            <label>API Token（Agent 启动时配的 ZY_DRIVE_AGENT_TOKEN）</label>
+            <label>API Token（Agent 启动时配的 ZY_DRIVE_AGENT_TOKEN）{editing.id ? '' : ' · 必填'}</label>
             <input
               className="input"
               type="password"
               autoComplete="off"
               value={formToken}
               onChange={(e) => setFormToken(e.target.value)}
-              placeholder="留空 = 不改已保存的令牌"
+              placeholder={editing.id ? '留空 = 不改已保存的令牌' : '必填：Agent 启动时配的令牌'}
             />
             <div className="hint">只填令牌值，不要带 ZY_DRIVE_AGENT_TOKEN=。推送任务、立即同步、拉运行记录都要用它。令牌存在本机、加密保存；服务器上改了令牌后，这里也要改成一样的。任务配置和凭证会自动推过去，不用导文件。</div>
           </div>

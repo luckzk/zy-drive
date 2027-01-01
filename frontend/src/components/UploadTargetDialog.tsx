@@ -75,7 +75,7 @@ export default function UploadTargetDialog({
   // With initialCrumbs the crumbs carry the whole path, so the
   // root crumb is the mount root (''); without them the dialog
   // is anchored at initialRef as before.
-  const ref = crumbs.length > 0 ? crumbs[crumbs.length - 1].ref : initialCrumbs ? '' : initialRef
+  const ref = crumbs.length > 0 ? crumbs[crumbs.length - 1].ref : initialCrumbs ? mount.rootRef : initialRef
 
   const load = useCallback(async () => {
     setLoading(true)

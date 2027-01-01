@@ -63,7 +63,7 @@ export function NetworkSection({
         )}
         {saved.proxyMode === 'manual' && (
           <>
-            <Row title="HTTP 代理（可选）" desc="离开输入框后自动保存。格式：http://主机:端口 或 https://主机:端口。留空表示 HTTP(S) 请求不走 HTTP 代理。">
+            <Row title="HTTP 代理（可选）" descInline desc="离开输入框后自动保存。格式：http://主机:端口 或 https://主机:端口。留空表示 HTTP(S) 请求不走 HTTP 代理。">
               <input
                 className="input"
                 ref={proxyHttpRef}
@@ -74,7 +74,7 @@ export function NetworkSection({
                 onBlur={() => commitProxyAddresses()}
               />
             </Row>
-            <Row title="SOCKS5 代理（可选）" desc="离开输入框后自动保存。格式：socks5://主机:端口。只有没填 HTTP 代理时才用 SOCKS5（与 macOS 的处理一致）。">
+            <Row title="SOCKS5 代理（可选）" descInline desc="离开输入框后自动保存。格式：socks5://主机:端口。只有没填 HTTP 代理时才用 SOCKS5（与 macOS 的处理一致）。">
               <input
                 className="input"
                 ref={proxySocks5Ref}

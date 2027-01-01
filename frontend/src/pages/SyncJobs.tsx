@@ -96,6 +96,10 @@ export default function SyncJobsPage({
   // the poll, so the button stays busy for the whole run.
   const [runningId, setRunningId] = useState<string | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null)
+  // 批4 草稿护：编辑器上报 dirty/busy，弹窗壳 Esc/背景先确认。
+  const [editorDirty, setEditorDirty] = useState(false)
+  const [editorBusy, setEditorBusy] = useState(false)
+  const [confirmDiscardEditor, setConfirmDiscardEditor] = useState(false)
   const [highlightId, setHighlightId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
   // 停用/启用进行中的任务（v0.53.0）：按钮在保存+推送期间禁用。
@@ -166,17 +170,22 @@ export default function SyncJobsPage({
   // awaiting the user's three-way choice.
   const highlightRef = useRef<Record<string, HTMLDivElement | null>>({})
 
+  const jobsRef = useRef<SyncJob[]>([])
+  useEffect(() => { jobsRef.current = jobs }, [jobs])
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
       setJobs(await api.listSyncJobs())
     } catch (e) {
-      setError(friendlyError(e))
+      // 已有列表时刷新失败走 Toast 不顶列表；空列表才留整页
+      // 错误态（批1 不拿假空态盖失败）。
+      if (jobsRef.current.length > 0) onToast?.(`同步任务刷新失败，先显示上次的列表：${friendlyError(e)}`, 'error')
+      else setError(friendlyError(e))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [onToast])
 
   useEffect(() => {
     void load()
@@ -204,6 +213,8 @@ export default function SyncJobsPage({
     })
     setCreating(false)
     setEditingId(null)
+    setEditorDirty(false)
+    setEditorBusy(false)
     setSelectedJobId(saved.id)
     setHighlightId(saved.id)
     setTimeout(() => {
@@ -220,6 +231,8 @@ export default function SyncJobsPage({
     setJobs((prev) => [...created, ...prev])
     setCreating(false)
     setEditingId(null)
+    setEditorDirty(false)
+    setEditorBusy(false)
     onToast?.(`已创建 ${created.length} 个任务，只创建、没有运行，请在列表里逐个确认后再开始同步。`)
     if (created.length > 0) {
       setSelectedJobId(created[0].id)
@@ -248,7 +261,6 @@ export default function SyncJobsPage({
   // Agent 任务直接触发（闸门删除由 Agent 暂挂，语义不变）。
   const runNow = async (job: SyncJob) => {
     if (runningId === job.id) return
-    setError(null)
     setRunningId(job.id)
     try {
       if (job.runOn !== 'local') {
@@ -271,7 +283,7 @@ export default function SyncJobsPage({
       await refreshAgentProgress()
       onRan()
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       if (!graceTimersRef.current[job.id]) setRunningId(null)
     }
@@ -281,7 +293,6 @@ export default function SyncJobsPage({
   // 没有基线时后端人话报错，提示先完整同步一次。
   const runIncremental = async (job: SyncJob) => {
     if (runningId === job.id) return
-    setError(null)
     setRunningId(job.id)
     try {
       if (job.runOn !== 'local') {
@@ -299,7 +310,7 @@ export default function SyncJobsPage({
       if (job.runOn !== 'local') await loadRuns(job.id)
       onRan()
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       if (!graceTimersRef.current[job.id]) setRunningId(null)
     }
@@ -318,7 +329,7 @@ export default function SyncJobsPage({
       )
       await refreshAgentProgress()
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     }
   }
 
@@ -328,7 +339,7 @@ export default function SyncJobsPage({
       await api.resolveSyncConfirm(job.id, choice)
       await refreshAgentProgress()
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     }
   }
 
@@ -572,7 +583,7 @@ export default function SyncJobsPage({
       onToast?.(next.continuous ? `任务“${job.name}”持续同步已开启，源端有变化会自动增量同步。` : `任务“${job.name}”持续同步已停止。`)
       await refreshAgentProgress()
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setTogglingId(null)
     }
@@ -605,7 +616,7 @@ export default function SyncJobsPage({
       )
       await refreshAgentProgress()
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     } finally {
       setTogglingId(null)
     }
@@ -672,7 +683,7 @@ export default function SyncJobsPage({
         onToast?.(`任务“${job.name}”已从本机删除，Agent 上还会继续定时跑。`)
       }
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(friendlyError(e), 'error')
     }
   }
 
@@ -686,6 +697,23 @@ export default function SyncJobsPage({
   // 正在弹窗里编辑的任务（「在双栏中打开」）；保存后 afterSaved
   // 关弹窗并用保存结果刷新列表与详情。
   const editingJob = editingId ? (jobs.find((j) => j.id === editingId) ?? null) : null
+  const closeEditor = () => {
+    setCreating(false)
+    setEditingId(null)
+    setEditorDirty(false)
+    setEditorBusy(false)
+    setConfirmDiscardEditor(false)
+  }
+  // X/取消是显式关闭：有草稿同样先确认（误点 X 与误点背景
+  // 一样丢草稿）；busy 时不关。
+  const requestCloseEditor = () => {
+    if (editorBusy) return
+    if (editorDirty) {
+      setConfirmDiscardEditor(true)
+      return
+    }
+    closeEditor()
+  }
 
   return (
     <div>
@@ -696,14 +724,12 @@ export default function SyncJobsPage({
         </button>
       </div>
 
-      {error && jobs.length > 0 && <div className="error-box">{error}</div>}
+      {/* 批4：同步页动作错误走右上角 Toast，不再行内红框顶列表；
+          只有列表为空时的加载失败保留整页错误态+重试（下方）。 */}
 
       {/* 创建与编辑共用同一个大弹窗（编辑不再挤在详情区内联展开） */}
       {(creating || editingJob) && (
-        <Dialog onClose={() => {
-            setCreating(false)
-            setEditingId(null)
-          }}>
+        <Dialog busy={editorBusy} dirty={editorDirty} dirtyMessage="同步任务的修改还没保存，关掉就会丢掉。" onClose={closeEditor}>
           <div
             className="dialog dialog-xwide dialog-flex"
             role="dialog"
@@ -716,10 +742,7 @@ export default function SyncJobsPage({
               <span style={{ flex: 1 }} />
               <button
                 className="btn-ghost"
-                onClick={() => {
-                  setCreating(false)
-                  setEditingId(null)
-                }}
+                onClick={requestCloseEditor}
                 aria-label="关闭"
               >
                 ✕
@@ -737,13 +760,29 @@ export default function SyncJobsPage({
                 globalConcurrency={globalConcurrency}
                 onSaved={afterSaved}
                 onBatchSaved={afterBatchSaved}
-                onCancel={() => {
-                  setCreating(false)
-                  setEditingId(null)
-                }}
+                onCancel={requestCloseEditor}
+                onDirtyChange={setEditorDirty}
+                onBusyChange={setEditorBusy}
                 onRan={onRan}
                 onToast={onToast}
               />
+            </div>
+          </div>
+        </Dialog>
+      )}
+
+      {confirmDiscardEditor && (
+        <Dialog onClose={() => setConfirmDiscardEditor(false)}>
+          <div className="dialog" role="alertdialog" aria-modal="true" aria-label="放弃未保存的修改？">
+            <h1>放弃未保存的修改？</h1>
+            <p className="muted" style={{ margin: '0 0 12px' }}>同步任务的修改还没保存，关掉就会丢掉。</p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" autoFocus onClick={() => setConfirmDiscardEditor(false)}>
+                继续编辑
+              </button>
+              <button type="button" className="btn-danger" onClick={closeEditor}>
+                放弃修改
+              </button>
             </div>
           </div>
         </Dialog>

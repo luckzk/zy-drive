@@ -19,6 +19,7 @@ import { FileTypeIcon, IconPlay, IconShare } from './icons'
 import StarButton from './StarButton'
 import TypePill from './TypePill'
 import { tierOf } from './previewShared'
+import type { FileDnd } from './file-browser/utils'
 import { EqualizerBars } from './musicShared'
 
 export type SortKey = 'name' | 'size' | 'modTime'
@@ -57,6 +58,7 @@ export default function FileTable({
   onPlayAudio,
   onRowClick,
   onExtendSelect,
+  dnd,
 }: {
   nodes: Node[]
   selectedId: string | null
@@ -96,6 +98,8 @@ export default function FileTable({
   // 单击选中/取消。
   onRowClick?: (n: Node, e: React.MouseEvent, isSelected: boolean) => void
   onExtendSelect?: (index: number) => void
+  // 批4 拖拽移动：行可拖、文件夹行是落点（父级持有状态）。
+  dnd?: FileDnd
 }) {
   // Arrow-key navigation (v0.53.0, shared with the grid):
   // ↑/↓ moves the selection, Enter / Space activates the row
@@ -184,8 +188,17 @@ export default function FileTable({
           return (
             <tr
               key={key}
-              className={`file-row stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}`}
+              className={`file-row stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}${n.isDir && dnd?.dropKey === key ? (dnd.dropValid ? ' drop-target' : ' drop-invalid') : ''}`}
               style={staggerStyle(i)}
+              draggable={!!dnd}
+              data-drop-ref={n.isDir ? key : undefined}
+              data-drop-name={n.isDir ? n.name : undefined}
+              data-drop-path={n.isDir ? n.path : undefined}
+              onDragStart={dnd ? (e) => dnd.onDragStart(n, e) : undefined}
+              onDragEnd={dnd ? () => dnd.onDragEnd() : undefined}
+              onDragOver={dnd && n.isDir ? (e) => dnd.onDragOverFolder(n, e) : undefined}
+              onDragLeave={dnd && n.isDir ? (e) => dnd.onDragLeaveFolder(n, e) : undefined}
+              onDrop={dnd && n.isDir ? (e) => dnd.onDropFolder(n, e) : undefined}
               {...getRowProps(i, n)}
               onClick={(e) => (onRowClick ? onRowClick(n, e, isSelected) : onSelect(isSelected ? null : n))}
               onDoubleClick={() => {

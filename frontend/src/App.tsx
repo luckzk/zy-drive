@@ -277,7 +277,7 @@ export default function App() {
     return () => off?.()
   }, [])
   // v0.54.0: second arg picks the tone — ok (default, 5s) or error
-  // (red left edge + icon, never auto-dismisses). Every onToast
+  // (red left edge + icon, 8s auto-dismiss since 批4). Every onToast
   // prop in the tree takes the same (message, tone?) signature, so
   // failure call sites pass 'error' and success sites stay as-is.
   // v0.61.0: optional third arg is one action button on the toast
@@ -296,17 +296,28 @@ export default function App() {
           return next
         }
       }
+      // 批4 同错去重：同文案+同 tone 已在屏上就不叠新条，
+      // 原条计数 ×N 并重启消失倒计时（轮询类同错刷屏的根治）。
+      // keyed/loading 不走这里（上面已按 key 更新）。
+      if (!key && tone !== 'loading') {
+        const i = prev.findIndex((t) => !t.key && t.message === message && (t.tone ?? 'ok') === (tone ?? 'ok'))
+        if (i >= 0) {
+          const next = [...prev]
+          next[i] = { ...next[i], count: (next[i].count ?? 1) + 1, updatedAt: Date.now(), action: action ?? next[i].action }
+          return next
+        }
+      }
       const id = ++toastId.current
       const item: ToastItem = { id, message, tone: tone ?? 'ok', action, key }
-      // At most three at once — but only ok toasts make room.
-      // An error toast never auto-dismisses because the failure
-      // reason must stay readable; silently dropping it for a
-      // newer toast broke exactly that. Loading toasts stay too
-      // (their done/failed update needs the slot). If errors
-      // alone exceed three, they stack and the host scrolls.
+      // At most three at once. ok toasts make room first, then
+      // the oldest error (批4 起 error 8 秒自动消失，不再需要
+      // 无限堆叠保命；失败原因在传输队列/任务日志里可查).
+      // Loading toasts stay (their done/failed update needs
+      // the slot).
       let next = [...prev, item]
       while (next.length > 3) {
-        const drop = next.findIndex((t) => t.tone === 'ok' && t.id !== id)
+        let drop = next.findIndex((t) => t.tone === 'ok' && t.id !== id)
+        if (drop < 0) drop = next.findIndex((t) => t.tone === 'error' && t.id !== id)
         if (drop < 0) break
         next = next.filter((_, j) => j !== drop)
       }

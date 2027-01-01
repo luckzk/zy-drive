@@ -2,6 +2,8 @@
 // Settings 页共用小组件与类型（2026-12-17 从 Settings.tsx 拆出，
 // 纯机械搬移）：节标题行、开关、设置行。
 import { SectionIcon } from '../../components/icons'
+import { HelpTip } from '../../components/AddMountDialog'
+import { settingsDescGoesToHelp } from '../../lib/flowBatch'
 
 export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent' | 'about' | 'network' | 'cache' | 'mount' | 'proxy' | 'player' | 'gpg' | 'pro'
 
@@ -9,9 +11,9 @@ export type SettingsSection = 'general' | 'search' | 'drives' | 'sync' | 'agent'
 export type QuickAddCandidate = { key: string; name: string; type: string; addr: string }
 
 // SectionHead — one Settings section's title row: flat-color-icons
-// glyph + 18px title (weight stays 400) + one-line description,
-// with a divider under it (tokens.css). The title row is the
-// hierarchy: icon + size, never bold.
+// glyph + 18px title + description, with a divider under it.
+// 批4：长描述（>44 字）收进标题旁 ? HelpTip，不再整段占行；
+// 短描述仍行内。失败/门控文案不走 desc，调用方行内渲染。
 export function SectionHead({
   section,
   title,
@@ -28,10 +30,11 @@ export function SectionHead({
       <div className="settings-card-title">
         <SectionIcon section={section} />
         <h2>{title}</h2>
+        {settingsDescGoesToHelp(desc) && <HelpTip text={desc} portal />}
         {action && <span style={{ flex: 1 }} />}
         {action}
       </div>
-      <p className="settings-card-desc">{desc}</p>
+      {!settingsDescGoesToHelp(desc) && <p className="settings-card-desc">{desc}</p>}
     </div>
   )
 }
@@ -75,21 +78,34 @@ export function Switch({
 export function Row({
   title,
   desc,
+  descInline,
   control,
   children,
 }: {
   // title 可带「?」悬停（HelpTip）等节点，长说明收进悬停不占行高。
   title: React.ReactNode
   desc?: string
+  // 批4：长 desc 默认收进标题旁 ? HelpTip；失败/门控/格式
+  // 校验类说明传 descInline 保留行内（用户填的时候要看见）。
+  descInline?: boolean
   control?: React.ReactNode
   children?: React.ReactNode
 }) {
+  const descToHelp = !descInline && settingsDescGoesToHelp(desc)
   return (
     <div className="settings-row">
       <div className="settings-row-head">
         <div className="settings-row-main">
-          <div className="settings-row-title">{title}</div>
-          {desc && <div className="settings-row-desc">{desc}</div>}
+          <div className="settings-row-title">
+            {title}
+            {descToHelp && desc && (
+              <>
+                {' '}
+                <HelpTip text={desc} portal />
+              </>
+            )}
+          </div>
+          {desc && !descToHelp && <div className="settings-row-desc">{desc}</div>}
         </div>
         {control && <div className="settings-row-control">{control}</div>}
       </div>

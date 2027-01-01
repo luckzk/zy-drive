@@ -44,6 +44,7 @@ import { AgentSection, AgentDialog, ExportDialog } from './settings/agent'
 import { AboutSection } from './settings/about'
 import { ProSection } from './settings/pro'
 import { fpPollDelayMs, fpShouldAutoPoll, mergeFPRows, mergeSettingsMounts } from '../lib/mountList'
+import { validateAgentAddress } from '../lib/flowBatch'
 
 export type { SettingsSection } from './settings/shared'
 
@@ -1227,6 +1228,9 @@ export default function SettingsPage({
   // v0.54.0: 与 testMountMsg 同款 {ok, text}，行内小字呈现。
   const [testMsg, setTestMsg] = useState<Record<string, { ok: boolean; text: string }>>({})
   const [agentBusy, setAgentBusy] = useState(false)
+  // 批4：新建 Agent 的草稿 id 在打开弹窗时定死，保存中途失败
+  // （如令牌保存失败）重试复用同一 id，不建重复 Agent。
+  const agentDraftIdRef = useRef('')
   const [agentDialogClosing, requestAgentDialogClose, resetAgentDialog] = useClosing(() => setEditing(null))
   // 导出配置包 (V0.9.0，v0.52.0 降级为节脚小链接)：手动导出已
   // 废弃（配对后桌面直推），只留一个备份入口——点节脚链接弹
@@ -1256,6 +1260,7 @@ export default function SettingsPage({
 
   const startAdd = () => {
     resetAgentDialog()
+    agentDraftIdRef.current = newId('agent')
     setEditing({
       id: '',
       name: '',
@@ -1282,11 +1287,22 @@ export default function SettingsPage({
   }
 
   const saveAgentForm = async () => {
-    if (!editing) return
+    if (!editing || agentBusy) return
     const name = formName.trim()
     const address = formAddress.trim()
-    if (!name || !address) {
-      setAgentFormError('名字和地址都要填。')
+    if (!name) {
+      setAgentFormError('名字要填：起个好认的名字，例如「家里的服务器」。')
+      return
+    }
+    const addressError = validateAgentAddress(address)
+    if (addressError) {
+      setAgentFormError(addressError)
+      return
+    }
+    // 新建必须填令牌（编辑时留空 = 不改已保存的）；没令牌的
+    // Agent 推不了任务，建出来也是个假配置。
+    if (!editing.id && !formToken.trim()) {
+      setAgentFormError('令牌要填：填 Agent 启动时配的令牌值。没有令牌桌面推不了任务到这个 Agent。')
       return
     }
     setAgentBusy(true)
@@ -1294,7 +1310,7 @@ export default function SettingsPage({
     try {
       const saved = await api.saveAgent({
         ...editing,
-        id: editing.id || newId('agent'),
+        id: editing.id || agentDraftIdRef.current || newId('agent'),
         name,
         address,
       })
@@ -1423,6 +1439,7 @@ export default function SettingsPage({
   // 自动滚入可见区——只动容器 scrollLeft，不用 scrollIntoView
   // 以免连带滚页面。外部跳 Tab（initialTab）同样覆盖。
   const tabsRef = useRef<HTMLElement | null>(null)
+  const contentRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const box = tabsRef.current
     const btn = box?.querySelector<HTMLElement>(`#settings-tab-${activeTab}`)
@@ -1440,6 +1457,7 @@ export default function SettingsPage({
   // 里时再点按钮也能重新切过去。
   useEffect(() => {
     if (initialTab) {
+      contentRef.current?.scrollTo({ top: 0 })
       setActiveTab(initialTab)
       onInitialTabConsumed?.()
     }
@@ -1462,6 +1480,8 @@ export default function SettingsPage({
   )
   const switchTab = (to: SettingsSection) => {
     if (to === activeTab) return
+    // 批4 切分类回顶：新节从头看，不停在上一节的滚动位置。
+    contentRef.current?.scrollTo({ top: 0 })
     const dir = TAB_ORDER.indexOf(to) > TAB_ORDER.indexOf(activeTab) ? 'right' : 'left'
     if (leaveTimer.current) clearTimeout(leaveTimer.current)
     setLeavingTab(activeTab)
@@ -1493,14 +1513,16 @@ export default function SettingsPage({
             aria-selected={activeTab === tb.id}
             aria-controls={`settings-panel-${tb.id}`}
             className={`settings-tab${activeTab === tb.id ? ' settings-tab-active' : ''}`}
+            aria-label={tb.label}
+            title={tb.label}
             onClick={() => switchTab(tb.id)}
           >
             <span className="tab-dot" style={{ background: TAB_DOT[tb.id] }} aria-hidden />
-            {tb.label}
+            <span className="settings-tab-label">{tb.label}</span>
           </button>
         ))}
       </nav>
-      <div className="settings-content">
+      <div className="settings-content" ref={contentRef}>
       {settingsError && <div className="error-box">{settingsError}</div>}
       <div className="settings-viewport">
       {/* ---- 通用 ---- */}

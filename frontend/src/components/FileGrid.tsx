@@ -18,6 +18,7 @@ import { FileTypeIcon, IconDownload, IconExpand, IconPlay } from './icons'
 import StarButton from './StarButton'
 import TypePill from './TypePill'
 import { tierOf } from './previewShared'
+import type { FileDnd } from './file-browser/utils'
 import { api } from '../api/client'
 import {
   createThumbQueue,
@@ -152,7 +153,7 @@ function GridThumb({
   }
   return (
     <span ref={ref} className="file-grid-thumb-inner">
-      <img
+      <img draggable={false}
         src={url}
         alt=""
         onError={() => {
@@ -199,6 +200,7 @@ export default function FileGrid({
   onPlayAudio,
   onRowClick,
   onExtendSelect,
+  dnd,
   // 批3：网格补排序/全选入口（与列表表头同一状态，父级传入）。
   sortKey,
   sortDir,
@@ -240,6 +242,7 @@ export default function FileGrid({
   onPlayAudio?: (n: Node) => void
   onRowClick?: (n: Node, e: React.MouseEvent, isSelected: boolean) => void
   onExtendSelect?: (index: number) => void
+  dnd?: FileDnd
   sortKey?: SortKey
   sortDir?: SortDir
   onSort?: (key: SortKey) => void
@@ -330,8 +333,17 @@ export default function FileGrid({
         return (
           <div
             key={key}
-            className={`file-grid-card stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}`}
+            className={`file-grid-card stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}${n.isDir && dnd?.dropKey === key ? (dnd.dropValid ? ' drop-target' : ' drop-invalid') : ''}`}
             style={staggerStyle(i)}
+            draggable={!!dnd}
+            data-drop-ref={n.isDir ? key : undefined}
+            data-drop-name={n.isDir ? n.name : undefined}
+            data-drop-path={n.isDir ? n.path : undefined}
+            onDragStart={dnd ? (e) => dnd.onDragStart(n, e) : undefined}
+            onDragEnd={dnd ? () => dnd.onDragEnd() : undefined}
+            onDragOver={dnd && n.isDir ? (e) => dnd.onDragOverFolder(n, e) : undefined}
+            onDragLeave={dnd && n.isDir ? (e) => dnd.onDragLeaveFolder(n, e) : undefined}
+            onDrop={dnd && n.isDir ? (e) => dnd.onDropFolder(n, e) : undefined}
             {...getRowProps(i, n)}
             aria-label={n.name}
             onClick={(e) => (onRowClick ? onRowClick(n, e, isSelected) : onSelect(isSelected ? null : n))}

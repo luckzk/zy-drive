@@ -5,6 +5,7 @@ import type { ConflictChoice, Agent, Mount, Plan, SyncJob } from '../../rpc'
 import { api, friendlyError } from '../../api/client'
 import type { SideSel } from '../../api/client'
 import { compareLabel, newId } from '../../lib/format'
+import { batchPairKey } from '../../lib/flowBatch'
 import { Skeleton } from '../../components/motion'
 import { IconCheck, IconHelp } from '../../components/icons'
 import DualPane from '../../components/DualPane'
@@ -57,6 +58,8 @@ export function SyncJobEditor({
   onCancel,
   onRan,
   onToast,
+  onDirtyChange,
+  onBusyChange,
   locked = false,
 }: {
   initial: SyncJob | null
@@ -83,6 +86,10 @@ export function SyncJobEditor({
   // v0.31.0：编辑器内的 doneMsg（开始同步 / 无内容 / 已创建）
   // 改走右上角 Toast，不再行内显示。
   onToast?: (message: string, tone?: 'ok' | 'error') => void
+  // 批4 草稿护：有未保存改动/保存中时上报父级，弹窗壳据此
+  // 在 Esc/背景点时先确认丢弃、busy 时不关。
+  onDirtyChange?: (dirty: boolean) => void
+  onBusyChange?: (busy: boolean) => void
 }) {
   const [jobId] = useState(initial?.id ?? newId('job'))
   const [name, setName] = useState(initial?.name ?? '')
@@ -237,7 +244,6 @@ export function SyncJobEditor({
     () => initial != null && (initial.exclude ?? []).join('\n') !== DEFAULT_EXCLUDE_RULES.join('\n'),
   )
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
 
   // 本地侧含伪挂载 'local' 与本地文件夹挂载（provider=local，
   // mnt-…）：两者都只能本机跑，执行位置/不落盘对它们无意义，
@@ -398,11 +404,10 @@ export function SyncJobEditor({
     }
     if (guardBlocked()) return
     setBusy(true)
-    setError(null)
     try {
       onSaved(await save())
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(`保存同步任务失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -421,7 +426,6 @@ export function SyncJobEditor({
     }
     if (guardBlocked()) return
     setBusy(true)
-    setError(null)
     try {
       const saved = await save()
       if (effectiveRunOn !== 'local') {
@@ -440,7 +444,7 @@ export function SyncJobEditor({
       onRan()
       onToast?.('同步任务已开始，进度和日志见任务卡片。')
     } catch (e) {
-      setError(friendlyError(e))
+      onToast?.(`开始同步失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -506,6 +510,12 @@ export function SyncJobEditor({
     return false
   }
 
+  // 批4 批量创建幂等：同一编辑会话里每个（源,目标）对固定
+  // 一个任务 id，部分失败后重试只建没成功的、已建的跳过，
+  // 绝不重复建。已建数进 state，按钮文案明示剩余。
+  const batchIdsRef = useRef(new Map<string, string>())
+  const batchCreatedRef = useRef(new Map<string, SyncJob>())
+  const [batchCreatedCount, setBatchCreatedCount] = useState(0)
   const handleBatchCreate = async () => {
     if (locked) {
       onToast?.('任务运行中，结束或取消后再修改。')
@@ -513,23 +523,29 @@ export function SyncJobEditor({
     }
     if (guardBlocked()) return
     setBusy(true)
-    setError(null)
     try {
       const base = name.trim() || initial?.name || defaultJobName()
-      const created: SyncJob[] = []
-      for (const s of batchSources) {
-        for (const d of batchTargets) {
+      const failures: string[] = []
+      for (const srcItem of batchSources) {
+        for (const dstItem of batchTargets) {
+          const key = batchPairKey(srcItem.ref, dstItem.ref)
+          if (batchCreatedRef.current.has(key)) continue
           const jobName =
             batchCount > 1
               ? batchTargets.length > 1
-                ? `${base} — ${s.label} → ${d.label}`
-                : `${base} — ${s.label}`
+                ? `${base} — ${srcItem.label} → ${dstItem.label}`
+                : `${base} — ${srcItem.label}`
               : base
+          let id = batchIdsRef.current.get(key)
+          if (!id) {
+            id = newId('job')
+            batchIdsRef.current.set(key, id)
+          }
           const job = jobFromEditor({
-            id: newId('job'),
+            id,
             name: jobName,
-            src: { ...src, ref: s.ref, label: s.label },
-            dst: { ...dst, ref: d.ref, label: d.label },
+            src: { ...src, ref: srcItem.ref, label: srcItem.label },
+            dst: { ...dst, ref: dstItem.ref, label: dstItem.label },
             direction,
             compare,
             deleteEnabled,
@@ -537,7 +553,7 @@ export function SyncJobEditor({
             schedule,
             runOn: effectiveRunOn,
             agentId: effectiveRunOn === 'agent' ? agentId : '',
-      continuous: continuous && srcSupportsContinuous,
+            continuous: continuous && srcSupportsContinuous,
             noSpool: hasLocalSide ? false : noSpool,
             uploadConcurrency: uploadConcurrency.value,
             downloadConcurrency: downloadConcurrency.value,
@@ -545,17 +561,28 @@ export function SyncJobEditor({
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           })
-          const saved = await api.saveSyncJob(job)
-          if (!saved) throw new Error('保存任务失败')
-          created.push(saved)
+          try {
+            const saved = await api.saveSyncJob(job)
+            if (!saved) throw new Error('保存任务失败')
+            batchCreatedRef.current.set(key, saved)
+            setBatchCreatedCount(batchCreatedRef.current.size)
+          } catch (e) {
+            failures.push(`「${jobName}」：${friendlyError(e)}`)
+          }
         }
+      }
+      const created = [...batchCreatedRef.current.values()]
+      if (failures.length > 0) {
+        onToast?.(
+          `已创建 ${created.length} 个任务，${failures.length} 个没创建（${failures.join('；')}）。再点创建只重试没成功的，不会重复建已成功的。`,
+          'error',
+        )
+        return
       }
       if (onBatchSaved) onBatchSaved(created)
       else for (const c of created) onSaved(c)
       // No Toast here: the page's afterBatchSaved reports the
       // batch once (two Toasts used to stack — screenshot 03f).
-    } catch (e) {
-      setError(friendlyError(e))
     } finally {
       setBusy(false)
     }
@@ -629,6 +656,38 @@ export function SyncJobEditor({
           ? 'Agent 上每小时跑一次。'
           : '本机每小时跑一次（桌面要开着）。'
         : '手动：只在点“立即同步”时跑。选每小时或每天后，Agent 任务在 Agent 上按时跑，本机任务要桌面开着。'
+
+  // 批4 草稿判定：与已存任务（编辑）或新建默认值（新建）比，
+  // 自动填充的默认盘/Agent/比较方式不算草稿，用户亲手改的才算。
+  const dirty =
+    (initial ? name !== initial.name : name.trim() !== '') ||
+    (initial
+      ? src.mountId !== initial.srcMount || src.ref !== initial.srcRef || dst.mountId !== initial.dstMount || dst.ref !== initial.dstRef
+      : !!src.picked || !!dst.picked || (src.multi?.length ?? 0) > 0 || (dst.multi?.length ?? 0) > 0) ||
+    direction !== (initial?.direction ?? 'copy') ||
+    (initial ? compare !== initial.compare : compareTouched) ||
+    deleteEnabled !== (initial?.deleteEnabled ?? null) ||
+    excludeText !== (initial ? (initial.exclude ?? []).join('\n') : DEFAULT_EXCLUDE_RULES.join('\n')) ||
+    schedule !== (initial?.schedule ?? '') ||
+    runOn !== (initial?.runOn === 'agent' || initial?.runOn === 'server' ? 'agent' : 'local') ||
+    (initial ? agentId !== (initial.agentId ?? '') && runOn === 'agent' : false) ||
+    continuous !== (initial?.continuous ?? false) ||
+    noSpool !== (initial?.noSpool ?? false) ||
+    enabled !== (initial?.enabled ?? true) ||
+    uploadConcurrencyText !== (initial?.uploadConcurrency ? String(initial.uploadConcurrency) : '') ||
+    downloadConcurrencyText !== (initial?.downloadConcurrency ? String(initial.downloadConcurrency) : '')
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+  useEffect(() => {
+    onBusyChange?.(busy)
+  }, [busy, onBusyChange])
+  // 预览失败走 Toast（批4 同步页错误不走行内红框）；行内只留
+  // 一句灰字说明预览没出来，表单校验（目标未选等）仍原地。
+  useEffect(() => {
+    if (planError) onToast?.(`预览比对失败：${planError}`, 'error')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planError])
 
   return (
     <div className="dual-box">
@@ -1052,7 +1111,7 @@ export function SyncJobEditor({
             </div>
           )}
           {planLoading && plan && <p className="muted">旧的预览，正在重新比对…</p>}
-          {planError && <div className="error-box">{planError}</div>}
+          {planError && <p className="muted">预览没比对出来，原因见右上角提示；改一下选择会自动重试比对。</p>}
           {plan && counts && (
             <div className={planLoading ? 'plan-stale' : undefined}>
               {/* Filter chips (v0.35.0): counts are real rows, except
@@ -1143,7 +1202,6 @@ export function SyncJobEditor({
 
       </div>
 
-      {error && <div className="error-box">{error}</div>}
 
       <div className="dialog-actions">
         <button className="btn" onClick={onCancel}>
@@ -1151,7 +1209,7 @@ export function SyncJobEditor({
         </button>
         {isBatch ? (
           <button className="btn-primary" disabled={busy || locked} title={locked ? '任务运行中，结束或取消后再修改' : (blockedReason ?? undefined)} onClick={() => void handleBatchCreate()}>
-            {busy ? '创建中…' : `创建 ${batchCount} 个任务`}
+            {busy ? '创建中…' : batchCreatedCount > 0 && batchCreatedCount < batchCount ? `重试创建剩余 ${batchCount - batchCreatedCount} 个任务` : `创建 ${batchCount} 个任务`}
           </button>
         ) : (
           <>

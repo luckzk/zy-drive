@@ -187,6 +187,11 @@ export default function SharesPage({
             {shares !== null ? ` · 共 ${shares.length} 条` : ''}
           </span>
         )}
+        {selected && (
+          <button type="button" className="btn-primary btn-sm" style={{ width: 'fit-content' }} onClick={() => onGoBrowse(selected.id)}>
+            创建分享链接
+          </button>
+        )}
       </div>
 
       {/* v0.53.0：mounts 还在加载时先渲染骨架——App 启动时

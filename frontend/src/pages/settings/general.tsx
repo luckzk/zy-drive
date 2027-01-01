@@ -79,7 +79,7 @@ export function GeneralSection({
             />
           }
         />
-        <Row title="默认下载文件夹" desc="离开输入框后自动保存。保存时会校验：路径必须存在且是一个文件夹，否则保存失败。">
+        <Row title="默认下载文件夹" descInline desc="离开输入框后自动保存。保存时会校验：路径必须存在且是一个文件夹，否则保存失败。">
           <div style={{ display: 'flex', gap: 8 }}>
             <input
               className="input"
@@ -99,7 +99,7 @@ export function GeneralSection({
         {openAtLogin === null ? (
           <Row
             title="开机启动"
-            desc={`桌面版暂不支持：${loginNote ?? '当前运行方式下无法管理开机启动，需要打包后的桌面应用（macOS 上是系统设置 → 通用 → 登录项）。'}`}
+            descInline desc={`桌面版暂不支持：${loginNote ?? '当前运行方式下无法管理开机启动，需要打包后的桌面应用（macOS 上是系统设置 → 通用 → 登录项）。'}`}
           />
         ) : (
           <Row

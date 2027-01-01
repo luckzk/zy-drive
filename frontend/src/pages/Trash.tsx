@@ -70,7 +70,16 @@ export default function TrashPage({
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
-  const [busyRef, setBusyRef] = useState<string | null>(null)
+  // 批4 并发操作：busy 按行记集合，多行可同时恢复/删除，
+  // 不再一行忙、其余点击被静默吞掉。
+  const [busyRefs, setBusyRefs] = useState<Set<string>>(new Set())
+  const setBusy = (ref: string, on: boolean) =>
+    setBusyRefs((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(ref)
+      else next.delete(ref)
+      return next
+    })
   // Permanent delete is a two-step confirm in a modal (Demo v8's
   // delete-group confirm shape: .dialog-backdrop + .dialog +
   // .dialog-actions, danger confirm on the right).
@@ -139,39 +148,39 @@ export default function TrashPage({
   }, [selectedId, reloadNonce, building])
 
   const handleRestore = async (item: TrashItem) => {
-    if (!selected || busyRef) return
-    setBusyRef(item.ref)
+    if (!selected || busyRefs.has(item.ref) || emptying) return
+    setBusy(item.ref, true)
     setActionError(null)
     try {
       const res = await api.restoreTrash(selected.id, item.ref)
       setItems((prev) => (prev ?? []).filter((x) => x.ref !== item.ref))
-      onToast(res.restoredToRoot ? '原文件夹已经不在了，已恢复到根目录' : '已恢复到原位置')
+      onToast(res.restoredToRoot ? `「${selected.displayName}」原文件夹已经不在了，已恢复到根目录` : `已在「${selected.displayName}」恢复到原位置`)
     } catch (e) {
       // 恢复冲突（原位置已有同名）等人话报错留行内 error-box，
       // 行留着：恢复没成功，列表不动。
       console.error('[trash] restore failed', selected.id, item.ref, e)
-      setActionError(friendlyError(e))
+      setActionError(`「${selected.displayName}」恢复失败：${friendlyError(e)}`)
     } finally {
-      setBusyRef(null)
+      setBusy(item.ref, false)
     }
   }
 
   const handleDeleteForever = async () => {
-    if (!selected || !confirmTarget || busyRef) return
+    if (!selected || !confirmTarget || busyRefs.has(confirmTarget.ref)) return
     const target = confirmTarget
-    setBusyRef(target.ref)
+    setBusy(target.ref, true)
     try {
       await api.deleteTrashForever(selected.id, target.ref)
       setItems((prev) => (prev ?? []).filter((x) => x.ref !== target.ref))
       setConfirmTarget(null)
-      onToast('已永久删除')
+      onToast(`已在「${selected.displayName}」永久删除`)
     } catch (e) {
       // 行留着：删除没成功，列表不动，只报人话。
       console.error('[trash] delete forever failed', selected.id, target.ref, e)
       setConfirmTarget(null)
-      setActionError(friendlyError(e))
+      setActionError(`「${selected.displayName}」永久删除失败：${friendlyError(e)}`)
     } finally {
-      setBusyRef(null)
+      setBusy(target.ref, false)
     }
   }
 
@@ -187,7 +196,7 @@ export default function TrashPage({
   const [emptying, setEmptying] = useState(false)
   const [emptyClosing, requestEmptyClose, resetEmptyClosing] = useClosing(() => setConfirmEmpty(false))
   const handleEmptyTrash = async () => {
-    if (!selected || emptying) return
+    if (!selected || emptying || busyRefs.size > 0) return
     setEmptying(true)
     try {
       const n = await api.emptyTrash(selected.id)
@@ -219,7 +228,8 @@ export default function TrashPage({
         {selected && items !== null && items.length > 0 && (
           <button
             className="btn btn-sm btn-danger"
-            disabled={emptying}
+            disabled={emptying || busyRefs.size > 0}
+            title={busyRefs.size > 0 ? '有恢复/删除正在进行，等它完成再清空' : undefined}
             onClick={() => {
               resetEmptyClosing()
               setConfirmEmpty(true)
@@ -315,19 +325,31 @@ export default function TrashPage({
                     <td style={{ whiteSpace: 'nowrap' }}>{formatTime(item.deletedAt)}</td>
                     <td className="num">{item.isDir ? '—' : formatSize(item.size)}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      <button className="icon-btn" title="恢复" aria-label="恢复" disabled={busyRef === item.ref} onClick={() => void handleRestore(item)}>
+                      {busyRefs.has(item.ref) ? (
+                        <span className="muted" role="status" style={{ fontSize: 12 }}>处理中…</span>
+                      ) : (
+                        <>
+                      <button
+                        className="icon-btn"
+                        title={emptying ? '正在清空回收站，等它完成' : '恢复'}
+                        aria-label="恢复"
+                        disabled={emptying}
+                        onClick={() => void handleRestore(item)}
+                      >
                         <IconRotate size={18} />
                       </button>{' '}
                       <button
                         className="icon-btn"
-                        title="永久删除"
+                        title={emptying ? '正在清空回收站，等它完成' : '永久删除'}
                         aria-label="永久删除"
                         style={{ color: 'var(--danger)' }}
-                        disabled={busyRef === item.ref}
+                        disabled={emptying}
                         onClick={() => openConfirm(item)}
                       >
                         <IconTrash size={18} />
                       </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -338,17 +360,17 @@ export default function TrashPage({
       )}
 
       {confirmTarget && (
-        <Dialog closing={closing} busy={busyRef !== null} onClose={requestClose}>
+        <Dialog closing={closing} busy={confirmTarget ? busyRefs.has(confirmTarget.ref) : false} onClose={requestClose}>
           <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>永久删除？</h1>
             <p className="muted" style={{ margin: '0 0 8px', wordBreak: 'break-all' }}>“{confirmTarget.name}”</p>
             <p style={{ margin: '0 0 12px' }}>删了就找不回来了。</p>
             <div className="dialog-actions">
-              <button className="btn" disabled={busyRef !== null} onClick={requestClose}>
+              <button className="btn" disabled={busyRefs.has(confirmTarget.ref)} onClick={requestClose}>
                 取消
               </button>
-              <button className="btn-danger" disabled={busyRef !== null} onClick={() => void handleDeleteForever()}>
-                {busyRef ? '删除中…' : '永久删除'}
+              <button className="btn-danger" disabled={busyRefs.has(confirmTarget.ref)} onClick={() => void handleDeleteForever()}>
+                {busyRefs.has(confirmTarget.ref) ? '删除中…' : '永久删除'}
               </button>
             </div>
           </div>
@@ -356,7 +378,7 @@ export default function TrashPage({
       )}
 
       {confirmEmpty && selected && items !== null && (
-        <Dialog closing={emptyClosing} busy={busyRef !== null} onClose={requestEmptyClose}>
+        <Dialog closing={emptyClosing} busy={emptying} onClose={requestEmptyClose}>
           <div className={`dialog${emptyClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>清空回收站？</h1>
             <p style={{ margin: '0 0 12px' }}>
@@ -366,8 +388,8 @@ export default function TrashPage({
               <button className="btn" disabled={emptying} onClick={requestEmptyClose}>
                 取消
               </button>
-              <button className="btn-danger" disabled={emptying} onClick={() => void handleEmptyTrash()}>
-                {emptying ? '清空中…' : '清空全部'}
+              <button className="btn-danger" disabled={emptying || busyRefs.size > 0} onClick={() => void handleEmptyTrash()}>
+                {emptying ? '清空中…' : busyRefs.size > 0 ? '等当前操作完成…' : '清空全部'}
               </button>
             </div>
           </div>

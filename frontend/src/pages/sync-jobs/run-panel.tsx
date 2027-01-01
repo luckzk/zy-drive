@@ -50,6 +50,7 @@ export function RunTaskPanel({
 }) {
   const logRef = useRef<HTMLDivElement>(null)
   const [logFilter, setLogFilter] = useState<'all' | 'fail' | 'phase'>('all')
+  const [showAllLog, setShowAllLog] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
   const logLen = progress?.log?.length ?? 0
   const running = progress?.running ?? false
@@ -537,7 +538,17 @@ export function RunTaskPanel({
           </div>
           <div ref={logRef} className="run-log run-log-tall">
             {filteredLog.length === 0 && <div className="muted">没有符合筛选的日志。</div>}
-            {filteredLog.slice(-200).map((e, i) => (
+            {/* 批4 日志截断明示：默认只显最近 200 条并说清省略
+                了多少，可展开全部（导出日志一直是全量）。 */}
+            {!showAllLog && filteredLog.length > 200 && (
+              <div className="muted" style={{ marginBottom: 6 }}>
+                只显示最近 200 条，省略了更早的 {filteredLog.length - 200} 条。
+                <button type="button" className="btn btn-sm" style={{ marginLeft: 8 }} onClick={() => setShowAllLog(true)}>
+                  显示全部 {filteredLog.length} 条
+                </button>
+              </div>
+            )}
+            {(showAllLog ? filteredLog : filteredLog.slice(-200)).map((e, i) => (
               <div key={i} className={`run-log-line ${logClass(e.text)}`}>
                 <span className="run-log-time">{formatTime(e.at)}</span>
                 <span>{e.text}</span>

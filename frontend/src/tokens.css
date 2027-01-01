@@ -914,7 +914,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    用户要求放右上角（原型是底部居中）。一条 5s 自动消失，
    悬停暂停计时、移走继续，X 立即关闭；多条上下叠放。 */
 .toast-host {
-  position: fixed; top: 16px; right: 16px; z-index: 80;
+  position: fixed; top: 54px; right: 16px; z-index: 80;
   display: flex; flex-direction: column; gap: 8px;
   width: 320px; max-width: calc(100vw - 32px);
   pointer-events: none;
@@ -942,7 +942,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 }
 /* 错误条不被上限丢弃，超 3 条时宿主限高滚动。 */
 .toast-host-scroll {
-  max-height: calc(100vh - 32px);
+  max-height: calc(100vh - 70px);
   overflow-y: auto;
   pointer-events: auto;
   padding-right: 2px;
@@ -1246,15 +1246,36 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .palette mark { background: #dcfce7; color: inherit; border-radius: 2px; padding: 0 1px; }
 [data-theme='dark'] .palette mark { background: #1e3a26; }
 
-/* ---- 批量操作栏（v0.15.0，Demo v8 .bulkbar） ----
-   表格上方、淡绿条、随滚动固定在主区顶部；不再是灰色的
-   notice-box——操作栏和结果消息必须一眼分清。 */
+/* ---- 批量操作栏（批4 浮层）----
+   悬浮在文件区底部中央覆盖列表，勾选出现/消失不改变列表
+   布局（旧版在文档流里顶列表跳动）。按钮图标+文字，宽度
+   按内容自适应，不拉满。 */
 .bulkbar {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  background: var(--selected); border-bottom: 1px solid var(--border);
-  padding: 8px 12px; font-size: 13px;
-  position: sticky; top: 0; z-index: 2; margin: 0 -16px;
+  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+  z-index: 30;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
+  max-width: calc(100% - 32px);
+  background: var(--glass); color: var(--ink);
+  border: 1px solid var(--glass-border); border-radius: 999px;
+  backdrop-filter: blur(20px) saturate(1.5); -webkit-backdrop-filter: blur(20px) saturate(1.5);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.24);
+  padding: 6px 10px; font-size: 13px;
+  animation: rise-sm 300ms var(--ease) backwards;
 }
+.bulkbar-count { padding: 0 6px; white-space: nowrap; font-weight: 500; }
+.bulkbar-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 11px; border-radius: 999px; border: none;
+  background: transparent; color: var(--ink); font: inherit; font-size: 13px;
+  cursor: pointer; white-space: nowrap; width: auto;
+  transition: background-color 200ms var(--ease), transform 200ms var(--ease);
+}
+.bulkbar-btn:hover:not(:disabled) { background: var(--hover); }
+.bulkbar-btn:active:not(:disabled) { transform: scale(0.97); }
+.bulkbar-btn:disabled { opacity: 0.5; cursor: default; }
+.bulkbar-btn-danger { color: var(--danger); }
+.bulkbar-btn-cancel { color: var(--ink-secondary); }
+.main-scroll-file.has-bulkbar { padding-bottom: 84px; }
 
 /* ---- Inspector 操作按钮（v0.15.0，Demo v8 .insp-actions） ----
    文件名下方一排：打开 / 下载 / 复制到…，全部复用右键菜单的
@@ -3222,7 +3243,6 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 .badge-slate { background: var(--pill-slate-bg); color: var(--pill-slate-ink); }
 .badge-indigo { background: var(--pill-indigo-bg); color: var(--pill-indigo-ink); }
 .meta-pill { font-size: 11px; line-height: 17px; padding: 0 7px; }
-.bulkbar { background: var(--active); border-bottom: 1px solid var(--border-subtle); border-radius: 8px; margin: 0 0 8px; }
 .view-toggle { border-color: var(--border); border-radius: 8px; background: var(--input-bg); }
 .view-toggle button.active { background: var(--active); box-shadow: none; }
 .file-grid-card { border-color: transparent; border-radius: 10px; background: var(--sidebar-bg); padding: 10px; }
@@ -4183,4 +4203,62 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
   .sidebar .mount-card .mount-fp-slot { display: none; }
   .sidebar .mount-card .mount-side-actions { display: none; }
   .sidebar-bottom { margin: 4px -8px 0; padding: 6px 8px 0; }
+}
+
+/* ===== v0.73.72 批4 流程 ===== */
+/* Toast 去重计数 */
+.toast-count {
+  display: inline-block; margin-left: 6px; padding: 0 6px;
+  border-radius: 999px; background: var(--active); color: var(--ink);
+  font-size: 11px; line-height: 17px; font-variant-numeric: tabular-nums;
+}
+/* 拖拽移动落点高亮：可放品牌绿、不可放红虚线（原因在提示条） */
+.file-table tr.drop-target td, .file-grid-card.drop-target {
+  background: color-mix(in srgb, var(--brand) 16%, transparent);
+  box-shadow: inset 0 0 0 2px var(--brand);
+}
+.file-table tr.drop-invalid td, .file-grid-card.drop-invalid, .mount-card.drop-invalid {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  box-shadow: inset 0 0 0 2px var(--danger);
+}
+.crumb-drop-target {
+  background: color-mix(in srgb, var(--brand) 22%, transparent) !important;
+  box-shadow: inset 0 0 0 2px var(--brand); border-radius: 6px;
+}
+.crumb-drop-invalid {
+  background: color-mix(in srgb, var(--danger) 14%, transparent) !important;
+  box-shadow: inset 0 0 0 2px var(--danger); border-radius: 6px;
+}
+.drop-hint {
+  position: absolute; left: 50%; bottom: 76px; transform: translateX(-50%);
+  z-index: 31; max-width: calc(100% - 32px);
+  padding: 7px 14px; border-radius: 999px; font-size: 13px;
+  background: var(--glass); color: var(--ink);
+  border: 1px solid var(--brand);
+  backdrop-filter: blur(20px) saturate(1.5); -webkit-backdrop-filter: blur(20px) saturate(1.5);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.22);
+  pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.drop-hint-invalid { border-color: var(--danger); }
+/* 草稿丢弃确认（Dialog 壳内覆盖层） */
+.dialog-discard-confirm {
+  position: absolute; inset: 0; z-index: 5;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.32); border-radius: inherit;
+}
+.dialog-discard-card { max-width: 380px; margin: 16px; }
+/* 传输行源→目标 */
+.transfer-route {
+  font-size: 12px; margin-top: 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 图床拖拽区目的地 */
+.imagehost-drop-dest { font-size: 13px; color: var(--ink-secondary); margin-top: 4px; }
+/* 设置窄窗：左导航收成图标轨（彩色圆点+悬停 title），
+   说明不被压成竖条 */
+@media (max-width: 900px) {
+  .settings-nav { width: 52px; padding-right: 8px; }
+  .settings-nav-title-text, .settings-tab-label { display: none; }
+  .settings-nav .settings-tab { justify-content: center; padding: 8px 0; }
+  .settings-layout { gap: 10px; }
 }

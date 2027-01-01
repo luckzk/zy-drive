@@ -15,8 +15,9 @@ import {
   type TransferFeedback,
 } from '../lib/transferFeedback'
 import { IconClose, IconRefresh } from './icons'
+import { transferRouteLabel } from '../lib/flowBatch'
 
-export default function TransferDock({ transfers, feedback, mounts, onRetry, onToast, onGoToSyncJobs, openNonce }: { transfers: Transfer[]; feedback?: TransferFeedback; mounts?: Mount[]; onRetry?: () => void; onToast?: (message: string) => void; onGoToSyncJobs?: () => void; openNonce?: number }) {
+export default function TransferDock({ transfers, feedback, mounts, onRetry, onToast, onGoToSyncJobs, openNonce }: { transfers: Transfer[]; feedback?: TransferFeedback; mounts?: Mount[]; onRetry?: () => void; onToast?: (message: string, tone?: 'ok' | 'error') => void; onGoToSyncJobs?: () => void; openNonce?: number }) {
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<'queue' | 'recent'>('queue')
   const [unread, setUnread] = useState(false)
@@ -50,8 +51,51 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
     </span>
   )
 
+  // 批4 传输行源→目标：盘名/路径缩写，悬停看全文；盘名查不
+  // 到写「未知网盘」，不露内部 mount id。
+  const mountNameOf = (id: string) =>
+    !id || id === 'local' ? null : (mounts?.find((m) => m.id === id)?.displayName ?? '未知网盘')
+  const routeOf = (t: Transfer) =>
+    transferRouteLabel({
+      kind: t.kind,
+      srcMountName: mountNameOf(t.srcMount),
+      dstMountName: mountNameOf(t.dstMount),
+      srcRef: t.srcRef,
+      dstRef: t.dstRef,
+    })
+  const routeTitleOf = (t: Transfer) =>
+    `${mountNameOf(t.srcMount) ?? '本机'}${t.srcRef ? ` / ${t.srcRef}` : ''} → ${mountNameOf(t.dstMount) ?? '本机'}${t.dstRef ? ` / ${t.dstRef}` : ''}`
+  const routeLine = (t: Transfer) => (
+    <div className="muted transfer-route" title={routeTitleOf(t)}>
+      {routeOf(t)}
+    </div>
+  )
+
   // v0.31.0：重试成功走右上角 Toast；失败留行内 error-box。
   const [retryError, setRetryError] = useState<string | null>(null)
+  // 批4 失败计数可清：清除已完成记录只藏本机列表里的终态行
+  // （含失败计数/红点），不删后端记录、不影响重试队列之外的
+  // 任何东西；清除的 id 记 localStorage，重启不复活。
+  const [clearedIds, setClearedIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('zydrive.transferCleared')
+      return new Set(raw ? (JSON.parse(raw) as string[]) : [])
+    } catch {
+      return new Set()
+    }
+  })
+  const clearFinished = (ids: string[]) => {
+    setClearedIds((prev) => {
+      const next = new Set(prev)
+      ids.forEach((id) => next.add(id))
+      try {
+        window.localStorage.setItem('zydrive.transferCleared', JSON.stringify([...next].slice(-500)))
+      } catch {
+        // storage blocked: 本次会话内仍生效
+      }
+      return next
+    })
+  }
   const [retryBusy, setRetryBusy] = useState(false)
 
   // Whether a retry of this transfer restarts an unfinished file
@@ -77,6 +121,7 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
       onToast?.('已重新排队')
       onRetry?.()
     } catch (e) {
+      onToast?.(`重试失败：${friendlyError(e)}`, 'error')
       setRetryError(friendlyError(e))
     } finally {
       setRetryBusy(false)
@@ -94,6 +139,9 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
       onToast?.('已取消传输')
       onRetry?.()
     } catch (e) {
+      // 批4 取消失败有反馈：Toast 明说没取消成（行内 error-box
+      // 在已完成 tab，队列 tab 里看不见）。
+      onToast?.(`取消传输失败：${friendlyError(e)}`, 'error')
       setRetryError(friendlyError(e))
     } finally {
       setCancellingId(null)
@@ -176,8 +224,10 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
   const running = transfers.filter((t) => t.status === 'running' || t.status === 'queued')
   const activeCount = transfers.filter((t) => t.status === 'running').length
   const queuedCount = transfers.filter((t) => t.status === 'queued').length
-  const finished = transfers.filter((t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
-  const failed = finished.filter((t) => t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
+  const finishedAll = transfers.filter((t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted')
+  const finished = finishedAll.filter((t) => !clearedIds.has(t.id))
+  // 批4 失败计数口径：取消不算失败（与胶囊/红点同一口径）。
+  const failed = finished.filter((t) => isTransferFailure(t.status))
   // v0.53.0：胶囊与轻提示只认真正的失败——用户自己取消的
   // 不算失败，不亮红点、不弹 dock-peek。interrupted（被
   // 打断、没传完）是真失败，要亮红点并计入失败数。
@@ -288,6 +338,7 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
                         )}
                         {t.retries > 0 && <> · 第 {t.retries} 次重试</>}
                       </div>
+                      {routeLine(t)}
                       {transferErrorText(t) && <div style={{ color: 'var(--danger)', fontSize: 12 }}>{transferErrorText(t)}</div>}
                     </div>
                   ))}
@@ -298,14 +349,22 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
               <p className="muted">还没有完成的同步记录。</p>
             ) : (
               <>
-                {failed.length > 0 && (
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
-                    <span style={{ fontSize: 13 }}>{failed.length} 个失败</span>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
+                  {failed.length > 0 && <span style={{ fontSize: 13 }}>{failed.length} 个失败</span>}
+                  {failed.length > 0 && (
                     <button className="btn btn-sm" disabled={retryBusy} onClick={() => void retryAll()}>
                       {retryBusy ? '重试中…' : '重试全部失败'}
                     </button>
-                  </div>
-                )}
+                  )}
+                  <span style={{ flex: 1 }} />
+                  <button
+                    className="btn btn-sm"
+                    title="只清这个列表和失败计数，不删网盘文件"
+                    onClick={() => clearFinished(finished.map((t) => t.id))}
+                  >
+                    清除已完成记录
+                  </button>
+                </div>
                 {retryError && <div className="error-box" style={{ fontSize: 13 }}>{retryError}</div>}
                 {finished.slice(-20).reverse().map((t, i) => (
                   <div key={t.id} className="transfer-row stagger-item" style={staggerStyle(i)}>
@@ -324,6 +383,7 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
                         <> · 第 {t.retries} 次重试</>
                       )}
                     </div>
+                    {routeLine(t)}
                     {(t.status === 'failed' || t.status === 'cancelled' || t.status === 'interrupted') && noByteResumeFor(t) && (
                       <div className="muted" style={{ fontSize: 12 }}>
                         这个网盘不支持断点续传，没传完的文件要从头开始传。

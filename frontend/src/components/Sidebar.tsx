@@ -28,6 +28,7 @@ import ZySelect from './ZySelect'
 import Dialog from './Dialog'
 import { useMenuKeyboard } from './menuKeyboard'
 import { stepIndex } from '../lib/keyboard'
+import { ZY_DRAG_TYPE } from './file-browser/utils'
 
 export type Page = 'browse' | 'sync' | 'agents' | 'shares' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'gallery' | 'settings'
 
@@ -1197,7 +1198,7 @@ export default function Sidebar({
       {loading && mounts.length === 0 && !(mountSummaries && mountSummaries.length > 0) ? (
         <div style={{ display: 'grid', gap: 8, padding: '4px 0' }}>
           {[0, 1, 2].map((i) => (
-            <Skeleton key={i} height={82} radius={12} />
+            <Skeleton key={i} height={46} radius={8} />
           ))}
         </div>
       ) : mounts.length === 0 && !(showSkeletons && (mountSummaries?.length ?? 0) > 0) ? (
@@ -1207,7 +1208,7 @@ export default function Sidebar({
             // （与设置页“加载态只用骨架”的规范一致）。
             <div style={{ display: 'grid', gap: 8, padding: '4px 0' }} aria-label="正在加载网盘">
               {[0, 1, 2].map((i) => (
-                <Skeleton key={i} height={82} radius={12} />
+                <Skeleton key={i} height={46} radius={8} />
               ))}
             </div>
           ) : (
@@ -1443,6 +1444,24 @@ export default function Sidebar({
                       setMenuMount({ mount: m, x: e.clientX, y: e.clientY })
                     }}
                     onPointerDown={isPending ? undefined : onMountPointerDown(m)}
+                    // 批4 跨盘拖放明确拒绝：文件拖到侧栏盘名不
+                    // 静默复制/移动，明示走复制到/移动到对话框。
+                    onDragOver={(e) => {
+                      if (!e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
+                      e.preventDefault()
+                      e.dataTransfer.dropEffect = 'none'
+                      e.currentTarget.classList.add('drop-invalid')
+                    }}
+                    onDragLeave={(e) => e.currentTarget.classList.remove('drop-invalid')}
+                    onDrop={(e) => {
+                      if (!e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
+                      e.preventDefault()
+                      e.currentTarget.classList.remove('drop-invalid')
+                      onToast?.(
+                        `跨网盘拖拽暂不支持，这次没有复制也没有移动。要把文件放到「${m.displayName}」，请用右键「复制到…」或「移动到…」选目标文件夹。`,
+                        'error',
+                      )
+                    }}
                   >
                     <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
                     <MountRailBadge
