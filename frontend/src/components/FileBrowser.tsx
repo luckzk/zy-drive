@@ -79,6 +79,7 @@ export default function FileBrowser({
   onReauth,
   reauthNonce,
   onUploadFeedback,
+  onOpenSearch,
 }: {
   mount: Mount
   // 首屏缓存：这个盘还没被本次刷新确认（后台还在建）。确认
@@ -118,6 +119,7 @@ export default function FileBrowser({
   // 上传乐观反馈（App 胶囊）：确认瞬间 start、终态 settled，
   // 小文件不等轮询胶囊就有反应（lib/transferFeedback）。
   onUploadFeedback?: (ev: TransferFeedbackEvent) => void
+  onOpenSearch?: () => void
 }) {
   const nodeKey = (n: Node) => n.ref || n.path
   // stableKey — v0.25.0 #7: the re-anchor key for the Inspector /
@@ -1963,7 +1965,7 @@ export default function FileBrowser({
     >
       <DropHighlight dragOver={dragOver} />
       <div
-        style={{ flex: 1, minWidth: 0, padding: 16, overflowY: 'auto' }}
+        style={{ flex: 1, minWidth: 0, padding: '0 10px 10px', overflowY: 'auto' }}
         onClick={(e) => {
           // Blank click hides the Inspector.
           if (e.target === e.currentTarget) closeInspector()
@@ -1994,6 +1996,7 @@ export default function FileBrowser({
           onSwitchMount={onSwitchMount}
           onMountsChanged={onMountsChanged}
           onToast={onToast}
+          onOpenSearch={onOpenSearch}
         />
 
         <BulkBar

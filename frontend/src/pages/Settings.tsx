@@ -28,6 +28,7 @@ import { api, friendlyError } from '../api/client'
 import { formatSize, newId } from '../lib/format'
 import { t, type Lang } from '../lib/i18n'
 import { useClosing } from '../components/motion'
+import { HelpTip } from '../components/AddMountDialog'
 import type { QuickAddCandidate, SettingsSection } from './settings/shared'
 import { GeneralSection } from './settings/general'
 import { SearchSection } from './settings/search'
@@ -1412,17 +1413,17 @@ export default function SettingsPage({
   // v0.72.10：顶栏 tabs 单行横滑（CSS overflow-x），选中项
   // 自动滚入可见区——只动容器 scrollLeft，不用 scrollIntoView
   // 以免连带滚页面。外部跳 Tab（initialTab）同样覆盖。
-  const tabsRef = useRef<HTMLDivElement | null>(null)
+  const tabsRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
     const box = tabsRef.current
     const btn = box?.querySelector<HTMLElement>(`#settings-tab-${activeTab}`)
     if (!box || !btn) return
     const pad = 8
-    const left = btn.offsetLeft - pad
-    const right = btn.offsetLeft + btn.offsetWidth + pad
-    if (left < box.scrollLeft) box.scrollTo({ left, behavior: 'smooth' })
-    else if (right > box.scrollLeft + box.clientWidth) {
-      box.scrollTo({ left: right - box.clientWidth, behavior: 'smooth' })
+    const top = btn.offsetTop - pad
+    const bottom = btn.offsetTop + btn.offsetHeight + pad
+    if (top < box.scrollTop) box.scrollTo({ top, behavior: 'smooth' })
+    else if (bottom > box.scrollTop + box.clientHeight) {
+      box.scrollTo({ top: bottom - box.clientHeight, behavior: 'smooth' })
     }
   }, [activeTab])
   // v0.54.0: 外部跳 Tab 的请求（侧栏 Agent 卡片“管理 Agent”带
@@ -1468,17 +1469,12 @@ export default function SettingsPage({
 
   return (
     <div className="settings-page">
-      <h1 style={{ marginTop: 0 }}>{t(lang, 'settings')}</h1>
-      {/* v0.54.0：全页即时保存的规则写在页顶（十三节共用，改了就
-          自动保存，各节互不影响；点选类点下即存，输入框离开时存）。 */}
-      <p className="muted" style={{ margin: '0 0 12px' }}>
-        本页没有保存按钮：所有设置改了就自动保存，各节互不影响。点选类（开关、分段选择）点下即存；输入框在离开输入框时保存；保存失败时控件会弹回原来的值，原因在右上角提示。
-      </p>
-      {settingsError && <div className="error-box">{settingsError}</div>}
-
-      {/* 顶栏 tabs（Drime 式 pill 组）：十三节按原顺序排；切 tab 只换
-          下面一节的内容，节内行为（保存/测试/清理/Agent 操作）原样不动。 */}
-      <div className="settings-tabs" role="tablist" aria-label="设置分类" ref={tabsRef}>
+      <div className="settings-layout">
+      <nav className="settings-nav" role="tablist" aria-label="设置分类" ref={tabsRef}>
+        <div className="settings-nav-title">
+          <h1 style={{ margin: 0 }}>{t(lang, 'settings')}</h1>
+          <HelpTip text="本页没有保存按钮：所有设置改了就自动保存，各节互不影响。点选类（开关、分段选择）点下即存；输入框在离开输入框时保存；保存失败时控件会弹回原来的值，原因在右上角提示。" portal />
+        </div>
         {TABS.map((tb) => (
           <button
             key={tb.id}
@@ -1490,13 +1486,13 @@ export default function SettingsPage({
             className={`settings-tab${activeTab === tb.id ? ' settings-tab-active' : ''}`}
             onClick={() => switchTab(tb.id)}
           >
-            {/* v0.73.62 设置分类彩色点（彩色分类扩大到设置面） */}
             <span className="tab-dot" style={{ background: TAB_DOT[tb.id] }} aria-hidden />
             {tb.label}
           </button>
         ))}
-      </div>
-
+      </nav>
+      <div className="settings-content">
+      {settingsError && <div className="error-box">{settingsError}</div>}
       <div className="settings-viewport">
       {/* ---- 通用 ---- */}
       <div
@@ -1813,6 +1809,8 @@ export default function SettingsPage({
           versions={versions}
           onToast={onToast}
         />
+      </div>
+      </div>
       </div>
       </div>
 

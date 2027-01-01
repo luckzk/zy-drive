@@ -198,6 +198,7 @@ export function BrowserToolbar({
   onSwitchMount,
   onMountsChanged,
   onToast,
+  onOpenSearch,
 }: {
   mount: Mount
   mounts: Mount[]
@@ -222,6 +223,7 @@ export function BrowserToolbar({
   onSwitchMount?: (m: Mount) => void
   onMountsChanged?: () => void
   onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
+  onOpenSearch?: () => void
 }) {
   return (
     <div className="crumbs browser-toolbar">
@@ -244,6 +246,12 @@ export function BrowserToolbar({
         </span>
       ))}
       <span style={{ flex: 1 }} />
+      {onOpenSearch && (
+        <button type="button" className="search-capsule" onClick={onOpenSearch} aria-label="搜索全部网盘">
+          <svg aria-hidden width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /></svg>
+          <span>搜索全部网盘</span><kbd>⌘K</kbd>
+        </button>
+      )}
       {/* v0.53.0：当前文件夹内筛选（只对已加载 nodes 按名字
           过滤，纯前端）。 */}
       <input

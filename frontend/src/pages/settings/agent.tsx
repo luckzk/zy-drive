@@ -47,7 +47,7 @@ export function AgentSection({
       title={t(lang, 'agent')}
       desc="Agent 是跑在服务器上的执行端：桌面配好同步任务后，Agent 在服务器上跑，文件不经过这台电脑。本地文件夹的任务只能在本机跑。点“立即同步”时，任务配置和用到的网盘凭证会自动推过去，不用导文件、不用口令。"
       action={
-        <button className="btn-primary" onClick={startAdd}>
+        <button className="btn-primary btn-sm" onClick={startAdd}>
           添加 Agent
         </button>
       }

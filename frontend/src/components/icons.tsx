@@ -672,10 +672,16 @@ function extOf(name: string): string {
  *  extension. Folders get the yellow folder; unknown types get the
  *  generic `file`, never a blank. */
 export function FileTypeIcon({ name, isDir, size = 18 }: { name: string; isDir: boolean; size?: number }) {
-  let data = fileIcon
   if (isDir) {
-    data = folderIcon
-  } else {
+    // v0.73.64 文件夹单色线性（Sonar 口径），不再米黄 flat-color。
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }} className="folder-line-icon">
+        <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2.5h9A1.5 1.5 0 0 1 21 10v7.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
+      </svg>
+    )
+  }
+  let data = fileIcon
+  {
     const ext = extOf(name)
     if (DOC_EXTS.has(ext)) data = documentIcon
     else if (SHEET_EXTS.has(ext)) data = dataSheetIcon

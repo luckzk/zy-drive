@@ -1403,52 +1403,6 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <header className="app-header">
-        <img className="app-logo" src="/logo.svg" alt="ZyDrive" />
-        <h1 style={{ margin: 0 }}>ZyDrive</h1>
-        <div style={{ flex: 1, display: 'flex', alignItems: 'center', position: 'relative' }}>
-          <svg
-            aria-hidden
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            style={{ position: 'absolute', left: 12, color: 'var(--ink-muted)', pointerEvents: 'none' }}
-          >
-            <circle cx="11" cy="11" r="7" />
-            <line x1="21" y1="21" x2="16.5" y2="16.5" />
-          </svg>
-          <input
-            className="input"
-            style={{ flex: 1, paddingLeft: 34, paddingRight: 44 }}
-            placeholder={t(lang, 'searchPlaceholder')}
-            onFocus={() => setShowPalette(true)}
-            readOnly
-          />
-          <kbd
-            aria-hidden
-            style={{
-              position: 'absolute',
-              right: 10,
-              fontFamily: 'inherit',
-              fontSize: 11.5,
-              background: 'var(--active)',
-              border: '1px solid var(--border-subtle)',
-              borderBottomWidth: 2,
-              borderRadius: 6,
-              padding: '2px 7px',
-              color: 'var(--ink-muted)',
-              pointerEvents: 'none',
-            }}
-          >
-            ⌘K
-          </kbd>
-        </div>
-      </header>
-
       <div className="app-body">
         <Sidebar
           page={page}
@@ -1518,11 +1472,21 @@ export default function App() {
           {playerPageOpen && isAudioSession && playerState ? (
             <NowPlayingPage state={playerState} initialTab={playerPageTab} onClose={() => setPlayerPageOpen(false)} onToast={pushToast} />
           ) : (
+          <>
+          {page !== 'browse' && (
+            <div className="main-toolbar">
+              <span style={{ flex: 1 }} />
+              <button type="button" className="search-capsule" onClick={() => setShowPalette(true)} aria-label="搜索全部网盘">
+                <svg aria-hidden width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /></svg>
+                <span>搜索全部网盘</span><kbd>⌘K</kbd>
+              </button>
+            </div>
+          )}
           <div key={page} className="page-enter" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {page === 'browse' && (
               <>
                 {(loading && mounts.length === 0) || (!browseMount && (mountsLoading || mounts.length > 0)) ? (
-                  <div style={{ padding: 16 }}>
+                  <div style={{ padding: 10 }}>
                     <Skeleton height={20} width={240} />
                     <div style={{ marginTop: 16, display: 'grid', gap: 8 }}>
                       {[0, 1, 2, 3, 4].map((i) => (
@@ -1531,14 +1495,14 @@ export default function App() {
                     </div>
                   </div>
                 ) : loadError && mounts.length === 0 ? (
-                  <div style={{ padding: 16 }}>
+                  <div style={{ padding: 10 }}>
                     <div className="error-box">{loadError}</div>
                     <button className="btn" onClick={() => void loadMounts()}>
                       {t(lang, 'retry')}
                     </button>
                   </div>
                 ) : mounts.length === 0 && !activeVaultMount ? (
-                  <div style={{ padding: 16 }}>
+                  <div style={{ padding: 10 }}>
                     <div className="empty">
                       <h2>还没有添加网盘</h2>
                       <p>添加一个网盘后，就能在这里浏览、上传、下载，在同步任务里跨网盘复制。</p>
@@ -1549,6 +1513,7 @@ export default function App() {
                   </div>
                 ) : browseMount ? (
                   <FileBrowser
+                    onOpenSearch={() => setShowPalette(true)}
                     key={browseMount.id}
                     mount={browseMount}
                     mountPending={pendingMountIds.includes(browseMount.id)}
@@ -1573,7 +1538,7 @@ export default function App() {
               </>
             )}
             {page === 'sync' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <SyncJobsPage
                   mounts={mounts}
                   agents={agents}
@@ -1585,12 +1550,12 @@ export default function App() {
               </div>
             )}
             {page === 'agents' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <AgentDashboardPage onToast={pushToast} onManageAgents={() => openSettingsTab('agent')} />
               </div>
             )}
             {page === 'shares' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <SharesPage
                   mounts={mounts}
                   mountsLoading={mountsLoading}
@@ -1606,17 +1571,17 @@ export default function App() {
               </div>
             )}
             {page === 'favorites' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <FavoritesPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'recents' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <RecentsPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'trash' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <TrashPage
                   mounts={mounts}
                   mountsLoading={mountsLoading}
@@ -1628,17 +1593,17 @@ export default function App() {
               </div>
             )}
             {page === 'gallery' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <GalleryPage mounts={mounts} mountsLoading={mountsLoading} pendingMountIds={pendingMountIds} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'imagehost' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <ImageHostPage mounts={mounts} mountsLoading={mountsLoading} pendingMountIds={pendingMountIds} onToast={pushToast} onReauth={openReauth} onUploadInFlightChange={handleImageHostInFlight} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
               </div>
             )}
             {page === 'settings' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
                 <SettingsPage
                   lang={lang}
                   theme={theme}
@@ -1659,6 +1624,7 @@ export default function App() {
               </div>
             )}
           </div>
+          </>
           )}
           {/* v0.60.0: Now Playing strip — bottom of the browse
               page only, only while something is playing. It sits

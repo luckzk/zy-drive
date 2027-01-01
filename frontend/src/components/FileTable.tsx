@@ -129,15 +129,16 @@ export default function FileTable({
       <colgroup>
         <col style={{ width: 32 }} />
         <col />
-        <col style={{ width: 76 }} />
+        <col style={{ width: 64 }} />
         <col style={{ width: 96 }} />
-        <col style={{ width: 160 }} />
+        <col style={{ width: 132 }} />
         {favoriteRefs && <col style={{ width: 32 }} />}
       </colgroup>
       <thead>
         <tr>
-          <th style={{ width: 32 }}>
+          <th className="check-cell" style={{ width: 32 }}>
             <input
+              className="row-check-all"
               type="checkbox"
               checked={allChecked ?? false}
               ref={(el) => {
@@ -168,7 +169,7 @@ export default function FileTable({
           return (
             <tr
               key={key}
-              className={`stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}`}
+              className={`file-row stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}`}
               style={staggerStyle(i)}
               {...getRowProps(i, n)}
               onClick={() => onSelect(isSelected ? null : n)}
@@ -181,8 +182,9 @@ export default function FileTable({
                 onContextMenu?.(n, e)
               }}
             >
-              <td onClick={(e) => e.stopPropagation()}>
+              <td className="check-cell" onClick={(e) => e.stopPropagation()}>
                 <input
+                  className="row-check"
                   type="checkbox"
                   checked={isChecked}
                   onChange={() => onToggleCheck(n)}
@@ -243,7 +245,7 @@ export default function FileTable({
                   )}
                 </span>
               </td>
-              <td><TypePill name={n.name} isDir={n.isDir} /></td>
+              <td>{!n.isDir && <TypePill name={n.name} isDir={false} />}</td>
               <td className="num">{n.isDir ? '—' : formatSize(n.size)}</td>
               <td className="muted">{formatTime(n.modTime)}</td>
               {favoriteRefs && (

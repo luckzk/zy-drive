@@ -267,6 +267,14 @@ export default function Sidebar({
   }
 
   const sidebarRef = useRef<HTMLElement | null>(null)
+  const navRef = useRef<HTMLElement | null>(null)
+  const [navPill, setNavPill] = useState<{ top: number; height: number } | null>(null)
+  useEffect(() => {
+    const nav = navRef.current
+    const btn = nav?.querySelector<HTMLElement>(`[data-nav="${page}"]`)
+    if (!nav || !btn) { setNavPill(null); return }
+    setNavPill({ top: btn.offsetTop, height: btn.offsetHeight })
+  }, [page, syncJobCount])
   // v0.33.0：网盘列表区的滚动容器（设置与 Agent 卡片固定在左下角，
   // 列表自己滚）。拖拽边缘自动滚动读它的 scrollTop / rect，
   // 不再读 aside（aside 本身不再滚动）。
@@ -781,7 +789,12 @@ export default function Sidebar({
 
   return (
     <aside ref={sidebarRef} className={`sidebar${dragMountId ? ' dragging' : ''}`}>
-      <nav>
+      <div className="sidebar-brand">
+        <img className="app-logo" src="/logo.svg" alt="ZyDrive" />
+        <span>ZyDrive</span>
+      </div>
+      <nav ref={navRef} className="sidebar-nav">
+        {navPill && <span className="nav-pill" aria-hidden style={{ transform: `translateY(${navPill.top}px)`, height: navPill.height }} />}
         {(['browse', 'sync', 'agents', 'shares', 'favorites', 'recents', 'trash', 'imagehost', 'gallery'] as const).map((p, i) => {
           // v0.53.0：导航快捷键（⌘1 文件浏览 / ⌘2 同步任务 /
           // ⌘3 分享，见 App 的 keydown）。只有这三项有快捷键，
@@ -791,6 +804,7 @@ export default function Sidebar({
           return (
             <button
               key={p}
+              data-nav={p}
               className={`nav-item nav-enter${page === p ? ' active' : ''}`}
               style={staggerStyle(i)}
               title={shortcut ? `${label} (${shortcut})` : label}
@@ -811,7 +825,6 @@ export default function Sidebar({
       {/* v0.33.0：网盘列表区——自己滚动（.sidebar-scroll，flex:1 +
           min-height:0），设置与 Agent 卡片固定在左下角；网盘再多
           也不把它们挤下去。导航栏留在滚动区外面，始终可见。 */}
-      <div ref={scrollRef} className="sidebar-scroll">
       <div className="drives-head" ref={drivesHeadRef}>
         <span className="nav-section" style={{ margin: 0, flex: 1 }}>
           {t(lang, 'drives')}
@@ -851,6 +864,7 @@ export default function Sidebar({
           </div>
         )}
       </div>
+      <div ref={scrollRef} className="sidebar-scroll">
       {staleNote && (
         <p className="muted sidebar-stale-note" style={{ fontSize: 12, margin: '2px 4px 6px' }} role="status">
           {staleNote}
@@ -1093,30 +1107,24 @@ export default function Sidebar({
                   >
                     <BrandLogo provider={m.provider} endpointHost={m.endpointHost} />
                     <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 18 }}>
-                      <div className="mount-name" title={m.displayName}>
-                        {m.displayName}
-                      </div>
-                      <div className="mount-meta">
-                        <span>{providerLabel(m.provider)}{m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}</span>
+                      <div className="mount-line1">
+                        <span className="mount-name" title={m.displayName}>{m.displayName}</span>
                         {st && m.verified && (
                           <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`}>{st}</span>
                         )}
-                        {!m.verified && (
-                          <span className="badge badge-amber" style={{ marginLeft: 6 }}>
-                            未验证
-                          </span>
-                        )}
+                        {!m.verified && <span className="badge badge-amber">未验证</span>}
                         {isPending && <span className="mount-updating">更新中</span>}
                       </div>
-                      {m.loadError && (
-                        <div
-                          style={{ fontSize: 12, marginTop: 2, color: 'var(--danger)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                          title={m.loadError}
-                        >
-                          加载失败：{m.loadError}
+                      {m.loadError ? (
+                        <div className="mount-line2 mount-error" title={`${providerLabel(m.provider)} · 加载失败：${m.loadError}`}>
+                          {providerLabel(m.provider)} · 加载失败：{m.loadError}
+                        </div>
+                      ) : (
+                        <div className="mount-line2">
+                          <span className="mount-provider">{providerLabel(m.provider)}{m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}</span>
+                          {quotas?.[m.id] ? <QuotaBar quota={quotas[m.id]} compact /> : <span className="quota-placeholder" aria-hidden />}
                         </div>
                       )}
-                      {quotas?.[m.id] ? <QuotaBar quota={quotas[m.id]} compact /> : <div className="quota-placeholder" aria-hidden />}
                     </div>
                     {/* v0.26.0 右端操作列（tokens.css
                         .mount-side-actions）：挂载开关已搬去
@@ -1234,52 +1242,26 @@ export default function Sidebar({
           Agent 节。“管理 Agent”按钮保留，同一动作。 */}
       {page === 'gallery' && <GalleryCacheCard onToast={onToast} />}
 
-      <div className="card agent-card" style={{ padding: '10px 8px', cursor: 'pointer' }} onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}>
-        <div style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 7 }}>
-          Agent
-          {agentStatus && agentStatus.total > 0 && (
-            <span className={`status-pill ${agentStatus.online > 0 ? 'status-pill-green' : 'status-pill-gray'}`}>
-              {agentStatus.online > 0 ? '在线' : '离线'}
-            </span>
-          )}
-        </div>
-        {agentStatus ? (
-          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            {agentStatus.online}/{agentStatus.total} 在线
-            {agentStatus.default ? ` · 默认：${agentStatus.default}` : ' · 未设默认'}
-          </div>
-        ) : (
-          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            未配置 Agent
-          </div>
-        )}
-        {/* v0.54.0：在跑传输数（App 的 transfers 状态）；有在跑
-            任务时才多这一行，平时卡片高度不变。 */}
-        {runningTransfers != null && runningTransfers > 0 && (
-          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            在跑 {runningTransfers} 个任务
-          </div>
-        )}
-        {/* v0.54.0：真的“管理 Agent”按钮，跳到设置 → Agent 节；
-            v0.55.0 起整卡点开也是同一目的地。 */}
-        <button
-          className="btn btn-sm"
-          style={{ marginTop: 8 }}
-          onClick={(e) => {
-            e.stopPropagation()
-            onManageAgents?.()
-          }}
-        >
-          管理 Agent
-        </button>
-      </div>
+      <button
+        type="button"
+        className="agent-line"
+        title="管理 Agent"
+        onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}
+      >
+        <span className={`sb-dot ${agentStatus && agentStatus.online > 0 ? 'sb-dot-on' : 'sb-dot-off'}`} aria-hidden />
+        <span className="agent-line-text">
+          Agent{agentStatus ? ` ${agentStatus.online}/${agentStatus.total} 在线${agentStatus.default ? ` · ${agentStatus.default}` : ' · 未设默认'}` : ' 未配置'}
+          {runningTransfers != null && runningTransfers > 0 ? ` · 在跑 ${runningTransfers}` : ''}
+        </span>
+        <span aria-hidden>›</span>
+      </button>
 
       {/* 设置（v0.17.1）：从顶部导航移到左下角、Agent 卡片下方。
           与顶部导航项同一套 .nav-item 样式与激活态，stagger 序号
           是顶部六项之后（browse 0、sync 1、shares 2、favorites 3、
           recents 4、trash 5 → 这里 6，入场延迟保持顺序）。 */}
       <button
-        className={`nav-item nav-enter${page === 'settings' ? ' active' : ''}`}
+        className={`nav-item nav-item-bottom nav-enter${page === 'settings' ? ' active' : ''}`}
         style={staggerStyle(6)}
         title={t(lang, 'settings')}
         onClick={() => onNavigate('settings')}
