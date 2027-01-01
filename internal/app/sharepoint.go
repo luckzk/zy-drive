@@ -163,6 +163,11 @@ func (a *App) RefreshSharePointToken(ctx context.Context, clientID, clientSecret
 	if err != nil {
 		return OAuthTokens{}, humanSharePointRefreshError(err)
 	}
+	// Remember the rotation against the pasted token too:
+	// if the wizard save later fails and retries with the
+	// pasted (now redeemed) token, it upgrades instead of
+	// hitting invalid_grant.
+	a.rememberPendingRotation(rt, tok.AccessToken, tok.RefreshToken)
 	return OAuthTokens{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken}, nil
 }
 
@@ -324,21 +329,38 @@ func (a *App) validateSharePointDriveBelongsToSite(ctx context.Context, in *AddM
 	if strings.TrimSpace(in.AccessToken) == "" && strings.TrimSpace(in.RefreshToken) == "" {
 		return nil
 	}
+	// A previous failed save may already have redeemed this
+	// refresh token; upgrade to the rotated pair first.
+	a.applyPendingRotation(in)
 	proxyCfg := a.resolveMountProxyConfig(in.ProxyRef)
 	var list SharePointDriveList
 	var err error
-	if strings.TrimSpace(in.AccessToken) != "" {
+	hadAccessToken := strings.TrimSpace(in.AccessToken) != ""
+	if hadAccessToken {
 		list, err = a.listSharePointDrives(ctx, strings.TrimSpace(in.AccessToken), siteID, proxyCfg)
 	}
-	if (err != nil || strings.TrimSpace(in.AccessToken) == "") && strings.TrimSpace(in.RefreshToken) != "" {
-		// Access token expired (or the list call failed for a
-		// reason a fresh token may fix): redeem the refresh
-		// token and verify with the new access token. Only
-		// one refresh attempt — a second failure is the
-		// answer, worded below.
+	// Redeem the refresh token ONLY when there is no access
+	// token or Graph said it is expired (401). Redeeming on
+	// any list failure (403/404/429/network) rotates the
+	// refresh token for nothing, risks losing the rotation
+	// when the save then fails, and lets a redemption error
+	// mask the real cause (site gone / no permission). Those
+	// failures are worded as themselves below.
+	expired := false
+	if err != nil {
+		var ge *graphError
+		expired = errors.As(err, &ge) && ge.status == http.StatusUnauthorized
+	}
+	if (!hadAccessToken || expired) && strings.TrimSpace(in.RefreshToken) != "" {
+		oldRefreshToken := strings.TrimSpace(in.RefreshToken)
 		if rerr := a.refreshSharePointTokensForSave(ctx, in, proxyCfg); rerr != nil {
 			return rerr
 		}
+		// The rotation must survive whatever happens next
+		// (mismatch refusal, probe failure, persist
+		// failure): the frontend still holds the old token,
+		// so remember the pair against it for the retry.
+		a.rememberPendingRotation(oldRefreshToken, in.AccessToken, in.RefreshToken)
 		list, err = a.listSharePointDrives(ctx, strings.TrimSpace(in.AccessToken), siteID, proxyCfg)
 	}
 	if err != nil {
@@ -378,9 +400,35 @@ func (a *App) refreshSharePointTokensForSave(ctx context.Context, in *AddMountIn
 	if err != nil {
 		msg := humanSharePointRefreshError(err).Error()
 		msg = strings.TrimPrefix(msg, "app: ")
+		// Per-mount proxy choice does not read the global
+		// setting: pointing a direct/per-mount-proxy user at
+		// 设置 → 网络 sends them to change something that
+		// cannot affect this save.
+		switch strings.TrimSpace(in.ProxyRef) {
+		case "direct":
+			msg = strings.ReplaceAll(msg,
+				"请在设置 → 网络里打开代理（跟随系统代理，或手动填代理地址），保存后再点“测试连接”",
+				"这个网盘选的是直连：请检查网络，或回授权步把这个网盘的代理改成跟随全局/选一个代理，再重新保存")
+			msg = strings.ReplaceAll(msg,
+				"请检查网络或代理设置（设置 → 网络）后再点“测试连接”",
+				"这个网盘选的是直连：请检查网络，或回授权步改这个网盘的代理选择，再重新保存")
+		case "":
+			// Follows the global setting: the original
+			// wording is the right way out.
+		default:
+			msg = strings.ReplaceAll(msg,
+				"请在设置 → 网络里打开代理（跟随系统代理，或手动填代理地址），保存后再点“测试连接”",
+				"这个网盘选的是单独的代理：请检查那个代理，或回授权步改这个网盘的代理选择，再重新保存")
+			msg = strings.ReplaceAll(msg,
+				"请检查网络或代理设置（设置 → 网络）后再点“测试连接”",
+				"请检查这个网盘选的代理，再重新保存")
+		}
+		msg = strings.ReplaceAll(msg, "，保存后再点“测试连接”", "，再重新保存")
 		msg = strings.ReplaceAll(msg, "后再点“测试连接”", "后重新保存")
 		msg = strings.ReplaceAll(msg, "再点“测试连接”", "再重新保存")
 		msg = strings.ReplaceAll(msg, "点“测试连接”", "重新保存")
+		msg = strings.ReplaceAll(msg, "保存后重新保存", "重新保存")
+		msg = strings.ReplaceAll(msg, "再重新保存", "重新保存")
 		return fmt.Errorf("app: 保存前没能校验文档库归属：%s", msg)
 	}
 	in.AccessToken = tok.AccessToken

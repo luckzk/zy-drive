@@ -261,6 +261,10 @@ export function pickSharePointDrive(
     currentId: string
     binding: SharePointBinding | null
     bindingKnown: boolean
+    // 亲手选的库刚被清掉（不在新列表/不可选）后抑制自动
+    // 选回原库：Toast 已说「已清掉，请重新选」，界面再静
+    // 默把原库选好与文案自相矛盾，等用户亲手选。
+    suppressAutoPick?: boolean
   },
 ): string {
   const boundId = opts.bindingKnown ? (opts.binding?.driveId ?? '').trim() : ''
@@ -273,6 +277,7 @@ export function pickSharePointDrive(
   }
   const current = list.find((d) => d.id === opts.currentId.trim())
   if (current && selectable(current)) return current.id
+  if (opts.suppressAutoPick) return ''
   if (opts.reauth) {
     if (boundId === '') return ''
     const bound = list.find((d) => d.id === boundId)

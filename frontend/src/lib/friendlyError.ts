@@ -15,10 +15,13 @@
 // 曾原样上屏）。
 const INTERNAL_PREFIXES =
   'app|cache|sync|transfer|storage|cloud189|agentrun|netproxy|drime|agentapi|mega|onedrive|box|auth|drive|vault|pcloud|preview|fp|sharepoint|gallery|probe|bencode|dropbox|http|share|s3|changes|player|imagehost|mint|event|upload|mounts|browse|trash|tokens|tail|menubar|trim|reconcile|oauth|move|mkdir|middle|download|delete|cleanup|visualizer|versions|tree|strict|fileops|local|fpapi|crashlog|counting|changefeed|scheduler|genrpc|contract|mem|gpg|error|rpc'
-const INTERNAL_PREFIX_RE = new RegExp(`^(${INTERNAL_PREFIXES}):\\s*`, 'i')
+// 点号形态也要认：后端 ProviderError 是
+// 「storage: cloud189.Upload: …」（provider.Op），只认
+// 「词:」会剥掉 storage: 后留下 cloud189.Upload: 原样上屏。
+const INTERNAL_PREFIX_RE = new RegExp(`^(${INTERNAL_PREFIXES})(\\.[A-Za-z][A-Za-z0-9]*)?:\\s*`, 'i')
 // 句中残留的内部前缀（「…失败：storage: non-retryable」
 // 这类尾巴剥掉后若还有，说明没剥净）。
-const INTERNAL_RESIDUE_RE = new RegExp(`(^|[:：]\\s*)(${INTERNAL_PREFIXES}):\\s`, 'i')
+const INTERNAL_RESIDUE_RE = new RegExp(`(^|[:：]\\s*)(${INTERNAL_PREFIXES})(\\.[A-Za-z][A-Za-z0-9]*)?:\\s`, 'i')
 
 // stripInternalWrapping 剥掉前缀链与尾部黑话标记
 // （: storage: non-retryable / (non-retryable) / : retryable
@@ -26,6 +29,12 @@ const INTERNAL_RESIDUE_RE = new RegExp(`(^|[:：]\\s*)(${INTERNAL_PREFIXES}):\\s
 function stripInternalWrapping(s: string): string {
   let m = s.trim()
   while (INTERNAL_PREFIX_RE.test(m)) m = m.replace(INTERNAL_PREFIX_RE, '')
+  // 未知包名的点号形态（somepkg.Upload: …）同样是内部
+  // 包装，整链剥掉；不动 URL（http://）与盘符。
+  while (/^[A-Za-z][A-Za-z0-9_-]*\.[A-Za-z][A-Za-z0-9]*:\s+(?!\/\/)/.test(m)) {
+    m = m.replace(/^[A-Za-z][A-Za-z0-9_-]*\.[A-Za-z][A-Za-z0-9]*:\s+/, '')
+    while (INTERNAL_PREFIX_RE.test(m)) m = m.replace(INTERNAL_PREFIX_RE, '')
+  }
   let prev = ''
   while (prev !== m) {
     prev = m
@@ -52,7 +61,7 @@ function hasRawMarkers(m: string): boolean {
     // 句首还留着没剥掉的英文词+冒号前缀（未知内部包名）：
     // 不透传。中文人话句首是汉字或「网盘名」，不受影响；
     // 「SharePoint 站点列表没拉到：…」冒号前有汉字，不命中。
-    /^[A-Za-z][A-Za-z0-9_-]*\s*:/.test(m) ||
+    /^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z][A-Za-z0-9]*)?\s*:/.test(m) ||
     /[A-Za-z]{3,}( [A-Za-z]{3,}){2,}/.test(m)
   )
 }
@@ -132,7 +141,13 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   // it as an expired cloud-drive OAuth session. 顺序语义：
   // 必须排在 401/unauthorized 专用分支之前。
   if (/令牌不对/.test(m)) {
-    if (INTERNAL_RESIDUE_RE.test(m) || /^[A-Za-z][A-Za-z0-9_-]*\s*:/.test(m)) {
+    // Drime 个人访问令牌错：后端句尾括号里带英文原文
+    // （drime api 401: 令牌不对或已失效…（<raw>）），绝不
+    // 整串上屏，给干净的专用文案。
+    if (/个人访问令牌/.test(m)) {
+      return '令牌不对或已失效，请检查粘贴的个人访问令牌。'
+    }
+    if (hasRawMarkers(m)) {
       return 'Agent 令牌不对：检查设置 → Agent 里的 API Token 是否与服务器上的一致。'
     }
     return scrubMountIds(m.replace(/\s*[（(](401|403)[）)]/g, ''))
@@ -156,9 +171,16 @@ export function friendlyErrorOrNull(e: unknown): string | null {
   // : storage: non-retryable 尾巴，已在上面剥掉，这里给
   // 专用文案，绝不原样透传黑话。
   if (/每日.*额度|流量已用完|上传额度已用完/.test(m)) return '今日上传额度已用完，明天再试或换账号/会员。'
-  // 会话过期先判：它的后端文案里也有“重新扫码”四个字，
-  // 放扫码过期后面会被误判成二维码过期。
-  if (/会话已过期/.test(m)) return '会话已过期，请重新扫码登录。'
+  // 会话过期先判：天翼的后端文案里也有“重新扫码”四个
+  // 字，放扫码过期后面会被误判成二维码过期。但只有天翼
+  // 是扫码登录；MEGA 等「保存的会话已过期，请重新填写
+  // 凭证」被改写成重新扫码会把正确动作吞掉，按盘区分。
+  if (/保存的会话已过期/.test(m)) return '保存的会话已过期，请重新填写凭证后再保存。'
+  if (/会话已过期/.test(m)) {
+    if (/扫码/.test(m) || /cloud189/i.test(msg)) return '会话已过期，请重新扫码登录。'
+    if (!hasRawMarkers(m)) return scrubMountIds(m)
+    return '会话已过期，请重新填写凭证后再保存。'
+  }
   if (/扫码.*过期|二维码.*过期|重新扫码/.test(m)) return '扫码已过期，请重新获取二维码。'
   // GPG 解密（v0.69.0）：密码错 / 没钥匙是用户能自己解决的，
   // 给人话，别把 OpenPGP 的英文原样糊到对话框里。中文

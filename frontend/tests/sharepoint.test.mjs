@@ -397,3 +397,23 @@ test('没有亲手选择时链接预选与自动选照旧', () => {
   const none = resolveSharePointDriveAfterFetch([], { ...base, preferred: null })
   assert.equal(none.action, 'none')
 })
+
+test('亲手选的库被清掉后抑制自动选回原库，等用户亲手选', () => {
+  // 重授权：原库 drv-a 在列表里，正常会预选；但亲手选的
+  // 库刚被清掉并提示重新选时，suppressAutoPick 让界面与
+  // Toast 一致，不静默选回 drv-a。
+  assert.equal(reauthPick(drives), 'drv-a')
+  assert.equal(
+    pickSharePointDrive(drives, {
+      reauth: true, currentId: '', binding, bindingKnown: true, suppressAutoPick: true,
+    }),
+    '',
+  )
+  // 已有有效当前选择时抑制不影响保留。
+  assert.equal(
+    pickSharePointDrive(drives, {
+      reauth: true, currentId: 'drv-c', binding, bindingKnown: true, suppressAutoPick: true,
+    }),
+    'drv-c',
+  )
+})

@@ -153,3 +153,37 @@ test('专用翻译优先于通用透传：会话/扫码/GPG/重启中断/授权�
     'Agent「家里」拒绝了请求：令牌不对，去设置里核对',
   )
 })
+
+test('点号形态内部前缀剥净：storage: provider.Op: 中文句不上屏黑话', () => {
+  // ProviderError 实际形态（2027-01-01 审计）：剥掉
+  // storage: 后剩 cloud189.Upload: 曾原样上屏。
+  const quota = 'storage: cloud189.Upload: 今日上传额度已用完，明天再试: storage: non-retryable'
+  assert.equal(friendlyErrorOrNull(quota), '今日上传额度已用完，明天再试或换账号/会员。')
+  assert.doesNotMatch(friendlyError(new Error(quota)), /cloud189|storage|Upload|non-retryable/)
+  // 点号形态 + 中文人话：剥净后透传人话。
+  assert.equal(
+    friendlyErrorOrNull('storage: onedrive.Upload: 上传失败：网盘空间已满，请清理后再试'),
+    '上传失败：网盘空间已满，请清理后再试',
+  )
+  // 未知包名点号形态同样剥。
+  assert.doesNotMatch(
+    friendlyError(new Error('somepkg.Upload: 上传失败了')),
+    /somepkg|Upload:/,
+  )
+})
+
+test('Drime 令牌错不整串上屏，MEGA 会话文案不被改写成扫码', () => {
+  const drime = 'storage: drime.ListWorkspaces: drime api 401: 令牌不对或已失效，请检查粘贴的个人访问令牌（Unauthorized: token is invalid）'
+  assert.equal(friendlyErrorOrNull(drime), '令牌不对或已失效，请检查粘贴的个人访问令牌。')
+  assert.doesNotMatch(friendlyError(new Error(drime)), /drime|401|Unauthorized|token is invalid/)
+  // 非天翼会话过期：正确动作是重新填写凭证，不是扫码。
+  assert.equal(
+    friendlyErrorOrNull('app: 保存的会话已过期，请重新填写凭证后再保存'),
+    '保存的会话已过期，请重新填写凭证后再保存。',
+  )
+  // 天翼仍是扫码。
+  assert.equal(
+    friendlyErrorOrNull('storage: cloud189.List: 会话已过期，请重新扫码登录'),
+    '会话已过期，请重新扫码登录。',
+  )
+})

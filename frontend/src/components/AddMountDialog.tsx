@@ -512,6 +512,10 @@ export default function AddMountDialog({
   // 当前选库是不是用户亲手点的：绑定迟到（库列表先拉完）时
   // 只补预选原库，绝不覆盖用户已经明确选的库。
   const spDriveExplicitRef = useRef(false)
+  // 亲手选的库刚被清掉（重新获取后不在列表/不可选）：
+  // 抑制绑定 effect 静默选回原库，等用户亲手选；亲手选、
+  // 换站点、粘贴链接、换 Token 时解除。
+  const spSuppressAutoPickRef = useRef(false)
   // Drime workspace picker (V0.9.0): workspaces for the pasted
   // token, fetched from GET /me/workspaces — pick from the list,
   // never type a number. Single workspace auto-selects.
@@ -1455,6 +1459,7 @@ export default function AddMountDialog({
       setSpDrivesError(null)
       setSpDrive(null)
       spDriveExplicitRef.current = false
+      spSuppressAutoPickRef.current = false
       spDrivesForRef.current = ''
       spPreferredDriveRef.current = null
     }
@@ -1502,6 +1507,7 @@ export default function AddMountDialog({
       setSpDrivesError(null)
       setSpDrive(null)
       spDriveExplicitRef.current = false
+      spSuppressAutoPickRef.current = false
       spDrivesForRef.current = ''
       setStep(4)
     } catch (e) {
@@ -1570,6 +1576,7 @@ export default function AddMountDialog({
         case 'explicit-unavailable':
           setSpDrive(null)
           spDriveExplicitRef.current = false
+          spSuppressAutoPickRef.current = true
           onToast?.(
             `你刚选的文档库「${selection.explicitName}」不在最新列表里，或已经不能选了，已清掉这个选择；请重新选一个文档库。`,
             'error',
@@ -1585,6 +1592,7 @@ export default function AddMountDialog({
           // 用户手动选。
           setSpDrive(null)
           spDriveExplicitRef.current = false
+          spSuppressAutoPickRef.current = true
           const target = preferred ? (list.find((d) => d.id === preferred.id) ?? null) : null
           onToast?.(
             target
@@ -1613,7 +1621,10 @@ export default function AddMountDialog({
   }
 
   const selectSpDrive = (drive: SharePointDrive, site: SharePointSite | null = spSite, explicit = false) => {
-    if (explicit) spDriveExplicitRef.current = true
+    if (explicit) {
+      spDriveExplicitRef.current = true
+      spSuppressAutoPickRef.current = false
+    }
     setSpDrive(drive)
     if (!site) return
     const suggestion = sharePointAutoMountName(site, drive)
@@ -1638,14 +1649,19 @@ export default function AddMountDialog({
       ) {
         setSpDrive(null)
         spDriveExplicitRef.current = false
+        spSuppressAutoPickRef.current = true
       }
       return
     }
+    // 亲手选的刚被清掉：不静默选回原库，等用户亲手选，
+    // 界面与「已清掉，请重新选」的 Toast 保持一致。
+    if (spSuppressAutoPickRef.current) return
     const pickedId = pickSharePointDrive(spDrives, {
       reauth: true,
       currentId: '',
       binding: spBinding,
       bindingKnown: true,
+      suppressAutoPick: spSuppressAutoPickRef.current,
     })
     const picked = spDrives.find((d) => d.id === pickedId) ?? null
     if (picked) {
@@ -1672,6 +1688,7 @@ export default function AddMountDialog({
   // 不通留在本步报错重试，不留坏盘。重新授权选的不是原
   // 库（或绑定未知）先弹窗确认换绑，确认才真保存。
   const saveSharePointMount = async (confirmedRebind = false) => {
+    if (spSaving) return
     if (reauthBlock) {
       setError(reauthBlock)
       return
@@ -1695,6 +1712,7 @@ export default function AddMountDialog({
       setSpDrivesError(null)
       setSpDrive(null)
       spDriveExplicitRef.current = false
+      spSuppressAutoPickRef.current = true
       spDrivesForRef.current = ''
       setError('选的文档库和站点对不上，已回选文档库步重新拉列表，请重新选一个再保存。')
       setStep(4)
@@ -1733,6 +1751,7 @@ export default function AddMountDialog({
       setSpSite(null)
       setSpDrive(null)
       spDriveExplicitRef.current = false
+      spSuppressAutoPickRef.current = false
       spPreferredDriveRef.current = null
       setSpSiteUrlError(null)
       invalidateSpDrives()

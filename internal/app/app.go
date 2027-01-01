@@ -323,6 +323,21 @@ type App struct {
 	// no secret is stored or logged here.
 	testedMu sync.Mutex
 	testedOK map[string]time.Time
+	// mountSaveMu serialises Add/Update mount saves: the
+	// duplicate-library guard and the persist are far apart
+	// (validate + probe between them), so a double-clicked
+	// save could otherwise land two mounts — or redeem the
+	// same refresh token twice and strand one on a dead RT.
+	mountSaveMu sync.Mutex
+	// tokenRotationMu guards the OAuth rotation stashes
+	// (tokenrotation.go): rotations reported during a save
+	// probe, and pending pairs keyed by the hash of the
+	// refresh token they replaced, so a failed save never
+	// loses a rotated refresh token the frontend does not
+	// hold yet. Memory only, pruned after an hour.
+	tokenRotationMu     sync.Mutex
+	tokenRotations      map[string]pendingTokenRotation
+	pendingTokenByOldRT map[string]pendingTokenRotation
 	// gpgMu guards the two GPG in-memory maps below (v0.69.0).
 	// Neither ever touches disk: unlocked private-key entities
 	// and symmetric-decrypt passphrases live only for this

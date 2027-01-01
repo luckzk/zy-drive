@@ -228,10 +228,17 @@ func (a *App) mountRuntime(cfg *storage.Config, mountID string, provider domain.
 // means the next load retries the refresh with the old
 // token; it must never fail the operation that refreshed.
 // When no secret row exists yet (refresh during the Add
-// probe) there is nothing to rewrite — the save path stores
-// the credentials it was given, and the next refresh after
-// save writes back normally.
+// probe) there is nothing to rewrite — the stash above is
+// the persistence for that rotation, merged by the save
+// path before it stores the blob (or remembered against
+// the old refresh token when the save fails).
 func (a *App) applyTokenRefresh(mountID, accessToken, refreshToken string) {
+	// Stash first (tokenrotation.go): during a save probe the
+	// secret row may not exist yet (Add) or is about to be
+	// overwritten by the pre-probe credentials (Update) — the
+	// stash is what lets the save merge the rotated pair
+	// instead of persisting a dead refresh token.
+	a.stashTokenRotation(mountID, accessToken, refreshToken)
 	if a.DB == nil || a.secrets == nil {
 		return
 	}
@@ -311,6 +318,14 @@ func (a *App) AddMount(ctx context.Context, m *domain.Mount, cfg storage.Config)
 // other SkipProbe save is marked Verified=false and the user
 // re-tests it later from Settings.
 func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*domain.Mount, error) {
+	// Serialise saves (double-click TOCTOU: duplicate guard
+	// and persist are a validate+probe apart).
+	a.mountSaveMu.Lock()
+	defer a.mountSaveMu.Unlock()
+	// A previous failed save may already have redeemed this
+	// refresh token into a rotated pair the frontend does
+	// not hold — upgrade before validating/probing.
+	a.applyPendingRotation(&in)
 	if strings.TrimSpace(in.DisplayName) == "" {
 		return nil, fmt.Errorf("app: 请给网盘起个名字")
 	}
@@ -357,6 +372,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	verified := false
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {
+		a.rememberProbeRotation(id, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
 	}
 	if in.SkipProbe {
@@ -371,6 +387,10 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		defer cancel()
 		if err := probeRoot(probeCtx, p); err != nil {
 			log.Printf("accounts: add mount probe provider=%s: %v", in.Provider, err)
+			// The probe may have rotated the refresh token
+			// before failing; the frontend still holds the
+			// old one, so remember the pair for its retry.
+			a.rememberProbeRotation(id, creds.RefreshToken)
 			return nil, humanProbeError(in.Provider, err)
 		}
 		verified = true
@@ -453,6 +473,13 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 			mergeCloud189SessionUpdate(&creds, u)
 		}
 	}
+	// OAuth: same merge for a refresh-token rotation the
+	// driver reported during the probe — no secret row
+	// existed to write back into, and the pre-probe blob
+	// would persist a dead refresh token.
+	if p, ok := a.takeTokenRotation(id); ok {
+		mergeTokenRotation(&creds, p)
+	}
 	// Persist: mount row first, then the encrypted credential blob.
 	// A mount without its secret can never be rebuilt, so if the
 	// secret write fails the mount row is removed again.
@@ -463,25 +490,30 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		m.FamilyCloud = familyCloudFromConfig(nonSecret)
 		m.FamilySourceMountID = familySourceMountIDFromConfig(nonSecret)
 		if err := a.DB.SaveMount(m, nonSecret); err != nil {
+			a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 			return nil, err
 		}
 		if !creds.empty() {
 			plain, err := json.Marshal(creds)
 			if err != nil {
 				_ = a.DB.DeleteMount(id)
+				a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 				return nil, fmt.Errorf("app: add mount: %w", err)
 			}
 			ct, err := a.secrets.Encrypt(plain)
 			if err != nil {
 				_ = a.DB.DeleteMount(id)
+				a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 				return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
 			}
 			if err := a.DB.SaveSecret(secretIDFor(id), ct); err != nil {
 				_ = a.DB.DeleteMount(id)
+				a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 				return nil, err
 			}
 		}
 	}
+	a.clearPendingRotation(creds.RefreshToken)
 	a.setHandle(id, MountHandle{Mount: m, Provider: p})
 	return m, nil
 }
@@ -1429,6 +1461,13 @@ func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in
 				secretDirty = true
 			}
 		}
+		// OAuth rotation during the probe: the hook already
+		// wrote it into the blob; merge + rewrite anyway so
+		// the persisted pair is the rotated one even if that
+		// best-effort write-back failed.
+		if p, ok := a.takeTokenRotation(id); ok && mergeTokenRotation(&creds, p) {
+			secretDirty = true
+		}
 		if secretDirty {
 			plain, err := json.Marshal(creds)
 			if err != nil {
@@ -1475,6 +1514,9 @@ func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in
 // stored credentials and only updates name/group/proxy. Renaming
 // a mount never demands re-typing a password again.
 func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMountInput) (*domain.Mount, error) {
+	a.mountSaveMu.Lock()
+	defer a.mountSaveMu.Unlock()
+	a.applyPendingRotation(&in)
 	h, ok := a.Mount(id)
 	if !ok {
 		return nil, errUnknownMount
@@ -1569,6 +1611,7 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	a.mountRuntime(&cfg, id, in.Provider)
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {
+		a.rememberProbeRotation(id, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
 	}
 	verified := false
@@ -1579,6 +1622,7 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 		defer cancel()
 		if err := probeRoot(probeCtx, p); err != nil {
 			log.Printf("accounts: reauthorize probe provider=%s: %v", in.Provider, err)
+			a.rememberProbeRotation(id, creds.RefreshToken)
 			return nil, humanProbeError(in.Provider, err)
 		}
 		verified = true
@@ -1609,12 +1653,22 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 			mergeCloud189SessionUpdate(&creds, u)
 		}
 	}
+	// OAuth: merge a probe-time refresh-token rotation
+	// before marshaling — the hook may already have written
+	// the rotated pair into the blob during the probe, and
+	// the marshal below would overwrite it with the
+	// pre-rotation (now dead) refresh token.
+	if p, ok := a.takeTokenRotation(id); ok {
+		mergeTokenRotation(&creds, p)
+	}
 	plain, err := json.Marshal(creds)
 	if err != nil {
+		a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 重新授权：%w", err)
 	}
 	ct, err := a.secrets.Encrypt(plain)
 	if err != nil {
+		a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
 	}
 	m := *h.Mount
@@ -1643,9 +1697,11 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	m.UpdatedAt = time.Now().UTC()
 	if a.DB != nil {
 		if err := a.DB.SaveMountAndSecret(&m, nonSecret, secretIDFor(id), ct); err != nil {
+			a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 			return nil, err
 		}
 	}
+	a.clearPendingRotation(creds.RefreshToken)
 	a.setHandle(id, MountHandle{Mount: &m, Provider: p})
 	return &m, nil
 }
@@ -1889,9 +1945,18 @@ func (a *App) TestMountConfig(ctx context.Context, in AddMountInput) error {
 	default:
 		return fmt.Errorf("app: %s 还在 V0.2 接入，现在加不了", in.Provider)
 	}
+	a.applyPendingRotation(&in)
 	cfg, creds, err := a.mountConfig(ctx, in)
 	if err != nil {
 		return err
+	}
+	// A rotation during the test probe must not be lost:
+	// nothing is persisted here and the frontend still holds
+	// the old refresh token, so remember the pair against it
+	// for the save that follows.
+	oldRefreshToken := creds.RefreshToken
+	cfg.OnTokenRefreshed = func(accessToken, refreshToken string) {
+		a.rememberPendingRotation(oldRefreshToken, accessToken, refreshToken)
 	}
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {
