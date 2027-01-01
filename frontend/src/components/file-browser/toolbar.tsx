@@ -179,6 +179,7 @@ export function BrowserToolbar({
   filter,
   setFilter,
   nodes,
+  visibleCount,
   totalFileBytes,
   resetNewFolderClose,
   setNewFolderName,
@@ -202,10 +203,13 @@ export function BrowserToolbar({
   mount: Mount
   mounts: Mount[]
   crumbs: Crumb[]
-  setCrumbs: Dispatch<SetStateAction<Crumb[]>>
+  // 换文件夹统一入口（FileBrowser.navigate）：清勾选/选中/筛选后才换目录。
+  setCrumbs: (next: Crumb[]) => void
   filter: string
   setFilter: Dispatch<SetStateAction<string>>
   nodes: Node[]
+  // 筛选后实际显示的行数：顶栏项数必须与列表一致（批1）。
+  visibleCount: number
   totalFileBytes: number
   resetNewFolderClose: () => void
   setNewFolderName: Dispatch<SetStateAction<string>>
@@ -287,10 +291,16 @@ export function BrowserToolbar({
         ))}
         <span
           className="toolbar-meta"
-          title={`${nodes.length} 项${totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}`}
+          title={
+            filterActive
+              ? `筛选后显示 ${visibleCount} 项，本文件夹共 ${nodes.length} 项${totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}`
+              : `${nodes.length} 项${totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}`
+          }
         >
           <span className="toolbar-count">
-            {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
+            {filterActive
+              ? `显示 ${visibleCount} / 共 ${nodes.length} 项`
+              : `${nodes.length} 项${totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}`}
           </span>
         </span>
         {staleNote && (
@@ -459,6 +469,10 @@ export function BulkBar({
   nodeKey: (n: Node) => string
   setChecked: Dispatch<SetStateAction<Set<string>>>
 }) {
+  // 批量栏只认当前目录里真实存在的勾选（批1）：残留的上一
+  // 文件夹勾选不计数、不进任何批量动作，删除目标为空时
+  // 整个栏不出现、确认框更不会打开。
+  const liveRefs = [...checked].filter((r) => nodes.some((n) => nodeKey(n) === r))
   return (
     <>
     {/* 批量操作栏（v0.15.0）：挪到表格上方、随滚动固定在主区
@@ -469,9 +483,9 @@ export function BulkBar({
         删除 / 取消选择都是图标按钮（title 与 aria-label
         保留原文字）；移动是文件夹+右箭头徽章（图标库没有
         移动图标，见 icons.tsx 的 FolderBadge）。 */}
-    {checked.size > 0 && (
+    {liveRefs.length > 0 && (
       <div className="bulkbar">
-        <span>已选 {checked.size} 个</span>
+        <span>已选 {liveRefs.length} 个</span>
         <button className="icon-btn" title="下载到默认文件夹" aria-label="下载到默认文件夹" disabled={batchBusy} onClick={() => void handleBatchDownload(checkedRefs())}>
           <IconDownload size={18} />
         </button>
@@ -514,8 +528,12 @@ export function BulkBar({
             aria-label="删除"
             disabled={batchBusy}
             onClick={() => {
+              const targets = liveRefs
+                .map((k) => nodes.find((x) => nodeKey(x) === k))
+                .filter((x): x is Node => !!x)
+              if (targets.length === 0) return
               resetDeleteClose()
-              setDeleteTargets([...checked].map((k) => nodes.find((x) => nodeKey(x) === k)).filter((x): x is Node => !!x))
+              setDeleteTargets(targets)
             }}
           >
             <IconTrash size={18} />

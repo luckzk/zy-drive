@@ -1435,6 +1435,26 @@ export default function App() {
     }
   }, [navigate, openSettingsTab, openReauth, pushToast, postShellMessage])
 
+  // 分享/回收站页的实际选中盘（批1）：页内选中不支持该页时
+  // 页面回退到第一个支持的盘，侧栏高亮必须跟页面实际选中的
+  // 盘走，不能高亮浏览盘——清空/撤销前认错盘是安全问题。
+  const effectiveSharesMountId =
+    mounts.find((m) => m.id === sharesMountId && m.caps.supportsShareList)?.id ??
+    mounts.find((m) => m.caps.supportsShareList)?.id ??
+    null
+  const effectiveTrashMountId =
+    mounts.find((m) => m.id === trashMountId && m.caps.supportsTrashList)?.id ??
+    mounts.find((m) => m.caps.supportsTrashList)?.id ??
+    null
+  const sidebarActiveMountId =
+    page === 'shares'
+      ? effectiveSharesMountId
+      : page === 'trash'
+        ? effectiveTrashMountId
+        : activeVault
+          ? null
+          : activeMountId
+
   return (
     <div className={`app-shell${isFullscreen ? ' is-fullscreen' : ''}`}>
       <div className="app-body">
@@ -1449,7 +1469,8 @@ export default function App() {
           mounts={mounts}
           quotas={quotas}
           // v0.70.0：浏览保险库时普通挂载不高亮（互斥）。
-          activeMountId={activeVault ? null : activeMountId}
+          // 分享/回收站页高亮页面实际选中盘（批1），不是浏览盘。
+          activeMountId={sidebarActiveMountId}
           onSelectMount={handleSelectMount}
           vaults={vaults}
           activeVaultId={activeVault?.id ?? null}
@@ -1583,7 +1604,7 @@ export default function App() {
                   mounts={mounts}
                   mountsLoading={mountsLoading}
                   pendingMountIds={pendingMountIds}
-                  selectedMountId={sharesMountId}
+                  selectedMountId={effectiveSharesMountId}
                   onToast={pushToast}
                   onAddMount={() => setShowAddMount(true)}
                   onGoBrowse={(mountId) => {
@@ -1609,7 +1630,7 @@ export default function App() {
                   mounts={mounts}
                   mountsLoading={mountsLoading}
                   pendingMountIds={pendingMountIds}
-                  selectedMountId={trashMountId}
+                  selectedMountId={effectiveTrashMountId}
                   onToast={pushToast}
                   onAddMount={() => setShowAddMount(true)}
                 />
@@ -1637,6 +1658,7 @@ export default function App() {
                   onThemeChange={changeTheme}
                   onLanguageChange={changeLanguage}
                   onReauth={openReauth}
+                  reauthActiveMountId={showAddMount ? (reauthMount?.id ?? null) : null}
                   onAddMount={() => setShowAddMount(true)}
                   onMountsChanged={() => void loadMounts()}
                   onAgentsChanged={() => void loadAgents()}
@@ -1682,7 +1704,7 @@ export default function App() {
           >
             <span className="sb-dot sb-dot-warn" aria-hidden />
             <span className="sb-warn-text">
-              刷新失败，先显示{staleLabel(cacheSavedAt) || '上次的网盘列表'}
+              刷新失败，先显示{staleLabel(cacheSavedAt) || '上次的网盘列表'} · {mounts.length} 个网盘
             </span>
           </span>
         ) : mountsLoading || pendingMountIds.length > 0 ? (
@@ -1692,7 +1714,7 @@ export default function App() {
             title={cacheSavedAt > 0 ? `网盘更新中… ${staleLabel(cacheSavedAt)}` : '网盘更新中…'}
           >
             <span className="sb-dot sb-dot-warn" aria-hidden />
-            网盘更新中…{cacheSavedAt > 0 ? ` ${staleLabel(cacheSavedAt)}` : ''}
+            网盘更新中…{cacheSavedAt > 0 ? ` ${staleLabel(cacheSavedAt)}` : ''} · {mounts.length} 个网盘
           </span>
         ) : (
           <span className="sb-item">
@@ -1700,11 +1722,7 @@ export default function App() {
             {mounts.length} 个网盘
           </span>
         )}
-        {transfers.filter((t) => t.status === 'running' || t.status === 'queued').length > 0 && (
-          <span className="sb-item sb-pill meta-pill-purple">
-            传输中 {transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}
-          </span>
-        )}
+        {/* 传输计数只在右下角胶囊报一处（批1 去双报），状态栏不再重复。 */}
         {syncJobCount > 0 && <span className="sb-item sb-pill meta-pill-blue">{syncJobCount} 个同步任务</span>}
         <span className="sb-spacer" />
         {agentStatus && agentStatus.total > 0 && (

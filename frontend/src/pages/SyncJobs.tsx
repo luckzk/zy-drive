@@ -24,11 +24,40 @@ import { Skeleton, staggerStyle } from '../components/motion'
 import { IconTrash } from '../components/icons'
 import SyncCloudAnimation from '../components/SyncCloudAnimation'
 import { mergedSuccessAt } from './sync-jobs/utils'
+import { jobHealthBadge, mergedLastRun } from '../lib/syncHealth'
 import type { MetaTone, DeletedAgentJob } from './sync-jobs/utils'
 import { MetaPills, jobMetaItems, JobRoute } from './sync-jobs/meta'
 import { SyncJobEditor } from './sync-jobs/editor'
 import { RunTaskPanel } from './sync-jobs/run-panel'
 import { synthesizeDetail, RunHistory } from './sync-jobs/history'
+
+// 健康徽标（v0.73.69 批1）：按最近结果+可用性派生四态
+// （运行正常/上次失败/还没跑过/Agent 不可达），失败/未跑/
+// 不可达不显绿；运行中与已停用单独成态，停用与运行中并存
+// 时两枚都报（停用不影响正在跑的这一轮）。
+function JobHealthBadges({ job, progress, running }: { job: SyncJob; progress?: JobProgress; running: boolean }) {
+  const last = mergedLastRun(job, progress)
+  const badge = jobHealthBadge({
+    enabled: job.enabled,
+    running,
+    unavailable: progress?.unavailable,
+    agentJob: job.runOn !== 'local',
+    lastRunAt: last?.at,
+    lastRunOk: last?.ok,
+    lastSuccessAt: mergedSuccessAt(job, progress),
+  })
+  return (
+    <>
+      <span className={`badge badge-${badge.tone}`}>
+        {badge.state === 'running' && (
+          <span className="pulse-dot" aria-hidden style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: 'currentColor', marginRight: 5 }} />
+        )}
+        {badge.text}
+      </span>
+      {running && job.enabled === false && <span className="badge badge-amber">已停用</span>}
+    </>
+  )
+}
 
 // ---- Page ----
 export default function SyncJobsPage({
@@ -548,6 +577,39 @@ export default function SyncJobsPage({
     }
   }
 
+  // 停用/启用（v0.73.69 批1）：详情头给入口，不再只能进双栏
+  // 编辑器高级选项里找；与持续同步同一条路（保存+推送 Agent，
+  // 推送失败明说 Agent 上还是旧状态）。停用只停定时/持续，
+  // 正在跑的这一轮不受影响，文案与按钮状态保持一致。
+  const toggleEnabled = async (job: SyncJob) => {
+    if (togglingId === job.id) return
+    const next: SyncJob = { ...job, enabled: job.enabled === false, updatedAt: new Date().toISOString() }
+    setTogglingId(job.id)
+    try {
+      const saved = await api.saveSyncJob(next)
+      if (!saved) throw new Error('保存任务失败')
+      setJobs((prev) => prev.map((j) => (j.id === job.id ? saved : j)))
+      if (next.runOn !== 'local') {
+        try {
+          await api.pushJobToAgent(job.id)
+        } catch (e) {
+          onToast?.(`任务已${next.enabled ? '启用' : '停用'}，但推送到 Agent 失败（${friendlyError(e)}），Agent 上还是旧状态。`, 'error')
+          return
+        }
+      }
+      onToast?.(
+        next.enabled
+          ? `任务“${job.name}”已启用，定时/持续同步恢复。`
+          : `任务“${job.name}”已停用，不再定时/持续运行${isJobRunning(job) ? '（正在跑的这一轮不受影响）' : ''}。`,
+      )
+      await refreshAgentProgress()
+    } catch (e) {
+      setError(friendlyError(e))
+    } finally {
+      setTogglingId(null)
+    }
+  }
+
   // 双击重命名保存：走现有保存接口，Agent 任务连带推送，
   // 与停用/启用同一条路。空名拦截并留在编辑状态。
   const commitRename = async (job: SyncJob) => {
@@ -634,7 +696,7 @@ export default function SyncJobsPage({
         </button>
       </div>
 
-      {error && <div className="error-box">{error}</div>}
+      {error && jobs.length > 0 && <div className="error-box">{error}</div>}
 
       {/* 创建与编辑共用同一个大弹窗（编辑不再挤在详情区内联展开） */}
       {(creating || editingJob) && (
@@ -705,6 +767,16 @@ export default function SyncJobsPage({
             </div>
           ))}
         </div>
+      ) : jobs.length === 0 && error ? (
+        // 加载失败不是「还没有任务」（批1）：错误态+重试，
+        // 不拿假空态盖住失败原因。
+        <div className="empty" role="alert">
+          <h2>同步任务没加载出来</h2>
+          <p>{error}</p>
+          <button type="button" className="btn-primary btn-sm" style={{ width: 'fit-content' }} onClick={() => void load()}>
+            重试
+          </button>
+        </div>
       ) : jobs.length === 0 ? (
         <div className="empty">
           <div className="sync-empty-anim">
@@ -759,16 +831,7 @@ export default function SyncJobsPage({
                   >
                     <div className="sync-list-title">
                       <span className="sync-list-name">{j.name}</span>
-                      {isJobRunning(j) ? (
-                        <>
-                          <span className="badge badge-green"><span className="pulse-dot" aria-hidden style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: 'currentColor', marginRight: 5 }} />运行中</span>
-                          {j.enabled === false && <span className="badge badge-amber">已停用</span>}
-                        </>
-                      ) : j.enabled === false ? (
-                        <span className="badge badge-amber">已停用</span>
-                      ) : (
-                        <span className="badge badge-green">运行正常</span>
-                      )}
+                      <JobHealthBadges job={j} progress={p} running={isJobRunning(j)} />
                     </div>
                     <div className="sync-list-route">
                       <JobRoute mounts={mounts} job={j} compact />
@@ -821,21 +884,7 @@ export default function SyncJobsPage({
                         {job.name}
                       </span>
                     )}{' '}
-                    {isJobRunning(job) ? (
-                      <>
-                        <span className="badge badge-green"><span className="pulse-dot" aria-hidden style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: 'currentColor', marginRight: 5 }} />运行中</span>
-                        {job.enabled === false && (
-                          <>
-                            {' '}
-                            <span className="badge badge-amber">已停用</span>
-                          </>
-                        )}
-                      </>
-                    ) : job.enabled === false ? (
-                      <span className="badge badge-amber">已停用</span>
-                    ) : (
-                      <span className="badge badge-green">运行正常</span>
-                    )}
+                    <JobHealthBadges job={job} progress={agentProgress[job.id]} running={isJobRunning(job)} />
                   </div>
                   <div className="job-route-head">
                     <JobRoute mounts={mounts} job={job} />
@@ -888,12 +937,20 @@ export default function SyncJobsPage({
                   >
                     {isJobRunning(job) ? '运行中…' : '立即同步'}
                   </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={togglingId === job.id}
+                    title={job.enabled === false ? '启用后定时/持续同步恢复' : '停用后不再定时/持续运行，正在跑的这一轮不受影响'}
+                    onClick={() => void toggleEnabled(job)}
+                  >
+                    {togglingId === job.id ? '处理中…' : job.enabled === false ? '启用任务' : '停用任务'}
+                  </button>
                   {(job.continuous || job.srcMount === 'local' || (mounts.find((m) => m.id === job.srcMount)?.provider === 'local') || (mounts.find((m) => m.id === job.srcMount)?.caps.supportsDelta ?? false)) && (
                     <button
                       className="btn btn-sm"
-                      disabled={togglingId === job.id}
+                      disabled={togglingId === job.id || job.enabled === false}
                       onClick={() => void toggleContinuous(job)}
-                      title={job.continuous ? '停止监听源端变更，不再自动增量同步' : '监听源端变更，有变化自动增量同步'}
+                      title={job.enabled === false ? '任务已停用，先启用任务再开持续同步' : job.continuous ? '停止监听源端变更，不再自动增量同步' : '监听源端变更，有变化自动增量同步'}
                     >
                       {job.continuous ? '停止持续同步' : '开启持续同步'}
                     </button>
@@ -993,7 +1050,11 @@ export default function SyncJobsPage({
               ) : (
                 <div className="run-panel">
                   <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>
-                    {runsLoadingId === job.id ? '正在拉最近一次运行…' : '这个任务还没跑过，跑起来后这里会显示扫描、比对、传输进度和完整日志。'}
+                    {runsLoadingId === job.id
+                      ? '正在拉最近一次运行…'
+                      : mergedLastRun(job, agentProgress[job.id])
+                        ? '最近一次运行的详情没拉到（运行记录页签里可能有），重新跑一次后这里会显示扫描、比对、传输进度和完整日志。'
+                        : '这个任务还没跑过，跑起来后这里会显示扫描、比对、传输进度和完整日志。'}
                   </p>
                   <button
                     className="btn-primary btn-sm"

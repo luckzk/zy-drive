@@ -6,30 +6,32 @@ import type { SideSel } from '../../api/client'
 import { formatTime } from '../../lib/format'
 import DualPane from '../../components/DualPane'
 import { MetaPills } from './meta'
+import { lastRunSummary, mergedLastSuccessAt } from '../../lib/syncHealth'
 
-// 「还没跑过」）。有成功显示上次成功时间；没成功过显示
-// 上次运行；都没才还没跑过。
 // mergedSuccessAt: 合并后的最近成功时间——执行端进度
 // （Agent 任务的运行真相在 Agent）优先，桌面任务行兜底。
 // 卡片文案与增量同步按钮显隐共用这一口径（v0.72.72 修：
 // 按钮曾只看桌面 job.lastRunOk，Agent 上跑成功的任务桌面行
-// 不更新，按钮不出现）。
+// 不更新，按钮不出现）。派生本体在 lib/syncHealth（可测）。
 export function mergedSuccessAt(job: SyncJob, p?: JobProgress): string | undefined {
-  return p?.lastSuccessAt ?? job.lastSuccessAt ?? (p?.lastRunOk ? p.lastRunAt : job.lastRunOk ? job.lastRunAt : undefined)
+  return mergedLastSuccessAt(job, p)
 }
 
+// lastRunLabel（v0.73.69 批1）：按最近一次运行报——最近
+// 失败晚于最近成功时报「上次失败」，不被更早的成功藏起来；
+// 没跑过就明说还没跑过。
 export function lastRunLabel(job: SyncJob, p?: JobProgress): string {
-  const success = mergedSuccessAt(job, p)
-  if (success) return `上次成功 ${formatTime(success)}`
-  const last = p?.lastRunAt ?? job.lastRunAt
-  if (last) return `上次 ${formatTime(last)}${(p?.lastRunAt ? p.lastRunOk : job.lastRunOk) ? '成功' : '未成功'}`
+  const s = lastRunSummary(job, p)
+  if (s.kind === 'failed') return `上次失败 ${formatTime(s.at)}`
+  if (s.kind === 'success') return `上次成功 ${formatTime(s.at)}`
   return '还没跑过'
 }
 
-// lastRunTone: 上次运行胶囊的色调——成功绿、未成功红、没跑过中性。
+// lastRunTone: 上次运行胶囊的色调——成功绿、失败红、没跑过中性。
 export function lastRunTone(job: SyncJob, p?: JobProgress): MetaTone {
-  if (mergedSuccessAt(job, p)) return 'green'
-  if (p?.lastRunAt ?? job.lastRunAt) return 'red'
+  const s = lastRunSummary(job, p)
+  if (s.kind === 'success') return 'green'
+  if (s.kind === 'failed') return 'red'
   return undefined
 }
 

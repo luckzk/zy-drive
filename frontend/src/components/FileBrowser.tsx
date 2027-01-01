@@ -723,7 +723,10 @@ export default function FileBrowser({
   const [deleteClosing, requestDeleteClose, resetDeleteClose] = useClosing(() => setDeleteTargets(null))
   const [renameClosing, requestRenameClose, resetRenameClose] = useClosing(() => setRenameTarget(null))
 
-  const checkedRefs = () => [...checked]
+  // 批量目标只认当前目录列表里真实存在的节点（v0.73.69
+  // 批1 双保险）：勾选状态万一残留上一文件夹的 ref，也绝不
+  // 把它发给下载/复制/移动/删除。
+  const checkedRefs = () => [...checked].filter((r) => nodes.some((n) => nodeKey(n) === r))
 
   // refs 显式传入：右键菜单可能只作用于单行（不在已选集合
   // 里），只清掉实际操作过的那些，不动其余已选项。
@@ -960,6 +963,7 @@ export default function FileBrowser({
           if (single) void toggleFavorite(single)
         },
         remove: () => {
+          if (targets.length === 0) return
           resetDeleteClose()
           setDeleteTargets(targets)
         },
@@ -1467,6 +1471,7 @@ export default function FileBrowser({
     setSelected(null)
     setPendingSelectRef(null)
     setChecked(new Set())
+    setFilter('')
     setOverlayIdx(null)
     // v0.43.0: the new mount restores its own directory (below),
     // so the restore gate re-arms here.
@@ -1537,6 +1542,13 @@ export default function FileBrowser({
     if (navigateTarget.nonce === consumedTargetNonce.current) return
     consumedTargetNonce.current = navigateTarget.nonce
     const { dirRef, dirPath, dirName, selectRef } = navigateTarget
+    // 定位到别的目录同样是换文件夹：旧勾选/筛选不清会串到
+    // 目标目录（选中由 pendingSelect 在列表到达后重新落）。
+    setChecked(new Set())
+    setSelected(null)
+    setFilter('')
+    setOverlayIdx(null)
+    setCtxMenu(null)
     setCrumbs(buildCrumbs(mount.provider, dirRef, dirPath, dirName))
     setPendingSelectRef(selectRef ?? null)
     pendingSelectOpenRef.current = navigateTarget.openFile ?? false
@@ -1634,8 +1646,22 @@ export default function FileBrowser({
     }
   }, [mount.id, ref, loadQuiet, onToast])
 
+  // 换文件夹统一走 navigate（v0.73.69 批1）：勾选/选中/筛选
+  // 都是当前文件夹的状态，带到下一个文件夹会让批量栏报
+  // 「已选 N 个」却一个可见勾选都没有，删除弹「删除 0 个」，
+  // 下载/复制/移动把上一文件夹的文件发出去。导航即清：
+  // 勾选、选中（含 Inspector）、筛选、预览下标、右键菜单。
+  const navigate = (next: Crumb[]) => {
+    setChecked(new Set())
+    setSelected(null)
+    setFilter('')
+    setOverlayIdx(null)
+    setCtxMenu(null)
+    setCrumbs(next)
+  }
+
   const openDir = (n: Node) => {
-    setCrumbs([...crumbs, { name: n.name, ref: n.ref || n.path }])
+    navigate([...crumbs, { name: n.name, ref: n.ref || n.path }])
   }
 
   // ---- Drag-drop upload ----
@@ -1976,10 +2002,11 @@ export default function FileBrowser({
           mount={mount}
           mounts={mounts}
           crumbs={crumbs}
-          setCrumbs={setCrumbs}
+          setCrumbs={navigate}
           filter={filter}
           setFilter={setFilter}
           nodes={nodes}
+          visibleCount={visibleNodes.length}
           totalFileBytes={totalFileBytes}
           resetNewFolderClose={resetNewFolderClose}
           setNewFolderName={setNewFolderName}
@@ -2128,7 +2155,15 @@ export default function FileBrowser({
         ) : filter.trim() !== '' && visibleNodes.length === 0 ? (
           <div className="empty">
             <h2>没有匹配“{filter.trim()}”的文件</h2>
-            <p>换个关键词试试，或清空筛选。</p>
+            <p>换个关键词试试，或清空筛选看全部 {nodes.length} 项。</p>
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ width: 'fit-content' }}
+              onClick={() => setFilter('')}
+            >
+              清除筛选
+            </button>
           </div>
         ) : view === 'grid' ? (
           <FileGrid
@@ -2249,7 +2284,7 @@ export default function FileBrowser({
           newFolderBusy={newFolderBusy}
         />
       )}
-      {deleteTargets && (
+      {deleteTargets && deleteTargets.length > 0 && (
         <DeleteDialog
           deleteClosing={deleteClosing}
           requestDeleteClose={requestDeleteClose}

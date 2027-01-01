@@ -21,6 +21,11 @@ function formatUptime(secs: number): string {
   return `${Math.floor(secs / 86400)} 天 ${Math.floor((secs % 86400) / 3600)} 小时`
 }
 
+function clockLabel(ms: number | null): string {
+  if (!ms) return '时间未知'
+  return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false })
+}
+
 function compareVersion(a: string, b: string): number {
   const pa = a.split('.').map((x) => parseInt(x, 10) || 0)
   const pb = b.split('.').map((x) => parseInt(x, 10) || 0)
@@ -55,6 +60,8 @@ export default function AgentDashboardPage({
     jobs: JobResponse[]
     jobsError: string
     loaded: boolean
+    updatedAt: number | null
+    stale: boolean
   } | null>(null)
   // 结果与 busy 都按台标记：切台后别台的测速/检查/更新不能
   // 串到当前台呈现，异步完成也只作用于发起台。busy 用 id
@@ -72,17 +79,48 @@ export default function AgentDashboardPage({
   const [tab, setTab] = useState<'jobs' | 'speed' | 'update' | 'system'>('jobs')
   const selectedRef = useRef<string | null>(null)
   selectedRef.current = selectedId
+  // 状态新鲜度（批1）：cards 上次成功拉取时间；轮询失败后
+  // 旧状态必须标注时间、不装在线，失败 Toast 去重降频。
+  const [cardsUpdatedAt, setCardsUpdatedAt] = useState<number | null>(null)
+  const [cardsStale, setCardsStale] = useState(false)
+  const cardsErrorRef = useRef<{ message: string; at: number }>({ message: '', at: 0 })
+  // 更新/回滚确认（批1）：点前查运行中任务，有任务列名确认，
+  // 查不到明说未知——绝不冒充「没有任务在跑」直发。
+  const [pendingUpdate, setPendingUpdate] = useState<{
+    kind: 'manual' | 'github' | 'rollback'
+    forId: string
+    forName: string
+    runningNames: string[] | null // null = 查不到，状态未知
+    unknownReason?: string
+  } | null>(null)
+  const [updateChecking, setUpdateChecking] = useState(false)
 
   const loadCards = useCallback(async () => {
     try {
       const list = await api.agentDashboardCards()
       setCards(list)
-      if (!selectedRef.current && list.length > 0) {
+      setCardsUpdatedAt(Date.now())
+      setCardsStale(false)
+      cardsErrorRef.current = { message: '', at: 0 }
+      // 选中 Agent 被删后主区不空白（批1）：选下一个（优先
+      // 在线），一个不剩就回空状态引导。
+      if (list.length === 0) {
+        if (selectedRef.current) setSelectedId(null)
+      } else if (!selectedRef.current || !list.some((c) => c.agent!.id === selectedRef.current)) {
         const firstOnline = list.find((c) => c.online) ?? list[0]
         setSelectedId(firstOnline.agent!.id)
       }
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      // 15 秒轮询失败不刷屏：同一错误 60 秒内只报一次；
+      // 旧卡片保留但标旧（cardsStale），不装在线。
+      setCardsStale(true)
+      const message = friendlyError(e)
+      const now = Date.now()
+      const last = cardsErrorRef.current
+      if (last.message !== message || now - last.at >= 60_000) {
+        cardsErrorRef.current = { message, at: now }
+        onToast(`Agent 状态更新失败，先显示上次的状态：${message}`, 'error')
+      }
     } finally {
       setLoading(false)
     }
@@ -98,17 +136,21 @@ export default function AgentDashboardPage({
           ? { ...prev, ...patch }
           : prev && prev.forId !== id
             ? prev
-            : { forId: id, system: null, systemError: '', jobs: [], jobsError: '', loaded: false, ...patch },
+            : { forId: id, system: null, systemError: '', jobs: [], jobsError: '', loaded: false, updatedAt: null, stale: false, ...patch },
       )
+    // 轮询失败保留旧数据并标旧+时间（批1），不清空装没任务，
+    // 也不把旧数据装成实时；首次就失败才 system/jobs 为空。
+    let systemOk = false
     try {
-      merge({ system: await api.agentSystem(id), systemError: '' })
+      merge({ system: await api.agentSystem(id), systemError: '', updatedAt: Date.now(), stale: false })
+      systemOk = true
     } catch (e) {
-      merge({ system: null, systemError: friendlyError(e) })
+      merge({ systemError: friendlyError(e), stale: true })
     }
     try {
-      merge({ jobs: await api.agentJobs(id), jobsError: '', loaded: true })
+      merge({ jobs: await api.agentJobs(id), jobsError: '', loaded: true, updatedAt: Date.now(), stale: !systemOk })
     } catch (e) {
-      merge({ jobs: [], jobsError: friendlyError(e), loaded: true })
+      merge({ jobsError: friendlyError(e), loaded: true, stale: true })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -126,7 +168,7 @@ export default function AgentDashboardPage({
     setConfirmDeleteJob(null)
     // Clear the previous Agent's detail up front: the panel
     // shows loading for THIS machine, not the last one's data.
-    setDetail({ forId: selectedId, system: null, systemError: '', jobs: [], jobsError: '', loaded: false })
+    setDetail({ forId: selectedId, system: null, systemError: '', jobs: [], jobsError: '', loaded: false, updatedAt: null, stale: false })
     void loadDetail(selectedId)
     const t = setInterval(() => void loadDetail(selectedId), 10000)
     return () => clearInterval(t)
@@ -205,14 +247,50 @@ export default function AgentDashboardPage({
     }
   }
 
-  const doUpdate = async () => {
-    if (!selectedId || updateBusy) return
-    if (!updatePath.trim() || !updateVersion.trim()) {
+  // 更新/回滚前置检查（批1）：先查这台 Agent 的运行中任务
+  // ——有任务弹确认列任务名，查不到明说未知让用户决定，
+  // 无任务才直发。绝不在没查清时冒充无任务。
+  const requestUpdate = async (kind: 'manual' | 'github' | 'rollback') => {
+    if (!selectedId || updateBusy || updateChecking) return
+    if (kind === 'manual' && (!updatePath.trim() || !updateVersion.trim())) {
       onToast('先选新版 Agent 二进制文件，并填它的版本号', 'error')
       return
     }
     const forId = selectedId
     const forName = selected?.agent?.name ?? 'Agent'
+    setUpdateChecking(true)
+    try {
+      // 任务列表与系统计数双查：任一查不到、或计数与具名
+      // 运行任务对不上，都按未知/有任务确认，不直发。
+      const [rows, sys] = await Promise.all([api.agentJobs(forId), api.agentSystem(forId)])
+      const runningNames = rows.filter((r) => r.running).map((r) => r.job.name || '未命名同步任务')
+      if (runningNames.length === 0 && sys.runningCount === 0) {
+        void executeUpdate(kind, forId, forName)
+        return
+      }
+      if (runningNames.length === 0) {
+        setPendingUpdate({
+          kind, forId, forName, runningNames: null,
+          unknownReason: `系统报有 ${sys.runningCount} 个任务在跑，但任务列表里对不上具体任务`,
+        })
+        return
+      }
+      setPendingUpdate({ kind, forId, forName, runningNames })
+    } catch (e) {
+      setPendingUpdate({ kind, forId, forName, runningNames: null, unknownReason: friendlyError(e) })
+    } finally {
+      setUpdateChecking(false)
+    }
+  }
+
+  const executeUpdate = async (kind: 'manual' | 'github' | 'rollback', forId: string, forName: string) => {
+    if (kind === 'manual') return doUpdate(forId, forName)
+    if (kind === 'github') return updateFromGitHub(forId, forName)
+    return doRollback(forId, forName)
+  }
+
+  const doUpdate = async (forId: string, forName: string) => {
+    if (updateBusy) return
     markBusy(setUpdateBusyIds, forId, true)
     try {
       const resp = await api.agentUpdate(forId, updatePath.trim(), updateVersion.trim())
@@ -252,10 +330,8 @@ export default function AgentDashboardPage({
     }
   }
 
-  const updateFromGitHub = async () => {
-    if (!selectedId || updateBusy) return
-    const forId = selectedId
-    const forName = selected?.agent?.name ?? 'Agent'
+  const updateFromGitHub = async (forId: string, forName: string) => {
+    if (updateBusy) return
     markBusy(setUpdateBusyIds, forId, true)
     try {
       const resp = await api.agentUpdateFromGitHub(forId)
@@ -274,10 +350,8 @@ export default function AgentDashboardPage({
     }
   }
 
-  const doRollback = async () => {
-    if (!selectedId || updateBusy) return
-    const forId = selectedId
-    const forName = selected?.agent?.name ?? 'Agent'
+  const doRollback = async (forId: string, forName: string) => {
+    if (updateBusy) return
     markBusy(setUpdateBusyIds, forId, true)
     try {
       const resp = await api.agentRollback(forId)
@@ -306,6 +380,7 @@ export default function AgentDashboardPage({
       ? Math.min(100, Math.max(0, (system.memUsedBytes / system.memTotalBytes) * 100))
       : null
   const totalRunning = cards.reduce((n, c) => n + (c.jobsKnown ? c.runningCount : 0), 0)
+  const runningUnknown = cards.some((c) => !c.jobsKnown)
 
   return (
     <div className="agent-dash">
@@ -314,7 +389,10 @@ export default function AgentDashboardPage({
           <h1>Agent 管理</h1>
           <div className="agent-dash-head-sub">
             桌面版本 {FRONTEND_VERSION}
-            {cards.length > 0 && ` · ${cards.length} 台 Agent · ${totalRunning} 个任务运行中`}
+            {cards.length > 0 &&
+              ` · ${cards.length} 台 Agent · ${runningUnknown ? `至少 ${totalRunning} 个任务运行中（部分 Agent 状态未知）` : `${totalRunning} 个任务运行中`}`}
+            {cardsUpdatedAt && ` · 状态更新于 ${clockLabel(cardsUpdatedAt)}`}
+            {cardsStale && '（更新失败，显示的是旧状态）'}
           </div>
         </div>
         <span style={{ flex: 1 }} />
@@ -323,6 +401,11 @@ export default function AgentDashboardPage({
         </button>
       </div>
 
+      {cardsStale && cards.length > 0 && (
+        <div className="agent-dash-banner warn" role="status">
+          Agent 状态更新失败，下面是 {clockLabel(cardsUpdatedAt)} 的旧状态，不代表现在在线；网络恢复后会自动刷新。
+        </div>
+      )}
       {loading && cards.length === 0 && <p className="muted">正在探测 Agent…</p>}
       {!loading && cards.length === 0 && (
         <section className="settings-card">
@@ -355,10 +438,12 @@ export default function AgentDashboardPage({
                 {outdated && <span className="agent-dash-tag warn">可更新</span>}
               </div>
               <div className="agent-dash-item-addr">{card.agent!.address}</div>
-              {card.online ? (
+              {cardsStale ? (
+                <div className="agent-dash-item-meta bad">状态未知（旧状态）</div>
+              ) : card.online ? (
                 <div className="agent-dash-item-meta">
                   v{card.version || '未知'} · {card.latencyMs} ms
-                  {card.jobsKnown && ` · 运行中 ${card.runningCount}`}
+                  {card.jobsKnown ? ` · 运行中 ${card.runningCount}` : ' · 运行任务未知'}
                 </div>
               ) : (
                 <div className="agent-dash-item-meta bad">离线</div>
@@ -387,14 +472,20 @@ export default function AgentDashboardPage({
                     className={`agent-dash-status ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`}
                   >
                     <span className={`agent-dash-dot ${!selected.online ? 'off' : selected.error ? 'warn' : 'on'}`} />
-                    {!selected.online ? '离线' : selected.error ? '在线 · 有异常' : '在线'}
+                    {cardsStale
+                      ? `状态未知（${clockLabel(cardsUpdatedAt)} 的旧状态）`
+                      : !selected.online
+                        ? '离线'
+                        : selected.error
+                          ? '在线 · 有异常'
+                          : '在线'}
                   </span>
                   {selectedOutdated && <span className="agent-dash-tag warn">可更新</span>}
                 </div>
                 <div className="agent-dash-hero-addr">
                   {selected.agent!.address}
                   {system && ` · ${system.os}/${system.arch} · 已运行 ${formatUptime(system.uptimeSecs)}`}
-                  {selected.online && ` · v${selected.version || system?.agentVersion || '未知'} · ${selected.latencyMs} ms`}
+                  {selected.online && !cardsStale && ` · v${selected.version || system?.agentVersion || '未知'} · ${selected.latencyMs} ms`}
                 </div>
               </div>
               <span style={{ flex: 1 }} />
@@ -412,6 +503,11 @@ export default function AgentDashboardPage({
               <div className={`agent-dash-banner ${selected.online ? 'warn' : 'bad'}`}>{selected.error}</div>
             )}
             {selected.online && systemError && <div className="agent-dash-banner bad">{systemError}</div>}
+            {mine?.stale && mine.updatedAt && (
+              <div className="agent-dash-banner warn" role="status">
+                这台 Agent 的详情更新失败，下面是 {clockLabel(mine.updatedAt)} 的旧状态。
+              </div>
+            )}
             {selected.online && !system && !systemError && <p className="muted agent-dash-loading">正在读取系统信息…</p>}
           </section>
 
@@ -530,11 +626,11 @@ export default function AgentDashboardPage({
                 </div>
                 <div className="agent-dash-job-actions">
                   {jr.running ? (
-                    <button className="btn btn-sm" onClick={() => void jobAction(jr.job.id, 'stop', jr.job.name)}>
+                    <button className="btn btn-sm" disabled={!selected.online || cardsStale} title={!selected.online || cardsStale ? 'Agent 状态未知/离线，不能操作任务' : undefined} onClick={() => void jobAction(jr.job.id, 'stop', jr.job.name)}>
                       停止
                     </button>
                   ) : (
-                    <button className="btn btn-sm" onClick={() => void jobAction(jr.job.id, 'run', jr.job.name)}>
+                    <button className="btn btn-sm" disabled={!selected.online || cardsStale} title={!selected.online || cardsStale ? 'Agent 状态未知/离线，不能操作任务' : undefined} onClick={() => void jobAction(jr.job.id, 'run', jr.job.name)}>
                       立即运行
                     </button>
                   )}
@@ -549,7 +645,7 @@ export default function AgentDashboardPage({
                       </button>
                     </>
                   ) : (
-                    <button className="btn btn-sm agent-dash-delete" onClick={() => setConfirmDeleteJob(jr.job.id)}>
+                    <button className="btn btn-sm agent-dash-delete" disabled={!selected.online || cardsStale} title={!selected.online || cardsStale ? 'Agent 状态未知/离线，不能操作任务' : undefined} onClick={() => setConfirmDeleteJob(jr.job.id)}>
                       删除
                     </button>
                   )}
@@ -565,7 +661,7 @@ export default function AgentDashboardPage({
                   </p>
                   <button
                     className="btn-primary agent-dash-action-btn"
-                    disabled={!selected.online || speedBusy}
+                    disabled={!selected.online || cardsStale || speedBusy}
                     onClick={() => void runSpeedTest()}
                   >
                     {speedBusy ? '测速中…' : '开始测速'}
@@ -640,7 +736,7 @@ export default function AgentDashboardPage({
                     从 GitHub Release 下载对应架构的 Agent（SHA256 校验后切换），或手动上传二进制。Agent 校验架构与版本号后自动切换（有任务运行时会拒绝）。旧版保留，可回滚。
                   </p>
                   <div className="agent-dash-update-row">
-                    <button className="btn agent-dash-action-btn" disabled={!selected.online || ghBusy} onClick={() => void checkGitHub()}>
+                    <button className="btn agent-dash-action-btn" disabled={!selected.online || cardsStale || ghBusy} onClick={() => void checkGitHub()}>
                       {ghBusy ? '检查中…' : '检查 GitHub 最新版'}
                     </button>
                     {ghResult && (
@@ -650,8 +746,8 @@ export default function AgentDashboardPage({
                       </span>
                     )}
                     {ghResult?.hasUpdate && (
-                      <button className="btn-primary agent-dash-action-btn" disabled={!selected.online || updateBusy} onClick={() => void updateFromGitHub()}>
-                        {updateBusy ? '下载更新中…' : `从 GitHub 更新到 ${ghResult.latestVersion}`}
+                      <button className="btn-primary agent-dash-action-btn" disabled={!selected.online || cardsStale || updateBusy || updateChecking} onClick={() => void requestUpdate('github')}>
+                        {updateChecking ? '检查运行任务…' : updateBusy ? '下载更新中…' : `从 GitHub 更新到 ${ghResult.latestVersion}`}
                       </button>
                     )}
                   </div>
@@ -675,14 +771,14 @@ export default function AgentDashboardPage({
                     />
                     <button
                       className="btn-primary agent-dash-action-btn"
-                      disabled={!selected.online || updateBusy}
-                      onClick={() => void doUpdate()}
+                      disabled={!selected.online || cardsStale || updateBusy || updateChecking}
+                      onClick={() => void requestUpdate('manual')}
                     >
-                      {updateBusy ? '更新中…' : '上传并更新'}
+                      {updateChecking ? '检查运行任务…' : updateBusy ? '更新中…' : '上传并更新'}
                     </button>
                     {system?.rollbackVersion && (
-                      <button className="btn agent-dash-action-btn" disabled={!selected.online || updateBusy} onClick={() => void doRollback()}>
-                        回滚到 {system.rollbackVersion}
+                      <button className="btn agent-dash-action-btn" disabled={!selected.online || cardsStale || updateBusy || updateChecking} onClick={() => void requestUpdate('rollback')}>
+                        {updateChecking ? '检查运行任务…' : `回滚到 ${system.rollbackVersion}`}
                       </button>
                     )}
                   </div>
@@ -750,6 +846,54 @@ export default function AgentDashboardPage({
       )}
       </div>
       </div>
+      )}
+
+      {pendingUpdate && (
+        <div className="dialog-backdrop" onClick={() => setPendingUpdate(null)}>
+          <div
+            className="dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认更新 Agent"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h1 style={{ fontSize: 18 }}>
+              {pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}「{pendingUpdate.forName}」？
+            </h1>
+            {pendingUpdate.runningNames === null ? (
+              <p>
+                没能查到这台 Agent 现在有没有任务在跑（{pendingUpdate.unknownReason || '状态未知'}），
+                不能确认更新/回滚会不会打断同步。建议先恢复连接再更新；仍要继续的话，正在跑的任务可能被打断。
+              </p>
+            ) : (
+              <>
+                <p>这台 Agent 上有 {pendingUpdate.runningNames.length} 个任务正在运行，更新/回滚会打断它们：</p>
+                <ul>
+                  {pendingUpdate.runningNames.map((name, i) => (
+                    <li key={`${i}-${name}`}>{name}</li>
+                  ))}
+                </ul>
+                <p>建议等任务跑完再更新。仍要继续吗？</p>
+              </>
+            )}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={() => setPendingUpdate(null)}>
+                先不更新
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => {
+                  const pending = pendingUpdate
+                  setPendingUpdate(null)
+                  void executeUpdate(pending.kind, pending.forId, pending.forName)
+                }}
+              >
+                {pendingUpdate.kind === 'rollback' ? '仍要回滚' : '仍要更新'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

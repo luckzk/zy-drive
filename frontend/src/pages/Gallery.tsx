@@ -132,6 +132,14 @@ export default function GalleryPage({
   // must not silently swap the photo on screen.
   const [overlayKey, setOverlayKey] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
+  // 切筛选/切视频开关时旧流还在屏上（批1）：streamSwitching
+  // 期间旧照片只看不操作（不可勾选/右键/删除/打开），并有
+  // 明确加载指示，新流到达才解除。
+  const [streamSwitching, setStreamSwitching] = useState(false)
+  const streamSwitchingRef = useRef(false)
+  useEffect(() => { streamSwitchingRef.current = streamSwitching }, [streamSwitching])
+  const [rescanAllBusy, setRescanAllBusy] = useState(false)
+  const [rescanBusyIds, setRescanBusyIds] = useState<ReadonlySet<string>>(new Set())
   // Bumped when placeholders should retry: scan finished,
   // network back (online), window refocused (re-authorized
   // elsewhere). Only retryable placeholders react.
@@ -445,6 +453,8 @@ export default function GalleryPage({
   }, [loadItems, onToast, refreshCore])
 
   const reload = useCallback(async () => {
+    const forFilter = filterRef.current
+    if (itemsRef.current.length > 0) setStreamSwitching(true)
     setError(null)
     try {
       const videos = showVideosRef.current ?? (await api.getSettings().then((st) => st.galleryShowVideos ?? true).catch(() => true))
@@ -459,6 +469,7 @@ export default function GalleryPage({
       else onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
     } finally {
       setLoading(false)
+      if (filterRef.current === forFilter) setStreamSwitching(false)
     }
   }, [loadItems, loadSources, onToast])
 
@@ -639,6 +650,7 @@ export default function GalleryPage({
 
   const openItem = useCallback(
     (it: GalleryItem) => {
+      if (streamSwitchingRef.current) return
       if (it.kind === 'video') {
         void openVideo(it)
         return
@@ -690,12 +702,21 @@ export default function GalleryPage({
   }
 
   const rescanSource = async (source: GallerySource) => {
+    if (source.scanning || rescanBusyIds.has(source.id)) return
+    setRescanBusyIds((prev) => new Set(prev).add(source.id))
     try {
       await api.rescanGallerySource(source.id)
+      // keyed loading Toast：扫描完成/失败事件同 key 收尾。
       onToast(`正在重新扫描「${sourceLabel(source)}」…`, 'loading', undefined, `gallery:gallery:${source.id}`)
       await loadSources()
     } catch (e) {
       onToast(`「${sourceLabel(source)}」没能开始扫描：${friendlyError(e)}`, 'error')
+    } finally {
+      setRescanBusyIds((prev) => {
+        const next = new Set(prev)
+        next.delete(source.id)
+        return next
+      })
     }
   }
 
@@ -703,6 +724,7 @@ export default function GalleryPage({
     if (showVideosPending) return
     const prev = showVideosRef.current ?? true
     setShowVideosPending(true)
+    if (itemsRef.current.length > 0) setStreamSwitching(true)
     setShowVideos(next)
     showVideosRef.current = next
     if (!next) {
@@ -721,26 +743,39 @@ export default function GalleryPage({
       onToast(`「展示视频」开关没保存上，已恢复：${friendlyError(e)}`, 'error')
       setShowVideosPending(false)
       await refreshItemsInPlace(filterRef.current, prev).catch(() => {})
+      setStreamSwitching(false)
       return
     }
     setShowVideosPending(false)
     await refreshItemsInPlace(filterRef.current, next).catch((e) => {
       onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
     })
+    setStreamSwitching(false)
   }
 
   const rescanAll = async () => {
+    if (rescanAllBusy) return
     const enabled = (sources ?? []).filter((s) => s.enabled)
     if (enabled.length === 0) {
       onToast('还没有显示中的来源，先添加来源或打开来源开关。')
       return
     }
+    if (enabled.every((s) => s.scanning)) {
+      onToast('全部来源都正在扫描，等这一轮扫完就好。')
+      return
+    }
+    setRescanAllBusy(true)
     try {
       await api.rescanGallerySource('')
-      onToast('正在重新扫描全部来源…', 'loading')
+      // 不用无 key 的 loading Toast（批1）：它永远等不到收尾
+      // 事件会一直转圈。已开始用 ok Toast 报，逐来源进度由
+      // 后端 keyed loading Toast 承载、完成时同 key 收尾。
+      onToast('已开始重新扫描全部来源，进度见右上角。')
       await loadSources()
     } catch (e) {
       onToast(friendlyError(e), 'error')
+    } finally {
+      setRescanAllBusy(false)
     }
   }
 
@@ -917,6 +952,10 @@ export default function GalleryPage({
 
   const confirmDelete = async () => {
     if (!deleteTargets || busy) return
+    if (streamSwitching) {
+      onToast('筛选还在切换，等新照片加载完再删除。')
+      return
+    }
     const targets = dedupeTargets(deleteTargets)
     if (targets.length === 0) {
       setDeleteTargets(null)
@@ -1109,6 +1148,7 @@ export default function GalleryPage({
 
   const handleContextMenu = (it: GalleryItem, e: React.MouseEvent) => {
     e.preventDefault()
+    if (streamSwitching) return // 旧流照片加载中不可操作（批1）
     const targets = checked.has(itemKey(it))
       ? items.filter((x) => checked.has(itemKey(x)))
       : [it]
@@ -1203,6 +1243,7 @@ export default function GalleryPage({
   }
 
   const toggleChecked = (it: GalleryItem) => {
+    if (streamSwitching) return
     setChecked((prev) => {
       const next = new Set(prev)
       const key = itemKey(it)
@@ -1314,8 +1355,12 @@ export default function GalleryPage({
               选网盘或网盘里的文件夹进来，在这里统一开关、移除、重新扫描
             </span>
             <span style={{ flex: 1 }} />
-            <button className="gallery-ghost-btn" onClick={() => void rescanAll()}>
-              <IconRefresh size={15} /> 重新扫描
+            <button
+              className="gallery-ghost-btn"
+              disabled={rescanAllBusy || ((sources ?? []).some((s) => s.enabled) && (sources ?? []).filter((s) => s.enabled).every((s) => s.scanning))}
+              onClick={() => void rescanAll()}
+            >
+              <IconRefresh size={15} /> {rescanAllBusy ? '正在开始扫描…' : '重新扫描'}
             </button>
           </div>
           <div className="gallery-sources">
@@ -1362,7 +1407,7 @@ export default function GalleryPage({
                   <span style={{ flex: 1 }} />
                   <button
                     className="gallery-source-rescan"
-                    disabled={source.scanning}
+                    disabled={source.scanning || rescanBusyIds.has(source.id)}
                     title="重新扫描这个来源"
                     onClick={() => void rescanSource(source)}
                   >
@@ -1414,7 +1459,13 @@ export default function GalleryPage({
         </div>
       )}
 
-      {selectedItems.length > 0 && (
+      {streamSwitching && (
+        <div className="gallery-selection-bar" role="status" aria-busy="true">
+          <span className="toast-spinner" aria-hidden="true" />
+          <span>正在切换筛选…下面还是上一个筛选的照片，加载完才能操作。</span>
+        </div>
+      )}
+      {selectedItems.length > 0 && !streamSwitching && (
         <div className="gallery-selection-bar">
           <span>已选 {selectedItems.length} 个</span>
           <button
@@ -1484,7 +1535,7 @@ export default function GalleryPage({
           <p>来源扫描完成后，照片和视频会出现在这里；刚添加的来源可能还在扫描，看右上角进度。</p>
         </div>
       ) : (
-        <>
+        <div aria-busy={streamSwitching || undefined} style={streamSwitching ? { opacity: 0.55, pointerEvents: 'none' } : undefined}>
           {groups.map((group) => (
             <section key={group.label} className="gallery-month-group">
               <h2 className="gallery-month">
@@ -1516,7 +1567,7 @@ export default function GalleryPage({
             <div style={{ textAlign: 'center', margin: '16px 0' }}>
               <button
                 className="btn"
-                disabled={loadingMore}
+                disabled={loadingMore || streamSwitching}
                 onClick={() => void loadMore()}
               >
                 {loadingMore
@@ -1525,7 +1576,7 @@ export default function GalleryPage({
               </button>
             </div>
           )}
-        </>
+        </div>
       )}
 
 

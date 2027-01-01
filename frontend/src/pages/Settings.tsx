@@ -61,6 +61,7 @@ export default function SettingsPage({
   onThemeChange,
   onLanguageChange,
   onReauth,
+  reauthActiveMountId = null,
   onAddMount,
   onMountsChanged,
   onAgentsChanged,
@@ -84,6 +85,9 @@ export default function SettingsPage({
   onThemeChange: (theme: string) => void
   onLanguageChange: (lang: Lang) => void
   onReauth: (m: Mount) => void
+  // App 重授权弹窗当前开着的盘（批1）：弹窗取消/完成关掉后
+  // 为 null，行内「正在更新凭证」假状态随之清除。
+  reauthActiveMountId?: string | null
   onAddMount: () => void
   onMountsChanged: () => void
   // v0.37.0 Bug 1：设置页里增删/设默认/测试 Agent 后，App 的
@@ -172,6 +176,11 @@ export default function SettingsPage({
   const [mountsError, setMountsError] = useState<string | null>(null)
   const [deletingMountId, setDeletingMountId] = useState<string | null>(null)
   const [reauthTarget, setReauthTarget] = useState<Mount | null>(null)
+  // 重授权弹窗关了（取消或完成）就清行内状态：本地 target
+  // 只在弹窗真开着时成立，不留「正在更新凭证」假状态。
+  useEffect(() => {
+    if (reauthTarget && reauthActiveMountId !== reauthTarget.id) setReauthTarget(null)
+  }, [reauthActiveMountId, reauthTarget])
   // ---- S3 改桶 / 前缀（只改非敏感配置，不碰凭证） ----
   const [editingRoot, setEditingRoot] = useState<Mount | null>(null)
   const [rootBucket, setRootBucket] = useState('')

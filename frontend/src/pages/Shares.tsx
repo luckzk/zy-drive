@@ -302,7 +302,7 @@ export default function SharesPage({
           <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>撤销分享？</h1>
             <p style={{ margin: '0 0 8px' }}>
-              撤销后，“{confirmTarget.name}”的这个分享链接就打不开了，别人手里的链接也会失效。
+              撤销后，「{selected?.displayName ?? '这个网盘'}」里“{confirmTarget.name}”的这个分享链接就打不开了，别人手里的链接也会失效。
             </p>
             <p className="muted" style={{ margin: '0 0 12px' }}>文件本身不受影响，只删链接。</p>
             <div className="dialog-actions">

@@ -222,7 +222,11 @@ export function SyncJobEditor({
   const [plan, setPlan] = useState<Plan | null>(null)
   const [planLoading, setPlanLoading] = useState(false)
   const [planError, setPlanError] = useState<string | null>(null)
-  const [confirmDeletes, setConfirmDeletes] = useState(false)
+  // 删除确认绑定计划指纹（v0.73.69 批1）：勾选只对当时那份
+  // 计划（源/目标/方向/比较/规则/删除开关 + 待删清单）有效；
+  // 改源/目标触发新预览后指纹变了，勾选自动失效，必须对新
+  // 清单重新确认，绝不跨计划沿用。
+  const [confirmDeletesFor, setConfirmDeletesFor] = useState<string | null>(null)
   // Default-rules notes are folded by default: nine lines of
   // commentary used to sit open under the filter textarea.
   const [showDefaultRules, setShowDefaultRules] = useState(false)
@@ -559,6 +563,13 @@ export function SyncJobEditor({
 
   const counts = plan ? planCounts(plan) : null
   const deletes = plan?.items.filter((it) => it.action === 'delete') ?? []
+  // 当前计划指纹：计划本身的指纹（planMeta.key）+ 待删清单；
+  // 预览加载中/计划与当前编辑值对不上时指纹为空，确认不成立。
+  const planFingerprint =
+    plan && planMeta && !planLoading && planMeta.key === planKeyOf(buildJob())
+      ? `${planMeta.key}\n${deletes.map((d) => d.path).join('\n')}`
+      : null
+  const confirmDeletes = planFingerprint !== null && confirmDeletesFor === planFingerprint
   const srcName = src.label || jobSideDisplay(mounts, src.mountId, src.ref).name || '左侧'
   const dstName = dst.label || jobSideDisplay(mounts, dst.mountId, dst.ref).name || '右侧'
 
@@ -1113,7 +1124,7 @@ export function SyncJobEditor({
               )}
               {deletes.length > 0 && (
                 <label className="radio-row" style={{ marginTop: 8 }}>
-                  <input type="checkbox" checked={confirmDeletes} onChange={(e) => setConfirmDeletes(e.target.checked)} />
+                  <input type="checkbox" checked={confirmDeletes} disabled={planFingerprint === null} onChange={(e) => setConfirmDeletesFor(e.target.checked ? planFingerprint : null)} />
                   <span>
                     我确认删除上面列出的 {deletes.length} 个文件（镜像/双向同步才会删文件，复制不会）。
                   </span>

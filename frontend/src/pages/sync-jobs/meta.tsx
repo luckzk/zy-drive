@@ -26,8 +26,8 @@ export function MetaPills({ items, className }: { items: MetaItem[]; className?:
 // running，旧状态不冒充）——两者同名混淆正是本次改名的起因，
 // 胶囊里也分开报、都用黄。
 export function jobMetaItems(job: SyncJob, p?: JobProgress): MetaItem[] {
+  // 「已停用」只在健康徽标报一次（批1 去双报），meta 不再重复。
   return [
-    ...(job.enabled === false ? [{ text: '已停用', tone: 'amber' as MetaTone }] : []),
     ...(p?.paused && p.running ? [{ text: '已暂停', tone: 'amber' as MetaTone }] : []),
     job.continuous
       ? { text: '持续同步', tone: 'cyan' as MetaTone }
