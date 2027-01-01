@@ -105,10 +105,13 @@ function MountFPIcon({ mount, fp, staleNote }: { mount: Mount; fp?: FPDomainStat
     // v0.73.66：可聚焦，键盘/悬停都能读到状态说明；悬停操作
     // 浮层已避开图标位（tokens.css right 偏移）。
     <span className={`mount-fp-icon ${cls}`} title={title} role="img" aria-label={title} tabIndex={0} onClick={(e) => e.stopPropagation()}>
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <rect className="fp-body" x="3" y="7" width="18" height="10" rx="2.5" />
-        <circle className="fp-dot" cx="7.5" cy="12" r="1.1" fill="currentColor" stroke="none" />
-        <path d="M12 12h6" />
+      {/* v0.73.67：外置硬盘形态（盘体+分隔槽+指示灯），已挂载
+          是绿描边+浅绿填充+实心灯，不再是看不出含义的小绿块。 */}
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect className="fp-body" x="2.5" y="6.5" width="19" height="11" rx="2.5" />
+        <path className="fp-slot" d="M2.5 13.5h19" />
+        <circle className="fp-dot" cx="18" cy="15.8" r="1.15" fill="currentColor" stroke="none" />
+        <path d="M6 15.8h6" />
       </svg>
       {fp?.state === 'on_readonly' && (
         <span className="mount-fp-lock" aria-hidden="true">
@@ -126,10 +129,31 @@ function MountFPIcon({ mount, fp, staleNote }: { mount: Mount; fp?: FPDomainStat
 // 视觉与截断走 tokens.css；这里只给包裹层 title）。
 function quotaTitle(q: MountQuota | undefined): string | undefined {
   if (!q) return undefined
-  if (q.error) return q.error
+  if (q.error) return `容量暂不可用：${q.error}`
   if (q.unlimited) return '不限量'
   if (q.total > 0) return `已用 ${formatQuotaSize(q.used)} / ${formatQuotaSize(q.total)}${q.isLocalDisk ? '（本机磁盘）' : ''}`
   return `已用 ${formatQuotaSize(q.used)}`
+}
+
+// MountQuotaCell — 侧栏第二行容量格（v0.73.67）：查到数字照
+// 常 QuotaBar；查不到（quota.error）只显短标签「—」，原因在
+// 悬停 title 里——「容量暂不可用」整句不再占满第二行（半数
+// 盘同时失败时整栏都是这句话）。设置 → 网盘仍显全文原因。
+function MountQuotaCell({ quota }: { quota: MountQuota | undefined }) {
+  if (!quota) return <span className="quota-placeholder" aria-hidden />
+  if (quota.error) {
+    const reason = `容量暂不可用：${quota.error}`
+    return (
+      <span className="mount-quota mount-quota-unavailable" title={reason} aria-label={reason}>
+        —
+      </span>
+    )
+  }
+  return (
+    <span className="mount-quota" title={quotaTitle(quota)}>
+      <QuotaBar quota={quota} compact />
+    </span>
+  )
 }
 
 export default function Sidebar({
@@ -148,7 +172,6 @@ export default function Sidebar({
   // while mountsLoading is true and no mountFilter is set.
   mountSummaries,
   pendingMountIds,
-  staleNote,
   agentStatus,
   onGroupsChanged,
   onAddMount,
@@ -188,12 +211,12 @@ export default function Sidebar({
   onSelectMount: (m: Mount) => void
   mountSummaries?: MountSummary[] | null
   // 首屏缓存：还没被本次刷新确认的盘 id。卡片照常渲染（名
-  // 称/图标/配额都在），只在 meta 行加轻量「更新中」标记，
-  // 不整卡骨架；确认后标记消失，变化原地发生。
+  // 称/图标/配额都在），不整卡骨架；更新状态只在底部状态栏
+  // 一处显示（v0.73.67 去重），卡片标题仍标注正在更新。
   pendingMountIds?: string[]
-  // 缓存过期标注（「正在更新… 上次更新 09:41」/刷新失败），
-  // 一行弱提示，不占卡片位置。null = 不显示。
-  staleNote?: string | null
+  // v0.73.67：「正在更新…上次更新」侧栏一行已去掉（与顶栏、
+  // 状态栏三处重复），只留底部状态栏一处带上次更新时间；
+  // 刷新失败警告也在状态栏整句可见。侧栏不再占这一行高。
   agentStatus: AgentStatus | null
   onGroupsChanged: () => void
   onAddMount: () => void
@@ -1013,11 +1036,6 @@ export default function Sidebar({
         )}
       </div>
       <div ref={scrollRef} className="sidebar-scroll">
-      {staleNote && (
-        <p className="muted sidebar-stale-note" style={{ fontSize: 12, margin: '2px 4px 6px' }} role="status">
-          {staleNote}
-        </p>
-      )}
       {error && <div className="error-box">{error}</div>}
       {loading && mounts.length === 0 && !(mountSummaries && mountSummaries.length > 0) ? (
         <div style={{ display: 'grid', gap: 8, padding: '4px 0' }}>
@@ -1189,7 +1207,7 @@ export default function Sidebar({
               rows.map((row, mi) => {
               // 还没建完的盘也渲染真实卡片：摘要（SQLite 直
               // 读）带名称/厂商/工作区，配额用首屏缓存的数
-              // 字，只加一个「加载中」小标记——不再是空白骨
+              // 字——不再是空白骨
               // 架。建完后同一位置换成真实卡片，高度一致不
               // 跳动。加载失败的盘在 mounts 里（带错误状态），
               // 走下面真实卡片的失败行。
@@ -1207,13 +1225,8 @@ export default function Sidebar({
                           <span className="mount-vendor">{providerLabel(s.provider)}</span>
                           {s.workspaceLabel ? <><span className="mount-sep"> · </span><span className="mount-workspace">{s.workspaceLabel}</span></> : null}
                         </span>
-                        {quotas?.[s.id] ? (
-                          <span className="mount-quota" title={quotaTitle(quotas[s.id])}><QuotaBar quota={quotas[s.id]} compact /></span>
-                        ) : (
-                          <span className="quota-placeholder" aria-hidden />
-                        )}
+                        <MountQuotaCell quota={quotas?.[s.id]} />
                         {!s.verified && <span className="badge badge-amber">未验证</span>}
-                        <span className="mount-updating">加载中</span>
                       </div>
                     </div>
                   </div>
@@ -1230,7 +1243,7 @@ export default function Sidebar({
                 <div key={m.id}>
                   <div
                     data-mount-id={m.id}
-                    className={`mount-card stagger-item${m.id === activeMountId ? ' active' : ''}${pressMountId === m.id ? ' pressing' : ''}`}
+                    className={`mount-card stagger-item${m.id === activeMountId ? ' active' : ''}${pressMountId === m.id ? ' pressing' : ''}${isPending ? ' pending' : ''}`}
                     style={staggerStyle(mi)}
                     title={
                       isPending
@@ -1273,7 +1286,6 @@ export default function Sidebar({
                             <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`} title={st}>{shortStatusLabel(st)}</span>
                           )}
                           {!m.verified && <span className="badge badge-amber">未验证</span>}
-                          {isPending && <span className="mount-updating">更新中</span>}
                         </div>
                       ) : (
                         <div className="mount-line2">
@@ -1281,16 +1293,11 @@ export default function Sidebar({
                             <span className="mount-vendor">{providerLabel(m.provider)}</span>
                             {m.workspaceLabel ? <><span className="mount-sep"> · </span><span className="mount-workspace">{m.workspaceLabel}</span></> : null}
                           </span>
-                          {quotas?.[m.id] ? (
-                            <span className="mount-quota" title={quotaTitle(quotas[m.id])}><QuotaBar quota={quotas[m.id]} compact /></span>
-                          ) : (
-                            <span className="quota-placeholder" aria-hidden />
-                          )}
+                          <MountQuotaCell quota={quotas?.[m.id]} />
                           {st && m.verified && (
                             <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`} title={st}>{shortStatusLabel(st)}</span>
                           )}
                           {!m.verified && <span className="badge badge-amber">未验证</span>}
-                          {isPending && <span className="mount-updating">更新中</span>}
                         </div>
                       )}
                     </div>

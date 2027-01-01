@@ -45,6 +45,7 @@ import {
   type FirstScreenCache,
 } from './lib/firstScreenCache'
 import { decideMountSelection } from './lib/mountRestore'
+import { QUOTA_RETRY_DELAY_MS, shouldRetryQuotas } from './lib/quotaRetry'
 import { parseMenuAction } from './lib/menuAction'
 import {
   successHoldMs,
@@ -230,6 +231,24 @@ export default function App() {
   // 更新成功首开模态弹窗（2026-12-30 用户反馈小字太小）：
   // 非空即显示，关闭时按版本号记已读，同一版本不再弹。
   const [updateSuccess, setUpdateSuccess] = useState<DesktopUpdateResultLike | null>(null)
+  // 全屏状态（v0.73.67）：全屏无红绿灯，品牌行 84px 预留要
+  // 收掉，顶栏高度不变。初值来自壳 bridge（__zyShell），
+  // 进出全屏壳发 zydrive:fullscreen 事件。
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    () => (globalThis as { __zyShell?: { fullscreen?: boolean } }).__zyShell?.fullscreen === true,
+  )
+  useEffect(() => {
+    let off: (() => void) | undefined
+    try {
+      off = shellEvent<unknown>('zydrive:fullscreen').on((payload) => {
+        const fs = (payload as { fullscreen?: unknown } | null)?.fullscreen
+        if (typeof fs === 'boolean') setIsFullscreen(fs)
+      })
+    } catch {
+      // 不在桌面窗口里（开发壳 / 纯浏览器）：没有这个事件源。
+    }
+    return () => off?.()
+  }, [])
   // v0.54.0: second arg picks the tone — ok (default, 5s) or error
   // (red left edge + icon, never auto-dismisses). Every onToast
   // prop in the tree takes the same (message, tone?) signature, so
@@ -792,9 +811,22 @@ export default function App() {
     }
   }, [])
 
+  // 容量短重试（v0.73.67）：启动时探活撞上账号锁忙/代理未
+  // 就绪会整批失败（要走网络的盘全显暂不可用），暂时性失败
+  // 30 秒后自动再探，最多两次；授权/权限/不明原因不重试
+  // （判定见 lib/quotaRetry），5 分钟定时刷新照常。
+  const quotaRetryAttemptsRef = useRef(0)
+  const quotaRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const loadQuotas = useCallback(async () => {
     try {
       const qs = await api.mountQuotas()
+      if (shouldRetryQuotas(qs, quotaRetryAttemptsRef.current)) {
+        quotaRetryAttemptsRef.current += 1
+        if (quotaRetryTimerRef.current) clearTimeout(quotaRetryTimerRef.current)
+        quotaRetryTimerRef.current = setTimeout(() => void loadQuotasRef.current(), QUOTA_RETRY_DELAY_MS)
+      } else if (!qs.some((q) => q.error)) {
+        quotaRetryAttemptsRef.current = 0
+      }
       // Merge, never replace: one fetch only covers the mounts
       // loaded so far. A mount whose probe failed this round
       // keeps its cached numbers instead of flashing to
@@ -818,6 +850,8 @@ export default function App() {
       // on the cards until the next refresh.
     }
   }, [loadMounts])
+  const loadQuotasRef = useRef(loadQuotas)
+  loadQuotasRef.current = loadQuotas
 
   // v0.40.0: saved-mount summaries for the sidebar loading
   // skeletons (see the state above). One SQLite read, no
@@ -1402,7 +1436,7 @@ export default function App() {
   }, [navigate, openSettingsTab, openReauth, pushToast, postShellMessage])
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${isFullscreen ? ' is-fullscreen' : ''}`}>
       <div className="app-body">
         <Sidebar
           page={page}
@@ -1411,13 +1445,6 @@ export default function App() {
           mountsLoading={mountsLoading}
           mountSummaries={mountSummaries}
           pendingMountIds={pendingMountIds}
-          staleNote={
-            refreshFailed
-              ? `刷新失败，先显示${staleLabel(cacheSavedAt) || '上次的网盘列表'}`
-              : pendingMountIds.length > 0 && cacheSavedAt > 0
-                ? `正在更新… ${staleLabel(cacheSavedAt)}`
-                : null
-          }
           onNavigate={navigate}
           mounts={mounts}
           quotas={quotas}
@@ -1643,13 +1670,39 @@ export default function App() {
       </div>
 
       {/* v0.73.62 底部状态栏（Sonar 式）：只显示 App 真实状态——
-          网盘数（加载中标更新中）、进行中传输、同步任务数、Agent
-          在线（取不到不显示，绝不编数字、不假装正常）。 */}
+          网盘数、进行中传输、同步任务数、Agent 在线（取不到不
+          显示，绝不编数字、不假装正常）。
+          v0.73.67「正在更新」去重：顶栏小字、侧栏一行、状态栏
+          三处只留状态栏这一处（带上次更新时间）；顶栏只留项数
+          统计，侧栏那行去掉不占高。刷新失败是警告语义，不随
+          去重丢掉：状态栏整句可见 + title 全文。 */}
       <footer className="status-bar" aria-label="状态栏">
-        <span className="sb-item">
-          <span className={`sb-dot ${mountsLoading ? 'sb-dot-warn' : mounts.length > 0 ? 'sb-dot-on' : 'sb-dot-off'}`} aria-hidden />
-          {mountsLoading ? '网盘更新中…' : `${mounts.length} 个网盘`}
-        </span>
+        {refreshFailed ? (
+          <span
+            className="sb-item sb-warn"
+            role="status"
+            title={`网盘列表刷新失败，先显示${staleLabel(cacheSavedAt) || '上次的网盘列表'}，网络恢复后会自动刷新`}
+          >
+            <span className="sb-dot sb-dot-warn" aria-hidden />
+            <span className="sb-warn-text">
+              刷新失败，先显示{staleLabel(cacheSavedAt) || '上次的网盘列表'}
+            </span>
+          </span>
+        ) : mountsLoading || pendingMountIds.length > 0 ? (
+          <span
+            className="sb-item"
+            role="status"
+            title={cacheSavedAt > 0 ? `网盘更新中… ${staleLabel(cacheSavedAt)}` : '网盘更新中…'}
+          >
+            <span className="sb-dot sb-dot-warn" aria-hidden />
+            网盘更新中…{cacheSavedAt > 0 ? ` ${staleLabel(cacheSavedAt)}` : ''}
+          </span>
+        ) : (
+          <span className="sb-item">
+            <span className={`sb-dot ${mounts.length > 0 ? 'sb-dot-on' : 'sb-dot-off'}`} aria-hidden />
+            {mounts.length} 个网盘
+          </span>
+        )}
         {transfers.filter((t) => t.status === 'running' || t.status === 'queued').length > 0 && (
           <span className="sb-item sb-pill meta-pill-purple">
             传输中 {transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}

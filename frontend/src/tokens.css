@@ -3993,3 +3993,159 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
     height: 32px;
   }
 }
+
+/* ===== v0.73.67 收尾七处（用户真机截图）=====
+   1 更新中三处去重只留状态栏 2 悬停浮层不盖盘名+挂载图标
+   可认 3 容量查不到短标签 4 文件表名称列封顶 5 侧栏分界线。
+   彩色 pill 与动效保留；深浅两套同口径。 */
+
+/* ---- 5 侧栏分界线：主体色同色靠 border 分层 ---- */
+.sidebar { border-right: 1px solid var(--border-strong); }
+/* 导航区 ↔ 网盘区：整宽发丝线（负 margin 抵侧栏 padding，
+   文字位置不变）。 */
+.drives-head {
+  margin: 6px -8px 0;
+  padding: 8px 16px 4px;
+  border-top: 1px solid var(--border);
+}
+/* 网盘区 ↔ 底部 Agent/设置区。 */
+.agent-line {
+  margin: 4px -8px 0;
+  padding: 0 16px;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+/* 网盘行之间发丝分割（Sonar 克制密度，不做卡片边框）：
+   只在相邻两行之间，首行与分组头之间不加。 */
+.sidebar-scroll [data-group] > div + div > .mount-card::before,
+.sidebar-scroll [data-group] > .mount-card + .mount-card::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: -2px;
+  height: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+/* 分组行与盘行层级分清：组间留白、组名更实。 */
+.sidebar-scroll [data-group] + [data-group] .group-row { margin-top: 10px; }
+.group-row .group-name { color: var(--ink); letter-spacing: 0.02em; }
+@media (max-width: 1100px) {
+  .sidebar-scroll [data-group] > div + div > .mount-card::before,
+  .sidebar-scroll [data-group] > .mount-card + .mount-card::before { display: none; }
+}
+
+/* ---- 2 悬停浮层避开盘名：盘名让位截断（title 看全），
+   挂载图标留在右端不被盖。pending 卡没有浮层，不让位。 ---- */
+.mount-line1 .mount-name {
+  max-width: 100%;
+  transition: max-width 220ms var(--ease);
+}
+.mount-card:not(.pending):hover .mount-line1 .mount-name,
+.mount-card:not(.pending):focus-within .mount-line1 .mount-name {
+  max-width: calc(100% - 100px);
+}
+@media (hover: none) {
+  .mount-card:not(.pending) .mount-line1 .mount-name { max-width: calc(100% - 100px); }
+}
+.mount-card .mount-side-actions { right: 34px; top: 5px; }
+
+/* 挂载图标可认：硬盘形态 + 状态色底衬，已挂载不再是小绿块 */
+.mount-fp-icon { width: 22px; height: 22px; border-radius: 6px; }
+.mount-fp-icon.is-on {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+}
+.mount-fp-icon.is-on .fp-body { fill: color-mix(in srgb, var(--success) 16%, transparent); }
+.mount-fp-icon.is-on .fp-dot { fill: var(--success); }
+.mount-fp-icon.is-warn { background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.mount-fp-icon.is-error { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.mount-fp-icon.is-busy,
+.mount-fp-icon.is-unknown { background: color-mix(in srgb, var(--ink-muted) 10%, transparent); }
+.mount-fp-lock { right: -4px; bottom: -4px; }
+
+/* ---- 3 容量查不到：短标签「—」+ 悬停原因，不占满第二行 ---- */
+.mount-line2 .mount-quota-unavailable {
+  flex: none;
+  color: var(--ink-muted);
+  font-size: 11px;
+  padding: 0 2px;
+  cursor: help;
+}
+
+/* ---- 1 更新中只留状态栏；顶栏只剩警告 pill ---- */
+.toolbar-warning {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--pill-amber-bg);
+  color: var(--pill-amber-ink);
+  white-space: nowrap;
+  cursor: help;
+}
+.toolbar-warning::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.status-bar .sb-warn { flex: 0 1 auto; min-width: 0; color: var(--pill-amber-ink); }
+.status-bar .sb-warn-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- 4 文件表列宽：名称封顶、类型/大小/时间靠左收拢 ---- */
+.file-table .col-name { width: clamp(200px, 44%, 560px); }
+.file-table .col-type { width: 76px; }
+.file-table .col-size { width: 92px; }
+.file-table .col-time { width: 136px; }
+.file-table .col-spacer { width: auto; }
+.file-table td.num, .file-table td.muted { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 900px) {
+  .file-table .col-name { width: clamp(160px, 40%, 560px); }
+  .file-table .col-type { width: 64px; }
+  .file-table .col-size { width: 80px; }
+  .file-table .col-time { width: 124px; }
+}
+@media (max-width: 760px) {
+  /* 很窄时回到名称吃剩余宽，spacer 归零，不横向溢出。 */
+  .file-table .col-name { width: auto; }
+  .file-table .col-spacer { width: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mount-line1 .mount-name { transition: none; }
+}
+
+/* ---- 6 顶栏不裁切（v0.73.67）：.browser-sticky 旧负 margin
+   -16px 是容器 padding 16px 时代的，容器早改 0/10px，顶栏
+   被整体上移约 13px、面包屑与图标上半被窗口顶边裁掉。改
+   top:0 + 横向抵 10px padding，顶栏整行 38px 与品牌行
+   （红绿灯/Logo 行）同高对齐；非文件页工具栏同高。 ---- */
+.browser-sticky {
+  top: 0;
+  margin: 0 -10px;
+  padding: 1px 10px 0;
+}
+.browser-sticky .crumbs { margin-bottom: 0; }
+.browser-toolbar { height: 36px; min-height: 36px; }
+.main-toolbar { height: 38px; }
+/* 全屏无红绿灯：品牌行 84px 预留收掉，顶栏高度不变不留怪空 */
+.is-fullscreen .sidebar-brand.in-shell { padding-left: 16px; }
+@media (max-width: 1100px) {
+  .is-fullscreen .sidebar-brand.in-shell { padding-left: 0; justify-content: center; }
+}
+
+/* ---- 7 左上角绿云放大（v0.73.67）：20px → 28px 高（原图
+   398:281，宽约 40px），38px 品牌行内尽量大；字标 14→16px
+   同步协调；与红绿灯同行对齐不变，窄窗图标轨居中不破。 ---- */
+.sidebar-brand .app-logo { height: 28px; width: auto; }
+.sidebar-brand span { font-size: 16px; }
+/* 盘名让位时挂载图标钉在右端，不跟随盘名左移进浮层下 */
+.mount-line1 .mount-fp-icon { margin-left: auto; }

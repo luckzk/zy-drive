@@ -197,6 +197,7 @@ export function BrowserToolbar({
   onToast,
   onOpenSearch,
   staleNote,
+  staleTitle,
 }: {
   mount: Mount
   mounts: Mount[]
@@ -222,9 +223,12 @@ export function BrowserToolbar({
   onMountsChanged?: () => void
   onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
   onOpenSearch?: () => void
-  // v0.73.65：「正在更新… 上次更新 HH:MM」并入面包屑右侧小字，
-  // 不再单独占一行（失败态仍在列表上方整行，带重试/重新授权）。
+  // v0.73.67：「正在更新」去重后顶栏只留项数统计，更新状态
+  // 只在底部状态栏一处。staleNote 只剩警告语义（只显示了部
+  // 分文件）：整句 pill 可见不截断，staleTitle 带上次更新时
+  // 间全文。刷新失败仍在列表上方整行，带重试/重新授权。
   staleNote?: string | null
+  staleTitle?: string | null
 }) {
   // 「+」菜单（新建文件夹/上传文件/上传文件夹）与筛选漏斗：
   // 点外/Esc/选完收起；筛选有词时输入框保持展开且漏斗亮点。
@@ -258,9 +262,10 @@ export function BrowserToolbar({
   return (
     <div className="crumbs browser-toolbar">
       {/* v0.73.65 顶栏构成（用户截图后改版）：面包屑靠左，
-          项数与「正在更新…」作面包屑右侧小字；右侧只留
-          「+」菜单（新建/上传）、筛选漏斗、搜索 ⌘K 胶囊、
-          单色视图分段、刷新。原有入口一个不丢。 */}
+          项数作面包屑右侧小字（v0.73.67 更新中小字已去掉，
+          只留状态栏一处）；右侧只留「+」菜单（新建/上传）、
+          筛选漏斗、搜索 ⌘K 胶囊、单色视图分段、刷新。原有
+          入口一个不丢。 */}
       <div className="crumbs-left">
         {mount.provider === 'cloud189' && (
           <Cloud189SpaceSwitcher
@@ -282,14 +287,17 @@ export function BrowserToolbar({
         ))}
         <span
           className="toolbar-meta"
-          role={staleNote ? 'status' : undefined}
-          title={`${nodes.length} 项${totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}${staleNote ? ` · ${staleNote}` : ''}`}
+          title={`${nodes.length} 项${totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}`}
         >
           <span className="toolbar-count">
             {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
           </span>
-          {staleNote && <span className="toolbar-updating">{staleNote}</span>}
         </span>
+        {staleNote && (
+          <span className="toolbar-warning" role="status" title={staleTitle || staleNote}>
+            {staleNote}
+          </span>
+        )}
       </div>
       <span style={{ flex: 1 }} />
       <div className="toolbar-actions">

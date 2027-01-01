@@ -1998,8 +1998,18 @@ export default function FileBrowser({
           onToast={onToast}
           onOpenSearch={onOpenSearch}
           staleNote={
-            listingStale && !listingStale.failed && !error
-              ? `正在更新… ${staleLabel(listingStale.savedAt)}${listingStale.truncated ? '，只显示了部分文件' : ''}`
+            // v0.73.67「正在更新」去重：顶栏只留项数统计，
+            // 更新状态只在底部状态栏一处。唯一例外是警告语
+            // 义——列表被截断只显示部分文件时顶栏仍整句可
+            // 见（pill 不截断，title 带上次更新时间全文）；
+            // 刷新失败仍是列表上方整行带重试。
+            listingStale && !listingStale.failed && !error && listingStale.truncated
+              ? '只显示了部分文件'
+              : null
+          }
+          staleTitle={
+            listingStale && !listingStale.failed && listingStale.truncated
+              ? `正在更新… ${staleLabel(listingStale.savedAt)}，只显示了部分文件，刷新完成后显示全部`
               : null
           }
         />

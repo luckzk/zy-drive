@@ -391,7 +391,8 @@ final class ShellWebView: WKWebView {
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let fromTop = bounds.height - p.y
-        if fromTop < 38 && p.x >= 80 && p.x < 224 {
+        let inFullScreen = window?.styleMask.contains(.fullScreen) ?? false
+        if fromTop < 38 && p.x >= (inFullScreen ? 0 : 80) && p.x < 224 {
             if event.clickCount == 2 {
                 window?.zoom(nil)
             } else {
@@ -455,13 +456,13 @@ func isLoopbackHost(_ host: String?) -> Bool {
 // globalThis.zyBridge or the token. The navigation delegate is
 // the first wall; this check is the second, and it fails
 // closed on any mismatch.
-func bridgeJS(token: String, coreHost: String, corePort: Int) -> String {
+func bridgeJS(token: String, coreHost: String, corePort: Int, fullScreen: Bool = false) -> String {
     return """
     (function(){
       var host = location.hostname.replace(/^\\[|\\]$/g, '');
       if (location.protocol !== 'http:' || host !== \(jsonString(coreHost)) || location.port !== '\(corePort)') return;
       const TOKEN = \(jsonString(token));
-      window.__zyShell = {kind: \(jsonString(shellKind)), version: \(jsonString(shellVersion()))};
+      window.__zyShell = {kind: \(jsonString(shellKind)), version: \(jsonString(shellVersion())), fullscreen: \(fullScreen ? "true" : "false")};
       const listeners = {};
       function dispatch(name, payload){
         (listeners[name]||[]).slice().forEach(fn=>{ try{ fn(payload); }catch(e){ console.error(e); } });
@@ -1241,7 +1242,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         let script = WKUserScript(
             source: bridgeJS(token: core.token,
-                             coreHost: origin.host, corePort: origin.port),
+                             coreHost: origin.host, corePort: origin.port,
+                             fullScreen: window?.styleMask.contains(.fullScreen) ?? false),
             injectionTime: .atDocumentStart, forMainFrameOnly: true)
         userContentController.addUserScript(script)
     }
@@ -3247,6 +3249,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         // same confirmation, reply later via forceQuit/decision.
         quit()
         return .terminateCancel
+    }
+
+    // v0.73.67: fullscreen has no traffic lights, so the
+    // frontend drops the 84pt brand-row reserve (and the top
+    // toolbar keeps its full 38pt row either way). Initial
+    // state rides the bridge script (__zyShell.fullscreen)
+    // for a page reload while already fullscreen.
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        postFullScreenState(true)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        postFullScreenState(false)
+    }
+
+    func postFullScreenState(_ fullScreen: Bool) {
+        webView?.evaluateJavaScript(
+            "window.__zyDispatch && window.__zyDispatch('zydrive:fullscreen', {fullscreen: \(fullScreen ? "true" : "false")})")
     }
 
     // Red-X: hide, don't quit (tray/Dock reopens).
