@@ -1468,7 +1468,6 @@ export default function App() {
                 : undefined
           }
           mountFilterEmptyNote={page === 'trash' ? '没有支持回收站的网盘。' : undefined}
-          agentStatus={agentStatus}
           onGroupsChanged={() => void loadMounts()}
           onAddMount={() => setShowAddMount(true)}
           onRemoveMount={(id) => {
@@ -1490,8 +1489,6 @@ export default function App() {
             setMounts(next)
             saveFirstScreenCache({ mounts: next.map(sanitizeMount) })
           }}
-          runningTransfers={transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}
-          onManageAgents={() => openSettingsTab('agent')}
         />
 
         <main style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>

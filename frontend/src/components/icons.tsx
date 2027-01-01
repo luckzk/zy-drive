@@ -275,7 +275,7 @@ export function IconGlobe({ size = 20 }: { size?: number }) {
 // and adaptive toolbar buttons.
 function LineSvg({ size = 18, children }: { size?: number; children: React.ReactNode }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       {children}
     </svg>
   )
@@ -520,7 +520,7 @@ export function IconStarLine({ size = 18 }: { size?: number }) {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.6"
+      strokeWidth="1.7"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -718,16 +718,66 @@ export function IconChevronDown({ size = 14, open = false }: { size?: number; op
   )
 }
 
-export function NavIcon({ page, size = 18 }: { page: 'browse' | 'sync' | 'agents' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'gallery'; size?: number }) {
-  if (page === 'shares') return <IconShare size={size} />
-  if (page === 'favorites') return <IconStarLine size={size} />
-  if (page === 'recents') return <IconClock size={size} />
-  if (page === 'trash') return <IconTrash size={size} />
-  if (page === 'imagehost') return <IconImageLine size={size} />
-  if (page === 'gallery') return <IconGallery size={size} />
-  if (page === 'agents') return <IconAgentServer size={size} />
-  const data = page === 'browse' ? folderIcon : page === 'sync' ? synchronizeIcon : settingsIcon
-  return <Icon icon={data} width={size} height={size} aria-hidden="true" style={{ flexShrink: 0 }} />
+// NavIcon — 侧栏导航全套同一线框家族（v0.73.68 语言定版）：
+// 24 网格、1.7px stroke、currentColor，16px 显示。以前文件
+// 浏览/同步/回收站/设置是 flat-color 彩色实心图再靠 grayscale
+// 滤镜压灰、Agent 是官网机架实心图、其余是线框——只统一了
+// 颜色没统一形态。官网机架图（IconAgentServer）仍在设置页
+// 分类图标用，侧栏不用。
+export function NavIcon({ page, size = 16 }: { page: 'browse' | 'sync' | 'agents' | 'shares' | 'settings' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'gallery'; size?: number }) {
+  switch (page) {
+    case 'browse':
+      return (
+        <LineSvg size={size}>
+          <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2.5h9A1.5 1.5 0 0 1 21 10v7.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
+        </LineSvg>
+      )
+    case 'sync':
+      return (
+        <LineSvg size={size}>
+          <path d="M20 12a8 8 0 0 1-13.7 5.7L4 15.5" />
+          <path d="M4 20v-4.5h4.5" />
+          <path d="M4 12a8 8 0 0 1 13.7-5.7L20 8.5" />
+          <path d="M20 4v4.5h-4.5" />
+        </LineSvg>
+      )
+    case 'agents':
+      return (
+        <LineSvg size={size}>
+          <rect x="3.5" y="4" width="17" height="7" rx="2" />
+          <rect x="3.5" y="13" width="17" height="7" rx="2" />
+          <circle cx="7.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="7.5" cy="16.5" r="1" fill="currentColor" stroke="none" />
+          <path d="M12 7.5h5M12 16.5h5" />
+        </LineSvg>
+      )
+    case 'shares':
+      return <IconShare size={size} />
+    case 'favorites':
+      return <IconStarLine size={size} />
+    case 'recents':
+      return <IconClock size={size} />
+    case 'trash':
+      return (
+        <LineSvg size={size}>
+          <path d="M4 6.5h16" />
+          <path d="M9.5 6V4.5A.5.5 0 0 1 10 4h4a.5.5 0 0 1 .5.5V6" />
+          <path d="M6 6.5l.8 12A2 2 0 0 0 8.8 20.5h6.4a2 2 0 0 0 2-2l.8-12" />
+          <path d="M10 10.5v6M14 10.5v6" />
+        </LineSvg>
+      )
+    case 'imagehost':
+      return <IconImageLine size={size} />
+    case 'gallery':
+      return <IconGallery size={size} />
+    case 'settings':
+      return (
+        <LineSvg size={size}>
+          <circle cx="12" cy="12" r="3.2" />
+          <path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8" />
+        </LineSvg>
+      )
+  }
 }
 
 // ---------------------------------------------------------------- file types

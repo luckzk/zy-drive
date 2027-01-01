@@ -113,7 +113,7 @@ export default function VaultSection({
         <span className="nav-section" style={{ margin: 0, flex: 1 }}>
           保险库
         </span>
-        <span className="badge badge-purple">{vaults.length}</span>
+        <span className="group-count">{vaults.length}</span>
         <button
           className="icon-btn"
           title="新建或添加已有保险库"
@@ -172,13 +172,13 @@ export default function VaultSection({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              width: 32,
-              height: 32,
+              width: 18,
+              height: 18,
               flexShrink: 0,
               color: v.unlocked ? 'var(--brand)' : 'var(--ink-secondary)',
             }}
           >
-            {v.unlocked ? <IconUnlock size={20} /> : <IconLock size={20} />}
+            {v.unlocked ? <IconUnlock size={18} /> : <IconLock size={18} />}
           </span>
           <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: v.unlocked ? 28 : 0 }}>
             <div className="mount-name" title={v.name}>

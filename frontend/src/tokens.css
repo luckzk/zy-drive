@@ -110,8 +110,8 @@ button {
 }
 /* v0.54.0: 侧栏 Agent 卡片整卡可点，悬停要有底色反馈（之前
    看起来像静态信息卡）。 */
-.agent-card { transition: background-color 300ms var(--ease); }
-.agent-card:hover { background: var(--card); }
+
+
 .muted {
   color: var(--ink-secondary);
 }
@@ -481,11 +481,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    移除在下、悬停才出现（visibility 占位不跳动：列高恒定，开关
    在悬停时不上下跳）。列宽 36px，卡片文字列给可挂载的盘预留
    44px 右边距。 */
-.mount-side-actions { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; align-items: center; gap: 2px; }
-.mount-side-actions .icon-btn { padding: 2px; }
-.mount-side-actions .mount-side-hover { visibility: hidden; }
-.mount-card:hover .mount-side-actions .mount-side-hover, .mount-card:focus-within .mount-side-actions .mount-side-hover { visibility: visible; }
-@media (hover: none) { .mount-side-actions .mount-side-hover { visibility: visible; } }
+
 
 /* ---- 徽章 / 状态 ---- */
 .badge {
@@ -581,56 +577,27 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 /* Brand logo next to the ZyDrive wordmark: the hand-drawn layered-green
    cloud (frontend/public/logo.svg, viewBox 200x160). 26px high so it sits
    on the same line as the title; width follows the 5:4 aspect. */
-.app-logo { height: 26px; width: auto; flex-shrink: 0; display: block; }
+
 .app-body { display: flex; flex: 1; min-height: 0; }
-.sidebar {
-  width: 248px; flex-shrink: 0;
-  border-right: 1px solid var(--border);
-  padding: 12px; overflow: hidden;
-  display: flex; flex-direction: column; gap: 4px;
-}
+
 /* v0.33.0：网盘列表区自己滚动（flex:1 + min-height:0），设置与
    Agent 卡片固定在左下角，不再被网盘数量挤下去。 */
-.sidebar-scroll {
-  flex: 1; min-height: 0; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 4px;
-}
+
 .main { flex: 1; min-width: 0; padding: 16px; overflow-y: auto; }
-.nav-item {
-  display: flex; align-items: center; gap: 8px;
-  padding: 8px 12px; border-radius: 8px; cursor: pointer;
-  font-size: 14px; font-weight: 400; border: none; background: none;
-  color: var(--ink); text-align: left; width: 100%;
-}
-.nav-item:hover { background: var(--card); }
-.nav-item.active { background: var(--selected); }
+
+
 /* 同步任务角标（Demo v8 .navitem .cnt）：已保存任务数；激活态
    绿底深字。没有任务时不渲染——绝不编一个数字。 */
-.nav-item .cnt { margin-left: auto; font-size: 12px; background: var(--card); border-radius: 999px; padding: 1px 8px; color: var(--ink-secondary); }
-.nav-item.active .cnt { background: var(--brand); color: var(--ink); }
-.nav-section { font-size: 11px; font-weight: 400; color: var(--ink-secondary); margin: 12px 4px 4px; }
-.group-row {
-  display: flex; align-items: center; gap: 6px;
-  padding: 8px 4px; cursor: pointer; border-radius: 8px;
-}
-.group-row:hover { background: var(--card); }
-.group-row .group-name { font-size: 14px; font-weight: 400; }
-.group-row .group-actions { margin-left: auto; display: none; gap: 2px; }
-.group-row:hover .group-actions, .group-row:focus-within .group-actions { display: flex; }
-@media (hover: none) { .group-row .group-actions { display: flex; } }
+
+
 .icon-btn {
   border: none; background: none; cursor: pointer;
   color: var(--ink-secondary); padding: 2px 8px; border-radius: 6px; font-size: 13px;
   display: inline-flex; align-items: center; justify-content: center;
 }
 .icon-btn:hover { background: var(--card); color: var(--ink); }
-.mount-card {
-  position: relative;
-  display: flex; align-items: center; gap: 8px;
-  padding: 8px 12px; margin: 0 0 6px 12px; cursor: pointer;
-  border: 1px solid var(--border); border-radius: 12px; background: var(--paper);
-}
-.mount-card:hover { background: var(--card); }
+
+
 /* The per-mount side column (v0.13.0 hover actions + v0.19.0
    mount switch, merged): one absolutely-positioned column on the
    right so the buttons never drift apart; the text column reserves
@@ -643,21 +610,17 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    above them is always visible. Touch devices have no hover, so
    the whole column stays visible there. Rules live with the switch
    styles above (.mount-side-actions). */
-.mount-card.active { border-color: var(--brand); box-shadow: 0 0 0 1px var(--brand); background: var(--selected); }
+
 /* Long names stay on one line with an ellipsis; the full name is
    on the title attribute (Sidebar sets it). */
-.mount-card .mount-name { font-size: 14px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mount-card .mount-meta { font-size: 12px; color: var(--ink-secondary); margin-top: 2px; }
+
+
 /* 首屏缓存：卡片已按缓存渲染、后台还没确认时的轻量标记——
    小转圈 + 「更新中」，整卡不骨架、不闪烁。 */
-.mount-updating { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; color: var(--ink-secondary); }
-.mount-updating::before {
-  content: ''; width: 10px; height: 10px; border-radius: 50%;
-  border: 2px solid var(--border); border-top-color: var(--brand);
-  animation: spin 0.8s linear infinite;
-}
+
+
 /* 配额还没到时占住配额行高度，数字到了卡片不跳高。 */
-.quota-placeholder { height: 27px; }
+
 
 /* ---- 长按拖拽排序（v0.11.0，重写 v0.10.0 的换组拖拽） ----
    拖拽模型：原卡片留在原位占位（.drag-source，visibility:
@@ -675,30 +638,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    抓手光标；拖拽中 stagger 的 rise 动画会覆盖内联 transform，
    动画期间已入场所以只在拖拽时关掉——避免 rise 的 backwards
    填充与平移冲突。 */
-.sidebar.dragging { user-select: none; }
-.sidebar.dragging .mount-card { cursor: grabbing; animation: none; }
-.mount-card.pressing { transform: scale(0.98); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14); }
-.mount-card.drag-source { visibility: hidden; }
-.mount-card.dragging {
-  /* 克隆在 document.body 下，不在 .sidebar 里：animation: none
-     必须写在这里，否则 stagger 的 rise 动画会盖住 JS 直写的
-     transform，克隆前 400ms 不跟手。 */
-  animation: none;
-  opacity: 0.9;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
-  z-index: 1000;
-  will-change: transform;
-}
-.insert-line {
-  position: fixed;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--brand);
-  box-shadow: 0 0 0 1px rgba(86, 225, 108, 0.35);
-  z-index: 999;
-  pointer-events: none;
-  transition: top 200ms var(--ease);
-}
+
 
 /* ---- 容量条（侧栏卡片 / 浏览页头 / 详情共用，见 QuotaBar） ---- */
 .quota-bar { margin-top: 4px; }
@@ -745,12 +685,8 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
    标题在左、+ 小 icon 按钮在右（不要两个大按钮并排）；菜单是浮
    层，基础曲线淡入上移（rise-sm 300ms，只动 transform/opacity），
    卡片底色 #F5F5F5、边框 #E5E5E5。 */
-.drives-head {
-  position: relative;
-  display: flex; align-items: center; gap: 4px;
-  margin: 12px 4px 4px;
-}
-.drives-head .icon-btn { font-size: 16px; padding: 2px 8px; }
+
+
 .sidebar-menu {
   position: absolute; top: calc(100% + 4px); right: 0; z-index: 30;
   min-width: 148px;
@@ -1333,7 +1269,7 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
   --glass: rgba(26, 27, 30, 0.72);
   --glass-border: rgba(255, 255, 255, 0.09);
 }
-[data-theme='dark'] .nav-item.active { background: var(--selected); }
+
 [data-theme='dark'] .file-table tbody tr.selected,
 [data-theme='dark'] .pane-row.selected { background: var(--selected); }
 [data-theme='dark'] .file-table tbody tr.checked { background: #1c2733; }
@@ -1418,9 +1354,8 @@ input[type='checkbox']:focus-visible { outline: 2px solid var(--brand); outline-
 .skeleton { background: var(--card); animation: skeleton-pulse 1200ms var(--ease) infinite; }
 
 /* ---- 交互状态（B9）：每个可交互元素都有 Hover / Active / Focus ---- */
-button, .btn, .btn-primary, .btn-danger, .icon-btn, .tab, .nav-item,
-.mount-card, .agent-row, .job-card, .pane-row, .palette-row,
-.file-table tbody tr, .group-row, .crumbs button {
+button, .btn, .btn-primary, .btn-danger, .icon-btn, .tab, .agent-row, .job-card, .pane-row, .palette-row,
+.file-table tbody tr, .crumbs button {
   transition:
     background-color 300ms var(--ease),
     color 300ms var(--ease),
@@ -1438,19 +1373,18 @@ button:hover:not(:disabled), .btn:hover:not(:disabled),
    页签上浮会抖、会错位；禁用按钮更不该有 hover 反应。 */
 .context-menu button:hover, .sidebar-menu button:hover,
 .tab:hover, .settings-tab:hover, .agent-dash-tab:hover,
-.sync-tab:hover, .music-tabs button:hover, .nav-item:hover,
+.sync-tab:hover, .music-tabs button:hover,
 .segmented-btn:hover, .plan-chip:hover, .crumbs button:hover,
-.file-table th .sort-btn:hover, .group-chevron:hover,
+.file-table th .sort-btn:hover,
 button:disabled:hover {
   transform: none;
 }
 button:active:not(:disabled), .btn:active:not(:disabled),
 .btn-primary:active:not(:disabled), .btn-danger:active:not(:disabled),
-.icon-btn:active:not(:disabled),
-.mount-card:active, .agent-row:active, .job-card:active {
+.icon-btn:active:not(:disabled), .agent-row:active, .job-card:active {
   transform: scale(0.98);
 }
-.mount-card:hover, .job-card:hover { transform: translateY(-1px); box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08); }
+ .job-card:hover { transform: translateY(-1px); box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08); }
 .file-table tbody tr { transition: background-color 300ms var(--ease); }
 /* 可见焦点环（必备）：键盘导航也能看到焦点。 */
 :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 4px; }
@@ -1774,32 +1708,12 @@ button.preview-tb-label:hover { color: #ffffff; }
    Inspector 改浮层盖在主区右侧，不再挤表格。1100px 以上
    一切不动。 */
 @media (max-width: 1100px) {
-  .sidebar {
-    width: 64px;
-    padding: 12px 8px;
-  }
-  .sidebar .nav-item {
-    justify-content: center;
-    padding: 8px;
-  }
-  .sidebar .nav-item .nav-label,
-  .sidebar .nav-item .cnt {
-    display: none;
-  }
-  .sidebar .drives-head,
-  .sidebar .group-row,
-  .sidebar .agent-card,
-  .sidebar .sidebar-stale-note {
-    display: none;
-  }
-  .sidebar .mount-card {
-    justify-content: center;
-    padding: 8px;
-  }
-  .sidebar .mount-card .mount-card-text,
-  .sidebar .mount-card .mount-side-actions {
-    display: none;
-  }
+  
+  
+  
+  
+  
+  
   .browser-layout.has-inspector {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1817,26 +1731,7 @@ button.preview-tb-label:hover { color: #ffffff; }
 }
 
 /* ---- 分组折叠 chevron 与空分组提示（第 1 项） ---- */
-.group-chevron {
-  border: none;
-  background: none;
-  cursor: pointer;
-  color: var(--ink-secondary);
-  font-size: 12px;
-  padding: 2px 4px;
-  border-radius: 6px;
-  flex: none;
-  line-height: 1;
-}
-.group-chevron:hover {
-  background: var(--card);
-  color: var(--ink);
-}
-.group-empty-note {
-  font-size: 12px;
-  color: var(--ink-secondary);
-  margin: 0 0 8px 24px;
-}
+
 
 /* ---- crumbs 行：筛选输入框与竖分隔（第 20、35 项） ---- */
 .crumbs .filter-input {
@@ -3223,44 +3118,21 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
   background: var(--sidebar-bg); border-bottom: 1px solid var(--border-subtle);
 }
 .app-header h1 { font-size: 13px; font-weight: 500; letter-spacing: 0.01em; }
-.app-logo { height: 20px; }
+
 .app-header .input { height: 28px; border-radius: 8px; }
-.sidebar {
-  width: 224px; padding: 8px; gap: 2px;
-  background: var(--sidebar-bg); border-right: 1px solid var(--border-subtle);
-}
-.nav-item {
-  padding: 5px 8px; border-radius: var(--radius-ctl); font-size: 13px;
-  color: var(--ink-secondary); gap: 7px; min-height: 28px;
-  transition: background-color 300ms var(--ease), color 300ms var(--ease), transform 200ms var(--ease);
-}
-.nav-item:hover { background: var(--hover); color: var(--ink); }
-.nav-item:active { transform: scale(0.985); }
-.nav-item.active { background: var(--active); color: var(--ink); font-weight: 500; }
-.nav-item .cnt { font-size: 11px; background: var(--pill-blue-bg); color: var(--pill-blue-ink); padding: 0 7px; }
-.nav-item.active .cnt { background: var(--pill-blue-bg); color: var(--pill-blue-ink); }
-.nav-section { font-size: 11px; font-weight: 500; color: var(--ink-muted); letter-spacing: 0.06em; margin: 14px 8px 4px; }
-.group-row { padding: 5px 8px; border-radius: var(--radius-ctl); }
-.group-row:hover { background: var(--hover); }
-.group-row .group-name { font-size: 12px; font-weight: 500; color: var(--ink-secondary); }
+
+
 .icon-btn { border-radius: var(--radius-ctl); font-size: 12px; }
 .icon-btn:hover { background: var(--hover); }
 
 /* 网盘无边框行：官方图标原样，容量细条+灰字，状态彩色 pill */
-.mount-card {
-  margin: 0 0 2px 0; padding: 7px 8px; gap: 8px; align-items: flex-start;
-  border: 1px solid transparent; border-radius: 8px; background: transparent;
-}
-.mount-card:hover { background: var(--hover); transform: translateY(-1px); box-shadow: none; }
-.mount-card.active { background: var(--active); border-color: transparent; box-shadow: none; }
-.mount-card .mount-name { font-size: 13px; font-weight: 500; }
-.mount-card .mount-meta { font-size: 11px; color: var(--ink-muted); margin-top: 1px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+
+
 .quota-bar { margin-top: 3px; }
 .quota-text { font-size: 11px; color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quota-track { height: 3px; background: var(--active); margin-top: 3px; }
-.quota-placeholder { height: 24px; }
-.agent-card { background: transparent; border-color: transparent; border-radius: 8px; }
-.agent-card:hover { background: var(--hover); }
+
+
 .status-pill {
   display: inline-flex; align-items: center; gap: 4px; flex: none;
   font-size: 11px; line-height: 16px; padding: 0 7px; border-radius: 999px; white-space: nowrap;
@@ -3505,8 +3377,8 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 
 /* 导航/文件图标单色化（Sonar 线性单色口径）：彩色由分类 pill
    与网盘官方图标承担，导航与文件类型图标降为灰度。 */
-.nav-item > svg, .nav-item > img { filter: grayscale(1); opacity: 0.72; }
-.nav-item.active > svg, .nav-item.active > img { opacity: 0.95; }
+
+
 .file-icon svg, .file-icon img { filter: grayscale(0.85); opacity: 0.85; }
 
 /* ================= v0.73.64 结构批 =================
@@ -3534,54 +3406,23 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
   --pill-teal-bg: #16423d; --pill-lime-bg: #31420f;
 }
 .btn-primary { padding: 5px 12px; }
-.sidebar { border-right: 1px solid var(--border); }
+
 .status-bar { border-top: 1px solid var(--border); }
 .status-bar .sb-pill { filter: saturate(0.72); }
 .browser-sticky { border-bottom: 1px solid var(--border); padding-top: 6px; }
 .file-table th { border-bottom: 1px solid var(--border); }
 
 /* 侧栏品牌 + 导航滑动胶囊 */
-.sidebar-brand { display: flex; align-items: center; gap: 8px; padding: 4px 8px 10px; font-size: 14px; font-weight: 500; }
-.sidebar-brand .app-logo { height: 20px; }
-.sidebar-nav { position: relative; display: flex; flex-direction: column; gap: 2px; }
-.nav-pill {
-  position: absolute; left: 0; right: 0; top: 0; border-radius: var(--radius-ctl);
-  background: var(--active); transition: transform 320ms var(--ease), height 320ms var(--ease);
-  pointer-events: none;
-}
-.sidebar-nav .nav-item { position: relative; z-index: 1; color: var(--ink); background: transparent; }
-.sidebar-nav .nav-item:hover { background: color-mix(in srgb, var(--hover) 65%, transparent); }
-.sidebar-nav .nav-item.active { background: transparent; }
-.nav-item-bottom { color: var(--ink); }
-.nav-item-bottom.active { background: var(--active); }
+
 
 /* drives-head 固定（已移出滚动区） */
-.drives-head { display: flex; align-items: center; gap: 4px; padding: 10px 8px 4px; position: relative; flex: none; }
-.sidebar-scroll { padding-bottom: 6px; }
+
 
 /* 网盘行 2 行 */
-.mount-card { padding: 6px 8px; align-items: center; }
-.mount-line1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.mount-line1 .mount-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mount-line2 { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 11px; color: var(--ink-muted); min-width: 0; }
-.mount-provider { flex: none; white-space: nowrap; }
-.mount-line2 .quota-bar { flex: 1; min-width: 0; margin-top: 0; display: flex; align-items: center; gap: 6px; }
-.mount-line2 .quota-text { flex: none; }
-.mount-line2 .quota-track { flex: 1; margin-top: 0; min-width: 24px; }
-.mount-line2 .quota-placeholder { height: 14px; flex: 1; }
-.mount-error { color: var(--danger); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
-.mount-meta .quota-bar { margin-top: 2px; }
+
 
 /* Agent 1 行 */
-.agent-line {
-  display: flex; align-items: center; gap: 7px; width: 100%; text-align: left;
-  padding: 6px 8px; border: none; border-radius: var(--radius-ctl); background: transparent;
-  color: var(--ink); font-size: 12.5px; cursor: pointer; flex: none;
-  transition: background-color 300ms var(--ease), transform 200ms var(--ease);
-}
-.agent-line:hover { background: var(--hover); }
-.agent-line:active { transform: scale(0.985); }
-.agent-line-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 
 /* 顶栏合并：搜索胶囊 + 非文件页工具栏 */
 .main-toolbar {
@@ -3660,12 +3501,11 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 .dock-capsule { padding: 6px 12px; font-size: 12px; bottom: 34px; right: 12px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .page-enter, .page-enter > *, .nav-pill,
+  .page-enter, .page-enter > *,
   .settings-panel-enter-right, .settings-panel-enter-left,
   .settings-panel-exit-right, .settings-panel-exit-left { animation: none; transition: none; }
 }
-.mount-line2 .quota-text { max-width: 104px; overflow: hidden; text-overflow: ellipsis; }
-.mount-line2 .quota-track { min-width: 14px; }
+
 
 /* ================= v0.73.65 侧栏 + 顶部工具栏改版 =================
    用户真机截图后定版：导航压 30px、「画廊—网盘」大空隙消除；
@@ -3676,127 +3516,33 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
    彩色分类 pill 保留，动效保留，reduced-motion 兜底。 */
 
 /* ---- 侧栏壳：宽度约束，任何状态无横向滚动条 ---- */
-.sidebar { overflow-x: hidden; }
-.sidebar-scroll { overflow-x: hidden; overflow-y: auto; min-width: 0; }
-.sidebar-scroll > *, .sidebar-scroll [data-group] { min-width: 0; max-width: 100%; }
-.sidebar-brand { padding: 2px 8px 6px; flex: none; }
-.sidebar-nav { gap: 1px; flex: none; }
-.nav-item {
-  height: 30px; min-height: 30px; padding: 0 8px; gap: 7px;
-  font-size: 13px; line-height: 30px;
-}
-.nav-item > svg, .nav-item > img { flex: none; }
-.nav-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+
 /* drives-head：旧 margin 12px 是「画廊—网盘」大空隙来源之一，
    固定标题行只留小间距。 */
-.drives-head { margin: 6px 0 0; padding: 6px 8px 3px; }
-.group-row { padding: 4px 8px 2px; min-width: 0; }
-.group-row .group-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.group-row .badge { flex: none; }
+
 
 /* ---- 网盘双行 ---- */
-.mount-card {
-  padding: 5px 8px 8px; gap: 7px; margin: 0 0 2px 0; align-items: flex-start;
-  max-width: 100%; min-width: 0;
-}
-.mount-card > img, .mount-card > svg { flex: none; margin-top: 1px; }
-.mount-card-text { min-width: 0; }
-.mount-line1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.mount-line1 .mount-name {
-  flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: 18px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.mount-line2 {
-  display: flex; align-items: center; gap: 4px; margin-top: 1px;
-  font-size: 10px; line-height: 16px; color: var(--ink-muted);
-  min-width: 0;
-  /* 第二行用整卡宽（左移图标+间距）：厂商+容量数字才放得下，
-     不再截成「已用 8.1 GB / 10.0…」。 */
-  margin-left: -23px; width: calc(100% + 23px);
-}
+
+
 /* 厂商保全、容量数字优先：细条沉到卡片底部整宽（绝对定位，
    不占第二行宽度），第二行只剩厂商+数字，截断只落在数字尾，
    悬停看全文。 */
-.mount-line2 .mount-provider {
-  flex: none; min-width: 0;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.mount-quota { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; }
-.mount-line2 .quota-bar {
-  flex: 1 1 auto; min-width: 0; margin-top: 0;
-  display: flex; align-items: center; gap: 6px;
-}
-.mount-line2 .quota-text {
-  flex: 0 1 auto; min-width: 0; max-width: none;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-}
-.mount-line2 .quota-track {
-  position: absolute; left: 8px; right: 8px; bottom: 3px;
-  height: 2px; margin-top: 0;
-}
+
+
 /* 本机磁盘等第二行说明在侧栏收起（厂商名已说明，悬停全文在
    包裹层 title），保证严格双行不跳高。 */
-.mount-line2 .quota-bar .quota-text + .quota-text { display: none; }
-.mount-line2 .quota-placeholder { flex: 1 1 auto; height: 14px; min-width: 0; }
-.mount-line2 .status-pill, .mount-line2 .badge { flex: none; }
-.mount-line2 .mount-updating { flex: none; margin-left: 0; font-size: 11px; }
-.mount-error-line { min-width: 0; }
-.mount-error {
-  flex: 1 1 auto; min-width: 0; color: var(--danger);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
+
+
 /* 悬停操作改右上角横排玻璃浮层，不再预留 18px 挤盘名；
    平时不占位、不拦截点击。 */
-.mount-side-actions {
-  right: 4px; top: 4px; transform: none; flex-direction: row; gap: 1px;
-  padding: 1px; border-radius: 7px;
-  background: var(--glass); border: 1px solid var(--glass-border);
-  backdrop-filter: blur(14px) saturate(1.4); -webkit-backdrop-filter: blur(14px) saturate(1.4);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
-  opacity: 0; pointer-events: none;
-  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
-  transform: translateY(-2px);
-}
-.mount-card:hover .mount-side-actions, .mount-card:focus-within .mount-side-actions {
-  opacity: 1; pointer-events: auto; transform: translateY(0);
-}
-.mount-side-actions .mount-side-hover { visibility: visible; }
-@media (hover: none) {
-  .mount-side-actions { opacity: 1; pointer-events: auto; transform: none; }
-}
+
 
 /* ---- 挂载状态图标 ---- */
-.mount-fp-icon {
-  position: relative; flex: none; display: inline-flex;
-  align-items: center; justify-content: center;
-  width: 18px; height: 18px; color: var(--ink-muted);
-  transition: color 300ms var(--ease), transform 200ms var(--ease);
-}
-.mount-fp-icon .fp-body { fill: none; }
-.mount-fp-icon.is-on { color: var(--success); }
-.mount-fp-icon.is-on .fp-body { fill: currentColor; }
-.mount-fp-icon.is-on .fp-dot { fill: var(--sidebar-bg); }
-.mount-fp-icon.is-off { color: var(--ink-muted); opacity: 0.75; }
-.mount-fp-icon.is-warn { color: var(--amber); }
-.mount-fp-icon.is-error { color: var(--danger); }
-.mount-fp-icon.is-busy, .mount-fp-icon.is-unknown { animation: fp-pulse 1.6s var(--ease) infinite; }
-@keyframes fp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
-.mount-fp-lock {
-  position: absolute; right: -3px; bottom: -3px;
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 11px; height: 11px; border-radius: 50%;
-  background: var(--sidebar-bg); color: var(--success);
-}
-.mount-card:hover .mount-fp-icon, .mount-card.active .mount-fp-lock { background: transparent; }
-.mount-card.active .mount-fp-lock { background: var(--active); }
+
 
 /* ---- 侧栏底部：Agent 一行 + 设置，与导航同高 ---- */
-.agent-line { height: 30px; padding: 0 8px; font-size: 12.5px; margin-top: 4px; }
-.agent-line .sb-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
-.agent-line .sb-dot-on { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, transparent); }
-.agent-line .sb-dot-off { background: var(--ink-muted); }
-.nav-item-bottom { flex: none; }
+
 
 /* ---- 顶部工具栏（文件页与非文件页同高同构成） ---- */
 .browser-sticky { padding-top: 3px; }
@@ -3864,10 +3610,10 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 .main-toolbar { height: 42px; padding: 0 10px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .mount-fp-icon.is-busy, .mount-fp-icon.is-unknown,
+  
   .toolbar-updating::before { animation: none; }
   .toolbar-plus-menu, .toolbar-filter-box { animation: none; }
-  .mount-side-actions { transition: none; }
+  
 }
 
 /* 深色侧栏底色修复：v0.73.64 层 :root 后置覆盖了深色
@@ -3884,13 +3630,12 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
    线，数字 pill 自带彩色）；设置竖排左导航本就在主区内
    透明底+右分界线，同口径不另设底色。浅色选中胶囊在白底
    上加深一档保证看得清。 */
-.sidebar { background: var(--paper); border-right: 1px solid var(--border); }
+
 .status-bar { background: var(--paper); border-top: 1px solid var(--border); }
 .settings-nav { background: transparent; border-right: 1px solid var(--border); }
 :root { --active: #d3d9e2; --selected: #d3d9e2; --hover: #eef0f3; }
 [data-theme='dark'] { --active: #2e3036; --selected: #2e3036; --hover: #1f2125; }
-.mount-fp-icon.is-on .fp-dot { fill: var(--paper); }
-.mount-fp-lock { background: var(--paper); }
+
 
 /* ===== v0.73.66 审计修复层 =====
    容量保数字 / 挂载图标可达 / 窄窗图标轨补齐 / 顶栏小字。 */
@@ -3898,33 +3643,14 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 /* 容量优先保数字：厂商名可缩省略（flex+min-width:0 修正），
    容量与 pill 不缩；有 pill 时厂商名让位（图标已标识厂商，
    工作区名保留可缩），容量数字完整显示、悬停看全。 */
-.mount-line2 .mount-provider {
-  flex: 0 1 auto;
-  min-width: 0;
-  display: inline-flex;
-  overflow: hidden;
-}
-.mount-line2 .mount-vendor { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mount-line2 .mount-workspace { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mount-line2 .mount-quota { flex: 0 0 auto; }
-.mount-line2:has(.status-pill) .mount-vendor,
-.mount-line2:has(.badge-amber) .mount-vendor { display: none; }
-.mount-line2:has(.status-pill) .mount-workspace::before { content: ''; }
-.mount-error-line .mount-error { flex: 1 1 auto; min-width: 0; }
-.mount-line2 .status-pill, .mount-line2 .badge { flex: 0 0 auto; }
+
 
 /* 分组行：长分组名省略+title，计数/改名/删除不被裁 */
-.group-row { min-width: 0; max-width: 100%; }
-.group-row .group-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.group-row .badge, .group-row .group-actions { flex: 0 0 auto; }
+
 
 /* 挂载图标可悬停可聚焦：悬停操作浮层避开图标位 */
-.mount-card .mount-side-actions { right: 30px; }
-.mount-fp-icon:focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 1px;
-  border-radius: 6px;
-}
+
+
 .dot-amber { background: #d97706; }
 
 /* 顶栏小字：项数不缩、更新中省略但 title 看全；筛选框 150px 定宽 */
@@ -3934,65 +3660,17 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 .toolbar-filter .filter-input { flex: 0 0 150px; width: 150px; box-sizing: border-box; }
 
 /* 窄窗 <1100px 图标轨：补齐新类名隐藏，挂载状态角标保留 */
-@media (max-width: 1100px) {
-  .sidebar .sidebar-brand { justify-content: center; }
-  .sidebar .sidebar-brand span,
-  .sidebar .agent-line,
-  .sidebar .nav-item-bottom .nav-label { display: none; }
-  .sidebar .mount-card { position: relative; }
-  .sidebar .mount-card .mount-card-text { display: block; flex: none; }
-  .sidebar .mount-card .mount-name,
-  .sidebar .mount-card .mount-line2 { display: none; }
-  .sidebar .mount-card .mount-line1 { display: contents; }
-  .sidebar .mount-card .mount-fp-icon {
-    position: absolute;
-    top: 1px;
-    right: 1px;
-    background: var(--paper);
-    border-radius: 999px;
-  }
-}
-.mount-line2 .mount-sep { flex: 0 0 auto; white-space: pre; }
-.mount-line2:has(.status-pill) .mount-sep,
-.mount-line2:has(.badge-amber) .mount-sep { display: none; }
+
+
 /* v0.73.66 桩测修正：provider 占余宽可缩、工作区省略；
    pill 紧凑化保容量数字；窄窗宽度被 64 层覆盖，恢复 64px 轨。 */
-.mount-line2 .mount-provider { flex: 1 1 auto; max-width: 100%; }
-.mount-line2 { gap: 4px; }
-.mount-line2 .status-pill { font-size: 10px; padding: 1px 6px; }
-.mount-line2 .mount-quota { letter-spacing: -0.01em; }
-@media (max-width: 1100px) {
-  .sidebar { width: 64px; padding: 12px 8px; }
-}
-.mount-line2:has(.status-pill):not(:has(.mount-workspace)) .mount-provider,
-.mount-line2:has(.badge-amber):not(:has(.mount-workspace)) .mount-provider { display: none; }
-@media (max-width: 1100px) {
-  .sidebar .sidebar-scroll p.muted { display: none; }
-}
+
 
 /* v0.73.66：Logo/字标与红绿灯同行（设计稿 demo）。壳层
    fullSizeContentView 后内容顶到窗口顶，品牌行高 38px 对齐
    标题栏，左预留 84px 给红绿灯；图标用户原图绿云 20px 高
    无底板。窄窗图标轨时红绿灯占满轨宽，Logo 下移居中。 */
-.sidebar-brand.in-shell {
-  height: 38px;
-  margin: -8px -8px 2px;
-  padding: 0 8px 0 84px;
-  align-items: center;
-  flex: none;
-  -webkit-user-select: none;
-  user-select: none;
-}
-.sidebar-brand .app-logo { height: 20px; width: auto; flex: none; }
-.sidebar-brand span { font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
-@media (max-width: 1100px) {
-  .sidebar-brand.in-shell {
-    margin: 26px -8px 2px;
-    padding: 0;
-    justify-content: center;
-    height: 32px;
-  }
-}
+
 
 /* ===== v0.73.67 收尾七处（用户真机截图）=====
    1 更新中三处去重只留状态栏 2 悬停浮层不盖盘名+挂载图标
@@ -4000,79 +3678,27 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
    彩色 pill 与动效保留；深浅两套同口径。 */
 
 /* ---- 5 侧栏分界线：主体色同色靠 border 分层 ---- */
-.sidebar { border-right: 1px solid var(--border-strong); }
+
 /* 导航区 ↔ 网盘区：整宽发丝线（负 margin 抵侧栏 padding，
    文字位置不变）。 */
-.drives-head {
-  margin: 6px -8px 0;
-  padding: 8px 16px 4px;
-  border-top: 1px solid var(--border);
-}
+
 /* 网盘区 ↔ 底部 Agent/设置区。 */
-.agent-line {
-  margin: 4px -8px 0;
-  padding: 0 16px;
-  border-top: 1px solid var(--border);
-  border-radius: 0;
-}
+
 /* 网盘行之间发丝分割（Sonar 克制密度，不做卡片边框）：
    只在相邻两行之间，首行与分组头之间不加。 */
-.sidebar-scroll [data-group] > div + div > .mount-card::before,
-.sidebar-scroll [data-group] > .mount-card + .mount-card::before {
-  content: '';
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  top: -2px;
-  height: 1px;
-  background: var(--border-subtle);
-  pointer-events: none;
-}
+
 /* 分组行与盘行层级分清：组间留白、组名更实。 */
-.sidebar-scroll [data-group] + [data-group] .group-row { margin-top: 10px; }
-.group-row .group-name { color: var(--ink); letter-spacing: 0.02em; }
-@media (max-width: 1100px) {
-  .sidebar-scroll [data-group] > div + div > .mount-card::before,
-  .sidebar-scroll [data-group] > .mount-card + .mount-card::before { display: none; }
-}
+
 
 /* ---- 2 悬停浮层避开盘名：盘名让位截断（title 看全），
    挂载图标留在右端不被盖。pending 卡没有浮层，不让位。 ---- */
-.mount-line1 .mount-name {
-  max-width: 100%;
-  transition: max-width 220ms var(--ease);
-}
-.mount-card:not(.pending):hover .mount-line1 .mount-name,
-.mount-card:not(.pending):focus-within .mount-line1 .mount-name {
-  max-width: calc(100% - 100px);
-}
-@media (hover: none) {
-  .mount-card:not(.pending) .mount-line1 .mount-name { max-width: calc(100% - 100px); }
-}
-.mount-card .mount-side-actions { right: 34px; top: 5px; }
+
 
 /* 挂载图标可认：硬盘形态 + 状态色底衬，已挂载不再是小绿块 */
-.mount-fp-icon { width: 22px; height: 22px; border-radius: 6px; }
-.mount-fp-icon.is-on {
-  color: var(--success);
-  background: color-mix(in srgb, var(--success) 14%, transparent);
-}
-.mount-fp-icon.is-on .fp-body { fill: color-mix(in srgb, var(--success) 16%, transparent); }
-.mount-fp-icon.is-on .fp-dot { fill: var(--success); }
-.mount-fp-icon.is-warn { background: color-mix(in srgb, var(--amber) 14%, transparent); }
-.mount-fp-icon.is-error { background: color-mix(in srgb, var(--danger) 12%, transparent); }
-.mount-fp-icon.is-busy,
-.mount-fp-icon.is-unknown { background: color-mix(in srgb, var(--ink-muted) 10%, transparent); }
-.mount-fp-lock { right: -4px; bottom: -4px; }
+
 
 /* ---- 3 容量查不到：短标签「—」+ 悬停原因，不占满第二行 ---- */
-.mount-line2 .mount-quota-unavailable {
-  flex: none;
-  color: var(--ink-muted);
-  font-size: 11px;
-  padding: 0 2px;
-  cursor: help;
-}
+
 
 /* ---- 1 更新中只留状态栏；顶栏只剩警告 pill ---- */
 .toolbar-warning {
@@ -4119,9 +3745,6 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
   .file-table .col-spacer { width: 0; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .mount-line1 .mount-name { transition: none; }
-}
 
 /* ---- 6 顶栏不裁切（v0.73.67）：.browser-sticky 旧负 margin
    -16px 是容器 padding 16px 时代的，容器早改 0/10px，顶栏
@@ -4137,15 +3760,341 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 .browser-toolbar { height: 36px; min-height: 36px; }
 .main-toolbar { height: 38px; }
 /* 全屏无红绿灯：品牌行 84px 预留收掉，顶栏高度不变不留怪空 */
-.is-fullscreen .sidebar-brand.in-shell { padding-left: 16px; }
-@media (max-width: 1100px) {
-  .is-fullscreen .sidebar-brand.in-shell { padding-left: 0; justify-content: center; }
-}
+
 
 /* ---- 7 左上角绿云放大（v0.73.67）：20px → 28px 高（原图
    398:281，宽约 40px），38px 品牌行内尽量大；字标 14→16px
    同步协调；与红绿灯同行对齐不变，窄窗图标轨居中不破。 ---- */
-.sidebar-brand .app-logo { height: 28px; width: auto; }
-.sidebar-brand span { font-size: 16px; }
+
+
 /* 盘名让位时挂载图标钉在右端，不跟随盘名左移进浮层下 */
-.mount-line1 .mount-fp-icon { margin-left: auto; }
+
+
+/* ================= 侧栏语言定版（v0.73.68） =================
+   五批叠覆盖层（62 换色→64 结构→65 侧栏→66 审计→67 收尾）
+   把侧栏样式散在至少六层，每层只解决当批点名的问题，导航/
+   分组/网盘/底部四区各用各的图标、字阶、行高、半径和线。
+   本节是侧栏样式的唯一出处：旧层侧栏规则已删，今后改侧栏
+   只改这一节，不再叠层。口径同步 docs/ui-conventions.md。
+   硬规则不变：网盘双行+挂载图标、彩色 pill、动效、主体色
+   背景、官方图标原图。
+
+   一套语言六项：
+   - 图标：导航线框同族（icons.tsx NavIcon，1.7px/currentColor/
+     16px，选中品牌绿描边）；官方盘图标 18px 盒+光学校正。
+   - 字阶四档：区标题 11/500 muted 字距（网盘/分组同档）；
+     主行 13（导航 400/选中 500、盘名 500）；次行 11（厂商/
+     容量/错误同档）；状态栏 11。
+   - 行高/网格：导航 30、网盘双行固定 46、分组 26、底部 30；
+     图标列 18+间距 8，全栏一条文本左基线（x=34），第二行
+     与盘名左对齐，容量数字右对齐成列。
+   - 半径三档：行选中/hover 6、图标底衬 6、pill/badge 999。
+   - 线：只留区界整宽线（导航↔网盘、网盘↔底部、侧栏右缘
+     border-strong），行间无线靠间距+hover/选中底；容量条
+     与行底留距不叠线。
+   - 状态：挂载图标 18px 无底衬（颜色+形态），不支持的盘留
+     同宽空位；第二行「厂商 · 容量数字」右对齐，错误/授权
+     只出彩色 pill（原因悬停），未知「—」同位置。
+   底部只留设置（Agent 入口在顶部导航、在线数在状态栏）。 */
+
+/* ---- 壳 ---- */
+.sidebar {
+  width: 224px; flex: none; overflow: hidden;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 8px;
+  background: var(--paper); /* 主体色，与主区同色 */
+  border-right: 1px solid var(--border-strong); /* 区界：明显分界 */
+}
+.sidebar.dragging { user-select: none; }
+.sidebar.dragging .mount-card { cursor: grabbing; animation: none; }
+
+/* ---- 品牌行：Logo/字标与红绿灯同行 ---- */
+.sidebar-brand {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  padding: 2px 8px 6px;
+  font-size: 16px; font-weight: 600; letter-spacing: 0.01em;
+}
+.sidebar-brand .app-logo { height: 28px; width: auto; flex: none; display: block; }
+.sidebar-brand.in-shell {
+  height: 38px; margin: -8px -8px 2px; padding: 0 8px 0 84px;
+  -webkit-user-select: none; user-select: none;
+}
+.is-fullscreen .sidebar-brand.in-shell { padding-left: 16px; }
+
+/* ---- 导航：30px 行、滑动胶囊、线框图标 ---- */
+.sidebar-nav { position: relative; display: flex; flex-direction: column; gap: 1px; flex: none; }
+.nav-pill {
+  position: absolute; left: 0; right: 0; top: 0; border-radius: 6px;
+  background: var(--active); pointer-events: none;
+  transition: transform 320ms var(--ease), height 320ms var(--ease);
+}
+.nav-item {
+  display: flex; align-items: center; gap: 8px;
+  height: 30px; min-height: 30px; padding: 0 8px; width: 100%;
+  border: none; border-radius: 6px; background: transparent;
+  color: var(--ink); font-size: 13px; font-weight: 400; line-height: 30px;
+  text-align: left; cursor: pointer;
+  transition: background-color 300ms var(--ease), color 300ms var(--ease), transform 200ms var(--ease);
+}
+.sidebar-nav .nav-item { position: relative; z-index: 1; }
+.nav-item:hover { background: var(--hover); }
+.sidebar-nav .nav-item:hover { background: color-mix(in srgb, var(--hover) 65%, transparent); }
+.nav-item:active { transform: scale(0.985); }
+.nav-item.active { font-weight: 500; }
+.sidebar-nav .nav-item.active { background: transparent; } /* 选中底由滑动胶囊画 */
+.nav-item-bottom.active { background: var(--active); }
+.nav-icon { display: inline-flex; align-items: center; justify-content: center; width: 18px; flex: none; color: var(--ink-secondary); transition: color 300ms var(--ease); }
+.nav-item:hover .nav-icon { color: var(--ink); }
+.nav-item.active .nav-icon { color: var(--success); } /* 选中图标品牌绿描边 */
+.nav-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---- 区标题（网盘/保险库/分组同档） ---- */
+.nav-section {
+  font-size: 11px; font-weight: 500; color: var(--ink-muted);
+  letter-spacing: 0.06em; white-space: nowrap;
+}
+.drives-head {
+  position: relative; flex: none;
+  display: flex; align-items: center; gap: 4px;
+  margin: 6px -8px 0; padding: 8px 16px 4px 42px; /* 标题落文本左基线 x=42 */
+  border-top: 1px solid var(--border); /* 区界：导航↔网盘 */
+}
+.drives-head .icon-btn { font-size: 16px; padding: 2px 8px; }
+/* 保险库标题在滚动区内：无区界线，左基线同口径 */
+.sidebar-scroll .drives-head { margin: 10px 0 0; padding: 4px 8px 4px 34px; border-top: none; }
+
+/* ---- 网盘滚动区：scroll-padding 防半截、上下渐隐、滚动条槽 ---- */
+.sidebar-scroll-wrap { position: relative; flex: 1; min-height: 0; display: flex; }
+.sidebar-scroll-wrap::before,
+.sidebar-scroll-wrap::after {
+  content: ''; position: absolute; left: 0; right: 0; height: 18px;
+  pointer-events: none; z-index: 2; opacity: 0;
+  transition: opacity 220ms var(--ease);
+}
+.sidebar-scroll-wrap::before { top: 0; background: linear-gradient(to bottom, var(--paper), transparent); }
+.sidebar-scroll-wrap::after { bottom: 0; background: linear-gradient(to top, var(--paper), transparent); }
+.sidebar-scroll-wrap.fade-up::before { opacity: 1; }
+.sidebar-scroll-wrap.fade-down::after { opacity: 1; }
+.sidebar-scroll {
+  flex: 1; min-height: 0; min-width: 0;
+  overflow-y: auto; overflow-x: hidden;
+  scrollbar-gutter: stable; /* 容量数字不被滚动条裁 */
+  scroll-padding-block: 6px; /* 选中行滚入时留边，永不半截 */
+  display: flex; flex-direction: column; gap: 2px;
+  padding-bottom: 6px;
+}
+.sidebar-scroll > *, .sidebar-scroll [data-group] { min-width: 0; max-width: 100%; }
+
+/* ---- 分组行：26px，区标题字阶，计数纯灰数字 ---- */
+.group-row {
+  display: flex; align-items: center; gap: 8px;
+  height: 26px; padding: 0 8px; min-width: 0;
+  border-radius: 6px; cursor: pointer;
+  transition: background-color 300ms var(--ease), transform 200ms var(--ease);
+}
+.sidebar-scroll [data-group] + [data-group] .group-row { margin-top: 8px; }
+.group-row:hover { background: var(--hover); }
+.group-chevron {
+  width: 18px; flex: none; padding: 2px 0;
+  border: none; background: none; cursor: pointer;
+  color: var(--ink-muted); font-size: 11px; line-height: 1; text-align: center;
+  border-radius: 6px;
+}
+.group-row .group-name {
+  font-size: 11px; font-weight: 500; color: var(--ink-muted);
+  letter-spacing: 0.06em;
+  flex: 0 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.group-count { flex: none; font-size: 11px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.group-row .group-actions { margin-left: auto; display: none; gap: 2px; flex: none; }
+.group-row:hover .group-actions, .group-row:focus-within .group-actions { display: flex; }
+@media (hover: none) { .group-row .group-actions { display: flex; } }
+.group-empty-note { margin: 2px 8px 6px 34px; font-size: 11px; color: var(--ink-muted); }
+
+/* ---- 网盘行：双行固定 46px、半径 6、行间无线 ---- */
+.mount-card {
+  position: relative;
+  display: flex; align-items: center; gap: 8px;
+  height: 46px; padding: 5px 8px; margin: 0 0 2px 0;
+  max-width: 100%; min-width: 0;
+  border: none; border-radius: 6px; background: transparent;
+  cursor: pointer;
+  transition: background-color 300ms var(--ease), transform 200ms var(--ease), box-shadow 300ms var(--ease);
+}
+.mount-card:hover { background: var(--hover); }
+.mount-card.active { background: var(--active); }
+/* 选中盘左侧 2px 品牌绿指示条（错误红不再压过选中态） */
+.mount-card.active::before {
+  content: ''; position: absolute; left: 0; top: 7px; bottom: 7px;
+  width: 2px; border-radius: 2px; background: var(--brand);
+  pointer-events: none;
+}
+.mount-card.pressing { transform: scale(0.98); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14); }
+.mount-card.drag-source { visibility: hidden; }
+.mount-card.dragging {
+  animation: none; opacity: 0.9; cursor: grabbing;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  z-index: 1000; will-change: transform;
+  background: var(--paper);
+}
+.insert-line {
+  position: fixed; height: 2px; border-radius: 1px;
+  background: var(--brand);
+  box-shadow: 0 0 0 1px rgba(86, 225, 108, 0.35);
+  z-index: 999; pointer-events: none;
+  transition: top 200ms var(--ease);
+}
+/* 官方图标 18px 盒 + 光学校正（原图不动，只调显示缩放） */
+.mount-card > img, .mount-card > svg { flex: none; }
+.mount-card > [data-brand] { width: 18px; height: 18px; object-fit: contain; }
+.mount-card > [data-brand='mega'] { transform: scale(0.82); }
+.mount-card > [data-brand='cloud189'] { transform: scale(1.18); }
+.mount-card > [data-brand='drime'] { transform: scale(0.92); }
+.mount-card > [data-brand='googledrive'] { transform: scale(0.95); }
+.mount-card-text { flex: 1; min-width: 0; }
+.mount-line1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mount-line1 .mount-name {
+  flex: 1 1 auto; min-width: 0;
+  font-size: 13px; font-weight: 500; line-height: 18px; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 100%;
+  transition: max-width 220ms var(--ease);
+}
+/* 悬停浮层出现时盘名让位截断（title 看全），挂载图标钉右端 */
+.mount-card:not(.pending):hover .mount-line1 .mount-name,
+.mount-card:not(.pending):focus-within .mount-line1 .mount-name {
+  max-width: calc(100% - 100px);
+}
+@media (hover: none) {
+  .mount-card:not(.pending) .mount-line1 .mount-name { max-width: calc(100% - 100px); }
+}
+.mount-name { font-size: 13px; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mount-meta { font-size: 11px; color: var(--ink-muted); margin-top: 1px; }
+
+/* 第二行：与盘名左对齐（取消整卡拉宽），厂商左、容量右成列 */
+.mount-line2 {
+  display: flex; align-items: center; gap: 6px;
+  margin-top: 1px; min-width: 0;
+  font-size: 11px; line-height: 16px; color: var(--ink-muted);
+}
+.mount-line2 .mount-provider {
+  flex: 1 1 0; min-width: 0; max-width: 100%;
+  display: inline-flex; overflow: hidden; white-space: nowrap;
+}
+.mount-line2 .mount-vendor { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mount-line2 .mount-sep { flex: none; white-space: pre; }
+.mount-line2 .mount-workspace { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 有 pill 时厂商名让位（图标已标识厂商），工作区名保留可缩 */
+.mount-line2:has(.status-pill) .mount-vendor,
+.mount-line2:has(.badge-amber) .mount-vendor,
+.mount-line2:has(.status-pill) .mount-sep,
+.mount-line2:has(.badge-amber) .mount-sep { display: none; }
+.mount-line2:has(.status-pill):not(:has(.mount-workspace)) .mount-provider,
+.mount-line2:has(.badge-amber):not(:has(.mount-workspace)) .mount-provider { display: none; }
+.mount-line2 .status-pill, .mount-line2 .badge { flex: none; margin-left: auto; }
+.mount-line2 .status-pill { font-size: 10px; padding: 1px 6px; }
+.mount-quota { flex: 0 1 auto; min-width: 0; margin-left: auto; display: flex; align-items: center; }
+.mount-line2 .quota-bar { margin-top: 0; min-width: 0; display: flex; align-items: center; }
+.mount-line2 .quota-text {
+  flex: 0 1 auto; min-width: 0;
+  font-size: 11px; color: var(--ink-muted); text-align: right;
+  font-variant-numeric: tabular-nums; letter-spacing: -0.01em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* 容量细条沉行底、与行底留距、左缘对齐文本基线，不叠分割线 */
+.mount-line2 .quota-track {
+  position: absolute; left: 34px; right: 8px; bottom: 3px;
+  height: 2px; margin-top: 0;
+}
+.mount-line2 .quota-bar .quota-text + .quota-text { display: none; }
+.mount-line2 .quota-placeholder { flex: none; width: 40px; height: 14px; }
+.mount-line2 .mount-quota-unavailable {
+  flex: none; margin-left: auto; padding: 0 2px;
+  font-size: 11px; color: var(--ink-muted); cursor: help;
+}
+
+/* 悬停操作玻璃浮层：避开盘名与挂载图标位 */
+.mount-side-actions {
+  position: absolute; right: 34px; top: 5px; z-index: 3;
+  display: flex; flex-direction: row; gap: 1px; padding: 1px;
+  border-radius: 6px;
+  background: var(--glass); border: 1px solid var(--glass-border);
+  backdrop-filter: blur(14px) saturate(1.4); -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  opacity: 0; pointer-events: none;
+  transform: translateY(-2px);
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+}
+.mount-card:hover .mount-side-actions, .mount-card:focus-within .mount-side-actions {
+  opacity: 1; pointer-events: auto; transform: translateY(0);
+}
+.mount-side-actions .icon-btn { padding: 2px; }
+.mount-card[data-vault-id] .mount-side-actions { right: 8px; }
+@media (hover: none) {
+  .mount-side-actions { opacity: 1; pointer-events: auto; transform: none; }
+}
+
+/* ---- 挂载状态图标：18px 无底衬，颜色+形态表状态 ---- */
+.mount-fp-icon, .mount-fp-slot {
+  position: relative; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; margin-left: auto;
+}
+.mount-fp-icon { color: var(--ink-muted); transition: color 300ms var(--ease); }
+.mount-fp-icon .fp-body { fill: none; }
+.mount-fp-icon.is-on { color: var(--success); }
+.mount-fp-icon.is-off { color: var(--ink-muted); opacity: 0.75; }
+.mount-fp-icon.is-off .fp-dot { fill: none; stroke: currentColor; stroke-width: 1.2; }
+.mount-fp-icon.is-warn { color: var(--amber); }
+.mount-fp-icon.is-error { color: var(--danger); }
+.mount-fp-icon.is-busy, .mount-fp-icon.is-unknown { animation: fp-pulse 1.6s var(--ease) infinite; }
+@keyframes fp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+.mount-fp-icon:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; border-radius: 6px; }
+.mount-fp-lock {
+  position: absolute; right: -4px; bottom: -4px;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 11px; height: 11px; border-radius: 50%;
+  background: var(--paper); color: var(--success);
+}
+.mount-card.active .mount-fp-lock { background: var(--active); }
+
+/* ---- 底部：只留设置，区界整宽线 ---- */
+.sidebar-bottom {
+  flex: none; margin: 4px -8px 0; padding: 6px 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+/* 状态栏字阶并入四档（11px） */
+.status-bar { font-size: 11px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-pill, .mount-line1 .mount-name, .sidebar-scroll-wrap::before, .sidebar-scroll-wrap::after { transition: none; }
+  .mount-fp-icon.is-busy, .mount-fp-icon.is-unknown { animation: none; }
+  .mount-side-actions { transition: none; }
+}
+
+/* ---- 窄窗 <1100px 图标轨（64px） ---- */
+@media (max-width: 1100px) {
+  .sidebar { width: 64px; padding: 12px 8px; }
+  .sidebar .sidebar-brand { justify-content: center; padding: 2px 0 6px; }
+  .sidebar .sidebar-brand span { display: none; }
+  .sidebar-brand.in-shell { margin: 26px -8px 2px; padding: 0; height: 32px; }
+  .is-fullscreen .sidebar-brand.in-shell { padding-left: 0; justify-content: center; }
+  .sidebar .nav-item { justify-content: center; padding: 0; }
+  .sidebar .nav-label { display: none; }
+  .sidebar .drives-head, .sidebar .group-row { display: none; }
+  .sidebar .sidebar-scroll p.muted { display: none; }
+  .sidebar .mount-card { justify-content: center; padding: 5px 0; }
+  .sidebar .mount-card .mount-card-text { display: contents; }
+  .sidebar .mount-card .mount-name, .sidebar .mount-card .mount-line2,
+  .sidebar .mount-card .mount-meta { display: none; }
+  .sidebar .mount-card .mount-line1 { display: contents; }
+  .sidebar .mount-card .mount-fp-icon {
+    position: absolute; top: 1px; right: 1px;
+    background: var(--paper); border-radius: 999px;
+  }
+  .sidebar .mount-card .mount-fp-slot { display: none; }
+  .sidebar .mount-card .mount-side-actions { display: none; }
+  .sidebar-bottom { margin: 4px -8px 0; padding: 6px 8px 0; }
+}

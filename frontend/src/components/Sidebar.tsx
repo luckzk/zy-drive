@@ -15,7 +15,7 @@
 // cloud files are never touched.
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { isDesktopShell, type AgentStatus, type Cloud189Family, type FPDomainStatus, type Mount, type MountQuota, type MountSummary } from '../rpc'
+import { isDesktopShell, type Cloud189Family, type FPDomainStatus, type Mount, type MountQuota, type MountSummary } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
@@ -48,7 +48,9 @@ function shortStatusLabel(st: string): string {
 }
 
 function MountFPIcon({ mount, fp, staleNote }: { mount: Mount; fp?: FPDomainStatus; staleNote?: string }) {
-  if (!mount.caps?.supportsFileProvider) return null
+  // v0.73.68：不支持 File Provider 的盘留同宽空位，右列对齐，
+  // 不再时有时无（空位不表状态、不冒充未挂载）。
+  if (!mount.caps?.supportsFileProvider) return <span className="mount-fp-slot" aria-hidden />
   let cls = 'is-unknown'
   let title = '挂载状态读取中…'
   if (fp) {
@@ -131,7 +133,10 @@ function quotaTitle(q: MountQuota | undefined): string | undefined {
   if (!q) return undefined
   if (q.error) return `容量暂不可用：${q.error}`
   if (q.unlimited) return '不限量'
-  if (q.total > 0) return `已用 ${formatQuotaSize(q.used)} / ${formatQuotaSize(q.total)}${q.isLocalDisk ? '（本机磁盘）' : ''}`
+  if (q.total > 0)
+    return q.orgUsed && q.orgUsed > 0
+      ? `已用 ${formatQuotaSize(q.used)} · 组织 ${formatQuotaSize(q.orgUsed)} / ${formatQuotaSize(q.total)}`
+      : `已用 ${formatQuotaSize(q.used)} / ${formatQuotaSize(q.total)}${q.isLocalDisk ? '（本机磁盘）' : ''}`
   return `已用 ${formatQuotaSize(q.used)}`
 }
 
@@ -172,15 +177,12 @@ export default function Sidebar({
   // while mountsLoading is true and no mountFilter is set.
   mountSummaries,
   pendingMountIds,
-  agentStatus,
   onGroupsChanged,
   onAddMount,
   onRemoveMount,
   onRefreshQuota,
   onMountsReordered,
   onToast,
-  runningTransfers,
-  onManageAgents,
   // v0.26.0：分享页只列支持列分享的盘（caps.supportsShareList）。
   // 传了它就只渲染通过的盘（分组、计数、分组头点选都按可见
   // 的算），没传就是全部——浏览页不受影响。拖拽排序在过滤
@@ -217,7 +219,7 @@ export default function Sidebar({
   // v0.73.67：「正在更新…上次更新」侧栏一行已去掉（与顶栏、
   // 状态栏三处重复），只留底部状态栏一处带上次更新时间；
   // 刷新失败警告也在状态栏整句可见。侧栏不再占这一行高。
-  agentStatus: AgentStatus | null
+  // v0.73.68：底部 Agent 行已删（与顶部 Agent 管理导航、状态栏在线数三处重复），底部只留设置。
   onGroupsChanged: () => void
   onAddMount: () => void
   onRemoveMount: (id: string) => void
@@ -235,11 +237,6 @@ export default function Sidebar({
   // 密码；现在改名直接调 UpdateMountMeta，换凭证走设置 →
   // “重新授权”，两者分开。
   onToast?: (message: string, tone?: 'ok' | 'error') => void
-  // v0.54.0: 进行中的传输数（running + queued），Agent 卡片
-  // 有在跑任务时显示“在跑 N 个任务”。
-  runningTransfers?: number
-  // v0.54.0: Agent 卡片“管理 Agent”按钮——跳到设置 → Agent 节。
-  onManageAgents?: () => void
   mountFilter?: (m: Mount) => boolean
   mountFilterEmptyNote?: string
   vaults?: VaultInfo[]
@@ -346,7 +343,7 @@ export default function Sidebar({
   // 几何在滚动时重测。
   const LONG_PRESS_MS = 400
   const DRAG_TOLERANCE_PX = 6
-  const CARD_GAP_PX = 6 // .mount-card 的 margin-bottom
+  const CARD_GAP_PX = 2 // .mount-card 的 margin-bottom（v0.73.68 定版行距）
   const DROP_ANIM_MS = 200
   const EDGE_SCROLL_PX = 48
   const EDGE_SCROLL_STEP = 12
@@ -454,8 +451,36 @@ export default function Sidebar({
   // 列表自己滚）。拖拽边缘自动滚动读它的 scrollTop / rect，
   // 不再读 aside（aside 本身不再滚动）。
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  // v0.73.68 滚动裁切修复：上下沿渐隐提示可滚（canScroll 状态
+  // 驱动遮罩显隐）；选中盘变化/分组折叠后把选中行滚到完整
+  // 可见（block nearest + CSS scroll-padding），永不半截——
+  // 截图里 zk-dropbox 只剩「Dropbox —」灰条就是首行被切。
+  const [scrollFade, setScrollFade] = useState({ up: false, down: false })
+  const updateScrollFade = () => {
+    const el = scrollRef.current
+    if (!el) return
+    const up = el.scrollTop > 2
+    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 2
+    setScrollFade((prev) => (prev.up === up && prev.down === down ? prev : { up, down }))
+  }
+  useEffect(() => {
+    updateScrollFade()
+    window.addEventListener('resize', updateScrollFade)
+    return () => window.removeEventListener('resize', updateScrollFade)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mounts.length, collapsedGroups])
   const lineRef = useRef<HTMLDivElement | null>(null)
   const [dragMountId, setDragMountId] = useState<string | null>(null)
+  useEffect(() => {
+    if (!activeMountId || dragMountId) return
+    const raf = requestAnimationFrame(() => {
+      const el = scrollRef.current?.querySelector<HTMLElement>(`[data-mount-id="${CSS.escape(activeMountId)}"]`)
+      el?.scrollIntoView({ block: 'nearest' })
+      updateScrollFade()
+    })
+    return () => cancelAnimationFrame(raf)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeMountId, collapsedGroups])
   const [pressMountId, setPressMountId] = useState<string | null>(null)
   const dragRef = useRef<DragInfo | null>(null)
   // 拖拽结束后的 click 会落在卡片上：拦截掉，否则刚拖完又
@@ -987,7 +1012,7 @@ export default function Sidebar({
               onClick={() => onNavigate(p)}
               aria-current={page === p ? 'page' : undefined}
             >
-              <NavIcon page={p} size={16} /> <span className="nav-label">{label}</span>
+              <span className="nav-icon"><NavIcon page={p} size={16} /></span> <span className="nav-label">{label}</span>
             </button>
           )
         })}
@@ -1035,7 +1060,8 @@ export default function Sidebar({
           </div>
         )}
       </div>
-      <div ref={scrollRef} className="sidebar-scroll">
+      <div className={`sidebar-scroll-wrap${scrollFade.up ? ' fade-up' : ''}${scrollFade.down ? ' fade-down' : ''}`}>
+      <div ref={scrollRef} className="sidebar-scroll" onScroll={updateScrollFade}>
       {error && <div className="error-box">{error}</div>}
       {loading && mounts.length === 0 && !(mountSummaries && mountSummaries.length > 0) ? (
         <div style={{ display: 'grid', gap: 8, padding: '4px 0' }}>
@@ -1120,7 +1146,7 @@ export default function Sidebar({
                 ) : (
                   <>
                     <span className="group-name" title={groupLabel(g)}>{groupLabel(g)}</span>
-                    <span className="badge badge-slate">{rows.length}</span>
+                    <span className="group-count">{rows.length}</span>
                   </>
                 )}
               </span>
@@ -1215,7 +1241,7 @@ export default function Sidebar({
                 const s = row.summary
                 return (
                   <div key={`sk-${s.id}`} className="mount-card" style={{ cursor: 'default' }} title={s.displayName} aria-label={`${s.displayName} 加载中`}>
-                    <BrandLogo provider={s.provider} endpointHost={s.endpointHost} size={16} />
+                    <BrandLogo provider={s.provider} endpointHost={s.endpointHost} size={18} />
                     <div className="mount-card-text" style={{ flex: 1, minWidth: 0 }}>
                       <div className="mount-line1">
                         <span className="mount-name" title={s.displayName}>{s.displayName}</span>
@@ -1268,7 +1294,7 @@ export default function Sidebar({
                     }}
                     onPointerDown={isPending ? undefined : onMountPointerDown(m)}
                   >
-                    <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={16} />
+                    <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
                     <div className="mount-card-text" style={{ flex: 1, minWidth: 0 }}>
                       {/* v0.73.65 双行（用户否决单行）：第一行官方
                           图标+盘名+挂载状态图标，出错 pill 不再挤
@@ -1278,14 +1304,24 @@ export default function Sidebar({
                         <MountFPIcon mount={m} fp={fpStatus?.[m.id]} staleNote={fpStaleNote || undefined} />
                       </div>
                       {m.loadError ? (
+                        // v0.73.68 错误单报：第二行只留厂商灰字 +
+                        // 彩色 pill 短标签，原因全文进悬停（与授权
+                        // 过期口径一致），不再红字整行 + pill 双报
+                        // 且双截断。
                         <div className="mount-line2 mount-error-line">
-                          <span className="mount-error" title={`${providerLabel(m.provider)} · 加载失败：${m.loadError}`}>
-                            {providerLabel(m.provider)} · {m.loadError.replace(/^加载失败[：:]\s*/, '')}
+                          <span className="mount-provider">
+                            <span className="mount-vendor">{providerLabel(m.provider)}</span>
                           </span>
-                          {st && m.verified && (
-                            <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`} title={st}>{shortStatusLabel(st)}</span>
+                          {m.verified ? (
+                            <span
+                              className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' || !st ? 'status-pill-red' : 'status-pill-amber'}`}
+                              title={`${m.displayName} 加载失败：${m.loadError.replace(/^加载失败[：:]\s*/, '')}`}
+                            >
+                              {st ? shortStatusLabel(st) : '出错'}
+                            </span>
+                          ) : (
+                            <span className="badge badge-amber" title={`${m.displayName} 加载失败：${m.loadError.replace(/^加载失败[：:]\s*/, '')}`}>未验证</span>
                           )}
-                          {!m.verified && <span className="badge badge-amber">未验证</span>}
                         </div>
                       ) : (
                         <div className="mount-line2">
@@ -1412,41 +1448,24 @@ export default function Sidebar({
           里的行内输入，现已改成底部的 NewGroupDialog 弹窗。 */}
       </div>
 
-      {/* v0.55.0：整卡点开跳到设置 → Agent 节（与“管理 Agent”
-          按钮同一目的地）；之前只去设置页顶，用户要点两次才到
-          Agent 节。“管理 Agent”按钮保留，同一动作。 */}
+      </div>
+
       {page === 'gallery' && <GalleryCacheCard onToast={onToast} />}
 
-      <button
-        type="button"
-        className="agent-line"
-        title="管理 Agent"
-        onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}
-      >
-        <span className={`sb-dot ${agentStatus && agentStatus.online > 0 ? 'sb-dot-on' : 'sb-dot-off'}`} aria-hidden />
-        {/* v0.73.65 去重：在线数只留底部状态栏，这里只留入口
-            本身独有的信息——默认 Agent 名与在跑传输数；在线与
-            否仍由左侧圆点表示。 */}
-        <span className="agent-line-text">
-          Agent{agentStatus ? (agentStatus.default ? ` · ${agentStatus.default}` : ' · 未设默认') : ' 未配置'}
-          {runningTransfers != null && runningTransfers > 0 ? ` · 在跑 ${runningTransfers}` : ''}
-        </span>
-        <span aria-hidden>›</span>
-      </button>
-
-      {/* 设置（v0.17.1）：从顶部导航移到左下角、Agent 卡片下方。
-          与顶部导航项同一套 .nav-item 样式与激活态，stagger 序号
-          是顶部六项之后（browse 0、sync 1、shares 2、favorites 3、
-          recents 4、trash 5 → 这里 6，入场延迟保持顺序）。 */}
-      <button
-        className={`nav-item nav-item-bottom nav-enter${page === 'settings' ? ' active' : ''}`}
-        style={staggerStyle(6)}
-        title={t(lang, 'settings')}
-        onClick={() => onNavigate('settings')}
-        aria-current={page === 'settings' ? 'page' : undefined}
-      >
-        <NavIcon page="settings" size={16} /> <span className="nav-label">{t(lang, 'settings')}</span>
-      </button>
+      {/* 底部只留设置（v0.73.68 去重：底部 Agent 行与顶部
+          Agent 管理导航、状态栏在线数三处重复，已删）。区界
+          整宽线在 .sidebar-bottom 上。 */}
+      <div className="sidebar-bottom">
+        <button
+          className={`nav-item nav-item-bottom nav-enter${page === 'settings' ? ' active' : ''}`}
+          style={staggerStyle(6)}
+          title={t(lang, 'settings')}
+          onClick={() => onNavigate('settings')}
+          aria-current={page === 'settings' ? 'page' : undefined}
+        >
+          <span className="nav-icon"><NavIcon page="settings" size={16} /></span> <span className="nav-label">{t(lang, 'settings')}</span>
+        </button>
+      </div>
 
       {/* 新建分组弹窗（v0.41.0）：和新增网盘一样的声明式
           .dialog-backdrop + .dialog，不再是行内输入。 */}
