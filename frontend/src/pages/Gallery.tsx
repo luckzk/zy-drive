@@ -2305,7 +2305,7 @@ function AddSourceDialog({
             role="alert"
             style={{
               margin: '0 4px 8px', padding: '8px 12px', fontSize: 13,
-              color: '#8a5a00', background: '#fdf3e0', borderRadius: 8,
+              color: 'var(--pill-amber-ink)', background: 'var(--pill-amber-bg)', borderRadius: 8,
             }}
           >
             {overlapNotice}

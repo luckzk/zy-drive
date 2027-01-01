@@ -761,7 +761,7 @@ export default function SyncJobsPage({
                       <span className="sync-list-name">{j.name}</span>
                       {isJobRunning(j) ? (
                         <>
-                          <span className="badge badge-green">运行中</span>
+                          <span className="badge badge-green"><span className="pulse-dot" aria-hidden style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: 'currentColor', marginRight: 5 }} />运行中</span>
                           {j.enabled === false && <span className="badge badge-amber">已停用</span>}
                         </>
                       ) : j.enabled === false ? (
@@ -823,7 +823,7 @@ export default function SyncJobsPage({
                     )}{' '}
                     {isJobRunning(job) ? (
                       <>
-                        <span className="badge badge-green">运行中</span>
+                        <span className="badge badge-green"><span className="pulse-dot" aria-hidden style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: 'currentColor', marginRight: 5 }} />运行中</span>
                         {job.enabled === false && (
                           <>
                             {' '}

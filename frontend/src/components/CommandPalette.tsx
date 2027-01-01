@@ -24,6 +24,7 @@ import { api, friendlyError, type SearchGroup } from '../api/client'
 import { formatSize, formatTime } from '../lib/format'
 import { useClosing } from './motion'
 import { FileTypeIcon } from './icons'
+import TypePill from './TypePill'
 
 export interface PaletteResult {
   name: string
@@ -371,6 +372,7 @@ export default function CommandPalette({
                         <FileTypeIcon name={r.name} isDir={r.isDir} />
                       </span>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{highlight(r.name, query)}</span>
+                      <TypePill name={r.name} isDir={r.isDir} />
                       {showPath && <span className="muted">· {r.path}</span>}
                       <span className="muted" style={{ marginLeft: 'auto', flexShrink: 0, fontSize: 12 }}>
                         {!r.isDir && `${formatSize(r.size)} · `}

@@ -940,7 +940,7 @@ export default function Sidebar({
                 ) : (
                   <>
                     <span className="group-name">{groupLabel(g)}</span>
-                    <span className="badge">{rows.length}</span>
+                    <span className="badge badge-slate">{rows.length}</span>
                   </>
                 )}
               </span>
@@ -1036,7 +1036,7 @@ export default function Sidebar({
                 return (
                   <div key={`sk-${s.id}`} className="mount-card" style={{ cursor: 'default' }} title={s.displayName} aria-label={`${s.displayName} 加载中`}>
                     <BrandLogo provider={s.provider} endpointHost={s.endpointHost} />
-                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
+                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 18 }}>
                       <div className="mount-name" title={s.displayName}>
                         {s.displayName}
                       </div>
@@ -1092,14 +1092,15 @@ export default function Sidebar({
                     onPointerDown={isPending ? undefined : onMountPointerDown(m)}
                   >
                     <BrandLogo provider={m.provider} endpointHost={m.endpointHost} />
-                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 28 }}>
+                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 18 }}>
                       <div className="mount-name" title={m.displayName}>
                         {m.displayName}
                       </div>
                       <div className="mount-meta">
-                        {providerLabel(m.provider)}
-                        {m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}
-                        {st && m.verified ? ` · ${st}` : ''}
+                        <span>{providerLabel(m.provider)}{m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}</span>
+                        {st && m.verified && (
+                          <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`}>{st}</span>
+                        )}
                         {!m.verified && (
                           <span className="badge badge-amber" style={{ marginLeft: 6 }}>
                             未验证
@@ -1233,8 +1234,15 @@ export default function Sidebar({
           Agent 节。“管理 Agent”按钮保留，同一动作。 */}
       {page === 'gallery' && <GalleryCacheCard onToast={onToast} />}
 
-      <div className="card agent-card" style={{ padding: 12, cursor: 'pointer' }} onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}>
-        <div style={{ fontSize: 13, fontWeight: 400 }}>Agent</div>
+      <div className="card agent-card" style={{ padding: '10px 8px', cursor: 'pointer' }} onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}>
+        <div style={{ fontSize: 13, fontWeight: 500, display: 'flex', alignItems: 'center', gap: 7 }}>
+          Agent
+          {agentStatus && agentStatus.total > 0 && (
+            <span className={`status-pill ${agentStatus.online > 0 ? 'status-pill-green' : 'status-pill-gray'}`}>
+              {agentStatus.online > 0 ? '在线' : '离线'}
+            </span>
+          )}
+        </div>
         {agentStatus ? (
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
             {agentStatus.online}/{agentStatus.total} 在线
@@ -1512,7 +1520,7 @@ function AddFamilyMountDialog({
                   onChange={() => setSelected(f.familyId)}
                 />
                 <span>{f.name ? `家庭云·${f.name}` : '家庭云'}</span>
-                {f.added && <span className="badge">已添加{f.mountName ? `（${f.mountName}）` : ''}</span>}
+                {f.added && <span className="badge badge-green">已添加{f.mountName ? `（${f.mountName}）` : ''}</span>}
               </label>
             ))}
           </div>

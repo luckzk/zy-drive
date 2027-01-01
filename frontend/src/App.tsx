@@ -1416,7 +1416,7 @@ export default function App() {
             stroke="currentColor"
             strokeWidth="2"
             strokeLinecap="round"
-            style={{ position: 'absolute', left: 12, color: 'var(--muted)', pointerEvents: 'none' }}
+            style={{ position: 'absolute', left: 12, color: 'var(--ink-muted)', pointerEvents: 'none' }}
           >
             <circle cx="11" cy="11" r="7" />
             <line x1="21" y1="21" x2="16.5" y2="16.5" />
@@ -1435,12 +1435,12 @@ export default function App() {
               right: 10,
               fontFamily: 'inherit',
               fontSize: 11.5,
-              background: 'var(--card)',
-              border: '1px solid var(--border)',
+              background: 'var(--active)',
+              border: '1px solid var(--border-subtle)',
               borderBottomWidth: 2,
               borderRadius: 6,
               padding: '2px 7px',
-              color: 'var(--muted)',
+              color: 'var(--ink-muted)',
               pointerEvents: 'none',
             }}
           >
@@ -1676,6 +1676,29 @@ export default function App() {
             ))}
         </main>
       </div>
+
+      {/* v0.73.62 底部状态栏（Sonar 式）：只显示 App 真实状态——
+          网盘数（加载中标更新中）、进行中传输、同步任务数、Agent
+          在线（取不到不显示，绝不编数字、不假装正常）。 */}
+      <footer className="status-bar" aria-label="状态栏">
+        <span className="sb-item">
+          <span className={`sb-dot ${mountsLoading ? 'sb-dot-warn' : mounts.length > 0 ? 'sb-dot-on' : 'sb-dot-off'}`} aria-hidden />
+          {mountsLoading ? '网盘更新中…' : `${mounts.length} 个网盘`}
+        </span>
+        {transfers.filter((t) => t.status === 'running' || t.status === 'queued').length > 0 && (
+          <span className="sb-item sb-pill meta-pill-purple">
+            传输中 {transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}
+          </span>
+        )}
+        {syncJobCount > 0 && <span className="sb-item sb-pill meta-pill-blue">{syncJobCount} 个同步任务</span>}
+        <span className="sb-spacer" />
+        {agentStatus && agentStatus.total > 0 && (
+          <span className="sb-item">
+            <span className={`sb-dot ${agentStatus.online > 0 ? 'sb-dot-on' : 'sb-dot-off'}`} aria-hidden />
+            Agent {agentStatus.online}/{agentStatus.total} 在线
+          </span>
+        )}
+      </footer>
 
       <TransferDock transfers={transfers} feedback={transferFeedback} mounts={mounts} onRetry={() => void loadTransfers()} onToast={pushToast} onGoToSyncJobs={() => navigate('sync')} openNonce={transferOpenNonce} />
 

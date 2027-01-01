@@ -106,7 +106,7 @@ export function DrivesSection({
               <span className={m.status === 'ok' ? 'dot dot-green' : 'dot dot-red'} />
               <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
               {m.displayName}
-              <span className="badge" style={{ marginLeft: 8 }}>
+              <span className="badge badge-indigo" style={{ marginLeft: 8 }}>
                 {providerLabel(m.provider)}
               </span>
               {m.status === 'auth_expired' && (

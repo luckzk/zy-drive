@@ -16,6 +16,7 @@ import { formatTime } from '../lib/format'
 import { parentDirOf, type LocateTarget } from '../lib/locate'
 import { Skeleton } from '../components/motion'
 import { FileTypeIcon, IconFolder, IconOpenExternal, IconTrash } from '../components/icons'
+import TypePill from '../components/TypePill'
 import StarButton from '../components/StarButton'
 
 export default function FavoritesPage({
@@ -160,12 +161,13 @@ export default function FavoritesPage({
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={item.name}>
                           {item.name}
                         </span>
+                        {!item.locked && <TypePill name={item.name} isDir={item.isDir} />}
                         {item.locked && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>已锁定，解锁后显示</span>}
                         {!item.valid && <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>原文件已不在</span>}
                       </span>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      <span className="badge">{mountName(item)}</span>
+                      <span className="badge badge-indigo">{mountName(item)}</span>
                     </td>
                     <td style={{ maxWidth: 0 }}>
                       <span

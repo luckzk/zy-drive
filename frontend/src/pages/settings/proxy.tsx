@@ -100,7 +100,7 @@ export function ProxySection({
             <div className="agent-main">
               <div className="agent-name">
                 {p.name}
-                <span className="badge" style={{ marginLeft: 8 }}>
+                <span className="badge badge-purple" style={{ marginLeft: 8 }}>
                   {p.type}
                 </span>
               </div>
@@ -144,7 +144,7 @@ export function ProxySection({
               <div className="agent-main">
                 <div className="agent-name">
                   {c.name}
-                  <span className="badge" style={{ marginLeft: 8 }}>
+                  <span className="badge badge-purple" style={{ marginLeft: 8 }}>
                     {c.type}
                   </span>
                 </div>
@@ -211,7 +211,7 @@ export function ProxySection({
               <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
                 {m.displayName}
-                <span className="badge" style={{ marginLeft: 8 }}>
+                <span className="badge badge-indigo" style={{ marginLeft: 8 }}>
                   {providerLabel(m.provider)}
                 </span>
                 {pendingMountIds.includes(m.id) && (

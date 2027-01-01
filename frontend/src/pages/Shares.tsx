@@ -273,7 +273,7 @@ export default function SharesPage({
                           码”）。 */}
                       <span className={`badge ${expired ? 'badge-red' : 'badge-green'}`}>{expired ? '已过期' : '有效'}</span>
                       {s.hasPassword && (
-                        <span className="badge" style={{ marginLeft: 4 }}>
+                        <span className="badge badge-purple" style={{ marginLeft: 4 }}>
                           带密码
                         </span>
                       )}

@@ -17,6 +17,7 @@ import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
 import { FileTypeIcon, IconPlay, IconShare } from './icons'
 import StarButton from './StarButton'
+import TypePill from './TypePill'
 import { tierOf } from './previewShared'
 import { EqualizerBars } from './musicShared'
 
@@ -128,6 +129,7 @@ export default function FileTable({
       <colgroup>
         <col style={{ width: 32 }} />
         <col />
+        <col style={{ width: 76 }} />
         <col style={{ width: 96 }} />
         <col style={{ width: 160 }} />
         {favoriteRefs && <col style={{ width: 32 }} />}
@@ -146,6 +148,7 @@ export default function FileTable({
             />
           </th>
           <th>{sortLabel('name', '名称')}</th>
+          <th>类型</th>
           <th className="num">{sortLabel('size', '大小')}</th>
           <th>{sortLabel('modTime', '修改时间')}</th>
           {favoriteRefs && <th style={{ width: 32 }} aria-label="收藏" />}
@@ -196,7 +199,7 @@ export default function FileTable({
                   {/* v0.72.10: S3 非标准存储类型小徽标（IA/GIR/GDA…），
                       标准不显示免噪音；flex:none 不挤压文件名。 */}
                   {!n.isDir && storageClassBadge(n.storageClass) && (
-                    <span className="badge storage-badge" title={`存储类型：${storageClassLabel(n.storageClass)}`}>
+                    <span className="badge badge-cyan storage-badge" title={`存储类型：${storageClassLabel(n.storageClass)}`}>
                       {storageClassBadge(n.storageClass)}
                     </span>
                   )}
@@ -208,7 +211,7 @@ export default function FileTable({
                     </span>
                   )}
                   {n.sharedReadOnly && (
-                    <span className="badge storage-badge" title="别人分享给你的，只读，不能改">
+                    <span className="badge badge-amber storage-badge" title="别人分享给你的，只读，不能改">
                       只读
                     </span>
                   )}
@@ -220,7 +223,7 @@ export default function FileTable({
                   )}
                   {isPlayingRow && (
                     <span className="row-eq-slot" aria-hidden>
-                      {playing && <EqualizerBars color="#16a34a" />}
+                      {playing && <EqualizerBars color="var(--success)" />}
                     </span>
                   )}
                   {isPlayingRow && <span className="now">正在播放</span>}
@@ -240,6 +243,7 @@ export default function FileTable({
                   )}
                 </span>
               </td>
+              <td><TypePill name={n.name} isDir={n.isDir} /></td>
               <td className="num">{n.isDir ? '—' : formatSize(n.size)}</td>
               <td className="muted">{formatTime(n.modTime)}</td>
               {favoriteRefs && (

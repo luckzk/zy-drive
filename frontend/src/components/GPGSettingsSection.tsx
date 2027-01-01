@@ -265,11 +265,11 @@ export default function GPGSettingsSection({
                     已解锁
                   </span>
                 ) : k.hasPassphrase ? (
-                  <span className="badge" style={{ marginLeft: 8 }}>
+                  <span className="badge badge-amber" style={{ marginLeft: 8 }}>
                     已锁定
                   </span>
                 ) : (
-                  <span className="badge" style={{ marginLeft: 8 }}>
+                  <span className="badge badge-cyan" style={{ marginLeft: 8 }}>
                     无密码
                   </span>
                 )}

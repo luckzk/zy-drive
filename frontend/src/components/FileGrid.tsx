@@ -15,6 +15,7 @@ import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
 import { FileTypeIcon, IconDownload, IconExpand, IconPlay } from './icons'
 import StarButton from './StarButton'
+import TypePill from './TypePill'
 import { tierOf } from './previewShared'
 import { api } from '../api/client'
 import {
@@ -353,11 +354,12 @@ export default function FileGrid({
               {n.name}
             </span>
             <span className="file-grid-meta">
-              {n.isDir ? '—' : formatSize(n.size)} · {formatTime(n.modTime)}
+              <TypePill name={n.name} isDir={n.isDir} />
+              <span>{n.isDir ? '—' : formatSize(n.size)} · {formatTime(n.modTime)}</span>
               {isPlayingRow && (
                 <>
                   {' · '}
-                  <span className="now">正在播放</span> {playing && <EqualizerBars color="#16a34a" />}
+                  <span className="now">正在播放</span> {playing && <EqualizerBars color="var(--success)" />}
                 </>
               )}
             </span>

@@ -1402,6 +1402,11 @@ export default function SettingsPage({
     { id: 'pro', label: 'Pro' },
     { id: 'about', label: t(lang, 'about') },
   ]
+  const TAB_DOT: Record<SettingsSection, string> = {
+    general: '#3b82f6', search: '#06b6d4', network: '#14b8a6', proxy: '#8b5cf6',
+    drives: '#22c55e', sync: '#f97316', player: '#ec4899', gpg: '#eab308',
+    cache: '#84cc16', mount: '#6366f1', agent: '#0ea5e9', pro: '#f43f5e', about: '#94a3b8',
+  }
   const TAB_ORDER: SettingsSection[] = TABS.map((tb) => tb.id)
   const [activeTab, setActiveTab] = useState<SettingsSection>('general')
   // v0.72.10：顶栏 tabs 单行横滑（CSS overflow-x），选中项
@@ -1485,6 +1490,8 @@ export default function SettingsPage({
             className={`settings-tab${activeTab === tb.id ? ' settings-tab-active' : ''}`}
             onClick={() => switchTab(tb.id)}
           >
+            {/* v0.73.62 设置分类彩色点（彩色分类扩大到设置面） */}
+            <span className="tab-dot" style={{ background: TAB_DOT[tb.id] }} aria-hidden />
             {tb.label}
           </button>
         ))}

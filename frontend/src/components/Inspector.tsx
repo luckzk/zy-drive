@@ -19,6 +19,7 @@
 import type { Mount, Node } from '../rpc'
 import { FileTypeIcon, IconClose } from './icons'
 import StarButton from './StarButton'
+import TypePill from './TypePill'
 import { InspectorBasicInfo, InspectorDetails } from './InspectorInfo'
 import PreviewPane from './PreviewPane'
 import type { ToastFn } from './Toasts'
@@ -73,7 +74,7 @@ export default function Inspector({
       // （280px，500ms 过渡），这里不再写死 width: 280；窄
       // 窗时同一列改浮层（tokens.css 的断点）。
       className={`inspector${closing ? ' inspector-exit' : ' inspector-enter'}`}
-      style={{ minWidth: 0, borderLeft: '1px solid var(--border)', padding: 16, overflowY: 'auto' }}
+      style={{ minWidth: 0, borderLeft: '1px solid var(--border-subtle)', background: 'var(--sidebar-bg)', padding: 16, overflowY: 'auto' }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <h2 style={{ margin: 0 }}>详情</h2>
@@ -88,10 +89,15 @@ export default function Inspector({
           <FileTypeIcon name={node.name} isDir={node.isDir} size={32} />
         </span>
         <div style={{ minWidth: 0 }}>
-          <p style={{ margin: 0, fontSize: 16, wordBreak: 'break-all' }}>{node.name}</p>
+          <p style={{ margin: 0, fontSize: 14, fontWeight: 500, wordBreak: 'break-all' }}>{node.name}</p>
           <p className="muted" style={{ margin: '3px 0 0', fontSize: 12, wordBreak: 'break-all' }}>
             {mount ? `${mount.displayName} · ${node.path}` : node.path}
           </p>
+          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 7 }}>
+            <TypePill name={node.name} isDir={node.isDir} />
+            {mount && <span className="type-pill meta-pill-indigo">{mount.displayName}</span>}
+            {node.shared && <span className="type-pill meta-pill-cyan">{node.sharedReadOnly ? '已分享 · 只读' : '已分享'}</span>}
+          </div>
         </div>
       </div>
 

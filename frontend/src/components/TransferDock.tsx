@@ -43,6 +43,12 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
   // 「移动」徽标与复制区分（源文件传完会被删，要看得出来）。
   const kindLabel = (t: Transfer) =>
     t.kind === 'copy' ? '复制' : t.kind === 'upload' ? '上传' : '下载'
+  // v0.73.62 方向彩色 pill：上传绿 / 下载蓝 / 复制紫（彩色分类扩大）。
+  const kindPill = (t: Transfer) => (
+    <span className={`dir-pill ${t.kind === 'copy' ? 'dir-copy' : t.kind === 'upload' ? 'dir-upload' : 'dir-download'}`}>
+      {kindLabel(t)}
+    </span>
+  )
 
   // v0.31.0：重试成功走右上角 Toast；失败留行内 error-box。
   const [retryError, setRetryError] = useState<string | null>(null)
@@ -252,7 +258,7 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
                             时回退到 srcRef。目标路径移到下面的
                             细行里。 */}
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {kindLabel(t)} · {t.displayName || t.srcRef}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}
+                          {kindPill(t)}{t.displayName || t.srcRef}{t.deleteSource && <span className="badge badge-orange" style={{ marginLeft: 6 }}>移动</span>}
                         </span>
                         <span style={{ display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}>
                           <span className="muted">
@@ -305,7 +311,7 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
                   <div key={t.id} className="transfer-row stagger-item" style={staggerStyle(i)}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {kindLabel(t)} · {t.displayName || t.srcRef}{t.deleteSource && <span className="badge" style={{ marginLeft: 6 }}>移动</span>}{t.instant && <span className="badge" style={{ marginLeft: 6 }}>秒传</span>}
+                        {kindPill(t)}{t.displayName || t.srcRef}{t.deleteSource && <span className="badge badge-orange" style={{ marginLeft: 6 }}>移动</span>}{t.instant && <span className="badge badge-lime" style={{ marginLeft: 6 }}>秒传</span>}
                       </span>
                       <span className="muted" style={{ whiteSpace: 'nowrap' }}>
                         {transferStatusLabel(t.status)} · {formatTime(t.updatedAt)}

@@ -113,7 +113,7 @@ export default function VaultSection({
         <span className="nav-section" style={{ margin: 0, flex: 1 }}>
           保险库
         </span>
-        <span className="badge">{vaults.length}</span>
+        <span className="badge badge-purple">{vaults.length}</span>
         <button
           className="icon-btn"
           title="新建或添加已有保险库"

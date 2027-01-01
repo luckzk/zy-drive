@@ -157,7 +157,7 @@ export function DropHighlight({ dragOver }: { dragOver: boolean }) {
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        background: '#f0fdf4',
+        background: 'color-mix(in srgb, var(--brand) 12%, transparent)',
         border: '2px dashed var(--brand)',
         borderRadius: 'var(--radius)',
         opacity: dragOver ? 1 : 0,
