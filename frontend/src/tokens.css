@@ -3891,3 +3891,105 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 [data-theme='dark'] { --active: #2e3036; --selected: #2e3036; --hover: #1f2125; }
 .mount-fp-icon.is-on .fp-dot { fill: var(--paper); }
 .mount-fp-lock { background: var(--paper); }
+
+/* ===== v0.73.66 审计修复层 =====
+   容量保数字 / 挂载图标可达 / 窄窗图标轨补齐 / 顶栏小字。 */
+
+/* 容量优先保数字：厂商名可缩省略（flex+min-width:0 修正），
+   容量与 pill 不缩；有 pill 时厂商名让位（图标已标识厂商，
+   工作区名保留可缩），容量数字完整显示、悬停看全。 */
+.mount-line2 .mount-provider {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  overflow: hidden;
+}
+.mount-line2 .mount-vendor { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mount-line2 .mount-workspace { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mount-line2 .mount-quota { flex: 0 0 auto; }
+.mount-line2:has(.status-pill) .mount-vendor,
+.mount-line2:has(.badge-amber) .mount-vendor { display: none; }
+.mount-line2:has(.status-pill) .mount-workspace::before { content: ''; }
+.mount-error-line .mount-error { flex: 1 1 auto; min-width: 0; }
+.mount-line2 .status-pill, .mount-line2 .badge { flex: 0 0 auto; }
+
+/* 分组行：长分组名省略+title，计数/改名/删除不被裁 */
+.group-row { min-width: 0; max-width: 100%; }
+.group-row .group-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-row .badge, .group-row .group-actions { flex: 0 0 auto; }
+
+/* 挂载图标可悬停可聚焦：悬停操作浮层避开图标位 */
+.mount-card .mount-side-actions { right: 30px; }
+.mount-fp-icon:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+  border-radius: 6px;
+}
+.dot-amber { background: #d97706; }
+
+/* 顶栏小字：项数不缩、更新中省略但 title 看全；筛选框 150px 定宽 */
+.toolbar-meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.toolbar-meta .toolbar-count { flex: 0 0 auto; }
+.toolbar-meta .toolbar-updating { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toolbar-filter .filter-input { flex: 0 0 150px; width: 150px; box-sizing: border-box; }
+
+/* 窄窗 <1100px 图标轨：补齐新类名隐藏，挂载状态角标保留 */
+@media (max-width: 1100px) {
+  .sidebar .sidebar-brand { justify-content: center; }
+  .sidebar .sidebar-brand span,
+  .sidebar .agent-line,
+  .sidebar .nav-item-bottom .nav-label { display: none; }
+  .sidebar .mount-card { position: relative; }
+  .sidebar .mount-card .mount-card-text { display: block; flex: none; }
+  .sidebar .mount-card .mount-name,
+  .sidebar .mount-card .mount-line2 { display: none; }
+  .sidebar .mount-card .mount-line1 { display: contents; }
+  .sidebar .mount-card .mount-fp-icon {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    background: var(--paper);
+    border-radius: 999px;
+  }
+}
+.mount-line2 .mount-sep { flex: 0 0 auto; white-space: pre; }
+.mount-line2:has(.status-pill) .mount-sep,
+.mount-line2:has(.badge-amber) .mount-sep { display: none; }
+/* v0.73.66 桩测修正：provider 占余宽可缩、工作区省略；
+   pill 紧凑化保容量数字；窄窗宽度被 64 层覆盖，恢复 64px 轨。 */
+.mount-line2 .mount-provider { flex: 1 1 auto; max-width: 100%; }
+.mount-line2 { gap: 4px; }
+.mount-line2 .status-pill { font-size: 10px; padding: 1px 6px; }
+.mount-line2 .mount-quota { letter-spacing: -0.01em; }
+@media (max-width: 1100px) {
+  .sidebar { width: 64px; padding: 12px 8px; }
+}
+.mount-line2:has(.status-pill):not(:has(.mount-workspace)) .mount-provider,
+.mount-line2:has(.badge-amber):not(:has(.mount-workspace)) .mount-provider { display: none; }
+@media (max-width: 1100px) {
+  .sidebar .sidebar-scroll p.muted { display: none; }
+}
+
+/* v0.73.66：Logo/字标与红绿灯同行（设计稿 demo）。壳层
+   fullSizeContentView 后内容顶到窗口顶，品牌行高 38px 对齐
+   标题栏，左预留 84px 给红绿灯；图标用户原图绿云 20px 高
+   无底板。窄窗图标轨时红绿灯占满轨宽，Logo 下移居中。 */
+.sidebar-brand.in-shell {
+  height: 38px;
+  margin: -8px -8px 2px;
+  padding: 0 8px 0 84px;
+  align-items: center;
+  flex: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.sidebar-brand .app-logo { height: 20px; width: auto; flex: none; }
+.sidebar-brand span { font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
+@media (max-width: 1100px) {
+  .sidebar-brand.in-shell {
+    margin: 26px -8px 2px;
+    padding: 0;
+    justify-content: center;
+    height: 32px;
+  }
+}

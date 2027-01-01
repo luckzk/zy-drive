@@ -546,10 +546,33 @@ func (a *App) InitFileProvider() error {
 			if d.State == "off" {
 				continue
 			}
-			if err := a.runFPHelper(context.Background(), "register",
+			err := a.runFPHelper(context.Background(), "register",
 				"--domain-id", d.DomainID,
-				"--display-name", d.DisplayName); err != nil {
+				"--display-name", d.DisplayName)
+			if err != nil {
 				log.Printf("fp: re-register domain %s: %v", d.DomainID, err)
+			}
+			// v0.73.66: a persisted "enabling" row is residue
+			// from a crash/quit mid-enable — SetFPEnabled is
+			// synchronous, so nothing is still enabling at
+			// startup. Converge it here instead of pulsing
+			// forever in the sidebar/settings: registered
+			// OK -> on, register failed -> error (switch
+			// falls back, user can retry).
+			if d.State == "enabling" {
+				if err == nil {
+					d.State = "on"
+					d.LastError = ""
+				} else {
+					d.State = "error"
+					d.LastError = fpHumanErrorText(err.Error())
+					if _, ok := a.Mount(d.MountID); ok {
+						_ = a.saveFPEnabledFlag(d.MountID, false)
+					}
+				}
+				if uerr := a.DB.UpsertFPDomain(d); uerr != nil {
+					log.Printf("fp: converge enabling domain %s: %v", d.DomainID, uerr)
+				}
 			}
 		}
 		if a.ensureFPHelper() {
@@ -1353,7 +1376,14 @@ func fpCacheModeForKind(kind domain.ProviderKind) string {
 // loaded yet gets a "loading" row — switch disabled in
 // the UI — and the page re-pulls until none are loading.
 func (a *App) GetFPStatus() []FPDomainStatus {
-	return a.getFPStatus(context.Background(), false)
+	// v0.73.66: bound the system-domain query — the shell
+	// broker wait can run far longer than the sidebar's
+	// poll interval, and an unbounded pull stacked up
+	// behind it. On expiry the rows degrade to "unknown"
+	// below instead of dressing intent up as live state.
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	return a.getFPStatus(ctx, false)
 }
 
 // getFPStatus is GetFPStatus with a caller ctx and a light
@@ -1519,16 +1549,40 @@ func (a *App) getFPStatus(ctx context.Context, light bool) []FPDomainStatus {
 		if st.State == "on" && !pro && !writable[m.ID] {
 			st.State = "on_readonly"
 		}
-		if (st.State == "on" || st.State == "on_readonly") && st.DomainID != "" {
-			if sys, ok := sysByID[st.DomainID]; ok && !sys.UserEnabled {
-				st.State = "system_disabled"
+		// v0.73.66: live-state honesty in every mode (the
+		// menu-bar light path already degraded; Settings
+		// and the sidebar icon did not, so intent showed
+		// as confirmed mounted). System view unobtainable
+		// (hook error / timeout), domain absent from the
+		// system list, or system-disconnected all degrade
+		// instead of reporting on/on_readonly. A nil system
+		// list is the no-shell bridge contract (no system
+		// view exists) and keeps the DB state.
+		if st.State == "enabling" && st.DomainID != "" && systemKnown {
+			// Residue converged at startup; if the system
+			// already lists the domain enabled, it is on.
+			if sys, ok := sysByID[st.DomainID]; ok && sys.UserEnabled && !sys.Disconnected && m.Status != domain.MountAuthExpired {
+				st.State = "on"
+				if !pro && !writable[m.ID] {
+					st.State = "on_readonly"
+				}
 			}
 		}
-		if light && !systemKnown &&
-			(st.State == "on" || st.State == "on_readonly") {
-			// The system-domain query timed out / failed:
-			// registration is unknown, not confirmed on.
-			st.State = "unknown"
+		if st.State == "on" || st.State == "on_readonly" {
+			switch {
+			case !systemKnown:
+				st.State = "unknown"
+			case st.DomainID != "" && systemDomains != nil:
+				sys, ok := sysByID[st.DomainID]
+				switch {
+				case !ok:
+					st.State = "unknown"
+				case sys.Disconnected:
+					st.State = "disconnected"
+				case !sys.UserEnabled:
+					st.State = "system_disabled"
+				}
+			}
 		}
 		st.StateText = fpStateText(st.State, st.LastError)
 		out = append(out, st)
@@ -1543,7 +1597,7 @@ func (a *App) getFPStatus(ctx context.Context, light bool) []FPDomainStatus {
 // enable because error counted as enabled).
 func fpSwitchOn(state string) bool {
 	switch state {
-	case "enabling", "on", "on_readonly", "system_disabled", "auth_expired":
+	case "enabling", "on", "on_readonly", "system_disabled", "auth_expired", "unknown", "disconnected":
 		return true
 	}
 	return false
@@ -1584,6 +1638,8 @@ func fpStateText(state, lastError string) string {
 		return "ZyDrive 未运行，打开应用后恢复"
 	case "unknown":
 		return "挂载状态未知（系统没响应）"
+	case "disconnected":
+		return "已与系统断开连接：在 Finder 边栏「位置」里点这个网盘重新启用"
 	case "error":
 		if lastError != "" {
 			return "开启失败：" + fpHumanErrorText(lastError)

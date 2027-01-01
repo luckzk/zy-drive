@@ -29,6 +29,10 @@ function shortState(e: FPDomainStatus): string {
       return '已注册 · 未启用'
     case 'auth_expired':
       return '授权已过期'
+    case 'unknown':
+      return '状态未知'
+    case 'disconnected':
+      return '已断开'
     case 'daemon_offline':
       return '后台未运行'
     case 'error':
@@ -41,7 +45,7 @@ function shortState(e: FPDomainStatus): string {
 function alertLine(e: FPDomainStatus, fpError: Record<string, string>): string | null {
   // state=error 时 stateText 已带失败原因；门控类错误（Pro/授权
   // 过期）不进 error 状态，靠 fpError 展示（2026-12-23 实测去重）。
-  if (e.state === 'error' || e.state === 'system_disabled' || e.state === 'auth_expired' || e.state === 'daemon_offline') {
+  if (e.state === 'error' || e.state === 'system_disabled' || e.state === 'auth_expired' || e.state === 'daemon_offline' || e.state === 'unknown' || e.state === 'disconnected') {
     return e.stateText
   }
   if (e.state === 'on_readonly') {
@@ -220,7 +224,7 @@ export function MountSection({
                 <div key={e.mountId} className="agent-row" style={{ padding: '8px 12px' }}>
                   <div className="agent-main" style={{ minWidth: 0 }}>
                     <div className="agent-name" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span className={e.state === 'on' || e.state === 'on_readonly' ? 'dot dot-green' : e.state === 'error' || e.state === 'auth_expired' || e.state === 'system_disabled' ? 'dot dot-red' : 'dot dot-grey'} />
+                      <span className={e.state === 'on' || e.state === 'on_readonly' ? 'dot dot-green' : e.state === 'error' || e.state === 'auth_expired' || e.state === 'system_disabled' || e.state === 'disconnected' ? 'dot dot-red' : e.state === 'unknown' ? 'dot dot-amber' : 'dot dot-grey'} />
                       <BrandLogo provider={e.provider as ProviderKind} endpointHost={e.endpointHost} size={18} />
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.displayName}</span>
                       <span className="muted" style={{ fontSize: 12 }}>{shortState(e)}</span>

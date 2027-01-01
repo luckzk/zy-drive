@@ -15,7 +15,7 @@
 // cloud files are never touched.
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import type { AgentStatus, Cloud189Family, FPDomainStatus, Mount, MountQuota, MountSummary } from '../rpc'
+import { isDesktopShell, type AgentStatus, type Cloud189Family, type FPDomainStatus, type Mount, type MountQuota, type MountSummary } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
@@ -39,7 +39,15 @@ const UNGROUPED = ''
 // 读取中灰色脉冲。不支持 File Provider 的盘不渲染（能力缺失
 // 不出现，不拿灰图标冒充未挂载）；状态还没读到时只说读取中，
 // 不编已挂载/未挂载。
-function MountFPIcon({ mount, fp }: { mount: Mount; fp?: FPDomainStatus }) {
+// v0.73.66：侧栏第二行宽度有限，出错 pill 用短标签保容量
+// 数字（全文在 title 悬停里）。
+function shortStatusLabel(st: string): string {
+  if (st === '需要重新授权') return '重新授权'
+  if (st === '需要重新扫码') return '重新扫码'
+  return st
+}
+
+function MountFPIcon({ mount, fp, staleNote }: { mount: Mount; fp?: FPDomainStatus; staleNote?: string }) {
   if (!mount.caps?.supportsFileProvider) return null
   let cls = 'is-unknown'
   let title = '挂载状态读取中…'
@@ -77,13 +85,26 @@ function MountFPIcon({ mount, fp }: { mount: Mount; fp?: FPDomainStatus }) {
         cls = 'is-unknown'
         title = '正在读取挂载状态…'
         break
+      case 'unknown':
+        // v0.73.66：系统实况查不到（报错/超时/域不在系统
+        // 列表）后端降级 unknown，不冒充已挂载。
+        cls = 'is-unknown'
+        title = fp.stateText || '挂载状态未知（系统没响应）'
+        break
+      case 'disconnected':
+        cls = 'is-warn'
+        title = fp.stateText || '已与系统断开连接'
+        break
       default:
         cls = 'is-off'
         title = '未挂载到 Finder（可在设置 → 挂载开启）'
     }
   }
+  if (staleNote) title = `${title}（${staleNote}）`
   return (
-    <span className={`mount-fp-icon ${cls}`} title={title} role="img" aria-label={title}>
+    // v0.73.66：可聚焦，键盘/悬停都能读到状态说明；悬停操作
+    // 浮层已避开图标位（tokens.css right 偏移）。
+    <span className={`mount-fp-icon ${cls}`} title={title} role="img" aria-label={title} tabIndex={0} onClick={(e) => e.stopPropagation()}>
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <rect className="fp-body" x="3" y="7" width="18" height="10" rx="2.5" />
         <circle className="fp-dot" cx="7.5" cy="12" r="1.1" fill="currentColor" stroke="none" />
@@ -363,21 +384,42 @@ export default function Sidebar({
   // + 窗口聚焦补拉（在设置里开关挂载后切回来即更新）；失败
   // 保留上次结果，从没读到就保持未知，不编状态。
   const [fpStatus, setFpStatus] = useState<Record<string, FPDomainStatus> | null>(null)
+  const [fpStaleNote, setFpStaleNote] = useState('')
   const mountIdsKey = mounts.map((m) => m.id).join(',')
   useEffect(() => {
     let cancelled = false
+    // v0.73.66：在途守卫+序号——慢旧响应不覆盖新状态；
+    // 后端非 light 全量较重，间隔 20s→60s，聚焦/切页仍补拉
+    // （守卫保证不叠发）；失败保留上次结果并标记新鲜度。
+    let inFlight = false
+    let seq = 0
+    let lastOkAt = 0
     const load = () => {
+      if (inFlight) return
+      inFlight = true
+      const mySeq = ++seq
       api
         .getFPStatus()
         .then((rows) => {
-          if (!cancelled) setFpStatus(Object.fromEntries(rows.map((r) => [r.mountId, r])))
+          if (cancelled || mySeq !== seq) return
+          lastOkAt = Date.now()
+          setFpStaleNote('')
+          setFpStatus(Object.fromEntries(rows.map((r) => [r.mountId, r])))
         })
         .catch(() => {
+          if (cancelled || mySeq !== seq) return
           // 保留上次结果；null = 还没读到，图标显示读取中。
+          if (lastOkAt) {
+            const t = new Date(lastOkAt)
+            setFpStaleNote(`状态更新失败，上次确认 ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`)
+          }
+        })
+        .finally(() => {
+          inFlight = false
         })
     }
     load()
-    const timer = setInterval(load, 20000)
+    const timer = setInterval(load, 60000)
     window.addEventListener('focus', load)
     return () => {
       cancelled = true
@@ -899,7 +941,8 @@ export default function Sidebar({
 
   return (
     <aside ref={sidebarRef} className={`sidebar${dragMountId ? ' dragging' : ''}`}>
-      <div className="sidebar-brand">
+      {/* v0.73.66：桌面壳内 Logo/字标与红绿灯同行（壳层 fullSizeContentView+透明标题栏），品牌行预留红绿灯宽度；非壳环境保持原位。 */}
+      <div className={`sidebar-brand${isDesktopShell() ? ' in-shell' : ''}`}>
         <img className="app-logo" src="/logo.svg" alt="ZyDrive" />
         <span>ZyDrive</span>
       </div>
@@ -1058,7 +1101,7 @@ export default function Sidebar({
                   />
                 ) : (
                   <>
-                    <span className="group-name">{groupLabel(g)}</span>
+                    <span className="group-name" title={groupLabel(g)}>{groupLabel(g)}</span>
                     <span className="badge badge-slate">{rows.length}</span>
                   </>
                 )}
@@ -1161,7 +1204,8 @@ export default function Sidebar({
                       </div>
                       <div className="mount-line2">
                         <span className="mount-provider" title={`${providerLabel(s.provider)}${s.workspaceLabel ? ` · ${s.workspaceLabel}` : ''}`}>
-                          {providerLabel(s.provider)}{s.workspaceLabel ? ` · ${s.workspaceLabel}` : ''}
+                          <span className="mount-vendor">{providerLabel(s.provider)}</span>
+                          {s.workspaceLabel ? <><span className="mount-sep"> · </span><span className="mount-workspace">{s.workspaceLabel}</span></> : null}
                         </span>
                         {quotas?.[s.id] ? (
                           <span className="mount-quota" title={quotaTitle(quotas[s.id])}><QuotaBar quota={quotas[s.id]} compact /></span>
@@ -1218,7 +1262,7 @@ export default function Sidebar({
                           盘名，挪到第二行尾；第二行厂商+容量/错误。 */}
                       <div className="mount-line1">
                         <span className="mount-name" title={m.displayName}>{m.displayName}</span>
-                        <MountFPIcon mount={m} fp={fpStatus?.[m.id]} />
+                        <MountFPIcon mount={m} fp={fpStatus?.[m.id]} staleNote={fpStaleNote || undefined} />
                       </div>
                       {m.loadError ? (
                         <div className="mount-line2 mount-error-line">
@@ -1226,7 +1270,7 @@ export default function Sidebar({
                             {providerLabel(m.provider)} · {m.loadError.replace(/^加载失败[：:]\s*/, '')}
                           </span>
                           {st && m.verified && (
-                            <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`}>{st}</span>
+                            <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`} title={st}>{shortStatusLabel(st)}</span>
                           )}
                           {!m.verified && <span className="badge badge-amber">未验证</span>}
                           {isPending && <span className="mount-updating">更新中</span>}
@@ -1234,7 +1278,8 @@ export default function Sidebar({
                       ) : (
                         <div className="mount-line2">
                           <span className="mount-provider" title={`${providerLabel(m.provider)}${m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}`}>
-                            {providerLabel(m.provider)}{m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}
+                            <span className="mount-vendor">{providerLabel(m.provider)}</span>
+                            {m.workspaceLabel ? <><span className="mount-sep"> · </span><span className="mount-workspace">{m.workspaceLabel}</span></> : null}
                           </span>
                           {quotas?.[m.id] ? (
                             <span className="mount-quota" title={quotaTitle(quotas[m.id])}><QuotaBar quota={quotas[m.id]} compact /></span>
@@ -1242,7 +1287,7 @@ export default function Sidebar({
                             <span className="quota-placeholder" aria-hidden />
                           )}
                           {st && m.verified && (
-                            <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`}>{st}</span>
+                            <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`} title={st}>{shortStatusLabel(st)}</span>
                           )}
                           {!m.verified && <span className="badge badge-amber">未验证</span>}
                           {isPending && <span className="mount-updating">更新中</span>}

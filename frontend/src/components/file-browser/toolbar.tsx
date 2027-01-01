@@ -231,6 +231,7 @@ export function BrowserToolbar({
   const [plusOpen, setPlusOpen] = useState(false)
   const [filterOpen, setFilterOpen] = useState(false)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
+  const plusBtnRef = useRef<HTMLButtonElement | null>(null)
   const filterActive = filter.trim() !== ''
   useEffect(() => {
     if (!plusOpen) return
@@ -238,7 +239,11 @@ export function BrowserToolbar({
       if (!(e.target as HTMLElement).closest?.('.toolbar-plus')) setPlusOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPlusOpen(false)
+      if (e.key === 'Escape') {
+        setPlusOpen(false)
+        // v0.73.66：Esc 后焦点回触发按钮，不落 body。
+        plusBtnRef.current?.focus()
+      }
     }
     document.addEventListener('mousedown', onPointer)
     document.addEventListener('keydown', onKey)
@@ -275,8 +280,14 @@ export function BrowserToolbar({
             <button onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>{c.name}</button>
           </span>
         ))}
-        <span className="toolbar-meta" role={staleNote ? 'status' : undefined}>
-          {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
+        <span
+          className="toolbar-meta"
+          role={staleNote ? 'status' : undefined}
+          title={`${nodes.length} 项${totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}${staleNote ? ` · ${staleNote}` : ''}`}
+        >
+          <span className="toolbar-count">
+            {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
+          </span>
           {staleNote && <span className="toolbar-updating">{staleNote}</span>}
         </span>
       </div>
@@ -284,6 +295,7 @@ export function BrowserToolbar({
       <div className="toolbar-actions">
         <span className="toolbar-plus">
           <button
+            ref={plusBtnRef}
             type="button"
             className={`toolbar-icon-btn${plusOpen ? ' active' : ''}`}
             title="新建 / 上传"

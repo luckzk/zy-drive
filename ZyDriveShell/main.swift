@@ -380,6 +380,28 @@ final class PreviewSchemeHandler: NSObject, WKURLSchemeHandler {
 // MARK: - WebView with native file drop
 
 final class ShellWebView: WKWebView {
+    // v0.73.66: full-size content view — the sidebar brand
+    // row shares the traffic-light row (design demo), so the
+    // web content runs under the transparent titlebar. Window
+    // dragging from that strip: only the non-interactive brand
+    // area (top 38pt, right of the traffic lights, within the
+    // 224pt sidebar) drags the window; double-click zooms
+    // like a titlebar. Everything else keeps normal web
+    // mouse handling, traffic lights stay system-drawn.
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let fromTop = bounds.height - p.y
+        if fromTop < 38 && p.x >= 80 && p.x < 224 {
+            if event.clickCount == 2 {
+                window?.zoom(nil)
+            } else {
+                window?.performDrag(with: event)
+            }
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let pb = sender.draggingPasteboard
         if let urls = pb.readObjects(forClasses: [NSURL.self],
@@ -1176,8 +1198,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         webView.uiDelegate = self
         webView.registerForDraggedTypes([.fileURL])
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
+        // v0.73.66: logo/wordmark sit in the traffic-light row
+        // (design demo) instead of below a native titlebar.
+        // Title stays set for Window menu / accessibility,
+        // just not drawn; traffic lights remain system buttons.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.title = "ZyDrive"
         window.minSize = NSSize(width: 960, height: 600)
         window.contentView = webView
