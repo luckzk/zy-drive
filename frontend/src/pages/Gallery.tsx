@@ -1283,7 +1283,6 @@ export default function GalleryPage({
     <div className="gallery-page" ref={pageRef}>
       <div className="gallery-head">
         <div>
-          <h1 className="gallery-title">画廊</h1>
           {sources && (
             <div className="gallery-subtitle">
               {sources.length === 0 ? (

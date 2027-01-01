@@ -3,8 +3,9 @@
 // One component for all three places that toggle a favorite with
 // the same meaning: the file-table star column, the Inspector
 // header actions, and the favorites page's cancel star. The
-// filled star is #111111 (IconStarFill), never brand green —
-// #56E16C on white is under 3:1, the icon minimum. The hollow
+// filled star is currentColor at --ink (批3: hardcoded #111
+// vanished in dark theme), never brand green — #56E16C on
+// white is under 3:1, the icon minimum. The hollow
 // star is currentColor (secondary text). The button stops its
 // own click from selecting the row; callers in a table pass the
 // row's stopPropagation through onClick if they need more.

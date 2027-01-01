@@ -93,7 +93,6 @@ export default function FavoritesPage({
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
-        <h1 style={{ margin: 0 }}>收藏</h1>
         {/* v0.53.0：四页页眉统一成“共 N 条”。 */}
         {items && <span className="muted" style={{ fontSize: 13 }}>共 {items.length} 条</span>}
         <span style={{ flex: 1 }} />
@@ -127,7 +126,8 @@ export default function FavoritesPage({
         </div>
       ) : (
         items && (
-          <table className="file-table">
+          <table className="file-table secondary-table">
+            <colgroup><col /><col className="col-mount" /><col className="col-path" /><col className="col-when" /><col className="col-actions" /></colgroup>
             <thead>
               <tr>
                 <th>名称</th>

@@ -21,9 +21,8 @@ import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
 import { HelpTip } from './AddMountDialog'
-import { formatQuotaSize, formatSize, mountStatusLabel, providerLabel } from '../lib/format'
+import { formatQuotaAbbrev, formatQuotaPair, formatQuotaSize, formatSize, mountStatusLabel, providerLabel } from '../lib/format'
 import type { VaultInfo } from '../lib/vault'
-import QuotaBar from './QuotaBar'
 import VaultSection from './VaultSection'
 import ZySelect from './ZySelect'
 import Dialog from './Dialog'
@@ -164,11 +163,16 @@ function quotaTitle(q: MountQuota | undefined): string | undefined {
   return `已用 ${formatQuotaSize(q.used)}`
 }
 
-// MountQuotaCell — 侧栏第二行容量格（v0.73.67）：查到数字照
-// 常 QuotaBar；查不到（quota.error）只显短标签「—」，原因在
-// 悬停 title 里——「容量暂不可用」整句不再占满第二行（半数
-// 盘同时失败时整栏都是这句话）。设置 → 网盘仍显全文原因。
-function MountQuotaCell({ quota }: { quota: MountQuota | undefined }) {
+// MountQuotaCell — 侧栏第二行容量格（批3 优先级排版）：
+// 厂商列已去掉（官方图标已标识厂商，厂商名进卡片 aria-label
+// 与工作区悬停；旧排版厂商列只剩 13–33px「Drop…/天…」、
+// Drime 工作区只剩「·」、SharePoint 双 0px）。第二行只留
+// 工作区（左，Drime 次行展示口径）+ 容量缩写（右成列，
+// 「8.1/10G」）+ 出错/授权 pill。有 pill 时容量降百分比
+// 让位（数字不假，悬停 title 全文）；查不到只显「—」原因
+// 进悬停。QuotaBar.tsx 不编辑，缩写在此自渲染，细条同口径
+// （沉行底、>90% 红）。设置 → 网盘仍显全文。
+function MountQuotaCell({ quota, pctOnly = false }: { quota: MountQuota | undefined; pctOnly?: boolean }) {
   if (!quota) return <span className="quota-placeholder" aria-hidden />
   if (quota.error) {
     const reason = `容量暂不可用：${quota.error}`
@@ -178,9 +182,60 @@ function MountQuotaCell({ quota }: { quota: MountQuota | undefined }) {
       </span>
     )
   }
+  const title = quotaTitle(quota)
+  if (quota.r2) {
+    const r2 = quota.r2
+    const pct = Math.max(
+      r2.storageFreeBytes > 0 ? (r2.storageBytes / r2.storageFreeBytes) * 100 : 0,
+      r2.classAFree > 0 ? (r2.classA / r2.classAFree) * 100 : 0,
+      r2.classBFree > 0 ? (r2.classB / r2.classBFree) * 100 : 0,
+    )
+    return (
+      <span className="mount-quota" title="R2 免费额度：存储 10 GB、Class A 100 万次、Class B 1000 万次（账号本月），这里是三项里最高的一项">
+        <span className="quota-abbr">R2 {pct >= 100 ? Math.round(pct) : pct.toFixed(pct < 10 ? 1 : 0)}%</span>
+      </span>
+    )
+  }
+  if (quota.unlimited) {
+    return (
+      <span className="mount-quota" title={quota.r2Error || 'S3 / R2 没有配额接口'}>
+        <span className="quota-abbr">不限量</span>
+      </span>
+    )
+  }
+  if (quota.total <= 0) {
+    return (
+      <span className="mount-quota" title={title}>
+        <span className="quota-abbr">已用 {formatQuotaAbbrev(quota.used)}</span>
+      </span>
+    )
+  }
+  const org = quota.orgUsed && quota.orgUsed > 0
+  const usedForPct = org ? quota.orgUsed! : quota.used
+  const pct = Math.min(100, Math.max(0, (usedForPct / quota.total) * 100))
+  const text = pctOnly
+    ? `${Math.round(pct)}%`
+    : `${org ? '组织 ' : ''}${formatQuotaPair(usedForPct, quota.total)}${quota.isLocalDisk ? ' 本机' : ''}`
   return (
-    <span className="mount-quota" title={quotaTitle(quota)}>
-      <QuotaBar quota={quota} compact />
+    <span className="mount-quota" title={title}>
+      <span className="quota-abbr">{text}</span>
+      <span className="quota-track" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label={`已用 ${Math.round(pct)}%`}>
+        <span className={`quota-fill${pct > 90 ? ' hot' : ''}`} style={{ width: `${pct}%`, display: 'block' }} />
+      </span>
+    </span>
+  )
+}
+
+// MountRailBadge — 窄窗图标轨（<1100px）盘名首字 + 状态角点
+// （批3 二选一落实：保留图标轨补状态，不改可收起侧栏——
+// 960–1100px 是分屏常用宽，收起会多一次操作才看得到盘；
+// 角点补回出错红/授权·未验证·离线琥珀/已挂载绿，首字区分
+// 同厂商多盘，悬停 title 仍是盘名全文）。宽窗不渲染可见。
+function MountRailBadge({ name, tone }: { name: string; tone: 'error' | 'warn' | 'on' | null }) {
+  return (
+    <span className="mount-rail-badge" aria-hidden>
+      <span className="mount-rail-initial">{[...name.trim()][0] ?? '?'}</span>
+      {tone && <span className={`mount-rail-dot is-${tone}`} />}
     </span>
   )
 }
@@ -1332,16 +1387,14 @@ export default function Sidebar({
                 return (
                   <div key={`sk-${s.id}`} className="mount-card" style={{ cursor: 'default' }} title={s.displayName} aria-label={`${s.displayName} 加载中`}>
                     <BrandLogo provider={s.provider} endpointHost={s.endpointHost} size={18} />
+                    <MountRailBadge name={s.displayName} tone={!s.verified ? 'warn' : null} />
                     <div className="mount-card-text" style={{ flex: 1, minWidth: 0 }}>
                       <div className="mount-line1">
                         <span className="mount-name" title={s.displayName}>{s.displayName}</span>
                       </div>
                       <div className="mount-line2">
-                        <span className="mount-provider" title={`${providerLabel(s.provider)}${s.workspaceLabel ? ` · ${s.workspaceLabel}` : ''}`}>
-                          <span className="mount-vendor">{providerLabel(s.provider)}</span>
-                          {s.workspaceLabel ? <><span className="mount-sep"> · </span><span className="mount-workspace">{s.workspaceLabel}</span></> : null}
-                        </span>
-                        <MountQuotaCell quota={quotas?.[s.id]} />
+                        {s.workspaceLabel ? <span className="mount-workspace" title={`${providerLabel(s.provider)} · ${s.workspaceLabel}`}>{s.workspaceLabel}</span> : null}
+                        <MountQuotaCell quota={quotas?.[s.id]} pctOnly={!s.verified} />
                         {!s.verified && <span className="badge badge-amber">未验证</span>}
                       </div>
                     </div>
@@ -1392,23 +1445,32 @@ export default function Sidebar({
                     onPointerDown={isPending ? undefined : onMountPointerDown(m)}
                   >
                     <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={18} />
+                    <MountRailBadge
+                      name={m.displayName}
+                      tone={
+                        m.loadError || m.status === 'auth_expired' || m.status === 'error'
+                          ? 'error'
+                          : !m.verified || m.status === 'offline'
+                            ? 'warn'
+                            : fpStatus?.[m.id]?.state === 'on' || fpStatus?.[m.id]?.state === 'on_readonly'
+                              ? 'on'
+                              : null
+                      }
+                    />
                     <div className="mount-card-text" style={{ flex: 1, minWidth: 0 }}>
                       {/* v0.73.65 双行（用户否决单行）：第一行官方
                           图标+盘名+挂载状态图标，出错 pill 不再挤
-                          盘名，挪到第二行尾；第二行厂商+容量/错误。 */}
+                          盘名，挪到第二行尾；第二行工作区+容量缩写/错误 pill（批3 去厂商列）。 */}
                       <div className="mount-line1">
                         <span className="mount-name" title={m.displayName}>{m.displayName}</span>
                         <MountFPIcon mount={m} fp={fpStatus?.[m.id]} staleNote={fpStaleNote || undefined} />
                       </div>
                       {m.loadError ? (
-                        // v0.73.68 错误单报：第二行只留厂商灰字 +
-                        // 彩色 pill 短标签，原因全文进悬停（与授权
-                        // 过期口径一致），不再红字整行 + pill 双报
-                        // 且双截断。
+                        // v0.73.68 错误单报 + 批3 去厂商列：第二
+                        // 行只留工作区（有才显）+ 彩色 pill 短
+                        // 标签，原因全文进悬停，不再双报双截断。
                         <div className="mount-line2 mount-error-line">
-                          <span className="mount-provider">
-                            <span className="mount-vendor">{providerLabel(m.provider)}</span>
-                          </span>
+                          {m.workspaceLabel ? <span className="mount-workspace" title={`${providerLabel(m.provider)} · ${m.workspaceLabel}`}>{m.workspaceLabel}</span> : null}
                           {m.verified ? (
                             <span
                               className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' || !st ? 'status-pill-red' : 'status-pill-amber'}`}
@@ -1422,11 +1484,8 @@ export default function Sidebar({
                         </div>
                       ) : (
                         <div className="mount-line2">
-                          <span className="mount-provider" title={`${providerLabel(m.provider)}${m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}`}>
-                            <span className="mount-vendor">{providerLabel(m.provider)}</span>
-                            {m.workspaceLabel ? <><span className="mount-sep"> · </span><span className="mount-workspace">{m.workspaceLabel}</span></> : null}
-                          </span>
-                          <MountQuotaCell quota={quotas?.[m.id]} />
+                          {m.workspaceLabel ? <span className="mount-workspace" title={`${providerLabel(m.provider)} · ${m.workspaceLabel}`}>{m.workspaceLabel}</span> : null}
+                          <MountQuotaCell quota={quotas?.[m.id]} pctOnly={!!(st && m.verified) || !m.verified} />
                           {st && m.verified && (
                             <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`} title={st}>{shortStatusLabel(st)}</span>
                           )}

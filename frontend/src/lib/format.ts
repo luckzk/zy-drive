@@ -61,6 +61,41 @@ export function formatQuotaSize(bytes: number): string {
   return formatSize(bytes)
 }
 
+// formatQuotaAbbrev — 侧栏第二行容量缩写（批3）：「8.1G」
+// 「291G」「1.2T」，单位只留一位字母；数值不四舍五入到假
+// （一位小数，整数去 .0，≥100 取整——与 formatQuotaSize 的
+// 一位小数同口径，悬停 title 仍是全文数字）。小于 1GB 走
+// formatSize 去空格（「512MB」→「512M」）。
+function quotaAbbrevNum(v: number): string {
+  if (v >= 100) return String(Math.round(v))
+  const t = v.toFixed(1)
+  return t.endsWith('.0') ? t.slice(0, -2) : t
+}
+export function formatQuotaAbbrev(bytes: number): string {
+  if (bytes < 0) return '—'
+  const GB = 1024 ** 3
+  const TB = 1024 ** 4
+  if (bytes >= TB) return `${quotaAbbrevNum(bytes / TB)}T`
+  if (bytes >= GB) return `${quotaAbbrevNum(bytes / GB)}G`
+  return formatSize(bytes).replace(/\s*([KMGT])B$/, '$1')
+}
+
+// formatQuotaPair — 已用/总量一对缩写：同单位合并尾字母
+// （「8.1/10G」「291/512G」），跨单位各带（「820G/2T」，
+// 不把 820G 写成 0.8T 丢精度）。
+export function formatQuotaPair(used: number, total: number): string {
+  const GB = 1024 ** 3
+  const TB = 1024 ** 4
+  const unitOf = (b: number) => (b >= TB ? 'T' : b >= GB ? 'G' : '')
+  const uu = unitOf(used)
+  const tu = unitOf(total)
+  if (uu && uu === tu) {
+    const div = tu === 'T' ? TB : GB
+    return `${quotaAbbrevNum(used / div)}/${quotaAbbrevNum(total / div)}${tu}`
+  }
+  return `${formatQuotaAbbrev(used)}/${formatQuotaAbbrev(total)}`
+}
+
 // parseValidTime — the one gate every time display goes through.
 // Drivers that cannot report a time leave ModTime at the Go zero
 // value, which serialises as "0001-01-01T00:00:00Z" and would

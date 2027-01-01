@@ -387,7 +387,6 @@ export default function AgentDashboardPage({
     <div className="agent-dash">
       <div className="agent-dash-head">
         <div>
-          <h1>Agent 管理</h1>
           <div className="agent-dash-head-sub">
             桌面版本 {FRONTEND_VERSION}
             {cards.length > 0 &&

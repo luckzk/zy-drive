@@ -137,10 +137,10 @@ export default function FileTable({
   )
   return (
     <table className="file-table">
-      {/* v0.73.67 列宽重排：名称列封顶（tokens.css .col-name
-          clamp），类型/大小/时间紧跟名称靠左收拢，宽窗多余
-          宽度落到右端 spacer 列，不再在名称与类型之间留大
-          片空。窄窗名称按比例缩、截断带 title。 */}
+      {/* 批3 列宽：名称列吃满全部可用宽（旧封顶 clamp +
+          spacer 平分，1440 宽名称与 spacer 各 414、长名
+          373 截断右侧空 414）。类型/大小/时间/星标定宽
+          靠右，窄窗名称缩、截断带 title。 */}
       <colgroup>
         <col style={{ width: 32 }} />
         <col className="col-name" />
@@ -148,7 +148,6 @@ export default function FileTable({
         <col className="col-size" />
         <col className="col-time" />
         {favoriteRefs && <col style={{ width: 32 }} />}
-        <col className="col-spacer" />
       </colgroup>
       <thead>
         <tr>
@@ -169,7 +168,6 @@ export default function FileTable({
           <th className="num">{sortLabel('size', '大小')}</th>
           <th>{sortLabel('modTime', '修改时间')}</th>
           {favoriteRefs && <th style={{ width: 32 }} aria-label="收藏" />}
-          <th aria-hidden="true" />
         </tr>
       </thead>
       <tbody>
@@ -270,7 +268,6 @@ export default function FileTable({
                   <StarButton faved={favoriteRefs.has(key)} onToggle={() => onToggleFavorite?.(n)} />
                 </td>
               )}
-              <td aria-hidden="true" />
             </tr>
           )
         })}

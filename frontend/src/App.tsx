@@ -150,6 +150,19 @@ function mergeExitSummary(
   }
 }
 
+// 非文件页顶栏标题（批3）：与侧栏导航同名，内容区不再重复 h1。
+const PAGE_TITLES: Record<string, string> = {
+  sync: '同步任务',
+  agents: 'Agent 管理',
+  shares: '分享',
+  favorites: '收藏',
+  recents: '最近文件',
+  trash: '回收站',
+  imagehost: '图床',
+  gallery: '画廊',
+  settings: '设置',
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>('browse')
   // 首屏缓存先行：有缓存时 mounts/quotas/上次盘直接以缓存为
@@ -237,6 +250,20 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(
     () => (globalThis as { __zyShell?: { fullscreen?: boolean } }).__zyShell?.fullscreen === true,
   )
+  // 批3 右缘四条线对齐：量一次经典滚动条宽写进
+  // --scrollbar-w，顶栏/状态栏右缘按「10px 内边距 + 滚动
+  // 条宽」收，线尾与滚动区内容右缘（表格线/卡片边）同一
+  // x；overlay 滚动条量出 0，不收。滚动区本身
+  // scrollbar-gutter: stable（.main-scroll），有无滚动条
+  // 内容宽不变。
+  useEffect(() => {
+    const probe = document.createElement('div')
+    probe.style.cssText = 'position:absolute;top:-9999px;width:100px;height:100px;overflow-y:auto;scrollbar-gutter:stable;visibility:hidden'
+    document.body.appendChild(probe)
+    const w = probe.offsetWidth - probe.clientWidth
+    probe.remove()
+    document.documentElement.style.setProperty('--scrollbar-w', `${Math.max(0, w)}px`)
+  }, [])
   useEffect(() => {
     let off: (() => void) | undefined
     try {
@@ -1519,6 +1546,12 @@ export default function App() {
           <>
           {page !== 'browse' && (
             <div className="main-toolbar">
+              {/* 批3：非文件页顶栏左放页面标题（旧左 80% 空条、
+                  标题在内容区重复）；内容区 h1 已去掉，计数/
+                  动作仍在内容区首行。 */}
+              <h1 className="main-toolbar-title">
+                {page === 'settings' ? t(lang, 'settings') : PAGE_TITLES[page]}
+              </h1>
               <span style={{ flex: 1 }} />
               <button type="button" className="search-capsule" onClick={() => setShowPalette(true)} aria-label="搜索全部网盘">
                 <svg aria-hidden width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /></svg>
@@ -1582,7 +1615,7 @@ export default function App() {
               </>
             )}
             {page === 'sync' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <SyncJobsPage
                   mounts={mounts}
                   agents={agents}
@@ -1594,12 +1627,12 @@ export default function App() {
               </div>
             )}
             {page === 'agents' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <AgentDashboardPage onToast={pushToast} onManageAgents={() => openSettingsTab('agent')} />
               </div>
             )}
             {page === 'shares' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <SharesPage
                   mounts={mounts}
                   mountsLoading={mountsLoading}
@@ -1615,17 +1648,17 @@ export default function App() {
               </div>
             )}
             {page === 'favorites' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <FavoritesPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'recents' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <RecentsPage mounts={mounts} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'trash' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <TrashPage
                   mounts={mounts}
                   mountsLoading={mountsLoading}
@@ -1637,17 +1670,17 @@ export default function App() {
               </div>
             )}
             {page === 'gallery' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <GalleryPage mounts={mounts} mountsLoading={mountsLoading} pendingMountIds={pendingMountIds} onToast={pushToast} onLocate={locateFile} />
               </div>
             )}
             {page === 'imagehost' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <ImageHostPage mounts={mounts} mountsLoading={mountsLoading} pendingMountIds={pendingMountIds} onToast={pushToast} onReauth={openReauth} onUploadInFlightChange={handleImageHostInFlight} focusRecordsNonce={imageHostRecordsNonce} onFocusRecordsConsumed={consumeImageHostRecords} />
               </div>
             )}
             {page === 'settings' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+              <div className="main-scroll">
                 <SettingsPage
                   lang={lang}
                   theme={theme}

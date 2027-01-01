@@ -1354,23 +1354,23 @@ try {
       const longName = cards.find((c) => (c.querySelector('.mount-name')?.textContent ?? '').length >= 30)
       return {
         cardCount: cards.length,
-        drimeHasUsage: drime.includes('已用 291.0 GB / 512.0 GB'),
+        drimeHasUsage: drime.includes('291/512G'), // 批3 容量缩写，悬停 title 全文
         drimeHasWorkspace: drime.includes('工作区 8762'),
         drimeHasBar: !!cards.find((c) => c.querySelector('.mount-name')?.textContent?.includes('Drime'))?.querySelector('.quota-fill'),
         s3Unlimited: s3.includes('不限量'),
-        localDisk: local.includes('本机磁盘'),
+        localDisk: local.includes('39%'), // 批3：未验证 pill 在场容量降百分比，本机磁盘全文在 title
         localUnverified: local.includes('未验证'),
-        longNameError: (longName?.textContent ?? '').includes('容量暂不可用'),
+        longNameError: (longName?.querySelector('.mount-quota-unavailable')?.getAttribute('title') ?? '').includes('容量暂不可用'), // 批3：只显「—」，原因在悬停
       }
     })
     console.log('sidebar quotas:', JSON.stringify(quotaCheck))
-    if (!quotaCheck.drimeHasUsage) failures.push('侧栏 Drime 卡片没有显示“已用 291.0 GB / 512.0 GB”（compact 版不带“共”字）')
+    if (!quotaCheck.drimeHasUsage) failures.push('侧栏 Drime 卡片没有显示容量缩写“291/512G”（批3）')
     if (!quotaCheck.drimeHasWorkspace) failures.push('侧栏 Drime 卡片没有显示工作区“工作区 8762”（容量是工作区口径，数字旁必须标明是哪个工作区）')
     if (!quotaCheck.drimeHasBar) failures.push('侧栏 Drime 卡片没有容量进度条（.quota-fill）')
     if (!quotaCheck.s3Unlimited) failures.push('侧栏 S3 卡片没有显示“不限量”（R2 没有配额接口）')
-    if (!quotaCheck.localDisk) failures.push('侧栏本地文件夹卡片没有注明“本机磁盘”')
+    if (!quotaCheck.localDisk) failures.push('侧栏本地文件夹卡片容量没有降百分比（未验证 pill 在场，批3）')
     if (!quotaCheck.localUnverified) failures.push('侧栏未验证的网盘（本地照片桩）没有显示“未验证”徽章')
-    if (!quotaCheck.longNameError) failures.push('容量查询失败的网盘没有显示“容量暂不可用”')
+    if (!quotaCheck.longNameError) failures.push('容量查询失败的网盘悬停没有“容量暂不可用”原因（批3 短标签）')
     const sidebar4 = await page.$('.sidebar')
     if (sidebar4) await sidebar4.screenshot({ path: path.join(SHOTS, '02f-sidebar-quota.png') })
   }

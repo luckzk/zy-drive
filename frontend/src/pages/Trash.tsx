@@ -207,7 +207,6 @@ export default function TrashPage({
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
-        <h1 style={{ margin: 0 }}>回收站</h1>
         <span style={{ flex: 1 }} />
         {/* v0.53.0：页眉统一成“盘名 · 共 N 条”。加载中还没数
             字，只显示盘名。 */}
@@ -282,7 +281,8 @@ export default function TrashPage({
         items && (
           <div>
             {actionError && <div className="error-box">{actionError}</div>}
-            <table className="file-table">
+            <table className="file-table secondary-table">
+              <colgroup><col /><col className="col-path" /><col className="col-when" /><col className="col-size" /><col className="col-actions-sm" /></colgroup>
               <thead>
                 <tr>
                   <th>名称</th>

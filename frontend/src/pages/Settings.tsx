@@ -1481,7 +1481,7 @@ export default function SettingsPage({
       <div className="settings-layout">
       <nav className="settings-nav" role="tablist" aria-label="设置分类" ref={tabsRef}>
         <div className="settings-nav-title">
-          <h1 style={{ margin: 0 }}>{t(lang, 'settings')}</h1>
+          <span className="settings-nav-title-text">分类</span>
           <HelpTip text="本页没有保存按钮：所有设置改了就自动保存，各节互不影响。点选类（开关、分段选择）点下即存；输入框在离开输入框时保存；保存失败时控件会弹回原来的值，原因在右上角提示。" portal />
         </div>
         {TABS.map((tb) => (

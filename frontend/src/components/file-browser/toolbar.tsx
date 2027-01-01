@@ -172,6 +172,89 @@ export function DropHighlight({ dragOver }: { dragOver: boolean }) {
   )
 }
 
+// CrumbTrail — 面包屑（批3 深层折叠）：超过 3 层时中间段
+// 折叠成「…」下拉，保根（盘名不被挤成「我…」）+ 父级 +
+// 当前级；下拉走批2 菜单规范（useMenuKeyboard：打开聚焦
+// 首项、上下/Home/End、Esc 关闭回焦、点外关闭）。折叠段
+// 在菜单里按原顺序列全，点哪层回哪层。
+function CrumbTrail({
+  mountName,
+  crumbs,
+  setCrumbs,
+}: {
+  mountName: string
+  crumbs: Crumb[]
+  setCrumbs: (next: Crumb[]) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const menuKb = useMenuKeyboard(open, () => setOpen(false))
+  const wrapRef = useRef<HTMLSpanElement | null>(null)
+  useEffect(() => {
+    if (!open) return
+    const onPointer = (e: MouseEvent) => {
+      if (!wrapRef.current?.contains(e.target as HTMLElement)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onPointer)
+    return () => document.removeEventListener('mousedown', onPointer)
+  }, [open])
+  const collapsed = crumbs.length > 3
+  const hidden = collapsed ? crumbs.slice(0, crumbs.length - 2) : []
+  const visible = collapsed ? crumbs.slice(crumbs.length - 2) : crumbs
+  const visibleStart = crumbs.length - visible.length
+  return (
+    <>
+      <button type="button" className="crumb-root" onClick={() => setCrumbs([])} title={mountName}>
+        {mountName}
+      </button>
+      {collapsed && (
+        <span className="crumb-item crumb-collapse" ref={wrapRef}>
+          <span className="crumb-sep">/</span>
+          <button
+            type="button"
+            className="crumb-ellipsis"
+            aria-haspopup="menu"
+            aria-expanded={open}
+            aria-label={`中间 ${hidden.length} 层文件夹：${hidden.map((c) => c.name).join(' / ')}`}
+            title={hidden.map((c) => c.name).join(' / ')}
+            onClick={() => setOpen((v) => !v)}
+          >
+            …
+          </button>
+          {open && (
+            <div className="sidebar-menu crumb-menu" role="menu" ref={menuKb.ref} onKeyDown={menuKb.onKeyDown}>
+              {hidden.map((c, i) => (
+                <button
+                  key={`${c.ref}-${i}`}
+                  type="button"
+                  role="menuitem"
+                  title={c.name}
+                  onClick={() => {
+                    setOpen(false)
+                    setCrumbs(crumbs.slice(0, i + 1))
+                  }}
+                >
+                  {c.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </span>
+      )}
+      {visible.map((c, vi) => {
+        const i = visibleStart + vi
+        return (
+          <span key={`${c.ref}-${i}`} className="crumb-item">
+            <span className="crumb-sep">/</span>
+            <button type="button" onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>
+              {c.name}
+            </button>
+          </span>
+        )
+      })}
+    </>
+  )
+}
+
 export function BrowserToolbar({
   mount,
   mounts,
@@ -282,15 +365,7 @@ export function BrowserToolbar({
             onToast={onToast}
           />
         )}
-        <button className="crumb-root" onClick={() => setCrumbs([])} title={mount.displayName}>
-          {mount.displayName}
-        </button>
-        {crumbs.map((c, i) => (
-          <span key={`${c.ref}-${i}`} className="crumb-item">
-            <span className="crumb-sep">/</span>
-            <button onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>{c.name}</button>
-          </span>
-        ))}
+        <CrumbTrail mountName={mount.displayName} crumbs={crumbs} setCrumbs={setCrumbs} />
         <span
           className="toolbar-meta"
           title={

@@ -178,7 +178,6 @@ export default function SharesPage({
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-        <h1 style={{ margin: 0 }}>分享</h1>
         <span style={{ flex: 1 }} />
         {/* v0.53.0：页眉统一成“盘名 · 共 N 条”。加载中还没数
             字，只显示盘名。 */}
@@ -233,7 +232,8 @@ export default function SharesPage({
         </div>
       ) : (
         shares && (
-          <table className="file-table">
+          <table className="file-table secondary-table">
+            <colgroup><col /><col className="col-link" /><col className="col-status" /><col className="col-when" /><col className="col-actions-sm" /></colgroup>
             <thead>
               <tr>
                 <th>文件名</th>

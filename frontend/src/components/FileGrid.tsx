@@ -13,6 +13,7 @@ import type { Node } from '../rpc'
 import { formatSize, formatTime } from '../lib/format'
 import { useListKeyboard } from '../lib/useListKeyboard'
 import { staggerStyle } from './motion'
+import type { SortDir, SortKey } from './FileTable'
 import { FileTypeIcon, IconDownload, IconExpand, IconPlay } from './icons'
 import StarButton from './StarButton'
 import TypePill from './TypePill'
@@ -198,6 +199,13 @@ export default function FileGrid({
   onPlayAudio,
   onRowClick,
   onExtendSelect,
+  // 批3：网格补排序/全选入口（与列表表头同一状态，父级传入）。
+  sortKey,
+  sortDir,
+  onSort,
+  allChecked,
+  someChecked,
+  onToggleCheckAll,
 }: {
   nodes: Node[]
   // v0.53.0: the thumbnail fallback needs the mount to ask
@@ -232,6 +240,12 @@ export default function FileGrid({
   onPlayAudio?: (n: Node) => void
   onRowClick?: (n: Node, e: React.MouseEvent, isSelected: boolean) => void
   onExtendSelect?: (index: number) => void
+  sortKey?: SortKey
+  sortDir?: SortDir
+  onSort?: (key: SortKey) => void
+  allChecked?: boolean
+  someChecked?: boolean
+  onToggleCheckAll?: () => void
 }) {
   // Arrow-key navigation (v0.53.0, shared with the table):
   // ↑/↓ moves the selection, Enter / Space activates the card
@@ -266,7 +280,45 @@ export default function FileGrid({
       </div>
     )
   }
+  const sortLabel = (key: SortKey, label: string) => (
+    <button
+      type="button"
+      className={`grid-sort-btn${sortKey === key ? ' active' : ''}`}
+      onClick={() => onSort?.(key)}
+      aria-label={`按${label}排序`}
+      aria-pressed={sortKey === key}
+    >
+      {label}
+      {sortKey === key ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}
+    </button>
+  )
   return (
+    <>
+      {(onSort || onToggleCheckAll) && (
+        <div className="file-grid-head">
+          {onToggleCheckAll && (
+            <label className="file-grid-checkall">
+              <input
+                type="checkbox"
+                checked={allChecked ?? false}
+                ref={(el) => {
+                  if (el) el.indeterminate = !allChecked && !!someChecked
+                }}
+                onChange={() => onToggleCheckAll()}
+                aria-label="全选"
+              />
+              全选
+            </label>
+          )}
+          {onSort && (
+            <span className="file-grid-sorts" role="group" aria-label="排序">
+              {sortLabel('name', '名称')}
+              {sortLabel('size', '大小')}
+              {sortLabel('modTime', '修改时间')}
+            </span>
+          )}
+        </div>
+      )}
     <div className="file-grid">
       {nodes.map((n, i) => {
         const key = n.ref || n.path
@@ -364,8 +416,8 @@ export default function FileGrid({
               {n.name}
             </span>
             <span className="file-grid-meta">
-              <TypePill name={n.name} isDir={n.isDir} />
-              <span>{n.isDir ? '—' : formatSize(n.size)} · {formatTime(n.modTime)}</span>
+              {!n.isDir && <TypePill name={n.name} isDir={false} />}
+              <span className="file-grid-meta-text">{n.isDir ? '—' : formatSize(n.size)} · {formatTime(n.modTime)}</span>
               {isPlayingRow && (
                 <>
                   {' · '}
@@ -377,5 +429,6 @@ export default function FileGrid({
         )
       })}
     </div>
+    </>
   )
 }

@@ -3,6 +3,7 @@
 import type { JobProgress, Mount, SyncJob } from '../../rpc'
 import { BrandLogo } from '../../components/icons'
 import { lastRunLabel, lastRunTone, jobSideDisplay, isRootTarget, scheduleLabel } from './utils'
+import { compareLabel, directionLabel, runOnLabel } from '../../lib/format'
 import type { MetaTone, JobSideDisplay } from './utils'
 
 export type MetaItem = { text: string; tone?: MetaTone }
@@ -25,9 +26,26 @@ export function MetaPills({ items, className }: { items: MetaItem[]; className?:
 // 的这一轮）；「已暂停」只指运行中的本轮被暂停（p.paused 且
 // running，旧状态不冒充）——两者同名混淆正是本次改名的起因，
 // 胶囊里也分开报、都用黄。
-export function jobMetaItems(job: SyncJob, p?: JobProgress): MetaItem[] {
+export function jobMetaItems(
+  job: SyncJob,
+  p?: JobProgress,
+  // 批3：同步列表补方向/比较/执行端彩色分类 pill（与详情
+  // 概览 settingsItems 同口径同色）；详情头已有概览 pill，
+  // 传 agents 才加，避免详情双报。执行端名查不到如实说
+  // 「指定/默认 Agent」，不编名字。
+  agents?: { id: string; name: string }[],
+): MetaItem[] {
   // 「已停用」只在健康徽标报一次（批1 去双报），meta 不再重复。
+  const directionTone: MetaTone =
+    job.direction === 'bidirectional' ? 'orange' : job.direction === 'mirror' ? 'amber' : 'green'
   return [
+    ...(agents
+      ? [
+          { text: directionLabel(job.direction), tone: directionTone },
+          { text: `比较：${compareLabel(job.compare)}`, tone: 'slate' as MetaTone },
+          { text: `执行：${runOnLabel(job, agents)}`, tone: 'indigo' as MetaTone },
+        ]
+      : []),
     ...(p?.paused && p.running ? [{ text: '已暂停', tone: 'amber' as MetaTone }] : []),
     job.continuous
       ? { text: '持续同步', tone: 'cyan' as MetaTone }

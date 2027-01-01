@@ -94,7 +94,6 @@ export default function RecentsPage({
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
-        <h1 style={{ margin: 0 }}>最近文件</h1>
         {/* v0.53.0：四页页眉统一成“共 N 条”（实际条数，不是
             写死的“最近 50 条”）。 */}
         {items && <span className="muted" style={{ fontSize: 13 }}>共 {items.length} 条</span>}
@@ -127,7 +126,8 @@ export default function RecentsPage({
         </div>
       ) : (
         items && (
-          <table className="file-table">
+          <table className="file-table secondary-table">
+            <colgroup><col /><col className="col-mount" /><col className="col-when" /><col className="col-size" /><col className="col-actions" /></colgroup>
             <thead>
               <tr>
                 <th>名称</th>

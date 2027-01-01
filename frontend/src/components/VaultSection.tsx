@@ -205,6 +205,10 @@ export default function VaultSection({
           >
             {v.unlocked ? <IconUnlock size={18} /> : <IconLock size={18} />}
           </span>
+          <span className="mount-rail-badge" aria-hidden>
+            <span className="mount-rail-initial">{[...v.name.trim()][0] ?? '?'}</span>
+            {v.unlocked && <span className="mount-rail-dot is-on" />}
+          </span>
           <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: v.unlocked ? 28 : 0 }}>
             <div className="mount-name" title={v.name}>
               {v.name}

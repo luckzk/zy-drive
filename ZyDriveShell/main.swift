@@ -385,14 +385,19 @@ final class ShellWebView: WKWebView {
     // web content runs under the transparent titlebar. Window
     // dragging from that strip: only the non-interactive brand
     // area (top 38pt, right of the traffic lights, within the
-    // 224pt sidebar) drags the window; double-click zooms
-    // like a titlebar. Everything else keeps normal web
-    // mouse handling, traffic lights stay system-drawn.
+    // sidebar) drags the window; double-click zooms like a
+    // titlebar. Everything else keeps normal web mouse
+    // handling, traffic lights stay system-drawn.
+    // 批3: sidebar width follows the frontend breakpoint —
+    // <=1100pt window the sidebar is the 64pt icon rail, so
+    // the drag strip must stop at 64, not eat main-area
+    // top-bar clicks in x in [80, 224).
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let fromTop = bounds.height - p.y
         let inFullScreen = window?.styleMask.contains(.fullScreen) ?? false
-        if fromTop < 38 && p.x >= (inFullScreen ? 0 : 80) && p.x < 224 {
+        let sidebarWidth: CGFloat = bounds.width <= 1100 ? 64 : 224
+        if fromTop < 38 && p.x >= (inFullScreen ? 0 : 80) && p.x < sidebarWidth {
             if event.clickCount == 2 {
                 window?.zoom(nil)
             } else {

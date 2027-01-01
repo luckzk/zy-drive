@@ -2075,7 +2075,8 @@ export default function FileBrowser({
     >
       <DropHighlight dragOver={dragOver} />
       <div
-        style={{ flex: 1, minWidth: 0, padding: '0 10px 10px', overflowY: 'auto' }}
+        className="main-scroll main-scroll-file"
+        style={{ flex: 1, minWidth: 0 }}
         onClick={(e) => {
           // Blank click hides the Inspector.
           if (e.target === e.currentTarget) closeInspector()
@@ -2252,6 +2253,12 @@ export default function FileBrowser({
         ) : view === 'grid' ? (
           <FileGrid
             {...listProps}
+            sortKey={sortKey}
+            sortDir={sortDir}
+            onSort={handleSort}
+            allChecked={allChecked}
+            someChecked={someChecked}
+            onToggleCheckAll={toggleCheckAll}
             mountID={mount.id}
             thumbRefreshEpoch={thumbRefreshEpoch}
             favoriteRefs={favoriteRefs}

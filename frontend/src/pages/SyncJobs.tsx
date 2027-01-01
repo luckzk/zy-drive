@@ -690,7 +690,6 @@ export default function SyncJobsPage({
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-        <h1 style={{ margin: 0 }}>同步任务</h1>
         <span style={{ flex: 1 }} />
         <button className="btn-primary" onClick={() => setCreating(true)} disabled={creating}>
           创建同步任务
@@ -858,7 +857,7 @@ export default function SyncJobsPage({
                     <div className="sync-list-route">
                       <JobRoute mounts={mounts} job={j} compact />
                     </div>
-                    <MetaPills className="sync-list-meta" items={jobMetaItems(j, p)} />
+                    <MetaPills className="sync-list-meta" items={jobMetaItems(j, p, agents)} />
                     {isJobRunning(j) && pct != null && (
                       <div className="run-bar run-bar-sm">
                         <div className="run-bar-fill" style={{ width: `${pct}%` }} />

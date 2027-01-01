@@ -597,7 +597,7 @@ export default function ImageHostPage({
 
   return (
     <div className="imagehost">
-      <h1 className="imagehost-title">图床</h1>
+      {/* 批3：页标题上移顶栏（App main-toolbar），内容区不再重复。 */}
       <p className="muted imagehost-sub">
         图片存到你自己的网盘里，生成可直接嵌进网页和 Markdown 的直链。拿到链接的人都能打开图片。OneDrive 可在文件详情里撤销分享；S3/R2 直链靠桶的公开访问域名，删文件或关公开访问才失效。
       </p>
