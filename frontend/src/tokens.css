@@ -3666,3 +3666,228 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 }
 .mount-line2 .quota-text { max-width: 104px; overflow: hidden; text-overflow: ellipsis; }
 .mount-line2 .quota-track { min-width: 14px; }
+
+/* ================= v0.73.65 侧栏 + 顶部工具栏改版 =================
+   用户真机截图后定版：导航压 30px、「画廊—网盘」大空隙消除；
+   网盘保持双行（用户否决单行）+ 第一行尾挂载状态图标，出错
+   pill 挪第二行尾不挤盘名；侧栏零横向溢出；同步/Agent 数字
+   只留状态栏一处。顶栏：面包屑左（项数/更新中小字），右侧
+   「+」菜单+筛选漏斗+搜索胶囊+单色视图分段+刷新。
+   彩色分类 pill 保留，动效保留，reduced-motion 兜底。 */
+
+/* ---- 侧栏壳：宽度约束，任何状态无横向滚动条 ---- */
+.sidebar { overflow-x: hidden; }
+.sidebar-scroll { overflow-x: hidden; overflow-y: auto; min-width: 0; }
+.sidebar-scroll > *, .sidebar-scroll [data-group] { min-width: 0; max-width: 100%; }
+.sidebar-brand { padding: 2px 8px 6px; flex: none; }
+.sidebar-nav { gap: 1px; flex: none; }
+.nav-item {
+  height: 30px; min-height: 30px; padding: 0 8px; gap: 7px;
+  font-size: 13px; line-height: 30px;
+}
+.nav-item > svg, .nav-item > img { flex: none; }
+.nav-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* drives-head：旧 margin 12px 是「画廊—网盘」大空隙来源之一，
+   固定标题行只留小间距。 */
+.drives-head { margin: 6px 0 0; padding: 6px 8px 3px; }
+.group-row { padding: 4px 8px 2px; min-width: 0; }
+.group-row .group-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.group-row .badge { flex: none; }
+
+/* ---- 网盘双行 ---- */
+.mount-card {
+  padding: 5px 8px 8px; gap: 7px; margin: 0 0 2px 0; align-items: flex-start;
+  max-width: 100%; min-width: 0;
+}
+.mount-card > img, .mount-card > svg { flex: none; margin-top: 1px; }
+.mount-card-text { min-width: 0; }
+.mount-line1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mount-line1 .mount-name {
+  flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: 18px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mount-line2 {
+  display: flex; align-items: center; gap: 4px; margin-top: 1px;
+  font-size: 10px; line-height: 16px; color: var(--ink-muted);
+  min-width: 0;
+  /* 第二行用整卡宽（左移图标+间距）：厂商+容量数字才放得下，
+     不再截成「已用 8.1 GB / 10.0…」。 */
+  margin-left: -23px; width: calc(100% + 23px);
+}
+/* 厂商保全、容量数字优先：细条沉到卡片底部整宽（绝对定位，
+   不占第二行宽度），第二行只剩厂商+数字，截断只落在数字尾，
+   悬停看全文。 */
+.mount-line2 .mount-provider {
+  flex: none; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mount-quota { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; }
+.mount-line2 .quota-bar {
+  flex: 1 1 auto; min-width: 0; margin-top: 0;
+  display: flex; align-items: center; gap: 6px;
+}
+.mount-line2 .quota-text {
+  flex: 0 1 auto; min-width: 0; max-width: none;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.mount-line2 .quota-track {
+  position: absolute; left: 8px; right: 8px; bottom: 3px;
+  height: 2px; margin-top: 0;
+}
+/* 本机磁盘等第二行说明在侧栏收起（厂商名已说明，悬停全文在
+   包裹层 title），保证严格双行不跳高。 */
+.mount-line2 .quota-bar .quota-text + .quota-text { display: none; }
+.mount-line2 .quota-placeholder { flex: 1 1 auto; height: 14px; min-width: 0; }
+.mount-line2 .status-pill, .mount-line2 .badge { flex: none; }
+.mount-line2 .mount-updating { flex: none; margin-left: 0; font-size: 11px; }
+.mount-error-line { min-width: 0; }
+.mount-error {
+  flex: 1 1 auto; min-width: 0; color: var(--danger);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* 悬停操作改右上角横排玻璃浮层，不再预留 18px 挤盘名；
+   平时不占位、不拦截点击。 */
+.mount-side-actions {
+  right: 4px; top: 4px; transform: none; flex-direction: row; gap: 1px;
+  padding: 1px; border-radius: 7px;
+  background: var(--glass); border: 1px solid var(--glass-border);
+  backdrop-filter: blur(14px) saturate(1.4); -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  opacity: 0; pointer-events: none;
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+  transform: translateY(-2px);
+}
+.mount-card:hover .mount-side-actions, .mount-card:focus-within .mount-side-actions {
+  opacity: 1; pointer-events: auto; transform: translateY(0);
+}
+.mount-side-actions .mount-side-hover { visibility: visible; }
+@media (hover: none) {
+  .mount-side-actions { opacity: 1; pointer-events: auto; transform: none; }
+}
+
+/* ---- 挂载状态图标 ---- */
+.mount-fp-icon {
+  position: relative; flex: none; display: inline-flex;
+  align-items: center; justify-content: center;
+  width: 18px; height: 18px; color: var(--ink-muted);
+  transition: color 300ms var(--ease), transform 200ms var(--ease);
+}
+.mount-fp-icon .fp-body { fill: none; }
+.mount-fp-icon.is-on { color: var(--success); }
+.mount-fp-icon.is-on .fp-body { fill: currentColor; }
+.mount-fp-icon.is-on .fp-dot { fill: var(--sidebar-bg); }
+.mount-fp-icon.is-off { color: var(--ink-muted); opacity: 0.75; }
+.mount-fp-icon.is-warn { color: var(--amber); }
+.mount-fp-icon.is-error { color: var(--danger); }
+.mount-fp-icon.is-busy, .mount-fp-icon.is-unknown { animation: fp-pulse 1.6s var(--ease) infinite; }
+@keyframes fp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+.mount-fp-lock {
+  position: absolute; right: -3px; bottom: -3px;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 11px; height: 11px; border-radius: 50%;
+  background: var(--sidebar-bg); color: var(--success);
+}
+.mount-card:hover .mount-fp-icon, .mount-card.active .mount-fp-lock { background: transparent; }
+.mount-card.active .mount-fp-lock { background: var(--active); }
+
+/* ---- 侧栏底部：Agent 一行 + 设置，与导航同高 ---- */
+.agent-line { height: 30px; padding: 0 8px; font-size: 12.5px; margin-top: 4px; }
+.agent-line .sb-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.agent-line .sb-dot-on { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, transparent); }
+.agent-line .sb-dot-off { background: var(--ink-muted); }
+.nav-item-bottom { flex: none; }
+
+/* ---- 顶部工具栏（文件页与非文件页同高同构成） ---- */
+.browser-sticky { padding-top: 3px; }
+.browser-sticky .crumbs { margin-bottom: 3px; }
+.browser-toolbar { min-height: 36px; height: 36px; gap: 8px; flex-wrap: nowrap; }
+.crumbs-left {
+  display: flex; align-items: center; gap: 4px;
+  flex: 1 1 auto; min-width: 0; overflow: hidden;
+}
+.crumbs-left .crumb-root, .crumbs-left .crumb-item button {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 2px 4px;
+}
+.crumbs-left .crumb-root { font-weight: 500; color: var(--ink); flex: 0 1 auto; }
+.crumbs-left .crumb-item { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 0 1 auto; }
+.crumbs-left .crumb-sep { flex: none; color: var(--ink-muted); }
+.toolbar-meta {
+  flex: 0 1 auto; min-width: 0; max-width: 46%; margin-left: 6px;
+  font-size: 11.5px; color: var(--ink-muted); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums;
+}
+.toolbar-updating { margin-left: 8px; color: var(--ink-secondary); }
+.toolbar-updating::before {
+  content: ''; display: inline-block; width: 9px; height: 9px; margin-right: 5px;
+  border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--brand);
+  animation: spin 0.8s linear infinite; vertical-align: -1px;
+}
+.toolbar-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.toolbar-icon-btn {
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; flex: none;
+  border: none; border-radius: 6px; background: transparent;
+  color: var(--ink-secondary); cursor: pointer;
+  transition: background-color 300ms var(--ease), color 300ms var(--ease), transform 200ms var(--ease);
+}
+.toolbar-icon-btn:hover { background: var(--hover); color: var(--ink); }
+.toolbar-icon-btn:active { transform: scale(0.94); }
+.toolbar-icon-btn.active { background: var(--active); color: var(--ink); }
+.toolbar-icon-btn:disabled { opacity: 0.5; cursor: default; }
+.toolbar-plus { position: relative; display: inline-flex; flex: none; }
+.toolbar-plus-menu { top: calc(100% + 6px); right: 0; min-width: 172px; transform-origin: top right; animation: menu-pop 260ms var(--ease) backwards; }
+.toolbar-plus-menu button { display: flex; align-items: center; gap: 8px; }
+@keyframes menu-pop { from { opacity: 0; transform: translateY(-4px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
+.toolbar-filter { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.toolbar-filter-box { position: relative; display: inline-flex; animation: filter-expand 300ms var(--ease) backwards; transform-origin: right center; }
+@keyframes filter-expand { from { opacity: 0; transform: translateX(6px) scaleX(0.92); } to { opacity: 1; transform: translateX(0) scaleX(1); } }
+.toolbar-filter .filter-input { width: 150px; height: 28px; padding: 0 24px 0 9px; font-size: 12.5px; border-radius: 999px; }
+.toolbar-filter-clear {
+  position: absolute; right: 3px; top: 50%; transform: translateY(-50%);
+  width: 20px; height: 20px; padding: 0; border: none; border-radius: 50%;
+  background: transparent; color: var(--ink-secondary); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 14px; line-height: 1;
+}
+.toolbar-filter-clear:hover { background: var(--hover); color: var(--ink); }
+.toolbar-filter-dot {
+  position: absolute; top: 4px; right: 4px; width: 6px; height: 6px;
+  border-radius: 50%; background: var(--success);
+  box-shadow: 0 0 0 2px var(--paper);
+}
+/* 视图分段单色：激活只靠底色，不再蓝色图标 */
+.view-toggle { border-color: var(--border); background: var(--input-bg); border-radius: 8px; padding: 2px; height: 28px; }
+.view-toggle button { width: 28px; height: 22px; color: var(--ink-muted); border-radius: 6px; }
+.view-toggle button:hover { background: var(--hover); color: var(--ink); }
+.view-toggle button.active { background: var(--elevated); color: var(--ink); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14); }
+.main-toolbar { height: 42px; padding: 0 10px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .mount-fp-icon.is-busy, .mount-fp-icon.is-unknown,
+  .toolbar-updating::before { animation: none; }
+  .toolbar-plus-menu, .toolbar-filter-box { animation: none; }
+  .mount-side-actions { transition: none; }
+}
+
+/* 深色侧栏底色修复：v0.73.64 层 :root 后置覆盖了深色
+   --sidebar-bg/--hover，深色下侧栏白底白字。 */
+[data-theme='dark'] {
+  --sidebar-bg: #121315;
+  --hover: #1f2125;
+  --selected: #2e3036;
+}
+
+/* v0.73.65 补充（用户）：左侧导航用右侧主体色——侧栏背景
+   改主区 canvas（浅白/深 canvas），不再单独灰底；靠选中
+   胶囊、hover 与分界线分层。状态栏同口径（主体色+上分界
+   线，数字 pill 自带彩色）；设置竖排左导航本就在主区内
+   透明底+右分界线，同口径不另设底色。浅色选中胶囊在白底
+   上加深一档保证看得清。 */
+.sidebar { background: var(--paper); border-right: 1px solid var(--border); }
+.status-bar { background: var(--paper); border-top: 1px solid var(--border); }
+.settings-nav { background: transparent; border-right: 1px solid var(--border); }
+:root { --active: #d3d9e2; --selected: #d3d9e2; --hover: #eef0f3; }
+[data-theme='dark'] { --active: #2e3036; --selected: #2e3036; --hover: #1f2125; }
+.mount-fp-icon.is-on .fp-dot { fill: var(--paper); }
+.mount-fp-lock { background: var(--paper); }

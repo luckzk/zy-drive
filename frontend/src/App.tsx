@@ -1463,7 +1463,6 @@ export default function App() {
             setMounts(next)
             saveFirstScreenCache({ mounts: next.map(sanitizeMount) })
           }}
-          syncJobCount={syncJobCount}
           runningTransfers={transfers.filter((t) => t.status === 'running' || t.status === 'queued').length}
           onManageAgents={() => openSettingsTab('agent')}
         />

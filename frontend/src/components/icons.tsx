@@ -423,6 +423,87 @@ export function IconGrid({ size = 16 }: { size?: number }) {
   return <Icon icon={gridIcon} width={size} height={size} aria-hidden="true" />
 }
 
+// ---- v0.73.65 顶部工具栏单色线性图标 ----
+// 用户真机截图：顶栏黄色文件夹/绿色上传/蓝色视图分段太花。
+// 顶栏统一 currentColor 线性图标（同 LineSvg 1.8px 笔画）；
+// 彩色只留分类 pill 与网盘官方图标。旧彩色 IconNewFolder /
+// IconUpload / IconList / IconGrid 仍供其他面使用，不删。
+export function IconPlusLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M12 5v14M5 12h14" />
+    </LineSvg>
+  )
+}
+
+export function IconFolderPlusLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+      <path d="M12 11v6M9 14h6" />
+    </LineSvg>
+  )
+}
+
+export function IconUploadLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M12 16V4" />
+      <path d="M7 9l5-5 5 5" />
+      <path d="M4 20h16" />
+    </LineSvg>
+  )
+}
+
+export function IconUploadFolderLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+      <path d="M12 17v-6" />
+      <path d="M9.5 13.5L12 11l2.5 2.5" />
+    </LineSvg>
+  )
+}
+
+export function IconFilterLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M4 5h16l-6.2 7.2V19l-3.6-2v-4.8z" />
+    </LineSvg>
+  )
+}
+
+export function IconListLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M9 6h11M9 12h11M9 18h11" />
+      <circle cx="4.5" cy="6" r="1" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none" />
+    </LineSvg>
+  )
+}
+
+export function IconGridLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <rect x="4" y="4" width="7" height="7" rx="1.5" />
+      <rect x="13" y="4" width="7" height="7" rx="1.5" />
+      <rect x="4" y="13" width="7" height="7" rx="1.5" />
+      <rect x="13" y="13" width="7" height="7" rx="1.5" />
+    </LineSvg>
+  )
+}
+
+export function IconRefreshLine({ size = 16 }: { size?: number }) {
+  return (
+    <LineSvg size={size}>
+      <path d="M20 12a8 8 0 1 1-2.34-5.66" />
+      <path d="M20 3v4h-4" />
+    </LineSvg>
+  )
+}
+
 // Star icons for favorites (v0.32.0): the hollow line star is
 // drawn in currentColor (secondary text); the filled star is
 // #111111 — never brand green, whose contrast on white is under

@@ -15,13 +15,13 @@
 // cloud files are never touched.
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import type { AgentStatus, Cloud189Family, Mount, MountQuota, MountSummary } from '../rpc'
+import type { AgentStatus, Cloud189Family, FPDomainStatus, Mount, MountQuota, MountSummary } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { t, type Lang } from '../lib/i18n'
 import { Skeleton, staggerStyle, useClosing } from '../components/motion'
 import { BrandLogo, IconPencil, IconRefresh, IconTrash, NavIcon } from './icons'
 import { HelpTip } from './AddMountDialog'
-import { formatSize, mountStatusLabel, providerLabel } from '../lib/format'
+import { formatQuotaSize, formatSize, mountStatusLabel, providerLabel } from '../lib/format'
 import type { VaultInfo } from '../lib/vault'
 import QuotaBar from './QuotaBar'
 import VaultSection from './VaultSection'
@@ -30,6 +30,86 @@ import ZySelect from './ZySelect'
 export type Page = 'browse' | 'sync' | 'agents' | 'shares' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'gallery' | 'settings'
 
 const UNGROUPED = ''
+
+// MountFPIcon — 网盘第一行尾的挂载状态图标（v0.73.65，用户
+// 要求网盘保持双行并用图标表示挂载状态）。真实来源是
+// GetFPStatus 的 state（与设置 → 挂载同一接口），不是
+// fpEnabled 开关意图：已挂载实心绿、只读绿+锁角标、未挂载
+// 灰色空心、已注册未启用/后台未运行琥珀、失败/授权过期红、
+// 读取中灰色脉冲。不支持 File Provider 的盘不渲染（能力缺失
+// 不出现，不拿灰图标冒充未挂载）；状态还没读到时只说读取中，
+// 不编已挂载/未挂载。
+function MountFPIcon({ mount, fp }: { mount: Mount; fp?: FPDomainStatus }) {
+  if (!mount.caps?.supportsFileProvider) return null
+  let cls = 'is-unknown'
+  let title = '挂载状态读取中…'
+  if (fp) {
+    switch (fp.state) {
+      case 'on':
+        cls = 'is-on'
+        title = '已挂载到 Finder'
+        break
+      case 'on_readonly':
+        cls = 'is-on is-readonly'
+        title = '已挂载到 Finder · 只读（免费版前 3 个挂载可读写）'
+        break
+      case 'enabling':
+        cls = 'is-busy'
+        title = '正在开启挂载…'
+        break
+      case 'system_disabled':
+        cls = 'is-warn'
+        title = fp.stateText || '已注册 · 未在 Finder 启用'
+        break
+      case 'auth_expired':
+        cls = 'is-error'
+        title = fp.stateText || '挂载授权已过期'
+        break
+      case 'daemon_offline':
+        cls = 'is-warn'
+        title = fp.stateText || '挂载后台未运行'
+        break
+      case 'error':
+        cls = 'is-error'
+        title = fp.stateText || '挂载开启失败'
+        break
+      case 'loading':
+        cls = 'is-unknown'
+        title = '正在读取挂载状态…'
+        break
+      default:
+        cls = 'is-off'
+        title = '未挂载到 Finder（可在设置 → 挂载开启）'
+    }
+  }
+  return (
+    <span className={`mount-fp-icon ${cls}`} title={title} role="img" aria-label={title}>
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect className="fp-body" x="3" y="7" width="18" height="10" rx="2.5" />
+        <circle className="fp-dot" cx="7.5" cy="12" r="1.1" fill="currentColor" stroke="none" />
+        <path d="M12 12h6" />
+      </svg>
+      {fp?.state === 'on_readonly' && (
+        <span className="mount-fp-lock" aria-hidden="true">
+          <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="5" y="11" width="14" height="9" rx="2" />
+            <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+          </svg>
+        </span>
+      )}
+    </span>
+  )
+}
+
+// quotaTitle — 第二行容量截断时的悬停全文（QuotaBar 不改，
+// 视觉与截断走 tokens.css；这里只给包裹层 title）。
+function quotaTitle(q: MountQuota | undefined): string | undefined {
+  if (!q) return undefined
+  if (q.error) return q.error
+  if (q.unlimited) return '不限量'
+  if (q.total > 0) return `已用 ${formatQuotaSize(q.used)} / ${formatQuotaSize(q.total)}${q.isLocalDisk ? '（本机磁盘）' : ''}`
+  return `已用 ${formatQuotaSize(q.used)}`
+}
 
 export default function Sidebar({
   page,
@@ -54,7 +134,6 @@ export default function Sidebar({
   onRemoveMount,
   onRefreshQuota,
   onMountsReordered,
-  syncJobCount,
   onToast,
   runningTransfers,
   onManageAgents,
@@ -104,9 +183,8 @@ export default function Sidebar({
   // v0.11.0：拖拽排序松手后乐观更新顺序。App 把 setMounts
   // 直接传进来；后端确认后 Sidebar 仍调 onGroupsChanged 重拉。
   onMountsReordered?: (next: Mount[]) => void
-  // v0.15.0：已保存同步任务数（Demo v8 .navitem .cnt）。0 时
-  // 不渲染——绝不编一个数字。
-  syncJobCount?: number
+  // v0.73.65：同步任务计数只留底部状态栏一处，侧栏导航不
+  // 再重复 pill（用户截图：侧栏/状态栏数字堆叠）。
   // v0.65.0：右键菜单里的“改名”——只改名字/分组的轻量弹窗
   // （RenameMountDialog），不碰凭证。以前这里打开的是重新
   // 填写凭证弹窗（名字就在里面改），改个名字也要重填账号
@@ -270,11 +348,43 @@ export default function Sidebar({
   const navRef = useRef<HTMLElement | null>(null)
   const [navPill, setNavPill] = useState<{ top: number; height: number } | null>(null)
   useEffect(() => {
-    const nav = navRef.current
-    const btn = nav?.querySelector<HTMLElement>(`[data-nav="${page}"]`)
-    if (!nav || !btn) { setNavPill(null); return }
-    setNavPill({ top: btn.offsetTop, height: btn.offsetHeight })
-  }, [page, syncJobCount])
+    const measure = () => {
+      const nav = navRef.current
+      const btn = nav?.querySelector<HTMLElement>(`[data-nav="${page}"]`)
+      if (!nav || !btn) { setNavPill(null); return }
+      setNavPill({ top: btn.offsetTop, height: btn.offsetHeight })
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [page])
+  // v0.73.65：挂载状态图标的数据源——GetFPStatus（设置 →
+  // 挂载同一真实接口）。进页/盘集合变化时拉，20 秒低频刷新
+  // + 窗口聚焦补拉（在设置里开关挂载后切回来即更新）；失败
+  // 保留上次结果，从没读到就保持未知，不编状态。
+  const [fpStatus, setFpStatus] = useState<Record<string, FPDomainStatus> | null>(null)
+  const mountIdsKey = mounts.map((m) => m.id).join(',')
+  useEffect(() => {
+    let cancelled = false
+    const load = () => {
+      api
+        .getFPStatus()
+        .then((rows) => {
+          if (!cancelled) setFpStatus(Object.fromEntries(rows.map((r) => [r.mountId, r])))
+        })
+        .catch(() => {
+          // 保留上次结果；null = 还没读到，图标显示读取中。
+        })
+    }
+    load()
+    const timer = setInterval(load, 20000)
+    window.addEventListener('focus', load)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+      window.removeEventListener('focus', load)
+    }
+  }, [mountIdsKey, page])
   // v0.33.0：网盘列表区的滚动容器（设置与 Agent 卡片固定在左下角，
   // 列表自己滚）。拖拽边缘自动滚动读它的 scrollTop / rect，
   // 不再读 aside（aside 本身不再滚动）。
@@ -811,12 +921,7 @@ export default function Sidebar({
               onClick={() => onNavigate(p)}
               aria-current={page === p ? 'page' : undefined}
             >
-              <NavIcon page={p} /> <span className="nav-label">{label}</span>
-              {p === 'sync' && syncJobCount !== undefined && syncJobCount > 0 && (
-                <span className="cnt" title={`已保存 ${syncJobCount} 个同步任务`} aria-label={`已保存 ${syncJobCount} 个同步任务`}>
-                  {syncJobCount} 个任务
-                </span>
-              )}
+              <NavIcon page={p} size={16} /> <span className="nav-label">{label}</span>
             </button>
           )
         })}
@@ -1049,22 +1154,23 @@ export default function Sidebar({
                 const s = row.summary
                 return (
                   <div key={`sk-${s.id}`} className="mount-card" style={{ cursor: 'default' }} title={s.displayName} aria-label={`${s.displayName} 加载中`}>
-                    <BrandLogo provider={s.provider} endpointHost={s.endpointHost} />
-                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 18 }}>
-                      <div className="mount-name" title={s.displayName}>
-                        {s.displayName}
+                    <BrandLogo provider={s.provider} endpointHost={s.endpointHost} size={16} />
+                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0 }}>
+                      <div className="mount-line1">
+                        <span className="mount-name" title={s.displayName}>{s.displayName}</span>
                       </div>
-                      <div className="mount-meta">
-                        {providerLabel(s.provider)}
-                        {s.workspaceLabel ? ` · ${s.workspaceLabel}` : ''}
-                        {!s.verified && (
-                          <span className="badge badge-amber" style={{ marginLeft: 6 }}>
-                            未验证
-                          </span>
+                      <div className="mount-line2">
+                        <span className="mount-provider" title={`${providerLabel(s.provider)}${s.workspaceLabel ? ` · ${s.workspaceLabel}` : ''}`}>
+                          {providerLabel(s.provider)}{s.workspaceLabel ? ` · ${s.workspaceLabel}` : ''}
+                        </span>
+                        {quotas?.[s.id] ? (
+                          <span className="mount-quota" title={quotaTitle(quotas[s.id])}><QuotaBar quota={quotas[s.id]} compact /></span>
+                        ) : (
+                          <span className="quota-placeholder" aria-hidden />
                         )}
+                        {!s.verified && <span className="badge badge-amber">未验证</span>}
                         <span className="mount-updating">加载中</span>
                       </div>
-                      {quotas?.[s.id] ? <QuotaBar quota={quotas[s.id]} compact /> : <div className="quota-placeholder" aria-hidden />}
                     </div>
                   </div>
                 )
@@ -1105,24 +1211,41 @@ export default function Sidebar({
                     }}
                     onPointerDown={isPending ? undefined : onMountPointerDown(m)}
                   >
-                    <BrandLogo provider={m.provider} endpointHost={m.endpointHost} />
-                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0, paddingRight: 18 }}>
+                    <BrandLogo provider={m.provider} endpointHost={m.endpointHost} size={16} />
+                    <div className="mount-card-text" style={{ flex: 1, minWidth: 0 }}>
+                      {/* v0.73.65 双行（用户否决单行）：第一行官方
+                          图标+盘名+挂载状态图标，出错 pill 不再挤
+                          盘名，挪到第二行尾；第二行厂商+容量/错误。 */}
                       <div className="mount-line1">
                         <span className="mount-name" title={m.displayName}>{m.displayName}</span>
-                        {st && m.verified && (
-                          <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`}>{st}</span>
-                        )}
-                        {!m.verified && <span className="badge badge-amber">未验证</span>}
-                        {isPending && <span className="mount-updating">更新中</span>}
+                        <MountFPIcon mount={m} fp={fpStatus?.[m.id]} />
                       </div>
                       {m.loadError ? (
-                        <div className="mount-line2 mount-error" title={`${providerLabel(m.provider)} · 加载失败：${m.loadError}`}>
-                          {providerLabel(m.provider)} · 加载失败：{m.loadError}
+                        <div className="mount-line2 mount-error-line">
+                          <span className="mount-error" title={`${providerLabel(m.provider)} · 加载失败：${m.loadError}`}>
+                            {providerLabel(m.provider)} · {m.loadError.replace(/^加载失败[：:]\s*/, '')}
+                          </span>
+                          {st && m.verified && (
+                            <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`}>{st}</span>
+                          )}
+                          {!m.verified && <span className="badge badge-amber">未验证</span>}
+                          {isPending && <span className="mount-updating">更新中</span>}
                         </div>
                       ) : (
                         <div className="mount-line2">
-                          <span className="mount-provider">{providerLabel(m.provider)}{m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}</span>
-                          {quotas?.[m.id] ? <QuotaBar quota={quotas[m.id]} compact /> : <span className="quota-placeholder" aria-hidden />}
+                          <span className="mount-provider" title={`${providerLabel(m.provider)}${m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}`}>
+                            {providerLabel(m.provider)}{m.workspaceLabel ? ` · ${m.workspaceLabel}` : ''}
+                          </span>
+                          {quotas?.[m.id] ? (
+                            <span className="mount-quota" title={quotaTitle(quotas[m.id])}><QuotaBar quota={quotas[m.id]} compact /></span>
+                          ) : (
+                            <span className="quota-placeholder" aria-hidden />
+                          )}
+                          {st && m.verified && (
+                            <span className={`status-pill ${m.status === 'auth_expired' || m.status === 'error' ? 'status-pill-red' : 'status-pill-amber'}`}>{st}</span>
+                          )}
+                          {!m.verified && <span className="badge badge-amber">未验证</span>}
+                          {isPending && <span className="mount-updating">更新中</span>}
                         </div>
                       )}
                     </div>
@@ -1249,8 +1372,11 @@ export default function Sidebar({
         onClick={() => (onManageAgents ? onManageAgents() : onNavigate('settings'))}
       >
         <span className={`sb-dot ${agentStatus && agentStatus.online > 0 ? 'sb-dot-on' : 'sb-dot-off'}`} aria-hidden />
+        {/* v0.73.65 去重：在线数只留底部状态栏，这里只留入口
+            本身独有的信息——默认 Agent 名与在跑传输数；在线与
+            否仍由左侧圆点表示。 */}
         <span className="agent-line-text">
-          Agent{agentStatus ? ` ${agentStatus.online}/${agentStatus.total} 在线${agentStatus.default ? ` · ${agentStatus.default}` : ' · 未设默认'}` : ' 未配置'}
+          Agent{agentStatus ? (agentStatus.default ? ` · ${agentStatus.default}` : ' · 未设默认') : ' 未配置'}
           {runningTransfers != null && runningTransfers > 0 ? ` · 在跑 ${runningTransfers}` : ''}
         </span>
         <span aria-hidden>›</span>
@@ -1267,7 +1393,7 @@ export default function Sidebar({
         onClick={() => onNavigate('settings')}
         aria-current={page === 'settings' ? 'page' : undefined}
       >
-        <NavIcon page="settings" /> <span className="nav-label">{t(lang, 'settings')}</span>
+        <NavIcon page="settings" size={16} /> <span className="nav-label">{t(lang, 'settings')}</span>
       </button>
 
       {/* 新建分组弹窗（v0.41.0）：和新增网盘一样的声明式

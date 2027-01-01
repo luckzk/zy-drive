@@ -1997,6 +1997,11 @@ export default function FileBrowser({
           onMountsChanged={onMountsChanged}
           onToast={onToast}
           onOpenSearch={onOpenSearch}
+          staleNote={
+            listingStale && !listingStale.failed && !error
+              ? `正在更新… ${staleLabel(listingStale.savedAt)}${listingStale.truncated ? '，只显示了部分文件' : ''}`
+              : null
+          }
         />
 
         <BulkBar
@@ -2046,21 +2051,21 @@ export default function FileBrowser({
         <ContinueWatching items={watchItems} onPlay={(item) => void handleWatchPlay(item)} />
         {playerStarting && <PlayerStartingPill />}
 
-        {listingStale && !error && (
+        {/* v0.73.65：更新中（未失败）已并入顶栏面包屑小字，
+            这里只剩刷新失败整行——它带重试/重新授权动作，
+            必须整行可见。 */}
+        {listingStale?.failed && !error && (
           <div
             className="muted"
             role="status"
             style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5, margin: '4px 0 8px' }}
           >
             <span>
-              {listingStale.failed
-                ? `刷新失败，先显示上次的列表（${staleLabel(listingStale.savedAt) || '时间未知'}）`
-                : `正在更新… ${staleLabel(listingStale.savedAt)}`}
+              {`刷新失败，先显示上次的列表（${staleLabel(listingStale.savedAt) || '时间未知'}）`}
               {listingStale.truncated && '，只显示了部分文件，刷新成功后显示全部'}
-              {listingStale.failed && listingStale.reason && `。${listingStale.reason}`}
+              {listingStale.reason && `。${listingStale.reason}`}
             </span>
-            {listingStale.failed &&
-              onReauth &&
+            {onReauth &&
               (mount.status === 'auth_expired' || listingStale.reason?.includes('授权')) && (
                 <button
                   className="btn-primary btn-sm"
@@ -2070,11 +2075,9 @@ export default function FileBrowser({
                   重新授权「{mount.displayName}」
                 </button>
               )}
-            {listingStale.failed && (
-              <button className="btn btn-sm" style={{ width: 'fit-content' }} onClick={() => void load(true)}>
-                重试
-              </button>
-            )}
+            <button className="btn btn-sm" style={{ width: 'fit-content' }} onClick={() => void load(true)}>
+              重试
+            </button>
           </div>
         )}
         {error ? (

@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: MIT
-import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { isDesktopShell } from '../../rpc'
 import type { Cloud189Family, Mount, Node } from '../../rpc'
 import { api, friendlyError } from '../../api/client'
 import { formatSize } from '../../lib/format'
 import type { ToastAction } from '../Toasts'
-import { IconClose, IconCopy, IconDownload, IconGrid, IconList, IconMove, IconNewFolder, IconRefresh, IconTrash, IconUpload, IconUploadFolder } from '../icons'
+import { IconClose, IconCopy, IconDownload, IconFilterLine, IconFolderPlusLine, IconGridLine, IconListLine, IconMove, IconPlusLine, IconRefreshLine, IconTrash, IconUploadFolderLine, IconUploadLine } from '../icons'
 import ZySelect from '../ZySelect'
 import type { Crumb } from './utils'
 
 // ViewToggle — the list/grid segmented control (v0.13.0).
-// Built in our own Drime tokens (see .view-toggle in tokens.css).
-// The glyphs are flat-color-icons `list` / `grid` (v0.33.0,
-// coloured — user decision: the whole header is colourful).
-// The snippet's trailing info button is intentionally not built —
-// there is nothing to explain about the toggle itself.
+// v0.73.65：改单色线性图标（用户截图：蓝色分段太花），
+// 激活态只靠底色区分，不再蓝色。
 export function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange: (v: 'list' | 'grid') => void }) {
   return (
     <div className="view-toggle" role="group" aria-label="视图切换">
@@ -26,7 +23,7 @@ export function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange
         title="列表视图"
         onClick={() => onChange('list')}
       >
-        <IconList size={16} />
+        <IconListLine size={15} />
       </button>
       <button
         type="button"
@@ -36,7 +33,7 @@ export function ViewToggle({ view, onChange }: { view: 'list' | 'grid'; onChange
         title="网格视图"
         onClick={() => onChange('grid')}
       >
-        <IconGrid size={16} />
+        <IconGridLine size={15} />
       </button>
     </div>
   )
@@ -199,6 +196,7 @@ export function BrowserToolbar({
   onMountsChanged,
   onToast,
   onOpenSearch,
+  staleNote,
 }: {
   mount: Mount
   mounts: Mount[]
@@ -224,93 +222,186 @@ export function BrowserToolbar({
   onMountsChanged?: () => void
   onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
   onOpenSearch?: () => void
+  // v0.73.65：「正在更新… 上次更新 HH:MM」并入面包屑右侧小字，
+  // 不再单独占一行（失败态仍在列表上方整行，带重试/重新授权）。
+  staleNote?: string | null
 }) {
+  // 「+」菜单（新建文件夹/上传文件/上传文件夹）与筛选漏斗：
+  // 点外/Esc/选完收起；筛选有词时输入框保持展开且漏斗亮点。
+  const [plusOpen, setPlusOpen] = useState(false)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const filterInputRef = useRef<HTMLInputElement | null>(null)
+  const filterActive = filter.trim() !== ''
+  useEffect(() => {
+    if (!plusOpen) return
+    const onPointer = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest?.('.toolbar-plus')) setPlusOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPlusOpen(false)
+    }
+    document.addEventListener('mousedown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [plusOpen])
+  useEffect(() => {
+    if (filterOpen) filterInputRef.current?.focus()
+  }, [filterOpen])
   return (
     <div className="crumbs browser-toolbar">
-      {mount.provider === 'cloud189' && (
-        <Cloud189SpaceSwitcher
-          mount={mount}
-          mounts={mounts}
-          onSwitchMount={onSwitchMount}
-          onMountsChanged={onMountsChanged}
-          onToast={onToast}
-        />
-      )}
-      <button onClick={() => setCrumbs([])} style={{ fontWeight: 400 }} title={mount.displayName}>
-        {mount.displayName}
-      </button>
-      {crumbs.map((c, i) => (
-        <span key={`${c.ref}-${i}`} className="crumb-item" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <span className="crumb-sep">/</span>
-          <button onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>{c.name}</button>
-        </span>
-      ))}
-      <span style={{ flex: 1 }} />
-      {onOpenSearch && (
-        <button type="button" className="search-capsule" onClick={onOpenSearch} aria-label="搜索全部网盘">
-          <svg aria-hidden width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /></svg>
-          <span>搜索全部网盘</span><kbd>⌘K</kbd>
+      {/* v0.73.65 顶栏构成（用户截图后改版）：面包屑靠左，
+          项数与「正在更新…」作面包屑右侧小字；右侧只留
+          「+」菜单（新建/上传）、筛选漏斗、搜索 ⌘K 胶囊、
+          单色视图分段、刷新。原有入口一个不丢。 */}
+      <div className="crumbs-left">
+        {mount.provider === 'cloud189' && (
+          <Cloud189SpaceSwitcher
+            mount={mount}
+            mounts={mounts}
+            onSwitchMount={onSwitchMount}
+            onMountsChanged={onMountsChanged}
+            onToast={onToast}
+          />
+        )}
+        <button className="crumb-root" onClick={() => setCrumbs([])} title={mount.displayName}>
+          {mount.displayName}
         </button>
-      )}
-      {/* v0.53.0：当前文件夹内筛选（只对已加载 nodes 按名字
-          过滤，纯前端）。 */}
-      <input
-        className="input filter-input"
-        placeholder="在当前文件夹筛选"
-        value={filter}
-        onChange={(e) => setFilter(e.target.value)}
-        aria-label="在当前文件夹筛选"
-      />
-      {/* 本文件夹条目数 + 文件总大小：nodes 已加载，本地算，
-          无后端成本。 */}
-      <span className="muted" style={{ fontSize: 13, whiteSpace: 'nowrap' }}>
-        {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
-      </span>
-      {/* v0.31.0：图标按钮（用户明确要求；Demo v8 头栏是文字
-          按钮“新建文件夹 / 上传文件”，这里与原型不一致）。
-          title 保证可发现性。v0.33.0：刷新按钮也改图标按钮，
-          loading 态图标转圈、不写“刷新中…”文字。 */}
-      <button
-        className="icon-btn"
-        title="新建文件夹"
-        aria-label="新建文件夹"
-        onClick={() => {
-          resetNewFolderClose()
-          setNewFolderName('')
-          setNewFolderError(null)
-          setNewFolderOpen(true)
-        }}
-      >
-        <IconNewFolder size={18} />
-      </button>
-      <button className="icon-btn" title="上传文件" aria-label="上传文件" onClick={() => void handlePickFiles()}>
-        <IconUpload size={18} />
-      </button>
-      {/* v0.53.0：上传文件与上传文件夹之间加 1px 竖分隔，
-          减少点错（不改回文字按钮）。 */}
-      <span className="crumb-v-div" aria-hidden />
-      {/* v0.32.0 上传文件夹：文件夹+上箭头（与新建文件夹的
-          文件夹+加号、上传文件的单独上箭头区分），顺序在上传
-          文件之后；演示页同款图标。 */}
-      <button className="icon-btn" title="上传文件夹" aria-label="上传文件夹" onClick={() => void handlePickFolders()}>
-        <IconUploadFolder size={18} />
-      </button>
-      <ViewToggle view={view} onChange={setView} />
-      <button
-        className="icon-btn"
-        title="刷新"
-        aria-label="刷新"
-        disabled={loading || refreshing}
-        onClick={() => {
-          if (refreshing) return
-          setRefreshing(true)
-          void load(true).finally(() => setRefreshing(false))
-        }}
-      >
-        <span className={loading || refreshing ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
-          <IconRefresh size={18} />
+        {crumbs.map((c, i) => (
+          <span key={`${c.ref}-${i}`} className="crumb-item">
+            <span className="crumb-sep">/</span>
+            <button onClick={() => setCrumbs(crumbs.slice(0, i + 1))} title={c.name}>{c.name}</button>
+          </span>
+        ))}
+        <span className="toolbar-meta" role={staleNote ? 'status' : undefined}>
+          {nodes.length} 项{totalFileBytes > 0 ? ` · 共 ${formatSize(totalFileBytes)}` : ''}
+          {staleNote && <span className="toolbar-updating">{staleNote}</span>}
         </span>
-      </button>
+      </div>
+      <span style={{ flex: 1 }} />
+      <div className="toolbar-actions">
+        <span className="toolbar-plus">
+          <button
+            type="button"
+            className={`toolbar-icon-btn${plusOpen ? ' active' : ''}`}
+            title="新建 / 上传"
+            aria-label="新建 / 上传"
+            aria-haspopup="menu"
+            aria-expanded={plusOpen}
+            onClick={() => setPlusOpen((v) => !v)}
+          >
+            <IconPlusLine size={16} />
+          </button>
+          {plusOpen && (
+            <div className="sidebar-menu toolbar-plus-menu" role="menu">
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setPlusOpen(false)
+                  resetNewFolderClose()
+                  setNewFolderName('')
+                  setNewFolderError(null)
+                  setNewFolderOpen(true)
+                }}
+              >
+                <IconFolderPlusLine size={15} /> 新建文件夹
+              </button>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setPlusOpen(false)
+                  void handlePickFiles()
+                }}
+              >
+                <IconUploadLine size={15} /> 上传文件
+              </button>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setPlusOpen(false)
+                  void handlePickFolders()
+                }}
+              >
+                <IconUploadFolderLine size={15} /> 上传文件夹
+              </button>
+            </div>
+          )}
+        </span>
+        <span className={`toolbar-filter${filterOpen || filterActive ? ' open' : ''}`}>
+          {(filterOpen || filterActive) && (
+            <span className="toolbar-filter-box">
+              <input
+                ref={filterInputRef}
+                className="input filter-input"
+                placeholder="在当前文件夹筛选"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setFilter('')
+                    setFilterOpen(false)
+                    filterInputRef.current?.blur()
+                  }
+                }}
+                aria-label="在当前文件夹筛选"
+              />
+              {filterActive && (
+                <button
+                  type="button"
+                  className="toolbar-filter-clear"
+                  title="清除筛选"
+                  aria-label="清除筛选"
+                  onClick={() => {
+                    setFilter('')
+                    setFilterOpen(false)
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </span>
+          )}
+          <button
+            type="button"
+            className={`toolbar-icon-btn${filterActive ? ' active' : ''}`}
+            title={filterActive ? `筛选中：${filter.trim()}（点开可改，Esc 清除）` : '在当前文件夹筛选'}
+            aria-label="在当前文件夹筛选"
+            aria-expanded={filterOpen || filterActive}
+            onClick={() => {
+              if (filterOpen && !filterActive) setFilterOpen(false)
+              else setFilterOpen(true)
+            }}
+          >
+            <IconFilterLine size={15} />
+            {filterActive && <span className="toolbar-filter-dot" aria-hidden />}
+          </button>
+        </span>
+        {onOpenSearch && (
+          <button type="button" className="search-capsule" onClick={onOpenSearch} aria-label="搜索全部网盘">
+            <svg aria-hidden width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /></svg>
+            <span>搜索全部网盘</span><kbd>⌘K</kbd>
+          </button>
+        )}
+        <ViewToggle view={view} onChange={setView} />
+        <button
+          type="button"
+          className="toolbar-icon-btn"
+          title="刷新"
+          aria-label="刷新"
+          disabled={loading || refreshing}
+          onClick={() => {
+            if (refreshing) return
+            setRefreshing(true)
+            void load(true).finally(() => setRefreshing(false))
+          }}
+        >
+          <span className={loading || refreshing ? 'spin' : undefined} style={{ display: 'inline-flex' }}>
+            <IconRefreshLine size={15} />
+          </span>
+        </button>
+      </div>
     </div>
   )
 }
