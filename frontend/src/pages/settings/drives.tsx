@@ -9,6 +9,7 @@ import QuotaBar from '../../components/QuotaBar'
 import { BrandLogo, IconPencil, IconRefresh, IconRotate, IconTrash } from '../../components/icons'
 import { SectionHead } from './shared'
 import { mountListView } from '../../lib/mountList'
+import Dialog from '../../components/Dialog'
 
 export function DrivesSection({
   deletingMountId,
@@ -258,7 +259,7 @@ export function RootDialog({
   return (
     <>
     {editingRoot && (
-      <div className={`dialog-backdrop${rootDialogClosing ? ' closing' : ''}`} onClick={requestRootDialogClose}>
+      <Dialog closing={rootDialogClosing} busy={rootBusy} onClose={requestRootDialogClose}>
         <div className={`dialog${rootDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>修改桶 / 前缀</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -283,7 +284,7 @@ export function RootDialog({
             </button>
           </div>
         </div>
-      </div>
+      </Dialog>
     )}
     </>
   )

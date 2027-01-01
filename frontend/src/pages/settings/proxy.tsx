@@ -9,6 +9,7 @@ import { BrandLogo, IconPencil, IconRefresh, IconTrash } from '../../components/
 import { SectionHead, Row, type QuickAddCandidate } from './shared'
 import ZySelect from '../../components/ZySelect'
 import { mountListView, mountProxyNotice } from '../../lib/mountList'
+import Dialog from '../../components/Dialog'
 
 export function ProxySection({
   changeMountProxy,
@@ -318,7 +319,7 @@ export function ProxyDialog({
   return (
     <>
     {proxyDialog && (
-      <div className={`dialog-backdrop${proxyDialogClosing ? ' closing' : ''}`} onClick={requestProxyDialogClose}>
+      <Dialog closing={proxyDialogClosing} busy={proxyDialogBusy || proxyDialogTestBusy} onClose={requestProxyDialogClose}>
         <div className={`dialog${proxyDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>{proxyDialog.id ? '编辑代理' : '新增代理'}</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -399,7 +400,7 @@ export function ProxyDialog({
             </button>
           </div>
         </div>
-      </div>
+      </Dialog>
     )}
     </>
   )
@@ -433,7 +434,7 @@ export function ProxyTestDialog({
   return (
     <>
     {proxyTestDialog && (
-      <div className={`dialog-backdrop${proxyTestDialogClosing ? ' closing' : ''}`} onClick={requestProxyTestDialogClose}>
+      <Dialog closing={proxyTestDialogClosing} busy={proxyTestDialogBusy} onClose={requestProxyTestDialogClose}>
         <div className={`dialog${proxyTestDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>{proxyTestDialog.title}</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -468,7 +469,7 @@ export function ProxyTestDialog({
             </button>
           </div>
         </div>
-      </div>
+      </Dialog>
     )}
     </>
   )
@@ -494,7 +495,7 @@ export function DeleteProxyDialog({
   return (
     <>
     {deletingProxy && (
-      <div className={`dialog-backdrop${deleteProxyDialogClosing ? ' closing' : ''}`} onClick={requestDeleteProxyDialogClose}>
+      <Dialog closing={deleteProxyDialogClosing} busy={deleteProxyBusy} onClose={requestDeleteProxyDialogClose}>
         <div className={`dialog${deleteProxyDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>删除代理“{deletingProxy.name}”？</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -510,7 +511,7 @@ export function DeleteProxyDialog({
             </button>
           </div>
         </div>
-      </div>
+      </Dialog>
     )}
     </>
   )

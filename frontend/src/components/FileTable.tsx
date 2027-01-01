@@ -55,6 +55,8 @@ export default function FileTable({
   playingRef,
   playing,
   onPlayAudio,
+  onRowClick,
+  onExtendSelect,
 }: {
   nodes: Node[]
   selectedId: string | null
@@ -90,6 +92,10 @@ export default function FileTable({
   playingRef?: string | null
   playing?: boolean
   onPlayAudio?: (n: Node) => void
+  // 批2：Shift 点选范围 / ⌘点选多选由父级处理；不传走原
+  // 单击选中/取消。
+  onRowClick?: (n: Node, e: React.MouseEvent, isSelected: boolean) => void
+  onExtendSelect?: (index: number) => void
 }) {
   // Arrow-key navigation (v0.53.0, shared with the grid):
   // ↑/↓ moves the selection, Enter / Space activates the row
@@ -104,6 +110,11 @@ export default function FileTable({
       if (n.isDir) onOpen(n)
       else onPreview?.(n)
     },
+    onExtendSelect,
+    onMenuKey: onContextMenu
+      ? (n, x, y) =>
+          onContextMenu(n, { preventDefault: () => {}, clientX: x, clientY: y } as React.MouseEvent)
+      : undefined,
   })
   if (nodes.length === 0) {
     return (
@@ -178,7 +189,7 @@ export default function FileTable({
               className={`file-row stagger-item${isSelected ? ' selected' : ''}${isChecked ? ' checked' : ''}${isPlayingRow ? ' playing' : ''}`}
               style={staggerStyle(i)}
               {...getRowProps(i, n)}
-              onClick={() => onSelect(isSelected ? null : n)}
+              onClick={(e) => (onRowClick ? onRowClick(n, e, isSelected) : onSelect(isSelected ? null : n))}
               onDoubleClick={() => {
                 if (n.isDir) onOpen(n)
                 else onPreview?.(n)

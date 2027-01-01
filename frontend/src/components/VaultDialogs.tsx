@@ -23,6 +23,7 @@ import SearchableSelect from './SearchableSelect'
 import Segmented from './Segmented'
 import { useClosing } from './motion'
 import { IconLock, IconUnlock } from './icons'
+import Dialog from './Dialog'
 
 type ToastFn = (message: string, tone?: 'ok' | 'error') => void
 
@@ -41,7 +42,7 @@ function VaultShell({
   children: ReactNode
 }) {
   return createPortal(
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={onBackdrop}>
+    <Dialog closing={closing} onClose={onBackdrop}>
       <div
         className={`dialog${closing ? ' closing' : ''}`}
         role="dialog"
@@ -51,7 +52,7 @@ function VaultShell({
         <h1>{title}</h1>
         {children}
       </div>
-    </div>,
+    </Dialog>,
     document.body,
   )
 }

@@ -34,6 +34,7 @@ import { revealLabel } from './PreviewPane'
 import { isAudioFile, tierOf } from './previewShared'
 import { buildFileContextMenuItems, type OpenWithMenuApp } from '../lib/contextMenu'
 import { validateName } from '../lib/nameRules'
+import { isTypingTarget, rangeIndices } from '../lib/keyboard'
 import { isVaultMountId } from '../lib/vault'
 import {
   dragOverlayIdle,
@@ -277,6 +278,9 @@ export default function FileBrowser({
     if (selected) goneToastedKeyRef.current = null
   }, [selected])
   const [checked, setChecked] = useState<Set<string>>(new Set())
+  // 批2 范围选择锚点：Shift 点选 / Shift+方向键从锚点扩到
+  // 目标行。普通单击与方向键移动都更新锚点。
+  const anchorKeyRef = useRef<string | null>(null)
   // 收藏（v0.32.0，本机）：当前盘已收藏的 ref 集合，一次
   // listFavorites 建好（绝不每行调 isFavorite）。切盘时重拉；
   // 切换只改本地集合 + 调 favorite/unfavorite，不重拉整表。
@@ -1923,6 +1927,81 @@ export default function FileBrowser({
     }
   }, [dragEvent])
 
+  // 批2 修饰点选：Shift 点选锚点到目标的范围（勾选集合 =
+  // 范围），⌘/Ctrl 点选逐个增减勾选，普通单击照旧选中/
+  // 取消并更新锚点。
+  const handleRowClick = (n: Node, e: React.MouseEvent, isSelected: boolean) => {
+    const key = nodeKey(n)
+    if (e.shiftKey && anchorKeyRef.current) {
+      const anchorIdx = visibleNodes.findIndex((x) => nodeKey(x) === anchorKeyRef.current)
+      const targetIdx = visibleNodes.findIndex((x) => nodeKey(x) === key)
+      if (anchorIdx >= 0 && targetIdx >= 0) {
+        setChecked(new Set(rangeIndices(anchorIdx, targetIdx).map((i) => nodeKey(visibleNodes[i]))))
+        setSelected(n)
+        return
+      }
+    }
+    if (e.metaKey || e.ctrlKey) {
+      setChecked((prev) => {
+        const next = new Set(prev)
+        if (next.has(key)) next.delete(key)
+        else next.add(key)
+        return next
+      })
+      setSelected(n)
+      anchorKeyRef.current = key
+      return
+    }
+    anchorKeyRef.current = key
+    setSelected(isSelected ? null : n)
+  }
+  const handleExtendSelect = (targetIdx: number) => {
+    const anchorIdx = anchorKeyRef.current
+      ? visibleNodes.findIndex((x) => nodeKey(x) === anchorKeyRef.current)
+      : selected
+        ? visibleNodes.findIndex((x) => nodeKey(x) === nodeKey(selected))
+        : targetIdx
+    if (anchorIdx < 0) return
+    setChecked(new Set(rangeIndices(anchorIdx, targetIdx).map((i) => nodeKey(visibleNodes[i]))))
+    setSelected(visibleNodes[targetIdx])
+  }
+
+  // 批2 Finder 键盘集（文件区内）：⌘A 全选当前列表（不选
+  // 整页文字）、Delete/Backspace 删除走确认、Esc 清选中/
+  // 勾选。输入框聚焦不劫持；弹窗/菜单/预览开着时按键归
+  // 它们（Dialog 壳捕获阶段已先处理 Esc，这里再查一遍
+  // 防 Delete 漏进弹窗后面的列表）。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return
+      const zone = zoneRef.current
+      if (!zone || !zone.contains(e.target as Element)) return
+      if (document.querySelector('.dialog-backdrop, [role="menu"], .preview-overlay')) return
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault()
+        setChecked(new Set(visibleNodes.map((n) => nodeKey(n))))
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        const targets = checked.size > 0
+          ? visibleNodes.filter((n) => checked.has(nodeKey(n)))
+          : selected
+            ? [selected]
+            : []
+        if (targets.length === 0) return
+        e.preventDefault()
+        resetDeleteClose()
+        setDeleteTargets(targets)
+      } else if (e.key === 'Escape') {
+        if (checked.size === 0 && !selected) return
+        e.preventDefault()
+        setChecked(new Set())
+        setSelected(null)
+        anchorKeyRef.current = null
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [visibleNodes, checked, selected, resetDeleteClose])
+
   // List and grid views share exactly the same props (same data,
   // same selection, same context menu, same open behaviour) — one
   // object so the two can't drift apart.
@@ -1930,7 +2009,12 @@ export default function FileBrowser({
     nodes: visibleNodes,
     selectedId: selected ? nodeKey(selected) : null,
     checked,
-    onSelect: setSelected,
+    onSelect: (n: Node | null) => {
+      setSelected(n)
+      if (n) anchorKeyRef.current = nodeKey(n)
+    },
+    onRowClick: handleRowClick,
+    onExtendSelect: handleExtendSelect,
     onToggleCheck: (n: Node) => {
       setChecked((prev) => {
         const next = new Set(prev)

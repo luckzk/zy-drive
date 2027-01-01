@@ -18,6 +18,7 @@ import type { ExternalPlayer, GalleryItem, GallerySource, GalleryThumbResult, Mo
 import { events } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatDurationSecs, formatSize, formatTime, providerLabel } from '../lib/format'
+import { gridIndex } from '../lib/keyboard'
 import { mapLimit } from '../lib/parallel'
 import {
   appendGalleryPage,
@@ -65,6 +66,7 @@ import { InspectorBasicInfo, InspectorDetails } from '../components/InspectorInf
 import { Skeleton } from '../components/motion'
 import { BrandLogo, FileTypeIcon, IconChevronDown, IconClose, IconGrid, IconImageLine, IconPlay, IconRefresh } from '../components/icons'
 import type { ToastFn } from '../components/Toasts'
+import Dialog from '../components/Dialog'
 
 const PAGE_SIZE = 300
 
@@ -126,6 +128,8 @@ export default function GalleryPage({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [checked, setChecked] = useState<Set<string>>(new Set())
+  // 批2 画廊 roving 焦点落点（Tab 一次进卡片区）。
+  const [galleryFocusKey, setGalleryFocusKey] = useState<string | null>(null)
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; targets: GalleryItem[] } | null>(null)
   // The fullscreen preview tracks the item by key, never by
   // index: a scan refresh reordering/shrinking the stream
@@ -1554,6 +1558,8 @@ export default function GalleryPage({
                     columns={columns}
                     sourceName={sourceOf(it.sourceId) ? sourceLabel(sourceOf(it.sourceId)!) : ''}
                     selected={checked.has(itemKey(it))}
+                    tabIndex={galleryFocusKey === itemKey(it) || (galleryFocusKey === null && it === groups[0]?.items[0]) ? 0 : -1}
+                    onCardFocus={() => setGalleryFocusKey(itemKey(it))}
                     retryEpoch={thumbRetryEpoch}
                     onOpen={() => openItem(it)}
                     onToggleSelect={() => toggleChecked(it)}
@@ -1708,7 +1714,7 @@ export default function GalleryPage({
       )}
 
       {renameTarget && (
-        <div className="dialog-backdrop" onClick={() => setRenameTarget(null)}>
+        <Dialog busy={busy} onClose={() => setRenameTarget(null)}>
           <div className="dialog" onClick={(e) => e.stopPropagation()}>
             <h1>重命名</h1>
             <div className="field">
@@ -1732,11 +1738,11 @@ export default function GalleryPage({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {detailsTarget && (
-        <div className="dialog-backdrop" onClick={() => setDetailsTarget(null)}>
+        <Dialog onClose={() => setDetailsTarget(null)}>
           <div className="dialog dialog-flex" onClick={(e) => e.stopPropagation()}>
             <h1 style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {detailsTarget.name}
@@ -1772,7 +1778,7 @@ export default function GalleryPage({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {copyState && (
@@ -1826,6 +1832,8 @@ function GalleryCard({
   columns,
   sourceName,
   selected,
+  tabIndex,
+  onCardFocus,
   retryEpoch,
   onOpen,
   onToggleSelect,
@@ -1836,6 +1844,8 @@ function GalleryCard({
   columns: number
   sourceName: string
   selected: boolean
+  tabIndex: number
+  onCardFocus: () => void
   retryEpoch: { n: number; force: boolean }
   onOpen: () => void
   onToggleSelect: () => void
@@ -1996,17 +2006,36 @@ function GalleryCard({
       onContextMenu={onContextMenu}
       title={item.name}
       role="button"
-      tabIndex={0}
-      aria-label={`${item.name}，${item.kind === 'video' ? '视频' : '照片'}`}
+      tabIndex={tabIndex}
+      aria-pressed={selected}
+      aria-label={`${item.name}，${item.kind === 'video' ? '视频' : '照片'}${selected ? '，已勾选' : ''}`}
+      onFocus={onCardFocus}
       onKeyDown={(e) => {
         // Keys aimed at an inner button （勾选/重试） belong
         // to that button: Enter/Space there must not also
         // open the card or toggle selection via bubbling.
         if (e.target !== e.currentTarget) return
         if (e.key === 'Enter') onOpen()
-        if (e.key === ' ') {
+        else if (e.key === ' ') {
           e.preventDefault()
           onToggleSelect()
+        } else if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') {
+          // 批2 roving：方向键在卡片间走（网格按列数跳，
+          // 瀑布流列数近似），Tab 只进一次。
+          e.preventDefault()
+          const cards = [...document.querySelectorAll<HTMLElement>('[data-gallery-key]')]
+          const idx = cards.indexOf(e.currentTarget)
+          const next = cards[gridIndex(idx, e.key, Math.max(1, columns), cards.length)]
+          next?.focus()
+          next?.scrollIntoView({ block: 'nearest' })
+        } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+          e.preventDefault()
+          const r = e.currentTarget.getBoundingClientRect()
+          onContextMenu({
+            preventDefault: () => {},
+            clientX: r.left + 24,
+            clientY: r.bottom,
+          } as React.MouseEvent)
         }
       }}
     >
@@ -2074,6 +2103,7 @@ function GalleryCard({
       )}
       <button
         type="button"
+        tabIndex={-1}
         className={`gallery-check${selected ? ' on' : ''}`}
         aria-label={selected ? `取消选择 ${item.name}` : `选择 ${item.name}`}
         aria-pressed={selected}
@@ -2114,7 +2144,7 @@ function ConfirmDialog({
   onConfirm: () => void
 }) {
   return (
-    <div className="dialog-backdrop" onClick={onCancel}>
+    <Dialog busy={busy} onClose={onCancel}>
       <div className="dialog" onClick={(e) => e.stopPropagation()}>
         <h1>{title}</h1>
         <p className="muted" style={{ margin: '0 0 16px' }}>
@@ -2133,7 +2163,7 @@ function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -2247,7 +2277,7 @@ function AddSourceDialog({
     : null
 
   return (
-    <div className="dialog-backdrop" onClick={onCancel}>
+    <Dialog onClose={onCancel}>
       <div
         className="dialog dialog-flex gallery-add-dialog"
         role="dialog"
@@ -2384,7 +2414,7 @@ function AddSourceDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 

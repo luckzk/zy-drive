@@ -31,6 +31,7 @@ import { nameRuleHint, validateName } from '../lib/nameRules'
 import { BrandLogo, FileTypeIcon, IconDownload, IconHelp, IconUpload, OpenedFolderIcon } from './icons'
 import { providerNotes } from '../lib/providerNotes'
 import SearchableSelect from './SearchableSelect'
+import Dialog from './Dialog'
 
 interface Crumb {
   name: string
@@ -645,13 +646,27 @@ export default function DualPane({
           ))}
         </div>
       ) : (
-        <div className="pane-list">
+        <div className="pane-list" role="listbox" aria-label={`${label}文件夹列表`} aria-multiselectable="true">
           {endpoint === 'local' && parentAbs !== null && (
             <div
               className="pane-row"
+              role="option"
+              aria-selected="false"
+              aria-label="上一级文件夹"
+              tabIndex={-1}
               onClick={() => {
                 setLocalAbs(parentAbs)
                 setSelectedRef(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setLocalAbs(parentAbs)
+                  setSelectedRef(null)
+                } else if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  e.currentTarget.parentElement?.querySelector<HTMLElement>('.pane-row[data-pane-idx="0"]')?.focus()
+                }
               }}
             >
               <span className="file-icon" aria-hidden>
@@ -673,13 +688,45 @@ export default function DualPane({
             return (
               <div
                 key={refOf(n)}
+                data-pane-idx={i}
                 className={`pane-row stagger-item${rowClass}`}
                 style={staggerStyle(i)}
                 role="option"
                 aria-selected={isSelected}
+                aria-label={`${n.name}${n.isDir ? '，文件夹' : ''}`}
+                tabIndex={isSelected || (i === 0 && !nodes.some((x) => selectedRef === rowRefOf(x) || multi.some((m) => m.ref === rowRefOf(x)))) ? 0 : -1}
                 title={n.isDir ? '双击进入' : undefined}
                 onClick={(e) => handleRowClick(n, e)}
                 onDoubleClick={() => enterFolder(n)}
+                onKeyDown={(e) => {
+                  // 批2 双栏键盘：上下移动并选中作同步根，
+                  // Shift+上下连选进多选，⌘/Ctrl+空格增减
+                  // 多选，回车进文件夹（文件回车=选中），
+                  // 空格选中。locked 时整栏 inert，不会到这。
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    const targetIdx =
+                      e.key === 'Home' ? 0
+                      : e.key === 'End' ? nodes.length - 1
+                      : Math.min(nodes.length - 1, Math.max(0, i + (e.key === 'ArrowDown' ? 1 : -1)))
+                    const target = nodes[targetIdx]
+                    if (!target) return
+                    if (e.shiftKey) toggleRow(target, true)
+                    else selectSingle(target)
+                    e.currentTarget.parentElement
+                      ?.querySelector<HTMLElement>(`.pane-row[data-pane-idx="${targetIdx}"]`)
+                      ?.focus()
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (n.isDir) enterFolder(n)
+                    else selectSingle(n)
+                  } else if (e.key === ' ') {
+                    e.preventDefault()
+                    if (e.metaKey || e.ctrlKey) toggleRow(n, false)
+                    else selectSingle(n)
+                  }
+                }}
               >
                 <span className="file-icon" aria-hidden>
                   <FileTypeIcon name={n.name} isDir={n.isDir} />
@@ -708,7 +755,7 @@ export default function DualPane({
       </div>
 
       {newFolderOpen && (
-        <div className={`dialog-backdrop${newFolderClosing ? ' closing' : ''}`} onClick={requestNewFolderClose}>
+        <Dialog closing={newFolderClosing} busy={newFolderBusy} onClose={requestNewFolderClose}>
           <div className={`dialog${newFolderClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>新建文件夹</h1>
             <p className="muted" style={{ margin: '0 0 12px', wordBreak: 'break-all' }}>
@@ -737,7 +784,7 @@ export default function DualPane({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   )

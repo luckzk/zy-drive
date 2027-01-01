@@ -5,6 +5,7 @@ import { nameRuleHint } from '../../lib/nameRules'
 import type { ToastAction } from '../Toasts'
 import UploadTargetDialog from '../UploadTargetDialog'
 import type { Crumb } from './utils'
+import Dialog from '../Dialog'
 
 export function TargetDialogs({
   copyMount,
@@ -126,7 +127,7 @@ export function RenameDialog({
   batchBusy: boolean
 }) {
   return (
-    <div className={`dialog-backdrop${renameClosing ? ' closing' : ''}`} onClick={requestRenameClose}>
+    <Dialog closing={renameClosing} busy={batchBusy} onClose={requestRenameClose}>
       <div className={`dialog${renameClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>重命名</h1>
         <input
@@ -152,7 +153,7 @@ export function RenameDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -180,7 +181,7 @@ export function NewFolderDialog({
   newFolderBusy: boolean
 }) {
   return (
-    <div className={`dialog-backdrop${newFolderClosing ? ' closing' : ''}`} onClick={requestNewFolderClose}>
+    <Dialog closing={newFolderClosing} busy={newFolderBusy} onClose={requestNewFolderClose}>
       <div className={`dialog${newFolderClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>新建文件夹</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -209,7 +210,7 @@ export function NewFolderDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -229,7 +230,7 @@ export function DeleteDialog({
   handleDeleteConfirm: () => Promise<void>
 }) {
   return (
-    <div className={`dialog-backdrop${deleteClosing ? ' closing' : ''}`} onClick={requestDeleteClose}>
+    <Dialog closing={deleteClosing} busy={batchBusy} onClose={requestDeleteClose}>
       <div className={`dialog${deleteClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>{deleteTargets.length === 1 ? `删除“${deleteTargets[0].name}”？` : `删除 ${deleteTargets.length} 个文件？`}</h1>
         <p className="muted" style={{ margin: '0 0 8px', wordBreak: 'break-all' }}>
@@ -248,7 +249,7 @@ export function DeleteDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -268,7 +269,7 @@ export function ImageHostDialog({
   onToast?: (message: string, tone?: 'ok' | 'error', action?: ToastAction) => void
 }) {
   return (
-    <div className="dialog-backdrop" onClick={() => setImageHostTarget(null)}>
+    <Dialog busy={imageHostBusy} onClose={() => setImageHostTarget(null)}>
       <div className="dialog" onClick={(e) => e.stopPropagation()}>
         <h1>图床直链</h1>
         <p className="muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
@@ -302,6 +303,6 @@ export function ImageHostDialog({
           <button className="btn" onClick={() => setImageHostTarget(null)}>关闭</button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }

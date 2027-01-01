@@ -30,6 +30,7 @@ import { MetaPills, jobMetaItems, JobRoute } from './sync-jobs/meta'
 import { SyncJobEditor } from './sync-jobs/editor'
 import { RunTaskPanel } from './sync-jobs/run-panel'
 import { synthesizeDetail, RunHistory } from './sync-jobs/history'
+import Dialog from '../components/Dialog'
 
 // 健康徽标（v0.73.69 批1）：按最近结果+可用性派生四态
 // （运行正常/上次失败/还没跑过/Agent 不可达），失败/未跑/
@@ -700,13 +701,10 @@ export default function SyncJobsPage({
 
       {/* 创建与编辑共用同一个大弹窗（编辑不再挤在详情区内联展开） */}
       {(creating || editingJob) && (
-        <div
-          className="dialog-backdrop"
-          onClick={() => {
+        <Dialog onClose={() => {
             setCreating(false)
             setEditingId(null)
-          }}
-        >
+          }}>
           <div
             className="dialog dialog-xwide dialog-flex"
             role="dialog"
@@ -749,7 +747,7 @@ export default function SyncJobsPage({
               />
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {loading ? (
@@ -826,7 +824,31 @@ export default function SyncJobsPage({
                     }}
                     className={`sync-list-item stagger-item${j.id === job.id ? ' selected' : ''}${highlightId === j.id ? ' highlight' : ''}`}
                     style={staggerStyle(ji)}
+                    role="button"
+                    aria-current={j.id === job.id ? 'true' : undefined}
+                    aria-label={`同步任务 ${j.name}`}
+                    tabIndex={j.id === job.id ? 0 : -1}
                     onClick={() => selectJob(j)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        selectJob(j)
+                      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                        e.preventDefault()
+                        const rows = [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>('.sync-list-item')]
+                        const idx = rows.indexOf(e.currentTarget)
+                        const next =
+                          e.key === 'Home' ? rows[0]
+                          : e.key === 'End' ? rows[rows.length - 1]
+                          : rows[Math.min(rows.length - 1, Math.max(0, idx + (e.key === 'ArrowDown' ? 1 : -1)))]
+                        if (next && next !== e.currentTarget) {
+                          const target = jobs[rows.indexOf(next)]
+                          if (target) selectJob(target)
+                          next.focus()
+                        }
+                      }
+                    }}
                     title="点开本任务详情"
                   >
                     <div className="sync-list-title">

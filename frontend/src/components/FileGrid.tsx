@@ -196,6 +196,8 @@ export default function FileGrid({
   playingRef,
   playing,
   onPlayAudio,
+  onRowClick,
+  onExtendSelect,
 }: {
   nodes: Node[]
   // v0.53.0: the thumbnail fallback needs the mount to ask
@@ -228,6 +230,8 @@ export default function FileGrid({
   playingRef?: string | null
   playing?: boolean
   onPlayAudio?: (n: Node) => void
+  onRowClick?: (n: Node, e: React.MouseEvent, isSelected: boolean) => void
+  onExtendSelect?: (index: number) => void
 }) {
   // Arrow-key navigation (v0.53.0, shared with the table):
   // ↑/↓ moves the selection, Enter / Space activates the card
@@ -242,6 +246,12 @@ export default function FileGrid({
       if (n.isDir) onOpen(n)
       else onPreview?.(n)
     },
+    grid: true,
+    onExtendSelect,
+    onMenuKey: onContextMenu
+      ? (n, x, y) =>
+          onContextMenu(n, { preventDefault: () => {}, clientX: x, clientY: y } as React.MouseEvent)
+      : undefined,
   })
   if (nodes.length === 0) {
     return (
@@ -272,7 +282,7 @@ export default function FileGrid({
             style={staggerStyle(i)}
             {...getRowProps(i, n)}
             aria-label={n.name}
-            onClick={() => onSelect(isSelected ? null : n)}
+            onClick={(e) => (onRowClick ? onRowClick(n, e, isSelected) : onSelect(isSelected ? null : n))}
             onDoubleClick={() => {
               if (n.isDir) onOpen(n)
               else onPreview?.(n)

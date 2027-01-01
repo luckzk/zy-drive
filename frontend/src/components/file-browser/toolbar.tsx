@@ -7,6 +7,7 @@ import { formatSize } from '../../lib/format'
 import type { ToastAction } from '../Toasts'
 import { IconClose, IconCopy, IconDownload, IconFilterLine, IconFolderPlusLine, IconGridLine, IconListLine, IconMove, IconPlusLine, IconRefreshLine, IconTrash, IconUploadFolderLine, IconUploadLine } from '../icons'
 import ZySelect from '../ZySelect'
+import { useMenuKeyboard } from '../menuKeyboard'
 import type { Crumb } from './utils'
 
 // ViewToggle — the list/grid segmented control (v0.13.0).
@@ -237,6 +238,7 @@ export function BrowserToolbar({
   // 「+」菜单（新建文件夹/上传文件/上传文件夹）与筛选漏斗：
   // 点外/Esc/选完收起；筛选有词时输入框保持展开且漏斗亮点。
   const [plusOpen, setPlusOpen] = useState(false)
+  const plusMenuKb = useMenuKeyboard(plusOpen, () => setPlusOpen(false))
   const [filterOpen, setFilterOpen] = useState(false)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
   const plusBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -325,7 +327,7 @@ export function BrowserToolbar({
             <IconPlusLine size={16} />
           </button>
           {plusOpen && (
-            <div className="sidebar-menu toolbar-plus-menu" role="menu">
+            <div className="sidebar-menu toolbar-plus-menu" role="menu" ref={plusMenuKb.ref} onKeyDown={plusMenuKb.onKeyDown}>
               <button
                 role="menuitem"
                 onClick={() => {

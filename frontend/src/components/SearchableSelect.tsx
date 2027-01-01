@@ -196,7 +196,10 @@ export default function SearchableSelect({
             } else {
               setOpen(false)
             }
-          } else if (e.key === 'Escape') {
+          } else if (e.key === 'Escape' && open) {
+            // Esc 先收下拉，不连带关外层弹窗；焦点留在输入框。
+            e.preventDefault()
+            e.stopPropagation()
             setOpen(false)
           }
         }}

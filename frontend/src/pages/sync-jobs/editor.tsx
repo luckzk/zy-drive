@@ -639,6 +639,12 @@ export function SyncJobEditor({
       )}
       <div
         aria-disabled={locked || undefined}
+        // 批2 locked 真锁键盘：inert 让整区不可聚焦、不可
+        // 操作（Tab 跳过、回车/空格不触发重扫等按钮），
+        // 与 pointerEvents 的鼠标锁一致；只看不能改。
+        ref={(el) => {
+          if (el) (el as HTMLElement & { inert: boolean }).inert = locked
+        }}
         style={locked ? { pointerEvents: 'none', opacity: 0.55 } : undefined}
       >
       {/* 层级重排（v0.72.32）：四区块卡片 1 任务名称 /

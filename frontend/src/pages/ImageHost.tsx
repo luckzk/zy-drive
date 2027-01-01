@@ -36,6 +36,7 @@ import { BrandLogo } from '../components/icons'
 import SearchableSelect from '../components/SearchableSelect'
 import UploadTargetDialog from '../components/UploadTargetDialog'
 import { usePreviewSource } from '../components/previewShared'
+import Dialog from '../components/Dialog'
 
 // RecordThumb (v0.72.27): history thumbnails come from the
 // same preview pipeline as the file list (mount + ref →
@@ -866,7 +867,7 @@ export default function ImageHostPage({
       )}
 
       {confirm && (
-        <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+        <Dialog closing={closing} busy={confirmBusy} onClose={requestClose}>
           <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>{confirm.kind === 'revoke' ? '撤销分享？' : '删除这条记录？'}</h1>
             <p style={{ margin: '0 0 8px' }}>
@@ -886,7 +887,7 @@ export default function ImageHostPage({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   )

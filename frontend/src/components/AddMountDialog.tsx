@@ -105,6 +105,7 @@ import { isKeyProvider, isOAuthProvider, isQRProvider, PROVIDERS, type WizardSte
 import { SharePointDriveStep, SharePointNameStep, SharePointSiteStep } from './add-mount/sharepoint-step'
 import { findReauthMount, oauthExchangeDecision, reauthConfigFromMount, reauthMountMissingVerdict, reauthSaveBlock, type ReauthConfigState } from '../lib/reauthConfig'
 import { addedWorkspaceMounts, autoMountName, createWorkspaceFetchGuard, mergeExistingDrimeMounts, pickDefaultWorkspace, reauthWorkspaceMove, workspaceDisplayName, type ExistingDrimeMount, type WorkspaceMove } from '../lib/drimeWorkspace'
+import Dialog from './Dialog'
 
 export { HelpTip } from './add-mount/oauth'
 
@@ -2184,7 +2185,7 @@ export default function AddMountDialog({
   // Both renderings bind the same state, so switching views never
   // loses the tokens.
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+    <Dialog closing={closing} busy={saving || spSaving} onClose={requestClose}>
       <div className={`dialog dialog-wide dialog-flex${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>{reauthMount ? `${isOAuthProvider(reauthMount.provider) ? '重新授权' : isQRProvider(reauthMount.provider) ? '重新扫码' : '重新填写凭证'}：${reauthMount.displayName}` : '添加网盘'}</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -2280,7 +2281,7 @@ export default function AddMountDialog({
 
       </div>
       {wsMoveConfirm && (
-        <div className="dialog-backdrop" onClick={(e) => { e.stopPropagation(); setWsMoveConfirm(null) }}>
+        <Dialog busy={saving} onClose={() => setWsMoveConfirm(null)}>
           <div className="dialog" role="alertdialog" aria-label="确认挪移工作区" onClick={(e) => e.stopPropagation()}>
             <h1>挪到另一个工作区？</h1>
             <p style={{ margin: '0 0 12px' }}>
@@ -2302,17 +2303,10 @@ export default function AddMountDialog({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
       {spRebindConfirm && (
-        <div
-          className="dialog-backdrop"
-          onClick={(e) => {
-            e.stopPropagation()
-            setSpRebindConfirm(null)
-            setStep(4)
-          }}
-        >
+        <Dialog busy={spSaving} onClose={() => { setSpRebindConfirm(null); setStep(4) }}>
           <div className="dialog" role="alertdialog" aria-label="确认换绑文档库" onClick={(e) => e.stopPropagation()}>
             <h1>{spRebindConfirm.unknownBinding ? '确认绑定这个文档库？' : '换绑到另一个文档库？'}</h1>
             <p style={{ margin: '0 0 12px' }}>
@@ -2344,8 +2338,8 @@ export default function AddMountDialog({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
-    </div>
+    </Dialog>
   )
 }

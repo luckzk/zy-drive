@@ -6,6 +6,7 @@
 // 同一版本不再弹；下次更新到新版本再弹。
 import { useClosing } from './motion'
 import { updateSuccessTitle, type DesktopUpdateResultLike } from '../lib/desktopUpdate'
+import Dialog from './Dialog'
 
 export default function UpdateSuccessDialog({
   result,
@@ -17,7 +18,7 @@ export default function UpdateSuccessDialog({
   const [closing, requestClose] = useClosing(onClose)
   const version = (result.version ?? '').trim()
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+    <Dialog closing={closing} onClose={requestClose}>
       <div
         className={`dialog${closing ? ' closing' : ''}`}
         role="alertdialog"
@@ -38,6 +39,6 @@ export default function UpdateSuccessDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }

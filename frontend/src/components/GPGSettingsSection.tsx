@@ -20,6 +20,7 @@ import GPGDecryptDialog, { type GPGDecryptFile } from './GPGDecryptDialog'
 import Segmented from './Segmented'
 import { Skeleton, staggerStyle, useClosing } from './motion'
 import { IconCheck, IconKey, IconLock, IconPencil, IconTrash, IconUnlock } from './icons'
+import Dialog from './Dialog'
 
 export default function GPGSettingsSection({
   downloadDir,
@@ -365,7 +366,7 @@ export default function GPGSettingsSection({
 
       {pasteOpen &&
         createPortal(
-        <div className={`dialog-backdrop${pasteClosing ? ' closing' : ''}`} onClick={requestPasteClose}>
+        <Dialog closing={pasteClosing} busy={importBusy} onClose={requestPasteClose}>
           <div className={`dialog${pasteClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>粘贴导入私钥</h1>
             <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -395,12 +396,12 @@ export default function GPGSettingsSection({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
         , document.body)}
 
       {renaming &&
         createPortal(
-        <div className={`dialog-backdrop${renameClosing ? ' closing' : ''}`} onClick={requestRenameClose}>
+        <Dialog closing={renameClosing} busy={busyId !== null} onClose={requestRenameClose}>
           <div className={`dialog${renameClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>给钥匙改名</h1>
             <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -431,12 +432,12 @@ export default function GPGSettingsSection({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
         , document.body)}
 
       {deleting &&
         createPortal(
-        <div className={`dialog-backdrop${deleteClosing ? ' closing' : ''}`} onClick={requestDeleteClose}>
+        <Dialog closing={deleteClosing} busy={busyId !== null} onClose={requestDeleteClose}>
           <div className={`dialog${deleteClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>删除私钥「{gpgKeyDisplay(deleting)}」？</h1>
             <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -454,12 +455,12 @@ export default function GPGSettingsSection({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
         , document.body)}
 
       {unlocking &&
         createPortal(
-        <div className={`dialog-backdrop${unlockClosing ? ' closing' : ''}`} onClick={requestUnlockClose}>
+        <Dialog closing={unlockClosing} busy={busyId !== null} onClose={requestUnlockClose}>
           <div className={`dialog${unlockClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>解锁「{gpgKeyDisplay(unlocking)}」</h1>
             <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -503,7 +504,7 @@ export default function GPGSettingsSection({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
         , document.body)}
 
       {localFiles && (

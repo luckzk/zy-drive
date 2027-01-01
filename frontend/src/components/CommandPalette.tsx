@@ -25,6 +25,7 @@ import { formatSize, formatTime } from '../lib/format'
 import { useClosing } from './motion'
 import { FileTypeIcon } from './icons'
 import TypePill from './TypePill'
+import Dialog from './Dialog'
 
 export interface PaletteResult {
   name: string
@@ -252,8 +253,25 @@ export default function CommandPalette({
   }, [activeIdx, groups])
 
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={closePalette}>
-      <div className={`palette${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+    <Dialog closing={closing} label="搜索全部网盘" onClose={closePalette}>
+      <div
+        className={`palette${closing ? ' closing' : ''}`}
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          // 批2：焦点不在输入框（Tab 到范围按钮等）时上下键
+          // 照样选结果、回车打开；Esc 由 Dialog 壳全局处理。
+          if ((e.target as HTMLElement).tagName === 'INPUT') return
+          if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            setActiveIdx((i) => (totalResults === 0 ? 0 : Math.min(i + 1, totalResults - 1)))
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            setActiveIdx((i) => Math.max(i - 1, 0))
+          } else if (e.key === 'Enter' && (e.target as HTMLElement).tagName !== 'BUTTON') {
+            if (totalResults > 0 && query.trim() === lastSearchedQuery.current) pickActive()
+          }
+        }}
+      >
         {/* 搜索范围（v0.53.0）：当前网盘 / 全部网盘。没有当前
             盘时“当前网盘”禁用。 */}
         <div style={{ display: 'flex', gap: 8, marginBottom: 12 }} role="group" aria-label="搜索范围">
@@ -394,6 +412,6 @@ export default function CommandPalette({
           ↑↓ 选择 · 回车 打开 · Esc 关闭
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }

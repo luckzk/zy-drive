@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, friendlyError, type OpenWithApp } from '../api/client'
 import { startOpenWithApp } from '../lib/openActions'
 import type { ToastFn } from './Toasts'
+import { useMenuKeyboard } from './menuKeyboard'
 
 export default function OpenWithButton({
   mountID,
@@ -36,6 +37,7 @@ export default function OpenWithButton({
   children?: React.ReactNode
 }) {
   const [open, setOpen] = useState(false)
+  const menuKb = useMenuKeyboard(open, () => setOpen(false))
   const [apps, setApps] = useState<OpenWithApp[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const wrapRef = useRef<HTMLSpanElement | null>(null)
@@ -110,6 +112,8 @@ export default function OpenWithButton({
         <div
           className="context-menu"
           role="menu"
+          ref={menuKb.ref}
+          onKeyDown={menuKb.onKeyDown}
           style={{
             position: 'absolute',
             top: 'calc(100% + 4px)',

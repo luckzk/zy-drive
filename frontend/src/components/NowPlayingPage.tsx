@@ -30,6 +30,7 @@ import type { LyricLine, PlayerState, VisualizerState } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import { formatClockSecs } from '../lib/format'
 import { IconChevronDown } from './icons'
+import { useMenuKeyboard } from './menuKeyboard'
 import LyricsView from './LyricsView'
 import type { PlayerPageTab } from './MusicBar'
 import VisualizerView from './VisualizerView'
@@ -107,6 +108,8 @@ export default function NowPlayingPage({
   const [playerStyle, setPlayerStyle] = useState<'standard' | 'vu'>('standard')
   const [vuSkin, setVuSkin] = useState<VuSkin>('amber')
   const [moreMenu, setMoreMenu] = useState(false)
+  const deviceMenuKb = useMenuKeyboard(deviceMenu !== null, () => setDeviceMenu(null))
+  const moreMenuKb = useMenuKeyboard(moreMenu, () => setMoreMenu(false))
   const [vizData, setVizData] = useState<VisualizerState | null>(null)
   const [vizError, setVizError] = useState<string | null>(null)
   const [vizRetry, setVizRetry] = useState(0)
@@ -306,7 +309,7 @@ export default function NowPlayingPage({
 
   const deviceMenuEl =
     deviceMenu !== null && (state.audioDevices?.length ?? 0) > 0 ? (
-      <div className="music-device-menu" role="menu" aria-label="音频输出">
+      <div className="music-device-menu" role="menu" aria-label="音频输出" ref={deviceMenuKb.ref} onKeyDown={deviceMenuKb.onKeyDown}>
         <div className="music-device-menu-head">音频输出</div>
         {state.audioDevices.map((d) => (
           <button
@@ -324,7 +327,7 @@ export default function NowPlayingPage({
     ) : null
 
   const moreMenuEl = moreMenu ? (
-    <div className="music-device-menu music-more-menu" role="menu" aria-label="播放器样式">
+    <div className="music-device-menu music-more-menu" role="menu" aria-label="播放器样式" ref={moreMenuKb.ref} onKeyDown={moreMenuKb.onKeyDown}>
       <div className="music-device-menu-head">播放器样式</div>
       <button
         type="button"

@@ -16,6 +16,7 @@ import { Skeleton, useClosing } from './motion'
 import { FileTypeIcon } from './icons'
 import SearchableSelect from './SearchableSelect'
 import { nameRuleHint, validateName } from '../lib/nameRules'
+import Dialog from './Dialog'
 
 interface Crumb {
   name: string
@@ -137,7 +138,7 @@ export default function UploadTargetDialog({
   }
 
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+    <Dialog closing={closing} onClose={requestClose}>
       {/* dialog-flex（v0.10.0）：标题固定、中间 .dialog-body 滚动、
           底栏静态——长列表滚动时底栏一直可见；短内容时底栏在正常
           流里，不会像以前的 sticky 底栏那样盖住上面那行字。 */}
@@ -247,6 +248,6 @@ export default function UploadTargetDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }

@@ -8,6 +8,7 @@ import { Skeleton, staggerStyle } from '../../components/motion'
 import SearchableSelect from '../../components/SearchableSelect'
 import { IconCheck, IconPencil, IconRefresh, IconTrash } from '../../components/icons'
 import { SectionHead } from './shared'
+import Dialog from '../../components/Dialog'
 
 export function AgentSection({
   agents,
@@ -182,7 +183,7 @@ export function AgentDialog({
   return (
     <>
     {editing && (
-      <div className={`dialog-backdrop${agentDialogClosing ? ' closing' : ''}`} onClick={requestAgentDialogClose}>
+      <Dialog closing={agentDialogClosing} busy={agentBusy} onClose={requestAgentDialogClose}>
         <div className={`dialog${agentDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>{editing.id ? '编辑 Agent' : '添加 Agent'}</h1>
           <div className="field">
@@ -222,7 +223,7 @@ export function AgentDialog({
             </button>
           </div>
         </div>
-      </div>
+      </Dialog>
     )}
     </>
   )
@@ -258,7 +259,7 @@ export function ExportDialog({
   return (
     <>
     {exportDialog && (
-      <div className={`dialog-backdrop${exportDialogClosing ? ' closing' : ''}`} onClick={requestExportDialogClose}>
+      <Dialog closing={exportDialogClosing} busy={exportBusy} onClose={requestExportDialogClose}>
         <div className={`dialog${exportDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>备份导出配置包</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -299,7 +300,7 @@ export function ExportDialog({
             </button>
           </div>
         </div>
-      </div>
+      </Dialog>
     )}
     </>
   )

@@ -26,6 +26,9 @@ import type { VaultInfo } from '../lib/vault'
 import QuotaBar from './QuotaBar'
 import VaultSection from './VaultSection'
 import ZySelect from './ZySelect'
+import Dialog from './Dialog'
+import { useMenuKeyboard } from './menuKeyboard'
+import { stepIndex } from '../lib/keyboard'
 
 export type Page = 'browse' | 'sync' | 'agents' | 'shares' | 'favorites' | 'recents' | 'trash' | 'imagehost' | 'gallery' | 'settings'
 
@@ -45,6 +48,26 @@ function shortStatusLabel(st: string): string {
   if (st === '需要重新授权') return '重新授权'
   if (st === '需要重新扫码') return '重新扫码'
   return st
+}
+
+// mountFPLabel — 挂载状态人话（卡片 aria-label 用，与图标
+// title 同口径；不支持 File Provider 的盘不说挂载状态）。
+function mountFPLabel(mount: Mount, fp?: FPDomainStatus): string {
+  if (!mount.caps?.supportsFileProvider) return ''
+  if (!fp) return '挂载状态读取中'
+  switch (fp.state) {
+    case 'on': return '已挂载到 Finder'
+    case 'on_readonly': return '已挂载到 Finder，只读'
+    case 'enabling': return '正在开启挂载'
+    case 'system_disabled': return fp.stateText || '已注册，未在 Finder 启用'
+    case 'auth_expired': return fp.stateText || '挂载授权已过期'
+    case 'daemon_offline': return fp.stateText || '挂载后台未运行'
+    case 'error': return fp.stateText || '挂载开启失败'
+    case 'loading': return '正在读取挂载状态'
+    case 'unknown': return fp.stateText || '挂载状态未知（系统没响应）'
+    case 'disconnected': return fp.stateText || '已与系统断开连接'
+    default: return '未挂载到 Finder'
+  }
 }
 
 function MountFPIcon({ mount, fp, staleNote }: { mount: Mount; fp?: FPDomainStatus; staleNote?: string }) {
@@ -104,9 +127,10 @@ function MountFPIcon({ mount, fp, staleNote }: { mount: Mount; fp?: FPDomainStat
   }
   if (staleNote) title = `${title}（${staleNote}）`
   return (
-    // v0.73.66：可聚焦，键盘/悬停都能读到状态说明；悬停操作
-    // 浮层已避开图标位（tokens.css right 偏移）。
-    <span className={`mount-fp-icon ${cls}`} title={title} role="img" aria-label={title} tabIndex={0} onClick={(e) => e.stopPropagation()}>
+    // v0.73.66：悬停读状态说明；v0.73.70 批2：图标移出 Tab
+    // 序（roving 内），状态说明并入网盘卡片 aria-label，键盘
+    // 落在卡片上就能读到。悬停操作浮层已避开图标位。
+    <span className={`mount-fp-icon ${cls}`} title={title} role="img" aria-label={title} tabIndex={-1} onClick={(e) => e.stopPropagation()}>
       {/* v0.73.67：外置硬盘形态（盘体+分隔槽+指示灯），已挂载
           是绿描边+浅绿填充+实心灯，不再是看不出含义的小绿块。 */}
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -326,6 +350,13 @@ export default function Sidebar({
       document.removeEventListener('keydown', onKey)
     }
   }, [menuMount])
+  // 批2 菜单键盘：+ 菜单与网盘右键菜单打开移焦点到首项、
+  // 方向键移动、Esc 关闭回焦（menuKeyboard 统一）。
+  const addMenuKb = useMenuKeyboard(menuOpen, () => setMenuOpen(false))
+  const mountMenuKb = useMenuKeyboard(menuMount !== null, () => setMenuMount(null))
+  // 批2 侧栏 roving：Tab 一次进网盘列表，方向键上下选盘、
+  // 回车打开；roving 落点默认当前盘。
+  const [rovingMountId, setRovingMountId] = useState<string | null>(null)
   // 长按拖拽排序（v0.11.0，重写 v0.10.0 的换组拖拽；v0.12.0
   // 分组标题跟随 + 丝滑化）：按住卡片 400ms 且移动 ≤6px 进入
   // 拖拽；拖拽中原卡片留在原位（visibility: hidden 占位），一
@@ -987,6 +1018,51 @@ export default function Sidebar({
     }
   }
 
+  // roving 落点：上次键盘停留的盘 > 当前盘 > 第一张可见盘
+  // （折叠分组里的盘不在 DOM 里，跳过）。
+  const rovingCandidates = orderedGroups
+    .filter((g) => !collapsedGroups.includes(g))
+    .flatMap((g) => mountsOf(g))
+    .filter((m) => !pendingIds.has(m.id))
+  const rovingId =
+    rovingCandidates.find((m) => m.id === rovingMountId)?.id ??
+    rovingCandidates.find((m) => m.id === activeMountId)?.id ??
+    rovingCandidates[0]?.id ??
+    null
+  const onMountCardKeyDown = (m: Mount) => (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return
+    const cards = [...(sidebarRef.current?.querySelectorAll<HTMLElement>('[data-mount-id][tabindex]') ?? [])]
+      .filter((el) => el.getAttribute('data-pending') !== '1')
+    const idx = cards.findIndex((el) => el.getAttribute('data-mount-id') === m.id)
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const next = cards[stepIndex(idx, e.key === 'ArrowDown' ? 1 : -1, cards.length, false)]
+      if (next) {
+        setRovingMountId(next.getAttribute('data-mount-id'))
+        next.focus()
+      }
+    } else if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault()
+      const next = e.key === 'Home' ? cards[0] : cards[cards.length - 1]
+      if (next) {
+        setRovingMountId(next.getAttribute('data-mount-id'))
+        next.focus()
+      }
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      onSelectMount(m)
+    } else if (e.key === 'ArrowRight') {
+      // 进悬停操作（改名/刷新/移除）：它们移出了 Tab 序，
+      // 靠右键进、左键回卡片（见 mount-side-actions 处理）。
+      e.preventDefault()
+      e.currentTarget.querySelector<HTMLElement>('.mount-side-actions button')?.focus()
+    } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      e.preventDefault()
+      const r = e.currentTarget.getBoundingClientRect()
+      setMenuMount({ mount: m, x: r.left + 24, y: r.bottom })
+    }
+  }
+
   return (
     <aside ref={sidebarRef} className={`sidebar${dragMountId ? ' dragging' : ''}`}>
       {/* v0.73.66：桌面壳内 Logo/字标与红绿灯同行（壳层 fullSizeContentView+透明标题栏），品牌行预留红绿灯宽度；非壳环境保持原位。 */}
@@ -1038,7 +1114,7 @@ export default function Sidebar({
           +
         </button>
         {menuOpen && (
-          <div className="sidebar-menu" role="menu">
+          <div className="sidebar-menu" role="menu" ref={addMenuKb.ref} onKeyDown={addMenuKb.onKeyDown}>
             <button
               role="menuitem"
               onClick={() => {
@@ -1115,7 +1191,20 @@ export default function Sidebar({
             key={g || '__ungrouped__'}
             data-group={g}
           >
-            <div className="group-row" data-group-header={g}>
+            <div
+              className="group-row"
+              data-group-header={g}
+              onKeyDown={(e) => {
+                // 批2：分组改名/删除移出 Tab 序，靠左右键在
+                // 折叠钮与操作钮之间走（折叠钮是 Tab 落点）。
+                if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
+                const btns = [...e.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled])')]
+                const cur = btns.indexOf(document.activeElement as HTMLElement)
+                if (cur < 0) return
+                e.preventDefault()
+                btns[stepIndex(cur, e.key === 'ArrowRight' ? 1 : -1, btns.length, false)]?.focus()
+              }}
+            >
               <button
                 type="button"
                 className="group-chevron"
@@ -1158,6 +1247,7 @@ export default function Sidebar({
                   <>
                     <button
                       className="icon-btn"
+                      tabIndex={-1}
                       title="改名"
                       aria-label="改名"
                       onClick={() => {
@@ -1167,7 +1257,7 @@ export default function Sidebar({
                     >
                       <IconPencil />
                     </button>
-                    <button className="icon-btn" title="删除分组" aria-label="删除分组" onClick={() => setDeleting(g)}>
+                    <button className="icon-btn" tabIndex={-1} title="删除分组" aria-label="删除分组" onClick={() => setDeleting(g)}>
                       <IconTrash />
                     </button>
                   </>
@@ -1269,6 +1359,13 @@ export default function Sidebar({
                 <div key={m.id}>
                   <div
                     data-mount-id={m.id}
+                    data-pending={isPending ? '1' : undefined}
+                    role="button"
+                    aria-current={m.id === activeMountId ? 'true' : undefined}
+                    aria-label={`${m.displayName}，${providerLabel(m.provider)}${mountFPLabel(m, fpStatus?.[m.id]) ? `，${mountFPLabel(m, fpStatus?.[m.id])}` : ''}`}
+                    tabIndex={!isPending && m.id === rovingId ? 0 : -1}
+                    onFocus={() => setRovingMountId(m.id)}
+                    onKeyDown={onMountCardKeyDown(m)}
                     className={`mount-card stagger-item${m.id === activeMountId ? ' active' : ''}${pressMountId === m.id ? ' pressing' : ''}${isPending ? ' pending' : ''}`}
                     style={staggerStyle(mi)}
                     title={
@@ -1343,11 +1440,27 @@ export default function Sidebar({
                         （悬停才出现）。点按不选中卡片、不触发
                         长按拖拽。 */}
                     {!isPending && (
-                    <div className="mount-side-actions" onPointerDown={(e) => e.stopPropagation()}>
+                    <div
+                      className="mount-side-actions"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Escape') return
+                        const btns = [...e.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled])')]
+                        const cur = btns.indexOf(document.activeElement as HTMLElement)
+                        e.preventDefault()
+                        e.stopPropagation()
+                        if (e.key === 'Escape' || (e.key === 'ArrowLeft' && cur <= 0)) {
+                          e.currentTarget.closest<HTMLElement>('[data-mount-id]')?.focus()
+                        } else {
+                          btns[stepIndex(cur, e.key === 'ArrowRight' ? 1 : -1, btns.length, false)]?.focus()
+                        }
+                      }}
+                    >
                       {/* v0.72.18：改名给可见入口（悬停铅笔），
                           不再只有右键菜单——家庭云挂载同款。 */}
                       <button
                         className="icon-btn mount-side-hover"
+                        tabIndex={-1}
                         title="改名"
                         aria-label="改名"
                         onClick={(e) => {
@@ -1362,6 +1475,7 @@ export default function Sidebar({
                       </button>
                       <button
                         className="icon-btn mount-refresh mount-side-hover"
+                        tabIndex={-1}
                         title="刷新全部容量"
                         aria-label="刷新全部容量"
                         onClick={(e) => {
@@ -1373,6 +1487,7 @@ export default function Sidebar({
                       </button>
                       <button
                         className="icon-btn mount-remove mount-side-hover"
+                        tabIndex={-1}
                         title="移除网盘"
                         aria-label="移除网盘"
                         onClick={(e) => {
@@ -1483,6 +1598,8 @@ export default function Sidebar({
         <div
           className="sidebar-menu"
           role="menu"
+          ref={mountMenuKb.ref}
+          onKeyDown={mountMenuKb.onKeyDown}
           style={{
             position: 'fixed',
             left: Math.min(menuMount.x, window.innerWidth - 180),
@@ -1670,7 +1787,7 @@ function AddFamilyMountDialog({
     }
   }, [mount.id])
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+    <Dialog closing={closing} busy={busy} onClose={requestClose}>
       <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>添加家庭云</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -1714,7 +1831,7 @@ function AddFamilyMountDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -1749,7 +1866,7 @@ function RenameMountDialog({
   const [closing, requestClose] = useClosing(onClose)
   const unchanged = initialName.trim() === mount.displayName && initialGroup.trim() === (mount.group ?? '')
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+    <Dialog closing={closing} busy={busy} onClose={requestClose}>
       <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>改名：{mount.displayName}</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -1797,7 +1914,7 @@ function RenameMountDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -1830,7 +1947,7 @@ function NewGroupDialog({
     onCreate(n)
   }
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+    <Dialog closing={closing} onClose={requestClose}>
       <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>新建分组</h1>
         <div className="field">
@@ -1860,7 +1977,7 @@ function NewGroupDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }
 

@@ -7,6 +7,7 @@
 // 前端不自己退出——前端没有退出窗口的 Bind。
 import type { ExitSummary } from '../rpc'
 import { useClosing } from './motion'
+import Dialog from './Dialog'
 
 export default function ExitDialog({
   state,
@@ -30,7 +31,7 @@ export default function ExitDialog({
 }) {
   const [closing, requestClose] = useClosing(onStay)
   return (
-    <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+    <Dialog closing={closing} onClose={requestClose}>
       <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>{title}</h1>
         <p style={{ margin: '0 0 8px' }}>
@@ -55,6 +56,6 @@ export default function ExitDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   )
 }

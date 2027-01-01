@@ -19,6 +19,7 @@ import { formatTime } from '../lib/format'
 import { mountStillBuilding, seedMountFetchError } from '../lib/mountList'
 import { Skeleton, useClosing } from '../components/motion'
 import { FileTypeIcon, IconCopy, IconXLine } from '../components/icons'
+import Dialog from '../components/Dialog'
 
 // SharedFile.isDir is a plain boolean in rpc.ts (no pointer),
 // so the icon call is direct.
@@ -298,7 +299,7 @@ export default function SharesPage({
       )}
 
       {confirmTarget && (
-        <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+        <Dialog closing={closing} busy={revoking} onClose={requestClose}>
           <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>撤销分享？</h1>
             <p style={{ margin: '0 0 8px' }}>
@@ -314,7 +315,7 @@ export default function SharesPage({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   )

@@ -15,6 +15,8 @@ import type { Mount } from '../rpc'
 import { api, friendlyError } from '../api/client'
 import type { VaultInfo } from '../lib/vault'
 import { IconLock, IconUnlock } from './icons'
+import { useMenuKeyboard } from './menuKeyboard'
+import { stepIndex } from '../lib/keyboard'
 import {
   AddExistingVaultDialog,
   ChangeVaultPassphraseDialog,
@@ -56,6 +58,7 @@ export default function VaultSection({
   // 标题右侧 + 菜单：新建保险库 / 添加已有保险库（与网盘标题
   // 旁 + 菜单同一套做法：点其他地方、按 Esc、选完一项收起）。
   const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const addMenuKb = useMenuKeyboard(addMenuOpen, () => setAddMenuOpen(false))
   const headRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     if (!addMenuOpen) return
@@ -75,6 +78,7 @@ export default function VaultSection({
   // 条目右键菜单：fixed 定位在指针处，点别处 / Esc / 选完
   // 一项后收起（与侧栏网盘卡片菜单同一套做法）。
   const [menu, setMenu] = useState<{ vault: VaultInfo; x: number; y: number } | null>(null)
+  const vaultMenuKb = useMenuKeyboard(menu !== null, () => setMenu(null))
   useEffect(() => {
     if (!menu) return
     const onPointer = (e: MouseEvent) => {
@@ -124,7 +128,7 @@ export default function VaultSection({
           +
         </button>
         {addMenuOpen && (
-          <div className="sidebar-menu" role="menu">
+          <div className="sidebar-menu" role="menu" ref={addMenuKb.ref} onKeyDown={addMenuKb.onKeyDown}>
             <button
               role="menuitem"
               onClick={() => {
@@ -155,11 +159,32 @@ export default function VaultSection({
         <div
           key={v.id}
           data-vault-id={v.id}
+          role="button"
+          aria-current={v.id === activeVaultId ? 'true' : undefined}
+          aria-label={`保险库 ${v.name}，${v.unlocked ? '已解锁' : '已锁定'}`}
+          tabIndex={v.id === (vaults.find((x) => x.id === activeVaultId)?.id ?? vaults[0]?.id) ? 0 : -1}
           className={`mount-card${v.id === activeVaultId ? ' active' : ''}`}
           title={`保险库「${v.name}」：${v.unlocked ? '点击进入浏览，右键有更多操作' : '点击解锁，右键有更多操作'}`}
           onClick={() => {
             if (v.unlocked) onOpenVault(v)
             else setUnlocking(v)
+          }}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              if (v.unlocked) onOpenVault(v)
+              else setUnlocking(v)
+            } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault()
+              const rows = [...document.querySelectorAll<HTMLElement>('[data-vault-id]')]
+              const idx = rows.indexOf(e.currentTarget)
+              rows[stepIndex(idx, e.key === 'ArrowDown' ? 1 : -1, rows.length, false)]?.focus()
+            } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+              e.preventDefault()
+              const r = e.currentTarget.getBoundingClientRect()
+              setMenu({ vault: v, x: r.left + 24, y: r.bottom })
+            }
           }}
           onContextMenu={(e) => {
             e.preventDefault()
@@ -199,6 +224,7 @@ export default function VaultSection({
             <div className="mount-side-actions" onPointerDown={(e) => e.stopPropagation()}>
               <button
                 className="icon-btn mount-side-hover"
+                tabIndex={-1}
                 title="锁定"
                 aria-label={`锁定保险库“${v.name}”`}
                 disabled={lockingId === v.id}
@@ -217,6 +243,8 @@ export default function VaultSection({
         <div
           className="sidebar-menu"
           role="menu"
+          ref={vaultMenuKb.ref}
+          onKeyDown={vaultMenuKb.onKeyDown}
           style={{
             position: 'fixed',
             left: Math.min(menu.x, window.innerWidth - 190),

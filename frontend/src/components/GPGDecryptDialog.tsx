@@ -26,6 +26,7 @@ import SearchableSelect from './SearchableSelect'
 import Segmented from './Segmented'
 import { useClosing } from './motion'
 import { IconKey, IconLock, IconUnlock } from './icons'
+import Dialog from './Dialog'
 
 export interface GPGDecryptFile {
   /** 远程：nodeKey(ref)；本地：绝对路径 */
@@ -420,12 +421,7 @@ export default function GPGDecryptDialog({
   const needsImport = unmatchedRows.length > 0 || (keys.length === 0 && !loading)
 
   return createPortal(
-    <div
-      className={`dialog-backdrop${closing ? ' closing' : ''}`}
-      onClick={() => {
-        if (!busy) requestClose()
-      }}
-    >
+    <Dialog closing={closing} busy={busy} onClose={requestClose}>
       <div
         className={`dialog dialog-flex${closing ? ' closing' : ''}`}
         role="dialog"
@@ -562,6 +558,6 @@ export default function GPGDecryptDialog({
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
     , document.body)
 }

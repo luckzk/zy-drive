@@ -13,6 +13,7 @@ import { api, friendlyError } from '../api/client'
 import { IconAgentServer } from '../components/icons'
 import { formatSize, formatTime } from '../lib/format'
 import { FRONTEND_VERSION } from '../version'
+import Dialog from '../components/Dialog'
 
 function formatUptime(secs: number): string {
   if (secs < 60) return `${secs} 秒`
@@ -428,7 +429,31 @@ export default function AgentDashboardPage({
             <section
               key={card.agent!.id}
               className={`agent-dash-item${isSel ? ' selected' : ''}`}
+              role="button"
+              aria-current={isSel ? 'true' : undefined}
+              aria-label={`Agent ${card.agent!.name}，${cardsStale ? '状态未知（旧状态）' : card.online ? '在线' : '离线'}`}
+              tabIndex={isSel ? 0 : -1}
               onClick={() => setSelectedId(card.agent!.id)}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setSelectedId(card.agent!.id)
+                } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                  e.preventDefault()
+                  const rows = [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>('.agent-dash-item')]
+                  const idx = rows.indexOf(e.currentTarget)
+                  const next =
+                    e.key === 'Home' ? rows[0]
+                    : e.key === 'End' ? rows[rows.length - 1]
+                    : rows[Math.min(rows.length - 1, Math.max(0, idx + (e.key === 'ArrowDown' ? 1 : -1)))]
+                  if (next && next !== e.currentTarget) {
+                    const target = cards[rows.indexOf(next)]
+                    if (target?.agent) setSelectedId(target.agent.id)
+                    next.focus()
+                  }
+                }
+              }}
             >
               <div className="agent-dash-item-top">
                 <span className={`agent-dash-dot ${dot}`} />
@@ -849,7 +874,7 @@ export default function AgentDashboardPage({
       )}
 
       {pendingUpdate && (
-        <div className="dialog-backdrop" onClick={() => setPendingUpdate(null)}>
+        <Dialog onClose={() => setPendingUpdate(null)}>
           <div
             className="dialog"
             role="dialog"
@@ -893,7 +918,7 @@ export default function AgentDashboardPage({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   )

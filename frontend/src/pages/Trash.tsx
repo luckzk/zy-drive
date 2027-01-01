@@ -27,6 +27,7 @@ import { formatSize, formatTime } from '../lib/format'
 import { mountStillBuilding, seedMountFetchError } from '../lib/mountList'
 import { Skeleton, useClosing } from '../components/motion'
 import { FileTypeIcon, IconRotate, IconTrash } from '../components/icons'
+import Dialog from '../components/Dialog'
 
 export default function TrashPage({
   mounts,
@@ -337,7 +338,7 @@ export default function TrashPage({
       )}
 
       {confirmTarget && (
-        <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onClick={requestClose}>
+        <Dialog closing={closing} busy={busyRef !== null} onClose={requestClose}>
           <div className={`dialog${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>永久删除？</h1>
             <p className="muted" style={{ margin: '0 0 8px', wordBreak: 'break-all' }}>“{confirmTarget.name}”</p>
@@ -351,11 +352,11 @@ export default function TrashPage({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {confirmEmpty && selected && items !== null && (
-        <div className={`dialog-backdrop${emptyClosing ? ' closing' : ''}`} onClick={requestEmptyClose}>
+        <Dialog closing={emptyClosing} busy={busyRef !== null} onClose={requestEmptyClose}>
           <div className={`dialog${emptyClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>清空回收站？</h1>
             <p style={{ margin: '0 0 12px' }}>
@@ -370,7 +371,7 @@ export default function TrashPage({
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   )
