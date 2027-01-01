@@ -88,7 +88,9 @@ func TestValidateSharePointNon401DoesNotRedeem(t *testing.T) {
 func TestTokenRotationStashAndPendingChain(t *testing.T) {
 	a := newTestApp(t)
 
-	a.stashTokenRotation("mnt-x", "at-1", "rt-1")
+	a.beginTokenSaveWindow("mnt-x", "rt-0")
+	defer a.endTokenSaveWindow("mnt-x")
+	a.stashTokenRotation("mnt-x", "rt-0", "at-1", "rt-1")
 	p, ok := a.takeTokenRotation("mnt-x")
 	if !ok {
 		t.Fatal("stash missing")
@@ -104,19 +106,30 @@ func TestTokenRotationStashAndPendingChain(t *testing.T) {
 
 	// 失败保存记忆 + 链式更新：rt-0→rt-1 后 rt-1→rt-2，
 	// 持 rt-0 的重试应直接升到 rt-2。
-	a.rememberPendingRotation("rt-0", "at-1", "rt-1")
-	a.rememberPendingRotation("rt-1", "at-2", "rt-2")
-	in := AddMountInput{AccessToken: "at-0", RefreshToken: "rt-0"}
+	a.rememberPendingRotation(domain.ProviderDropbox, "client-x", "rt-0", "at-1", "rt-1")
+	a.rememberPendingRotation(domain.ProviderDropbox, "client-x", "rt-1", "at-2", "rt-2")
+	in := AddMountInput{Provider: domain.ProviderDropbox, ClientID: "client-x", AccessToken: "at-0", RefreshToken: "rt-0"}
 	a.applyPendingRotation(&in)
 	if in.AccessToken != "at-2" || in.RefreshToken != "rt-2" {
 		t.Errorf("pending upgrade = %q/%q, want at-2/rt-2", in.AccessToken, in.RefreshToken)
 	}
-	// 落盘后清理：再持旧 RT 不再升级。
-	a.clearPendingRotation("rt-2")
-	in2 := AddMountInput{AccessToken: "at-0", RefreshToken: "rt-0"}
+	// 同一旧 RT 的第二盘：第一盘落盘后 pending 不清，第二
+	// 盘持旧 RT 仍能升级（TTL 内）。
+	in2 := AddMountInput{Provider: domain.ProviderDropbox, ClientID: "client-x", AccessToken: "at-0", RefreshToken: "rt-0"}
 	a.applyPendingRotation(&in2)
-	if in2.RefreshToken != "rt-0" {
-		t.Errorf("pending not cleared after persist: %q", in2.RefreshToken)
+	if in2.RefreshToken != "rt-2" {
+		t.Errorf("second mount pending upgrade = %q, want rt-2", in2.RefreshToken)
+	}
+	// 换应用/换盘种不静默升级：旧应用的对在新应用下刷不了。
+	in3 := AddMountInput{Provider: domain.ProviderDropbox, ClientID: "client-y", AccessToken: "at-0", RefreshToken: "rt-0"}
+	a.applyPendingRotation(&in3)
+	if in3.RefreshToken != "rt-0" {
+		t.Errorf("pending upgraded under different client: %q", in3.RefreshToken)
+	}
+	in4 := AddMountInput{Provider: domain.ProviderBox, ClientID: "client-x", AccessToken: "at-0", RefreshToken: "rt-0"}
+	a.applyPendingRotation(&in4)
+	if in4.RefreshToken != "rt-0" {
+		t.Errorf("pending upgraded under different provider: %q", in4.RefreshToken)
 	}
 }
 
@@ -154,4 +167,172 @@ func (p *rotatingProbeProvider) List(context.Context, string) ([]domain.Node, er
 		p.onRefreshed("at-new", "rt-new")
 	}
 	return nil, nil
+}
+
+// 陈旧暂存不得覆盖新凭证（v0.73.63 审计）：运行时刷新不
+// stash；保存窗口只收与被保存凭证同链的轮换；merge 拒
+// 异链；过期暂存不发放。
+func TestStaleRotationStashRefused(t *testing.T) {
+	a := newTestApp(t)
+
+	// 窗口外（运行时刷新）：不 stash。
+	a.stashTokenRotation("mnt-x", "rt-a", "at-a2", "rt-a2")
+	if _, ok := a.takeTokenRotation("mnt-x"); ok {
+		t.Error("runtime refresh stashed outside a save window")
+	}
+	// 窗口内但异链（旧账号 provider 后台刷新）：不 stash。
+	a.beginTokenSaveWindow("mnt-x", "rt-b")
+	a.stashTokenRotation("mnt-x", "rt-a", "at-a2", "rt-a2")
+	if _, ok := a.takeTokenRotation("mnt-x"); ok {
+		t.Error("old-chain refresh stashed inside new save window")
+	}
+	// 同链两段轮换：rt-b→rt-b2→rt-b3，merge 认原 base。
+	a.stashTokenRotation("mnt-x", "rt-b", "at-b2", "rt-b2")
+	a.stashTokenRotation("mnt-x", "rt-b2", "at-b3", "rt-b3")
+	p, ok := a.takeTokenRotation("mnt-x")
+	if !ok {
+		t.Fatal("chained stash missing")
+	}
+	creds := mountCredentials{AccessToken: "at-b", RefreshToken: "rt-b"}
+	if !mergeTokenRotation(&creds, p) || creds.RefreshToken != "rt-b3" {
+		t.Errorf("chained merge = %q, want rt-b3", creds.RefreshToken)
+	}
+	// merge 拒异链：stash 的 base 不是 blob 的 RT。
+	other := mountCredentials{AccessToken: "at-c", RefreshToken: "rt-c"}
+	if mergeTokenRotation(&other, p) || other.RefreshToken != "rt-c" {
+		t.Errorf("merge accepted foreign chain: %q", other.RefreshToken)
+	}
+	// 保存开始清陈旧暂存：窗口重开后旧 stash 不在。
+	a.stashTokenRotation("mnt-x", "rt-b", "at-b2", "rt-b2")
+	a.endTokenSaveWindow("mnt-x")
+	a.beginTokenSaveWindow("mnt-x", "rt-b")
+	defer a.endTokenSaveWindow("mnt-x")
+	if _, ok := a.takeTokenRotation("mnt-x"); ok {
+		t.Error("stale stash survived save-window reopen")
+	}
+	// 过期暂存不发放。
+	a.stashTokenRotation("mnt-x", "rt-b", "at-b2", "rt-b2")
+	a.tokenRotationMu.Lock()
+	stale := a.tokenRotations["mnt-x"]
+	stale.at = stale.at.Add(-2 * pendingTokenRotationTTL)
+	a.tokenRotations["mnt-x"] = stale
+	a.tokenRotationMu.Unlock()
+	if _, ok := a.takeTokenRotation("mnt-x"); ok {
+		t.Error("expired stash handed out")
+	}
+}
+
+// chainProbeProvider 只在探针时按脚本回调：onList 非空时
+// 先跑它（模拟旧 provider 后台刷新/探针轮换）。
+type chainProbeProvider struct {
+	stubProvider
+	onList func()
+}
+
+func (p *chainProbeProvider) List(context.Context, string) ([]domain.Node, error) {
+	if p.onList != nil {
+		p.onList()
+	}
+	return nil, nil
+}
+
+// 刷新后重授权换账号：旧账号运行时轮换（保存前+探针期
+// 各一次）都不得覆盖新账号凭证；只粘 AT 保存同理。
+func TestReauthSwitchAccountNotOverwrittenByStaleRotation(t *testing.T) {
+	var a *App
+	var mountID string
+	reg := storage.NewRegistry()
+	reg.Register(domain.ProviderDropbox, func(cfg storage.Config) (storage.Provider, error) {
+		prov := &chainProbeProvider{}
+		// 新账号探针期，旧 provider 后台刷新一次。
+		if cfg.Extra["refresh_token"] == "rt-b" {
+			prov.onList = func() {
+				a.applyTokenRefresh(mountID, domain.ProviderDropbox, "", "rt-a", "at-a3", "rt-a3")
+			}
+		}
+		return prov, nil
+	})
+	a = newTestAppWithRegistry(t, reg)
+	ctx := context.Background()
+	m, err := a.AddMountWithCredentials(ctx, AddMountInput{
+		DisplayName: "旧账号", Provider: domain.ProviderDropbox,
+		AccessToken: "at-a", RefreshToken: "rt-a",
+	})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	mountID = m.ID
+	// 保存前旧账号运行时刷新轮换。
+	a.applyTokenRefresh(mountID, domain.ProviderDropbox, "", "rt-a", "at-a2", "rt-a2")
+	// 重授权换新账号（新 AT 有效，探针不刷新）。
+	if _, err := a.UpdateMountCredentials(ctx, mountID, AddMountInput{
+		DisplayName: "新账号", Provider: domain.ProviderDropbox,
+		AccessToken: "at-b", RefreshToken: "rt-b",
+	}); err != nil {
+		t.Fatalf("reauth switch: %v", err)
+	}
+	creds, found, err := a.decryptMountCreds(m.AccountID)
+	if err != nil || !found {
+		t.Fatalf("decrypt found=%v err=%v", found, err)
+	}
+	if creds.AccessToken != "at-b" || creds.RefreshToken != "rt-b" {
+		t.Errorf("persisted after switch = %q/%q, want at-b/rt-b (stale rotation overwrote)", creds.AccessToken, creds.RefreshToken)
+	}
+	// 落盘后旧 provider 再后台刷新：write-back 换代校验
+	// 必须挡住，blob 仍是新账号。
+	a.applyTokenRefresh(mountID, domain.ProviderDropbox, "", "rt-a3", "at-a4", "rt-a4")
+	creds, _, _ = a.decryptMountCreds(m.AccountID)
+	if creds.AccessToken != "at-b" || creds.RefreshToken != "rt-b" {
+		t.Errorf("blob after old-provider write-back = %q/%q, want at-b/rt-b", creds.AccessToken, creds.RefreshToken)
+	}
+	// 只粘 AT 保存：不合并任何陈旧暂存。
+	if _, err := a.UpdateMountCredentials(ctx, mountID, AddMountInput{
+		DisplayName: "新账号", Provider: domain.ProviderDropbox,
+		AccessToken: "at-only",
+	}); err != nil {
+		t.Fatalf("paste-AT-only save: %v", err)
+	}
+	creds, _, _ = a.decryptMountCreds(m.AccountID)
+	if creds.AccessToken != "at-only" || creds.RefreshToken != "" {
+		t.Errorf("persisted AT-only = %q/%q, want at-only/\"\"", creds.AccessToken, creds.RefreshToken)
+	}
+	// 改名保存（keepCreds）：blob 原样，不被陈旧暂存改写。
+	a.applyTokenRefresh(mountID, domain.ProviderDropbox, "", "rt-z", "at-z", "rt-z2")
+	if _, err := a.UpdateMountCredentials(ctx, mountID, AddMountInput{
+		DisplayName: "改个名", Provider: domain.ProviderDropbox,
+	}); err != nil {
+		t.Fatalf("rename save: %v", err)
+	}
+	creds, _, _ = a.decryptMountCreds(m.AccountID)
+	if creds.AccessToken != "at-only" || creds.RefreshToken != "" {
+		t.Errorf("blob after rename = %q/%q, want at-only/\"\"", creds.AccessToken, creds.RefreshToken)
+	}
+}
+
+// 双击 Add 去重：同一输入连落两次只建一个盘，第二次
+// 返回第一个盘（无重复守卫的盘种）。
+func TestAddMountDoubleClickDeduped(t *testing.T) {
+	reg := storage.NewRegistry()
+	reg.Register(domain.ProviderDropbox, func(cfg storage.Config) (storage.Provider, error) {
+		return &chainProbeProvider{}, nil
+	})
+	a := newTestAppWithRegistry(t, reg)
+	in := AddMountInput{
+		DisplayName: "双击盘", Provider: domain.ProviderDropbox,
+		AccessToken: "at-1", RefreshToken: "rt-1",
+	}
+	m1, err := a.AddMountWithCredentials(context.Background(), in)
+	if err != nil {
+		t.Fatalf("first add: %v", err)
+	}
+	m2, err := a.AddMountWithCredentials(context.Background(), in)
+	if err != nil {
+		t.Fatalf("second add: %v", err)
+	}
+	if m1.ID != m2.ID {
+		t.Errorf("double-click created two mounts: %s vs %s", m1.ID, m2.ID)
+	}
+	if got := len(a.ListMounts()); got != 1 {
+		t.Errorf("mount count = %d, want 1", got)
+	}
 }

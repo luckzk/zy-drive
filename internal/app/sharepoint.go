@@ -149,6 +149,11 @@ var sharePointRefreshTokenURL = oauthProviders[domain.ProviderSharePoint].tokenU
 // issued by a different app will not redeem, and the error says
 // so instead of blaming the token alone.
 func (a *App) RefreshSharePointToken(ctx context.Context, clientID, clientSecret, refreshToken, proxyRef string) (OAuthTokens, error) {
+	// Same serial lock as saves: redeeming a pasted refresh
+	// token rotates it, and a concurrent save/test redeeming
+	// the same token could strand one side on a dead token.
+	a.mountSaveMu.Lock()
+	defer a.mountSaveMu.Unlock()
 	rt := strings.TrimSpace(refreshToken)
 	if rt == "" {
 		return OAuthTokens{}, fmt.Errorf("app: 请先粘贴 Refresh Token，或走授权流程拿 Token")
@@ -157,6 +162,12 @@ func (a *App) RefreshSharePointToken(ctx context.Context, clientID, clientSecret
 	if cid == "" {
 		return OAuthTokens{}, fmt.Errorf("app: 还不知道用哪个应用换 Token：请先选一键授权，或填应用程序（客户端）ID，再点“测试连接”")
 	}
+	// A previous save/test may already have redeemed this
+	// pasted token into a rotated pair: redeem that instead
+	// of hitting invalid_grant on the dead original.
+	pendingIn := AddMountInput{Provider: domain.ProviderSharePoint, ClientID: cid, RefreshToken: rt}
+	a.applyPendingRotation(&pendingIn)
+	rt = pendingIn.RefreshToken
 	proxyCfg := a.resolveMountProxyConfig(proxyRef)
 	refresher := oauth.FormRefresherWithProxy(sharePointRefreshTokenURL, cid, clientSecret, proxyCfg)
 	tok, err := refresher(ctx, rt)
@@ -167,7 +178,7 @@ func (a *App) RefreshSharePointToken(ctx context.Context, clientID, clientSecret
 	// if the wizard save later fails and retries with the
 	// pasted (now redeemed) token, it upgrades instead of
 	// hitting invalid_grant.
-	a.rememberPendingRotation(rt, tok.AccessToken, tok.RefreshToken)
+	a.rememberPendingRotation(domain.ProviderSharePoint, cid, rt, tok.AccessToken, tok.RefreshToken)
 	return OAuthTokens{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken}, nil
 }
 
@@ -360,7 +371,7 @@ func (a *App) validateSharePointDriveBelongsToSite(ctx context.Context, in *AddM
 		// (mismatch refusal, probe failure, persist
 		// failure): the frontend still holds the old token,
 		// so remember the pair against it for the retry.
-		a.rememberPendingRotation(oldRefreshToken, in.AccessToken, in.RefreshToken)
+		a.rememberPendingRotation(domain.ProviderSharePoint, in.ClientID, oldRefreshToken, in.AccessToken, in.RefreshToken)
 		list, err = a.listSharePointDrives(ctx, strings.TrimSpace(in.AccessToken), siteID, proxyCfg)
 	}
 	if err != nil {

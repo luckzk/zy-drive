@@ -338,6 +338,17 @@ type App struct {
 	tokenRotationMu     sync.Mutex
 	tokenRotations      map[string]pendingTokenRotation
 	pendingTokenByOldRT map[string]pendingTokenRotation
+	// tokenSaveWindows marks mounts with a save probe in
+	// flight: only a refresh chained from the credentials
+	// being saved may stash a rotation for merge (a runtime
+	// refresh of the old provider never stashes).
+	tokenSaveWindows map[string]tokenSaveWindow
+	// recentAdds dedupes a double-clicked Add: the same
+	// input landing again within a minute returns the mount
+	// the first click created instead of a duplicate.
+	// Fingerprint hashes only.
+	recentAddsMu sync.Mutex
+	recentAdds   map[string]recentAdd
 	// gpgMu guards the two GPG in-memory maps below (v0.69.0).
 	// Neither ever touches disk: unlocked private-key entities
 	// and symmetric-decrypt passphrases live only for this

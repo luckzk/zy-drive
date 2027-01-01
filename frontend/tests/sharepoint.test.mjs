@@ -417,3 +417,46 @@ test('亲手选的库被清掉后抑制自动选回原库，等用户亲手选',
     'drv-c',
   )
 })
+
+test('抑制态重新获取/自动拉取不选回原库：resolve 透传 suppressAutoPick', () => {
+  // 清选择后点重新获取：原库 drv-a 在列表里也不静默选回。
+  const refetch = resolveSharePointDriveAfterFetch(drives, {
+    reauth: true, binding, bindingKnown: true,
+    explicitDrive: null, preferred: null, currentId: '',
+    suppressAutoPick: true,
+  })
+  assert.deepEqual([refetch.action, refetch.drive], ['none', null])
+  // 保存一致性失败回选库步后自动拉取：同样不自动选上一个库。
+  const autoFetch = resolveSharePointDriveAfterFetch(drives, {
+    reauth: true, binding, bindingKnown: true,
+    explicitDrive: null, preferred: null, currentId: 'drv-a',
+    suppressAutoPick: true,
+  })
+  assert.equal(autoFetch.action, 'none')
+  // 首次添加抑制态也不默认选第一个。
+  const addMode = resolveSharePointDriveAfterFetch(drives, {
+    reauth: false, binding: null, bindingKnown: false,
+    explicitDrive: null, preferred: null, currentId: '',
+    suppressAutoPick: true,
+  })
+  assert.equal(addMode.action, 'none')
+  // 抑制不挡亲手选择与链接预选（用户明确意思）。
+  const explicit = resolveSharePointDriveAfterFetch(drives, {
+    reauth: true, binding, bindingKnown: true,
+    explicitDrive: drives[2], preferred: null, currentId: '',
+    suppressAutoPick: true,
+  })
+  assert.deepEqual([explicit.action, explicit.drive.id], ['keep-explicit', 'drv-c'])
+  const preferred = resolveSharePointDriveAfterFetch(drives, {
+    reauth: true, binding, bindingKnown: true,
+    explicitDrive: null, preferred: { id: 'drv-c', name: '归档' }, currentId: '',
+    suppressAutoPick: true,
+  })
+  assert.deepEqual([preferred.action, preferred.drive.id], ['apply-preferred', 'drv-c'])
+  // 无抑制时照旧预选原库。
+  const normal = resolveSharePointDriveAfterFetch(drives, {
+    reauth: true, binding, bindingKnown: true,
+    explicitDrive: null, preferred: null, currentId: '',
+  })
+  assert.deepEqual([normal.action, normal.drive.id], ['auto-pick', 'drv-a'])
+})

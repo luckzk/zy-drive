@@ -473,6 +473,11 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 		if bm.Credentials.Cloud189UserFinger != "" {
 			cfg.Extra["cloud189_user_finger"] = bm.Credentials.Cloud189UserFinger
 		}
+		// Probe window over the imported credentials, like a
+		// wizard save: a rotation during the import build
+		// merges into the blob below; a runtime refresh of
+		// the mount's previous provider never does.
+		a.beginTokenSaveWindow(bm.Mount.ID, bm.Credentials.RefreshToken)
 		a.mountRuntime(&cfg, bm.Mount.ID, bm.Mount.Provider)
 		// The imported mount keeps its own proxy (v0.18.0):
 		// the bundle carries proxy_ref in its config map, and
@@ -481,6 +486,7 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 		cfg.Proxy = a.resolveMountProxyConfig(bm.Config["proxy_ref"])
 		p, err := a.Registry.New(bm.Mount.Provider, cfg)
 		if err != nil {
+			a.endTokenSaveWindow(bm.Mount.ID)
 			return nil, fmt.Errorf("app: 配置包里的网盘 %q 建不起来：%w", bm.Mount.DisplayName, err)
 		}
 		creds := mountCredentials{
@@ -500,6 +506,13 @@ func (a *App) installBundle(bundle *agentapi.Bundle) (*agentapi.Bundle, error) {
 				mergeCloud189SessionUpdate(&creds, u)
 			}
 		}
+		// OAuth: same merge for a rotation reported while the
+		// imported provider was built — the blob persisted in
+		// phase 2 must not keep the pre-rotation refresh token.
+		if rot, ok := a.takeTokenRotation(bm.Mount.ID); ok {
+			mergeTokenRotation(&creds, rot)
+		}
+		a.endTokenSaveWindow(bm.Mount.ID)
 		preparedMounts = append(preparedMounts, prepared{mount: bm.Mount, config: bm.Config, creds: creds, prov: p})
 	}
 	// Phase 2 — persist + swap in.

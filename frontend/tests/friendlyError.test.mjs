@@ -187,3 +187,14 @@ test('Drime 令牌错不整串上屏，MEGA 会话文案不被改写成扫码', 
     '会话已过期，请重新扫码登录。',
   )
 })
+
+test('天翼三段点号链剥净：cloud189.cloud189.batch 不剩 batch 上屏', () => {
+  // ProviderError{Provider: cloud189, Op: cloud189.batch}
+  // 拼出的实际形态，内层还带 cloud189: 前缀。
+  const batch = 'storage: cloud189.cloud189.batch: cloud189: 批量任务完成，但 2 项失败'
+  assert.equal(friendlyErrorOrNull(batch), '批量任务完成，但 2 项失败')
+  assert.doesNotMatch(friendlyError(new Error(batch)), /cloud189|storage|batch/)
+  const quota = 'storage: cloud189.cloud189.batch: 今日上传额度已用完，明天再试: storage: non-retryable'
+  assert.equal(friendlyErrorOrNull(quota), '今日上传额度已用完，明天再试或换账号/会员。')
+  assert.doesNotMatch(friendlyError(new Error(quota)), /cloud189|storage|batch|non-retryable/)
+})

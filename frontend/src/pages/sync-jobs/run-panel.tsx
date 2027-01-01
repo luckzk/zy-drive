@@ -490,7 +490,7 @@ export function RunTaskPanel({
               {progress.failedItems!.slice(0, 50).map((f, i) => (
                 <div key={i} className="run-failed-row">
                   <span>{actionLabel(f.action)} {truncateRunPath(f.path)}</span>
-                  <span className="muted">{friendlyErrorOrNull(f.error) ?? f.error}</span>
+                  <span className="muted">{friendlyErrorOrNull(f.error) ?? '这一项失败了，原因没能翻译成人话，详情见任务日志。'}</span>
                 </div>
               ))}
               {Math.max(progress.failed ?? 0, progress.failedItems!.length) > 50 && <div className="muted">…还有 {Math.max(progress.failed ?? 0, progress.failedItems!.length) - 50} 项，见日志。</div>}
@@ -500,7 +500,7 @@ export function RunTaskPanel({
       )}
       {view === 'overview' && progress.lastError && (
         <p className="run-last-error">
-          最近错误：{friendlyErrorOrNull(progress.lastError) ?? progress.lastError}
+          最近错误：{friendlyErrorOrNull(progress.lastError) ?? '上次运行失败了，原因没能翻译成人话，详情见任务日志。'}
         </p>
       )}
       {!unavailable && phase === 'waiting-confirm' && (
@@ -572,8 +572,9 @@ export function RunError({ error, onRetry, retryBusy }: { error: string; onRetry
   const causeText = (cause: string) => {
     const f = friendlyErrorOrNull(cause)
     if (f !== null) return f
-    const chars = Array.from(cause.trim())
-    return chars.length > 160 ? `${chars.slice(0, 160).join('')}…` : cause.trim()
+    // 翻译不成人话的原因不原样上屏（内部前缀/英文黑话）：
+    // 原文在「查看原始错误」里，行内只说清哪一步失败。
+    return '原因没能翻译成人话，点「查看原始错误」看详情。'
   }
   const scanMatch = error.match(/preview scan (source|target):\s*(.+)$/s)
   const itemMatch = error.match(/sync: (copy|read|delete|conflict) (.+?):\s*(.+)$/s)

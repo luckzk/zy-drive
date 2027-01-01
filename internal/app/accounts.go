@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -217,13 +218,44 @@ func (a *App) mountRuntime(cfg *storage.Config, mountID string, provider domain.
 	// the encrypted secret blob. OneDrive/Box/Drime rotate
 	// refresh tokens on every refresh; without write-back a
 	// restart fell back to the stale stored token.
+	//
+	// The closure tracks THIS provider instance's token
+	// chain: the refresh token it started with (read lazily
+	// from cfg.Extra on the first refresh — several callers
+	// inject the stored refresh token into Extra after
+	// mountRuntime, before the provider is built) and each
+	// rotated successor. Every report therefore names the
+	// token it redeemed, so the stash merge and the blob
+	// write-back can refuse a pair from a superseded chain
+	// (the still-live old provider after a re-auth switched
+	// accounts) instead of overwriting the new credentials.
+	if cfg.Extra == nil {
+		cfg.Extra = map[string]string{}
+	}
+	extra := cfg.Extra
+	var chainMu sync.Mutex
+	chainCurrent := ""
+	chainStarted := false
 	cfg.OnTokenRefreshed = func(accessToken, refreshToken string) {
-		a.applyTokenRefresh(mountID, accessToken, refreshToken)
+		chainMu.Lock()
+		if !chainStarted {
+			chainCurrent = strings.TrimSpace(extra["refresh_token"])
+			chainStarted = true
+		}
+		base := chainCurrent
+		if strings.TrimSpace(refreshToken) != "" {
+			chainCurrent = strings.TrimSpace(refreshToken)
+		}
+		clientID := strings.TrimSpace(extra["client_id"])
+		chainMu.Unlock()
+		a.applyTokenRefresh(mountID, provider, clientID, base, accessToken, refreshToken)
 	}
 }
 
 // applyTokenRefresh rewrites the mount's secret blob with
 // the refreshed token pair, preserving every other field.
+// baseRefreshToken is the token the refresh redeemed (the
+// reporting provider instance's chain predecessor).
 // Best effort and failure-isolated: a write failure only
 // means the next load retries the refresh with the old
 // token; it must never fail the operation that refreshed.
@@ -232,13 +264,20 @@ func (a *App) mountRuntime(cfg *storage.Config, mountID string, provider domain.
 // the persistence for that rotation, merged by the save
 // path before it stores the blob (or remembered against
 // the old refresh token when the save fails).
-func (a *App) applyTokenRefresh(mountID, accessToken, refreshToken string) {
+func (a *App) applyTokenRefresh(mountID string, provider domain.ProviderKind, clientID, baseRefreshToken, accessToken, refreshToken string) {
 	// Stash first (tokenrotation.go): during a save probe the
 	// secret row may not exist yet (Add) or is about to be
 	// overwritten by the pre-probe credentials (Update) — the
 	// stash is what lets the save merge the rotated pair
-	// instead of persisting a dead refresh token.
-	a.stashTokenRotation(mountID, accessToken, refreshToken)
+	// instead of persisting a dead refresh token. Outside a
+	// save window, or from a chain that did not start at the
+	// credentials being saved, the stash refuses the pair.
+	a.stashTokenRotation(mountID, baseRefreshToken, accessToken, refreshToken)
+	// Chain the pending-by-old-token entries forward: a
+	// later save still carrying the redeemed token (a second
+	// mount on the same account, a retry) upgrades to this
+	// live pair instead of a dead intermediate.
+	a.rememberPendingRotation(provider, clientID, baseRefreshToken, accessToken, refreshToken)
 	if a.DB == nil || a.secrets == nil {
 		return
 	}
@@ -260,6 +299,25 @@ func (a *App) applyTokenRefresh(mountID, accessToken, refreshToken string) {
 	var creds mountCredentials
 	if err := json.Unmarshal(plain, &creds); err != nil {
 		log.Printf("token write-back: mount %s: blob corrupt: %v", mountID, err)
+		return
+	}
+	// Generation check: only write back when the blob still
+	// holds the token this refresh redeemed (or already
+	// holds the rotated successor). If the blob has moved
+	// to another chain — a
+	// re-auth switched accounts while this provider was
+	// still live in the background, or a newer rotation
+	// already landed — this pair belongs to the old chain
+	// and writing it would resurrect the old account.
+	blobRT := strings.TrimSpace(creds.RefreshToken)
+	baseRT := strings.TrimSpace(baseRefreshToken)
+	newRT := strings.TrimSpace(refreshToken)
+	if blobRT != baseRT && blobRT != newRT {
+		// Includes blobRT == "" with a non-empty base: an
+		// access-token-only save cleared the refresh token,
+		// so a chain that still holds one is superseded.
+		// (Both empty — a token-only provider minting its
+		// first refresh token — passes: blobRT == baseRT.)
 		return
 	}
 	if accessToken != "" {
@@ -317,11 +375,76 @@ func (a *App) AddMount(ctx context.Context, m *domain.Mount, cfg storage.Config)
 // without probing again, so the wizard never tests twice. Any
 // other SkipProbe save is marked Verified=false and the user
 // re-tests it later from Settings.
+// recentAdd is one just-completed Add, for double-click
+// dedupe: providers without a duplicate guard (most OAuth
+// drives) would otherwise land two mounts from two clicks
+// the serial lock merely queued back to back.
+type recentAdd struct {
+	mountID string
+	at      time.Time
+}
+
+const recentAddWindow = time.Minute
+
+// addInputFingerprint hashes the input exactly as submitted
+// (before pending-rotation upgrades rewrite its tokens, so
+// the second click fingerprints identically to the first).
+// Hash only — the input carries secrets.
+func addInputFingerprint(in AddMountInput) string {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (a *App) recentAddMount(fingerprint string) (*domain.Mount, bool) {
+	if fingerprint == "" {
+		return nil, false
+	}
+	a.recentAddsMu.Lock()
+	defer a.recentAddsMu.Unlock()
+	for k, r := range a.recentAdds {
+		if time.Since(r.at) > recentAddWindow {
+			delete(a.recentAdds, k)
+		}
+	}
+	r, ok := a.recentAdds[fingerprint]
+	if !ok {
+		return nil, false
+	}
+	h, ok := a.Mount(r.mountID)
+	if !ok {
+		return nil, false // deleted since: a fresh add is real
+	}
+	return h.Mount, true
+}
+
+func (a *App) rememberRecentAdd(fingerprint, mountID string) {
+	if fingerprint == "" {
+		return
+	}
+	a.recentAddsMu.Lock()
+	defer a.recentAddsMu.Unlock()
+	if a.recentAdds == nil {
+		a.recentAdds = map[string]recentAdd{}
+	}
+	a.recentAdds[fingerprint] = recentAdd{mountID: mountID, at: time.Now()}
+}
+
 func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*domain.Mount, error) {
 	// Serialise saves (double-click TOCTOU: duplicate guard
 	// and persist are a validate+probe apart).
 	a.mountSaveMu.Lock()
 	defer a.mountSaveMu.Unlock()
+	// Double-click dedupe: the identical input landing again
+	// within a minute of a successful add is the same click,
+	// not a second mount — return the mount it created.
+	fingerprint := addInputFingerprint(in)
+	if m, ok := a.recentAddMount(fingerprint); ok {
+		return m, nil
+	}
 	// A previous failed save may already have redeemed this
 	// refresh token into a rotated pair the frontend does
 	// not hold — upgrade before validating/probing.
@@ -363,6 +486,10 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		return nil, fmt.Errorf("app: add mount: %w", err)
 	}
 	id := "mnt-" + hex.EncodeToString(idBytes[:])
+	// Probe window: only a rotation chained from these
+	// credentials may stash for the merge below.
+	a.beginTokenSaveWindow(id, creds.RefreshToken)
+	defer a.endTokenSaveWindow(id)
 	a.mountRuntime(&cfg, id, in.Provider)
 	// Probe first (unless the caller explicitly asked to save
 	// unverified): one cheap List of the root. S3 lists the bucket
@@ -372,7 +499,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 	verified := false
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {
-		a.rememberProbeRotation(id, creds.RefreshToken)
+		a.rememberProbeRotation(id, in.Provider, in.ClientID, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
 	}
 	if in.SkipProbe {
@@ -390,7 +517,7 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 			// The probe may have rotated the refresh token
 			// before failing; the frontend still holds the
 			// old one, so remember the pair for its retry.
-			a.rememberProbeRotation(id, creds.RefreshToken)
+			a.rememberProbeRotation(id, in.Provider, in.ClientID, creds.RefreshToken)
 			return nil, humanProbeError(in.Provider, err)
 		}
 		verified = true
@@ -490,31 +617,31 @@ func (a *App) AddMountWithCredentials(ctx context.Context, in AddMountInput) (*d
 		m.FamilyCloud = familyCloudFromConfig(nonSecret)
 		m.FamilySourceMountID = familySourceMountIDFromConfig(nonSecret)
 		if err := a.DB.SaveMount(m, nonSecret); err != nil {
-			a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
+			a.rememberPendingRotation(in.Provider, in.ClientID, in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 			return nil, err
 		}
 		if !creds.empty() {
 			plain, err := json.Marshal(creds)
 			if err != nil {
 				_ = a.DB.DeleteMount(id)
-				a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
+				a.rememberPendingRotation(in.Provider, in.ClientID, in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 				return nil, fmt.Errorf("app: add mount: %w", err)
 			}
 			ct, err := a.secrets.Encrypt(plain)
 			if err != nil {
 				_ = a.DB.DeleteMount(id)
-				a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
+				a.rememberPendingRotation(in.Provider, in.ClientID, in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 				return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
 			}
 			if err := a.DB.SaveSecret(secretIDFor(id), ct); err != nil {
 				_ = a.DB.DeleteMount(id)
-				a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
+				a.rememberPendingRotation(in.Provider, in.ClientID, in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 				return nil, err
 			}
 		}
 	}
-	a.clearPendingRotation(creds.RefreshToken)
 	a.setHandle(id, MountHandle{Mount: m, Provider: p})
+	a.rememberRecentAdd(fingerprint, id)
 	return m, nil
 }
 
@@ -1390,6 +1517,11 @@ func (a *App) updateMountCredentialsKeepCreds(ctx context.Context, id string, in
 	if !found {
 		return nil, fmt.Errorf("app: 这个网盘没有保存的凭证，请重新填写凭证后再保存")
 	}
+	// Probe window over the stored credentials: clears any
+	// stale stash, so a rename-only save merges nothing but
+	// a rotation this probe itself chained from them.
+	a.beginTokenSaveWindow(id, creds.RefreshToken)
+	defer a.endTokenSaveWindow(id)
 	secretDirty := false
 	if in.Provider == domain.ProviderS3 {
 		if cfToken := strings.TrimSpace(in.CloudflareAPIToken); cfToken != "" && cfToken != creds.CloudflareAPIToken {
@@ -1608,10 +1740,17 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	if err != nil {
 		return nil, err
 	}
+	// Probe window: clears any stash from before this save
+	// (e.g. the old account's runtime refresh) and admits
+	// only rotations chained from the new credentials, so
+	// re-authorizing onto another account can never merge
+	// the old account's pair over it.
+	a.beginTokenSaveWindow(id, creds.RefreshToken)
+	defer a.endTokenSaveWindow(id)
 	a.mountRuntime(&cfg, id, in.Provider)
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {
-		a.rememberProbeRotation(id, creds.RefreshToken)
+		a.rememberProbeRotation(id, in.Provider, in.ClientID, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 创建驱动失败：%w", err)
 	}
 	verified := false
@@ -1622,7 +1761,7 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 		defer cancel()
 		if err := probeRoot(probeCtx, p); err != nil {
 			log.Printf("accounts: reauthorize probe provider=%s: %v", in.Provider, err)
-			a.rememberProbeRotation(id, creds.RefreshToken)
+			a.rememberProbeRotation(id, in.Provider, in.ClientID, creds.RefreshToken)
 			return nil, humanProbeError(in.Provider, err)
 		}
 		verified = true
@@ -1663,12 +1802,12 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	}
 	plain, err := json.Marshal(creds)
 	if err != nil {
-		a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
+		a.rememberPendingRotation(in.Provider, in.ClientID, in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 重新授权：%w", err)
 	}
 	ct, err := a.secrets.Encrypt(plain)
 	if err != nil {
-		a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
+		a.rememberPendingRotation(in.Provider, in.ClientID, in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 		return nil, fmt.Errorf("app: 加密凭证失败：%w", err)
 	}
 	m := *h.Mount
@@ -1697,11 +1836,10 @@ func (a *App) UpdateMountCredentials(ctx context.Context, id string, in AddMount
 	m.UpdatedAt = time.Now().UTC()
 	if a.DB != nil {
 		if err := a.DB.SaveMountAndSecret(&m, nonSecret, secretIDFor(id), ct); err != nil {
-			a.rememberPendingRotation(in.RefreshToken, creds.AccessToken, creds.RefreshToken)
+			a.rememberPendingRotation(in.Provider, in.ClientID, in.RefreshToken, creds.AccessToken, creds.RefreshToken)
 			return nil, err
 		}
 	}
-	a.clearPendingRotation(creds.RefreshToken)
 	a.setHandle(id, MountHandle{Mount: &m, Provider: p})
 	return &m, nil
 }
@@ -1934,6 +2072,12 @@ func probeRoot(ctx context.Context, p storage.Provider) error {
 // plain-language error and still offers "保存" — saving is the
 // user's choice, the test is only information.
 func (a *App) TestMountConfig(ctx context.Context, in AddMountInput) error {
+	// Same serial lock as saves: the test probe can redeem
+	// (rotate) the refresh token, and two concurrent
+	// redemptions of one token — test vs save, test vs
+	// test — can strand one side on a dead token.
+	a.mountSaveMu.Lock()
+	defer a.mountSaveMu.Unlock()
 	// No display-name check here: a connectivity probe does not
 	// need a name — the wizard's in-component test (step 2) runs
 	// right after the token exchange, possibly before the user
@@ -1956,7 +2100,7 @@ func (a *App) TestMountConfig(ctx context.Context, in AddMountInput) error {
 	// for the save that follows.
 	oldRefreshToken := creds.RefreshToken
 	cfg.OnTokenRefreshed = func(accessToken, refreshToken string) {
-		a.rememberPendingRotation(oldRefreshToken, accessToken, refreshToken)
+		a.rememberPendingRotation(in.Provider, in.ClientID, oldRefreshToken, accessToken, refreshToken)
 	}
 	p, err := a.Registry.New(in.Provider, cfg)
 	if err != nil {

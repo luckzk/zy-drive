@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"strings"
 	"time"
+
+	"github.com/luckzk/zy-drive/internal/domain"
 )
 
 // tokenrotation.go — never lose a rotated OAuth refresh token
-// during a wizard save (2027-01-01 audit).
+// during a wizard save (2027-01-01 audit), and never let a
+// stale rotation overwrite newer credentials (v0.73.63 audit).
 //
 // Several providers rotate the refresh token on every
 // redemption, and the old one may die immediately. Two save
@@ -38,14 +41,48 @@ import (
 //     probes. Entries chain: a second rotation updates every
 //     entry that pointed at the intermediate token.
 //
+// The mount-id stash is only filled inside a save window
+// (beginTokenSaveWindow) and only by a refresh whose chain
+// starts at the credentials being saved: a runtime refresh
+// of the still-live old provider (previous account, during
+// or after a re-auth save) must never stash its pair where
+// the save would merge it over the new credentials. The
+// window also clears any stash left from before the save,
+// so a rename-only / paste-access-token-only save cannot
+// merge an hour-old pair. Merge additionally requires the
+// stash's chain base to be exactly the refresh token in the
+// blob being persisted.
+//
+// Pending-by-old-token entries are bound to the provider and
+// the OAuth client (app) that redeemed them: the same pasted
+// token under a different app must not be silently upgraded
+// to a pair that app cannot refresh. They are NOT cleared
+// when a save persists the pair — the same old token may
+// back a second mount whose save still needs the upgrade —
+// they expire after an hour, and runtime rotations chain
+// them forward so the pair they point at stays live.
+//
 // Memory only (the pair is a secret; it is never logged or
-// persisted here), pruned after an hour, and cleared once a
-// save persists the pair.
+// persisted here), pruned after an hour.
 
 type pendingTokenRotation struct {
 	accessToken  string
 	refreshToken string
 	at           time.Time
+	// baseKey is the hash of the refresh token the chain
+	// started from (the credentials the save is persisting).
+	// Merge refuses a stash whose base is anything else.
+	baseKey string
+	// provider/clientID bind a pending entry to the app that
+	// redeemed it (pending entries only).
+	provider domain.ProviderKind
+	clientID string
+}
+
+// tokenSaveWindow marks a save probe in flight for one
+// mount: only refreshes chained from baseKey may stash.
+type tokenSaveWindow struct {
+	baseKey string
 }
 
 const pendingTokenRotationTTL = time.Hour
@@ -53,6 +90,22 @@ const pendingTokenRotationTTL = time.Hour
 func oldRefreshTokenKey(refreshToken string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(refreshToken)))
 	return hex.EncodeToString(sum[:])
+}
+
+// pendingRotationKey keys a pending entry by the redeemed
+// token AND the app that redeemed it, so the same token
+// pasted under two apps keeps two independent entries.
+func pendingRotationKey(provider domain.ProviderKind, clientID, refreshToken string) string {
+	return string(provider) + "\x00" + clientID + "\x00" + oldRefreshTokenKey(refreshToken)
+}
+
+// effectiveOAuthClientID normalises the client a save will
+// refresh with: an empty input means the builtin app.
+func (a *App) effectiveOAuthClientID(provider domain.ProviderKind, clientID string) string {
+	if id := strings.TrimSpace(clientID); id != "" {
+		return id
+	}
+	return a.BuiltinOAuthClientID(provider)
 }
 
 // pruneTokenRotationsLocked drops stale entries. Caller holds
@@ -70,22 +123,76 @@ func (a *App) pruneTokenRotationsLocked(now time.Time) {
 	}
 }
 
+// beginTokenSaveWindow opens the probe window for a save of
+// mountID persisting credentials whose refresh token is
+// baseRefreshToken. Any stash from before the save is
+// dropped: only a rotation chained from these credentials,
+// reported while the window is open, may merge into them.
+func (a *App) beginTokenSaveWindow(mountID, baseRefreshToken string) {
+	if mountID == "" {
+		return
+	}
+	a.tokenRotationMu.Lock()
+	defer a.tokenRotationMu.Unlock()
+	if a.tokenSaveWindows == nil {
+		a.tokenSaveWindows = map[string]tokenSaveWindow{}
+	}
+	delete(a.tokenRotations, mountID)
+	a.tokenSaveWindows[mountID] = tokenSaveWindow{baseKey: oldRefreshTokenKey(baseRefreshToken)}
+}
+
+// endTokenSaveWindow closes the probe window. The stash (if
+// the save did not take it) is dropped with it: outside a
+// save there is nothing legitimate left to merge it into.
+func (a *App) endTokenSaveWindow(mountID string) {
+	a.tokenRotationMu.Lock()
+	defer a.tokenRotationMu.Unlock()
+	delete(a.tokenSaveWindows, mountID)
+	delete(a.tokenRotations, mountID)
+}
+
 // stashTokenRotation records a driver-reported rotation for
-// mountID (probe merge). Empty refresh token keeps the
-// previously stashed one (some providers only rotate the
-// access token).
-func (a *App) stashTokenRotation(mountID, accessToken, refreshToken string) {
+// mountID (probe merge), but only inside that mount's save
+// window and only when the refresh chain is related to the
+// credentials being saved: either it redeemed exactly those
+// credentials' refresh token (baseRefreshToken == window
+// base), or it redeemed the pair an earlier refresh in the
+// same window already stashed (chain). A refresh from the
+// still-live old provider — previous account, or the same
+// mount before the save — is refused here, so its pair can
+// never be merged over the new credentials. Empty refresh
+// token keeps the previously stashed one (some providers
+// only rotate the access token).
+func (a *App) stashTokenRotation(mountID, baseRefreshToken, accessToken, refreshToken string) {
 	if mountID == "" || (accessToken == "" && refreshToken == "") {
 		return
 	}
 	a.tokenRotationMu.Lock()
 	defer a.tokenRotationMu.Unlock()
+	win, ok := a.tokenSaveWindows[mountID]
+	if !ok {
+		return // runtime refresh: write-back only, never stash
+	}
 	if a.tokenRotations == nil {
 		a.tokenRotations = map[string]pendingTokenRotation{}
 	}
 	now := time.Now()
 	a.pruneTokenRotationsLocked(now)
-	cur := a.tokenRotations[mountID]
+	cur, has := a.tokenRotations[mountID]
+	baseKey := oldRefreshTokenKey(baseRefreshToken)
+	switch {
+	case baseKey == win.baseKey:
+		// Redeemed the very credentials being saved.
+		if !has {
+			cur = pendingTokenRotation{baseKey: win.baseKey}
+		}
+	case has && cur.refreshToken != "" && cur.refreshToken == strings.TrimSpace(baseRefreshToken):
+		// Chained: redeemed the pair stashed earlier in this
+		// window; keep the original base so merge still
+		// recognises the chain as belonging to these creds.
+	default:
+		return
+	}
 	if accessToken != "" {
 		cur.accessToken = accessToken
 	}
@@ -98,9 +205,11 @@ func (a *App) stashTokenRotation(mountID, accessToken, refreshToken string) {
 
 // takeTokenRotation takes (and clears) the stashed rotation
 // for mountID, for the Add/Update merge before persisting.
+// Expired entries are pruned first and never handed out.
 func (a *App) takeTokenRotation(mountID string) (pendingTokenRotation, bool) {
 	a.tokenRotationMu.Lock()
 	defer a.tokenRotationMu.Unlock()
+	a.pruneTokenRotationsLocked(time.Now())
 	p, ok := a.tokenRotations[mountID]
 	if ok {
 		delete(a.tokenRotations, mountID)
@@ -109,15 +218,17 @@ func (a *App) takeTokenRotation(mountID string) (pendingTokenRotation, bool) {
 }
 
 // rememberPendingRotation records that oldRefreshToken was
-// redeemed into the (accessToken, refreshToken) pair, so a
-// later save still carrying the old token can be upgraded.
-// No-op when nothing actually rotated.
-func (a *App) rememberPendingRotation(oldRefreshToken, accessToken, refreshToken string) {
+// redeemed into the (accessToken, refreshToken) pair by
+// provider's clientID app, so a later save still carrying
+// the old token under the same app can be upgraded. No-op
+// when nothing actually rotated.
+func (a *App) rememberPendingRotation(provider domain.ProviderKind, clientID, oldRefreshToken, accessToken, refreshToken string) {
 	oldRefreshToken = strings.TrimSpace(oldRefreshToken)
 	refreshToken = strings.TrimSpace(refreshToken)
 	if oldRefreshToken == "" || refreshToken == "" || oldRefreshToken == refreshToken {
 		return
 	}
+	clientID = a.effectiveOAuthClientID(provider, clientID)
 	a.tokenRotationMu.Lock()
 	defer a.tokenRotationMu.Unlock()
 	if a.pendingTokenByOldRT == nil {
@@ -125,32 +236,47 @@ func (a *App) rememberPendingRotation(oldRefreshToken, accessToken, refreshToken
 	}
 	now := time.Now()
 	a.pruneTokenRotationsLocked(now)
-	pair := pendingTokenRotation{accessToken: accessToken, refreshToken: refreshToken, at: now}
+	pair := pendingTokenRotation{
+		accessToken: accessToken, refreshToken: refreshToken, at: now,
+		provider: provider, clientID: clientID,
+	}
 	// Chain: entries that pointed at the token just redeemed
-	// (an earlier failed save's pair) now point at the newest.
+	// (an earlier failed save's pair) now point at the newest,
+	// keeping their own provider/client binding.
 	for k, p := range a.pendingTokenByOldRT {
-		if p.refreshToken == oldRefreshToken {
-			a.pendingTokenByOldRT[k] = pair
+		if p.refreshToken == oldRefreshToken && p.provider == provider && p.clientID == clientID {
+			p.accessToken = accessToken
+			p.refreshToken = refreshToken
+			p.at = now
+			a.pendingTokenByOldRT[k] = p
 		}
 	}
-	a.pendingTokenByOldRT[oldRefreshTokenKey(oldRefreshToken)] = pair
+	a.pendingTokenByOldRT[pendingRotationKey(provider, clientID, oldRefreshToken)] = pair
 }
 
 // applyPendingRotation upgrades an input still carrying a
-// refresh token that a previous failed save already redeemed
-// into the rotated pair. The entry is kept until a save
-// actually persists the pair (clearPendingRotation), so
-// repeated failures keep working.
+// refresh token that a previous failed save (or a runtime
+// refresh) already redeemed into the rotated pair — but
+// only when the input is for the same provider and the same
+// OAuth app that redeemed it. Under a different app the
+// rotated pair would not refresh, so the input is left
+// exactly as pasted and fails (or succeeds) on its own
+// merits. The entry is kept (TTL-bound): the same old token
+// may back a second mount whose save still needs it.
 func (a *App) applyPendingRotation(in *AddMountInput) {
 	rt := strings.TrimSpace(in.RefreshToken)
 	if rt == "" {
 		return
 	}
+	clientID := a.effectiveOAuthClientID(in.Provider, in.ClientID)
 	a.tokenRotationMu.Lock()
 	defer a.tokenRotationMu.Unlock()
 	a.pruneTokenRotationsLocked(time.Now())
-	p, ok := a.pendingTokenByOldRT[oldRefreshTokenKey(rt)]
+	p, ok := a.pendingTokenByOldRT[pendingRotationKey(in.Provider, clientID, rt)]
 	if !ok || p.refreshToken == "" || p.refreshToken == rt {
+		return
+	}
+	if p.provider != in.Provider || p.clientID != clientID {
 		return
 	}
 	if p.accessToken != "" {
@@ -159,41 +285,33 @@ func (a *App) applyPendingRotation(in *AddMountInput) {
 	in.RefreshToken = p.refreshToken
 }
 
-// clearPendingRotation drops pending entries once a save has
-// persisted refreshToken: the pair is in the encrypted blob
-// now, the in-memory copy has no job left.
-func (a *App) clearPendingRotation(refreshToken string) {
-	refreshToken = strings.TrimSpace(refreshToken)
-	if refreshToken == "" {
-		return
-	}
-	a.tokenRotationMu.Lock()
-	defer a.tokenRotationMu.Unlock()
-	delete(a.pendingTokenByOldRT, oldRefreshTokenKey(refreshToken))
-	for k, p := range a.pendingTokenByOldRT {
-		if p.refreshToken == refreshToken {
-			delete(a.pendingTokenByOldRT, k)
-		}
-	}
-}
-
 // rememberProbeRotation moves a failed save's probe rotation
 // into the pending-by-old-token stash: the frontend still
 // holds oldRefreshToken, so its next save attempt must be
 // upgraded to the rotated pair instead of redeeming a dead
-// token.
-func (a *App) rememberProbeRotation(mountID, oldRefreshToken string) {
+// token. Only a stash chained from oldRefreshToken itself
+// is remembered.
+func (a *App) rememberProbeRotation(mountID string, provider domain.ProviderKind, clientID, oldRefreshToken string) {
 	if p, ok := a.takeTokenRotation(mountID); ok {
-		a.rememberPendingRotation(oldRefreshToken, p.accessToken, p.refreshToken)
+		if p.baseKey != "" && p.baseKey != oldRefreshTokenKey(oldRefreshToken) {
+			return
+		}
+		a.rememberPendingRotation(provider, clientID, oldRefreshToken, p.accessToken, p.refreshToken)
 	}
 }
 
 // mergeTokenRotation applies a stashed probe rotation to the
 // credential blob about to be persisted. Only a refresh-token
-// rotation merges: an access-token-only refresh leaves the
-// blob as the save built it (the next use refreshes again),
-// which keeps the stored pair's meaning unchanged.
+// rotation chained from the blob's own refresh token merges:
+// a pair redeemed from some other chain (previous account,
+// an older generation) is refused, however fresh it is. An
+// access-token-only refresh leaves the blob as the save
+// built it (the next use refreshes again), which keeps the
+// stored pair's meaning unchanged.
 func mergeTokenRotation(creds *mountCredentials, p pendingTokenRotation) bool {
+	if p.baseKey != "" && p.baseKey != oldRefreshTokenKey(creds.RefreshToken) {
+		return false
+	}
 	// No rotation (provider kept the old refresh token and
 	// reported it back): leave the blob exactly as built.
 	if p.refreshToken == "" || p.refreshToken == creds.RefreshToken {

@@ -330,6 +330,11 @@ export function resolveSharePointDriveAfterFetch(
     // 非亲手选择的当前库 id（自动预选的），响应回来时的
     // 最新值，供 pickSharePointDrive 判断能不能保留。
     currentId: string
+    // 亲手选的库刚被清掉（或保存一致性失败回选库步）后
+    // 抑制自动选：重新获取/自动拉取都不许把原库（或上
+    // 一个库）静默选回，等用户亲手选。亲手选择与链接预
+    // 选不受抑制——那是用户明确的意思。
+    suppressAutoPick?: boolean
   },
 ): SharePointDriveFetchSelection {
   const selectableOpts = { reauth: opts.reauth, binding: opts.binding, bindingKnown: opts.bindingKnown }
@@ -352,11 +357,13 @@ export function resolveSharePointDriveAfterFetch(
     }
     return { action: 'preferred-unavailable', drive: null }
   }
+  if (opts.suppressAutoPick) return { action: 'none', drive: null }
   const pickedId = pickSharePointDrive(list, {
     reauth: opts.reauth,
     currentId: opts.currentId,
     binding: opts.binding,
     bindingKnown: opts.bindingKnown,
+    suppressAutoPick: opts.suppressAutoPick,
   })
   const picked = list.find((d) => d.id === pickedId) ?? null
   return picked ? { action: 'auto-pick', drive: picked } : { action: 'none', drive: null }

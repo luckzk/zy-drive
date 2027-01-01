@@ -18,10 +18,13 @@ const INTERNAL_PREFIXES =
 // 点号形态也要认：后端 ProviderError 是
 // 「storage: cloud189.Upload: …」（provider.Op），只认
 // 「词:」会剥掉 storage: 后留下 cloud189.Upload: 原样上屏。
-const INTERNAL_PREFIX_RE = new RegExp(`^(${INTERNAL_PREFIXES})(\\.[A-Za-z][A-Za-z0-9]*)?:\\s*`, 'i')
+// 天翼批量操作 Op 本身带点（cloud189.batch），拼出来是
+// 三段「storage: cloud189.cloud189.batch: …」，点号段要
+// 认任意多段，只认一段会剩「batch: …」上屏。
+const INTERNAL_PREFIX_RE = new RegExp(`^(${INTERNAL_PREFIXES})(\\.[A-Za-z][A-Za-z0-9]*)*:\\s*`, 'i')
 // 句中残留的内部前缀（「…失败：storage: non-retryable」
 // 这类尾巴剥掉后若还有，说明没剥净）。
-const INTERNAL_RESIDUE_RE = new RegExp(`(^|[:：]\\s*)(${INTERNAL_PREFIXES})(\\.[A-Za-z][A-Za-z0-9]*)?:\\s`, 'i')
+const INTERNAL_RESIDUE_RE = new RegExp(`(^|[:：]\\s*)(${INTERNAL_PREFIXES})(\\.[A-Za-z][A-Za-z0-9]*)*:\\s`, 'i')
 
 // stripInternalWrapping 剥掉前缀链与尾部黑话标记
 // （: storage: non-retryable / (non-retryable) / : retryable
@@ -31,8 +34,8 @@ function stripInternalWrapping(s: string): string {
   while (INTERNAL_PREFIX_RE.test(m)) m = m.replace(INTERNAL_PREFIX_RE, '')
   // 未知包名的点号形态（somepkg.Upload: …）同样是内部
   // 包装，整链剥掉；不动 URL（http://）与盘符。
-  while (/^[A-Za-z][A-Za-z0-9_-]*\.[A-Za-z][A-Za-z0-9]*:\s+(?!\/\/)/.test(m)) {
-    m = m.replace(/^[A-Za-z][A-Za-z0-9_-]*\.[A-Za-z][A-Za-z0-9]*:\s+/, '')
+  while (/^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z][A-Za-z0-9]*)+:\s+(?!\/\/)/.test(m)) {
+    m = m.replace(/^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z][A-Za-z0-9]*)+:\s+/, '')
     while (INTERNAL_PREFIX_RE.test(m)) m = m.replace(INTERNAL_PREFIX_RE, '')
   }
   let prev = ''
@@ -61,7 +64,7 @@ function hasRawMarkers(m: string): boolean {
     // 句首还留着没剥掉的英文词+冒号前缀（未知内部包名）：
     // 不透传。中文人话句首是汉字或「网盘名」，不受影响；
     // 「SharePoint 站点列表没拉到：…」冒号前有汉字，不命中。
-    /^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z][A-Za-z0-9]*)?\s*:/.test(m) ||
+    /^[A-Za-z][A-Za-z0-9_-]*(\.[A-Za-z][A-Za-z0-9]*)*\s*:/.test(m) ||
     /[A-Za-z]{3,}( [A-Za-z]{3,}){2,}/.test(m)
   )
 }

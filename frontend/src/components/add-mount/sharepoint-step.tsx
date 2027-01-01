@@ -371,7 +371,9 @@ export function SharePointDriveStep({
               bindingKnown &&
               binding?.driveId &&
               !boundMissing &&
-              `这个网盘现在绑定${sharePointBindingLabel(binding)}，已替你选好；不换库就直接下一步。`}
+              (selectedDrive?.id === binding.driveId
+                ? `这个网盘现在绑定${sharePointBindingLabel(binding)}，已替你选好；不换库就直接下一步。`
+                : `这个网盘现在绑定${sharePointBindingLabel(binding)}，原库标了「当前绑定」；没有替你默认选库，请点一个文档库明确选上它。`)}
             {reauth && bindingState === 'loading' && '正在读取这个网盘现在绑定的文档库，读到前不会替你默认选库。'}
           </div>
         </div>

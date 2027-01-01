@@ -694,6 +694,11 @@ export default function AddMountDialog({
   const [testMsg, setTestMsg] = useState<string | null>(null)
   const [testedKey, setTestedKey] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  // 保存 in-flight 守卫（ref，同步生效）：state 的 disabled
+  // 要等重渲染，双击的第二下可能在那之前就进来；后端串行
+  // 锁只排队不去重，无重复守卫的盘会建出两个。各保存入口
+  // 共用这一把，任一保存进行中其余入口直接返回。
+  const saveInFlightRef = useRef(false)
   // Step 3 (OAuth only)
   const [testing, setTesting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -1339,6 +1344,7 @@ export default function AddMountDialog({
   // 探通才落盘。保存失败意味着会话已耗掉, 留在第 2 步重新
   // 登录（第 2 步就是保存页）, 不要让用户对着一个死 loginID 点"重试"。
   const saveCloud189Mount = async () => {
+    if (saveInFlightRef.current) return
     if (reauthBlock) {
       setFormError(reauthBlock)
       return
@@ -1354,6 +1360,7 @@ export default function AddMountDialog({
     }
     setFormError(null)
     setError(null)
+    saveInFlightRef.current = true
     setTesting(true)
     try {
       const m = await saveMount(buildInput())
@@ -1375,15 +1382,18 @@ export default function AddMountDialog({
           : `${msg}（登录会话已失效，请重新扫码登录后再保存。）`
       )
     } finally {
+      saveInFlightRef.current = false
       setTesting(false)
     }
   }
 
   const testAndSave = async () => {
+    if (saveInFlightRef.current) return
     if (reauthBlock) {
       setError(reauthBlock)
       return
     }
+    saveInFlightRef.current = true
     setTesting(true)
     setError(null)
     try {
@@ -1396,6 +1406,7 @@ export default function AddMountDialog({
     } catch (e) {
       setError(friendlyError(e))
     } finally {
+      saveInFlightRef.current = false
       setTesting(false)
     }
   }
@@ -1566,6 +1577,10 @@ export default function AddMountDialog({
         explicitDrive: spDriveExplicitRef.current ? spDriveRef.current : null,
         preferred,
         currentId: spDriveRef.current?.id ?? '',
+        // 清选择后的抑制同样管重新获取/自动拉取：不把原
+        // 库静默选回（此前抑制只挡绑定 effect，fetch 路径
+        // 直接 auto-pick，与「已清掉，请重新选」打架）。
+        suppressAutoPick: spSuppressAutoPickRef.current,
       })
       switch (selection.action) {
         case 'keep-explicit':
@@ -1688,7 +1703,7 @@ export default function AddMountDialog({
   // 不通留在本步报错重试，不留坏盘。重新授权选的不是原
   // 库（或绑定未知）先弹窗确认换绑，确认才真保存。
   const saveSharePointMount = async (confirmedRebind = false) => {
-    if (spSaving) return
+    if (spSaving || saveInFlightRef.current) return
     if (reauthBlock) {
       setError(reauthBlock)
       return
@@ -1727,6 +1742,7 @@ export default function AddMountDialog({
       return
     }
     setError(null)
+    saveInFlightRef.current = true
     setSpSaving(true)
     try {
       const m = await saveMount(buildInput())
@@ -1737,6 +1753,7 @@ export default function AddMountDialog({
       setError(text)
       onToast?.(text, 'error')
     } finally {
+      saveInFlightRef.current = false
       setSpSaving(false)
     }
   }
@@ -1817,6 +1834,7 @@ export default function AddMountDialog({
   // 在设置页 → 网盘 → 重新测试）— saving is the user's choice,
   // the test is only information.
   const saveKeyMount = async (confirmedMove = false) => {
+    if (saveInFlightRef.current) return
     if (reauthBlock) {
       setFormError(reauthBlock)
       return
@@ -1843,6 +1861,7 @@ export default function AddMountDialog({
       }
     }
     setFormError(null)
+    saveInFlightRef.current = true
     setSaving(true)
     try {
       const fresh = testedKey !== null && testedKey === JSON.stringify(buildInput())
@@ -1855,6 +1874,7 @@ export default function AddMountDialog({
     } catch (e) {
       setFormError(friendlyError(e))
     } finally {
+      saveInFlightRef.current = false
       setSaving(false)
     }
   }
