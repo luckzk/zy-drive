@@ -262,9 +262,11 @@ export default function SyncJobsPage({
   // Agent 名解析（任务卡/墓碑/错误 Toast 共用）：指定台优先，
   // 没指定用默认台，都查不到才写「默认 Agent」，不露 id。
   const agentNameOf = (job: SyncJob) =>
-    agents.find((a) => a.id === (job.agentId ?? ''))?.name ??
-    agents.find((a) => a.default)?.name ??
-    '默认 Agent'
+    // 指定台被删：明说指定台没了，绝不回退默认台名指错机器
+    // （74 审计；后端报「指定的 Agent 找不到」时口径一致）。
+    job.agentId
+      ? (agents.find((a) => a.id === job.agentId)?.name ?? '指定的 Agent（已被删除）')
+      : (agents.find((a) => a.default)?.name ?? '默认 Agent')
   const runNow = async (job: SyncJob) => {
     if (runningId === job.id) return
     setRunningId(job.id)

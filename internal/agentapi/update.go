@@ -254,7 +254,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if n := s.runningCount(); n > 0 {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("有 %d 个同步任务正在运行，等它跑完再更新 Agent（更新不会打断同步）", n)})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("有 %d 个同步任务正在运行，等它跑完再更新 Agent", n)})
 		return
 	}
 	dir := updatesDir(configDir)
@@ -308,6 +308,13 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		cleanup(http.StatusBadRequest, fmt.Sprintf("二进制自报版本 %s，与声明的 %s 不一致，确认传对了文件", reported, declared))
 		return
 	}
+	// 切换前复查（74 审计）：入口查完到上传完成之间启动的
+	// 任务不能被切换打断——复查有任务就拒绝这次更新，新版
+	// 二进制不落盘、指针不动，仍运行旧版。
+	if n := s.runningCount(); n > 0 {
+		cleanup(http.StatusConflict, fmt.Sprintf("上传期间有 %d 个同步任务开始运行，这次更新已取消、仍在运行旧版；等任务跑完再更新 Agent", n))
+		return
+	}
 	finalName := "zy-drive-agent-" + declared
 	finalPath := filepath.Join(dir, finalName)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
@@ -359,6 +366,11 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	target := resolveUpdateFile(configDir, ptr.PreviousFile)
 	if _, err := os.Stat(target); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "上一版二进制文件不见了，无法回滚"})
+		return
+	}
+	// 回滚切换前同样复查（与更新同口径）。
+	if n := s.runningCount(); n > 0 {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("有 %d 个同步任务正在运行，这次回滚已取消、仍在运行当前版；等任务跑完再回滚 Agent", n)})
 		return
 	}
 	next := &updatePointer{

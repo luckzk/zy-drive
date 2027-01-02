@@ -3628,7 +3628,8 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 .crumbs-left .crumb-collapse { position: relative; flex: none; }
 .crumbs-left .crumb-ellipsis { flex: none; padding: 2px 7px; }
 .crumb-menu {
-  position: fixed; right: auto; z-index: 60;
+  /* 45 < 弹窗 50：菜单不盖弹窗（74 审计层级/Esc 顺序）。 */
+  position: fixed; right: auto; z-index: 45;
   min-width: 180px; max-width: 300px; transform-origin: top left;
   animation: menu-pop 260ms var(--ease) backwards;
 }

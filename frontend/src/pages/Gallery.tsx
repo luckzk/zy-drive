@@ -829,7 +829,12 @@ export default function GalleryPage({
       const failedNames = settled.flatMap((r, i) => (r.status === 'rejected' ? [sourceLabel(off[i])] : []))
       const failed = settled.find((r) => r.status === 'rejected')
       if (failed && failed.status === 'rejected') {
-        onToast(`开启来源失败：${failedNames.map((n) => `「${n}」`).join('、')}没开启（${friendlyError(failed.reason)}），其余来源已开启。`, 'error')
+        onToast(
+          failedNames.length >= off.length
+            ? `开启全部来源失败：${failedNames.map((n) => `「${n}」`).join('、')}一个都没开启（${friendlyError(failed.reason)}）。`
+            : `开启来源失败：${failedNames.map((n) => `「${n}」`).join('、')}没开启（${friendlyError(failed.reason)}），其余 ${off.length - failedNames.length} 个来源已开启。`,
+          'error',
+        )
       }
     } catch (e) {
       onToast(`开启全部来源时失败：${friendlyError(e)}`, 'error')

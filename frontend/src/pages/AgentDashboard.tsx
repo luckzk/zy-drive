@@ -251,9 +251,9 @@ export default function AgentDashboardPage({
 
   // 更新/回滚前置检查（批1）：先查这台 Agent 的运行中任务
   // ——有任务弹框列任务名并请先停任务/等跑完（Agent 端有
-  // 任务在跑时永远 409 拒绝、绝不打断同步，前端不给
+  // 任务在跑时 409 拒绝（入口+切换前双查），前端不给
   // 「仍要更新」的死路选项），查不到明说未知、仍可尝试
-  // （真有任务时 Agent 端会拒绝，不会打断），无任务才直发。
+  // （真有任务时 Agent 端入口+切换前双查会拒绝），无任务才直发。
   // 绝不在没查清时冒充无任务。
   const requestUpdate = async (kind: 'manual' | 'github' | 'rollback') => {
     if (!selectedId || updateBusy || updateChecking) return
@@ -891,7 +891,7 @@ export default function AgentDashboardPage({
             {pendingUpdate.runningNames === null ? (
               <p>
                 没能查到这台 Agent 现在有没有任务在跑（{pendingUpdate.unknownReason || '状态未知'}）。
-                建议先恢复连接确认后再更新；仍要尝试的话，如果实际有任务在跑，Agent 会拒绝这次{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}，不会打断同步。
+                建议先恢复连接确认后再更新；仍要尝试的话，Agent 会在开始和切换前各查一次，有任务在跑就拒绝这次{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}。
               </p>
             ) : (
               <>
@@ -902,7 +902,7 @@ export default function AgentDashboardPage({
                   ))}
                 </ul>
                 <p>
-                  为不打断同步，Agent 端有任务在跑时会拒绝{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}。
+                  Agent 端有任务在跑时会拒绝{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}（开始和切换前各查一次）。
                   请先在任务列表里停掉这些任务，或等它们跑完，再回来{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}。
                 </p>
               </>

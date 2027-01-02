@@ -229,13 +229,14 @@ const STUB = `(() => {
       if (method === 'DesktopService.SaveCustomOAuthApp') return null
       if (method === 'DesktopService.DeleteCustomOAuthApp') return null
       if (method === 'DesktopService.BeginOAuth') return { authUrl: 'https://www.dropbox.com/oauth2/authorize?client_id=x&response_type=code&redirect_uri=http://localhost:54321&state=stub-state', state: 'stub-state' }
-      if (method === 'DesktopService.PollOAuthCallback') return { status: 'done', code: 'stub-code-1' }
+      if (method === 'DesktopService.PollOAuthCallback') return window.__pollWaiting ? { status: 'waiting' } : { status: 'done', code: 'stub-code-1' }
       if (method === 'DesktopService.ExchangeOAuthCode') {
         // 真实的 Dropbox 会拒绝空 client_id（invalid_client）；
         // 桩也必须拒绝，否则向导的自动换取用错 Client ID 也测
         // 不出来（2026-11-26：轮询回调的过期闭包里 linkClientId
         // 还是 ''，手动换取读的是新 state，所以能成功）。
         window.__lastExchange = args
+        if (window.__delayExchange) await new Promise((r) => setTimeout(r, window.__delayExchange))
         if (!args[1]) throw new Error('stub: empty client_id — Dropbox rejects this')
         return { accessToken: 'stub-access', refreshToken: 'stub-refresh' }
       }
@@ -1239,6 +1240,54 @@ try {
     await page.waitForTimeout(400)
   }
 
+  // 1h. OAuth 放弃绕过 busy（74 审计）：等待授权时点取消弹
+  // 放弃确认，确认开着时授权回来开始换 Token（busy），点
+  // 「放弃这次授权」不得关窗丢单次 code；换完才能正常取消。
+  {
+
+    // 上一段取消可能留着草稿放弃确认，先确认放弃关掉向导。
+    await page.getByRole('button', { name: '放弃修改', exact: true }).click().catch(() => {})
+    await page.waitForTimeout(500)
+    await page.evaluate(() => { window.__pollWaiting = true; window.__delayExchange = 2500 })
+    // 入口走侧栏 + 菜单（两种模式都有，不依赖空态按钮）。
+    await page.getByRole('button', { name: '添加网盘或分组' }).click()
+    await page.waitForTimeout(300)
+    await page.getByRole('menuitem', { name: '新建网盘' }).click().catch(async () => {
+      await page.locator('.sidebar-menu button', { hasText: '新建网盘' }).first().click()
+    })
+    await page.waitForTimeout(400)
+    await page.locator('.provider-card', { hasText: 'Dropbox' }).first().click()
+    await page.waitForTimeout(300)
+    await page.getByRole('button', { name: '下一步', exact: true }).click()
+    await page.waitForTimeout(500)
+    console.log('oauth busy step2:', JSON.stringify((await page.locator('.dialog').textContent())?.slice(0, 300)))
+    await page.getByRole('button', { name: /打开浏览器授权|生成授权链接/ }).click()
+    await page.waitForTimeout(600)
+    await page.locator('.dialog-actions >> text=取消').click()
+    await page.waitForTimeout(400)
+    const abandonShown = await page.evaluate(() => !!document.querySelector('.dialog-discard-confirm'))
+    if (!abandonShown) failures.push('等待授权时取消应先弹放弃确认')
+    await page.evaluate(() => { window.__pollWaiting = false })
+    await page.waitForTimeout(2000)
+    await page.evaluate(() => document.querySelector('.dialog-discard-confirm .btn-danger')?.click())
+    await page.waitForTimeout(400)
+    const busyAbandon = await page.evaluate(() => ({
+      dialogOpen: !!document.querySelector('.dialog'),
+      confirmGone: !document.querySelector('.dialog-discard-confirm'),
+    }))
+    console.log('oauth busy abandon:', JSON.stringify(busyAbandon))
+    if (!busyAbandon.dialogOpen) failures.push('换 Token 中点放弃不应关窗（单次 code 会丢）')
+    await page.waitForTimeout(3200)
+    await page.evaluate(() => { window.__delayExchange = 0 })
+    // 确认框若还开着先点继续，再走正常取消+放弃。
+    await page.evaluate(() => document.querySelector('.dialog-discard-confirm .btn')?.click())
+    await page.waitForTimeout(300)
+    await page.locator('.dialog-actions >> text=取消').click()
+    await page.waitForTimeout(400)
+    await page.getByRole('button', { name: '放弃修改', exact: true }).click().catch(() => {})
+    await page.waitForTimeout(500)
+  }
+
   // 2. 侧栏 + 菜单（问题 3+4）：网盘标题右边只有一个 + 小按钮；
   // 点开是浮层菜单（新建网盘 / 新建分组），没有显眼的大按钮。
   const sidebarButtons = await page.evaluate(() => {
@@ -1489,6 +1538,20 @@ try {
     if (uploadDialog.found && !uploadDialog.hasMkdir) failures.push('上传目标框没有“新建文件夹”入口')
     await page.screenshot({ path: path.join(SHOTS, '02d-upload-target.png') })
     if (uploadDialog.found) {
+      // 74 二次拖入：目标框开着时再拖一批进来必须拒绝并明
+      // 说，第一批文件数/目标不变（旧版静默替换、目标停旧）。
+      await page.evaluate(() => window.__fireFileDrop(['/tmp/照片/second.jpg'], 700, 400))
+      await page.waitForTimeout(500)
+      const secondDrop = await page.evaluate(() => {
+        const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('上传到哪里'))
+        return {
+          text: d?.textContent?.slice(0, 300) ?? '',
+          toast: [...document.querySelectorAll('.toast')].map((t) => t.textContent?.trim()).join(' | '),
+        }
+      })
+      console.log('upload second drop:', JSON.stringify(secondDrop))
+      if (!secondDrop.text.includes('2 个文件')) failures.push(`二次拖入后目标框应仍是第一批 2 个文件，实测 ${JSON.stringify(secondDrop.text)}`)
+      if (!secondDrop.toast.includes('没有加入')) failures.push(`二次拖入应 Toast 明说没有加入，实测 ${JSON.stringify(secondDrop.toast)}`)
       await page.locator('.dialog-actions >> text=取消').click()
       await page.waitForTimeout(400)
     }
@@ -4108,6 +4171,28 @@ try {
       })
       if (crumbFocus2 !== 1) failures.push(`面包屑菜单 ArrowDown 后焦点应在第二项，实测 index=${crumbFocus2}`)
       await page.screenshot({ path: path.join(SHOTS, '04d-crumb-menu.png') })
+      // 74 菜单假落点：外部文件拖到菜单项上松开必须真预选
+      // 该层（菜单 portal 在 body 外，旧版提示上传却无事发生）。
+      const menuItemBox = await page.locator('.crumb-menu [role="menuitem"]').first().boundingBox()
+      if (menuItemBox) {
+        await page.evaluate(({ x, y }) => window.__fireFileDrop(['/tmp/菜单落点.jpg'], x, y),
+          { x: menuItemBox.x + menuItemBox.width / 2, y: menuItemBox.y + menuItemBox.height / 2 })
+        await page.waitForTimeout(600)
+        const menuDrop = await page.evaluate(() => {
+          const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('上传到哪里'))
+          return { found: !!d, crumbs: d?.querySelector('.crumbs')?.textContent?.trim() ?? '', menuGone: !document.querySelector('.crumb-menu') }
+        })
+        console.log('batch4 crumb menu drop:', JSON.stringify(menuDrop))
+        if (!menuDrop.found) failures.push('拖文件到面包屑菜单项后没有弹出上传目标框（假落点）')
+        if (menuDrop.found && !menuDrop.crumbs.includes('照片')) failures.push(`菜单项落点目标框应预选该层，实测面包屑 ${JSON.stringify(menuDrop.crumbs)}`)
+        if (!menuDrop.menuGone) failures.push('菜单项落点后菜单应关闭，不留在目标框上面')
+        if (menuDrop.found) {
+          await page.locator('.dialog-actions >> text=取消').click()
+          await page.waitForTimeout(400)
+        }
+        await page.locator('.crumb-ellipsis').click()
+        await page.waitForTimeout(400)
+      }
       await page.locator('.crumb-menu [role="menuitem"]').first().click()
       await page.waitForTimeout(450)
       const crumbAfter = await page.evaluate(() => ({

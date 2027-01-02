@@ -190,7 +190,10 @@ export default function Dialog({
         // 在同一轮冒泡里关掉自己），弹窗不连带关。
         // 只让行弹层菜单/下拉；双栏文件夹列表也是 role=listbox
         // 但常驻 DOM，不能让它吞掉 Esc（批4 草稿护实测暴露）。
-        if (root.querySelector('[role="menu"], .combo-list, .zy-select-menu')) return
+        // 菜单可能 portal 到 body（面包屑「…」菜单）：不在
+        // 弹窗 DOM 里也要先关菜单——它是最上层，Esc 顺序
+        // 不能反（74 审计：菜单 z 高于弹窗时 Esc 先关了弹窗）。
+        if (document.querySelector('[role="menu"], .combo-list, .zy-select-menu')) return
         e.preventDefault()
         e.stopPropagation()
         // 丢弃确认开着时 Esc 只关确认，回到编辑。
@@ -269,6 +272,14 @@ export default function Dialog({
                 type="button"
                 className="btn-danger"
                 onClick={() => {
+                  // 确认框开着时 busy 可能刚变 true（OAuth
+                  // 授权恰好回来开始换 Token）：执行放弃前
+                  // 复查，busy 就只关确认框回到等待，绝不
+                  // 关窗丢单次 code（74 审计）。
+                  if (stateRef.current.busy) {
+                    closeConfirm()
+                    return
+                  }
                   setConfirmDiscard(false)
                   confirmTriggerRef.current = null
                   onClose()

@@ -70,6 +70,9 @@ export default function GPGDecryptDialog({
   const [inspectingAt, setInspectingAt] = useState(0)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [destDir, setDestDir] = useState(defaultDestDir ?? '')
+  // 自动带出的默认保存文件夹不算草稿（74：远程解密没填任
+  // 何东西取消也误报 dirty，就是自动填充与空串比对的锅）。
+  const [initialDestDir, setInitialDestDir] = useState(defaultDestDir ?? '')
   const [passphrases, setPassphrases] = useState<Record<string, string>>({})
   const [remember, setRemember] = useState<Record<string, string>>({})
   const [symPass, setSymPass] = useState<Record<string, string>>({})
@@ -139,7 +142,10 @@ export default function GPGDecryptDialog({
     api
       .getSettings()
       .then((s) => {
-        if (alive && s?.downloadDir) setDestDir((cur) => cur || s.downloadDir)
+        if (alive && s?.downloadDir) {
+          setDestDir((cur) => cur || s.downloadDir)
+          setInitialDestDir((cur) => cur || s.downloadDir)
+        }
       })
       .catch(() => {})
     return () => {
@@ -427,7 +433,7 @@ export default function GPGDecryptDialog({
     Object.values(passphrases).some((v) => v !== '') ||
     Object.values(symPass).some((v) => v !== '') ||
     pasteText !== '' ||
-    destDir !== (defaultDestDir ?? '') ||
+    destDir !== initialDestDir ||
     Object.values(remember).some((v) => v !== '15') ||
     localDone.size > 0
   return createPortal(

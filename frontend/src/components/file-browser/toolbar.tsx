@@ -200,10 +200,22 @@ function CrumbTrail({
     className: crumbDnd?.dropKey === `crumb:${ref}` ? (crumbDnd.dropValid ? 'crumb-drop-target' : 'crumb-drop-invalid') : undefined,
     onDragOver: crumbDnd ? (e: React.DragEvent) => crumbDnd.onDragOverCrumb(ref, name, path, e) : undefined,
     onDragLeave: crumbDnd ? () => crumbDnd.onDragLeaveCrumb() : undefined,
-    onDrop: crumbDnd ? (e: React.DragEvent) => crumbDnd.onDropCrumb(ref, name, path, e) : undefined,
+    onDrop: crumbDnd
+      ? (e: React.DragEvent) => {
+          setOpen(false)
+          crumbDnd.onDropCrumb(ref, name, path, e)
+        }
+      : undefined,
   })
   const [open, setOpen] = useState(false)
   const menuKb = useMenuKeyboard(open, () => setOpen(false))
+  // 外部文件原生 drop 落在菜单项上（FileBrowser 按坐标接受
+  // 并预选该层）：菜单随即关闭，不留在上传目标框上面。
+  useEffect(() => {
+    const close = () => setOpen(false)
+    window.addEventListener('zy-crumb-menu-close', close)
+    return () => window.removeEventListener('zy-crumb-menu-close', close)
+  }, [])
   const wrapRef = useRef<HTMLSpanElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   // 菜单 portal 到 body + fixed 定位（量「…」按钮 rect、clamp

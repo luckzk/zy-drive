@@ -1927,6 +1927,11 @@ export default function AddMountDialog({
 
   const genAuthLink = async (id: string, secret: string) => {
     if (!provider || !isOAuthProvider(provider)) return
+    if (oauthBusy) return
+    // 前段 await（读已保存应用/保存我的应用）也纳入 busy：
+    // 这期间关掉向导，后面仍会 beginOAuth 并弹出浏览器授
+    // 权页，人已不在向导里（74 审计）。
+    setOauthBusy(true)
     // Empty fields mean "use the saved own app" (re-auth: the
     // user should not have to retype the Client ID / Secret they
     // already saved as “我的应用”). Typed values always win.
@@ -1955,6 +1960,7 @@ export default function AddMountDialog({
       effectiveSecret = savedApp.clientSecret ?? ''
     }
     if (!effectiveId) {
+      setOauthBusy(false)
       setOauthMsg({ text: '请先填 Client ID（或先保存为“我的应用”，之后不填也能直接生成）。', tone: 'error' })
       return
     }
@@ -2239,7 +2245,10 @@ export default function AddMountDialog({
   // ——这时关掉，单次授权码已被用掉、Token 又没落盘，只能
   // 重新授权。等浏览器授权（waiting）不在此列：那是外部
   // 流程，允许放弃，但先确认并说清后果（见 dirtyMessage）。
-  const wizardBusy = saving || spSaving || testing || oauthBusy || pwBusy
+  // qrBusy（天翼取码/扫码确认中）与 authTest testing（尤其
+  // SharePoint 只粘 RT 的测试连接：兑换会轮换 RT，放弃关窗
+  // 就丢新 RT）同样不可关（74 审计补齐）。
+  const wizardBusy = saving || spSaving || testing || oauthBusy || pwBusy || qrBusy || authTest === 'testing'
   const wizardDirtyMessage = waiting
     ? '浏览器里的授权还没完成。现在关掉，这次授权就会取消，浏览器里就算点完同意也不会回来；下次要重新点授权。'
     : reauthMount

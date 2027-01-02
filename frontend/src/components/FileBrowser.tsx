@@ -1898,6 +1898,13 @@ export default function FileBrowser({
   // 批4：外部文件拖到文件夹行/面包屑段上时，目标选择框预选
   // 那个文件夹（仍要用户确认才上传，不直接传）。
   const [pendingUploadTarget, setPendingUploadTarget] = useState<{ ref: string; crumbs: Crumb[] } | null>(null)
+  // 原生 drop 回调是长驻闭包，读 ref 里的最新待确认批次与
+  // Toast（74：目标框开着时二次拖入要拒绝，不能静默替换
+  // 第一批——文件数变新、目标停旧，确认就传错文件夹）。
+  const pendingPathsRef = useRef<string[] | null>(null)
+  pendingPathsRef.current = pendingPaths
+  const onToastRef = useRef(onToast)
+  onToastRef.current = onToast
 
   // 切盘/切文件夹时遮罩无条件清：拖拽中途导航后计数无从平衡。
   useEffect(() => {
@@ -2107,10 +2114,29 @@ export default function FileBrowser({
         // 原生 drop 即清遮罩：DOM drop 在桌面窗口可能不触发，
         // 不清计数遮罩会一直盖住列表（2026-12-29 真机）。
         dragEvent('nativeDrop')
+        if (paths.length === 0) return
+        // 弹窗守卫（74 审计）：上传目标框开着时二次拖入拒绝
+        // 并明说，绝不静默替换第一批（文件数与目标必须同批
+        // 一致）；删除确认/预览等其他弹窗开着时也不叠上传框。
+        if (pendingPathsRef.current) {
+          onToastRef.current?.(
+            `已有一批 ${pendingPathsRef.current.length} 个文件等着选上传目标，先确认或取消那一批，再拖新的进来。刚拖的 ${paths.length} 个没有加入。`,
+            'error',
+          )
+          return
+        }
+        if (document.querySelector('.dialog-backdrop, .preview-overlay')) {
+          onToastRef.current?.('有弹窗/预览开着，先关掉它再拖文件上传。刚拖的这一批没有加入。', 'error')
+          return
+        }
         const zone = zoneRef.current
         const el = document.elementFromPoint(x, y)
-        if (!zone || !el || !zone.contains(el)) return
-        if (paths.length === 0) return
+        // 面包屑「…」菜单 portal 到 body、不在 zone 内，但菜
+        // 单项是真落点（提示「松开上传到 X」必须兑现，74
+        // 审计假落点）：落在菜单项上同样接受并预选该层。
+        const inCrumbMenu = !!el?.closest('.crumb-menu')
+        if (!zone || !el || (!zone.contains(el) && !inCrumbMenu)) return
+        if (inCrumbMenu) window.dispatchEvent(new CustomEvent('zy-crumb-menu-close'))
         // 批4：落点在文件夹行/卡片或面包屑段上 → 预选该文件夹
         // 为上传目标（选择框里仍可改、确认后才传）。
         const dropEl = el.closest<HTMLElement>('[data-drop-ref]')
@@ -2271,12 +2297,16 @@ export default function FileBrowser({
         // 内部拖拽移动不触发上传遮罩（批4）。
         if (e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
         e.preventDefault()
+        // 弹窗/预览开着时不显上传遮罩（74：落下会被拒绝，
+        // 不能先给「松开上传」的假提示）。
+        if (document.querySelector('.dialog-backdrop, .preview-overlay')) return
         dragEvent('enter')
       }}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
         e.preventDefault()
-        e.dataTransfer.dropEffect = isDesktopShell() ? 'copy' : 'none'
+        const modalOpen = !!document.querySelector('.dialog-backdrop, .preview-overlay')
+        e.dataTransfer.dropEffect = !modalOpen && isDesktopShell() ? 'copy' : 'none'
       }}
       onDragLeave={(e) => {
         if (e.dataTransfer.types.includes(ZY_DRAG_TYPE)) return
