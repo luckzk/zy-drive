@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { createPortal } from 'react-dom'
 import { isDesktopShell } from '../../rpc'
 import type { Cloud189Family, Mount, Node } from '../../rpc'
 import { api, friendlyError } from '../../api/client'
@@ -110,7 +111,7 @@ export function Cloud189SpaceSwitcher({
       onMountsChanged?.()
       onSwitchMount?.(created)
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${source.displayName}」添加家庭云「${fam.name}」失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -204,13 +205,43 @@ function CrumbTrail({
   const [open, setOpen] = useState(false)
   const menuKb = useMenuKeyboard(open, () => setOpen(false))
   const wrapRef = useRef<HTMLSpanElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  // 菜单 portal 到 body + fixed 定位（量「…」按钮 rect、clamp
+  // 到视口）：菜单若留在 .crumbs-left 里，会被它的 overflow:
+  // hidden 按 36px 工具栏高裁掉——71 引入时菜单不可见不可点、
+  // 键盘焦点却进了被裁的菜单项。portal 后完整可见，焦点与
+  // 可见一致；滚动/缩放时跟随触发按钮重测。
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null)
+  useLayoutEffect(() => {
+    if (!open) return
+    const measure = () => {
+      const el = triggerRef.current
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      const top = r.bottom + 6
+      setMenuPos({
+        left: Math.max(8, Math.min(r.left, window.innerWidth - 308)),
+        top,
+        maxHeight: Math.max(120, window.innerHeight - top - 8),
+      })
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    document.addEventListener('scroll', measure, true)
+    return () => {
+      window.removeEventListener('resize', measure)
+      document.removeEventListener('scroll', measure, true)
+    }
+  }, [open])
   useEffect(() => {
     if (!open) return
     const onPointer = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as HTMLElement)) setOpen(false)
+      const t = e.target as HTMLElement
+      if (!wrapRef.current?.contains(t) && !menuKb.ref.current?.contains(t)) setOpen(false)
     }
     document.addEventListener('mousedown', onPointer)
     return () => document.removeEventListener('mousedown', onPointer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
   const collapsed = crumbs.length > 3
   const hidden = collapsed ? crumbs.slice(0, crumbs.length - 2) : []
@@ -231,6 +262,7 @@ function CrumbTrail({
         <span className="crumb-item crumb-collapse" ref={wrapRef}>
           <span className="crumb-sep">/</span>
           <button
+            ref={triggerRef}
             type="button"
             className="crumb-ellipsis"
             aria-haspopup="menu"
@@ -241,8 +273,14 @@ function CrumbTrail({
           >
             …
           </button>
-          {open && (
-            <div className="sidebar-menu crumb-menu" role="menu" ref={menuKb.ref} onKeyDown={menuKb.onKeyDown}>
+          {open && menuPos && createPortal(
+            <div
+              className="sidebar-menu crumb-menu"
+              role="menu"
+              ref={menuKb.ref}
+              onKeyDown={menuKb.onKeyDown}
+              style={{ left: menuPos.left, top: menuPos.top, maxHeight: menuPos.maxHeight }}
+            >
               {hidden.map((c, i) => (
                 <button
                   key={`${c.ref}-${i}`}
@@ -258,7 +296,8 @@ function CrumbTrail({
                   {c.name}
                 </button>
               ))}
-            </div>
+            </div>,
+            document.body,
           )}
         </span>
       )}

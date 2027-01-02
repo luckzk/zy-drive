@@ -249,6 +249,11 @@ export default function GalleryPage({
     (sourceId: string) => (sources ?? []).find((s) => s.id === sourceId),
     [sources],
   )
+  // 错误 Toast 带当前筛选来源名（全部来源时明说全部），切走画廊页也能分辨。
+  const filterLabel = useCallback(() => {
+    const src = filterRef.current ? sourceOf(filterRef.current) : undefined
+    return src ? `「${sourceLabel(src)}」` : '全部来源'
+  }, [sourceOf])
 
   const loadSources = useCallback(async () => {
     const seq = ++sourcesSeqRef.current
@@ -476,7 +481,7 @@ export default function GalleryPage({
         }
         return itemsRef.current
       } catch (e) {
-        onToast(`加载更多失败：${friendlyError(e)}`, 'error')
+        onToast(`${filterLabel()}加载更多失败：${friendlyError(e)}`, 'error')
         return null
       } finally {
         loadMoreRef.current = null
@@ -485,7 +490,7 @@ export default function GalleryPage({
     })()
     loadMoreRef.current = run
     return run
-  }, [loadItems, onToast, refreshCore])
+  }, [loadItems, onToast, refreshCore, filterLabel])
 
   const reload = useCallback(async () => {
     const forFilter = filterRef.current
@@ -501,12 +506,12 @@ export default function GalleryPage({
       // A failed refresh must not blank a stream the user is
       // looking at; only a first load shows the error state.
       if (itemsRef.current.length === 0) setError(friendlyError(e))
-      else onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
+      else onToast(`${filterLabel()}画廊刷新失败：${friendlyError(e)}`, 'error')
     } finally {
       setLoading(false)
       if (filterRef.current === forFilter) setStreamSwitching(false)
     }
-  }, [loadItems, loadSources, onToast])
+  }, [loadItems, loadSources, onToast, filterLabel])
 
   useEffect(() => {
     setLoading(true)
@@ -656,7 +661,7 @@ export default function GalleryPage({
       try {
         await api.playerPlay(it.mountId, it.ref, parentRefOf(it.ref), false)
       } catch (e) {
-        onToast(friendlyError(e), 'error')
+        onToast(`「${mountOf(it.mountId)?.displayName ?? '这个网盘'}」的「${it.name}」播放失败：${friendlyError(e)}`, 'error')
       }
     },
     // openExternal is stable enough via refs; see below.
@@ -731,7 +736,7 @@ export default function GalleryPage({
     if (pendingSourceEnabled.current.size === 0) {
       void loadSources().catch(() => {})
       await refreshItemsInPlace(filterRef.current, showVideosRef.current ?? true).catch((e) => {
-        onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
+        onToast(`「${sourceLabel(source)}」开关已保存，但画廊刷新失败：${friendlyError(e)}`, 'error')
       })
     }
   }
@@ -783,7 +788,7 @@ export default function GalleryPage({
     }
     setShowVideosPending(false)
     await refreshItemsInPlace(filterRef.current, next).catch((e) => {
-      onToast(`画廊刷新失败：${friendlyError(e)}`, 'error')
+      onToast(`${filterLabel()}画廊刷新失败：${friendlyError(e)}`, 'error')
     })
     setStreamSwitching(false)
   }
@@ -808,7 +813,7 @@ export default function GalleryPage({
       onToast('已开始重新扫描全部来源，进度见右上角。')
       await loadSources()
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`全部来源重新扫描没能开始：${friendlyError(e)}`, 'error')
     } finally {
       setRescanAllBusy(false)
     }
@@ -821,8 +826,11 @@ export default function GalleryPage({
     setSources((prev) => (prev ?? []).map((r) => ({ ...r, enabled: true })))
     try {
       const settled = await mapLimit(off, 4, (src) => api.setGallerySourceEnabled(src.id, true))
+      const failedNames = settled.flatMap((r, i) => (r.status === 'rejected' ? [sourceLabel(off[i])] : []))
       const failed = settled.find((r) => r.status === 'rejected')
-      if (failed && failed.status === 'rejected') throw failed.reason
+      if (failed && failed.status === 'rejected') {
+        onToast(`开启来源失败：${failedNames.map((n) => `「${n}」`).join('、')}没开启（${friendlyError(failed.reason)}），其余来源已开启。`, 'error')
+      }
     } catch (e) {
       onToast(`开启全部来源时失败：${friendlyError(e)}`, 'error')
     } finally {
@@ -979,7 +987,7 @@ export default function GalleryPage({
         )
       }
     } catch (e) {
-      onToast(`下载没能开始：${friendlyError(e)}`, 'error')
+      onToast(`下载没能开始（${[...new Set(targets.map((t) => mountOf(t.mountId)?.displayName ?? '这个网盘'))].map((n) => `「${n}」`).join('、')}）：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -1059,7 +1067,7 @@ export default function GalleryPage({
       setRenameTarget(null)
       rescanAffected([renameTarget])
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${mountOf(renameTarget.mountId)?.displayName ?? '这个网盘'}」的「${renameTarget.name}」重命名失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -1175,7 +1183,7 @@ export default function GalleryPage({
         onToast('已收藏')
       }
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`「${mountOf(it.mountId)?.displayName ?? '这个网盘'}」的「${it.name}」${favorite ? '取消收藏' : '收藏'}失败：${friendlyError(e)}`, 'error')
     }
   }
 
@@ -1711,7 +1719,7 @@ export default function GalleryPage({
               // Stay open with the picks intact (e.g. an
               // overlap the backend caught): fixing the pick
               // beats re-picking from scratch.
-              onToast(friendlyError(e), 'error')
+              onToast(`添加画廊来源失败（${[...new Set(inputs.map((x) => mountOf(x.mountId)?.displayName ?? '这个网盘'))].map((n) => `「${n}」`).join('、')}）：${friendlyError(e)}`, 'error')
               return false
             }
             setAddOpen(false)
@@ -2317,16 +2325,19 @@ function AddSourceDialog({
     : null
 
   return (
-    <Dialog onClose={onCancel}>
+    <Dialog
+      busy={submitting}
+      dirty={picked.size > 0}
+      dirtyMessage={`已勾选 ${picked.size} 个来源，还没添加。关掉就会清掉这些勾选，要重新选。`}
+      onClose={onCancel}
+    >
+      {(guardedClose) => (
       <div
         className="dialog dialog-flex gallery-add-dialog"
         role="dialog"
         aria-modal="true"
         aria-label="添加画廊来源"
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') onCancel()
-        }}
       >
         <div className="gallery-add-head">
           <div>
@@ -2335,7 +2346,7 @@ function AddSourceDialog({
               勾选整个网盘，或展开选具体文件夹。每个盘标注了缩略图方式：没有原生接口的盘，缩略图在本机生成并缓存。保险库不进画廊。
             </p>
           </div>
-          <button className="gallery-add-close" aria-label="关闭" onClick={onCancel}>
+          <button className="gallery-add-close" aria-label="关闭" disabled={submitting} onClick={guardedClose}>
             <IconClose size={16} />
           </button>
         </div>
@@ -2439,7 +2450,7 @@ function AddSourceDialog({
               : `已选 ${picked.size} 个来源${pickedTotal !== null ? ` · 约 ${pickedTotal.toLocaleString()} 张` : ''}`}
           </span>
           <span style={{ flex: 1 }} />
-          <button className="gallery-ghost-btn" onClick={onCancel}>
+          <button className="gallery-ghost-btn" disabled={submitting} onClick={guardedClose}>
             取消
           </button>
           <button
@@ -2454,6 +2465,7 @@ function AddSourceDialog({
           </button>
         </div>
       </div>
+      )}
     </Dialog>
   )
 }

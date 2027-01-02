@@ -493,11 +493,11 @@ export default function App() {
       await api.playerStop()
     } catch (e) {
       playerStopExpectedRef.current = false
-      pushToast(friendlyError(e), 'error')
+      pushToast(`停止播放${playerState?.name ? `「${playerState.name}」` : ''}失败：${friendlyError(e)}`, 'error')
       return
     }
     void pollPlayerState()
-  }, [pushToast, pollPlayerState])
+  }, [pushToast, pollPlayerState, playerState])
 
   // 退出确认：有同步任务/传输在跑时先问一句。触发源是壳的
   // 退出拦截（壳事件 "zydrive:exit-request"，见

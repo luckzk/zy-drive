@@ -191,9 +191,9 @@ export default function NowPlayingPage({
 
   const fail = useCallback(
     (e: unknown) => {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${title}」播放控制失败：${friendlyError(e)}`, 'error')
     },
-    [onToast],
+    [onToast, title],
   )
 
   // Esc closes the page (the 收起 button is the visible way);

@@ -366,7 +366,14 @@ export default function GPGSettingsSection({
 
       {pasteOpen &&
         createPortal(
-        <Dialog closing={pasteClosing} busy={importBusy} onClose={requestPasteClose}>
+        <Dialog
+          closing={pasteClosing}
+          busy={importBusy}
+          dirty={pasteText !== ''}
+          dirtyMessage="私钥还没导入，已粘贴的私钥文本关掉就会清掉，要重新粘贴。"
+          onClose={requestPasteClose}
+        >
+          {(guardedClose) => (
           <div className={`dialog${pasteClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
             <h1>粘贴导入私钥</h1>
             <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -388,7 +395,7 @@ export default function GPGSettingsSection({
             </div>
             {pasteError && <div className="error-box">{pasteError}</div>}
             <div className="dialog-actions">
-              <button className="btn" disabled={importBusy} onClick={requestPasteClose}>
+              <button className="btn" disabled={importBusy} onClick={guardedClose}>
                 取消
               </button>
               <button className="btn-primary" disabled={importBusy} onClick={() => void importFromText()}>
@@ -396,6 +403,7 @@ export default function GPGSettingsSection({
               </button>
             </div>
           </div>
+          )}
         </Dialog>
         , document.body)}
 

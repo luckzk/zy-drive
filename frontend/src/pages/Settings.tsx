@@ -567,7 +567,7 @@ export default function SettingsPage({
         ? '常驻后台已开启：退出 ZyDrive 后 Finder 挂载照常可用。'
         : '常驻后台已关闭：挂载后台回到 ZyDrive 本体，退出应用后 Finder 里文件暂时打不开。')
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`常驻后台${next ? '开启' : '关闭'}失败：${friendlyError(e)}`, 'error')
       await loadFPStatus()
     } finally {
       setFpHelperToggling(false)
@@ -621,6 +621,9 @@ export default function SettingsPage({
     }
   }
   const fpAction = async (mountId: string, action: 'reveal' | 'deleteCopies' | 'reset' | 'clearCache' | 'openLogs') => {
+    // 错误 Toast 带盘名+动作：切走设置页也能分辨是哪块盘。
+    const entryName = fpStatus?.find((x) => x.mountId === mountId)?.displayName
+    const actionLabel = { reveal: '在 Finder 中显示', deleteCopies: '删除本地副本', reset: '重置 Finder 挂载数据', clearCache: '清除目录缓存', openLogs: '打开日志文件夹' }[action]
     try {
       if (action === 'openLogs') await api.openLogFolder()
       if (action === 'reveal') await api.revealFPDomainInFinder(mountId)
@@ -638,7 +641,7 @@ export default function SettingsPage({
       }
       await loadFPStatus()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`${entryName ? `「${entryName}」` : ''}${actionLabel}失败：${friendlyError(e)}`, 'error')
       // Re-verify against disk so a stale button (e.g.
       // 删本地副本 after the copy is already gone) hides
       // instead of erroring again on the next click.
@@ -824,7 +827,7 @@ export default function SettingsPage({
         }
         // 保存失败走 error Toast（v0.54.0，不自动消失）；不再
         // 弹“已保存”，也不留页顶 error-box（用户可能在别的 Tab）。
-        onToast?.(`保存失败：${friendlyError(e)}`, 'error')
+        onToast?.(`设置保存失败，刚才的修改没有存上：${friendlyError(e)}`, 'error')
         return false
       } finally {
         savingCountRef.current -= 1

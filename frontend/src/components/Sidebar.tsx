@@ -151,17 +151,22 @@ function MountFPIcon({ mount, fp, staleNote }: { mount: Mount; fp?: FPDomainStat
   )
 }
 
+// totalNote 字段随容量口径批进 rpc.ts 类型；在此之前本地
+// 交叉类型先行，后端给了就显、没给 undefined 不影响。
+type QuotaWithNote = MountQuota & { totalNote?: string }
+
 // quotaTitle — 第二行容量截断时的悬停全文（QuotaBar 不改，
 // 视觉与截断走 tokens.css；这里只给包裹层 title）。
-function quotaTitle(q: MountQuota | undefined): string | undefined {
+function quotaTitle(q: QuotaWithNote | undefined): string | undefined {
   if (!q) return undefined
   if (q.error) return `容量暂不可用：${q.error}`
   if (q.unlimited) return '不限量'
+  const note = q.totalNote ? ` · ${q.totalNote}` : ''
   if (q.total > 0)
     return q.orgUsed && q.orgUsed > 0
-      ? `已用 ${formatQuotaSize(q.used)} · 组织 ${formatQuotaSize(q.orgUsed)} / ${formatQuotaSize(q.total)}`
-      : `已用 ${formatQuotaSize(q.used)} / ${formatQuotaSize(q.total)}${q.isLocalDisk ? '（本机磁盘）' : ''}`
-  return `已用 ${formatQuotaSize(q.used)}`
+      ? `已用 ${formatQuotaSize(q.used)} · 组织 ${formatQuotaSize(q.orgUsed)} / ${formatQuotaSize(q.total)}${note}`
+      : `已用 ${formatQuotaSize(q.used)} / ${formatQuotaSize(q.total)}${q.isLocalDisk ? '（本机磁盘）' : ''}${note}`
+  return `已用 ${formatQuotaSize(q.used)}${note}`
 }
 
 // MountQuotaCell — 侧栏第二行容量格（批3 优先级排版）：
@@ -173,7 +178,7 @@ function quotaTitle(q: MountQuota | undefined): string | undefined {
 // 让位（数字不假，悬停 title 全文）；查不到只显「—」原因
 // 进悬停。QuotaBar.tsx 不编辑，缩写在此自渲染，细条同口径
 // （沉行底、>90% 红）。设置 → 网盘仍显全文。
-function MountQuotaCell({ quota, pctOnly = false }: { quota: MountQuota | undefined; pctOnly?: boolean }) {
+function MountQuotaCell({ quota, pctOnly = false }: { quota: QuotaWithNote | undefined; pctOnly?: boolean }) {
   if (!quota) return <span className="quota-placeholder" aria-hidden />
   if (quota.error) {
     const reason = `容量暂不可用：${quota.error}`
@@ -204,7 +209,10 @@ function MountQuotaCell({ quota, pctOnly = false }: { quota: MountQuota | undefi
       </span>
     )
   }
-  if (quota.total <= 0) {
+  // totalNote 存在时 total 是站点上限/组织池口径（SharePoint
+  // 25T 天花板），不装真配额：只显已用、不显 /25T、不画
+  // 占比条，说明进 title，设置→网盘 QuotaBar 有全文行。
+  if (quota.total <= 0 || quota.totalNote) {
     return (
       <span className="mount-quota" title={title}>
         <span className="quota-abbr">已用 {formatQuotaAbbrev(quota.used)}</span>
@@ -2089,7 +2097,7 @@ function GalleryCacheCard({
       onToast?.('画廊缩略图缓存已清理，打开画廊时会重新生成。')
       setConfirming(false)
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`画廊缩略图缓存清理失败：${friendlyError(e)}`, 'error')
     } finally {
       setClearing(false)
     }

@@ -28,30 +28,41 @@ import Dialog from './Dialog'
 type ToastFn = (message: string, tone?: 'ok' | 'error') => void
 
 // VaultShell — portal + .dialog-backdrop/.dialog 的统一外壳
-// （与 GPGDecryptDialog 同款结构）。closing / requestClose 由
-// 调用方用 useClosing 管，busy 时点背景不关。
+// （与 GPGDecryptDialog 同款结构）。closing / 真关闭由调用方
+// 用 useClosing 管；busy/dirty 透传给 Dialog 壳走草稿护，
+// children 写成函数可拿到受控关闭（取消按钮与 Esc/背景同
+// 一道护）。恢复码展示步把 busy 置真：没确认保存前 Esc/
+// 背景/取消都关不掉，恢复码只显示一次。
 function VaultShell({
   title,
   closing,
-  onBackdrop,
+  busy,
+  dirty,
+  dirtyMessage,
+  onClose,
   children,
 }: {
   title: string
   closing: boolean
-  onBackdrop: () => void
-  children: ReactNode
+  busy?: boolean
+  dirty?: boolean
+  dirtyMessage?: string
+  onClose: () => void
+  children: ReactNode | ((guardedClose: () => void) => ReactNode)
 }) {
   return createPortal(
-    <Dialog closing={closing} onClose={onBackdrop}>
-      <div
-        className={`dialog${closing ? ' closing' : ''}`}
-        role="dialog"
-        aria-label={title}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h1>{title}</h1>
-        {children}
-      </div>
+    <Dialog closing={closing} busy={busy} dirty={dirty} dirtyMessage={dirtyMessage} onClose={onClose}>
+      {(guardedClose) => (
+        <div
+          className={`dialog${closing ? ' closing' : ''}`}
+          role="dialog"
+          aria-label={title}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <h1>{title}</h1>
+          {typeof children === 'function' ? children(guardedClose) : children}
+        </div>
+      )}
     </Dialog>,
     document.body,
   )
@@ -226,12 +237,22 @@ export function CreateVaultWizard({
     <VaultShell
       title="新建保险库"
       closing={closing}
-      onBackdrop={() => {
-        // 第③步恢复码还没确认保存时不让点背景关掉——关了就
-        // 再也看不到这份恢复码。
-        if (!busy && step !== 3) requestClose()
-      }}
+      // 第③步恢复码还没确认保存时关不掉（busy 语义）——关了
+      // 就再也看不到这份恢复码；第①②步已填位置/口令走草稿护。
+      busy={busy || step === 3}
+      dirty={
+        step !== 3 &&
+        (mountId !== (mounts[0]?.id ?? '') ||
+          parentPath !== '' ||
+          folderName !== '' ||
+          passphrase !== '' ||
+          confirm !== '')
+      }
+      dirtyMessage="保险库还没创建，已填的位置/口令关掉就会丢掉，要重新填。"
+      onClose={requestClose}
     >
+      {(guardedClose) => (
+      <>
       <p className="muted" style={{ margin: '0 0 12px', fontSize: 13 }}>
         第 {step} 步 / 共 3 步
         {step === 1 ? '：选位置' : step === 2 ? '：设口令' : '：保存恢复码'}
@@ -285,7 +306,6 @@ export function CreateVaultWizard({
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') goStep2()
-                    if (e.key === 'Escape') requestClose()
                   }}
                 />
               </div>
@@ -296,7 +316,7 @@ export function CreateVaultWizard({
           )}
           {error && <div className="error-box">{error}</div>}
           <div className="dialog-actions">
-            <button className="btn" onClick={requestClose}>
+            <button className="btn" onClick={guardedClose}>
               取消
             </button>
             <button className="btn-primary" disabled={mounts.length === 0} onClick={goStep2}>
@@ -343,7 +363,6 @@ export function CreateVaultWizard({
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !busy) void create()
-                if (e.key === 'Escape' && !busy) requestClose()
               }}
             />
             {confirm.length > 0 && passphrase !== confirm && (
@@ -362,7 +381,7 @@ export function CreateVaultWizard({
             <button className="btn" disabled={busy} onClick={() => setStep(1)}>
               上一步
             </button>
-            <button className="btn" disabled={busy} onClick={requestClose}>
+            <button className="btn" disabled={busy} onClick={guardedClose}>
               取消
             </button>
             <button className="btn-primary" disabled={busy} onClick={() => void create()}>
@@ -384,6 +403,8 @@ export function CreateVaultWizard({
             </button>
           </div>
         </>
+      )}
+      </>
       )}
     </VaultShell>
   )
@@ -431,10 +452,13 @@ export function UnlockVaultDialog({
     <VaultShell
       title={`解锁保险库“${vault.name}”`}
       closing={closing}
-      onBackdrop={() => {
-        if (!busy) requestClose()
-      }}
+      busy={busy}
+      dirty={passphrase !== '' || recoveryCode !== ''}
+      dirtyMessage="还没解锁，已输入的口令/恢复码关掉就会清掉，要重新输入。"
+      onClose={requestClose}
     >
+      {(guardedClose) => (
+      <>
       <p className="muted" style={{ margin: '0 0 12px' }}>
         <IconLock size={14} /> {vault.mountName} / {vault.path}
       </p>
@@ -468,7 +492,6 @@ export function UnlockVaultDialog({
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !busy) void submit()
-              if (e.key === 'Escape' && !busy) requestClose()
             }}
           />
           <div className="hint">忘了口令？切到“恢复码”页签，用创建时保存的恢复码解锁。</div>
@@ -489,20 +512,21 @@ export function UnlockVaultDialog({
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !busy) void submit()
-              if (e.key === 'Escape' && !busy) requestClose()
             }}
           />
         </div>
       )}
       {error && <div className="error-box">{error}</div>}
       <div className="dialog-actions">
-        <button className="btn" disabled={busy} onClick={requestClose}>
+        <button className="btn" disabled={busy} onClick={guardedClose}>
           取消
         </button>
         <button className="btn-primary" disabled={busy || !secret} onClick={() => void submit()}>
           {busy ? '解锁中…' : '解锁'}
         </button>
       </div>
+      </>
+      )}
     </VaultShell>
   )
 }
@@ -559,10 +583,13 @@ export function AddExistingVaultDialog({
     <VaultShell
       title="添加已有保险库"
       closing={closing}
-      onBackdrop={() => {
-        if (!busy) requestClose()
-      }}
+      busy={busy}
+      dirty={mountId !== (mounts[0]?.id ?? '') || path !== '' || name !== ''}
+      dirtyMessage="还没添加，已填的路径/名称关掉就会丢掉，要重新填。"
+      onClose={requestClose}
     >
+      {(guardedClose) => (
+      <>
       <p className="muted" style={{ margin: '0 0 12px' }}>
         选到网盘上已有的保险库文件夹（就是当初创建的那个，里面有 zy-vault.json）。添加后它会出现在侧栏，是锁定状态，点它输口令就能用，不用重新创建。
       </p>
@@ -608,7 +635,6 @@ export function AddExistingVaultDialog({
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !busy) void submit()
-                if (e.key === 'Escape' && !busy) requestClose()
               }}
             />
           </div>
@@ -616,13 +642,15 @@ export function AddExistingVaultDialog({
       )}
       {error && <div className="error-box">{error}</div>}
       <div className="dialog-actions">
-        <button className="btn" disabled={busy} onClick={requestClose}>
+        <button className="btn" disabled={busy} onClick={guardedClose}>
           取消
         </button>
         <button className="btn-primary" disabled={busy || mounts.length === 0} onClick={() => void submit()}>
           {busy ? '添加中…' : '添加'}
         </button>
       </div>
+      </>
+      )}
     </VaultShell>
   )
 }
@@ -675,10 +703,13 @@ export function ChangeVaultPassphraseDialog({
     <VaultShell
       title={`修改口令：${vault.name}`}
       closing={closing}
-      onBackdrop={() => {
-        if (!busy) requestClose()
-      }}
+      busy={busy}
+      dirty={oldPass !== '' || newPass !== '' || confirm !== ''}
+      dirtyMessage="口令还没修改，已输入的内容关掉就会清掉，要重新输入。原来的口令不受影响。"
+      onClose={requestClose}
     >
+      {(guardedClose) => (
+      <>
       <p className="muted" style={{ margin: '0 0 12px' }}>
         只换口令，里面的文件不用重新加密，恢复码也不变。
       </p>
@@ -725,7 +756,6 @@ export function ChangeVaultPassphraseDialog({
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !busy) void submit()
-            if (e.key === 'Escape' && !busy) requestClose()
           }}
         />
         {confirm.length > 0 && newPass !== confirm && (
@@ -736,13 +766,15 @@ export function ChangeVaultPassphraseDialog({
       </div>
       {error && <div className="error-box">{error}</div>}
       <div className="dialog-actions">
-        <button className="btn" disabled={busy} onClick={requestClose}>
+        <button className="btn" disabled={busy} onClick={guardedClose}>
           取消
         </button>
         <button className="btn-primary" disabled={busy} onClick={() => void submit()}>
           {busy ? '修改中…' : '修改口令'}
         </button>
       </div>
+      </>
+      )}
     </VaultShell>
   )
 }
@@ -786,11 +818,15 @@ export function RegenerateRecoveryCodeDialog({
     <VaultShell
       title={`重新生成恢复码：${vault.name}`}
       closing={closing}
-      onBackdrop={() => {
-        // 新恢复码还没确认保存时不让点背景关掉。
-        if (!busy && code === null) requestClose()
-      }}
+      // 新恢复码还没确认保存时关不掉（busy 语义）；生成前已
+      // 输口令走草稿护。
+      busy={busy || code !== null}
+      dirty={code === null && passphrase !== ''}
+      dirtyMessage="新恢复码还没生成，已输入的口令关掉就会清掉，要重新输入。旧恢复码不受影响。"
+      onClose={requestClose}
     >
+      {(guardedClose) => (
+      <>
       {code === null ? (
         <>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -811,13 +847,12 @@ export function RegenerateRecoveryCodeDialog({
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !busy) void submit()
-                if (e.key === 'Escape' && !busy) requestClose()
               }}
             />
           </div>
           {error && <div className="error-box">{error}</div>}
           <div className="dialog-actions">
-            <button className="btn" disabled={busy} onClick={requestClose}>
+            <button className="btn" disabled={busy} onClick={guardedClose}>
               取消
             </button>
             <button className="btn-primary" disabled={busy || !passphrase} onClick={() => void submit()}>
@@ -844,6 +879,8 @@ export function RegenerateRecoveryCodeDialog({
             </button>
           </div>
         </>
+      )}
+      </>
       )}
     </VaultShell>
   )
@@ -886,22 +923,25 @@ export function RemoveVaultDialog({
     <VaultShell
       title={`移除保险库“${vault.name}”？`}
       closing={closing}
-      onBackdrop={() => {
-        if (!busy) requestClose()
-      }}
+      busy={busy}
+      onClose={requestClose}
     >
+      {(guardedClose) => (
+      <>
       <p className="muted" style={{ margin: '0 0 12px' }}>
         只删这台电脑上的登记，网盘上的保险库文件夹（{vault.mountName} / {vault.path}）和里面的密文都不动。之后想再用，点侧栏「添加已有保险库」选到那个文件夹，输口令即可。
       </p>
       {error && <div className="error-box">{error}</div>}
       <div className="dialog-actions">
-        <button className="btn" disabled={busy} onClick={requestClose}>
+        <button className="btn" disabled={busy} onClick={guardedClose}>
           取消
         </button>
         <button className="btn-danger" disabled={busy} onClick={() => void submit()}>
           {busy ? '移除中…' : '确认移除'}
         </button>
       </div>
+      </>
+      )}
     </VaultShell>
   )
 }

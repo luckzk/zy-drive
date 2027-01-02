@@ -420,8 +420,25 @@ export default function GPGDecryptDialog({
 
   const needsImport = unmatchedRows.length > 0 || (keys.length === 0 && !loading)
 
+  // 草稿护：已输私钥/文件密码、已粘贴私钥文本、改了保存
+  // 文件夹或记住时长、本地已解好一部分等重试时，Esc/背景/
+  // 取消先确认；自动选钥不算。导入/解密进行中不关。
+  const dirty =
+    Object.values(passphrases).some((v) => v !== '') ||
+    Object.values(symPass).some((v) => v !== '') ||
+    pasteText !== '' ||
+    destDir !== (defaultDestDir ?? '') ||
+    Object.values(remember).some((v) => v !== '15') ||
+    localDone.size > 0
   return createPortal(
-    <Dialog closing={closing} busy={busy} onClose={requestClose}>
+    <Dialog
+      closing={closing}
+      busy={busy || importBusy}
+      dirty={dirty}
+      dirtyMessage="还没解密完，已输入的密码/已粘贴的私钥文本关掉就会清掉，要重新输入。"
+      onClose={requestClose}
+    >
+      {(guardedClose) => (
       <div
         className={`dialog dialog-flex${closing ? ' closing' : ''}`}
         role="dialog"
@@ -544,7 +561,7 @@ export default function GPGDecryptDialog({
           )}
         </div>
         <div className="dialog-actions">
-          <button className="btn" disabled={busy} onClick={requestClose}>
+          <button className="btn" disabled={busy || importBusy} onClick={guardedClose}>
             取消
           </button>
           <button className="btn-primary" disabled={busy || loading} onClick={() => void submit()}>
@@ -558,6 +575,7 @@ export default function GPGDecryptDialog({
           </button>
         </div>
       </div>
+      )}
     </Dialog>
     , document.body)
 }

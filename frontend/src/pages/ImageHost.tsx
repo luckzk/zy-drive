@@ -305,7 +305,7 @@ export default function ImageHostPage({
   // merged target equal to the core's skips the save entirely.
   const coreSyncChainRef = useRef<Promise<void>>(Promise.resolve())
   const enqueueCoreSync = useCallback(
-    (patch?: Partial<ImageHostTarget>, toastOnError = false) => {
+    (patch?: Partial<ImageHostTarget>, toastOnError = false, targetName?: string) => {
       const task = async () => {
         try {
           const s = await api.getSettings()
@@ -320,7 +320,7 @@ export default function ImageHostPage({
           console.error('[imagehost] save target to settings failed', e)
           if (toastOnError) {
             onToast(
-              `图床目标没能同步保存：${friendlyError(e)}。这次选择已记在这台电脑上，下次打开图床页会再尝试。`,
+              `图床目标${targetName ? `「${targetName}」` : ''}没能同步保存：${friendlyError(e)}。这次选择已记在这台电脑上，下次打开图床页会再尝试。`,
               'error',
             )
           }
@@ -412,14 +412,14 @@ export default function ImageHostPage({
     userPickedMountRef.current = true
     setMountId(id)
     mirrorMount(id)
-    enqueueCoreSync({ mountId: id }, true)
+    enqueueCoreSync({ mountId: id }, true, supported.find((m) => m.id === id)?.displayName)
   }
   const pickFolder = (ref: string) => {
     if (!target) return
     userPickedFoldersRef.current.add(target.id)
     setFolders((prev) => ({ ...prev, [target.id]: ref }))
     mirrorFolder(target.id, ref)
-    enqueueCoreSync({ folders: { [target.id]: ref } }, true)
+    enqueueCoreSync({ folders: { [target.id]: ref } }, true, target.displayName)
     setPickingFolder(false)
   }
 
@@ -494,11 +494,11 @@ export default function ImageHostPage({
         return
       }
       if (targetDomainPending) {
-        onToast('这个网盘的信息还在更新，公开域名确认后再上传。', 'error')
+        onToast(`「${target.displayName}」的信息还在更新，公开域名确认后再上传。`, 'error')
         return
       }
       if (targetNeedsPublicDomain) {
-        onToast('这个 S3/R2 网盘还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址。', 'error')
+        onToast(`「${target.displayName}」还没填公开访问域名：编辑这个网盘，填上绑定的自定义域名或 pub-xxx.r2.dev 地址。`, 'error')
         return
       }
       // Cards first, in pick order, then bounded-parallel
@@ -583,8 +583,9 @@ export default function ImageHostPage({
       await loadRecords()
     } catch (e) {
       console.error('[imagehost] confirm failed', confirm.kind, e)
+      const rec = confirm.rec
       setConfirm(null)
-      onToast(friendlyError(e), 'error')
+      onToast(`「${rec.mountName || '图床网盘'}」的「${rec.name}」${confirm.kind === 'revoke' ? '撤销分享' : '删除记录'}失败：${friendlyError(e)}`, 'error')
     } finally {
       setConfirmBusy(false)
     }

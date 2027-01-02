@@ -24,7 +24,7 @@ export default function RecentsPage({
   onLocate,
 }: {
   mounts: Mount[]
-  onToast: (message: string) => void
+  onToast: (message: string, tone?: 'ok' | 'error') => void
   onLocate: (item: LocateTarget, openFile: boolean) => void
 }) {
   const [items, setItems] = useState<RecentItem[] | null>(null)
@@ -35,6 +35,7 @@ export default function RecentsPage({
   // 单条移除（v0.53.0）：后端 RemoveRecent，后端没有这条时
   // 也是成功（no-op），所以失败只可能是网络/服务问题。
   const [busyRef, setBusyRef] = useState<string | null>(null)
+  const mountName = (item: RecentItem) => item.locked ? `保险库「${item.vaultName ?? ''}」` : mounts.find((m) => m.id === item.mountId)?.displayName ?? '未知网盘'
   const removeOne = async (item: RecentItem) => {
     if (busyRef) return
     setBusyRef(item.ref)
@@ -44,7 +45,7 @@ export default function RecentsPage({
       onToast('已从最近文件移除')
     } catch (e) {
       console.error('[recents] remove failed', item.mountId, item.ref, e)
-      onToast(friendlyError(e))
+      onToast(`${mountName(item)}：把「${item.name}」从最近文件移除失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusyRef(null)
     }
@@ -73,7 +74,6 @@ export default function RecentsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadNonce])
 
-  const mountName = (item: RecentItem) => item.locked ? `保险库「${item.vaultName ?? ''}」` : mounts.find((m) => m.id === item.mountId)?.displayName ?? '未知网盘'
   const hasInvalid = useMemo(() => (items ?? []).some((x) => !x.valid), [items])
 
   const cleanupInvalid = async () => {
@@ -85,7 +85,7 @@ export default function RecentsPage({
       onToast(`已清理 ${n} 条失效记录`)
     } catch (e) {
       console.error('[recents] cleanup failed', e)
-      onToast(friendlyError(e))
+      onToast(`清理失效的最近文件记录失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }

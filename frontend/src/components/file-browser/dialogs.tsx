@@ -291,7 +291,7 @@ export function ImageHostDialog({
                 onClick={() => {
                   void navigator.clipboard.writeText(row.value).then(
                     () => onToast?.(`已复制${row.label}。`),
-                    () => onToast?.('复制失败，请手动选中复制。'),
+                    () => onToast?.(`复制${row.label}失败，请手动选中复制。`, 'error'),
                   )
                 }}
               >

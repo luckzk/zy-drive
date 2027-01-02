@@ -92,7 +92,7 @@ export function ProSection({
       onToast?.(okMessage(st))
       return true
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`Pro ${kind === 'activate' ? '激活' : kind === 'deactivate' ? '解除激活' : '许可证刷新'}失败：${friendlyError(e)}`, 'error')
       // 失败也重拉一次：状态可能已变（如票据已用、已撤销）。
       void load()
       return false

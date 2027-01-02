@@ -54,9 +54,9 @@ export default function MusicBar({
 
   const fail = useCallback(
     (e: unknown) => {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${title}」播放控制失败：${friendlyError(e)}`, 'error')
     },
-    [onToast],
+    [onToast, title],
   )
   const togglePlay = () => {
     void (state.playing ? api.playerPause() : api.playerResume()).catch(fail)

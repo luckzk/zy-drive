@@ -271,7 +271,13 @@ const STUB = `(() => {
       }
       if (method === 'DesktopService.SaveSyncJob') return args[0]
       if (method === 'DesktopService.Mkdir') return null
-      if (method === 'DesktopService.UploadFiles') return { transfers: [], skipped: [] }
+      // 收藏桩（本地收藏）：记集合，Favorite/Unfavorite/IsFavorite
+      // 与真接口同语义，Toast 文案断言靠它（旧桩缺口报 unimplemented）。
+      if (method === 'DesktopService.Favorite') { (window.__stubFavorites ??= new Set()).add(args[0] + '|' + args[1]); return null }
+      if (method === 'DesktopService.Unfavorite') { window.__stubFavorites?.delete(args[0] + '|' + args[1]); return null }
+      if (method === 'DesktopService.IsFavorite') return window.__stubFavorites?.has(args[0] + '|' + args[1]) ?? false
+      if (method === 'DesktopService.ListFavorites') return []
+      if (method === 'DesktopService.UploadFiles') { window.__lastUpload = args; return { transfers: [], skipped: [] } }
       if (method === 'DesktopService.UpdateMountRoot') {
         const mount = (${STUB_MOUNTS}).find((m) => m.id === args[0]) ?? (${STUB_MOUNTS})[0]
         return { ...mount, rootRef: '', rootLabel: args[1] + (args[2] ? '/' + args[2] : '') }
@@ -402,7 +408,7 @@ const STUB = `(() => {
       if (method === 'DesktopService.PushJobToAgent') return null
       if (method === 'DesktopService.TriggerAgentJob') return null
       if (method === 'DesktopService.ListJobRuns') return []
-      if (method === 'DesktopService.ExportAgentBundle') return { path: '/tmp/zy-drive-agent-bundle-ag-1-20261125-000000.json', skipped: [] }
+      if (method === 'DesktopService.ExportAgentBundle') { window.__lastExport = args; return { path: '/tmp/zy-drive-agent-bundle-ag-1-20261125-000000.json', skipped: [] } }
       if (method === 'DesktopService.SaveAgentToken') return null
       if (method === 'DesktopService.ListAgents') return __mockAgents
       if (method === 'DesktopService.SaveAgent') {
@@ -472,6 +478,11 @@ const STUB = `(() => {
       if (method === 'DesktopService.ClearMountCache') return { freedBytes: 1234567, fileCount: 2 }
       if (method === 'DesktopService.GetMountExitState') return window.__stubExitState ?? { dirtyCount: 0, dirtyBytes: 0, openFiles: 0 }
       if (method === 'DesktopService.FlushMountDirty') return window.__stubFlushResult ?? { flushed: 0, remaining: 0, timedOut: false }
+      // 退出汇总桩（现行口径）：window.__stubExitSummary 覆盖，
+      // ConfirmExit 记录决定供 2z 断言（旧桩缺这两项，退出框
+      // 读不到汇总直接放行、永远弹不出来）。
+      if (method === 'DesktopService.GetExitSummary') return window.__stubExitSummary ?? { runningSyncJobs: 0, activeTransfers: 0, externalPlaybacks: 0, systemOpenDownloads: 0, imageHostUploads: 0 }
+      if (method === 'DesktopService.ConfirmExit') { window.__lastConfirmExit = args[0]; return null }
       if (method === 'DesktopService.ListProxies') return __mockProxies
       if (method === 'DesktopService.SaveProxy') {
         const p = { ...(args[0] || {}) }
@@ -618,7 +629,8 @@ try {
       favicon: icon ? icon.getAttribute('href') : null,
     }
   })
-  if (!logo.found || !logo.loaded || logo.height !== 26 || logo.src !== '/logo.svg' || logo.favicon !== '/logo.svg') {
+  // 67 绿云放大到 28px 高。
+  if (!logo.found || !logo.loaded || logo.height !== 28 || logo.src !== '/logo.svg' || logo.favicon !== '/logo.svg') {
     failures.push(`header logo: ${JSON.stringify(logo)}`)
   }
 
@@ -1267,13 +1279,14 @@ try {
     const sidebar = document.querySelector('.sidebar')?.getBoundingClientRect()
     return btns.map((b) => {
       const r = b.getBoundingClientRect()
-      return { text: b.textContent.trim(), w: Math.round(r.width), h: Math.round(r.height), horizontal: r.width > r.height, overflowSidebar: sidebar ? r.right > sidebar.right + 1 : null }
+      // 新建分组已是居中弹窗，不再以侧栏右缘为界，量视口溢出。
+      return { text: b.textContent.trim(), w: Math.round(r.width), h: Math.round(r.height), horizontal: r.width > r.height, overflowSidebar: r.right > window.innerWidth + 1 || r.left < -1 }
     })
   })
   console.log('new-group buttons:', JSON.stringify(groupCheck))
   for (const b of groupCheck) {
     if (!b.horizontal) failures.push(`按钮“${b.text}”疑似竖排：${b.w}x${b.h}`)
-    if (b.overflowSidebar) failures.push(`按钮“${b.text}”溢出侧栏`)
+    if (b.overflowSidebar) failures.push(`按钮“${b.text}”溢出视口`)
   }
   await page.screenshot({ path: path.join(SHOTS, '02-new-group-open.png') })
   // 再截一张侧栏局部放大，方便肉眼确认“确定”二字横排
@@ -1320,9 +1333,13 @@ try {
         found: true,
         displayBefore: cs.display,
         colAbsolute: cs.position === 'absolute',
-        btnHiddenBefore: getComputedStyle(btn).visibility === 'hidden',
-        refreshHiddenBefore: getComputedStyle(refresh).visibility === 'hidden',
+        // 现行设计（68 定版）：浮层平时 opacity 0、容器 pointer-
+        // events none（间隙穿透卡片长按），按钮悬停才接指针；
+        // 挂载开关早已搬去设置→挂载，侧栏只剩 FP 状态图标/空位。
+        btnHiddenBefore: getComputedStyle(col).opacity === '0',
+        refreshHiddenBefore: getComputedStyle(col).pointerEvents === 'none',
         hasSwitch: !!mountSwitch,
+        hasFp: !!card.querySelector('.mount-fp-icon, .mount-fp-slot'),
         hasSvg: !!btn.querySelector('svg'),
         text: btn.textContent.trim(),
         title: btn.getAttribute('title'),
@@ -1333,9 +1350,10 @@ try {
     console.log('mount remove (before hover):', JSON.stringify(mountRemove))
     if (!mountRemove.found) failures.push('找不到网盘卡片的右侧操作列（.mount-side-actions，内含开关 + .mount-remove + .mount-refresh）')
     if (mountRemove.found && mountRemove.displayBefore === 'none') failures.push('网盘右侧操作列平时不应 display:none（开关常显）')
-    if (mountRemove.found && !mountRemove.btnHiddenBefore) failures.push('网盘删除按钮平时应 visibility 隐藏（悬停才出现）')
-    if (mountRemove.found && !mountRemove.refreshHiddenBefore) failures.push('网盘刷新容量按钮平时应 visibility 隐藏（悬停才出现）')
-    if (mountRemove.found && !mountRemove.hasSwitch) failures.push('可挂载的网盘卡片上没有挂载开关（[role="switch"]）')
+    if (mountRemove.found && !mountRemove.btnHiddenBefore) failures.push('网盘悬停浮层平时应 opacity 0（悬停才出现）')
+    if (mountRemove.found && !mountRemove.refreshHiddenBefore) failures.push('网盘悬停浮层容器应 pointer-events:none（间隙穿透到卡片）')
+    if (mountRemove.found && mountRemove.hasSwitch) failures.push('侧栏卡片不应再有挂载开关（开关在设置→挂载，侧栏只显 FP 状态）')
+    if (mountRemove.found && !mountRemove.hasFp) failures.push('网盘卡片没有 FP 状态图标/空位')
     if (mountRemove.found && !mountRemove.colAbsolute) failures.push('网盘悬停操作列应为绝对定位（不占布局）')
     if (mountRemove.found && !mountRemove.hasSvg) failures.push('网盘删除按钮应是内联 SVG 图标，不是 emoji/文字')
     if (mountRemove.found && mountRemove.text !== '') failures.push(`网盘删除按钮里不应有文字/emoji，实测 ${JSON.stringify(mountRemove.text)}`)
@@ -1351,11 +1369,12 @@ try {
       const btn = card?.querySelector('.mount-remove')
       const refresh = card?.querySelector('.mount-refresh')
       if (!btn || !refresh) return { found: false }
-      return { found: true, btnVisible: getComputedStyle(btn).visibility === 'visible', refreshVisible: getComputedStyle(refresh).visibility === 'visible' }
+      const col = btn.closest('.mount-side-actions')
+      return { found: true, btnVisible: getComputedStyle(col).opacity === '1' && getComputedStyle(btn).pointerEvents === 'auto', refreshVisible: getComputedStyle(refresh).pointerEvents === 'auto' }
     })
     console.log('mount remove (on hover):', JSON.stringify(mountRemoveHover))
-    if (mountRemoveHover.found && !mountRemoveHover.btnVisible) failures.push('悬停网盘卡片后删除按钮没有出现')
-    if (mountRemoveHover.found && !mountRemoveHover.refreshVisible) failures.push('悬停网盘卡片后刷新容量按钮没有出现')
+    if (mountRemoveHover.found && !mountRemoveHover.btnVisible) failures.push('悬停网盘卡片后删除按钮没有出现/不可点')
+    if (mountRemoveHover.found && !mountRemoveHover.refreshVisible) failures.push('悬停网盘卡片后刷新容量按钮不可点')
     const sidebar3 = await page.$('.sidebar')
     if (sidebar3) await sidebar3.screenshot({ path: path.join(SHOTS, '02e-sidebar-mount-hover.png') })
   }
@@ -1426,7 +1445,7 @@ try {
           singleLine: nr.height <= 22,
           ellipsis: cs.textOverflow === 'ellipsis' && cs.whiteSpace === 'nowrap' && cs.overflow === 'hidden',
           clipped: name.scrollWidth > name.clientWidth,
-          removeVisible: getComputedStyle(removeBtn).visibility === 'visible',
+          removeVisible: getComputedStyle(col).opacity === '1',
           removeAbsolute: ccs.position === 'absolute',
           title: name.getAttribute('title'),
           nameLen: name.textContent?.length ?? 0,
@@ -1473,6 +1492,37 @@ try {
       await page.locator('.dialog-actions >> text=取消').click()
       await page.waitForTimeout(400)
     }
+    // 批4 预选目标防回归：外部文件拖到文件夹行上，目标框应
+    // 打开在预选的「照片」文件夹（提示与目标一致），确认后
+    // UploadFiles 的目标 ref 就是照片——72 曾在设完预选后无
+    // 条件清掉，目标框回当前文件夹、有传错风险。
+    const folderRow = page.locator('.file-table tbody tr[data-drop-ref="照片"]').first()
+    const folderBox = await folderRow.boundingBox().catch(() => null)
+    if (!folderBox) {
+      failures.push('预选目标测试：找不到「照片」文件夹行（data-drop-ref）')
+    } else {
+      await page.evaluate(({ x, y }) => {
+        window.__lastUpload = null
+        window.__fireFileDrop(['/tmp/照片/c.jpg'], x, y)
+      }, { x: folderBox.x + folderBox.width / 2, y: folderBox.y + folderBox.height / 2 })
+      await page.waitForTimeout(600)
+      const preselect = await page.evaluate(() => {
+        const d = [...document.querySelectorAll('.dialog')].find((el) => el.textContent?.includes('上传到哪里'))
+        // 只认面包屑（当前选中目标），不认文件夹列表里的同名
+        // 行——根目录时列表里也有「照片」，全文包含判不出预选。
+        return { found: !!d, crumbs: d?.querySelector('.crumbs')?.textContent?.trim() ?? '' }
+      })
+      console.log('upload preselect dialog:', JSON.stringify(preselect))
+      if (!preselect.found) failures.push('拖文件到文件夹行后没有弹出上传目标选择框')
+      if (preselect.found && !preselect.crumbs.includes('照片')) failures.push(`拖到「照片」行后目标框面包屑应预选照片文件夹，实测 ${JSON.stringify(preselect.crumbs)}`)
+      if (preselect.found) {
+        await page.locator('.dialog-actions >> text=上传到这里').click()
+        await page.waitForTimeout(600)
+        const lastUpload = await page.evaluate(() => window.__lastUpload ?? null)
+        console.log('upload preselect confirm:', JSON.stringify(lastUpload))
+        if (!lastUpload || lastUpload[1] !== '照片') failures.push(`预选确认后 UploadFiles 目标应是「照片」，实测 ${JSON.stringify(lastUpload)}`)
+      }
+    }
   }
 
   // 2e. 批量操作栏（V0.9.0，VISUAL_MOUNTS）：勾选一行后出现
@@ -1517,7 +1567,7 @@ try {
       if (!d) return { found: false }
       return {
         found: true,
-        hasMountSelect: !!d.querySelector('select'),
+        hasMountSelect: !!d.querySelector('input[aria-label="目标网盘"], .combo-input'), // 原生 select 已换 SearchableSelect
         hasConfirm: [...d.querySelectorAll('button')].some((b) => b.textContent.trim() === '复制到这里'),
       }
     })
@@ -1613,7 +1663,7 @@ try {
     if (!mp4Prev.hasVideo && !mp4Prev.hasVideoFallback) failures.push('视频预览既没有 <video> 也没有降级文案（空白）')
     if (mp4Prev.hasVideo && mp4Prev.hasStreamNote) failures.push('一瞥预览里不应再显示“流式播放中”（只留全屏预览）')
     if (!mp4Prev.hasVideo && mp4Prev.hasStreamNote) failures.push('视频播不出来时不应再显示“流式播放中”')
-    if (!mp4Prev.hasVideo && !mp4Prev.hasOpenWith) failures.push('视频播不出来时应给出用其他应用打开入口')
+    if (!mp4Prev.hasVideo && !mp4Prev.hasOpenWith && !mp4Prev.hasReveal) failures.push('视频播不出来时应给出打开入口（外部播放器/文件管理器显示）') // 视频走外部播放器「打开」，一瞥降级只留文件管理器入口
     await page.screenshot({ path: path.join(SHOTS, '02g-preview-video.png') })
     // PDF：<iframe> 内嵌。
     const pdfPrev = await openPreview('行程.pdf')
@@ -1823,7 +1873,7 @@ try {
   // (m-long, '存储 / 备份', 0)。标题位移由 transform 驱动，
   // 与卡片同一个 200ms 过渡，所以读数前等 350ms 让过渡落定。
   if (process.env.VISUAL_MOUNTS) {
-    await page.evaluate(() => { document.querySelector('.sidebar').scrollTop = 0 })
+    await page.evaluate(() => { const sc = document.querySelector('.sidebar-scroll'); if (sc) sc.scrollTop = 0 })
     await page.waitForTimeout(200)
     const srcCard = page.locator('[data-group="个人"] .mount-card').first()
     const srcBox = await srcCard.boundingBox()
@@ -1837,7 +1887,7 @@ try {
       failures.push('分组标题跟随测试：找不到源卡片或目标组首卡片')
     } else {
       const draggedName2k = (await srcCard.locator('.mount-name').textContent())?.trim() ?? ''
-      const cardH = srcBox.height + 6
+      const cardH = srcBox.height + 2 // 68 定版行距 margin-bottom 2px
       const storageTopBefore = await headerTop('存储')
       const workTopBefore = await headerTop('工作')
       let curX = srcBox.x + srcBox.width / 2
@@ -1864,6 +1914,43 @@ try {
       if (!lastMove2k || lastMove2k[0] !== 'm-long' || lastMove2k[1] !== '存储 / 备份' || lastMove2k[2] !== 0) failures.push(`拖到“存储 / 备份”组首后 MoveMount 没被调到 (m-long, 存储 / 备份, 0)，实测 ${JSON.stringify(lastMove2k)}`)
       const storageText = await page.evaluate(() => document.querySelector('[data-group="存储 / 备份"]')?.textContent ?? '')
       if (draggedName2k && !storageText.includes(draggedName2k)) failures.push(`拖拽后“${draggedName2k}”没出现在“存储 / 备份”分组里`)
+    }
+  }
+
+  // 2k2. 悬停浮层间隙穿透、按钮仍可点（67 回归防线）：浮层
+  // 容器 pointer-events:none 后，卡片中心长按可拖（2i/2j/2k
+  // 都是按中心）；浮层里的按钮本身仍须可点——悬停一张卡点
+  // 「改名」，改名弹窗应打开，再取消关掉，不选中/不拖拽。
+  if (process.env.VISUAL_MOUNTS) {
+    const card2k2 = page.locator('.sidebar [data-mount-id]').first()
+    await card2k2.scrollIntoViewIfNeeded()
+    await card2k2.hover()
+    await page.waitForTimeout(350)
+    const gapHit = await page.evaluate(() => {
+      const card = document.querySelector('.sidebar [data-mount-id]')
+      const col = card?.querySelector('.mount-side-actions')
+      if (!card || !col) return { found: false }
+      const cr = card.getBoundingClientRect()
+      const at = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2)
+      return {
+        found: true,
+        colPointerEvents: getComputedStyle(col).pointerEvents,
+        centerInCard: !!at && card.contains(at),
+        centerIsCol: at === col,
+      }
+    })
+    console.log('side actions gap:', JSON.stringify(gapHit))
+    if (!gapHit.found) failures.push('找不到网盘卡片悬停浮层（.mount-side-actions）')
+    if (gapHit.found && gapHit.colPointerEvents !== 'none') failures.push(`悬停浮层容器应 pointer-events:none（间隙穿透到卡片），实测 ${gapHit.colPointerEvents}`)
+    if (gapHit.found && (!gapHit.centerInCard || gapHit.centerIsCol)) failures.push('卡片中心点应穿透浮层间隙命中卡片本身（长按可拖）')
+    await card2k2.locator('.mount-side-actions button[aria-label="改名"]').click()
+    await page.waitForTimeout(500)
+    const renameOpened = await page.evaluate(() =>
+      [...document.querySelectorAll('.dialog')].some((d) => d.textContent?.includes('改名') || d.textContent?.includes('网盘名称')))
+    if (!renameOpened) failures.push('点悬停浮层「改名」按钮没有打开改名弹窗（按钮应仍可点）')
+    if (renameOpened) {
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(400)
     }
   }
 
@@ -2605,64 +2692,39 @@ try {
       failures.push('清掉失败探针后 OneDrive 卡片没有回到“已挂载”')
     }
     } // end if (sidebarHasSwitches)
-    // d) 退出对话框：两轮——全传完；还剩 2 个。
+    // d) 退出对话框（现行口径）：有同步任务/传输在跑才弹，
+    // 写清数量；选「留在应用里」关框并回传不退出；无在途
+    // 工作时不弹框、直接回传退出。旧的挂载 dirty 刷盘口径
+    // （“不退出，继续等待”）已不存在。
     await page.evaluate(() => {
-      window.__stubExitState = { dirtyCount: 2, dirtyBytes: 2048, openFiles: 1 }
-      window.__stubFlushResult = { flushed: 2, remaining: 0, timedOut: false }
+      window.__stubExitSummary = { runningSyncJobs: 2, activeTransfers: 1, externalPlaybacks: 0, systemOpenDownloads: 0, imageHostUploads: 0 }
+      window.__lastConfirmExit = null
       window.__fireExitRequest()
     })
     try {
       await page.waitForFunction(() => {
         const dlg = document.querySelector('.dialog')
-        return !!dlg && (dlg.textContent ?? '').includes('还有 2 个文件没上传') && (dlg.textContent ?? '').includes('1 个文件正打开着')
+        return !!dlg && (dlg.textContent ?? '').includes('还有 2 个同步任务正在运行') && (dlg.textContent ?? '').includes('还有 1 个传输正在进行')
       }, { timeout: 4000 })
     } catch {
-      failures.push('__fireExitRequest 后退出对话框没有弹出（应写清 2 个未上传 + 1 个正打开）')
+      failures.push('__fireExitRequest 后退出对话框没有弹出（应写清 2 个同步任务 + 1 个传输）')
     }
     await page.screenshot({ path: path.join(SHOTS, '02z-exit-dialog.png') })
-    const waitBtn = page.locator('.dialog .btn-primary', { hasText: '不退出，继续等待' })
-    await waitBtn.click().catch(() => failures.push('退出对话框里找不到“不退出，继续等待”按钮'))
-    try {
-      await page.waitForFunction(() => {
-        const dlg = document.querySelector('.dialog')
-        return !!dlg && (dlg.textContent ?? '').includes('都传上去了（这次传了 2 个）')
-      }, { timeout: 4000 })
-    } catch {
-      failures.push('点“不退出，继续等待”后没有报“都传上去了（这次传了 2 个）”')
-    }
-    const stayLabel = await page.evaluate(() => document.querySelector('.dialog .btn-primary')?.textContent?.trim() ?? '')
-    if (stayLabel !== '留在应用里') failures.push(`全传完后主按钮应变“留在应用里”，实测 ${JSON.stringify(stayLabel)}`)
-    await page.locator('.dialog .btn-primary', { hasText: '留在应用里' }).click().catch(() => failures.push('全传完后找不到“留在应用里”按钮'))
+    await page.locator('.dialog .btn-primary', { hasText: '留在应用里' }).click().catch(() => failures.push('退出对话框里找不到“留在应用里”按钮'))
     await page.waitForTimeout(600)
-    const dialogGone1 = await page.evaluate(() => !document.querySelector('.dialog'))
-    if (!dialogGone1) failures.push('点“留在应用里”后退出对话框没有关闭')
-    // 第二轮：还剩 2 个，报剩余数；点“直接退出”关闭。
+    const exitStay = await page.evaluate(() => ({ gone: !document.querySelector('.dialog'), decision: window.__lastConfirmExit ?? null }))
+    if (!exitStay.gone) failures.push('点“留在应用里”后退出对话框没有关闭')
+    if (exitStay.decision !== false) failures.push(`点“留在应用里”应回传 ConfirmExit(false)，实测 ${JSON.stringify(exitStay.decision)}`)
+    // 第二轮：无在途工作不弹框，直接回传退出。
     await page.evaluate(() => {
-      window.__stubExitState = { dirtyCount: 3, dirtyBytes: 3072, openFiles: 0 }
-      window.__stubFlushResult = { flushed: 1, remaining: 2, timedOut: false }
+      window.__stubExitSummary = { runningSyncJobs: 0, activeTransfers: 0, externalPlaybacks: 0, systemOpenDownloads: 0, imageHostUploads: 0 }
+      window.__lastConfirmExit = null
       window.__fireExitRequest()
     })
-    try {
-      await page.waitForFunction(() => {
-        const dlg = document.querySelector('.dialog')
-        return !!dlg && (dlg.textContent ?? '').includes('还有 3 个文件没上传')
-      }, { timeout: 4000 })
-    } catch {
-      failures.push('第二轮退出对话框没有弹出（3 个未上传）')
-    }
-    await page.locator('.dialog .btn-primary', { hasText: '不退出，继续等待' }).click().catch(() => failures.push('第二轮退出对话框里找不到“不退出，继续等待”按钮'))
-    try {
-      await page.waitForFunction(() => {
-        const dlg = document.querySelector('.dialog')
-        return !!dlg && (dlg.textContent ?? '').includes('已传上去 1 个，还剩 2 个没传上去')
-      }, { timeout: 4000 })
-    } catch {
-      failures.push('第二轮刷盘后没有报“已传上去 1 个，还剩 2 个没传上去”')
-    }
-    await page.locator('.dialog .btn', { hasText: '直接退出，下次续传' }).click().catch(() => failures.push('退出对话框里找不到“直接退出，下次续传”按钮'))
-    await page.waitForTimeout(600)
-    const dialogGone2 = await page.evaluate(() => !document.querySelector('.dialog'))
-    if (!dialogGone2) failures.push('点“直接退出，下次续传”后退出对话框没有关闭')
+    await page.waitForTimeout(800)
+    const exitFree = await page.evaluate(() => ({ dialog: !!document.querySelector('.dialog'), decision: window.__lastConfirmExit ?? null }))
+    if (exitFree.dialog) failures.push('无在途工作时不应弹退出对话框')
+    if (exitFree.decision !== true) failures.push(`无在途工作应直接回传 ConfirmExit(true)，实测 ${JSON.stringify(exitFree.decision)}`)
     // 收尾：关掉 OneDrive 开关，恢复默认未挂载态，免得影响后面
     // 的设置页等步骤。
     if (sidebarHasSwitches) {
@@ -3226,14 +3288,15 @@ try {
   // 桩的 GetSettings 不带 searchCrossMountLive、Mount 不带
   // searchLive——两处缺省都应默认开（契约默认值），不是关。
   if (process.env.VISUAL_MOUNTS) {
+    // 跨盘实时搜索 v0.28.0 起单开「搜索」节，不在通用里。
+    await page.getByRole('tab', { name: '搜索', exact: true }).click()
+    await page.waitForTimeout(500)
     const searchCard = await page.evaluate(() => {
-      const panel = document.querySelector('#settings-panel-general')
-      const rows = [...(panel?.querySelectorAll('.settings-row') ?? [])]
-      const row = rows.find((r) => (r.textContent ?? '').includes('跨盘实时搜索'))
-      if (!row) return { found: false }
-      const agentRows = [...row.querySelectorAll('.agent-row')]
+      const panel = document.querySelector('#settings-panel-search')
+      if (!panel || !(panel.textContent ?? '').includes('跨盘实时搜索')) return { found: false }
+      const agentRows = [...panel.querySelectorAll('.agent-row')]
       const byName = (name) => agentRows.find((r) => (r.textContent ?? '').includes(name))
-      const sw = (label) => row.querySelector(`.switch[aria-label="${label}"]`)?.getAttribute('aria-checked') ?? null
+      const sw = (label) => panel.querySelector(`.switch[aria-label="${label}"]`)?.getAttribute('aria-checked') ?? null
       return {
         found: true,
         masterOn: sw('跨盘实时搜索'),
@@ -3249,7 +3312,7 @@ try {
       }
     })
     console.log('settings cross-mount search:', JSON.stringify(searchCard))
-    if (!searchCard.found) failures.push('通用里没有“跨盘实时搜索”行')
+    if (!searchCard.found) failures.push('搜索节里没有“跨盘实时搜索”')
     if (searchCard.found && searchCard.masterOn !== 'true') failures.push(`跨盘实时搜索总开关默认应为开，实测 aria-checked=${searchCard.masterOn}`)
     if (searchCard.found && searchCard.rowCount !== 8) failures.push(`支持实时搜索的云盘清单应列出 8 个网盘，实测 ${searchCard.rowCount} 行`)
     if (searchCard.found && !searchCard.s3IndexOnly) failures.push('R2 行应写“仅本地索引”')
@@ -3431,8 +3494,10 @@ try {
       await page.locator('#settings-panel-cache .settings-card').getByRole('button', { name: '清理预览缓存', exact: true }).click()
       await page.waitForTimeout(500)
       const cleared = await page.evaluate(() => {
+        // 释放提示现走右上角 Toast，不再写回缓存卡内。
         const card = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '缓存')
-        return card?.textContent ?? ''
+        const toasts = [...document.querySelectorAll('.toast')].map((t) => t.textContent ?? '').join(' ')
+        return (card?.textContent ?? '') + ' ' + toasts
       })
       if (!cleared.includes('已清理预览缓存，释放了 1.2 MB（3 个文件）')) failures.push(`点“清理预览缓存”后没有释放提示，实测 ${JSON.stringify(cleared.slice(0, 200))}`)
       await page.locator('#settings-panel-cache .settings-card').screenshot({ path: path.join(SHOTS, '04b2a-settings-cache.png') })
@@ -3500,14 +3565,19 @@ try {
   if (process.env.VISUAL_MOUNTS) {
     await page.getByRole('tab', { name: '代理', exact: true }).click()
     await page.waitForTimeout(350)
+    // 每盘代理已是 ZySelect（无原生 select）：点开首个触发器，
+    // 从菜单里读选项，再 Esc 收起。
+    await page.locator('#settings-panel-proxy [id^="mount-proxy-"]').first().click().catch(() => {})
+    await page.waitForTimeout(350)
     const mountProxy = await page.evaluate(() => {
       const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
-      if (!section) return { found: false }
-      const sel = section.querySelector('select[id^="mount-proxy-"]')
-      if (!sel) return { found: false }
-      const options = [...sel.options].map((o) => o.textContent?.trim())
-      return { found: true, options, width: sel.getBoundingClientRect().width }
+      const trigger = section?.querySelector('[id^="mount-proxy-"]')
+      if (!section || !trigger) return { found: false }
+      const options = [...document.querySelectorAll('.zy-select-menu .zy-select-item-label')].map((o) => o.textContent?.trim())
+      return { found: true, options, width: trigger.getBoundingClientRect().width }
     })
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(250)
     console.log('mount proxy select:', JSON.stringify(mountProxy))
     if (!mountProxy.found) failures.push('设置页代理节没有每盘代理下拉框')
     if (mountProxy.found && !mountProxy.options?.includes('家里代理')) failures.push('代理下拉框里没有桩代理“家里代理”')
@@ -3555,13 +3625,16 @@ try {
     }
     await page.getByRole('tab', { name: '代理', exact: true }).click()
     await page.waitForTimeout(350)
+    await page.locator('#settings-panel-proxy [id^="mount-proxy-"]').first().click().catch(() => {})
+    await page.waitForTimeout(350)
     const emptyDrives = await page.evaluate(() => {
       const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
       if (!section) return { found: false }
-      const sel = section.querySelector('select[id^="mount-proxy-"]')
-      const options = sel ? [...sel.options].map((o) => o.textContent?.trim()) : []
+      const options = [...document.querySelectorAll('.zy-select-menu .zy-select-item-label')].map((o) => o.textContent?.trim())
       return { found: true, hasHint: (section.textContent ?? '').includes('还没有添加代理'), hasHomeProxy: options.includes('家里代理') }
     })
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(250)
     console.log('mount proxy empty hint:', JSON.stringify(emptyDrives))
     if (!emptyDrives.found) failures.push('设置页找不到代理一节（空列表提示断言）')
     if (emptyDrives.found && !emptyDrives.hasHint) failures.push('代理列表为空时，代理节没有出现"还没有添加代理"提示')
@@ -3607,12 +3680,15 @@ try {
       if (!afterSave) failures.push('新增代理对话框点"保存"后，代理列表里没有出现"对话框加的代理"')
       await page.getByRole('tab', { name: '代理', exact: true }).click()
       await page.waitForTimeout(350)
+      await page.locator('#settings-panel-proxy [id^="mount-proxy-"]').first().click().catch(() => {})
+      await page.waitForTimeout(350)
       const afterSaveSelect = await page.evaluate(() => {
         const section = [...document.querySelectorAll('.settings-card')].find((c) => c.querySelector('h2')?.textContent?.trim() === '代理')
-        const sel = section?.querySelector('select[id^="mount-proxy-"]')
-        const options = sel ? [...sel.options].map((o) => o.textContent?.trim()) : []
+        const options = [...document.querySelectorAll('.zy-select-menu .zy-select-item-label')].map((o) => o.textContent?.trim())
         return { hasNew: options.includes('对话框加的代理'), hasHint: (section?.textContent ?? '').includes('还没有添加代理') }
       })
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(250)
       if (!afterSaveSelect.hasNew) failures.push('新增代理保存后，代理节下拉框里没有新代理"对话框加的代理"')
       if (afterSaveSelect.hasHint) failures.push('新增代理保存后，代理节还留着"还没有添加代理"提示')
     }
@@ -3727,13 +3803,23 @@ try {
       if (!exportDialog.found) failures.push('点节脚链接后没有弹出“备份导出配置包”小弹窗')
       if (exportDialog.found && !exportDialog.hasImportHint) failures.push('导出弹窗里没有提示服务器上的导入命令')
       if (exportDialog.found) {
-        await page.locator('.dialog input[type="password"]').fill('export-pass-123')
-        await page.locator('.dialog').getByRole('button', { name: '导出', exact: true }).click()
-        await page.waitForTimeout(600)
+        const exportDlg = page.locator('.dialog', { hasText: '备份导出配置包' })
+        await exportDlg.locator('input[type="password"]').fill('export-pass-123')
+        console.log('agent export dialogs:', JSON.stringify(await page.evaluate(() =>
+          [...document.querySelectorAll('.dialog')].map((d) => d.querySelector('h1')?.textContent ?? d.textContent?.slice(0, 40)))))
+        console.log('agent export hit:', JSON.stringify(await page.evaluate(() => {
+          const btn = [...document.querySelectorAll('.dialog button')].find((b) => b.textContent?.trim() === '导出')
+          if (!btn) return { found: false }
+          const r = btn.getBoundingClientRect()
+          const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          return { found: true, disabled: btn.disabled, hit: at?.textContent?.trim()?.slice(0, 30) ?? null, hitTag: at?.tagName ?? null, hitClass: at?.className ?? null }
+        })))
+        await exportDlg.getByRole('button', { name: '导出', exact: true }).click()
+        await page.waitForTimeout(1200)
         const exportOut = await page.evaluate(() => {
           const toast = [...document.querySelectorAll('.toast')].map((t) => t.textContent ?? '').join(' ')
           const dialogStillOpen = !!document.querySelector('.dialog')
-          return { hasPath: toast.includes('zy-drive-agent-bundle-ag-1-20261125-000000.json'), toast, dialogStillOpen }
+          return { hasPath: toast.includes('zy-drive-agent-bundle-ag-1-20261125-000000.json'), toast, dialogStillOpen, lastExport: window.__lastExport ?? null, dialogText: document.querySelector('.dialog')?.textContent?.slice(-160) ?? '' }
         })
         console.log('agent export:', JSON.stringify(exportOut))
         if (!exportOut.hasPath) failures.push('点“导出”后 Toast 里没有显示配置包文件路径')
@@ -3819,7 +3905,7 @@ try {
   console.log('font audit:', JSON.stringify(fontAudit))
   if (!fontAudit.fontFileOk) failures.push('字体文件 /fonts/schibsted-grotesk-latin-400.woff2 打不开（应随 dist 一起发布）')
   if (!fontAudit.loaded) failures.push('Schibsted Grotesk 400 没有加载成功（document.fonts.check 为 false），页面仍在用 fallback 字体')
-  if (fontAudit.h1Weight !== '400') failures.push(`h1 字重应为 400，实测 ${fontAudit.h1Weight}`)
+  if (fontAudit.h1Weight !== '500') failures.push(`h1 字重应为 500（现行字阶），实测 ${fontAudit.h1Weight}`)
   if (fontAudit.btnWeight !== '400') failures.push(`主按钮字重应为 400，实测 ${fontAudit.btnWeight}`)
   if (fontAudit.h1Family && !fontAudit.h1Family.includes('Schibsted Grotesk')) failures.push(`h1 字体族应以 Schibsted Grotesk 开头，实测 ${fontAudit.h1Family}`)
 
@@ -3981,6 +4067,56 @@ try {
     console.log('batch4 crumbs:', JSON.stringify(crumbs))
     if (!crumbs.ellipsis) failures.push('面包屑超过 3 层应折叠出 …')
     if (!crumbs.root.includes('Dropbox')) failures.push(`面包屑根应保盘名，实测 ${JSON.stringify(crumbs.root)}`)
+    // 「…」菜单防裁剪（71 回归）：点开后菜单项完整可见可点
+    // ——每项 rect 在视口内、中心点 elementFromPoint 命中的
+    // 就是该项（没被 overflow 裁掉/盖住）；键盘焦点落在可见
+    // 的首项上，ArrowDown 移到第二项；点菜单项能导航、菜单
+    // 关闭。Playwright 的 click 本身也做可点性检查。
+    if (crumbs.ellipsis) {
+      await page.locator('.crumb-ellipsis').click()
+      await page.waitForTimeout(400)
+      const crumbMenu = await page.evaluate(() => {
+        const items = [...document.querySelectorAll('.crumb-menu [role="menuitem"]')]
+        const hit = (el) => {
+          const r = el.getBoundingClientRect()
+          const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          return {
+            text: el.textContent?.trim() ?? '',
+            inViewport: r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth && r.height > 0,
+            hitSelf: at === el || el.contains(at),
+          }
+        }
+        return {
+          count: items.length,
+          items: items.map(hit),
+          focusedText: document.activeElement?.textContent?.trim() ?? '',
+          focusedIsItem: items.includes(document.activeElement),
+        }
+      })
+      console.log('batch4 crumb menu:', JSON.stringify(crumbMenu))
+      if (crumbMenu.count < 2) failures.push(`面包屑「…」菜单应列出中间 2 层，实测 ${crumbMenu.count} 项`)
+      for (const item of crumbMenu.items) {
+        if (!item.inViewport) failures.push(`面包屑菜单项「${item.text}」不在视口内（被裁剪？）`)
+        if (!item.hitSelf) failures.push(`面包屑菜单项「${item.text}」中心点命中的不是它自己（被裁剪/盖住，不可点）`)
+      }
+      if (!crumbMenu.focusedIsItem) failures.push(`面包屑菜单点开后键盘焦点应落在可见菜单项上，实测焦点在 ${JSON.stringify(crumbMenu.focusedText)}`)
+      await page.keyboard.press('ArrowDown')
+      await page.waitForTimeout(150)
+      const crumbFocus2 = await page.evaluate(() => {
+        const items = [...document.querySelectorAll('.crumb-menu [role="menuitem"]')]
+        return items.indexOf(document.activeElement)
+      })
+      if (crumbFocus2 !== 1) failures.push(`面包屑菜单 ArrowDown 后焦点应在第二项，实测 index=${crumbFocus2}`)
+      await page.screenshot({ path: path.join(SHOTS, '04d-crumb-menu.png') })
+      await page.locator('.crumb-menu [role="menuitem"]').first().click()
+      await page.waitForTimeout(450)
+      const crumbAfter = await page.evaluate(() => ({
+        menuGone: !document.querySelector('.crumb-menu'),
+        ellipsisGone: !document.querySelector('.crumb-ellipsis'),
+      }))
+      if (!crumbAfter.menuGone) failures.push('点面包屑菜单项后菜单应关闭')
+      if (!crumbAfter.ellipsisGone) failures.push('点面包屑菜单首项应回到第 1 层（不再折叠）')
+    }
     await page.locator('.crumb-root').click()
     await page.waitForTimeout(450)
 

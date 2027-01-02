@@ -24,8 +24,12 @@
 //   无害）。
 // - 草稿护（v0.73.72 批4）：dirty=true 时 Esc/背景点不直接
 //   关，先弹「放弃未保存的修改？」确认（继续编辑/放弃修改）；
-//   确认开着时 Esc 只关确认。显式取消按钮是用户主动放弃，
-//   不走这里（调用方自己决定）。busy 优先于 dirty。
+//   确认开着时 Esc 只关确认。busy 优先于 dirty。显式取消/X
+//   按钮要走同一道护：children 写成函数即可拿到受控关闭
+//   requestClose（busy 不关、dirty 先确认、无内容直接关），
+//   不要再直连 onClose 绕过——误点取消与误点背景一样丢草稿
+//   （同步编辑器批4 已是这个口径）。保存成功等「真关闭」
+//   仍直连 onClose，不走受控关闭。
 // - 嵌套弹窗（添加网盘里的工作区挪移确认等）：栈顶才响应
 //   Esc/Tab，下层不跟上层抢。
 import {
@@ -71,6 +75,8 @@ export default function Dialog({
   busy,
   dirty,
   dirtyMessage,
+  dirtyContinueLabel,
+  dirtyDiscardLabel,
   label,
   children,
 }: {
@@ -81,9 +87,15 @@ export default function Dialog({
   /** 有未保存草稿：Esc/背景点先确认丢弃，不直接关。 */
   dirty?: boolean
   dirtyMessage?: string
+  /** 确认框按钮文案覆盖（默认 继续编辑/放弃修改）；外部流程
+   *  进行中这类场景换成人话，如 继续等待授权/放弃这次授权。 */
+  dirtyContinueLabel?: string
+  dirtyDiscardLabel?: string
   /** aria-label；不传则取卡片里第一个 h1 的文字。 */
   label?: string
-  children: ReactNode
+  /** 普通节点，或函数：参数是受控关闭（busy 不关、dirty 先
+   *  确认），取消/X 按钮用它与 Esc/背景走同一道草稿护。 */
+  children: ReactNode | ((requestClose: () => void) => ReactNode)
 }) {
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const confirmRef = useRef(false)
@@ -95,10 +107,29 @@ export default function Dialog({
   // 里的最新值，监听只挂一次。
   const stateRef = useRef({ onClose, busy, dirty })
   stateRef.current = { onClose, busy, dirty }
-  // Esc/背景点的统一关闭请求：busy 不关；dirty 先确认。
+  // 确认框打开前弹窗内的焦点（多半是取消按钮/输入框）：
+  // 点「继续编辑」后还回去，不让焦点掉到 body。
+  const confirmTriggerRef = useRef<HTMLElement | null>(null)
+  const closeConfirm = () => {
+    setConfirmDiscard(false)
+    const trigger = confirmTriggerRef.current
+    confirmTriggerRef.current = null
+    if (trigger && document.contains(trigger)) {
+      // 等确认框卸载后再聚焦，否则 autoFocus 的余波会抢走。
+      window.setTimeout(() => {
+        if (document.contains(trigger)) trigger.focus()
+      }, 0)
+    }
+  }
+  const closeConfirmRef = useRef(closeConfirm)
+  closeConfirmRef.current = closeConfirm
+  // Esc/背景点/取消按钮的统一关闭请求：busy 不关；dirty 先确认。
   const requestClose = () => {
     if (stateRef.current.busy) return
     if (stateRef.current.dirty) {
+      const active = document.activeElement as HTMLElement | null
+      confirmTriggerRef.current =
+        active && active !== document.body && backdropRef.current?.contains(active) ? active : null
       setConfirmDiscard(true)
       return
     }
@@ -164,14 +195,19 @@ export default function Dialog({
         e.stopPropagation()
         // 丢弃确认开着时 Esc 只关确认，回到编辑。
         if (confirmRef.current) {
-          setConfirmDiscard(false)
+          closeConfirmRef.current()
           return
         }
         requestCloseRef.current()
         return
       }
       if (e.key === 'Tab') {
-        const items = focusablesIn(root)
+        // 丢弃确认开着时只在确认框内循环，不让 Tab 走到
+        // 被它盖住的表单里。
+        const confirmEl = confirmRef.current
+          ? root.querySelector<HTMLElement>('.dialog-discard-confirm')
+          : null
+        const items = focusablesIn(confirmEl ?? root)
         if (items.length === 0) {
           e.preventDefault()
           panel?.focus()
@@ -217,7 +253,7 @@ export default function Dialog({
       className={`dialog-backdrop${closing ? ' closing' : ''}`}
       onClick={onBackdropClick}
     >
-      {children}
+      {typeof children === 'function' ? children(requestClose) : children}
       {confirmDiscard && (
         <div className="dialog-discard-confirm" role="alertdialog" aria-modal="true" aria-label="放弃未保存的修改？">
           <div className="dialog dialog-discard-card">
@@ -226,18 +262,19 @@ export default function Dialog({
               {dirtyMessage ?? '这个弹窗里有还没保存的修改，关掉就会丢掉。'}
             </p>
             <div className="dialog-actions">
-              <button type="button" className="btn" autoFocus onClick={() => setConfirmDiscard(false)}>
-                继续编辑
+              <button type="button" className="btn" autoFocus onClick={closeConfirm}>
+                {dirtyContinueLabel ?? '继续编辑'}
               </button>
               <button
                 type="button"
                 className="btn-danger"
                 onClick={() => {
                   setConfirmDiscard(false)
+                  confirmTriggerRef.current = null
                   onClose()
                 }}
               >
-                放弃修改
+                {dirtyDiscardLabel ?? '放弃修改'}
               </button>
             </div>
           </div>

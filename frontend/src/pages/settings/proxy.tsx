@@ -319,7 +319,18 @@ export function ProxyDialog({
   return (
     <>
     {proxyDialog && (
-      <Dialog closing={proxyDialogClosing} busy={proxyDialogBusy || proxyDialogTestBusy} onClose={requestProxyDialogClose}>
+      <Dialog
+        closing={proxyDialogClosing}
+        busy={proxyDialogBusy || proxyDialogTestBusy}
+        dirty={
+          proxyDialogName !== proxyDialog.name ||
+          proxyDialogType !== proxyDialog.type ||
+          proxyDialogAddr !== proxyDialog.addr
+        }
+        dirtyMessage="代理的修改还没保存，关掉就会丢掉。"
+        onClose={requestProxyDialogClose}
+      >
+        {(guardedClose) => (
         <div className={`dialog${proxyDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>{proxyDialog.id ? '编辑代理' : '新增代理'}</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -389,7 +400,7 @@ export function ProxyDialog({
             </div>
           )}
           <div className="dialog-actions">
-            <button className="btn" disabled={proxyDialogBusy || proxyDialogTestBusy} onClick={requestProxyDialogClose}>
+            <button className="btn" disabled={proxyDialogBusy || proxyDialogTestBusy} onClick={guardedClose}>
               {t(lang, 'cancel')}
             </button>
             <button className="btn" disabled={proxyDialogBusy || proxyDialogTestBusy} onClick={() => void runProxyDialogTest()}>
@@ -400,6 +411,7 @@ export function ProxyDialog({
             </button>
           </div>
         </div>
+        )}
       </Dialog>
     )}
     </>

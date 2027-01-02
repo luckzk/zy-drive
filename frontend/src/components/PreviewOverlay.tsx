@@ -262,7 +262,7 @@ export default function PreviewOverlay({
       if (!res) throw new Error('批量下载没有返回结果。')
       onToast?.(`已把 ${node.name} 加入下载队列，进度见右下角传输胶囊。`)
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${curMount.displayName}」的「${node.name}」下载没能开始：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -277,7 +277,7 @@ export default function PreviewOverlay({
     if (busy || playerStarting) return
     await runPlayerStart(async () => {
     try {
-      await api.playerPlay(curMount.id, node.ref, dirRef ?? '', false)
+      await api.playerPlay(curMount.id, node.ref, dirRef ?? '', false) // 播放失败 Toast 带盘名+文件名（见下）
       onPlayerStarted?.()
       requestClose()
     } catch (e) {
@@ -287,7 +287,7 @@ export default function PreviewOverlay({
           onClick: () => onOpenMpvGuide?.(),
         })
       } else {
-        onToast?.(friendlyError(e), 'error')
+        onToast?.(`「${curMount.displayName}」的「${node.name}」播放失败：${friendlyError(e)}`, 'error')
       }
     }
     })
@@ -344,7 +344,7 @@ export default function PreviewOverlay({
           onClick: () => onOpenMpvGuide?.(),
         })
       } else {
-        onToast?.(friendlyError(e), 'error')
+        onToast?.(`「${curMount.displayName}」的「${node.name}」播放失败：${friendlyError(e)}`, 'error')
       }
     }
     })

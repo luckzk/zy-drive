@@ -194,6 +194,7 @@ export function AgentDialog({
         dirtyMessage="Agent 的修改还没保存，关掉就会丢掉。"
         onClose={requestAgentDialogClose}
       >
+        {(guardedClose) => (
         <div className={`dialog${agentDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>{editing.id ? '编辑 Agent' : '添加 Agent'}</h1>
           <div className="field">
@@ -225,7 +226,7 @@ export function AgentDialog({
           </div>
           {agentFormError && <div className="error-box">{agentFormError}</div>}
           <div className="dialog-actions">
-            <button className="btn" onClick={requestAgentDialogClose}>
+            <button className="btn" disabled={agentBusy} onClick={guardedClose}>
               {t(lang, 'cancel')}
             </button>
             <button className="btn-primary" disabled={agentBusy} onClick={() => void saveAgentForm()}>
@@ -233,6 +234,7 @@ export function AgentDialog({
             </button>
           </div>
         </div>
+        )}
       </Dialog>
     )}
     </>
@@ -269,7 +271,14 @@ export function ExportDialog({
   return (
     <>
     {exportDialog && (
-      <Dialog closing={exportDialogClosing} busy={exportBusy} onClose={requestExportDialogClose}>
+      <Dialog
+        closing={exportDialogClosing}
+        busy={exportBusy}
+        dirty={exportPass !== ''}
+        dirtyMessage="配置包还没导出，已输入的口令关掉就会清掉，要重新输入。"
+        onClose={requestExportDialogClose}
+      >
+        {(guardedClose) => (
         <div className={`dialog${exportDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>备份导出配置包</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -302,7 +311,7 @@ export function ExportDialog({
           </div>
           {exportError && <div className="error-box">{exportError}</div>}
           <div className="dialog-actions">
-            <button className="btn" disabled={exportBusy} onClick={requestExportDialogClose}>
+            <button className="btn" disabled={exportBusy} onClick={guardedClose}>
               {t(lang, 'cancel')}
             </button>
             <button className="btn-primary" disabled={exportBusy} onClick={() => void doExportBundle()}>
@@ -310,6 +319,7 @@ export function ExportDialog({
             </button>
           </div>
         </div>
+        )}
       </Dialog>
     )}
     </>

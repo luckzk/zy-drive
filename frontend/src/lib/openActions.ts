@@ -94,7 +94,7 @@ export async function openInExternalPlayer(
     onToast?.(`已用 ${playerName} 打开「${name}」。`, 'ok', undefined, key)
     return true
   } catch (e) {
-    onToast?.(friendlyError(e), 'error', undefined, key)
+    onToast?.(`「${name}」用 ${player.name} 打开失败：${friendlyError(e)}`, 'error', undefined, key)
     return false
   }
 }

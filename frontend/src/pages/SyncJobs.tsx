@@ -259,6 +259,12 @@ export default function SyncJobsPage({
   // 立即同步 = 建任务（v0.72.33）：本机任务扫描/比对/传输全在
   // 后台任务里，卡片看阶段+日志，删除闸在任务里暂停等确认；
   // Agent 任务直接触发（闸门删除由 Agent 暂挂，语义不变）。
+  // Agent 名解析（任务卡/墓碑/错误 Toast 共用）：指定台优先，
+  // 没指定用默认台，都查不到才写「默认 Agent」，不露 id。
+  const agentNameOf = (job: SyncJob) =>
+    agents.find((a) => a.id === (job.agentId ?? ''))?.name ??
+    agents.find((a) => a.default)?.name ??
+    '默认 Agent'
   const runNow = async (job: SyncJob) => {
     if (runningId === job.id) return
     setRunningId(job.id)
@@ -283,7 +289,7 @@ export default function SyncJobsPage({
       await refreshAgentProgress()
       onRan()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`任务“${job.name}”没能开始同步${job.runOn !== 'local' ? `（Agent「${agentNameOf(job)}」）` : ''}：${friendlyError(e)}`, 'error')
     } finally {
       if (!graceTimersRef.current[job.id]) setRunningId(null)
     }
@@ -310,7 +316,7 @@ export default function SyncJobsPage({
       if (job.runOn !== 'local') await loadRuns(job.id)
       onRan()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`任务“${job.name}”没能开始增量同步${job.runOn !== 'local' ? `（Agent「${agentNameOf(job)}」）` : ''}：${friendlyError(e)}`, 'error')
     } finally {
       if (!graceTimersRef.current[job.id]) setRunningId(null)
     }
@@ -329,7 +335,7 @@ export default function SyncJobsPage({
       )
       await refreshAgentProgress()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`任务“${job.name}”${action === 'pause' ? '暂停' : action === 'resume' ? '恢复' : '取消'}失败：${friendlyError(e)}`, 'error')
     }
   }
 
@@ -339,7 +345,7 @@ export default function SyncJobsPage({
       await api.resolveSyncConfirm(job.id, choice)
       await refreshAgentProgress()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`任务“${job.name}”的删除确认没能提交：${friendlyError(e)}`, 'error')
     }
   }
 
@@ -576,14 +582,14 @@ export default function SyncJobsPage({
         try {
           await api.pushJobToAgent(job.id)
         } catch (e) {
-          onToast?.(`持续同步已${next.continuous ? '开启' : '停止'}，但推送到 Agent 失败（${friendlyError(e)}），Agent 上还是旧状态。`, 'error')
+          onToast?.(`任务“${job.name}”持续同步已${next.continuous ? '开启' : '停止'}，但推送到 Agent「${agentNameOf(job)}」失败（${friendlyError(e)}），Agent 上还是旧状态。`, 'error')
           return
         }
       }
       onToast?.(next.continuous ? `任务“${job.name}”持续同步已开启，源端有变化会自动增量同步。` : `任务“${job.name}”持续同步已停止。`)
       await refreshAgentProgress()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`任务“${job.name}”持续同步${next.continuous ? '开启' : '停止'}失败：${friendlyError(e)}`, 'error')
     } finally {
       setTogglingId(null)
     }
@@ -605,7 +611,7 @@ export default function SyncJobsPage({
         try {
           await api.pushJobToAgent(job.id)
         } catch (e) {
-          onToast?.(`任务已${next.enabled ? '启用' : '停用'}，但推送到 Agent 失败（${friendlyError(e)}），Agent 上还是旧状态。`, 'error')
+          onToast?.(`任务“${job.name}”已${next.enabled ? '启用' : '停用'}，但推送到 Agent「${agentNameOf(job)}」失败（${friendlyError(e)}），Agent 上还是旧状态。`, 'error')
           return
         }
       }
@@ -616,7 +622,7 @@ export default function SyncJobsPage({
       )
       await refreshAgentProgress()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`任务“${job.name}”${next.enabled ? '启用' : '停用'}失败：${friendlyError(e)}`, 'error')
     } finally {
       setTogglingId(null)
     }
@@ -628,7 +634,7 @@ export default function SyncJobsPage({
     if (renameSavingRef.current) return
     const name = renameText.trim()
     if (!name) {
-      onToast?.('任务名称不能为空，起个名字再保存。', 'error')
+      onToast?.(`任务“${job.name}”的名称不能为空，起个名字再保存。`, 'error')
       return
     }
     if (name === job.name) {
@@ -645,13 +651,13 @@ export default function SyncJobsPage({
         try {
           await api.pushJobToAgent(job.id)
         } catch (e) {
-          onToast?.(`任务已改名为“${name}”，但推送到 Agent 失败（${friendlyError(e)}），Agent 上还是旧名字，请稍后在设置页重试推送。`, 'error')
+          onToast?.(`任务已改名为“${name}”，但推送到 Agent「${agentNameOf(job)}」失败（${friendlyError(e)}），Agent 上还是旧名字，请稍后在设置页重试推送。`, 'error')
           return
         }
       }
       onToast?.(`任务已改名为“${name}”。`)
     } catch (e) {
-      onToast?.(`改名失败：${friendlyError(e)}`, 'error')
+      onToast?.(`任务“${job.name}”改名失败：${friendlyError(e)}`, 'error')
     } finally {
       renameSavingRef.current = false
     }
@@ -668,10 +674,7 @@ export default function SyncJobsPage({
       // task ID + which Agent it went to, so the user can still
       // clean it up with `zy-drive-agent delete --task <id>`.
       if (job.runOn !== 'local') {
-        const agentName =
-          agents.find((a) => a.id === (job.agentId ?? ''))?.name ??
-          agents.find((a) => a.default)?.name ??
-          '默认 Agent'
+        const agentName = agentNameOf(job)
         const tomb: DeletedAgentJob = {
           id: job.id,
           name: job.name,
@@ -683,7 +686,7 @@ export default function SyncJobsPage({
         onToast?.(`任务“${job.name}”已从本机删除，Agent 上还会继续定时跑。`)
       }
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`任务“${job.name}”删除失败：${friendlyError(e)}`, 'error')
     }
   }
 

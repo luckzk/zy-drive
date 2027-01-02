@@ -107,14 +107,9 @@ export default function UploadTargetDialog({
     setCrumbs([])
   }, [mount.id])
 
-  // Esc 关闭。
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') requestClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [requestClose])
+  // Esc/背景/取消统一走 Dialog 壳（草稿护在下面接）：这里
+  // 不再自挂 Esc 监听，免得绕过壳的 busy/dirty 判断、或在
+  // 下拉开着时连弹窗一起关。
 
   const createFolder = async () => {
     const name = newName.trim().replace(/^\/+|\/+$/g, '')
@@ -138,11 +133,18 @@ export default function UploadTargetDialog({
   }
 
   return (
-    <Dialog closing={closing} onClose={requestClose}>
-      {/* dialog-flex（v0.10.0）：标题固定、中间 .dialog-body 滚动、
-          底栏静态——长列表滚动时底栏一直可见；短内容时底栏在正常
-          流里，不会像以前的 sticky 底栏那样盖住上面那行字。 */}
+    <Dialog
+      closing={closing}
+      busy={mkdirBusy}
+      dirty={newName.trim() !== ''}
+      dirtyMessage="新建文件夹还没建，已填的文件夹名关掉就会丢掉。已选的目标文件夹也不会开始传。"
+      onClose={requestClose}
+    >
+      {(guardedClose) => (
       <div className={`dialog dialog-flex${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
+        {/* dialog-flex（v0.10.0）：标题固定、中间 .dialog-body 滚动、
+            底栏静态——长列表滚动时底栏一直可见；短内容时底栏在正常
+            流里，不会像以前的 sticky 底栏那样盖住上面那行字。 */}
         <h1>{title ?? '上传到哪里？'}</h1>
         <div className="dialog-body">
         <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -240,7 +242,7 @@ export default function UploadTargetDialog({
         </div>
 
         <div className="dialog-actions">
-          <button className="btn" onClick={requestClose}>
+          <button className="btn" disabled={mkdirBusy} onClick={guardedClose}>
             取消
           </button>
           <button className="btn-primary" onClick={() => onConfirm(ref)}>
@@ -248,6 +250,7 @@ export default function UploadTargetDialog({
           </button>
         </div>
       </div>
+      )}
     </Dialog>
   )
 }

@@ -259,7 +259,22 @@ export function RootDialog({
   return (
     <>
     {editingRoot && (
-      <Dialog closing={rootDialogClosing} busy={rootBusy} onClose={requestRootDialogClose}>
+      <Dialog
+        closing={rootDialogClosing}
+        busy={rootBusy}
+        dirty={(() => {
+          // 打开时桶/前缀从 rootLabel 拆出预填（见 DrivesSection
+          // 的修改按钮），与预填一致不算草稿，改了才算。
+          const label = editingRoot.rootLabel || editingRoot.rootRef || ''
+          const slash = label.indexOf('/')
+          const initialBucket = slash === -1 ? label : label.slice(0, slash)
+          const initialPrefix = slash === -1 ? '' : label.slice(slash + 1)
+          return rootBucket !== initialBucket || rootPrefix !== initialPrefix
+        })()}
+        dirtyMessage="桶/前缀的修改还没保存，关掉就会丢掉。原来的设置不受影响。"
+        onClose={requestRootDialogClose}
+      >
+        {(guardedClose) => (
         <div className={`dialog${rootDialogClosing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
           <h1>修改桶 / 前缀</h1>
           <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -276,7 +291,7 @@ export function RootDialog({
           </div>
           {rootError && <div className="error-box">{rootError}</div>}
           <div className="dialog-actions">
-            <button className="btn" disabled={rootBusy} onClick={requestRootDialogClose}>
+            <button className="btn" disabled={rootBusy} onClick={guardedClose}>
               {t(lang, 'cancel')}
             </button>
             <button className="btn-primary" disabled={rootBusy} onClick={() => void saveRoot()}>
@@ -284,6 +299,7 @@ export function RootDialog({
             </button>
           </div>
         </div>
+        )}
       </Dialog>
     )}
     </>

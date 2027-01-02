@@ -386,11 +386,13 @@ export function SyncJobEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buildJob, readyToPreview])
 
+  // 错误 Toast 带任务名：编辑器关掉/切页后也能分辨是哪个任务。
+  const editorJobName = () => name.trim() || initial?.name || '这个同步任务'
   const save = async (): Promise<SyncJob> => {
     // 存量任务选了 Agent 又含本地侧：保存自动切回本机并明说，
     // 不静默改执行位置。
     if (hasLocalSide && (initial?.runOn === 'agent' || initial?.runOn === 'server')) {
-      onToast?.('含本地文件夹，只能在本机执行，已切回本机。')
+      onToast?.(`任务“${editorJobName()}”含本地文件夹，只能在本机执行，已切回本机。`)
     }
     const saved = await api.saveSyncJob(buildJob())
     if (!saved) throw new Error('保存任务失败')
@@ -399,7 +401,7 @@ export function SyncJobEditor({
 
   const handleSave = async () => {
     if (locked) {
-      onToast?.('任务运行中，结束或取消后再修改。')
+      onToast?.(`任务“${editorJobName()}”运行中，结束或取消后再修改。`, 'error')
       return
     }
     if (guardBlocked()) return
@@ -407,7 +409,7 @@ export function SyncJobEditor({
     try {
       onSaved(await save())
     } catch (e) {
-      onToast?.(`保存同步任务失败：${friendlyError(e)}`, 'error')
+      onToast?.(`任务“${editorJobName()}”保存失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -421,7 +423,7 @@ export function SyncJobEditor({
   // 它本来就在 Agent 上异步跑、闸门删除由 Agent 暂挂。
   const handleRun = async () => {
     if (locked) {
-      onToast?.('任务运行中，结束或取消后再修改。')
+      onToast?.(`任务“${editorJobName()}”运行中，结束或取消后再修改。`, 'error')
       return
     }
     if (guardBlocked()) return
@@ -444,7 +446,7 @@ export function SyncJobEditor({
       onRan()
       onToast?.('同步任务已开始，进度和日志见任务卡片。')
     } catch (e) {
-      onToast?.(`开始同步失败：${friendlyError(e)}`, 'error')
+      onToast?.(`任务“${editorJobName()}”没能开始同步：${friendlyError(e)}`, 'error')
     } finally {
       setBusy(false)
     }
@@ -518,7 +520,7 @@ export function SyncJobEditor({
   const [batchCreatedCount, setBatchCreatedCount] = useState(0)
   const handleBatchCreate = async () => {
     if (locked) {
-      onToast?.('任务运行中，结束或取消后再修改。')
+      onToast?.(`任务“${editorJobName()}”运行中，结束或取消后再修改。`, 'error')
       return
     }
     if (guardBlocked()) return
@@ -685,7 +687,7 @@ export function SyncJobEditor({
   // 预览失败走 Toast（批4 同步页错误不走行内红框）；行内只留
   // 一句灰字说明预览没出来，表单校验（目标未选等）仍原地。
   useEffect(() => {
-    if (planError) onToast?.(`预览比对失败：${planError}`, 'error')
+    if (planError) onToast?.(`任务“${editorJobName()}”预览比对失败（${srcName} → ${dstName}）：${planError}`, 'error')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planError])
 

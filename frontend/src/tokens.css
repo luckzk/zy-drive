@@ -3620,19 +3620,25 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 .crumbs-left .crumb-item { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 0 1 auto; }
 .crumbs-left .crumb-item button { max-width: 180px; }
 .crumbs-left .crumb-sep { flex: none; color: var(--ink-muted); }
-/* 批3 深层折叠：中间段「…」下拉，菜单锚在按钮下左对齐，
-   长名省略+title，键盘走批2 菜单规范。 */
+/* 批3 深层折叠：中间段「…」下拉，长名省略+title，键盘走
+   批2 菜单规范。菜单 portal 到 body、fixed 定位（toolbar.tsx
+   量触发按钮 rect）：留在 .crumbs-left 里会被其 overflow:
+   hidden 按工具栏高裁掉（71 回归：不可见不可点、焦点却进
+   被裁菜单项）。 */
 .crumbs-left .crumb-collapse { position: relative; flex: none; }
 .crumbs-left .crumb-ellipsis { flex: none; padding: 2px 7px; }
-.crumbs-left .crumb-menu {
-  position: absolute; top: calc(100% + 6px); left: 0; right: auto; z-index: 40;
+.crumb-menu {
+  position: fixed; right: auto; z-index: 60;
   min-width: 180px; max-width: 300px; transform-origin: top left;
   animation: menu-pop 260ms var(--ease) backwards;
 }
-.crumbs-left .crumb-menu button {
+.crumb-menu button {
   display: block; width: 100%; max-width: none; text-align: left;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 程序化移焦（点开即聚焦首项）不一定触发 :focus-visible，
+   焦点项底色与悬停同档，保证键盘焦点看得见、与可见一致。 */
+.crumb-menu button:focus { background: var(--hover); }
 .toolbar-meta {
   flex: 0 1 auto; min-width: 0; max-width: 46%; margin-left: 6px;
   font-size: 11.5px; color: var(--ink-muted); white-space: nowrap;
@@ -4101,7 +4107,11 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
 /* 窄窗图标轨首字+角点：宽窗隐藏，<1100px 媒体里显 */
 .mount-rail-badge { display: none; }
 
-/* 悬停操作玻璃浮层：避开盘名与挂载图标位 */
+/* 悬停操作玻璃浮层：避开盘名与挂载图标位。浮层容器本身
+   pointer-events: none、只有按钮接指针——浮层横跨卡片中部，
+   容器若接指针，按钮间隙/内边距会吞掉卡片的 pointerdown，
+   按卡片中心长按拖拽起不来（67 引入的真回归）；间隙穿透
+   到卡片后长按可拖，按钮本身照常可点、也不触发拖拽。 */
 .mount-side-actions {
   position: absolute; right: 34px; top: 5px; z-index: 3;
   display: flex; flex-direction: row; gap: 1px; padding: 1px;
@@ -4114,12 +4124,15 @@ input[type='checkbox'] { accent-color: var(--brand); width: 14px; height: 14px; 
   transition: opacity 220ms var(--ease), transform 220ms var(--ease);
 }
 .mount-card:hover .mount-side-actions, .mount-card:focus-within .mount-side-actions {
-  opacity: 1; pointer-events: auto; transform: translateY(0);
+  opacity: 1; transform: translateY(0);
 }
-.mount-side-actions .icon-btn { padding: 2px; }
+.mount-side-actions .icon-btn { padding: 2px; pointer-events: none; }
+.mount-card:hover .mount-side-actions .icon-btn,
+.mount-card:focus-within .mount-side-actions .icon-btn { pointer-events: auto; }
 .mount-card[data-vault-id] .mount-side-actions { right: 8px; }
 @media (hover: none) {
-  .mount-side-actions { opacity: 1; pointer-events: auto; transform: none; }
+  .mount-side-actions { opacity: 1; transform: none; }
+  .mount-side-actions .icon-btn { pointer-events: auto; }
 }
 
 /* ---- 挂载状态图标：18px 无底衬，颜色+形态表状态 ---- */

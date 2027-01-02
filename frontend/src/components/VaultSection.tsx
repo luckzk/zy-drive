@@ -105,7 +105,7 @@ export default function VaultSection({
       onVaultsChanged()
       onToast?.(`保险库“${vault.name}”已锁定。`)
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`保险库“${vault.name}”锁定失败：${friendlyError(e)}`, 'error')
     } finally {
       setLockingId(null)
     }

@@ -146,14 +146,14 @@ export function AboutSection({
       setCheck(r)
       setNotesExpanded(false)
       if (!r.available) {
-        onToast?.(r.message || '没能从 GitHub 查到更新信息，稍后再试', 'error')
+        onToast?.(r.message || 'ZyDrive 检查更新失败：没能从 GitHub 查到更新信息，稍后再试', 'error')
       } else if (r.hasUpdate) {
         onToast?.(`有新版 ${r.latestVersion ?? ''}`.trim())
       } else {
         onToast?.('已是最新版')
       }
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`ZyDrive 检查更新失败：${friendlyError(e)}`, 'error')
     } finally {
       setChecking(false)
     }
@@ -169,7 +169,7 @@ export function AboutSection({
       if (s && isUpdateActive(s.phase)) startPolling()
       else if (!s) startPolling()
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`ZyDrive 更新下载没能开始：${friendlyError(e)}`, 'error')
     } finally {
       setStarting(false)
     }
@@ -185,7 +185,7 @@ export function AboutSection({
       else await refreshStatus()
       onToast?.('已取消下载')
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`ZyDrive 更新下载取消失败：${friendlyError(e)}`, 'error')
       const s = await refreshStatus()
       if (s && isUpdateActive(s.phase)) startPolling()
     } finally {
@@ -246,7 +246,7 @@ export function AboutSection({
         return
       }
       setExitingForUpdate(false)
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`ZyDrive 更新安装没能开始：${friendlyError(e)}`, 'error')
       setInstallingBoth(false)
     }
   }
@@ -261,7 +261,7 @@ export function AboutSection({
       summary = await api.getExitSummary()
     } catch (e) {
       // 读不到在途状态就不盲目重启，免得打断正在跑的任务。
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`ZyDrive 重启更新前没能确认在途任务，已取消重启：${friendlyError(e)}`, 'error')
       setInstallingBoth(false)
       return
     }

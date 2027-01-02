@@ -51,7 +51,7 @@ export default function SharesPage({
   // the first supported mount. The Sidebar drives it through
   // App.handleSelectMount — this page only reads it.
   selectedMountId: string | null
-  onToast: (message: string) => void
+  onToast: (message: string, tone?: 'ok' | 'error') => void
   // v0.53.0：空态里的下一步——添加网盘（设置页同款入口）、
   // 去文件浏览（跳到当前盘生成分享）。
   onAddMount: () => void
@@ -148,7 +148,7 @@ export default function SharesPage({
       await navigator.clipboard.writeText(s.url)
       onToast('链接已复制')
     } catch {
-      onToast('复制失败：浏览器不允许访问剪贴板。')
+      onToast(`「${selectedName}」的分享链接复制失败：浏览器不允许访问剪贴板。`, 'error')
     }
   }
 
@@ -164,7 +164,7 @@ export default function SharesPage({
       // 行留着：撤销没成功，列表不动，只报人话。
       console.error('[shares] revoke failed', selected.id, confirmTarget.ref, e)
       setConfirmTarget(null)
-      onToast(friendlyError(e))
+      onToast(`「${selected.displayName}」撤销分享链接失败：${friendlyError(e)}`, 'error')
     } finally {
       setRevoking(false)
     }

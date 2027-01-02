@@ -2178,14 +2178,86 @@ export default function AddMountDialog({
     }
   }
 
-  // The Access / Refresh Token fields, shared by both views:
-  // the one-click view shows them once the exchange filled them
-  // (the user sees what was obtained, and can paste a different
-  // token by hand), and the self-built form shows them always.
-  // Both renderings bind the same state, so switching views never
-  // loses the tokens.
+  // 草稿护（与同步编辑器/Agent 弹窗同口径）：已填密钥、已走
+  // OAuth、已选站点/文档库/工作区等有未保存内容时，Esc/背景/
+  // 取消先确认，不全丢；刚打开没填任何东西直接关。判定只认
+  // 用户亲手填/选的与流程已取得的成果，自动预填不算：重授权
+  // 预填的名字/分组/代理/公开域名/Cloudflare 账号/工作区与
+  // 打开时（新鲜盘数据读到后以新鲜为准）一致不算，已保存的
+  // 「我的应用」自动带出的 Client ID/Secret 不算，天翼打开
+  // 自动出的二维码（还没扫）不算，第 1 步只点了厂商卡不算。
+  const initialProxyRef = freshReauthMount?.proxyRef ?? reauthMount?.proxyRef ?? ''
+  const initialPublicDomain = freshReauthMount?.publicDomain ?? reauthMount?.publicDomain ?? ''
+  const initialCfAccountId = freshReauthMount?.cloudflareAccountId ?? reauthMount?.cloudflareAccountId ?? ''
+  const initialWorkspaceId = freshReauthMount?.workspaceId ?? reauthMount?.workspaceId ?? ''
+  const customAppPrefill =
+    !!customApp && clientId === customApp.clientId && clientSecret === (customApp.clientSecret ?? '')
+  const wizardDirty =
+    // 已进确认/选站点/选库/命名步：授权已拿到或选择已做。
+    step >= 3 ||
+    displayName !== (initialName ?? '') ||
+    group !== (initialGroup ?? '') ||
+    proxyRef !== initialProxyRef ||
+    // 密钥类表单
+    endpoint.trim() !== '' ||
+    region !== 'us-east-1' ||
+    bucket.trim() !== '' ||
+    prefix.trim() !== '' ||
+    pathStyle ||
+    accessKey !== '' ||
+    secretKey !== '' ||
+    cfAccountId !== initialCfAccountId ||
+    cfApiToken !== '' ||
+    publicDomain !== initialPublicDomain ||
+    localPath.trim() !== '' ||
+    workspaceId !== initialWorkspaceId ||
+    megaEmail.trim() !== '' ||
+    megaPassword !== '' ||
+    megaTwoFactor.trim() !== '' ||
+    // OAuth：已填应用信息（自动带出的已保存应用除外）、已
+    // 生成授权链接/正在浏览器里等授权、已粘贴授权码或 Token。
+    (!customAppPrefill && (clientId.trim() !== '' || clientSecret !== '')) ||
+    authUrl !== '' ||
+    waiting ||
+    code.trim() !== '' ||
+    accessToken !== '' ||
+    refreshToken !== '' ||
+    pcloudRegion !== 'auto' ||
+    // 天翼：已扫码待确认/已登录、密码页签已填或短信已发。
+    qrStatus === 'scanned' ||
+    qrStatus === 'confirmed' ||
+    pwAccount.trim() !== '' ||
+    pwPassword !== '' ||
+    pwSmsCode.trim() !== '' ||
+    pwNeedSms ||
+    (pwLoginId !== '' && !pwNeedSms) ||
+    // SharePoint 选择（第 3 步起 step 已覆盖，这里防回退后）。
+    spSite !== null ||
+    spDrive !== null ||
+    spSiteUrl.trim() !== ''
+  // busy 不关：保存中（原壳规则）+ 换 Token/保存探针进行中
+  // ——这时关掉，单次授权码已被用掉、Token 又没落盘，只能
+  // 重新授权。等浏览器授权（waiting）不在此列：那是外部
+  // 流程，允许放弃，但先确认并说清后果（见 dirtyMessage）。
+  const wizardBusy = saving || spSaving || testing || oauthBusy || pwBusy
+  const wizardDirtyMessage = waiting
+    ? '浏览器里的授权还没完成。现在关掉，这次授权就会取消，浏览器里就算点完同意也不会回来；下次要重新点授权。'
+    : reauthMount
+      ? `「${reauthMount.displayName}」的新凭证还没保存，关掉就会丢掉，要重新填/重新授权。已经保存的旧凭证不受影响。`
+      : '这个网盘还没添加完成，已填的内容/已完成的授权关掉就会丢掉，要重新来。'
   return (
-    <Dialog closing={closing} busy={saving || spSaving} onClose={requestClose}>
+    <Dialog
+      closing={closing}
+      busy={wizardBusy}
+      dirty={wizardDirty}
+      dirtyMessage={wizardDirtyMessage}
+      dirtyContinueLabel={waiting ? '继续等待授权' : undefined}
+      dirtyDiscardLabel={waiting ? '放弃这次授权' : undefined}
+      onClose={requestClose}
+    >
+      {(guardedClose) => (
+      <>
+
       <div className={`dialog dialog-wide dialog-flex${closing ? ' closing' : ''}`} onClick={(e) => e.stopPropagation()}>
         <h1>{reauthMount ? `${isOAuthProvider(reauthMount.provider) ? '重新授权' : isQRProvider(reauthMount.provider) ? '重新扫码' : '重新填写凭证'}：${reauthMount.displayName}` : '添加网盘'}</h1>
         <p className="muted" style={{ margin: '0 0 12px' }}>
@@ -2212,28 +2284,28 @@ export default function AddMountDialog({
         )}
 
         {step === 1 && (
-        <ProviderGrid provider={provider} setProvider={setProvider} step={step} setStep={setStep} requestClose={requestClose} />
+        <ProviderGrid provider={provider} setProvider={setProvider} step={step} setStep={setStep} requestClose={guardedClose} />
         )}
         {step === 2 && chosen && isKeyProvider(provider) && (
-        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} localPath={localPath} workspaceId={workspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={freshReauthMount ?? reauthMount} requestClose={requestClose} fetchWorkspaces={fetchWorkspaces} selectWorkspace={selectWorkspace} existingDrime={existingDrime} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} onDrimeTokenChange={onDrimeTokenChange} drimeAccountId={drimeAccountId} selectedWsName={selectedWsName} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} />
+        <KeyProviderForm provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} endpoint={endpoint} setEndpoint={setEndpoint} region={region} setRegion={setRegion} bucket={bucket} setBucket={setBucket} prefix={prefix} setPrefix={setPrefix} pathStyle={pathStyle} setPathStyle={setPathStyle} accessKey={accessKey} setAccessKey={setAccessKey} secretKey={secretKey} setSecretKey={setSecretKey} cfAccountId={cfAccountId} setCfAccountId={setCfAccountId} cfApiToken={cfApiToken} setCfApiToken={setCfApiToken} publicDomain={publicDomain} setPublicDomain={setPublicDomain} accessToken={accessToken} localPath={localPath} workspaceId={workspaceId} megaEmail={megaEmail} setMegaEmail={setMegaEmail} megaPassword={megaPassword} setMegaPassword={setMegaPassword} megaTwoFactor={megaTwoFactor} setMegaTwoFactor={setMegaTwoFactor} workspaces={workspaces} wsLoading={wsLoading} wsError={wsError} wsManual={wsManual} setWsManual={setWsManual} buckets={buckets} bucketLoading={bucketLoading} bucketError={bucketError} testState={testState} testMsg={testMsg} saving={saving} error={error} formError={formError} chosen={chosen} reauthMount={freshReauthMount ?? reauthMount} requestClose={guardedClose} fetchWorkspaces={fetchWorkspaces} selectWorkspace={selectWorkspace} existingDrime={existingDrime} resetBuckets={resetBuckets} fetchBuckets={fetchBuckets} handlePickLocalFolder={handlePickLocalFolder} testConnection={testConnection} saveKeyMount={saveKeyMount} onDrimeTokenChange={onDrimeTokenChange} drimeAccountId={drimeAccountId} selectedWsName={selectedWsName} setLocalPath={setLocalPath} testedKey={testedKey} buildInput={buildInput} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} />
         )}
         {step === 2 && chosen && isQRProvider(provider) && (
-        <Cloud189Form provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} qrTab={qrTab} setQrTab={setQrTab} qrDataUrl={qrDataUrl} qrStatus={qrStatus} qrMsg={qrMsg} qrBusy={qrBusy} pwAccount={pwAccount} setPwAccount={setPwAccount} pwPassword={pwPassword} setPwPassword={setPwPassword} pwSmsCode={pwSmsCode} setPwSmsCode={setPwSmsCode} pwNeedSms={pwNeedSms} pwBusy={pwBusy} pwMsg={pwMsg} testing={testing} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} saveCloud189Mount={saveCloud189Mount} beginCloud189QR={beginCloud189QR} beginCloud189Password={beginCloud189Password} submitCloud189SMS={submitCloud189SMS} setQrLoginId={setQrLoginId} setQrUuid={setQrUuid} setQrDataUrl={setQrDataUrl} setQrStatus={setQrStatus} setQrMsg={setQrMsg} stopCloud189QR={stopCloud189QR} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} />
+        <Cloud189Form provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} qrTab={qrTab} setQrTab={setQrTab} qrDataUrl={qrDataUrl} qrStatus={qrStatus} qrMsg={qrMsg} qrBusy={qrBusy} pwAccount={pwAccount} setPwAccount={setPwAccount} pwPassword={pwPassword} setPwPassword={setPwPassword} pwSmsCode={pwSmsCode} setPwSmsCode={setPwSmsCode} pwNeedSms={pwNeedSms} pwBusy={pwBusy} pwMsg={pwMsg} testing={testing} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={guardedClose} saveCloud189Mount={saveCloud189Mount} beginCloud189QR={beginCloud189QR} beginCloud189Password={beginCloud189Password} submitCloud189SMS={submitCloud189SMS} setQrLoginId={setQrLoginId} setQrUuid={setQrUuid} setQrDataUrl={setQrDataUrl} setQrStatus={setQrStatus} setQrMsg={setQrMsg} stopCloud189QR={stopCloud189QR} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} />
         )}
         {step === 2 && chosen && isOAuthProvider(provider) && (
-        <OAuthStep provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} clientId={clientId} authUrl={authUrl} code={code} oauthBusy={oauthBusy} oauthMsg={oauthMsg} authTest={authTest} authTestMsg={authTestMsg} exchangeRetryable={exchangeRetryable} popupBlocked={popupBlocked} saveCustomAppChecked={saveCustomAppChecked} setSaveCustomAppChecked={setSaveCustomAppChecked} linkAt={linkAt} builtinClientId={builtinClientId} appSource={appSource} customApp={customApp} customError={customError} confirmDeleteCustom={confirmDeleteCustom} waiting={waiting} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={requestClose} goStep3={goStep3} genAuthLink={genAuthLink} exchangeCode={exchangeCode} runAuthTest={runAuthTest} pickAppSource={pickAppSource} saveCustomApp={saveCustomApp} deleteCustomApp={deleteCustomApp} stopWaiting={stopWaiting} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} accessToken={accessToken} refreshToken={refreshToken} setCode={setCode} showManual={showManual} setShowManual={setShowManual} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} setClientId={setClientId} clientSecret={clientSecret} setClientSecret={setClientSecret} needSecret={needSecret} setNeedSecret={setNeedSecret} pcloudRegion={pcloudRegion} setPcloudRegion={setPcloudRegion} />
+        <OAuthStep provider={provider} step={step} setStep={setStep} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} clientId={clientId} authUrl={authUrl} code={code} oauthBusy={oauthBusy} oauthMsg={oauthMsg} authTest={authTest} authTestMsg={authTestMsg} exchangeRetryable={exchangeRetryable} popupBlocked={popupBlocked} saveCustomAppChecked={saveCustomAppChecked} setSaveCustomAppChecked={setSaveCustomAppChecked} linkAt={linkAt} builtinClientId={builtinClientId} appSource={appSource} customApp={customApp} customError={customError} confirmDeleteCustom={confirmDeleteCustom} waiting={waiting} error={error} formError={formError} chosen={chosen} canGoStep3={canGoStep3} nextHint={nextHint} requestClose={guardedClose} goStep3={goStep3} genAuthLink={genAuthLink} exchangeCode={exchangeCode} runAuthTest={runAuthTest} pickAppSource={pickAppSource} saveCustomApp={saveCustomApp} deleteCustomApp={deleteCustomApp} stopWaiting={stopWaiting} proxyRef={proxyRef} setProxyRef={setProxyRef} proxies={proxies} configPending={configPending} accessToken={accessToken} refreshToken={refreshToken} setCode={setCode} showManual={showManual} setShowManual={setShowManual} setAccessToken={setAccessToken} setRefreshToken={setRefreshToken} setClientId={setClientId} clientSecret={clientSecret} setClientSecret={setClientSecret} needSecret={needSecret} setNeedSecret={setNeedSecret} pcloudRegion={pcloudRegion} setPcloudRegion={setPcloudRegion} />
         )}
         {step === 3 && chosen && isOAuthProvider(provider) && !isSharePoint && (
-        <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={requestClose} testAndSave={testAndSave} configPending={configPending} />
+        <ConfirmStep provider={provider} step={step} setStep={setStep} displayName={displayName} group={group} testing={testing} error={error} chosen={chosen} requestClose={guardedClose} testAndSave={testAndSave} configPending={configPending} />
         )}
         {step === 3 && isSharePoint && (
-        <SharePointSiteStep setStep={setStep} sites={spSites} sitesLoading={spSitesLoading} sitesError={spSitesError} sitesNotice={spSitesNotice} sitesTruncated={spSitesTruncated} siteSearch={spSiteSearch} setSiteSearch={setSpSiteSearch} sitesQuery={spSitesQuery} selectedSite={spSite} selectSite={selectSpSite} fetchSites={fetchSpSites} siteUrl={spSiteUrl} setSiteUrl={setSpSiteUrl} siteUrlLoading={spSiteUrlLoading} siteUrlError={spSiteUrlError} resolveSiteUrl={resolveSpSiteUrl} requestClose={requestClose} binding={spBinding} bindingKnown={spBindingState === 'ready'} />
+        <SharePointSiteStep setStep={setStep} sites={spSites} sitesLoading={spSitesLoading} sitesError={spSitesError} sitesNotice={spSitesNotice} sitesTruncated={spSitesTruncated} siteSearch={spSiteSearch} setSiteSearch={setSpSiteSearch} sitesQuery={spSitesQuery} selectedSite={spSite} selectSite={selectSpSite} fetchSites={fetchSpSites} siteUrl={spSiteUrl} setSiteUrl={setSpSiteUrl} siteUrlLoading={spSiteUrlLoading} siteUrlError={spSiteUrlError} resolveSiteUrl={resolveSpSiteUrl} requestClose={guardedClose} binding={spBinding} bindingKnown={spBindingState === 'ready'} />
         )}
         {step === 4 && isSharePoint && spSite && (
-        <SharePointDriveStep setStep={setStep} site={spSite} drives={spDrives} drivesLoading={spDrivesLoading} drivesError={spDrivesError} selectedDrive={spDrive} selectDrive={(d) => selectSpDrive(d, spSite, true)} fetchDrives={fetchSpDrives} reauth={!!reauthMount} requestClose={requestClose} binding={spBinding} bindingState={spBindingState} retryBinding={loadSpBinding} />
+        <SharePointDriveStep setStep={setStep} site={spSite} drives={spDrives} drivesLoading={spDrivesLoading} drivesError={spDrivesError} selectedDrive={spDrive} selectDrive={(d) => selectSpDrive(d, spSite, true)} fetchDrives={fetchSpDrives} reauth={!!reauthMount} requestClose={guardedClose} binding={spBinding} bindingState={spBindingState} retryBinding={loadSpBinding} />
         )}
         {step === 5 && isSharePoint && spSite && spDrive && (
-        <SharePointNameStep setStep={setStep} site={spSite} drive={spDrive} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} saving={spSaving} error={error} save={() => saveSharePointMount()} requestClose={requestClose} rebind={spRebind} />
+        <SharePointNameStep setStep={setStep} site={spSite} drive={spDrive} displayName={displayName} setDisplayName={setDisplayName} group={group} setGroup={setGroup} saving={spSaving} error={error} save={() => saveSharePointMount()} requestClose={guardedClose} rebind={spRebind} />
         )}
         {/* 兜底出口：绑定迟到读到后清掉选择（选的库是另一
             个网盘的 / 原库不在列表）可能发生在命名步，站点
@@ -2251,7 +2323,7 @@ export default function AddMountDialog({
               <button className="btn" style={{ width: 'fit-content' }} onClick={() => setStep(3)}>
                 返回选站点
               </button>
-              <button className="btn" style={{ width: 'fit-content' }} onClick={requestClose}>
+              <button className="btn" style={{ width: 'fit-content' }} onClick={guardedClose}>
                 取消
               </button>
             </div>
@@ -2272,7 +2344,7 @@ export default function AddMountDialog({
               >
                 {spSite ? '返回选文档库' : '返回选站点'}
               </button>
-              <button className="btn" style={{ width: 'fit-content' }} onClick={requestClose}>
+              <button className="btn" style={{ width: 'fit-content' }} onClick={guardedClose}>
                 取消
               </button>
             </div>
@@ -2339,6 +2411,8 @@ export default function AddMountDialog({
             </div>
           </div>
         </Dialog>
+      )}
+      </>
       )}
     </Dialog>
   )

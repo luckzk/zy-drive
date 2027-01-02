@@ -435,7 +435,7 @@ export default function FileBrowser({
         onClick: () => onOpenMpvGuide?.(),
       })
     } else {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${mount.displayName}」播放失败：${friendlyError(e)}`, 'error')
     }
   }
   // v0.72.2: 启动即时反馈——点击立刻出「正在启动播放器…」，
@@ -570,7 +570,7 @@ export default function FileBrowser({
         else next.delete(key)
         return next
       })
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${mount.displayName}」${faved ? '取消收藏' : '收藏'}失败：${friendlyError(e)}`, 'error')
     } finally {
       favoriteInFlight.current.delete(key)
     }
@@ -755,7 +755,7 @@ export default function FileBrowser({
     const blocked = refsIn.filter((r) => nodes.find((n) => nodeKey(n) === r)?.notDownloadable)
     const refs = refsIn.filter((r) => !blocked.includes(r))
     if (blocked.length > 0) {
-      onToast?.(`${blocked.length} 个文件被设为不可下载，已跳过。`)
+      onToast?.(`「${mount.displayName}」有 ${blocked.length} 个文件被设为不可下载，已跳过。`)
       if (refs.length === 0) return
     }
     setBatchBusy(true)
@@ -779,7 +779,7 @@ export default function FileBrowser({
       })
       void load(true)
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${mount.displayName}」批量下载失败：${friendlyError(e)}`, 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -803,7 +803,7 @@ export default function FileBrowser({
         return next
       })
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`批量复制失败（${mount.displayName} → ${dst.displayName}）：${friendlyError(e)}`, 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -825,7 +825,7 @@ export default function FileBrowser({
       await api.transferCloud189FamilyToPersonal(mount.id, srcRef, targetRef)
       onToast?.(`已把「${srcName}」转存到个人云「${dst.displayName}」。`)
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${srcName}」转存到个人云「${dst.displayName}」失败：${friendlyError(e)}`, 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -1096,7 +1096,7 @@ export default function FileBrowser({
       if (selected && refs.includes(nodeKey(selected))) setSelected(null)
       void load(true)
     } catch (e) {
-      onToast?.(friendlyError(e), 'error')
+      onToast?.(`「${mount.displayName}」删除失败：${friendlyError(e)}`, 'error')
     } finally {
       setBatchBusy(false)
     }
@@ -1128,6 +1128,7 @@ export default function FileBrowser({
         const queued = res.transfers?.length ?? 0
         onToast?.(
           `已把 ${queued} 个文件加入移动队列（${mount.displayName} → ${dst.displayName}），复制完成后自动删除源文件，进度见右下角传输胶囊${failed}。`,
+          res.failed?.length ? 'error' : undefined,
         )
         startMoveCleanupPoll((res.transfers ?? []).filter((t): t is Transfer => !!t), refs)
       }
@@ -1625,7 +1626,7 @@ export default function FileBrowser({
       const last = lastRefreshFailToastRef.current
       if (!last || last.key !== failKey || now - last.at >= 30_000) {
         lastRefreshFailToastRef.current = { key: failKey, at: now }
-        onToast?.('列表刷新失败，请手动刷新。', 'error')
+        onToast?.(`「${mount.displayName}」列表刷新失败，请手动刷新。`, 'error')
       }
     }
   }, [mount.id, ref, onToast, sortKey, sortDir])
@@ -1974,7 +1975,7 @@ export default function FileBrowser({
       } catch (e) {
         settled(0)
         setUploadError(friendlyError(e))
-        onToast?.(friendlyError(e), 'error')
+        onToast?.(`「${mount.displayName}」上传失败：${friendlyError(e)}`, 'error')
         return
       }
       if (res.skipped.length > 0) setSkipped(res.skipped)
@@ -2028,7 +2029,7 @@ export default function FileBrowser({
                   : `${failed.length} 个文件上传失败，可以只重试失败的文件。`
             setFailedPaths(failed.map((t) => t.srcRef))
             setUploadError(msg)
-            onToast?.(msg, 'error')
+            onToast?.(`「${mount.displayName}」${msg}`, 'error')
           }
           void load(true)
           return
@@ -2128,7 +2129,10 @@ export default function FileBrowser({
         } else {
           setPendingUploadTarget(null)
         }
-        setPendingUploadTarget(null)
+        // 预选目标只在这里定：落点在文件夹上保留预选、落点
+        // 不在则清掉回当前文件夹。别再无条件清一次——72 曾
+        // 在这行把刚设的预选抹掉，目标框打开在当前文件夹、
+        // 与拖放提示不一致，有传错文件夹的风险。
         setPendingPathsKind('files')
         setPendingPaths(paths)
       })

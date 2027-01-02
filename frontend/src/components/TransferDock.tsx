@@ -121,7 +121,7 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
       onToast?.('已重新排队')
       onRetry?.()
     } catch (e) {
-      onToast?.(`重试失败：${friendlyError(e)}`, 'error')
+      onToast?.(`「${t.displayName || '这个文件'}」重试失败（${routeOf(t)}）：${friendlyError(e)}`, 'error')
       setRetryError(friendlyError(e))
     } finally {
       setRetryBusy(false)
@@ -141,7 +141,7 @@ export default function TransferDock({ transfers, feedback, mounts, onRetry, onT
     } catch (e) {
       // 批4 取消失败有反馈：Toast 明说没取消成（行内 error-box
       // 在已完成 tab，队列 tab 里看不见）。
-      onToast?.(`取消传输失败：${friendlyError(e)}`, 'error')
+      onToast?.(`「${t.displayName || '这个文件'}」取消传输失败（${routeOf(t)}）：${friendlyError(e)}`, 'error')
       setRetryError(friendlyError(e))
     } finally {
       setCancellingId(null)

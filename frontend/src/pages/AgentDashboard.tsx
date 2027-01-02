@@ -120,7 +120,7 @@ export default function AgentDashboardPage({
       const last = cardsErrorRef.current
       if (last.message !== message || now - last.at >= 60_000) {
         cardsErrorRef.current = { message, at: now }
-        onToast(`Agent 状态更新失败，先显示上次的状态：${message}`, 'error')
+        onToast(`Agent 列表状态更新失败，先显示上次的状态：${message}`, 'error')
       }
     } finally {
       setLoading(false)
@@ -239,26 +239,30 @@ export default function AgentDashboardPage({
 
   const pickBinary = async () => {
     const forId = selectedId
+    const forName = selected?.agent?.name ?? 'Agent'
     try {
       const paths = await api.pickFiles()
       // 选文件期间切了台：路径是给发起台选的，别填到别台。
       if (paths.length > 0 && selectedRef.current === forId) setUpdatePath(paths[0])
     } catch (e) {
-      onToast(friendlyError(e), 'error')
+      onToast(`给「${forName}」选新版二进制文件失败：${friendlyError(e)}`, 'error')
     }
   }
 
   // 更新/回滚前置检查（批1）：先查这台 Agent 的运行中任务
-  // ——有任务弹确认列任务名，查不到明说未知让用户决定，
-  // 无任务才直发。绝不在没查清时冒充无任务。
+  // ——有任务弹框列任务名并请先停任务/等跑完（Agent 端有
+  // 任务在跑时永远 409 拒绝、绝不打断同步，前端不给
+  // 「仍要更新」的死路选项），查不到明说未知、仍可尝试
+  // （真有任务时 Agent 端会拒绝，不会打断），无任务才直发。
+  // 绝不在没查清时冒充无任务。
   const requestUpdate = async (kind: 'manual' | 'github' | 'rollback') => {
     if (!selectedId || updateBusy || updateChecking) return
-    if (kind === 'manual' && (!updatePath.trim() || !updateVersion.trim())) {
-      onToast('先选新版 Agent 二进制文件，并填它的版本号', 'error')
-      return
-    }
     const forId = selectedId
     const forName = selected?.agent?.name ?? 'Agent'
+    if (kind === 'manual' && (!updatePath.trim() || !updateVersion.trim())) {
+      onToast(`给「${forName}」更新前，先选新版 Agent 二进制文件，并填它的版本号`, 'error')
+      return
+    }
     setUpdateChecking(true)
     try {
       // 任务列表与系统计数双查：任一查不到、或计数与具名
@@ -886,35 +890,40 @@ export default function AgentDashboardPage({
             </h1>
             {pendingUpdate.runningNames === null ? (
               <p>
-                没能查到这台 Agent 现在有没有任务在跑（{pendingUpdate.unknownReason || '状态未知'}），
-                不能确认更新/回滚会不会打断同步。建议先恢复连接再更新；仍要继续的话，正在跑的任务可能被打断。
+                没能查到这台 Agent 现在有没有任务在跑（{pendingUpdate.unknownReason || '状态未知'}）。
+                建议先恢复连接确认后再更新；仍要尝试的话，如果实际有任务在跑，Agent 会拒绝这次{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}，不会打断同步。
               </p>
             ) : (
               <>
-                <p>这台 Agent 上有 {pendingUpdate.runningNames.length} 个任务正在运行，更新/回滚会打断它们：</p>
+                <p>这台 Agent 上有 {pendingUpdate.runningNames.length} 个任务正在运行：</p>
                 <ul>
                   {pendingUpdate.runningNames.map((name, i) => (
                     <li key={`${i}-${name}`}>{name}</li>
                   ))}
                 </ul>
-                <p>建议等任务跑完再更新。仍要继续吗？</p>
+                <p>
+                  为不打断同步，Agent 端有任务在跑时会拒绝{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}。
+                  请先在任务列表里停掉这些任务，或等它们跑完，再回来{pendingUpdate.kind === 'rollback' ? '回滚' : '更新'}。
+                </p>
               </>
             )}
             <div className="dialog-actions">
               <button type="button" className="btn" onClick={() => setPendingUpdate(null)}>
-                先不更新
+                {pendingUpdate.runningNames === null ? '先不更新' : '知道了，先去停任务'}
               </button>
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={() => {
-                  const pending = pendingUpdate
-                  setPendingUpdate(null)
-                  void executeUpdate(pending.kind, pending.forId, pending.forName)
-                }}
-              >
-                {pendingUpdate.kind === 'rollback' ? '仍要回滚' : '仍要更新'}
-              </button>
+              {pendingUpdate.runningNames === null && (
+                <button
+                  type="button"
+                  className="btn-danger"
+                  onClick={() => {
+                    const pending = pendingUpdate
+                    setPendingUpdate(null)
+                    void executeUpdate(pending.kind, pending.forId, pending.forName)
+                  }}
+                >
+                  {pendingUpdate.kind === 'rollback' ? '仍要尝试回滚' : '仍要尝试更新'}
+                </button>
+              )}
             </div>
           </div>
         </Dialog>

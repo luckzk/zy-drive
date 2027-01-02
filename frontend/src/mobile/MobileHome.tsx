@@ -254,7 +254,8 @@ function StorageCard({
   onMenu,
 }: {
   mount: Mount
-  quota: MountQuota | undefined
+  // totalNote 随容量口径批进 rpc.ts 类型，先本地交叉。
+  quota: (MountQuota & { totalNote?: string }) | undefined
   onMenu: (m: Mount) => void
 }) {
   const theme = themeOf(mount)
@@ -289,6 +290,18 @@ function StorageCard({
         <div className="mhome-bottom mhome-bottom-error">
           <div className="mhome-used mhome-error-text">容量暂不可用</div>
           <div className="mhome-sub mhome-error-reason">{q.error}</div>
+        </div>
+      ) : q.totalNote ? (
+        // SharePoint 等：total 是站点上限/组织池口径，不是这块盘
+        // 的真配额——只显已用+说明，不算剩余、不画占比环。
+        <div className="mhome-bottom">
+          <div>
+            <div className="mhome-used">
+              已用 {splitSize(q.used).value} <span className="mhome-used-unit">{splitSize(q.used).unit}</span>
+            </div>
+            <div className="mhome-sub">{q.totalNote}</div>
+          </div>
+          <UnlimitedSlot color={theme.accent} />
         </div>
       ) : q.unlimited || q.total <= 0 ? (
         <div className="mhome-bottom">

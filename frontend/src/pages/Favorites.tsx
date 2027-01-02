@@ -25,7 +25,7 @@ export default function FavoritesPage({
   onLocate,
 }: {
   mounts: Mount[]
-  onToast: (message: string) => void
+  onToast: (message: string, tone?: 'ok' | 'error') => void
   onLocate: (item: LocateTarget, openFile: boolean) => void
 }) {
   const [items, setItems] = useState<FavoriteItem[] | null>(null)
@@ -69,7 +69,7 @@ export default function FavoritesPage({
       onToast(item.valid ? '已取消收藏' : '已移除这条失效收藏')
     } catch (e) {
       console.error('[favorites] unfavorite failed', item.mountId, item.ref, e)
-      onToast(friendlyError(e))
+      onToast(`${mountName(item)}：取消收藏「${item.name}」失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusyRef(null)
     }
@@ -84,7 +84,7 @@ export default function FavoritesPage({
       onToast(`已清理 ${n} 个失效收藏`)
     } catch (e) {
       console.error('[favorites] cleanup failed', e)
-      onToast(friendlyError(e))
+      onToast(`清理失效收藏失败：${friendlyError(e)}`, 'error')
     } finally {
       setBusyRef(null)
     }
